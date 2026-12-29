@@ -457,7 +457,7 @@ function away(work: Work, machines: Machine[], theme: Paint, now: number, width?
 	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span(took);
 	const prefix = `${theme.fg(color, icon)} ${middle(flat(work.machine), 16)}`;
 	const tail = [gpus, theme.fg(quiet ? "warning" : "muted", age)].filter(Boolean).join(" ");
-	const job = slurm ? `job ${flat(slurm.job ?? "?")}` : "";
+	const job = slurm?.job ? `job ${flat(slurm.job)}` : "";
 	// Shorten the reason before the job ID, never the last observation.
 	const room = width ? width - visibleWidth(prefix + tail) - 2 : Infinity;
 	const stateWidth = Math.min(40, Math.max(10, room - visibleWidth(job) - 1));

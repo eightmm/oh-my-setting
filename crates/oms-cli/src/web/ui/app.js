@@ -1,5 +1,5 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
-import { clean, h, morph, span, icon } from "./dom.js";
+import { clean, h, icon, morph, span } from "./dom.js";
 import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
@@ -151,6 +151,9 @@ function setTheme(name) {
   document.documentElement.dataset.theme = name;
 }
 
+/// The project that the page is about, also where it shows a conversation of it.
+const inside = () => (["project", "change"].includes(here[0]) ? here[1] : view.project?.());
+
 function frame() {
   const over = use("/overview").data;
   const on = `#/${here.slice(0, 1).join("")}`;
@@ -161,7 +164,7 @@ function frame() {
       h("nav.links", { "aria-label": "Main" }, LINKS.map(([href, text]) =>
         h("a", { href, "aria-current": href === on || href === `${on}s` ? "page" : null }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
           text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null))),
-      sidebar(over?.projects, ["project", "change"].includes(here[0]) ? here[1] : null),
+      sidebar(over?.projects, inside(), here[0] === "session"),
       h("details.menu", null, h("summary", { "aria-label": "Settings" }, icon("more"), h("span", null, "Settings")),
         h("div.tail", null,
           h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
@@ -190,13 +193,13 @@ function draw(at) {
   }
   if (!view) return;
   const focus = document.activeElement;
-  const listed = focus?.closest?.(".projs a")?.dataset.key;
+  const listed = focus?.closest?.(".projs div[data-key]")?.dataset.key;
   begin();
   // The address says what is there: a view may not draw over another one.
   morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" ") }, frame()));
   view.drawn?.(document.getElementById("main"));
   // A project of the sidebar that was put away, or taken out again, is another node now.
-  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs a")].find((a) => a.dataset.key === listed);
+  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector("a");
   if (again) {
     const fold = again.closest("details");
     if (fold) fold.open = true;
@@ -303,7 +306,7 @@ function step(by) {
 
 let went = 0; // when g was pressed
 addEventListener("keydown", (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || document.querySelector("dialog[open]") || !view || session === "out") return;
+  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || document.querySelector("dialog[open], :popover-open") || !view || session === "out") return;
   const field = e.target.closest?.("input, select, textarea");
   if (e.key === "Escape") {
     if (field) {

@@ -1395,20 +1395,36 @@ test("the sidebar puts away only temporary projects where nothing goes on or wai
     return node;
   };
   const draw = (current) => { begin(); const nav = keyed(sidebar(rows, current)); settle(); return nav; };
-  const links = (node) => node.childNodes.filter((n) => n.nodeName === "a").map((n) => n["data-key"]);
+  const links = (node) => node.childNodes.filter((n) => n.nodeName === "div").map((n) => n["data-key"]);
   const nav = draw("open");
   const fold = nav.childNodes.at(-1);
   assert.deepEqual(links(fold), ["idle", "gone"]);
   assert.equal(fold.childNodes[0].textContent, "Temporary (2)");
   assert.deepEqual(links(nav), rows.slice(2).map((p) => p.id));
-  assert.equal(fold.childNodes[1].href, "#/project/idle");
-  assert.equal(nav.childNodes.find((n) => n["data-key"] === "open")["aria-current"], "page");
+  assert.equal(fold.childNodes[1].childNodes[0].href, "#/project/idle");
+  assert.equal(nav.childNodes.find((n) => n["data-key"] === "open").childNodes[0]["aria-current"], "page");
   fold.open = true;
   morph(nav, draw());
   assert.equal(nav.childNodes.at(-1), fold);
   assert.equal(fold.open, true);
   assert.deepEqual(links(fold), ["idle", "gone", "open"]);
   assert.equal(fold.childNodes[0].textContent, "Temporary (3)");
+});
+
+test("the overview shows each machine that OMS may use, and what of a cluster is out of service", async () => {
+  const { overview } = await import(new URL("views.js", ui));
+  const one = (name, state, off) => ({ name, state, off, looked_at: 5, last: null, tailscale: { state: "online" } });
+  const machines = [one("lab", "unknown", ["partition old is closed", "n4 is down (gpu, 2 GPUs)"]), one("small", "available", []), one("closed", "disabled", [])];
+  answer = (path) => (path === "/gpu" ? { state: "none" } : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines }
+    : path.startsWith("/usage") ? { summary: { quota: [] } } : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
+  forget();
+  const view = overview();
+  const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+  await until("the machines", () => show().find("machine").length === 2);
+  const page = show();
+  assert.match(page.find("off")[0].textContent, /^partition old is closed; n4 is down \(gpu, 2 GPUs\), .+ ago$/);
+  assert.equal(page.find("off").length, 1);
+  assert.match(page.textContent, /lab.*small.*1 machine not in use\./);
 });
 
 test("the overview leads with every saved plan and a week of worker usage, even without trends", async () => {

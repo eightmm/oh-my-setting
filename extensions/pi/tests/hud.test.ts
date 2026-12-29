@@ -641,6 +641,8 @@ test("work on another computer shows its last known state, and never a guess", (
 		[job("COMPLETED", { phase: "succeeded", progress: { state: "ended", code: 0 } }), machine(), "✓ lab job 101 completed 2 GPU 9m"],
 		// Cancelled for a limit: it still says "on hold", and never began.
 		[{ ...job("", { phase: "failed", progress: { state: "never" } }), slurm: { job: "101", held: true, state: "", rows: [] } }, machine(), "✗ lab job 101 never started 9m"],
+		// Slurm never gave it a number.
+		[{ ...job("", { phase: "failed", progress: { state: "never" } }), slurm: { job: null, held: false, state: "", rows: [] } }, machine(), "✗ lab job.sh never started 9m"],
 		// Out of reach is no failure.
 		[job("RUNNING"), machine({ state: "offline" }), "! lab job 101 running 2 GPU offline, seen 1m ago"],
 		[job("RUNNING", { saved_only: true }), machine(), "! lab job 101 running 2 GPU saved only, seen 1m ago"],
@@ -659,7 +661,7 @@ test("work on another computer shows its last known state, and never a guess", (
 	// The words are the core's; the how-to is added where it is asked for.
 	assert.deepEqual(elsewhere("  lab: offline"), ["Other computers (oms_machines: how to use them):", "  lab: offline"]);
 	const how = elsewhere("  lab: offline", true)[0] ?? "";
-	for (const part of ["oms machines NAME", "--refresh", "--discover", "oms jobs", "--request-id", "--get", "--from", "--lower", "$OMS_RUN", "$OMS_SCRATCH", "after_run"]) assert.ok(how.includes(part), part);
+	for (const part of ["oms machines NAME", "--refresh", "--discover", "oms jobs", "--request-id", "--get", "--from", "--lower", "$OMS_RUN", "$OMS_SCRATCH", "told of the end", "background: true"]) assert.ok(how.includes(part), part);
 	assert.ok(how.length < 1200, `${how.length}`);
 	assert.deepEqual(elsewhere(""), []);
 });

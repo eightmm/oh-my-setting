@@ -179,7 +179,9 @@ opens the login page to the internet.
 
 The overview shows each project that has a session of Pi open on this computer, a run at work or a
 decision for you, with the last thing that was said in it, its model and whether Pi works or asks; the
-others stand below it by name. A conversation can be opened and read: what was said, which tools ran and the
+others stand below it by name. Of a cluster it names the nodes that are down and the partitions that are closed, as
+OMS last saw them. The list at the side, on every page of a wide screen, says of each project whether its Pi works, is
+idle or asks. A conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
 newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
 shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.

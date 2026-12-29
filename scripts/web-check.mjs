@@ -431,6 +431,16 @@ esac
     await t.go("#/projects");
     await t.until("the row of a project says that its Pi asks", async () => /qwen4[^]*Pi asks/.test(await t.text(`a.project[data-key="${asks.row.project_id}"]`)));
     await t.look("projects-asking");
+    // Beside every page: what each Pi does, as the way to it.
+    const side = async (id) => t.text(`.projs [data-key="${id}"]`);
+    await t.until("the list at the side says that a Pi asks", async () => /asks you/.test(await side(asks.row.project_id)));
+    ok("and that another one is idle, with a run at work", /idle\s+1 run/.test(await side(project)), await side(project));
+    if (await t.page.locator(".projs").isVisible()) {
+      await t.page.click(`.projs [data-key="${asks.row.project_id}"] p > a`);
+      await t.until("a press of it opens the conversation", async () => /#\/session\/s-asks$/.test(t.page.url()));
+      await t.until("its project is marked there", async () => (await t.page.locator('.projs .here [aria-current="true"]').count()) === 1);
+      await t.go("#/projects");
+    }
     await t.go("#/");
     await t.look("overview-asking");
     // A page on the way.
@@ -468,6 +478,12 @@ esac
   async chat(browser) {
     const { home, f, t, pi } = await talking(browser);
     await t.look("session");
+    // Its head is one line; the rest is a press away.
+    ok("the head says its name and no more", (await t.text(".talk > .top")).replace(/\s+/g, " ").trim().endsWith("fix the greeting"), await t.text(".talk > .top"));
+    await t.page.click(".talk .down");
+    ok("and in which terminal it is, once pressed", /Model[^]*In a terminal/.test(await t.page.locator("#about:popover-open").innerText()));
+    await t.page.keyboard.press("Escape");
+    ok("Escape closes that, and the conversation stays", (await t.page.locator("#about:popover-open").count()) === 0 && /#\/session\//.test(t.page.url()), t.page.url());
     const y = () => t.page.evaluate(() => scrollY);
     const { page } = t;
     ok("what comes from Pi is text", await page.evaluate(() => !document.querySelector(".talk b b, .talk script, .talk .words b") && [...document.querySelectorAll(".entries a")].every((a) => /^https?:/.test(a.getAttribute("href")) && a.rel.includes("noopener") && a.textContent === a.getAttribute("href"))), await t.main());

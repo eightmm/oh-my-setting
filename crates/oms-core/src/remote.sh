@@ -438,7 +438,7 @@ nodes() {
 	rows=$(quiet bash -c 'timeout -k 1 8 sinfo --noheader -N -O "$1" || exit
 		printf "\035\n"
 		timeout -k 1 8 scontrol show partition -o 2>/dev/null
-		exit 0' oms "$(fields Partition Available StateLong CPUsState Memory AllocMem Gres GresUsed Time)")
+		exit 0' oms "$(fields Partition Available StateLong CPUsState Memory AllocMem Gres GresUsed Time NodeHost)")
 	code=$?
 	case $rows in *$'\035'*) code=0 ;; esac
 	say sinfo $code
@@ -853,6 +853,16 @@ control)
 	# Only a job that OMS submitted, by the number Slurm gave for it.
 	found
 	[ "$(cat "$run/slurm" 2>/dev/null)" = "$JOB" ] || no "that is not the job of this run"
+	# The answer may be lost, and then the user hold the job, or Slurm after a restart: OMS
+	# cannot tell that hold from its own. So the try is on disk before Slurm is asked, and
+	# only the user makes another.
+	case $HOW in *release)
+		[ -z "$ALONE" ] || [ ! -e "$run/released" ] ||
+			no "a release was tried before, and since then you may have put it on hold, or Slurm after a restart"
+		{ : >"$run/released"; } 2>/dev/null || no "cannot write to $run"
+		keep
+		;;
+	esac
 	words=$(quiet $HOW "$JOB")
 	code=$?
 	# Without a last word: nobody knows whether Slurm did it.

@@ -52,6 +52,58 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         intent: None,
     }
 }
+/// Of the two that can tell a session the end of a run, only one does.
+#[test]
+fn an_end_that_a_client_shows_is_not_told_again() {
+    let store = store("told");
+    let mark = store.remote().join("m1.tell");
+    let put = |session: &str| {
+        std::fs::create_dir_all(store.remote()).unwrap();
+        std::fs::write(&mark, format!("{session}\n")).unwrap();
+    };
+    let news = |session: &str| {
+        let all = recover::news(&store, session).into_iter();
+        all.map(|r| r.id).collect::<Vec<_>>()
+    };
+    let mut record = job("m1", Progress::Running);
+    save(&store, &record).unwrap();
+    put("s1");
+    assert!(news("s1").is_empty());
+    record.progress = Progress::Ended(0);
+    save(&store, &record).unwrap();
+    assert_eq!((news("s1"), news("s2")), (vec!["m1".into()], vec![]));
+    // While a client is about to show it. One that then fails has not shown it.
+    let client = std::fs::File::open(&mark).unwrap();
+    client.lock_shared().unwrap();
+    assert!(news("s1").is_empty());
+    recover::shown(Some(&client), &store, &record, true);
+    assert!(mark.exists());
+    // Another session takes it over, also from a client that has not let go of it.
+    recover::pass_on(&store, "m1", "s2").unwrap();
+    // The core opened the mark, and only then the client was done with it.
+    let core = std::fs::File::open(&mark).unwrap();
+    recover::shown(Some(&client), &store, &record, false);
+    drop(client);
+    assert!(!mark.exists());
+    assert!(recover::untold(&store, "m1", &core, "s2").is_none());
+    drop(core);
+    recover::pass_on(&store, "m1", "s3").unwrap();
+    assert!(!mark.exists(), "what was told is not told anew");
+    // One that is still there is told to the session that took it, by the same steps.
+    put("a-session-with-a-longer-name");
+    recover::pass_on(&store, "m1", "s2").unwrap();
+    assert_eq!((news("s2"), news("s1")), (vec!["m1".into()], vec![]));
+    assert!(recover::pass_on(&store, "m1", "s 3").is_err());
+    let core = std::fs::File::open(&mark).unwrap();
+    assert!(recover::untold(&store, "m1", &core, "s2").is_some());
+    // Many at once are told in parts.
+    for n in 10..40 {
+        save(&store, &job(&format!("m{n}"), Progress::Lost)).unwrap();
+        std::fs::write(store.remote().join(format!("m{n}.tell")), "s4").unwrap();
+    }
+    assert_eq!(news("s4").len(), 20);
+    std::fs::remove_dir_all(store.dir("").parent().unwrap()).unwrap();
+}
 fn moves(store: &Store, id: &str) -> Vec<RunStatus> {
     let events = store.events(id, 0, usize::MAX).unwrap().into_iter();
     let statuses = events.filter_map(|e| match e.what {

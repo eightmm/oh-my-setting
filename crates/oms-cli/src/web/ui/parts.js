@@ -1,6 +1,6 @@
 // Pieces that several views share.
 import { age, apart, clean, h, known, now, short, some, span, stamp, when } from "./dom.js";
-import { last, refresh, use } from "./api.js";
+import { refresh, use } from "./api.js";
 
 /// Addresses in the page. Only these build one, so an id can never be more than an id.
 export const to = {
@@ -138,13 +138,29 @@ export function tile(id, name) {
   return h("span.tile", { class: at < 0 ? "" : `h${at % HUES}`, "aria-hidden": "true" }, letters(name ?? all[at]?.name));
 }
 
+/// What the Pi of a project does, as the way into its conversation, and how many runs are at work.
+function doing(p, all = []) {
+  const runs = p.now?.counts.running;
+  if (!all.length && !runs) return null;
+  const of = ["asking", "working", "busy", "idle"].map((name) => all.filter((s) => s.state === name)).find((some) => some.length) ?? all;
+  return h("p", null,
+    all.length > 0 && h("a", { href: of.length === 1 ? to.session(of[0].id) : to.project(p.id), "aria-label": `${p.name}: Pi, ${known(of[0].state)}` },
+      of[0].state === "asking" ? mark("diamond", "asks you") : state(of[0].state), of.length > 1 && ` ${of.length}`),
+    runs > 0 && h("span.quiet", null, all.length ? some(runs, "run") : mark("half", some(runs, "run"))));
+}
+
 /// The projects in the sidebar; `current` is the one that the page is about.
-export function sidebar(projects = [], current = null) {
-  const link = (p) => h("a", { href: to.project(p.id), title: p.root, "data-key": p.id, "aria-current": p.id === current ? "page" : null },
-    tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))),
-    p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting)
-      : p.now?.counts.running ? h("i.shape.half.live", { role: "img", "aria-label": "running" }) : null);
-  const open = new Set(last("/sessions")?.sessions?.map((s) => s.project_id));
+export function sidebar(projects = [], current = null, session = false) {
+  const open = new Map();
+  if (projects.length) for (const s of use("/sessions").data?.sessions ?? []) {
+    if (!open.has(s.project_id)) open.set(s.project_id, []);
+    open.get(s.project_id).push(s);
+  }
+  const link = (p) => h("div", { "data-key": p.id, class: p.id === current ? "here" : null },
+    h("a", { href: to.project(p.id), title: p.root, "aria-current": p.id !== current ? null : session ? "true" : "page" },
+      tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))),
+      p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting) : null),
+    doing(p, open.get(p.id)));
   const away = new Set(projects.filter((p) => p.id !== current && p.idle_temporary === true && !open.has(p.id)));
   return h("nav.projs", { "aria-label": "Projects" }, projects.filter((p) => !away.has(p)).map(link),
     away.size > 0 && h("details", { "data-key": "temporary" }, h("summary", null, `Temporary (${away.size})`), [...away].map(link)));

@@ -152,7 +152,8 @@ function remaining() {
     }));
 }
 
-const HERE = ["available", "registered"];
+/// OMS connects to none of these.
+const CLOSED = ["disabled", "expired"];
 export function overview() {
   return {
     title: () => "Overview",
@@ -180,10 +181,10 @@ export function overview() {
               return on.length ? section("On other machines", h("a", { href: "#/jobs" }, "All jobs"), h("div.rows", null, on.slice(0, AT_WORK).map(jobRow))) : null;
             }),
             part(use("/machines"), (m) => {
-              const on = m.machines.filter((x) => HERE.includes(x.state));
+              const on = m.machines.filter((x) => !CLOSED.includes(x.state));
               const off = m.machines.length - on.length;
               return m.machines.length ? section("Machines", h("a", { href: "#/machines" }, `All ${count(m.machines.length)}`),
-                h("div.rows", null, on.map(machineRow)), off > 0 && empty(`${some(off, "machine")} not in use.`)) : null;
+                h("div.rows", null, on.map(machineBrief)), off > 0 && empty(`${some(off, "machine")} not in use.`)) : null;
             })));
       });
     },
@@ -415,9 +416,17 @@ export function project(id, draw) {
   };
 }
 
+/// The nodes and partitions of a cluster that take no job, as of the last look.
+const ill = (m) => m.off?.length > 0 && h("span.off", null, m.off.join("; "), ", ", when(m.looked_at));
+/// On the main page: what it is good for, when it last answered and what is wrong with it.
+const machineBrief = (m) => line("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, {
+  lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, m.name),
+  meta: [ill(m), h("span.what", null, m.note || m.hardware)],
+  side: [!["available", "unknown"].includes(m.state) && omsState(m.state), typeof m.last?.at === "number" && h("span.age", null, "seen ", when(m.last.at))],
+});
 const machineRow = (m) => line("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, {
   lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: [h("b", null, m.name), m.tailscale?.os && h("span.quiet", null, ` ${m.tailscale.os}`)],
-  meta: [m.tailscale && h("span.net", null, "Tailscale: ", tailscale(m.tailscale)), m.hardware, m.scheduler, m.role, m.note, m.last?.detail],
+  meta: [ill(m), m.tailscale && h("span.net", null, "Tailscale: ", tailscale(m.tailscale)), m.hardware, m.scheduler, m.role, m.note, m.last?.detail],
   side: [omsState(m.state), typeof m.last?.at === "number" && h("span.age", null, "seen ", when(m.last.at))],
 });
 

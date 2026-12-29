@@ -155,6 +155,8 @@ pub struct Facts {
     /// Of the cluster behind it; the fields above are those of the login node.
     pub partitions: Vec<Partition>,
     pub nodes: Vec<Gpus>,
+    #[serde(default)]
+    pub off: Vec<slurm::Off>,
     /// Why `sinfo` showed neither.
     pub nodes_error: Option<String>,
     pub accounts: Vec<Account>,
@@ -172,6 +174,21 @@ fn some(text: &str) -> Option<String> {
 }
 
 impl Facts {
+    /// What of a cluster takes no job until somebody sees to it, in at most 10 lines.
+    pub fn off(&self) -> Vec<String> {
+        let closed = self.partitions.iter().filter(|p| !p.up);
+        let closed = closed.map(|p| format!("partition {} is closed", p.name));
+        let mut all: Vec<_> = closed
+            .chain(self.off.iter().map(slurm::Off::line))
+            .collect();
+        if all.len() > 10 {
+            let more = all.len() - 9;
+            all.truncate(9);
+            all.push(format!("{more} more"));
+        }
+        all
+    }
+
     fn read(text: &str) -> Self {
         let mut f = Self::default();
         let mut ids = Vec::new();
@@ -441,6 +458,10 @@ impl Facts {
         out.extend(self.partitions.iter().map(|p| p.line(old(LOAD))));
         let gpus = self.nodes.iter().filter(|g| g.total > 0);
         out.extend(gpus.map(|g| format!("{}{}", g.line(), old(LOAD))));
+        let off = self.off();
+        if !off.is_empty() {
+            out.push(format!("out of service{}: {}", old(LOAD), off.join("; ")));
+        }
         out.extend(
             self.nodes_error
                 .as_ref()
@@ -630,7 +651,9 @@ async fn ask(link: &Link<'_>) -> Result<Facts> {
     let mut facts = Facts::read(parts.get("facts").map_or("", String::as_str));
     let nodes = parts.get("nodes").map_or("", String::as_str);
     match sinfo.map(|code| slurm::sinfo(code, nodes)) {
-        Some(Ok(nodes)) => (facts.nodes, facts.partitions) = (nodes.gpus, nodes.partitions),
+        Some(Ok(nodes)) => {
+            (facts.nodes, facts.partitions, facts.off) = (nodes.gpus, nodes.partitions, nodes.off);
+        }
         Some(Err(why)) => facts.nodes_error = Some(why),
         None => {}
     }
@@ -705,17 +728,20 @@ mod tests {
             "{later}"
         );
         assert!(later.contains("root: 2.0 GB of 20 GB free then"), "{later}");
-        let rows = "gpu~up~mixed~2/2/0/4~64000~0~gpu:a100:4~gpu:a100:1~1-00:00:00~";
+        let rows = "gpu~up~mixed~2/2/0/4~64000~0~gpu:a100:4~gpu:a100:1~1-00:00:00~n~";
+        let rows = format!("{rows}\n{}", rows.replace("gpu~up~mixed", "old~up~down*"));
         let nodes = slurm::nodes(&rows.replace('~', "\u{1f}"));
         let cluster = Facts {
             nodes: nodes.gpus,
             partitions: nodes.partitions,
+            off: nodes.off,
             ..Facts::default()
         };
         let now = cluster.lines(3600, true).join("\n");
         for part in [
             "partition gpu: 2 of 4 CPUs idle then, 62 GB a node, limit 1-00:00:00",
             "gpu: 3 of 4 a100 GPUs free on 1 nodes, at most 3 on one, limit 1-00:00:00 then",
+            "out of service then: n is down (old, 4 GPUs)",
         ] {
             assert!(now.contains(part), "{part}\n{now}");
         }

@@ -2,7 +2,7 @@
 //! Every field may be missing: what Slurm does not say is not made up here.
 use crate::{config::Submit, remote::facts::gb, scrub};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 const SEPARATOR: char = '\u{1f}';
 
@@ -255,7 +255,9 @@ fn output(pattern: &str, job: &Job, raw: &str) -> Option<String> {
             (c, _) => out.push(c),
         }
     }
-    Some(out)
+    // Slurm 26.05 leaves a relative name as it was given.
+    let whole = Path::new(&job.directory).join(out);
+    Some(whole.to_string_lossy().into())
 }
 
 /// The rows of `squeue`, and how many lines were none: a job's name can hold any byte.
@@ -495,7 +497,10 @@ pub fn beyond(limits: &Submit, id: &str, jobs: &[&Job]) -> Option<String> {
         ));
     }
     match held_gpus(jobs.iter().copied()) {
-        None => Some("this cluster does not say how many GPUs a job gets".into()),
+        None => Some(match jobs.iter().find(|j| j.gpus.is_none()) {
+            Some(j) => format!("this cluster does not say how many GPUs job {} gets", j.id),
+            None => "too many GPUs to count".into(),
+        }),
         Some(n) if n > limits.max_gpus => Some(format!(
             "that would be {n} GPUs, and max_gpus = {}",
             limits.max_gpus
@@ -671,9 +676,32 @@ impl Partition {
     }
 }
 
+/// A node that takes no job until somebody sees to it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Off {
+    pub node: String,
+    /// Slurm's word, without its marks.
+    pub state: String,
+    pub partitions: Vec<String>,
+    /// How many it would have.
+    pub gpus: Option<u64>,
+}
+
+impl Off {
+    pub fn line(&self) -> String {
+        let gpus = match self.gpus {
+            Some(n) if n > 0 => format!(", {n} GPUs"),
+            _ => String::new(),
+        };
+        let within = self.partitions.join(", ");
+        format!("{} is {} ({within}{gpus})", self.node, self.state)
+    }
+}
+
 /// What `sinfo -N` showed of a cluster, and what `scontrol` added.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Nodes {
+    pub off: Vec<Off>,
     pub gpus: Vec<Gpus>,
     pub partitions: Vec<Partition>,
 }
@@ -729,6 +757,7 @@ pub fn nodes(text: &str) -> Nodes {
     let rules = rules(settings);
     let mut all: BTreeMap<(String, String), Gpus> = BTreeMap::new();
     let mut partitions: BTreeMap<String, Partition> = BTreeMap::new();
+    let mut off: BTreeMap<String, Off> = BTreeMap::new();
     for line in rows.lines() {
         let parts: Vec<_> = line.split(SEPARATOR).collect();
         let &[
@@ -741,6 +770,7 @@ pub fn nodes(text: &str) -> Nodes {
             gres,
             used,
             limit,
+            node,
             "",
         ] = &parts[..]
         else {
@@ -755,6 +785,23 @@ pub fn nodes(text: &str) -> Nodes {
         let usable =
             up && states.contains(&word) && !state.ends_with(['*', '-', '$', '@', '^', '%', '!']);
         let name = plain(name.trim_end_matches('*'));
+        // A reserved one works, only not for everybody.
+        if !serves && word != "reserved" {
+            let gpus = cards(gres)
+                .and_then(|all| all.values().try_fold(0u64, |n, &more| n.checked_add(more)));
+            let state = match word {
+                word if state.ends_with('*') && word != "down" => "not responding",
+                word => word,
+            };
+            let node = plain(node);
+            let one = off.entry(node.clone()).or_insert(Off {
+                node,
+                state: plain(state),
+                partitions: Vec::new(),
+                gpus,
+            });
+            one.partitions.push(name.clone());
+        }
         let number = |t: &str| t.parse::<u64>().ok();
         // As `squeue` and `sacct` say it.
         let limit = if limit == "infinite" {
@@ -867,6 +914,7 @@ pub fn nodes(text: &str) -> Nodes {
         });
     }
     Nodes {
+        off: off.into_values().collect(),
         gpus: all.into_values().collect(),
         partitions: partitions.into_values().collect(),
     }
@@ -889,13 +937,20 @@ mod tests {
             // A task of an array without -o: 23.11 names slurm-26.out, which does not exist.
             "24~0~26~0~FAILED~main~1~0~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~1797000100~1797000128~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~/work/%A_%a.err~arr~",
             "9~N/A~9~0~RUNNING~gpu~1~0~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~1797000100~1797000700~0:0~acct~None~/work~/work/%N.out~/work/%N.out~x~",
+            // 26.05 names what is relative as it was given.
+            "31~N/A~31~0~COMPLETED~cpu~1~0~2~cpu=2~N/A~N/A~N/A~0:01~2:00~1797000000~1797000100~1797000101~0:0~acct~None~/work~slurm-%j.out~logs/%x.err~y~",
             "4~N/A~4~RUNNING~gpu~1~1~cpu=1~N/A~N/A~N/A~0:28~10:00~1797000000~N/A~N/A~0:0~acct~None~/work~/w~two",
             "lines~of one name~",
         ]);
         assert_eq!(odd, 2);
-        let [wait, group, task, silent] = &jobs[..] else {
+        let [wait, group, task, silent, short] = &jobs[..] else {
             panic!("{jobs:?}")
         };
+        let files = [&short.output, &short.errors].map(|f| f.as_deref());
+        assert_eq!(
+            files,
+            [Some("/work/slurm-31.out"), Some("/work/logs/y.err")]
+        );
         assert_eq!(
             (wait.gpus, wait.limit, wait.tasks()),
             (Some(2), Some(93_600), 1)
@@ -937,13 +992,13 @@ mod tests {
         let no = |id: &str, jobs: &[&Job]| beyond(&limits, id, jobs).unwrap();
         assert!(no("18", &[wait, group]).contains("5 jobs at once"));
         assert!(no("24", &[group]).contains("partition main"));
-        assert!(no("9", &[silent]).contains("does not say how many GPUs"));
+        assert!(no("9", &[silent]).contains("does not say how many GPUs job 9 gets"));
         assert!(no("7", &[wait]).contains("does not show it"));
         assert_eq!(seconds("18446744073709551615-00:00:00"), None);
         assert_eq!(seconds("01:99:00"), None);
         let mut overflow = wait.clone();
         overflow.gpus = Some(u64::MAX);
-        assert!(no("18", &[wait, &overflow]).contains("GPUs"));
+        assert!(no("18", &[wait, &overflow]).contains("too many GPUs to count"));
     }
 
     /// As 21.08 and 24.11 gave them, for jobs that no limit of one part alone would stop.
@@ -1101,14 +1156,14 @@ mod tests {
         // As 23.11 prints `sinfo -N`: a node drained, one without GPUs, a partition of
         // two kinds and one that is down.
         let rows = [
-            "gpu*~up~mixed~2/6/0/8~64000~1000~gpu:a100:4(S:0-1)~gpu:a100:1(IDX:0)~1-00:00:00~",
-            "gpu*~up~idle~0/8/0/8~32000~0~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
-            "wake~up~idle^~0/8/0/8~64000~0~gpu:a100:4~gpu:a100:0(IDX:N/A)~1-00:00:00~",
-            "gpu*~up~drained~0/0/8/8~64000~0~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
-            "gpu*~up~idle~0/8/0/8~64000~0~gpu:v100:2~gpu:v100:0(IDX:N/A)~1-00:00:00~",
-            "cpu~up~idle~N/A~N/A~N/A~(null)~gpu:0~7-00:00:00~",
-            "off~down~idle~0/8/0/8~64000~0~gpu:a100:4~gpu:a100:0(IDX:N/A)~1-00:00:00~",
-            "both~up~idle~0/8/0/8~64000~0~gpu:a:2,gpu:b:4~gpu:a:0,gpu:b:0~1-00:00:00~",
+            "gpu*~up~mixed~2/6/0/8~64000~1000~gpu:a100:4(S:0-1)~gpu:a100:1(IDX:0)~1-00:00:00~n1~",
+            "gpu*~up~idle~0/8/0/8~32000~0~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~n2~",
+            "wake~up~idle^~0/8/0/8~64000~0~gpu:a100:4~gpu:a100:0(IDX:N/A)~1-00:00:00~n3~",
+            "gpu*~up~drained~0/0/8/8~64000~0~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~n4~",
+            "gpu*~up~idle~0/8/0/8~64000~0~gpu:v100:2~gpu:v100:0(IDX:N/A)~1-00:00:00~n5~",
+            "cpu~up~idle~N/A~N/A~N/A~(null)~gpu:0~7-00:00:00~n6~",
+            "off~down~idle~0/8/0/8~64000~0~gpu:a100:4~gpu:a100:0(IDX:N/A)~1-00:00:00~n7~",
+            "both~up~idle~0/8/0/8~64000~0~gpu:a:2,gpu:b:4~gpu:a:0,gpu:b:0~1-00:00:00~n8~",
         ];
         let settings = "\u{1d}\nPartitionName=gpu AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL MaxCPUsPerNode=4 MaxMemPerNode=UNLIMITED\n\
                         PartitionName=cpu AllowGroups=ALL AllowAccounts=lab AllowQos=ALL\n\
@@ -1134,6 +1189,23 @@ mod tests {
             ]
         );
         assert_eq!(read.partitions[2].memory_mb, Some(32000));
+        let off: Vec<_> = read.off.iter().map(Off::line).collect();
+        assert_eq!(off, ["n4 is drained (gpu, 4 GPUs)"]);
+        // One that is down in two partitions, a silent one, and one held for others.
+        let at = |partition: &str, state: &str, node: &str| {
+            format!("{partition}~up~{state}~0/0/8/8~1~0~gpu:a:2~gpu:a:0~1:00~{node}~\n")
+        };
+        let ill = at("cpu*", "down*", "s4") + &at("gpu", "down*", "s4") + &at("gpu", "idle*", "s5");
+        let ill = ill + &at("gpu", "reserved", "s6") + &at("gpu", "mixed-", "s7");
+        let off = nodes(&ill.replace('~', "\u{1f}")).off;
+        let off: Vec<_> = off.iter().map(Off::line).collect();
+        assert_eq!(
+            off,
+            [
+                "s4 is down (cpu, gpu, 2 GPUs)",
+                "s5 is not responding (gpu, 2 GPUs)"
+            ]
+        );
         // Each node with its own GPUs, and nodes that are alike as one entry.
         let card = |kind: &str, total, free| {
             let kind = kind.into();
@@ -1176,8 +1248,8 @@ mod tests {
         assert_eq!(sinfo(124, ""), Err("no answer in 8 s".into()));
         // Neither an unnamed GPU with socket metadata nor a second model
         // on the same node may supply extra GPUs of the first model.
-        let mixed = "gpu~up~mixed~1/1/0/2~1~0~gpu:a:2,gpu:b:4~gpu:a:1(IDX:0),gpu:b:0~01:00:00~\n\
-                     other~up~idle~0/2/0/2~1~0~gpu:3(S:0-1)~gpu:(null):1(IDX:0)~infinite~"
+        let mixed = "gpu~up~mixed~1/1/0/2~1~0~gpu:a:2,gpu:b:4~gpu:a:1(IDX:0),gpu:b:0~01:00:00~n~\n\
+                     other~up~idle~0/2/0/2~1~0~gpu:3(S:0-1)~gpu:(null):1(IDX:0)~infinite~n~"
             .replace('~', "\u{1f}");
         let rows = nodes(&mixed).gpus;
         assert_eq!(

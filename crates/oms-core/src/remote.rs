@@ -39,8 +39,8 @@ pub use preflight::reserved;
 pub(crate) use preflight::reserves;
 pub use records::{forget, load, records};
 use records::{prune, save};
-pub(crate) use recover::recover;
-pub use recover::{Followed, followed, next};
+pub use recover::{Followed, followed, next, tells};
+pub(crate) use recover::{ending, heard, news, pass_on, recover};
 pub(crate) use transport::Contact;
 use transport::{Span, Word, ended, word};
 
@@ -216,7 +216,7 @@ pub struct Submitted {
     #[serde(default)]
     pub asked_at: Option<i64>,
     /// The user stopped it. Of a job on hold that is a wish, and from then on it is only
-    /// cancelled; of any other, Slurm took the cancel.
+    /// cancelled; of any other, Slurm took the cancel, or its answer to that was lost.
     #[serde(default)]
     pub stopping: bool,
 }
@@ -450,6 +450,19 @@ pub struct Link<'a> {
     machine: &'a Machine,
     /// Only for unattended collection. No project rule is itself a policy.
     collection: Option<(&'a str, Option<&'a config::Results>)>,
+    by: By,
+}
+
+/// For whom a job on hold is let go or cancelled.
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    /// The user asks for it now.
+    User,
+    /// A session of the user is open. It lets go of a job once, as it cannot tell a later hold
+    /// of the user from that of OMS.
+    Session,
+    /// Nobody is there: that also cancels nothing.
+    Timer,
 }
 
 /// A number nobody else has: it is in names that must not meet.
@@ -693,14 +706,18 @@ pub async fn start(
         on(Event::Note(format!(
             "request already recorded as {id}; use oms attach {id} for output"
         )));
-        if prior.live() && prior.slurm.is_some() {
+        let held = recover::show(store, &id);
+        let done = if prior.live() && prior.slurm.is_some() {
             // A lost submission response is resolved from the original
             // run's files. The original hold and limits still apply.
-            settle(&link, &mut prior, SOON, _turn.take(), Some(asked.cwd), on).await?;
+            settle(&link, &mut prior, SOON, _turn.take(), Some(asked.cwd), on).await
         } else if prior.slurm.is_some() && matches!(prior.progress, Progress::Ended(_)) {
-            accounting::predecessor(&link, &mut prior).await?;
-        }
-        return Ok(*prior);
+            accounting::predecessor(&link, &mut prior).await
+        } else {
+            Ok(())
+        };
+        recover::shown(held.as_ref(), store, &prior, done.is_err());
+        return done.map(|()| *prior);
     }
     // Only what is new: earlier runs were looked at above.
     machines::required(store, asked.machine, machine).await?;
@@ -866,7 +883,12 @@ pub async fn start(
     ];
     // First the mark: a power loss between the two would leave a run that nobody follows.
     let link = Link::new(store, asked.machine, machine);
-    recover::grant(&link, cfg, &record, on);
+    recover::grant(&link, cfg, &record, Some(asked.cwd), on);
+    // The check of a goal is read by the goal.
+    let held = match record.launcher {
+        None => recover::tell(store, &record.id, on),
+        Some(_) => None,
+    };
     records::save_with_request(store, &record, request_root)?;
     drop(claim);
     prune(store);
@@ -882,13 +904,17 @@ pub async fn start(
     )
     .await;
     save(store, &record)?;
-    done?;
-    if let Some(limits) = machine.submit.as_ref().filter(|_| asked.submit) {
-        vet(&link, &mut record, limits, Some(asked.cwd)).await?;
-    } else {
-        finish(&link, cfg, &record, true, true, on).await;
-    }
-    Ok(record)
+    let limits = machine.submit.as_ref().filter(|_| asked.submit);
+    let done = match (done, limits) {
+        (Ok(()), Some(limits)) => vet(&link, &mut record, limits, Some(asked.cwd)).await,
+        (Ok(()), None) => {
+            finish(&link, cfg, &record, true, true, on).await;
+            Ok(())
+        }
+        (failed, _) => failed,
+    };
+    recover::shown(held.as_ref(), store, &record, done.is_err());
+    done.map(|()| record)
 }
 
 /// Its named results come first, and only then its output counts as read: until both
@@ -904,7 +930,7 @@ async fn finish(
 ) {
     if !matches!(collect(link, record, sure, on).await, Ok(true)) {
         // Where it was followed to its end is where the rest is.
-        recover::grant(link, cfg, record, on);
+        recover::grant(link, cfg, record, None, on);
     } else if shown && sure {
         seen(link.store, record);
     }
@@ -938,7 +964,8 @@ struct Here<'a> {
 
 /// One machine's turn: at most one look for these runs, then what those that have ended owe,
 /// one after the other. Without `here` they are of any project and nobody is there: then
-/// nothing is released, cancelled or ended. Says in how many seconds it is worth asking again.
+/// nothing is cancelled or ended, and only what OMS left on hold is let go. Says in how many
+/// seconds it is worth asking again.
 async fn tend(
     store: &Store,
     cfg: &Config,
@@ -948,7 +975,10 @@ async fn tend(
     here: Option<Here<'_>>,
     age: i64,
 ) -> Option<i64> {
-    let link = Link::new(store, name, cfg.machines.get(name)?);
+    let link = Link {
+        by: here.as_ref().map_or(By::Timer, |_| By::Session),
+        ..Link::new(store, name, cfg.machines.get(name)?)
+    };
     let mut next = None;
     if !live && let rest @ 1.. = resting(&link) {
         return Some(rest);
@@ -963,6 +993,10 @@ async fn tend(
         next = Some(pause.unwrap_or(PACE));
         if reading.is_none_or(|r| r.error.is_some()) {
             return next;
+        }
+        // Only now, as its check may be slow: what the others came to is known by then.
+        if link.by == By::Timer {
+            accounting::let_go(&link, ids).await;
         }
     }
     // Refresh just the affected records after a look or requeue.
@@ -1170,6 +1204,14 @@ async fn outlast(
             let reason = slurm.rows.iter().find_map(|r| r.reason.clone());
             let reason = reason.map_or(String::new(), |r| format!(" ({r})"));
             on(Event::Note(format!("{}{reason}", slurm.state)));
+            let yours = |r: &Job| r.reason.as_deref() == Some("JobHeldUser");
+            if !slurm.held && slurm.rows.iter().any(yours) {
+                let (job, name) = (slurm.job.unwrap_or_default(), link.name);
+                on(Event::Note(format!(
+                    "it was let go before, so you hold it, or Slurm since a restart: \
+                     `scontrol release {job}` on {name} lets it go"
+                )));
+            }
             told = slurm.state;
         }
         if !record.live() {
@@ -1290,29 +1332,37 @@ pub async fn attach(
     let link = Link::new(store, &name, machine);
     machines::same_device(store, &name, machine).await?;
     link.held(&record)?;
+    let held = recover::show(store, id);
     if record.live() {
-        recover::grant(&link, cfg, &record, on);
+        recover::grant(&link, cfg, &record, None, on);
     }
     let Some(slurm) = &record.slurm else {
         let done = follow(&link, &mut record, None, PATIENCE, on).await;
         // One read again is no newer for it.
         record.seen_at = ended.unwrap_or(record.seen_at);
         save(store, &record)?;
-        done?;
-        finish(&link, cfg, &record, true, true, on).await;
-        return Ok(record);
+        if done.is_ok() {
+            finish(&link, cfg, &record, true, true, on).await;
+        }
+        recover::shown(held.as_ref(), store, &record, done.is_err());
+        return done.map(|()| record);
     };
     if slurm.job.is_none() || (record.live() && slurm.held) {
-        settle(&link, &mut record, PATIENCE, None, None, on).await?;
+        let done = settle(&link, &mut record, PATIENCE, None, None, on).await;
+        if done.is_err() {
+            recover::shown(held.as_ref(), store, &record, true);
+        }
+        done?;
     }
     let sure = again(&link, &mut record, on).await?;
     if record.live() {
         // Also one that had ended and that Slurm runs again.
-        recover::grant(&link, cfg, &record, on);
+        recover::grant(&link, cfg, &record, None, on);
     }
     on(Event::About(&record));
     let shown = outlast(&link, &mut record, every.into(), on).await?;
     finish(&link, cfg, &record, shown, sure, on).await;
+    recover::shown(held.as_ref(), store, &record, false);
     Ok(record)
 }
 
@@ -1368,7 +1418,11 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     if let Some(job) = record.slurm.as_ref().and_then(|s| s.job.clone()) {
         mine(&link, &record, &job).await?;
         let (contact, heard) = order(&link, &record, "scancel").await?;
-        ended(id, contact, heard)?;
+        let sent = match ended(id, contact, heard) {
+            Err(e) if e.kind != FailureKind::Interrupted => return Err(e),
+            // Its answer may be lost: an end after that is still no surprise to the user.
+            sent => sent,
+        };
         // Slurm can take its time to show it, and whoever reads the record is to know.
         let kept = load(store, id).and_then(|mut record| {
             if let Some(slurm) = &mut record.slurm {
@@ -1376,6 +1430,7 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
             }
             save(store, &record)
         });
+        sent?;
         kept.map_err(|e| unkept("Slurm took the cancel", &e))?;
         // Said as Slurm shows it after the cancel, not as it was before.
         let seen = look(&link, true, 0).await;
@@ -1476,6 +1531,7 @@ async fn follow(
         }
         let (mut last, mut met, mut span, mut checked) = (None, None, None, false);
         let events = Mutex::new(&mut *on);
+        let began = start;
         let contact = link
             .contact(
                 &vars,
@@ -1525,12 +1581,15 @@ async fn follow(
             known = true;
             (start, quiet, tries, pause) = (false, None, 0, Duration::from_secs(2));
         }
-        record.seen_at = crate::now();
+        let answered = matches!(contact, Contact::Said);
+        // No answer is no news. Of a start it is when it was tried: the end of one refused.
+        if answered || began || at != from.to_string() {
+            record.seen_at = crate::now();
+        }
         if let Some(span) = span {
             record.ran(span);
         }
         let no = |why: String| Err(Failure::new(FailureKind::CommandFailed, why));
-        let answered = matches!(contact, Contact::Said);
         let why = match (contact, last) {
             (Contact::Said, Some(Word::Need(repo))) => {
                 let code = first.and_then(|f| f.code).filter(|_| start && !sent);
