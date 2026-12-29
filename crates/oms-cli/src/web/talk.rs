@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
@@ -112,6 +112,8 @@ struct Greeting {
     name: Option<String>,
     cwd: String,
     pane: Option<String>,
+    /// Grows with all that a page could show.
+    rev: u64,
     state: State,
     why: Option<String>,
     asks: Option<Asks>,
@@ -322,6 +324,14 @@ pub fn plain(id: &str) -> bool {
     (1..=ID).contains(&id.len()) && id.bytes().all(sign)
 }
 
+/// What there is to read of a conversation, by whose word.
+#[derive(PartialEq)]
+pub struct Seen {
+    open: Vec<(String, u64)>,
+    /// No Pi says that it has it, and one says nothing.
+    silent: bool,
+}
+
 /// A process that was asked who it is.
 enum Met {
     /// The connection is kept only where somebody has something to ask on it.
@@ -434,6 +444,30 @@ impl Talk {
                 None => return Ok(met.into_values().collect()),
             }
         }
+    }
+
+    /// When a socket was last made or removed.
+    pub fn changed_at(&self) -> Option<(i64, i64)> {
+        let meta = fs::metadata(&self.dir).ok()?;
+        Some((meta.mtime(), meta.mtime_nsec()))
+    }
+
+    /// The state of these conversations, all asked for at once.
+    pub async fn seen(
+        &self,
+        ids: impl Iterator<Item = &String>,
+    ) -> Result<HashMap<String, Seen>, Refusal> {
+        let met = self.look(None).await?;
+        let of = |id: &String| {
+            let of = met.iter().filter_map(|m| match m {
+                Met::Open(said, _) if said.session == *id => Some((said.boot.clone(), said.rev)),
+                _ => None,
+            });
+            let open: Vec<_> = of.collect();
+            let silent = open.is_empty() && met.iter().any(|m| matches!(m, Met::Silent(_)));
+            (id.clone(), Seen { open, silent })
+        };
+        Ok(ids.map(of).collect())
     }
 
     /// The Pi processes that have this conversation open now, at least one.

@@ -136,6 +136,9 @@ Every login sees the conversations, also one that only reads. Keys that OMS reco
 out. One of no known form, as that of your own gateway, it knows only if its variable
 ([`key_env`](providers.md#several-accounts)) is set where you start `oms web`, which then names those that are not.
 
+An open conversation is followed: new words appear after 1 to 2 seconds, and a Pi is asked only
+while a page follows one.
+
 There is no terminal in the browser, and what Pi asks in a dialog is answered in its terminal; the
 page shows the question.
 
@@ -232,7 +235,7 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
 ## Limits
 
 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
-and 8 agents whose output is followed at once; more get "busy". Of connections without a login
+and 8 agents or conversations that are followed at once; more get "busy". Of connections without a login
 the oldest ends when a 13th comes, here and through Tailscale each. 4 actions are under way at
 once and 30 begin within a minute, and 4 downloads run at once, pictures included. A report is cut after 256 KiB, and
 of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and

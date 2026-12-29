@@ -527,3 +527,129 @@ fn an_answer_that_is_none_is_given_up_and_other_pages_do_not_wait() {
     );
     assert_eq!(refuses("unsupported"), old);
 }
+
+/// The next event of this kind.
+fn until(page: &mut Page, name: &str) -> Value {
+    let began = Instant::now();
+    loop {
+        // Every 15 seconds something comes in any case.
+        assert!(began.elapsed() < WAIT, "no {name}");
+        let (_, kind, data) = page.next();
+        if kind == name {
+            return data;
+        }
+    }
+}
+
+#[test]
+fn a_page_that_follows_a_conversation_hears_of_it_and_no_other_does() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    let web = Web::known(&rig);
+    let one = Pi::talks(&rig, greeting(&rig, 4242, json!({})));
+    let two = Pi::talks(&rig, greeting(&rig, 4243, json!({"session": S2})));
+    std::thread::sleep(Duration::from_millis(1500));
+    let met = |pi: &Pi| pi.met.load(SeqCst);
+    assert_eq!((met(&one), met(&two)), (0, 0), "nobody has a page");
+    let mut plain = first_page(&web, "");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((met(&one), met(&two)), (0, 0), "nobody follows one");
+
+    let mut first = Page::open(&web, &format!("?session={S1}"), None);
+    let mut second = Page::open(&web, &format!("?session={S2}"), None);
+    // It may have changed since the page was made.
+    assert_eq!(until(&mut first, "talk"), json!({"id": S1}));
+    assert_eq!(until(&mut second, "talk"), json!({"id": S2}));
+    let grow = |pi: &Pi, field: &str, to: Value| pi.said.lock().unwrap()[field] = to;
+    for (field, to) in [
+        ("rev", json!(8)),
+        ("boot", json!("beef")),
+        ("rev", json!(9)),
+    ] {
+        std::thread::sleep(Duration::from_millis(1300));
+        let began = Instant::now();
+        grow(&one, field, to);
+        let (_, name, data) = first.next();
+        assert_eq!((name.as_str(), data), ("talk", json!({"id": S1})));
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+    // Every page is told that a Pi went, and who follows it that it does not answer.
+    let was = met(&one);
+    drop(one);
+    let mut names = [first.next().1, first.next().1];
+    names.sort();
+    assert_eq!(names, ["sessions", "talk"]);
+    // Whatever was only for one of them, the others did not get.
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    for page in [&mut plain, &mut second] {
+        assert_eq!(page.next().1, "sessions");
+        assert_eq!(page.next().1, "run");
+    }
+    // It is open again.
+    let one = Pi::talks(&rig, greeting(&rig, 4242, json!({})));
+    assert_eq!(until(&mut first, "talk"), json!({"id": S1}));
+    assert!(was > 3, "{was}");
+
+    drop((first, second, plain));
+    std::thread::sleep(Duration::from_millis(2500));
+    let before = (met(&one), met(&two));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((met(&one), met(&two)), before, "nobody is there any more");
+}
+
+#[test]
+fn a_pi_that_does_not_answer_holds_up_no_other_news() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    let hold = |io: &mut UnixStream| io.read(&mut [0]).map(drop);
+    let _silent = [1, 2, 3].map(|pid| Pi::raw(&rig, pid, hold));
+    let pi = Pi::talks(&rig, greeting(&rig, 4242, json!({})));
+    let web = Web::known(&rig);
+    let mut page = Page::open(&web, &format!("?session={S1}"), None);
+    until(&mut page, "talk");
+    let mut run = at_work(&rig, "r1");
+    save(&store, &run);
+    until(&mut page, "run");
+    for n in 1..6 {
+        run.seq += 1;
+        let began = Instant::now();
+        save(&store, &run);
+        pi.said.lock().unwrap()["rev"] = json!(100 + n);
+        let mut names = [page.next().1, page.next().1];
+        names.sort();
+        assert_eq!(names, ["run", "talk"]);
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    // Runs and conversations share the places.
+    for n in 0..7 {
+        save(&store, &at_work(&rig, &format!("q{n}")));
+    }
+    let _seven: Vec<_> = (0..7)
+        .map(|n| Page::open(&web, &format!("?run=q{n}"), None))
+        .collect();
+    let got = web.get(&format!("/api/v1/stream?session={S2}")).refused();
+    let full = "8 runs and conversations are followed already";
+    assert_eq!(got, (503, "busy".into(), full.into()));
+    assert_eq!(web.get("/api/v1/stream?run=r1").status, 503);
+    let _same = Page::open(&web, &format!("?session={S1}"), None);
+    for wrong in [
+        format!("run=r1&session={S1}"),
+        "session=".into(),
+        "session=a%20b".into(),
+    ] {
+        assert_eq!(
+            web.get(&format!("/api/v1/stream?{wrong}")).status,
+            400,
+            "{wrong}"
+        );
+    }
+}

@@ -1,6 +1,6 @@
-//! Which runs changed, for the pages that are open. One task looks for all of them, and
-//! only while there is one. An event says what to read again and never what it is.
-use super::{Server, hex, http::Refusal, random};
+//! Which runs and conversations changed, for the pages that are open. One task looks for all
+//! of them, and only while there is one. An event says what to read again and never what it is.
+use super::{Server, hex, http::Refusal, random, talk::Seen};
 use hyper::body::Bytes;
 use oms_core::types::{Result, RunRecord, RunStatus};
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, mpsc},
-    time::{Instant, Interval, interval_at, sleep},
+    time::{Instant, Interval, interval_at, sleep, timeout},
 };
 
 const EVERY: Duration = Duration::from_secs(1);
@@ -33,20 +33,29 @@ const BEAT: Duration = Duration::from_secs(15);
 const RING: usize = 512;
 /// Events that a page may be behind before its stream is closed; it then comes back.
 const BEHIND: usize = 128;
-/// Live runs whose output is looked at.
+/// Live runs whose output is looked at, and conversations, together.
 const WATCHED: usize = 8;
+/// The Pi processes are given up for this round: the runs do not wait longer for them.
+const TALK: Duration = Duration::from_secs(2);
+
+/// What a page looks at more closely.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum Subject {
+    Run(String),
+    Session(String),
+}
 
 struct Event {
     number: u64,
-    /// Only for those who watch this run.
-    output_of: Option<String>,
+    /// Only for those who watch this.
+    only: Option<Subject>,
     text: Bytes,
 }
 
 struct Reader {
     to: mpsc::Sender<Bytes>,
-    run: Option<String>,
-    /// It has heard of its run once.
+    subject: Option<Subject>,
+    /// It has heard of that once.
     met: bool,
     /// Its run has ended, and it was told.
     over: bool,
@@ -120,17 +129,17 @@ impl Tail {
     pub fn follow(
         &self,
         last: Option<&str>,
-        run: Option<String>,
+        subject: Option<Subject>,
         allowed: impl Fn() -> bool + Send + 'static,
         place: OwnedSemaphorePermit,
     ) -> std::result::Result<Stream, Refusal> {
         let mut hub = self.hub();
         hub.leave();
-        if let Some(run) = &run {
+        if let Some(subject) = &subject {
             let mut watched = hub.watched();
-            watched.insert(run);
+            watched.insert(subject);
             if watched.len() > WATCHED {
-                let text = format!("the output of {WATCHED} runs is watched already");
+                let text = format!("{WATCHED} runs and conversations are followed already");
                 return Err(Refusal::busy(&text));
             }
         }
@@ -143,14 +152,14 @@ impl Tail {
                     .strip_prefix(&self.boot)
                     .and_then(|n| n.strip_prefix('.'));
                 let number = number.and_then(|n| n.parse().ok());
-                let missed = number.and_then(|n: u64| hub.since(n, run.as_deref()));
+                let missed = number.and_then(|n: u64| hub.since(n, subject.as_ref()));
                 missed.unwrap_or_else(|| vec![self.event(newest, "reset", &json!({}))])
             }
         };
         let (to, more) = mpsc::channel(BEHIND);
         hub.readers.push(Reader {
             to,
-            run,
+            subject,
             met: false,
             over: false,
         });
@@ -167,6 +176,7 @@ impl Tail {
     /// Looks as long as there is a reader, and waits for one without a timer.
     pub async fn work(&self, server: Arc<Server>) {
         let mut index = Index::default();
+        let mut seen = HashMap::new();
         let mut swept: Option<Instant> = None;
         loop {
             while self.idle() {
@@ -177,11 +187,11 @@ impl Tail {
             if sweep {
                 swept = Some(Instant::now());
             }
-            let watched = self.hub().meet();
-            let server = server.clone();
+            let (runs, sessions) = self.hub().meet();
+            let its = server.clone();
             let looked = tokio::task::spawn_blocking(move || {
                 let mut index = index;
-                let news = index.look(&server, sweep, &watched);
+                let news = index.look(&its, sweep, &runs);
                 (index, news)
             });
             let Ok((kept, news)) = looked.await else {
@@ -192,7 +202,13 @@ impl Tail {
             };
             index = kept;
             self.publish(news);
-            sleep(EVERY).await;
+            // Last, so that no Pi holds up what the runs have to tell.
+            let talks = async {
+                if let Ok(news) = timeout(TALK, heard(&server, &sessions, &mut seen)).await {
+                    self.send(news);
+                }
+            };
+            tokio::join!(talks, sleep(EVERY));
         }
     }
 
@@ -224,20 +240,20 @@ impl Tail {
             let text = self.event(number, name, &data);
             hub.next += 1;
             let ended = matches!(&new, News::Run { live: false, .. });
-            let id = new.of();
-            let output = name == "output";
+            let aside = matches!(&new, News::Output { .. } | News::Talk { .. });
+            let of = new.of();
             hub.readers.retain_mut(|r| {
-                let mine = id.is_some() && r.run == id;
+                let mine = of.is_some() && r.subject == of;
                 r.over |= mine && ended;
                 // One that is full is closed, and comes back with what it saw last.
-                (output && !mine) || r.to.try_send(text.clone()).is_ok()
+                (aside && !mine) || r.to.try_send(text.clone()).is_ok()
             });
             if hub.ring.len() == RING {
                 hub.ring.pop_front();
             }
             hub.ring.push_back(Event {
                 number,
-                output_of: id.filter(|_| output),
+                only: of.filter(|_| aside),
                 text,
             });
         }
@@ -249,31 +265,37 @@ impl Hub {
         self.readers.retain(|r| !r.to.is_closed());
     }
 
-    fn watched(&self) -> HashSet<&String> {
+    fn watched(&self) -> HashSet<&Subject> {
         let open = self.readers.iter().filter(|r| !r.over);
-        open.filter_map(|r| r.run.as_ref()).collect()
+        open.filter_map(|r| r.subject.as_ref()).collect()
     }
 
-    /// The runs to look at, and whether somebody has just begun to watch each.
-    fn meet(&mut self) -> HashMap<String, bool> {
-        let mut all = HashMap::new();
+    /// The runs and the conversations to look at, and whether somebody has just begun to
+    /// watch each.
+    fn meet(&mut self) -> (HashMap<String, bool>, HashMap<String, bool>) {
+        let (mut runs, mut sessions) = (HashMap::new(), HashMap::new());
         for reader in self.readers.iter_mut().filter(|r| !r.over) {
-            if let Some(run) = &reader.run {
-                *all.entry(run.clone()).or_default() |= !reader.met;
+            let known = match &reader.subject {
+                Some(Subject::Run(id)) => Some(runs.entry(id.clone())),
+                Some(Subject::Session(id)) => Some(sessions.entry(id.clone())),
+                None => None,
+            };
+            if let Some(known) = known {
+                *known.or_default() |= !reader.met;
             }
             reader.met = true;
         }
-        all
+        (runs, sessions)
     }
 
     /// What came after `number`; none if that is not known any more.
-    fn since(&self, number: u64, run: Option<&str>) -> Option<Vec<Bytes>> {
+    fn since(&self, number: u64, subject: Option<&Subject>) -> Option<Vec<Bytes>> {
         let oldest = self.ring.front().map_or(self.next, |e| e.number);
         if number + 1 < oldest || number >= self.next {
             return None;
         }
         let later = self.ring.iter().filter(|e| e.number > number);
-        let mine = later.filter(|e| e.output_of.is_none() || e.output_of.as_deref() == run);
+        let mine = later.filter(|e| e.only.is_none() || e.only.as_ref() == subject);
         Some(mine.map(|e| e.text.clone()).collect())
     }
 }
@@ -293,6 +315,12 @@ enum News {
     Gone {
         id: String,
     },
+    /// Pi has more to say in this conversation, or does not answer for it any more.
+    Talk {
+        id: String,
+    },
+    /// A Pi came or went.
+    Sessions,
     /// What was read before may be old.
     Reset,
 }
@@ -312,17 +340,46 @@ impl News {
             ),
             Self::Output { id, end } => ("output", json!({"id": id, "end": end})),
             Self::Gone { id } => ("gone", json!({"id": id})),
+            Self::Talk { id } => ("talk", json!({"id": id})),
+            Self::Sessions => ("sessions", json!({})),
             Self::Reset => ("reset", json!({})),
         }
     }
 
-    /// The run that it is about.
-    fn of(self) -> Option<String> {
+    /// What it is about.
+    fn of(self) -> Option<Subject> {
         match self {
-            Self::Run { id, .. } | Self::Output { id, .. } | Self::Gone { id } => Some(id),
-            Self::Reset => None,
+            Self::Run { id, .. } | Self::Output { id, .. } | Self::Gone { id } => {
+                Some(Subject::Run(id))
+            }
+            Self::Talk { id } => Some(Subject::Session(id)),
+            Self::Sessions | Self::Reset => None,
         }
     }
+}
+
+/// The watched conversations of which there is another state than the one `seen` last. Who
+/// has just begun to watch one hears of it in any case: it may have changed since the page.
+async fn heard(
+    server: &Server,
+    watched: &HashMap<String, bool>,
+    seen: &mut HashMap<String, Seen>,
+) -> Vec<News> {
+    seen.retain(|id, _| watched.get(id) == Some(&false));
+    if watched.is_empty() {
+        return Vec::new();
+    }
+    let Ok(all) = server.talk.seen(watched.keys()).await else {
+        return Vec::new();
+    };
+    let mut news = Vec::new();
+    for (id, now) in all {
+        if seen.get(&id) != Some(&now) {
+            news.push(News::Talk { id: id.clone() });
+        }
+        seen.insert(id, now);
+    }
+    news
 }
 
 /// Inode, time and size of a record, which every new version changes.
@@ -353,6 +410,8 @@ impl Known {
 #[derive(Default)]
 struct Index {
     listed: Option<(i64, i64)>,
+    /// When a socket of a Pi last came or went.
+    sockets: Option<(i64, i64)>,
     runs: HashMap<String, Known>,
     /// Of the watched runs, how far their output went.
     ends: HashMap<String, u64>,
@@ -366,6 +425,11 @@ impl Index {
             // What it finds now may have changed since pages were made.
             news.push(News::Reset);
         }
+        let sockets = server.talk.changed_at();
+        if sockets != self.sockets && !first {
+            news.push(News::Sessions);
+        }
+        self.sockets = sockets;
         let mut changed = Vec::new();
         // One that has ended still changes: its patch is applied, or judged.
         let mut times: Vec<_> = self.runs.values().map(Known::changed_at).collect();

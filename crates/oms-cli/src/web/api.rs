@@ -6,6 +6,7 @@ use super::{
     login::{Door, Known, SESSION_SECS},
     pi, project,
     snapshot::Snapshot,
+    tail::Subject,
     talk,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -113,7 +114,7 @@ pub async fn route(
     Ok(told(StatusCode::OK, body))
 }
 
-/// Events of the runs that change, until the page or its login goes.
+/// Events of the runs and conversations that change, until the page or its login goes.
 async fn stream(
     server: &Arc<Server>,
     door: Door,
@@ -122,20 +123,27 @@ async fn stream(
     headers: &HeaderMap,
     empty: bool,
 ) -> Result<Reply, Refusal> {
-    query.only(&["run"])?;
+    query.only(&["run", "session"])?;
     let place = server.streams.clone().try_acquire_owned();
     let place = place.map_err(|_| Refusal::busy("too many pages are open"))?;
-    let run = query.get("run").map(ToString::to_string);
-    if let Some(run) = &run {
-        of_run(server, run, |_, _| Ok(Value::Null)).await?;
-    }
+    let subject = match (query.get("run"), query.get("session")) {
+        (Some(_), Some(_)) => return Err(Refusal::bad("`run` or `session`, not both")),
+        (Some(run), None) => {
+            of_run(server, run, |_, _| Ok(Value::Null)).await?;
+            Some(Subject::Run(run.into()))
+        }
+        // It may be open again soon.
+        (None, Some(id)) if talk::plain(id) => Some(Subject::Session(id.into())),
+        (None, Some(_)) => return Err(Refusal::bad("`session` is no id of a conversation")),
+        (None, None) => None,
+    };
     let last = headers.get("last-event-id").and_then(|l| l.to_str().ok());
     let out = if empty {
         Out::Text(Bytes::new())
     } else {
         let to = server.clone();
         let allowed = move || to.logins.knows(&session, door, oms_core::now()).is_some();
-        Out::Events(Box::new(server.tail.follow(last, run, allowed, place)?))
+        Out::Events(Box::new(server.tail.follow(last, subject, allowed, place)?))
     };
     let mut reply = Response::new(out);
     let kind = HeaderValue::from_static("text/event-stream");
