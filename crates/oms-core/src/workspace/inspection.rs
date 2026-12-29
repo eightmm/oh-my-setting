@@ -124,7 +124,8 @@ pub async fn overview(cwd: &Path) -> Result<Overview> {
         }
     }
     if seen.changed > 0 && seen.commit.is_some() {
-        let args = ["diff", "--shortstat", "--no-ext-diff", "HEAD"];
+        // `git diff` writes the index where a file was only touched, whatever the locks.
+        let args = ["diff-index", "--shortstat", "--no-ext-diff", "HEAD"];
         let text = git(cwd, &args, &[]).await?;
         for part in text.trim().split(", ") {
             let count = part.split(' ').next().and_then(|n| n.parse().ok());
