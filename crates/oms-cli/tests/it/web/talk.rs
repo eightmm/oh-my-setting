@@ -611,7 +611,28 @@ fn a_page_that_follows_a_conversation_hears_of_it_and_no_other_does() {
     assert_eq!(until(&mut first, "talk"), json!({"id": S1}));
     assert!(was > 3, "{was}");
 
-    drop((first, second, plain));
+    // One at work is asked more often than one that waits. Who comes to it hears once of what
+    // does not change.
+    drop(first);
+    let looks = |state: &str| {
+        grow(&two, "state", json!(state));
+        std::thread::sleep(Duration::from_millis(1300));
+        let mut new = Page::open(&web, &format!("?session={S2}"), None);
+        assert_eq!(until(&mut new, "talk"), json!({"id": S2}));
+        let was = met(&two);
+        std::thread::sleep(Duration::from_secs(4));
+        let looks = met(&two) - was;
+        save(&store, &record(&rig, state, 5, RunStatus::Succeeded));
+        let names: Vec<_> =
+            std::iter::from_fn(|| Some(new.next().1).filter(|n| n != "run")).collect();
+        assert!(!names.contains(&"talk".into()), "{state}: {names:?}");
+        looks
+    };
+    let (idle, working) = (looks("idle"), looks("working"));
+    assert!((2..=6).contains(&idle), "{idle}");
+    assert!((7..=16).contains(&working), "{working}");
+
+    drop((second, plain));
     std::thread::sleep(Duration::from_millis(2500));
     let before = (met(&one), met(&two));
     std::thread::sleep(Duration::from_millis(1500));

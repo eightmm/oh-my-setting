@@ -174,9 +174,11 @@ Every login sees the conversations, also one that only reads. Keys that OMS reco
 out. One of no known form, as that of your own gateway, it knows only if its variable
 ([`key_env`](providers.md#several-accounts)) is set where you start `oms web`, which then names those that are not.
 
-An open conversation is followed: new words appear after 1 to 2 seconds. For that every open Pi is
-asked once a second which conversation it has, and only while a page follows one. The overview,
-opening a conversation and each action ask once.
+An open conversation is followed: new words appear after about a third of a second while its Pi
+works, and up to about a second after it was idle, or a little later while some Pi does not answer.
+For that every open Pi is asked which conversation it has, three times a second while a followed one
+is at work and else once, and only while a page follows one. The overview, opening a conversation
+and each action ask once.
 
 There is no terminal in the browser, and what Pi asks in a dialog is answered in its terminal; the
 page shows the question.
