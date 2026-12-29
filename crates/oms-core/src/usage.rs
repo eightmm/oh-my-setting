@@ -552,6 +552,84 @@ pub struct Summary {
     pub quota: Vec<Trend>,
 }
 
+/// A plan snapshot, separate from the historical trend. Only login IDs and
+/// window labels go to the browser, never account details, sources or errors.
+#[derive(Serialize)]
+pub struct Allowance {
+    login: String,
+    window: String,
+    last_at: i64,
+    last_used: f64,
+    resets_at: Option<i64>,
+    valid_until: i64,
+    kept: bool,
+}
+
+/// A repeated reading need not enter the ledger. Conversely, a mid-run check
+/// can reach the ledger but not the shared cache. Never splice two different
+/// snapshots: a missing window may have stopped applying to this login.
+pub fn allowances(
+    manager: &crate::runs::Manager,
+    trends: &[Trend],
+) -> (Vec<Allowance>, Vec<String>) {
+    let now = crate::now();
+    let mut plans = Vec::new();
+    let mut unreported = Vec::new();
+    for login in manager.cfg.logins() {
+        let id = &login.id;
+        let previous = trends.iter().filter(|t| t.login == *id);
+        let last = previous
+            .clone()
+            .map(|t| t.last_at)
+            .max()
+            .unwrap_or_default();
+        let start = plans.len();
+        let mut show = |name: &str, used: f64, at: i64, reset, kept: bool| {
+            if identifier(name) && used.is_finite() && used >= 0.0 && (1..=now).contains(&at) {
+                plans.push(Allowance {
+                    login: id.clone(),
+                    window: name.into(),
+                    last_at: at,
+                    last_used: used,
+                    resets_at: reset,
+                    valid_until: crate::quota::until(at, reset),
+                    kept: kept || now - at >= crate::billing::FRESH,
+                });
+            }
+        };
+        let saved = manager.saved_login(&login);
+        let status = saved.as_ref().and_then(|r| r.value.as_ref());
+        if status.is_some_and(|s| {
+            s.id != *id
+                || s.provider != login.kind.id()
+                || (s.auth == crate::provider::Auth::Required && s.checked_at >= last)
+        }) {
+            unreported.push(login.id);
+            continue;
+        }
+        if let Some(q) = status
+            .and_then(|s| s.quota.as_ref())
+            .filter(|q| q.observed_at >= last)
+        {
+            // A provider refusal or an unread cap is not a measurement of zero left.
+            if !q.windows.iter().any(|w| w.cause().is_some()) {
+                let kept = q.kept || saved.as_ref().is_some_and(|r| r.error.is_some());
+                for w in &q.windows {
+                    show(&w.id, w.used_percent, q.observed_at, w.resets_at, kept);
+                }
+            }
+        } else {
+            for t in previous.filter(|t| t.last_at == last) {
+                show(&t.window, t.last_used, t.last_at, t.resets_at, true);
+            }
+        }
+        if plans.len() == start {
+            unreported.push(login.id);
+        }
+    }
+    (plans, unreported)
+}
+
 // Keep each run in its original allocation. Draining the map into a route's
 // history then grows a vector of pointers and labels, not another arena of runs.
 type Observation = (Box<Ran>, Option<Verdict>, bool);

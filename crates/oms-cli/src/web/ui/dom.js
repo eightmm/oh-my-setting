@@ -46,6 +46,7 @@ const ICONS = {
   jobs: "M4 6h16M4 12h9M4 18h7M16 11l5 3.5-5 3.5z",
   usage: "M5 20V11M12 20V4M19 20v-6",
   more: "M5 12h.01M12 12h.01M19 12h.01",
+  mic: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",
 };
 /// A drawing of our own beside a word that says the same.
 export function icon(name) {

@@ -1318,6 +1318,42 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.match(show().textContent, /other is not reachable from here: type \/reload in it/);
 });
 
+test("the overview leads with every saved plan and a week of worker usage, even without trends", async () => {
+  const { overview } = await import(new URL("views.js", ui));
+  const { now } = await import(new URL("dom.js", ui));
+  const at = Math.floor(now());
+  const q = { login: "work", window: "weekly", last_at: at - 60, last_used: 99.75, resets_at: at + 3600 };
+  const plans = [q, { ...q, window: "5h", resets_at: at }, { ...q, login: "lab", last_used: 0, resets_at: null, valid_until: at - 1 },
+    { ...q, login: "else", last_used: 100, kept: true }];
+  const groups = [{ runs: 2, unmeasured: 1, input_tokens: 1250, output_tokens: 50, cached_tokens: 250, cache_read_input: 1250 }];
+  for (const readings of [plans, []]) {
+    forget();
+    const asked = [];
+    answer = (path) => {
+      asked.push(path);
+      if (path.startsWith("/usage")) return { plans: readings, unreported: ["other"], summary: { groups, quota: [{ ...q, login: "old" }] } };
+      return { projects: [], counts: { done: 0 }, machines: [], jobs: [], sessions: [], others: [], silent: [] };
+    };
+    const view = overview();
+    const draw = () => { begin(); const node = new Node(); node.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return node; };
+    await until("quota", () => draw().textContent.includes("Remaining quota unknown: other"));
+    const page = draw();
+    assert.equal(page.find("plan").length, readings.length);
+    assert.ok(page.textContent.indexOf("Plan limits") < page.textContent.indexOf("Projects"));
+    assert.match(page.textContent, /at least 1,250.*at least 50.*at least 250/);
+    assert.deepEqual(asked.filter((p) => p.startsWith("/usage")), ["/usage?days=7&by=provider&plans=1"]);
+    if (readings.length) {
+      const [small, reset, stale, none] = page.find("plan");
+      assert.match(small.textContent, /<1% left/);
+      for (const unknown of [reset, stale]) {
+        assert.match(unknown.textContent, /unknown/);
+        assert.ok(!unknown.querySelector("progress"));
+      }
+      assert.match(none.textContent, /0% left.*old reading/);
+    } else assert.match(page.textContent, /No plan readings.*oms status/);
+  }
+});
+
 /// The page of a run or of a project beside the sessions `open`, for a login that may act unless `read_only`.
 function beside(make, open, { run = null, post, read_only = false, patch = null, place = {} } = {}) {
   sent = [];
@@ -1468,4 +1504,214 @@ test("a running worker is told something, once, and only where it can take it", 
     assert.equal(other.draw().querySelector("textarea"), null, JSON.stringify(more));
     other.view.close();
   }
+});
+
+/// The browser's speech recognition, without a microphone or a network. The test says what is heard.
+class Recognition {
+  static made = [];
+  started = 0;
+  stopped = 0;
+  aborted = 0;
+  heard = {};
+  constructor() { Recognition.made.push(this); }
+  addEventListener(name, heard) { this.heard[name] = heard; }
+  removeEventListener(name) { delete this.heard[name]; }
+  start() { this.started++; }
+  stop() { this.stopped++; }
+  abort() { this.aborted++; }
+  emit(name, event = {}) { this[`on${name}`]?.(event); this.heard[name]?.(event); }
+  /// All results of this recognition so far, as [words, final]; `from` is the first that changed.
+  say(from, ...all) {
+    this.emit("result", { resultIndex: from, results: all.map(([transcript, isFinal]) => Object.assign([{ transcript, confidence: 1 }], { isFinal })) });
+  }
+}
+const every_node = (node, is) => [...(is(node) ? [node] : []), ...node.childNodes.flatMap((n) => every_node(n, is))];
+const mics = (node) => every_node(node, (n) => n["aria-label"] === "Voice input");
+const selects = (node) => every_node(node, (n) => n.nodeName === "select");
+/// A page is secure and has this recognition under `name`, or none with `name` null.
+function hearing(t, name = "SpeechRecognition") {
+  Recognition.made = [];
+  if (name) globalThis[name] = Recognition;
+  globalThis.isSecureContext = true;
+  t.after(() => { for (const k of ["SpeechRecognition", "webkitSpeechRecognition", "isSecureContext"]) delete globalThis[k]; });
+}
+/// A writable conversation with words in its box and the voice panel open.
+async function dictating(t, name) {
+  hearing(t, name);
+  const page = await talking();
+  t.after(page.view.close);
+  page.type("typed");
+  const [mic] = mics(page.draw());
+  assert.ok(mic, "the composer offers voice input");
+  assert.ok(mic.className.split(" ").includes("mic"));
+  mic.onclick({ preventDefault() {} });
+  const press = (word) => {
+    const found = button(page.draw(), word);
+    assert.ok(found, `the panel has ${word}`);
+    found.onclick({ preventDefault() {} });
+  };
+  const running = () => Recognition.made.filter((r) => r.started);
+  return { ...page, press, running };
+}
+const quiet = () => new Promise((r) => setTimeout(r, 20));
+
+for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
+  test(`voice input with ${name} starts only when asked, adds final words once and sends nothing`, async (t) => {
+    const { draw, field, press, running } = await dictating(t, name);
+    const panel = draw();
+    const [select] = selects(panel);
+    assert.ok(select, "a language can be chosen");
+    const options = every_node(select, (n) => n.nodeName === "option");
+    const chosen = options.find((o) => o.selected !== undefined && o.selected !== false)?.value ?? select.value ?? options[0]?.value;
+    assert.equal(chosen, "ko-KR");
+    assert.match(panel.textContent, /privacy|audio|speech (service|recognition)/i);
+    for (const word of ["Start", "Cancel"]) assert.ok(button(panel, word), word);
+    assert.equal(button(panel, "Stop"), undefined, "no stop action before Start");
+    await quiet();
+    assert.equal(running().length, 0, "opening the panel does not listen");
+
+    press("Start");
+    assert.equal(running().length, 1);
+    const [heard] = running();
+    assert.deepEqual([heard.started, heard.lang], [1, "ko-KR"]);
+    heard.emit("start");
+    heard.say(0, ["\uc548\ub155", false]);
+    assert.equal((draw(), field().value), "typed", "what may still change is not in the draft");
+    heard.say(0, ["\uc548\ub155\ud558\uc138\uc694", true]);
+    heard.say(0, ["\uc548\ub155\ud558\uc138\uc694", true]);
+    field().onkeydown({ key: "Enter", ctrlKey: true, preventDefault() {} });
+    assert.deepEqual(sent, [], "Ctrl+Enter cannot send a partial dictation");
+    heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11", false]);
+    press("Stop");
+    assert.ok(heard.stopped, "stop lets the last words come");
+    heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11\uc2b5\ub2c8\ub2e4", true]);
+    heard.emit("end");
+    await quiet();
+    draw();
+    assert.match(field().value, /^typed\s+\uc548\ub155\ud558\uc138\uc694\s+\ubc18\uac11\uc2b5\ub2c8\ub2e4$/);
+    assert.equal(draft(ID), field().value, "the words are kept like typed ones");
+    assert.equal(running().length, 1, "it does not start again by itself");
+    assert.deepEqual(sent, []);
+  });
+
+test("voice input listens in the language that was chosen", async (t) => {
+  const { draw, press, running } = await dictating(t);
+  const panel = draw();
+  const [select] = selects(panel);
+  assert.ok(every_node(select, (n) => n.nodeName === "option").some((o) => o.value === "en-US"));
+  select.value = "en-US";
+  (select.onchange ?? select.oninput)?.({ target: select });
+  // The same tree: this page does not keep a choice over a redraw as a browser does.
+  button(panel, "Start").onclick({ preventDefault() {} });
+  assert.equal(running()[0]?.lang, "en-US");
+  press("Cancel");
+});
+
+for (const [how, leave] of [["Cancel", ({ press }) => press("Cancel")], ["leaving the conversation", ({ view }) => view.close()]])
+  test(`no words come into the draft after ${how}`, async (t) => {
+    const page = await dictating(t);
+    page.press("Start");
+    const [heard] = page.running();
+    heard.emit("start");
+    heard.say(0, ["discarded", true]);
+    leave(page);
+    assert.ok(heard.aborted, "what is being heard is thrown away");
+    heard.say(0, ["too late", true]);
+    heard.emit("end");
+    await quiet();
+    page.draw();
+    assert.deepEqual([page.field().value, draft(ID), sent], ["typed", "typed", []]);
+  });
+
+test("voice input is offered only in the box of a Pi session that may be written to", async (t) => {
+  hearing(t);
+  const reader = await talking({ read_only: true });
+  await until("it is told", () => /This login only reads\./.test(reader.text()));
+  assert.deepEqual(mics(reader.draw()), []);
+  reader.view.close();
+  const worker = beside(() => runView("r1", "report", () => {}), [session()], { run: made(1, { status: "running", finished_at: null, session: ID, provider: "claude", instructions: [] }) });
+  await worker.settled();
+  assert.ok(worker.draw().querySelector("textarea"));
+  assert.deepEqual(mics(worker.draw()), []);
+  worker.view.close();
+  assert.deepEqual(Recognition.made, []);
+});
+
+test("a denied microphone is reported without the service text and a new attempt keeps the draft", async (t) => {
+  const page = await dictating(t);
+  page.press("Start");
+  const [first] = page.running();
+  const late = first.onresult;
+  first.emit("error", { error: "not-allowed", message: "private diagnostic" });
+  assert.match(page.text(), /Microphone access denied/);
+  assert.doesNotMatch(page.text(), /private diagnostic/);
+  page.press("Start");
+  late({ results: [Object.assign([{ transcript: "late" }], { isFinal: true })] });
+  const second = page.running()[1];
+  page.type("edited");
+  second.say(0, ["추가", true]);
+  second.emit("end");
+  assert.equal((page.draw(), page.field().value), "edited 추가");
+  assert.deepEqual(sent, []);
+});
+
+test("voice input respects IME composition and the message byte limit", async (t) => {
+  const page = await dictating(t);
+  page.press("Start");
+  const [heard] = page.running();
+  page.field().heard.compositionstart();
+  heard.say(0, ["추가", true]);
+  heard.emit("end");
+  page.field().heard.compositionend();
+  page.type("작성 중");
+  await until("the last IME input and dictation", () => (page.draw(), page.field().value === "작성 중 추가"));
+  const long = "a".repeat(16380);
+  page.type(long);
+  mics(page.draw())[0].onclick();
+  page.press("Start");
+  const more = page.running()[1];
+  more.say(0, ["한글", true]);
+  more.emit("end");
+  assert.match(page.text(), /exceed 16 KiB/);
+  assert.equal(page.field().value, long);
+  assert.deepEqual(sent, []);
+});
+
+test("hiding the page or restarting Pi aborts voice input and drops incoming words", async (t) => {
+  const page = await dictating(t);
+  let hidden;
+  document.addEventListener = (name, fn) => { if (name === "visibilitychange") hidden = fn; };
+  document.removeEventListener = (name, fn) => { if (hidden === fn) hidden = null; };
+  t.after(() => { delete document.addEventListener; delete document.removeEventListener; document.visibilityState = "visible"; });
+  page.press("Start");
+  const [first] = page.running();
+  first.say(0, ["discard", true]);
+  document.visibilityState = "hidden";
+  hidden();
+  assert.equal(first.aborted, 1);
+  assert.equal(hidden, null);
+  document.visibilityState = "visible";
+  mics(page.draw())[0].onclick();
+  page.press("Start");
+  const second = page.running()[1];
+  page.state.session.boot = "different";
+  await page.look();
+  assert.equal(second.aborted, 1);
+  assert.equal(hidden, null);
+  assert.equal(draft(ID), "typed");
+  assert.deepEqual(sent, []);
+});
+
+// The fallback is useful even where the browser exposes no API.
+test("a browser without speech recognition keeps the box, and nothing there can start", async (t) => {
+  hearing(t, null);
+  const { type, draw, field, view } = await talking();
+  t.after(view.close);
+  type("typed");
+  const [mic] = mics(draw());
+  mic.onclick();
+  assert.match(draw().textContent, /not available.*keyboard/i);
+  assert.equal(button(draw(), "Start"), undefined);
+  await quiet();
+  assert.deepEqual([(draw(), field().value), sent], ["typed", []]);
 });

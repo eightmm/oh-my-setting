@@ -1276,6 +1276,63 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
 }
 
 #[test]
+fn the_home_page_reads_saved_limits_without_calling_a_provider() {
+    let rig = Rig::new();
+    rig.config("[accounts.work]\nprovider = \"claude\"\n");
+    rig.json(&["status", "--json"]);
+    let web = Web::known(&rig);
+    let path = "/usage?days=7&by=provider&plans=1";
+    let file = rig.home.join(STATE).join("usage/quota.jsonl");
+    fs::remove_file(&file).unwrap();
+    rig.put("calls", "");
+    let snapshot = web.read(path);
+    assert_eq!(snapshot["summary"]["quota"], json!([]));
+    let plans = snapshot["plans"].as_array().unwrap();
+    for (login, name, used) in [
+        ("codex", "weekly", 10.0),
+        ("work", "weekly", 20.0),
+        ("agy", "gemini-weekly", 50.0),
+    ] {
+        let found = plans
+            .iter()
+            .find(|q| q["login"] == login && q["window"] == name)
+            .unwrap();
+        assert_eq!(found["last_used"], used);
+        assert_eq!(found["kept"], false);
+        assert!(found.get("source").is_none() && found.get("account").is_none());
+    }
+    assert!(
+        snapshot["unreported"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("pi"))
+    );
+    assert!(!file.exists());
+    assert!(web.read("/usage").get("plans").is_none());
+    rig.age("codex", 5000);
+    let old = web.read(path);
+    assert_eq!(old["plans"][0]["kept"], true);
+    // A later mid-run reading replaces, rather than supplements, an older snapshot.
+    let newer =
+        json!({"login":"codex","window":"5h","used":91.5,"resets_at":null,"at":oms_core::now()});
+    fs::write(&file, format!("{newer}\n")).unwrap();
+    let latest = web.read(path);
+    let codex: Vec<_> = latest["plans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|q| q["login"] == "codex")
+        .collect();
+    assert_eq!(codex.len(), 1);
+    assert_eq!(codex[0]["last_used"], 91.5);
+    assert_eq!(
+        codex[0]["valid_until"],
+        newer["at"].as_i64().unwrap() + 3600
+    );
+    assert_eq!(rig.read("calls"), "");
+}
+
+#[test]
 fn machines_show_cached_tailscale_metadata_without_asking_tailscale() {
     let rig = Rig::new();
     listen_for(&rig, &["ssh", "tmux", "nvidia-smi"]);

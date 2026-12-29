@@ -23,6 +23,19 @@ oms web stop                    # agents and commands go on
 One runs at a time. It reads the settings when it starts; after a change, or an update of
 OMS, start it again. To keep it when you close the terminal, run it inside tmux.
 
+## Plan limits on Overview
+
+The first section shows the remaining percentage for each reported plan window, the reset in
+local time, and when OMS last read it. These are saved observations, not a guarantee that a
+request will run. A window that reset is unknown, not full. A reading without a reset expires
+after an hour. A login that reports no usable limits is named without a fabricated balance.
+
+Opening the page does not contact providers. `oms status` on the host asks the installed CLIs;
+the page rereads saved data within a minute. The server uses the logins configured at startup.
+Overview uses the latest saved plan or a newer recorded reading. **Usage** shows the recorded
+changes over the selected period. The seven-day totals count ended worker runs, not the whole
+Pi conversation. Cache reads are included in input, not added to it.
+
 ## Logging in
 
 The printed address holds a code. It works once, for 10 minutes, and is worth nothing after
@@ -92,6 +105,14 @@ It can
 A patch goes only where OMS knows the repository that it was made in: not into a clone at the
 same path, also after you moved the original. A project that is new to OMS takes a few
 seconds until then, and a new name or place a minute or two.
+
+**Voice input** in a writable Pi conversation is optional. Open the microphone panel, choose
+Korean or English and press **Start**. Your browser may send audio to its speech recognition
+service. Do not start if that is unsuitable for the conversation. OMS does not capture or store
+audio. Press **Stop** to finish (automatic after one minute), review the draft, then press
+**Send** yourself. **Cancel**, hiding the tab or leaving the conversation discards unfinished
+dictation. The text you keep stays in this tab like any typed draft. This needs a secure page
+(HTTPS or localhost). If the browser does not support it, try your keyboard's dictation instead.
 
 A message can bring up to 6 pictures: paste them into the box, or choose or take them with "+". The
 browser draws each anew, at most 2,000 pixels a side, so the place where a phone took it does not go

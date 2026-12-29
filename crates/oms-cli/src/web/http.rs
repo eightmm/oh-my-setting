@@ -68,6 +68,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("/run.js", JS, include_bytes!("ui/run.js")),
     ("/talk.js", JS, include_bytes!("ui/talk.js")),
     ("/views.js", JS, include_bytes!("ui/views.js")),
+    ("/voice.js", JS, include_bytes!("ui/voice.js")),
     (
         "/manifest.webmanifest",
         MANIFEST,
