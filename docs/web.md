@@ -100,7 +100,8 @@ Tailscale that [your settings](machines.md) name, and runs neither:
 
 - `tailscale serve --bg --https=443 unix:…/web/serve.sock` lets the devices of your Tailscale
   network reach the login. It takes the place of what port 443 serves now, which
-  `tailscale serve status` shows. Tailscale takes a socket only from root, so put `sudo` before both.
+  `tailscale serve status` shows. Tailscale takes a socket only from root, so put `sudo` before
+  both, also where your tailscaled runs as you.
 - `tailscale serve --https=443 off` ends it. Stopping `oms web` does not: until you run
   this, Tailscale goes on answering there with an error.
 

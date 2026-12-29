@@ -623,7 +623,8 @@ fn a_port_of_its_own_leaves_443_to_pi_mobile() {
     let off = format!("run `{client} serve --https=8443 off`");
     let other = said("--tailscale=8443", &off);
     let to = format!("{client} serve --bg --https=8443 unix:{}", socket.display());
-    for part in [&to, &off, "\n  https://desk.t.example:8443/#login="] {
+    let root = "with sudo, also where your tailscaled runs as you";
+    for part in [&to, &off, "\n  https://desk.t.example:8443/#login=", root] {
         assert!(other.contains(part), "{part}: {other}");
     }
     assert!(!other.contains("pi-mobile"), "{other}");
