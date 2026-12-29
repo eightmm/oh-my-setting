@@ -829,7 +829,7 @@ The full recap is on demand. During Pi's pre-compaction hook OMS collects
 only candidate run IDs from the branch Pi is summarizing. It discards them
 on a failed compaction, model or branch change, and checks the parent entry
 before reuse. Live status and patch decisions are read after compaction.
-Pi alone chooses when to summarize and calls the model.
+Pi alone chooses when to summarize.
 After a successful Pi compaction, a local checkpoint
 of up to 4,000 UTF-8 bytes can accompany the projected summary: goal, stop rule,
 progress, open criteria and up to three checked criteria with run IDs, workspace,
@@ -849,18 +849,19 @@ the session drops even a note still being prepared. It is a snapshot, not proof.
 Pi ends each compaction summary with the path of every file the session ever read or
 changed, carries both lists to the next compaction and sends them with every request. In a
 session of 62 compactions they had grown to 2,000 paths, some 60,000 tokens a request.
-Before Pi summarizes, OMS leaves in Pi's own two sets the 50 paths of each used last, by
-the calls of the branch, as Pi sorts the carried lists by name. No
-model is asked, Pi still writes the summary, and the calls stay in the session file.
-For a previous summary over 40,000 characters, OMS checks whether Pi has
-already imported its file lists. Only an exact trailing list matching the most
-recent Pi compaction, its recorded paths and the imported sets is left out of
-the summary update request. Pi appends the current lists itself. A different
-branch, custom compaction or ambiguous suffix keeps the earlier text. This
-never rewrites the transcript. If the text still exceeds 40,000 characters,
-OMS adds a note for the model that updates it: how short to be,
-what to merge or leave out (finished work, superseded results) and what to keep in full (goals,
-constraints, open work, blockers, decisions, next steps).
+Before each summary OMS leaves in Pi's own two sets the 50 paths of each used last, by
+the calls of the branch, as Pi sorts the carried lists by name. The calls stay in the
+session file.
+Pi then has the model write the whole summary again. For any but the first, OMS asks for edits
+of its numbered lines instead (`compact.ts`), which takes a minute or two and not ten. It is
+one request to the model Pi would ask, with the same login and thinking; a main that OMS refuses
+is not asked. The edits are put in by OMS: lines that none names stay word for word, a deletion
+in the goal or in the user's constraints is not carried out, and new text is asked to stay
+under 8,000 characters. Over 40,000 characters the model is told how much to delete. The file
+lists are taken out before and written again after. They count as lists only if they match
+those of the last entry exactly; else they stay in the text. If the request fails, takes over
+five minutes or gives edits that do not fit the lines, OMS says why and Pi writes the summary
+itself; what the failed request used is not in the usage record. The transcript is never changed.
 
 `about: "context"` splits what Pi sends: Pi's prompt, the project's instructions (`AGENTS.md`
 and the like) and the skills, as the sections of Pi's system message; the tool schemas; then

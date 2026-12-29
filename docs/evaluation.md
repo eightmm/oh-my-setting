@@ -1238,10 +1238,11 @@ input in all, most of it cached. Between two runs of one task the input differed
 
 Pi asks for an earlier compaction summary to be preserved in full, so it only grew: in two
 long sessions to 94,249 and 236,627 characters, which every request carries. The median
-compaction took 50 s under 40,000 characters and over 7 minutes above. OMS now adds limits
-to a summary over 40,000. On copies of these two sessions the next compaction wrote 62,604
-and 79,043 characters, in 449 and 379 s; the model does not reach the limit at once. Every
-name in the constraints and key decisions was kept; what went was mostly finished work.
+compaction took 50 s under 40,000 characters and over 7 minutes above. OMS then told
+the model a limit of 40,000 characters, which it did not keep: on copies of these sessions it
+wrote 62,604 and 79,043 characters in 449 and 379 s, and in later real use every one of 98
+updates came out above the limit. That note is gone; see
+[the short update](#a-summary-is-updated-by-edits-2026-12-29).
 
 A background command waited for five walks over the files; now it waits for three. Medians of
 24 starts each, old and new in turn: in a repository of 973 files it began after 93 ms, not 120,
@@ -4145,6 +4146,30 @@ each two ran together and the third waited, and began 1.3 s after they had ended
 products equal the CPU's. 60,000 MB was refused with vLLM's PID. After `SIGKILL` of a holder
 the next command had the memory in 0.2 s. vLLM's memory did not change; its speed was not
 measured. One computer: no GPU machine over SSH was tried.
+
+### A summary is updated by edits (2026-12-29)
+
+At a compaction Pi has the model write the whole summary again and preserve all of the last
+one. In 119 compactions of real sessions over five days that took a median of 494 s and up to
+12 minutes at the 90th percentile, at a steady 49 output tokens a second: the time is the
+length of the text. OMS now asks the same model, with the same login and thinking, for edits
+of numbered lines, and puts them in itself.
+
+Three points of one long session were cut again on copies, with the real Pi 1.12.0 and the
+whole extension. "Pi" is what Pi had written there at the time.
+[Numbers](evidence/summary-edits.jsonl):
+
+| Point | Pi: output tokens | about, at 49/s | Pi: characters | Edits: output tokens | measured | Edits: characters | List price |
+|---|---|---|---|---|---|---|---|
+| 6th | 24,942 | 509 s | 65,734 | 3,734 | 87 s | 40,364 | 2.38 → 1.52 USD |
+| 36th | 35,120 | 717 s | 95,359 | 3,346 | 78 s | 39,908 | 2.74 → 1.45 USD |
+| 51st | 29,719 | 607 s | 80,970 | 4,183 | 99 s | 33,779 | 2.35 → 1.34 USD |
+
+Every line of the goal and of the user's constraints was the same afterwards, in all three.
+What went was finished work, older results and details of the code that the files hold. The
+times include the start and end of Pi. This is one session and one model with three samples;
+whether later work goes as well from the shorter summary was not measured. Without a bound on
+the new text the model wrote whole sections again and took 251 and 260 s.
 
 ## Not measured
 

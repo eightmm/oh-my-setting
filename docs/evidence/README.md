@@ -659,6 +659,11 @@ in temporary projects. Four warmups then 40 samples per condition. Git and RPC
 arrays list distinct counts per invocation. Times are in milliseconds. The
 active goal and stop rule were checked on every projection; no model ran.
 
+[Summary edits](summary-edits.jsonl): one private session copied up to the entry before its
+6th, 36th and 51st compaction, with a new session id, then `/compact` over `pi --mode rpc` with
+only the OMS extension and an empty state folder. `pi` is the entry that the session already
+had there. `wall_s` is the whole command. No session text is kept here.
+
 [Checkpoint replay](checkpoint-replay.jsonl) contains counts and hook timings,
 not session text. [Incident follow-up](incident-followup.jsonl) records v07/v08
 on the three arms, with local identifiers removed. The two series use different
