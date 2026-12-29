@@ -149,6 +149,8 @@ pub(super) fn save_with_request(
             }
             Err(e) => return Err(std::io::Error::from(e).into()),
         }
+        // The name too, before anything begins there under it.
+        let _ = std::fs::File::open(store.dir("")).and_then(|d| d.sync_all());
     }
     if let Some((root, times, allocations)) = usage {
         crate::usage::request::remote(store, root, &run.id, times, allocations);

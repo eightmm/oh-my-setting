@@ -1850,6 +1850,187 @@ pub(crate) fn set(rig: &Rig, job: &str, line: usize, word: &str) {
     fs::write(file, lines.join("\n") + "\n").unwrap();
 }
 
+/// Notes each `sync` in the log of the fake Slurm, and which file of the run has nothing in it.
+const SYNC: &str = "#!/bin/sh
+[ \"$1\" != -f ] || [ ! -e ~/old ] || exit 1
+mkdir -p ~/slurm
+for name in host tree job; do
+  [ \"$1\" != -f ] || [ -s \"$2/$name\" ] || echo \"no $name\"
+done >>~/slurm/calls
+echo \"sync $*\" | sed 's|/.*/||' >>~/slurm/calls
+";
+
+#[test]
+fn what_a_run_needs_is_on_disk_before_it_begins() {
+    let rig = rig();
+    cluster(&rig);
+    tool(&rig, "sync", SYNC);
+    let calls = || rig.read("far/slurm/calls");
+    let ran = rig.cli(&["on", "lab", "--", "echo runs >> ~/slurm/calls"]);
+    assert!(ran.status.success(), "{ran:?}");
+    let one = id(&ran);
+    assert_eq!(
+        calls().lines().collect::<Vec<_>>(),
+        [&format!("sync -f {one}"), "runs"]
+    );
+    // An older `sync` takes no directory: then all is written.
+    rig.put("far/old", "");
+    rig.put("far/slurm/calls", "");
+    let ran = rig.cli(&["on", "lab", "--", "echo runs >> ~/slurm/calls"]);
+    assert!(ran.status.success(), "{ran:?}");
+    assert_eq!(calls(), "sync \nruns\n");
+    fs::remove_file(rig.home.join("far/old")).unwrap();
+
+    // Slurm may begin a job as soon as it has it, and only its number stops it.
+    rig.put("far/slurm/calls", "");
+    let words = ["--gpus=1", "--time=1:00:00", "job.sh"];
+    let sent = rig.cli(&[&["on", "lab", "--submit", "--"][..], &words].concat());
+    assert!(sent.status.success(), "{sent:?}");
+    let kept = format!("sync -f {}", id(&sent));
+    let calls = calls();
+    let mut order = calls.lines().filter_map(|l| {
+        let known = ["sbatch", "scontrol release"];
+        (l == kept)
+            .then_some("sync")
+            .or_else(|| known.into_iter().find(|k| l.starts_with(k)))
+    });
+    assert_eq!(
+        order.by_ref().collect::<Vec<_>>(),
+        ["sync", "sbatch", "sync", "scontrol release"],
+        "{calls}"
+    );
+    assert!(!calls.contains("no "), "{calls}");
+}
+
+#[test]
+fn a_run_whose_files_a_power_loss_emptied_is_lost_and_not_running() {
+    let rig = rig();
+    let words = ["on", "lab", "--request-id", "key", "--", GO];
+    let mut on = rig.command().args(words).spawn().unwrap();
+    eventually("it runs", || !rig.read("far/starts").is_empty());
+    let live = || rig.json(&["machines"])["running"][0].clone();
+    eventually("it is known", || live()["progress"]["state"] == "running");
+    let id = live()["id"].as_str().unwrap().to_string();
+    on.kill().unwrap();
+    on.wait().unwrap();
+    let record = format!(".local/state/oms/runs/{id}/run.json");
+    let mark = format!(".local/state/oms/remote/{id}.follow");
+    let saved = [&record, &mark].map(|name| (name, rig.read(name)));
+    let running = || saved.iter().for_each(|(name, text)| rig.put(name, text));
+    let there = format!(
+        "far/.oms-v2/{}/runs/{id}",
+        live()["place"].as_str().unwrap()
+    );
+    // The command itself ends; nothing may be read from what it leaves.
+    rig.put("far/go", "");
+    let file = |name: &str| rig.home.join(&there).join(name);
+    eventually("it ends", || file("exit").exists());
+    fs::remove_file(file("exit")).unwrap();
+    let host = rig.read(&format!("{there}/host"));
+    let (host, _) = host.split_once(' ').unwrap();
+    let names = ["host", "tree", "code", "pid", "job", "out"];
+    let kept = names.map(|name| rig.read(&format!("{there}/{name}")));
+    let empty = |name: &str| rig.put(&format!("{there}/{name}"), "");
+    names.iter().for_each(|name| empty(name));
+    // That computer has not started anew since: who knows whether it goes on.
+    let unsure = rig.cli(&["attach", &id, "--stop"]);
+    assert!(
+        err(&unsure).contains("is empty, as after a power loss"),
+        "{unsure:?}"
+    );
+    assert_eq!(run(&rig, &id)["status"], "running");
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    // All of it was still in memory only, one file was, or just what the command wrote.
+    for shape in ["all", "host", "pid", "no pid"] {
+        for (name, text) in names.iter().zip(&kept) {
+            rig.put(&format!("{there}/{name}"), text);
+        }
+        rig.put(&format!("{there}/host"), &format!("{host} another-boot\n"));
+        match shape {
+            "all" => names.iter().for_each(|name| empty(name)),
+            "no pid" => fs::remove_file(file("pid")).unwrap(),
+            one => empty(one),
+        }
+        let at = fs::File::options().write(true).open(file("host"));
+        at.unwrap().set_modified(old).unwrap();
+        for words in [&["attach", &id][..], &["attach", &id, "--stop"]] {
+            running();
+            let gone = rig.cli(words);
+            assert!(!gone.status.success(), "{shape}: {gone:?}");
+            assert!(
+                err(&gone).contains("left no exit code"),
+                "{shape}: {gone:?}"
+            );
+            assert_eq!(run(&rig, &id)["status"], "interrupted", "{shape}");
+        }
+        // The same request again starts nothing.
+        running();
+        let again = rig.cli(&words);
+        assert!(err(&again).contains("no confirmed outcome"), "{again:?}");
+        // Nobody is there: the timer learns it as well.
+        running();
+        pause_over(&rig);
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        assert_eq!(tick(&rig), 1, "{shape}");
+        assert_eq!(run(&rig, &id)["status"], "interrupted", "{shape}");
+    }
+    let place = &run(&rig, &id)["remote"]["directory"];
+    assert!(place.as_str().unwrap().contains("trees"));
+    assert_eq!(rig.read("far/starts"), "x\n");
+    // Nor is it the end of the project there: what the push left empty comes again.
+    let repo = file("../../repo.git");
+    for from in ["HEAD", "objects", "refs"] {
+        let found = std::process::Command::new("find")
+            .args([from, "-type", "f"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(!found.stdout.is_empty(), "{found:?}");
+        for name in out(&found).lines() {
+            fs::remove_file(repo.join(name)).unwrap();
+            fs::File::create(repo.join(name)).unwrap();
+        }
+    }
+    rig.put("repo/a.txt", "other");
+    let next = rig.cli(&["on", "lab", "--", "cat a.txt"]);
+    assert_eq!(out(&next), "other", "{next:?}");
+    assert!(rig.git(&["-C", repo.to_str().unwrap(), "config", "core.fsync"]) == "all\n");
+}
+
+#[test]
+fn whoever_follows_a_run_is_noted_before_the_run_is() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = rig();
+    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    let state = rig.home.join(".local/state/oms");
+    let mode = |mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(state.join("runs"), mode).unwrap();
+    };
+    let marks = || {
+        let all = fs::read_dir(state.join("remote")).unwrap();
+        let all = all.map(|f| f.unwrap().path());
+        all.filter(|f| f.extension().is_some_and(|e| e == "follow"))
+            .collect::<Vec<_>>()
+    };
+    // As when the power goes between the two.
+    mode(0o500);
+    let cut = rig.cli(&["on", "lab", "--", "echo x >> ~/starts"]);
+    mode(0o700);
+    assert!(!cut.status.success(), "{cut:?}");
+    assert_eq!(rig.read("far/starts"), "");
+    // A record may come yet, and after a minute none will.
+    rig.cli(&["schedule"]);
+    let [mark] = &marks()[..] else {
+        panic!("{:?}", marks());
+    };
+    let file = fs::File::options().write(true).open(mark).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(61);
+    file.set_modified(old).unwrap();
+    rig.cli(&["schedule"]);
+    assert!(marks().is_empty());
+}
+
 #[test]
 fn a_job_is_submitted_once_within_the_limits_of_the_user() {
     let rig = rig();

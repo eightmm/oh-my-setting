@@ -7,17 +7,19 @@ use super::{Event, Link, PACE, Record, accounting, fetch::retry_in, load, tend};
 use crate::{
     config::{Config, Paths},
     machines::{self, State},
-    store::{Store, plain_id, write_atomic},
+    store::{self, Store, plain_id, write_atomic},
     types::{Failure, Instruction, Result},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs::File, path::PathBuf};
+use std::{collections::BTreeMap, fs::File, path::PathBuf, time::Duration};
 
 /// Looks in a row that nobody answered, after which a machine is given up: eight days at the
 /// longest pause. Not days, which would also pass while this computer is off.
 const DEAF: u32 = 700;
 /// Seconds without news after which a run is given up that its machine answers without.
 const SILENT: i64 = 7 * 86_400;
+/// How long a mark may be without its record: a start has died then.
+const STARTS: Duration = Duration::from_secs(60);
 
 #[derive(PartialEq, Serialize, Deserialize)]
 struct Grant {
@@ -62,7 +64,10 @@ pub(super) fn grant(
             return Ok(());
         }
         let now = serde_json::to_vec(&now).map_err(|e| Failure::invalid(e.to_string()))?;
-        write_atomic(&file(link.store, &record.id), &now)
+        write_atomic(&file(link.store, &record.id), &now)?;
+        // Its name too. Not every file system can.
+        let _ = File::open(link.store.remote()).and_then(|d| d.sync_all());
+        Ok(())
     };
     if let Err(e) = write() {
         let (id, why) = (&record.id, e.message);
@@ -122,7 +127,10 @@ pub fn followed(store: &Store) -> Vec<Followed> {
             continue;
         };
         if !plain_id(id) || matches!(store.known(id), Ok(None)) {
-            revoke(store, id);
+            // A start writes its mark first and its record right after.
+            if store::age(&entry).is_none_or(|age| age > STARTS) {
+                revoke(store, id);
+            }
             continue;
         }
         // One that cannot be read now may be read later.
