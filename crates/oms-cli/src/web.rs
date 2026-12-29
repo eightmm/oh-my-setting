@@ -441,7 +441,7 @@ fn leftover(dir: &Path) -> bool {
     let record = record.and_then(|text| serde_json::from_slice::<Record>(&text).ok());
     let front = record.and_then(|r| r.front);
     if let Some(client) = &front {
-        terminate(client);
+        front::end(client);
     }
     front.is_none()
 }

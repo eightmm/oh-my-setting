@@ -1,7 +1,6 @@
 //! What Tailscale Serve passes on to the server. A mapping to its socket, which took root to set
 //! up, is only recognised. Where there is none, the user's own client serves a port of 127.0.0.1
 //! for as long as the server lives: without root, and without a setting that stays behind.
-use super::terminate;
 use oms_core::{
     config::Tailscale,
     process, scrub,
@@ -41,6 +40,14 @@ pub struct Taken {
     to: String,
     /// Open to the whole internet.
     funnel: bool,
+}
+
+/// Ends a client, with all that a script in its place started.
+pub fn end(client: &ProcessId) {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    if let Some(leader) = Pid::from_raw(client.pid).filter(|_| process::is_alive(client)) {
+        let _ = kill_process_group(leader, Signal::TERM);
+    }
 }
 
 /// What Serve passes on now; None where that cannot be read.
@@ -264,7 +271,7 @@ impl Front {
     /// Ends the client, and only then lets go of the port.
     pub async fn end(self) {
         if let Some(id) = self.client() {
-            terminate(&id);
+            end(&id);
             let gone = async {
                 while process::is_alive(&id) || self.stands().await == Some(true) {
                     sleep(Duration::from_millis(100)).await;
