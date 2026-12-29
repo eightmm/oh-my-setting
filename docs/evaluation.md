@@ -4134,8 +4134,43 @@ Not covered: what the command itself writes. A run that had ended 12 s and 32 s 
 lost, and its small result files came empty in a collection that is called complete. In a virtual
 machine the host keeps what the disk was told, so nothing here shows how a real disk with a cache
 of its own behaves, and NFS and Lustre were not tried. After a loss `sacct` can show a job as
-RUNNING for ever. The builds measured here counted it and refused new jobs; since then a job that
-only the accounting shows ends as lost after three looks.
+RUNNING for ever. The builds of this series counted it and refused new jobs; those of the next do not.
+
+#### Jobs on hold, and jobs that Slurm forgets
+
+A second series with two such virtual machines, Slurm 23.11 with accounting, one node and the
+installed timer ([records](evidence/slurm-power-loss.jsonl)), 401 submissions in all. The builds are
+`415d7197b`, `550a807b3` and `67ddb6f63`, and `58f94f73b` for some of the killed clients. No build had
+all of the cases.
+
+| Case | Result |
+| --- | --- |
+| Power loss there 1 to 5 s after `sbatch`, 54 jobs, accounting not repaired | Slurm kept 21, brought 7 back on hold and forgot 26. Of these 23 ended as lost after 166 to 435 s, and **3 as a success** that was another job's |
+| Client killed before the release, a timer runs | 12 of 12 released once, 125 to 140 s after the launch |
+| The same, no timer runs | **14 of 14 stayed on hold** until the user submitted something else |
+| Power loss here around `sbatch` | 10 of 10 that Slurm had were released once; 2 had never been sent, and were told as that |
+| Tick killed, or power loss here, between the note of a release and the release | 19 of 19 released once |
+| Power loss there at that point | 8 of 8 on hold again and left to the user, as intended |
+| Job in a partition with `Hidden=YES` | **5 of 5 called lost while they ran**. `f1441eb4b`, from before, followed the one that was tried |
+| User holds a job on top of the hold of OMS | 7 of 7 released by the timer: Slurm shows no difference |
+| User releases such a job and holds it again, no look between | **7 of 7 released by the timer** |
+| User holds a job after OMS released it, or after a look saw it free | 10 of 10 left alone |
+| Controller restarted, down for 300 s, or slow | no run wrongly lost. While each `squeue` took 25 s **no job on hold was released** |
+
+OMS submitted nothing twice and released nothing twice, and it cancelled only the 28 jobs that its
+client refused right after their `sbatch`. 13 jobs that Slurm started a second time all ended as a success.
+The extra disk sync before a release could not be measured: 682 ms with it and 687 ms without from the
+answer of `sbatch` to the release, by the medians of 7.
+
+What is in bold was fixed after these builds. **The fixes were not tried in that lab, only with the
+stand-in Slurm of the tests**: a submission starts the timer before `sbatch`; `squeue` is asked with
+`-a`; a number that Slurm gave again brings nothing to the run before; the timer leaves a job alone
+whose `AccrueTime` shows that it was free; it uses the look that it has just made, so that a slow
+`squeue` is waited for once; and looks less than a minute apart count as one towards lost. By hand,
+`AccrueTime` was set in 5 of 6 tries some seconds after a release, in two of which the job had already
+started, and in none of 3 right after one, so the timer can still release a job that its user holds. The source of Slurm 19.05, 23.11 and 25.11 has that
+field in `squeue`; it was read there and not asked of a real one. Nor was a federation tried,
+where `-a` also lists jobs that run on another cluster of it.
 
 ### A reserved GPU beside a model server
 
