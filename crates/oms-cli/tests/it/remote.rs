@@ -1949,6 +1949,9 @@ fn an_old_slurm_says_the_same_as_a_new_one() {
             .unwrap_or_else(|| panic!("{text}"));
         id.split('`').next().unwrap().to_string()
     };
+    // Its partition may be a hidden one.
+    rig.put("far/slurm/102.hidden", "");
+    rig.put("far/slurm/103.hidden", "");
     submit("--time=1:00:00");
     let seen = || {
         let facts = rig.json(&["machines", "lab", "--refresh"])["description"].take();
@@ -4372,6 +4375,8 @@ fn nobody_asks_for_a_run_under_other_settings_until_they_are_restored() {
 fn a_tick_lets_a_job_go_that_oms_left_on_hold_and_cancels_none() {
     let rig = rig();
     cluster(&rig);
+    // Its partition is hidden, which keeps nobody from finding its number.
+    rig.put("far/slurm/101.hidden", "");
     rig.put("far/slurm/fail.squeue", "no answer\n");
     let words = [
         "on",

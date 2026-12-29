@@ -605,7 +605,7 @@ oms jobs --gpus 2 --gpu-type "RTX 2080 Ti,A100"   # in order of preference
 oms jobs --cpus 16 --memory-gb 64 --data pdbbind@2020   # also your machines without Slurm
 ```
 
-These are all of your own jobs (`squeue --me`, and `sacct` for no more than the last 7 days),
+These are all of your own jobs (`squeue --me -a`, so also in hidden partitions, and `sacct` for no more than the last 7 days),
 also those that OMS did not submit, by machine and number: the same number on two clusters is two
 jobs. OMS only reads them. It never cancels, holds, releases, requeues or submits a job it did not
 submit, and never takes one over. A job of OMS shows its OMS id, but only while Slurm shows it
