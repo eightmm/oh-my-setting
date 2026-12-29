@@ -3337,9 +3337,13 @@ without claiming that tests ran. A `duration_ms ...` footer also no longer
 proves a run. `suite.unconfirmed` separates the blocking
 condition from the historical score. `testForms` counts surface cues for
 otherwise uncredited `node --test` mentions (background first, then compound,
-pipe, redirect, other), not shell interpretation or execution. No commands
-or output are stored for that diagnosis. This cannot explain past mentions
-retroactively. No wrapper, pipeline or new test command earns credit.
+pipe, redirect, other), not shell interpretation or execution. For tasks
+requiring a suite, `testMentions` reports the first eight such foreground
+calls and the number omitted, only when present. It records the form,
+reply index and elapsed start/end times, not commands, IDs or output.
+A missing or ambiguous end stays null. `exit` belongs to the **shell**,
+not the test: even `echo 'node --test' && true` can return zero. No wrapper
+or pipeline earns credit. This cannot explain past mentions retroactively.
 
 The old verdict path also repeated the complete file list. [18 offline
 trials](evidence/patch-replies.csv) compare `d00827bf819a` to `23ffa1e7e174`.

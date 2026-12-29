@@ -118,9 +118,13 @@ export class Trial {
 		requestedMs: number; kind: "test" | "forecast" | "shell"; full: boolean; digest: string | null; returnedMs?: number; id?: string; foregroundExit?: number; refused?: boolean;
 	}>();
 	otherTestMentions = 0;
-	private readonly shellMentions = new Set<string>();
 	private failedShellMs: number | null = null;
 	readonly testForms = { background: 0, pipe: 0, compound: 0, redirect: 0, other: 0 };
+	// Diagnostic only, never grading input: no command or call id in a row.
+	private readonly mentionRows: {form: "pipe" | "compound" | "redirect" | "other"; reply: number; startedMs: number; endedMs: number | null; exit: number | null}[] = [];
+	// null marks an id whose end cannot be attributed to one kept row.
+	private readonly shellMentions = new Map<string, Trial["mentionRows"][number] | null>();
+	private omittedMentions = 0;
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
 	private readonly cancellations = new Map<string, { requested: number; confirmed?: number }>();
@@ -245,11 +249,18 @@ export class Trial {
 				} else if (test || mention) {
 					// Syntax hints only: not shell parsing, a launch or a test result.
 					this.otherTestMentions++;
-					if (!background && typeof event.toolCallId === "string") this.shellMentions.add(event.toolCallId);
 					const cmd = args.command.trim();
 					const form = background ? "background" : /&&|\|\||[;\n]/.test(cmd) ? "compound" : cmd.includes("|") ? "pipe"
 						: /[<>]/.test(cmd) ? "redirect" : "other";
 					this.testForms[form]++;
+					if (form !== "background") {
+						const row: Trial["mentionRows"][number] | null = this.mentionRows.length < 8
+							? {form, reply: this.requests, startedMs: ms, endedMs: null, exit: null} : null;
+						if (row) this.mentionRows.push(row);
+						else this.omittedMentions++;
+						const id = event.toolCallId;
+						if (typeof id === "string") this.shellMentions.set(id, !id || this.shellMentions.has(id) ? null : row);
+					}
 				}
 			}
 			if (toolName === "read" && typeof args?.path === "string") {
@@ -298,7 +309,12 @@ export class Trial {
 			}
 			const check = this.testing.get(event.toolCallId);
 			this.testing.delete(event.toolCallId);
+			const row = this.shellMentions.get(event.toolCallId);
 			const mention = this.shellMentions.delete(event.toolCallId);
+			if (row && toolName === "bash" && ms >= row.startedMs) {
+				row.endedMs = ms;
+				row.exit = confirmed ? code : null;
+			}
 			// A failed shell can leave a check in doubt. Neither exit proves
 			// that the mentioned test command actually ran.
 			if ((mention || job?.kind === "shell") && confirmed && code !== 0) this.failedShellMs = ms;
@@ -409,6 +425,12 @@ export class Trial {
 		};
 	}
 	incidents() { return this.seenFailure.entries(); }
+	// Why a mention was not counted. The text matched; nothing here shows that a
+	// test ran or passed, and exit belongs to the whole shell command.
+	testMentions() {
+		return this.mentionRows.length
+			? { testMentions: { rows: this.mentionRows.map(row => ({ ...row })), omitted: this.omittedMentions } } : {};
+	}
 	// No inferred time for a useful result from a tool return alone.
 	firstEvidenceMs() {
 		return this.seenFailure.values().next().value?.ms ?? null;
@@ -735,7 +757,7 @@ export async function pilot(task: Task, arm: typeof arms[number], root: string, 
 			missingReplies: t.requests - t.reported, main, total, accounting: ledger,
 			repeatedReads: t.repeatedReads, sameReadResults: t.sameReadResults, sameReadBytes: t.sameReadBytes,
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
-			...(quality.suiteRequired ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, testForms: t.testForms, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			...(quality.suiteRequired ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, testForms: t.testForms, ...t.testMentions(), incidentLines: Object.fromEntries(t.incidents())} : {}),
 			firstIncidentMs: t.firstEvidenceMs(),
 			...(!error && quality.explanation ? { answerDigest: hash(t.answer) } : {}),
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
