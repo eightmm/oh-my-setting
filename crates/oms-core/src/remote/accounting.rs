@@ -455,7 +455,9 @@ pub(super) async fn vet(
     cwd: Option<&Path>,
     sent: bool,
 ) -> Result<()> {
-    let seen = look(link, true, 0).await?;
+    // The look of the round that is under way will do for the timer: whoever let a job go in
+    // the meantime has looked again before.
+    let seen = look(link, link.by != By::Timer, super::PACE / 6).await?;
     let Some(seen) = seen.value.filter(|_| seen.error.is_none()) else {
         let why = seen
             .error

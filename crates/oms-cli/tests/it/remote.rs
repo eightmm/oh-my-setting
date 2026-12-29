@@ -4896,34 +4896,53 @@ fn a_release_that_was_tried_is_repeated_only_for_the_user() {
 }
 
 #[test]
-fn a_slow_check_of_a_job_on_hold_keeps_no_news_of_others_back() {
+fn a_slow_slurm_keeps_back_neither_a_job_on_hold_nor_the_news_of_others() {
     let rig = rig();
     cluster(&rig);
     fs::create_dir(rig.home.join("far/real")).unwrap();
-    let real = rig.home.join("far/real/squeue");
-    fs::rename(rig.home.join("far/modules/squeue"), real).unwrap();
     // The first answers at once, each one after that not for a while.
-    tool(
-        &rig,
-        "squeue",
-        "#!/bin/sh\n[ ! -e ~/slow ] || { mv ~/slow ~/slower; exec ~/real/squeue \"$@\"; }\nn=600; while [ -e ~/slower ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done\nexec ~/real/squeue \"$@\"\n",
-    );
+    for name in ["squeue", "scontrol"] {
+        let real = rig.home.join("far/real").join(name);
+        fs::rename(rig.home.join("far/modules").join(name), real).unwrap();
+        let wait = "n=600; while [ -e $slow.er ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done";
+        let first = "[ ! -e $slow ] || { mv $slow $slow.er; exec ~/real/${0##*/} \"$@\"; }";
+        let first = if name == "squeue" { first } else { "" };
+        let text = format!(
+            "#!/bin/sh\nslow=~/slow.${{0##*/}}\n{first}\n{wait}\nexec ~/real/${{0##*/}} \"$@\"\n"
+        );
+        tool(&rig, name, &text);
+    }
     let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
     let submit =
         |name: &str| id(&rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", name]));
-    let other = submit("a.sh");
-    let (held, job, _) = on_hold(&rig, &rig.repo, &["b.sh"]);
+    let held = |id: &str| run(&rig, id)["remote"]["slurm"]["held"] == true;
+    let (first, second) = (submit("a.sh"), submit("b.sh"));
+    // The look that the tick makes for all is also the check of the job on hold.
+    let (one, job, _) = on_hold(&rig, &rig.repo, &["c.sh"]);
     set(&rig, "101", 1, "COMPLETED");
     // A look counts only when it is later than what the record last learned.
-    ended_ago(&rig, &other, 100);
-    rig.put("far/slow", "");
+    ended_ago(&rig, &first, 100);
+    rig.put("far/slow.squeue", "");
+    pause_over(&rig);
+    let before = calls("squeue");
+    tick(&rig);
+    assert!(rig.home.join("far/slow.squeue.er").exists());
+    assert_eq!(run(&rig, &first)["status"], "succeeded");
+    assert_eq!((calls("squeue") - before, held(&one)), (1, false));
+    assert_eq!(calls(&format!("release {job}")), 1);
+    fs::remove_file(rig.home.join("far/slow.squeue.er")).unwrap();
+
+    // Its release takes long: what the others came to is known by then.
+    let (two, job, _) = on_hold(&rig, &rig.repo, &["d.sh"]);
+    set(&rig, "102", 1, "COMPLETED");
+    ended_ago(&rig, &second, 100);
+    rig.put("far/slow.scontrol.er", "");
     pause_over(&rig);
     tick(&rig);
-    assert!(rig.home.join("far/slower").exists());
-    assert_eq!(run(&rig, &other)["status"], "succeeded");
-    assert_eq!(run(&rig, &held)["remote"]["slurm"]["held"], true);
-    // Its machine did answer: no pause for that, and it is tried again with the next look.
-    let (next, why) = followed(&rig, &held).unwrap();
+    assert_eq!(run(&rig, &second)["status"], "succeeded");
+    assert!(held(&two));
+    // Its machine did answer: no pause for that, and it is looked at again with the others.
+    let (next, why) = followed(&rig, &two).unwrap();
     assert_eq!(why, "its check took more than 20 s");
     assert!((1..=120).contains(&next.unwrap()), "{next:?}");
     let cache = fs::read_dir(rig.home.join(".local/state/oms/cache")).unwrap();
@@ -4935,10 +4954,14 @@ fn a_slow_check_of_a_job_on_hold_keeps_no_news_of_others_back() {
         (&look["failures"], &look["error"]),
         (&json!(0), &Value::Null)
     );
-    fs::remove_file(rig.home.join("far/slower")).unwrap();
+    // The script there went on, and the next look finds the job free.
+    fs::remove_file(rig.home.join("far/slow.scontrol.er")).unwrap();
+    let file = format!("far/slurm/{job}");
+    eventually("it is let go", || rig.read(&file).contains("Priority"));
+    ended_ago(&rig, &two, 100);
     pause_over(&rig);
     tick(&rig);
-    assert_eq!(run(&rig, &held)["remote"]["slurm"]["held"], false);
+    assert!(!held(&two));
     let release = format!("release {job}");
     assert_eq!((calls(&release), calls("scancel")), (1, 0));
 }
