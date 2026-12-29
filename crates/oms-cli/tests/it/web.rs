@@ -1703,7 +1703,8 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     edit(&rig, "sessions.json", before);
 
     let mut web = Web::with(&rig, &["--control"]);
-    let line = "Logins given for it may stop runs, judge results and apply patches.\n";
+    let line =
+        "Logins given for it may stop runs, judge results, apply patches and look at machines.\n";
     assert!(text(&rig.cli(&["web", "status"])).contains(line));
     web.cookie = old;
     assert_eq!(read_only(&web), true);
@@ -1726,7 +1727,9 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     assert_eq!(link(&mut web, &["web", "link", "--control"]), false);
     let more = text(&rig.cli(&["web", "link", "--control"]));
     assert!(
-        more.contains("This login may also stop runs, judge results and apply patches.\n"),
+        more.contains(
+            "This login may also stop runs, judge results, apply patches and look at machines.\n"
+        ),
         "{more}"
     );
     // What it was given for is worth nothing at a server that only reads.
@@ -2868,6 +2871,181 @@ fn a_cancel_that_slurm_took_is_known_also_when_nobody_waited_for_it() {
     let cancelled = cancels();
     assert_eq!(stopped(&web, &id), (200, json!({"result": "ended"})));
     assert_eq!(cancels(), cancelled);
+}
+
+/// Asks for a look at a machine and gives what it says, without the clock.
+#[cfg(target_os = "linux")]
+fn looked(web: &Web, name: &str) -> Got {
+    let path = format!("/api/v1/machines/{name}/look");
+    web.send("POST", &path, &web.ours(), "{}")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_machine_is_looked_at_only_when_somebody_says_so() {
+    let rig = remote::rig();
+    let known = rig.read(".config/oms/config.toml");
+    let more = "[machines.off]\nhost = \"off.invalid\"\nenabled = false\n\
+                [machines.over]\nhost = \"over.invalid\"\nuntil = \"2020-01-01\"\n\
+                [machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n";
+    rig.config(&known.replace(
+        "host = \"lab.invalid\"",
+        "host = \"lab.invalid\"\nscheduler = \"slurm\"\ndata = \"/data\"\nrole = \"slurm-login\"",
+    ));
+    let mut web = Web::acting(&rig);
+    // The machines are those of now, and not of when the server started.
+    let now = rig.read(".config/oms/config.toml");
+    rig.config(&format!("{now}\n{more}"));
+    let calls = || rig.read("ssh-calls").lines().count();
+    let store = store(&rig);
+    save(&store, &remote_job(&rig, "m1", 60));
+    let mut elsewhere = remote_job(&rig, "m2", 50);
+    elsewhere.remote.as_mut().unwrap().machine = "off".into();
+    save(&store, &elsewhere);
+
+    let page = |web: &Web| web.read("/machines/lab");
+    let first = page(&web);
+    assert_eq!(
+        (&first["state"], &first["facts"], &first["looked_at"]),
+        (&json!("registered"), &json!([]), &Value::Null),
+        "{first:#}"
+    );
+    assert_eq!(
+        (&first["submit"]["max_gpus"], &first["data"]),
+        (&json!(2), &json!("/data"))
+    );
+    let jobs = first["jobs"].as_array().unwrap();
+    assert_eq!((jobs.len(), &jobs[0]["id"]), (1, &json!("m1")));
+    assert_eq!(web.read("/machines")["machines"][1]["state"], "disabled");
+    assert_eq!(web.read("/machines/over")["state"], "expired");
+    assert_eq!(web.get("/api/v1/machines/nowhere").status, 404);
+    assert_eq!(calls(), 0, "a page connects to nothing");
+
+    // Neither a name that a page made up nor a machine where no work may go.
+    for name in [
+        "nowhere",
+        "lab.invalid",
+        "-oProxyCommand=x",
+        "lab/x",
+        "%6cab",
+    ] {
+        let got = looked(&web, name);
+        assert_eq!(
+            (got.status, got.kind()),
+            (404, "not_found".into()),
+            "{name}"
+        );
+    }
+    assert!(!rig.home.join(ACTIONS).exists());
+    for (name, why) in [
+        (
+            "off",
+            "off: switched off in the configuration (enabled = false)",
+        ),
+        ("over", "over: its use ended on 2020-01-01"),
+    ] {
+        assert_eq!(
+            looked(&web, name).refused(),
+            (409, "refused".into(), why.into())
+        );
+    }
+    let mine = web.cookie.clone();
+    web.code = rig.json(&["web", "link"])["code"].as_str().unwrap().into();
+    web.log_in();
+    let got = looked(&web, "lab");
+    assert_eq!((got.status, got.kind()), (403, "read_only".into()));
+    web.cookie = mine;
+    assert_eq!(calls(), 0);
+
+    // It does not answer, which is no failure of the page, and is asked again at once.
+    let why = "ssh: connect to host lab.invalid port 22: No route to host";
+    rig.put("far.fail", &format!("{why}\n"));
+    let got = looked(&web, "lab");
+    assert_eq!(
+        (got.status, &got.json()["result"]),
+        (200, &json!("no_answer"))
+    );
+    assert_eq!(calls(), 1);
+    let away = page(&web);
+    assert_eq!(away["state"], "unreachable", "{away:#}");
+    assert!(away["failed"]["message"].as_str().unwrap().contains(why));
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
+    rig.put("far.slow", "2");
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| looked(&web, "lab"));
+        eventually("it is asked", || calls() == 2);
+        let second = looked(&web, "lab").refused();
+        let busy = "OMS looks at a machine already; wait for that";
+        assert_eq!(second, (503, "busy".into(), busy.into()));
+        let got = asked.join().unwrap();
+        assert_eq!((got.status, &got.json()["result"]), (200, &json!("looked")));
+    });
+    // Within a minute that is the answer.
+    assert_eq!(looked(&web, "lab").json()["result"], "looked");
+    assert_eq!(calls(), 2);
+    let now = page(&web);
+    assert_eq!(
+        (&now["state"], &now["failed"]),
+        (&json!("available"), &Value::Null)
+    );
+    let facts = now["facts"].as_array().unwrap();
+    let fact = |begins: &str| {
+        let all = facts.iter().map(|f| f.as_str().unwrap());
+        all.filter(|f| f.starts_with(begins)).count()
+    };
+    assert_eq!((fact("CPU "), fact("memory "), fact("has ")), (1, 1, 1));
+    assert!(now["looked_at"].is_i64(), "{now:#}");
+
+    let log = actions(&rig);
+    let lines: Vec<_> = log
+        .iter()
+        .map(|l| (l["machine"].as_str().unwrap(), l["result"].as_str()))
+        .collect();
+    let (begun, looked_at) = (("lab", None), ("lab", Some("looked")));
+    assert_eq!(
+        lines,
+        [
+            ("off", None),
+            ("off", Some("failed")),
+            ("over", None),
+            ("over", Some("failed")),
+            begun,
+            ("lab", Some("no_answer")),
+            begun,
+            begun,
+            ("lab", Some("failed")),
+            looked_at,
+            begun,
+            looked_at,
+        ]
+    );
+    assert!(log.iter().all(|l| l["act"] == "look" && l["run"].is_null()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_does_not_wait_for_a_look_at_a_machine() {
+    let rig = remote::rig();
+    let mut web = Web::acting(&rig);
+    rig.put("far.slow", "25");
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| looked(&web, "lab").refused());
+        eventually("it is asked", || !rig.read("ssh-calls").is_empty());
+        let since = Instant::now();
+        let stop = rig.cli(&["web", "stop"]);
+        assert!(stop.status.success(), "{}", text(&stop));
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            since.elapsed()
+        );
+        let why = "the server stopped before lab answered";
+        assert_eq!(asked.join().unwrap(), (504, "timeout".into(), why.into()));
+    });
+    assert_eq!(web.child.wait().unwrap().code(), Some(0));
+    eventually("no ssh is left", || {
+        leftovers(|at| at.starts_with(&rig.home)).is_empty()
+    });
 }
 
 #[cfg(target_os = "linux")]

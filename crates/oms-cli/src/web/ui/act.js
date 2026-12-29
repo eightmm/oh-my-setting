@@ -1,4 +1,4 @@
-// What a login that may act can do to a run. Each action is asked for in a dialog, sent once,
+// What a login that may act can do, mostly to a run. Each action is asked for in a dialog, sent once,
 // and what came of it is said beside the buttons: whether it was done, the run itself shows.
 import { count, h, known, some } from "./dom.js";
 import { act, refresh } from "./api.js";
@@ -9,11 +9,11 @@ const MOST = 200;
 const NAMED = 10;
 
 /// One that is off keeps the focus, for when it is on again.
-const button = (text, onclick, off) => h("button", { type: "button", "aria-disabled": off ? "true" : null, onclick: off ? null : onclick }, text);
+export const button = (text, onclick, off) => h("button", { type: "button", "aria-disabled": off ? "true" : null, onclick: off ? null : onclick }, text);
 const box = () => document.getElementById("ask");
 
 /// Asks before something is done; Enter and Escape are both no.
-function ask(title, body, yes, go) {
+export function ask(title, body, yes, go) {
   const back = () => box().close();
   box().replaceChildren(h("h2", { id: "ask-title" }, title), ...body, h("div.tools", null,
     h("button", { type: "button", autofocus: true, onclick: back }, "Go back"),
@@ -45,12 +45,12 @@ function applied(done) {
   return ["warn", `Nothing was changed: these files have other changes in the same places: ${names(done.conflicts)}. Ask Pi to bring the patch up to date.`];
 }
 
-/// The buttons of one run. `head` are those beside its title and `patch` those above its patch;
+/// The buttons of one run, or of what else `path` names. `head` are those beside its title and `patch` those above its patch;
 /// what came of one is said in the same place.
 export class Actions {
-  constructor(id, draw) {
+  constructor(id, draw, path = `/runs/${encodeURIComponent(id)}`) {
     this.id = id;
-    this.path = `/runs/${encodeURIComponent(id)}`;
+    this.path = path;
     this.draw = draw;
     this.busy = null; // {at, text} from the click to the answer
     this.said = null; // {at, tone, text}, and `waits` if it is true only until the run ends

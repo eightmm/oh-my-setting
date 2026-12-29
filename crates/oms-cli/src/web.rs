@@ -69,7 +69,7 @@ pub struct Web {
         value_parser = PossibleValuesParser::new(["443", "8443", "10000"])
             .map(|p| p.parse::<u16>().expect("one of these")))]
     tailscale: Option<u16>,
-    /// Logins given for it may also stop runs, judge results and apply patches. Without it
+    /// Logins given for it may also stop runs, judge results, apply patches and look at machines. Without it
     /// the page only reads.
     #[arg(long)]
     control: bool,
@@ -81,7 +81,7 @@ enum Verb {
     Status,
     /// Print a new address to log in with, once, within 10 minutes.
     Link {
-        /// Whoever logs in with it may also stop runs, judge results and apply patches.
+        /// Whoever logs in with it may also stop runs, judge results, apply patches and look at machines.
         #[arg(long)]
         control: bool,
     },
@@ -416,7 +416,7 @@ fn announce(record: &Record, code: &str, local: bool, control: bool, json: bool)
     }
     say!("The code alone, to type it: {code}");
     if control {
-        say!("This login may also stop runs, judge results and apply patches.");
+        say!("This login may also stop runs, judge results, apply patches and look at machines.");
     }
 }
 
@@ -472,7 +472,9 @@ fn status(json: bool) -> Result<ExitCode> {
             say!("{url} too, while Tailscale Serve passes it on");
         }
         if r.control {
-            say!("Logins given for it may stop runs, judge results and apply patches.");
+            say!(
+                "Logins given for it may stop runs, judge results, apply patches and look at machines."
+            );
         }
         if r.revision != oms_core::build().1 {
             say!("This command is of another revision; start `oms web` anew to use it there.");

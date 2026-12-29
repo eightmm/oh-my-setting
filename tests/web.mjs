@@ -62,6 +62,7 @@ const ui = new URL("../crates/oms-cli/src/web/ui/", import.meta.url);
 const { markdown } = await import(new URL("md.js", ui));
 const { Output } = await import(new URL("lines.js", ui));
 const { inbox, project } = await import(new URL("views.js", ui));
+const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
 const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
@@ -520,6 +521,33 @@ async function noticing(name, allowed = "granted") {
   await until("it is switched", () => drawn);
   assert.equal(target.value, allowed === "granted" ? name : "off");
 }
+test("a machine is looked at only where that is allowed, and says what came of it", async () => {
+  const lab = { name: "lab", state: "available", last: { at: 5, detail: null }, looked_at: 5, facts: ["CPU x: 8 cores, load 1 then"], failed: null, role: "ssh", scheduler: null, submit: null, until: null, data: null, note: null, jobs: [] };
+  const open = (more, read_only = false) => {
+    sent = [];
+    answer = (path, init) => (init.method === "POST" ? { result: "no_answer", message: "no route" } : path === "/overview" ? { read_only, projects: [] } : { ...lab, ...more });
+    forget();
+    const view = machine("lab", () => {});
+    return { view, draw: () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; } };
+  };
+  for (const [more, read_only, all] of [[{}, false, ["Look now\u2026"]], [{}, true, []], [{ state: "disabled" }, false, []], [{ state: "expired" }, false, []], [{ state: "unreachable" }, false, ["Look now\u2026"]]]) {
+    const { draw } = open(more, read_only);
+    draw();
+    await until("the machine", () => /CPU x/.test(draw().textContent));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(offered(draw), all, JSON.stringify([more, read_only]));
+  }
+  const { draw } = open({});
+  await until("the button", () => button(draw(), "Look now\u2026"));
+  button(draw(), "Look now\u2026").onclick();
+  assert.deepEqual(sent, []);
+  button(dialog, "Look now").onclick();
+  assert.match(draw().textContent, /Asking lab/);
+  assert.equal(button(draw(), "Look now\u2026"), undefined, "not twice");
+  await until("the answer", () => /It gave no answer: no route\./.test(draw().textContent));
+  assert.deepEqual(sent.map((s) => s.path), ["/machines/lab/look"]);
+});
+
 const waiting = (kind, run, at, more) => ({ kind, run, project: "repo", project_id: "p1", next: `see ${kind}`, at, ...more });
 const box = (items, total = items.length, at = 1000) => ({ items, total, snapshot_at: at });
 const told = (inbox) => {

@@ -134,6 +134,7 @@ a.row:hover, button.row:hover { background: var(--press) !important; }
 .facts pre { max-height: 280px; overflow: auto; margin-top: 4px; padding: 6px; background: var(--page); white-space: pre-wrap; overflow-wrap: anywhere; }
 .goal { border-top: 1px solid var(--line); padding: 8px 0; }
 .goal > .facts { margin: 6px 0; }
+.said li { overflow-wrap: anywhere; max-width: 110ch; }
 .plain { list-style: none; }
 .plain li + li { margin-top: 3px; }
 summary { cursor: pointer; }

@@ -53,7 +53,7 @@ Such a login can
 - cancel an agent or a command of this computer, one run at a time. That is a request: the
   run ends when its owner has stopped it. If the process that owned it is gone, its worker is
   told to stop and the run stays orphaned until Pi or the CLI next look.
-- stop a command or job of OMS on another machine, as `oms attach ID --stop` does. This alone
+- stop a command or job of OMS on another machine, as `oms attach ID --stop` does. This
   connects to that machine, with your SSH. For a job it asks Slurm to cancel, and the page says
   so until the job has ended. When the connection breaks, Slurm does not answer or 150 seconds
   have passed, the run may have been stopped all the same: look with `oms attach ID`.
@@ -65,13 +65,17 @@ Such a login can
   edits stay, and where one is in the same place nothing is changed. A run whose check failed
   can be applied too, and stays one whose check failed. Nothing is committed, pushed or merged.
   To take a patch out again, ask Pi.
+- look at another machine now, as `oms machines NAME` does: one connection with your SSH that
+  reads what the machine has and starts nothing. What it said within the last minute is not asked
+  for again. One that is switched off, or whose `until` is over, is refused, as is a second look
+  while one runs. After 120 seconds the page stops waiting.
 
 A patch goes only where OMS knows the repository that it was made in: not into a clone at the
 same path, also after you moved the original. A project that is new to OMS takes a minute or two
 until then.
 
 The page asks before each of these, once, and sends it once. The buttons are on the page of the
-run, those for a patch above the patch itself. Before the question for a patch it looks at what
+run, or of the machine, those for a patch above the patch itself. Before the question for a patch it looks at what
 would change, and says what speaks against it, such as a check that failed. If no answer comes it
 says so and does not try again: the action may have been carried out.
 
@@ -80,7 +84,7 @@ the browser leaves, and what the run then shows is what happened. `oms web stop`
 15 seconds for one, but not for another machine.
 
 Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
-after: when, which login (by a name that opens nothing), what, for which run, and what came of
+after: when, which login (by a name that opens nothing), what, for which run or machine, and what came of
 it, `unknown` where it may have been done. A look at what a patch would do is not among them, though it counts for the limits. Where
 the first cannot be written nothing is done. At 1 MiB it begins anew and the one before is kept
 as `actions.old.jsonl`.
@@ -175,9 +179,10 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
   there; an archived one is shown on request. A new one, or a new name, takes a minute or two to
   appear.
 - An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
-- Other machines are shown as OMS last saw them, with the time. The page connects to none,
-  unless you stop a run there, and does not ask Tailscale. One with `tailscale` set is therefore
-  `unknown` where it would be available. Jobs there are as old as `seen_at` says.
+- Other machines are shown as OMS last saw them, with the time. The page of one has
+  what OMS keeps of it, your limits for jobs there, and what OMS started there. Opening a page
+  connects to none and does not ask Tailscale: only "Look now" and stopping a run do. One with
+  `tailscale` set is therefore `unknown` where it would be available. Jobs there are as old as `seen_at` says.
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
   unchanged, and is applied with them.

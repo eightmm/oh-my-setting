@@ -4,7 +4,7 @@ import { get, use } from "./api.js";
 import { experiments } from "./bench.js";
 import { goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
-import { choice, decides, empty, facts, flags, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
+import { choice, decides, empty, facts, flags, jobTable, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
 
 const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "patches to decide", "patch to decide"],
   ["failed", "agents failed in 24 h", "agent failed in 24 h"], ["commands_failed", "commands failed in 24 h", "command failed in 24 h"],
@@ -241,7 +241,7 @@ export function project(id, draw) {
 
 const machineRow = (m) => ({
   key: m.name,
-  cells: [h("b", null, m.name), m.enabled === false ? state("disabled") : state(m.state),
+  cells: [h("a.go", { href: to.machine(m.name) }, m.name), state(m.state),
     typeof m.last?.at === "number" ? [when(m.last.at), m.last.detail && h("div.quiet", null, m.last.detail)] : "never",
     known(m.role), m.scheduler || "none", m.hardware ? m.hardware : "unknown", m.looked_at ? when(m.looked_at) : "never", m.note || ""],
 });
@@ -260,10 +260,6 @@ export function machines() {
     },
   };
 }
-
-const jobTable = (jobs) => h("div.rows", null, jobs.map((j) => h("a.row.job", { href: to.run(j.id), "data-key": j.id },
-  state(j.phase), h("span.name", null, j.machine), h("span.what", null, j.line), h("span.age.num", null, when(j.started_at)),
-  h("span.seen.num", null, "seen ", when(j.seen_at)))));
 
 export function jobs() {
   return {
