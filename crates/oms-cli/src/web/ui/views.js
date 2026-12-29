@@ -1,11 +1,11 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
 import { age, apart, count, h, known, short, some, span, stamp, when } from "./dom.js";
-import { get, use } from "./api.js";
+import { get, refresh, use } from "./api.js";
 import { Opening, button } from "./act.js";
 import { experiments } from "./bench.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
-import { choice, decides, empty, facts, flags, jobTable, mobile, note, opens, part, projectRow, reads, runRow, section, sessionRow, state, table, taken, title, to, unheard, unreached, waitingRow } from "./parts.js";
+import { choice, decides, empty, facts, flags, jobTable, mobile, networkNote, note, omsState, opens, part, projectRow, reads, runRow, section, sessionRow, table, tailscale, taken, title, to, unheard, unreached, waitingRow } from "./parts.js";
 
 const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "patches to decide", "patch to decide"],
   ["failed", "agents failed in 24 h", "agent failed in 24 h"], ["commands_failed", "commands failed in 24 h", "command failed in 24 h"],
@@ -281,11 +281,15 @@ export function project(id, draw) {
   };
 }
 
-const machineRow = (m) => ({
+const machineRow = (net) => (m) => ({
   key: m.name,
-  cells: [h("a.go", { href: to.machine(m.name) }, m.name), state(m.state),
-    typeof m.last?.at === "number" ? [when(m.last.at), m.last.detail && h("div.quiet", null, m.last.detail)] : "never",
-    known(m.role), m.scheduler || "none", m.hardware ? m.hardware : "unknown", m.looked_at ? when(m.looked_at) : "never", m.note || ""],
+  cells: [[h("a.go", { href: to.machine(m.name) }, m.name), m.tailscale?.os && h("div.quiet", null, m.tailscale.os)],
+    ...(net ? [m.tailscale ? tailscale(m.tailscale) : ""] : []),
+    [omsState(m.state), typeof m.last?.at === "number" && h("div.quiet", null, "last connection ", when(m.last.at)),
+      m.last?.detail && h("div.quiet", null, m.last.detail)],
+    [known(m.role), m.scheduler && h("div.quiet", null, "scheduler: ", m.scheduler)],
+    [m.hardware, m.looked_at && h("div.quiet", null, "looked at ", when(m.looked_at))],
+    m.note || ""],
 });
 
 export function machines() {
@@ -293,12 +297,19 @@ export function machines() {
     title: () => "Machines",
     render() {
       const r = use("/machines");
-      return [title("Machines"), part(r, (d) => [
-        h("p.note.quiet", null, "As OMS last saw them. This page connects to no machine, so a state can be older than it looks."),
-        d.local && facts([["This computer", known(d.local.hardware)], ["Looked at", d.local.looked_at ? [when(d.local.looked_at)] : "never"]], "wide"),
-        d.machines.length ? table("Machines", [["Machine"], ["State"], ["Last connection"], ["Role"], ["Scheduler"], ["Hardware"], ["Looked at"], ["Note"]], d.machines.map(machineRow))
-          : empty("No machine is configured. Machines are added in the OMS configuration."),
-      ])];
+      return [title("Machines", button("Reload list", () => refresh(r.path))), part(r, (d) => {
+        const net = d.machines.filter((m) => m.tailscale).length;
+        const off = d.machines.filter((m) => m.state === "disabled").length;
+        const heads = [["Machine"], ...(net ? [["Tailscale"]] : []), ["OMS"], ["Role"], ["Hardware"], ["Note"]];
+        return [
+          h("p.note", null, `${count(d.machines.length)} registered · ${count(net)} on Tailscale · ${count(off)} inventory only`,
+            off > 0 && h("span.quiet", null, " (OMS connections disabled)")),
+          net > 0 ? networkNote() : note("quiet", "As OMS last saw them. This page connects to no machine."),
+          d.local && facts([["This computer", known(d.local.hardware)], ["Looked at", d.local.looked_at ? [when(d.local.looked_at)] : "never"]], "wide"),
+          d.machines.length ? table("Machines", heads, d.machines.map(machineRow(net)))
+            : empty("No machine is configured. Machines are added in the OMS configuration."),
+        ];
+      })];
     },
   };
 }

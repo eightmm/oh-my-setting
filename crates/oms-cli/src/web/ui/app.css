@@ -146,6 +146,8 @@ th, td { text-align: left; vertical-align: top; padding: 5px 14px 5px 6px; borde
 thead th { color: var(--dim); font-size: 12px; vertical-align: bottom; border-top: 1px solid var(--line); }
 tbody th { font-weight: 600; overflow-wrap: anywhere; }
 th.num, td.num { text-align: right; }
+tbody th .quiet { font-weight: 400; }
+.net > .state { font-weight: 600; }
 
 .bench thead th:first-child { width: 19%; }
 .bench tbody th > div > :not(:first-child) { font-weight: 400; }

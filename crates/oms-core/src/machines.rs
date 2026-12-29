@@ -389,6 +389,63 @@ pub struct Heard {
     pub error: Option<String>,
 }
 
+/// A cached advertisement, not an SSH result or a grant. Never expose peer
+/// addresses, device IDs, daemon errors, keys or unrelated peers to the web.
+#[derive(Serialize)]
+pub struct Advertisement<'a> {
+    state: &'static str,
+    os: Option<&'a str>,
+    at: Option<i64>,
+    stale: bool,
+}
+
+impl Heard {
+    /// No daemon call, pin creation, or cache update, even on a miss.
+    pub fn saved(store: &Store, cfg: &Config) -> Self {
+        if cfg.machines.values().any(|m| m.tailscale.is_some())
+            && let Some(read) = cache::peek::<Self>(store, &cfg.network.tailscale.key())
+            && read.error.is_none()
+        {
+            return read.value.unwrap_or_default();
+        }
+        Self::default()
+    }
+
+    pub fn advertised(&self, store: &Store, name: &str, wanted: &str) -> Advertisement<'_> {
+        let now = crate::now();
+        let mut ad = Advertisement {
+            state: "unknown",
+            os: None,
+            at: None,
+            stale: true,
+        };
+        if self.error.is_some() {
+            ad.state = "unavailable";
+            return ad;
+        }
+        let (Some(net), Some(at)) = (&self.net, self.at.filter(|t| *t > 0 && *t <= now)) else {
+            return ad;
+        };
+        ad.at = Some(at);
+        ad.stale = now - at >= FRESH;
+        let pin = device(store, name, wanted);
+        let pin = pin.as_deref();
+        let network = net.sees(wanted, pin);
+        ad.state = match network {
+            Net::Replaced { .. } => "replaced",
+            Net::Unavailable { .. } => "unavailable",
+            Net::Online => "online",
+            Net::Local => "local",
+            Net::Offline { .. } => "offline",
+            _ => "unknown",
+        };
+        if !matches!(network, Net::Replaced { .. } | Net::Unavailable { .. }) {
+            ad.os = net.meant(wanted, pin).and_then(|d| d.os.as_deref());
+        }
+        ad
+    }
+}
+
 /// At most [`FRESH`] old, or asked `now`; every session shares it. Nothing is sent to any
 /// other device.
 pub async fn network(store: &Store, daemon: &Tailscale, now: bool) -> Result<Heard> {
@@ -870,6 +927,18 @@ pub fn met(store: &Store, name: &str, state: State, detail: Option<String>) {
 
 pub(crate) fn last(store: &Store, name: &str) -> Option<Last> {
     serde_json::from_slice(&std::fs::read(store.machines().join(name)).ok()?).ok()
+}
+
+/// Last connection only. Without a live check, don't imply that a machine
+/// tied to a Tailscale identity is currently reachable.
+pub fn last_seen(store: &Store, name: &str, machine: &Machine) -> (State, Option<Last>) {
+    let last = last(store, name);
+    let state = match (closed(machine), last.as_ref().map(|l| l.state)) {
+        (Some((state, _)), _) => state,
+        (_, Some(State::Available)) if machine.tailscale.is_some() => State::Unknown,
+        (_, state) => state.unwrap_or(State::Registered),
+    };
+    (state, last)
 }
 
 /// Not in Tailscale since the last connection, which may have gone another way.

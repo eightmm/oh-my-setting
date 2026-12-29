@@ -665,7 +665,7 @@ impl Config {
     }
 
     /// Only for machine queries. Do not initialize worker accounts on a read.
-    pub(crate) fn for_machines(paths: &Paths) -> Result<Self> {
+    pub fn for_machines(paths: &Paths) -> Result<Self> {
         Self::read(paths, Self::checked_machines)
     }
 

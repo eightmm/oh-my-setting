@@ -1270,6 +1270,95 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
 }
 
 #[test]
+fn machines_show_cached_tailscale_metadata_without_asking_tailscale() {
+    let rig = Rig::new();
+    listen_for(&rig, &["ssh", "tmux", "nvidia-smi"]);
+    rig.program(
+        "bin/tailscale",
+        "#!/bin/sh\necho tailscale \"$@\" >>\"$HOME/asked\"\ncat \"$HOME/net.json\"\n",
+    );
+    let me = json!({"ID": "nMe", "DNSName": "desk.t.example.", "OS": "linux", "Online": true, "UserID": 1});
+    let peer = json!({
+        "ID": "nOff", "DNSName": "off.t.example.", "OS": "linux", "Online": true,
+        "UserID": 1, "TailscaleIPs": ["100.64.0.9"], "CurAddr": "192.0.2.7:41641"
+    });
+    let net = json!({"BackendState": "Running", "Self": me, "Peer": {"a": peer}});
+    rig.put("net.json", &net.to_string());
+    let web = Web::known(&rig);
+    assert_eq!(web.read("/machines")["machines"], json!([]));
+
+    let observed = rig.json(&["machines", "--discover"])["observed_at"]
+        .as_i64()
+        .unwrap();
+    assert!(
+        rig.read("asked")
+            .lines()
+            .any(|l| l == "tailscale status --json")
+    );
+    let settings = "[machines.off]\ntailscale = \"nOff\"\nenabled = false\n\
+                    [machines.plain]\nhost = \"plain.invalid\"\n\
+                    [accounts.work]\nprovider = \"codex\"\n";
+    rig.config(settings);
+    rig.put("asked", "");
+
+    let list = web.read("/machines");
+    let all = list["machines"].as_array().unwrap();
+    let off = all.iter().find(|m| m["name"] == "off").unwrap();
+    let plain = all.iter().find(|m| m["name"] == "plain").unwrap();
+    assert_eq!(off["state"], "disabled");
+    let meta = &off["tailscale"];
+    assert_eq!(
+        (&meta["state"], &meta["os"], &meta["stale"]),
+        (&json!("online"), &json!("linux"), &json!(false)),
+        "{meta}"
+    );
+    assert_eq!(meta["at"], observed);
+    let shown = meta.to_string();
+    for secret in ["nOff", "100.64.0.9", "192.0.2.7"] {
+        assert!(!shown.contains(secret), "{meta}");
+    }
+    assert!(meta.get("id").is_none() && meta.get("addresses").is_none());
+    let detail = web.read("/machines/off");
+    assert_eq!(
+        (&detail["state"], &detail["tailscale"]),
+        (&json!("disabled"), meta)
+    );
+    assert!(plain.get("tailscale").is_none(), "{plain}");
+    assert!(web.read("/machines/plain").get("tailscale").is_none());
+    let state = rig.home.join(STATE);
+    assert!(!state.join("accounts/work").exists());
+    let pin = state.join("machines/off.device");
+    assert!(!pin.exists());
+
+    // An old answer, a reassigned name, a failed reading and a different daemon.
+    let file = state.join("cache/tailnet.json");
+    let mut cache: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let save = |cache: &Value| fs::write(&file, cache.to_string()).unwrap();
+    cache["value"]["at"] = json!(observed - 100);
+    save(&cache);
+    let ad = || web.read("/machines/off")["tailscale"].take();
+    assert_eq!(ad()["stale"], true);
+    rig.config(&settings.replace("nOff", "off"));
+    fs::create_dir_all(pin.parent().unwrap()).unwrap();
+    fs::write(&pin, r#"{"wanted":"off","id":"nOld"}"#).unwrap();
+    let replaced = ad();
+    assert_eq!(replaced["state"], "replaced");
+    assert!(replaced["os"].is_null());
+    cache["value"]["error"] = json!("private daemon failure");
+    save(&cache);
+    assert_eq!(
+        ad(),
+        json!({"state":"unavailable", "os":null, "at":null, "stale":true})
+    );
+    rig.config(&format!(
+        "[network.tailscale]\nsocket = \"~/other.sock\"\n{settings}"
+    ));
+    assert_eq!(ad()["state"], "unknown");
+    let asked = rig.read("asked");
+    assert!(asked.lines().all(|l| l.starts_with("tmux ")), "{asked}");
+}
+
+#[test]
 fn the_goals_of_a_project_are_shown_as_they_are_kept() {
     let rig = Rig::new();
     let mut client = rig.serve();
