@@ -4016,7 +4016,7 @@ commits every 5 s. Before is `918f1a748`, after is `60b4b2443`; each try had a n
 | there, 1 to 5 s after a command began | 9 of 9 "running" for ever, `attach` never ended, `--stop` refused | 7 of 7 lost, and so at 0.3 and 10 s |
 | there, 1 to 5 s after `sbatch` took a job. Slurm ran it again by itself after 5 s; before that it kept it on hold until it was let go by hand | 3 of 4 COMPLETED with exit 0 **without their work**; Slurm never ran the fourth | 5 of 5 did it, one of them after 0.3 s |
 | there, then `attach --stop` of a job whose files were empty | 2 of 2 refused | no such files; 4 of 4 cancelled |
-| there, then the next commit of the project | 11 of 11 refused | 22 of 22 ran |
+| there, then the next commit of the project | 11 of 15 refused; three more, in a repository that the new build had set up, ran | 22 of 22 ran |
 | here, once the command began there | 4 of 5 followed by nobody | 5 of 5 fetched with nobody there |
 
 A file that was not yet on the disk is there after a loss with nothing in it, and a batch script of
