@@ -177,6 +177,16 @@ export class Box {
     }
     const { r } = this;
     if (this.dictating || this.way || this.adding || !r.draft.trim() || bytes(r.draft) > LONGEST) return;
+    if (this.command && /^[!/]/.test(r.draft.trim())) {
+      const word = r.draft.trim();
+      const run = this.command(word);
+      if (run) Object.assign(r, { draft: "", id: null, said: null });
+      else r.said = "Not sent. Use /help for web commands or run this in a terminal.";
+      keep(this.key);
+      run?.();
+      this.draw();
+      return;
+    }
     r.sent = r.sent.filter((m) => !TOLD.includes(m.state));
     if (r.sent.length >= OPEN) {
       r.said = `Not sent: ${OPEN} messages above are not settled. Put one aside first.`;

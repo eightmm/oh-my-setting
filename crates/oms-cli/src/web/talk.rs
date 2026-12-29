@@ -301,7 +301,7 @@ fn digits(text: &str, count: usize) -> bool {
 }
 
 /// The words of the user, if all of them can be seen: a hidden one could be anybody's.
-fn words(text: &str) -> Result<String, Refusal> {
+pub(super) fn words(text: &str) -> Result<String, Refusal> {
     let text = text.replace("\r\n", "\n");
     if text.len() > WORDS {
         return Err(Refusal::bad("the text is longer than 16 KiB"));

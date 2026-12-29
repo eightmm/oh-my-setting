@@ -233,6 +233,21 @@ async fn read(
             query.only(&[])?;
             overview(server, known).await
         }
+        ["resources"] => {
+            query.only(&["project"])?;
+            let id = query.get("project").map(str::to_owned);
+            reading(server, move |server| {
+                let mut body = oms_core::resources::host();
+                if let Some(id) = id {
+                    let slice = act::root(server, &id)
+                        .ok()
+                        .and_then(|dir| oms_core::resources::snapshot(&dir).ok().flatten());
+                    body["project"] = json!(slice);
+                }
+                Ok(body)
+            })
+            .await
+        }
         ["pi"] => {
             query.only(&[])?;
             pi::state(server, door).await
@@ -499,10 +514,13 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
     let mut counts = json!(all);
     counts["projects"] = rows.len().into();
     counts["sessions"] = sessions.into();
+    let control = server.control && known.control;
+    let terminal = control && server.terminal && known.terminal;
     Ok(json!({
         "version": oms_core::VERSION,
         "revision": oms_core::build().1,
-        "read_only": !(server.control && known.control),
+        "read_only": !control,
+        "terminal": terminal,
         "counts": counts,
         "inbox_total": now.inbox_total,
         "projects": rows,

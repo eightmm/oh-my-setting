@@ -93,6 +93,7 @@ const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
 const { diff } = await import(new URL("diff.js", ui));
 const { talk } = await import(new URL("talk.js", ui));
+const { Console } = await import(new URL("console.js", ui));
 const boxes = await import(new URL("box.js", ui));
 const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
@@ -1714,4 +1715,121 @@ test("a browser without speech recognition keeps the box, and nothing there can 
   assert.equal(button(draw(), "Start"), undefined);
   await quiet();
   assert.deepEqual([(draw(), field().value), sent], ["typed", []]);
+});
+
+test("web commands stay in the conversation UI and never become a shell or a Pi message", async (t) => {
+  const page = await talking();
+  t.after(() => page.view.close());
+  page.type("/help");
+  page.press();
+  assert.match(page.text(), /Web only.*\/terminal.*\/resources/);
+  assert.equal(page.field().value, "");
+  for (const word of ["/terminal ls", "!whoami", "/unknown"]) {
+    page.type(word);
+    page.press();
+    assert.match(page.text(), /Not sent.*\/help/);
+    assert.equal(page.field().value, word);
+  }
+  assert.deepEqual(sent, []);
+});
+
+/// The side panel with a server that keeps a screen; `page()` is what it draws.
+function panel(t, project = "p1", allowed = true) {
+  let listener = null;
+  document.addEventListener = (_, fn) => { listener = fn; };
+  document.removeEventListener = () => { listener = null; };
+  document.querySelector = () => null;
+  const state = { seq: 0, screen: "$ \x1b[31mred\x1b[0m <b>", down: false };
+  answer = async (path) => {
+    await state.slow?.promise;
+    if (state.down) throw new TypeError("no server");
+    if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
+    return { pane: "%1", seq: state.seq, screen: state.screen, program: "shell" };
+  };
+  sent = [];
+  asked = [];
+  const view = new Console(() => {});
+  t.after(() => { view.close(); delete document.addEventListener; delete document.removeEventListener; delete document.querySelector; document.visibilityState = "visible"; });
+  const page = () => view.render(project, allowed);
+  const all = (node, name) => [...(node.nodeName === name ? [node] : []), ...node.childNodes.flatMap((n) => all(n, name))];
+  const press = (text) => all(page(), "button").find((b) => b.textContent === text).onclick?.(); // one that is off has none
+  const open = async () => {
+    page();
+    view.show("terminal");
+    press("Shell\u2026");
+    assert.match(dialog.textContent, /shell authority.*sensitive/);
+    assert.deepEqual(sent, []);
+    dialog.find("main")[0].onclick();
+    await until("it is open", () => view.pane && !view.flight);
+  };
+  const type = (text) => all(page(), "input")[0].oninput({ target: { value: text } });
+  const submit = () => all(page(), "form")[0].onsubmit({ preventDefault() {} });
+  return { view, state, page, all, press, open, type, submit, hide: () => { document.visibilityState = "hidden"; listener(); } };
+}
+
+test("a terminal is opened after a question, shown as text, and sent to only by the user", async (t) => {
+  const { view, state, page, press, open, type, submit, all } = panel(t);
+  assert.equal(page(), null);
+  await open();
+  assert.equal(all(page(), "pre")[0].textContent, "$ red <b>");
+  state.seq = 4;
+  view.seq = 4;
+  type("ls");
+  state.slow = Promise.withResolvers();
+  submit();
+  submit();
+  press("C-c");
+  state.slow.resolve();
+  await until("answered", () => !view.busy);
+  press("Up");
+  await until("answered", () => !view.busy);
+  assert.deepEqual(sent.map(({ path, headers, ...body }) => body), [
+    { action: "open", program: "shell" },
+    { action: "input", text: "ls", pane: "%1", seq: 4 },
+    { action: "input", key: "Up", pane: "%1", seq: 4 },
+  ]);
+  assert.equal(sent[0].path, "/projects/p1/terminal");
+  assert.equal(view.draft, "");
+});
+
+test("an input without an answer keeps the words and is not sent again", async (t) => {
+  const { view, state, page, press, open, type, submit } = panel(t);
+  await open();
+  type("make");
+  state.down = true;
+  submit();
+  await until("it failed", () => view.error);
+  assert.match(page().textContent, /may or may not have reached/);
+  assert.equal(view.draft, "make");
+  submit();
+  press("Enter");
+  assert.equal(sent.length, 2);
+  state.down = false;
+  press("Read the screen again");
+  await until("read", () => !view.error);
+  assert.deepEqual(sent.map((s) => s.action), ["open", "input", "screen"]);
+});
+
+test("a panel asks nothing while hidden or closed, and close forgets the terminal", async (t) => {
+  const { view, page, open, type, hide } = panel(t);
+  await open();
+  type("secret");
+  hide();
+  const before = sent.length;
+  await new Promise((r) => setTimeout(r, 2100));
+  view.close();
+  assert.deepEqual([sent.length, view.draft, view.pane, page()], [before, "", null, null]);
+});
+
+test("without permission or a project no terminal is offered, and unknown resources say so", async (t) => {
+  const denied = panel(t, "p1", false);
+  denied.page();
+  denied.view.show("terminal");
+  assert.match(denied.page().textContent, /no permission/);
+  denied.view.render(null, true);
+  assert.match(denied.view.render(null, true).textContent, /no project/);
+  denied.view.show("resources");
+  await until("read", () => denied.view.host);
+  assert.match(denied.view.render(null, true).textContent, /1, unknown, 3.*unknown of 2\.0 GiB.*unknown/);
+  assert.deepEqual(sent, []);
 });
