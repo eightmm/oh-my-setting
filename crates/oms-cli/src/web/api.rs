@@ -788,9 +788,9 @@ async fn login(server: &Server, door: Door, request: Request<Incoming>) -> Resul
     let mut reply = told(StatusCode::OK, json!({}));
     cookie(&mut reply, &token, door, SESSION_SECS);
     // While OMS was off anybody here could have the port, and leave a page or a worker in the
-    // browser that would read along from now on. Nobody else has the name in the tailnet, and
-    // Chromium holds the reply, cookie included, until the cache of all sites is looked
-    // through: on a phone that can take longer than anybody waits.
+    // browser that would read along from now on. Not the cache for the tailnet, where that needs
+    // OMS and its client killed: Chromium holds the reply, cookie included, until the cache of
+    // all sites is looked through, on a phone longer than anybody waits.
     let kept = HeaderValue::from_static(match door {
         Door::Local => "\"cache\", \"storage\"",
         Door::Tailnet => "\"storage\"",
