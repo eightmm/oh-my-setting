@@ -90,12 +90,20 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .links a:hover, .projs a:hover { background: var(--raise); }
 .links a[aria-current], .projs a[aria-current] { background: var(--press); font-weight: 650; }
 .links a[aria-current] > .icon { color: var(--accent); }
-.links .badge, .projs a > :last-child:not(:nth-child(2)) { margin-left: auto; }
+.links .badge, .projs .badge { margin-left: auto; }
 .projs { flex: 1; overflow-y: auto; min-height: 0; font-size: 13px; line-height: 18px; margin: 0 -4px; padding: 0 4px; }
-.projs a { padding: 5px 10px; }
+.projs > div { position: relative; border-radius: 9px; }
+.projs > .here { background: var(--press); }
+.projs a[aria-current] { background: none; }
+.projs > div > a { padding: 5px 10px; }
+.projs > :has(> p) > a { align-items: start; padding-bottom: 20px; }
+.projs p { position: absolute; left: 45px; bottom: 5px; display: flex; gap: 10px; font-size: 12px; line-height: 16px; }
+.projs p > a { padding: 0; border-radius: 4px; color: inherit; }
+.projs p > a:hover { background: none; text-decoration: underline; }
+.projs p .shape { width: 8px; height: 8px; }
 .projs .tile { width: 24px; height: 24px; border-radius: 7px; font-size: 10px; }
 .projs small { color: var(--dim); font-size: 11px; }
-.projs a > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.projs div > a > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge { flex: none; color: var(--warn); font-weight: 700; }
 .menu { position: relative; }
 .menu > summary { display: flex; align-items: center; gap: 11px; padding: 7px 10px; border-radius: 9px; list-style: none; color: var(--dim); }
@@ -173,7 +181,10 @@ a.row:hover, button.row:hover { background: var(--raise) !important; }
 .row b { font-weight: 650; }
 .meta { display: flex; flex-wrap: wrap; gap: 0 14px; color: var(--dim); font-size: 13px; line-height: 19px; }
 .meta > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-.meta > .last { flex: 0 1 100%; }
+.meta > .last, .meta > .off { flex: 0 1 100%; }
+.meta > .off { color: var(--warn); white-space: normal; }
+.meta > .what { flex: 0 1 100%; white-space: normal; }
+.beside .machine { align-items: start; }
 .row .what code { font-size: 12.5px; }
 .row .side { all: unset; flex: none; display: flex; flex-direction: column; align-items: flex-end; font-size: 13px; line-height: 19px; }
 .row .tag { margin-left: 8px; }
@@ -299,13 +310,14 @@ h3:has(.fold) { display: contents; }
 /* A conversation: what you said stands at the right, what Pi says is the page */
 [data-page^="session "] { overflow-anchor: none; } /* talk.js holds the place, in every browser alike */
 .talk { display: flex; flex-direction: column; max-width: 820px; margin: 0 auto; min-height: calc(100dvh - 72px); }
-.top:has(.about) { position: sticky; top: var(--bar); z-index: 2; margin: -24px 0 12px; padding: 14px 0 10px; background: var(--page); border-bottom: 1px solid var(--line); }
-.talk .title { margin: 0; }
-.talk h1 { font-size: 17px; line-height: 24px; }
-.talk .title > .tile { width: 28px; height: 28px; border-radius: 8px; font-size: 11px; }
-.about { display: flex; gap: 0 14px; color: var(--dim); font-size: 13px; line-height: 18px; margin: 2px 0 0 40px; white-space: nowrap; }
-.about > a { flex: none; }
-.about > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.talk > .top { position: sticky; top: var(--bar); z-index: 2; margin: -24px 0 8px; padding: 10px 0; background: var(--page); }
+.talk .title { position: relative; flex-wrap: nowrap; gap: 9px; width: fit-content; max-width: 100%; margin: 0; }
+.talk h1 { font-size: 15px; line-height: 24px; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.talk .title > .tile { width: 24px; height: 24px; border-radius: 7px; font-size: 10px; }
+.down > .icon { display: block; }
+.talk .down { flex: none; min-height: 0; padding: 2px; border: 0; background: none; color: var(--dim); }
+.talk .down::after { content: ""; position: absolute; inset: -10px 0; } /* the name is the button too */
+.about[popover]:popover-open { inset: 50px auto auto max(16px, calc(50vw - 290px)); width: min(320px, 100vw - 32px); margin: 0; padding: 14px 16px; color: var(--ink); background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 10px 30px rgb(8 28 38 / .18); }
 .entries { list-style: none; }
 .entries > li, .now > * { padding: 7px 0; }
 .entries > [hidden] { display: none; }
@@ -435,7 +447,14 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   main { padding: 12px 16px calc(28px + var(--foot)); }
   button, select, input, textarea { min-height: 40px; }
   .choice button { min-height: 36px; }
-  .top:has(.about) { margin-top: -12px; padding: 4px 0 8px; }
+  /* The name of the conversation takes the place of the page's own. */
+  [data-page^="session "] .brand { display: none; }
+  [data-page^="session "] .side { background: none; pointer-events: none; }
+  [data-page^="session "] .side > * { pointer-events: auto; }
+  [data-page^="session "] .link { position: absolute; right: 56px; }
+  [data-page^="session "] .link :is(.state > span, .quiet) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .talk .down { width: 40px; min-height: 40px; margin: -8px; padding: 9px; }
+  .talk > .top { position: fixed; inset: 0 0 auto; z-index: 4; height: var(--bar); margin: 0; padding: 13px 80px 0 16px; border-bottom: 1px solid var(--line); }
   .talk { min-height: calc(100dvh - var(--bar) - var(--foot) - 40px); }
   .box { margin-bottom: -28px; padding-bottom: 10px; }
   .revise, .jump { min-height: 40px; }
@@ -457,7 +476,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .row > .tile { grid-row: 1 / span 2; align-self: start; margin-top: 2px; }
   .row > :is(.body, .side) { grid-column: 2; }
   .row .side { flex-direction: row; gap: 14px; }
-  .beside .row, .row.machine, .row.job { display: flex; }
+  .beside .row, .row.job { display: flex; }
   .run, .alone { grid-template-columns: minmax(0, 1fr); }
   .run > :is(.body, .side), .alone > :is(.body, .side) { grid-column: 1; }
   .row .root { display: none; }

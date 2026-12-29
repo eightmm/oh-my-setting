@@ -1945,6 +1945,7 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
     let Nodes {
         gpus,
         mut partitions,
+        ..
     } = seen.nodes.clone().unwrap_or_default();
     partitions.retain(|p| allowed.is_empty() || allowed.contains(&p.name));
     // Every partition in question was seen, so what none of them has is not there.
@@ -2157,7 +2158,7 @@ mod tests {
         let row = |partition: &str, total: u64, used: u64, busy: u64, limit: &str| {
             let cpus = format!("{busy}/{}/0/16", 16 - busy);
             format!(
-                "{partition}~up~mixed~{cpus}~64000~0~gpu:a100:{total}~gpu:a100:{used}~{limit}~\n"
+                "{partition}~up~mixed~{cpus}~64000~0~gpu:a100:{total}~gpu:a100:{used}~{limit}~n~\n"
             )
         };
         let candidate = |want: &Want, name: &str, rows: &[String], unknown: &[&str]| {
@@ -2278,7 +2279,7 @@ mod tests {
         let row = |partition: &str, state: &str, busy: u64, total: u64, mem_mb: u64| {
             let idle = total - busy;
             format!(
-                "{partition}~up~{state}~{busy}/{idle}/0/{total}~{mem_mb}~0~(null)~gpu:0~UNLIMITED~\n"
+                "{partition}~up~{state}~{busy}/{idle}/0/{total}~{mem_mb}~0~(null)~gpu:0~UNLIMITED~n~\n"
             )
         };
         let candidate = |name: &str, text: &str| {
@@ -2333,7 +2334,7 @@ mod tests {
 
         // An unrelated node with unknown CPU counts does not zero out qualifying nodes.
         let with_unknown = format!(
-            "cpu~up~idle~N/A~16000~0~(null)~gpu:0~UNLIMITED~\n{}",
+            "cpu~up~idle~N/A~16000~0~(null)~gpu:0~UNLIMITED~n~\n{}",
             row("cpu", "idle", 0, 32, 256_000).repeat(2)
         );
         let with_unknown = candidate("with-unknown", &with_unknown);

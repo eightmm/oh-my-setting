@@ -1,10 +1,10 @@
 // A conversation that is open in Pi: what was said, what Pi writes now, and the box to write to it.
-import { clean, count, h, known, morph, some, stamp } from "./dom.js";
+import { clean, count, h, icon, known, morph, some, stamp } from "./dom.js";
 import { act, get, use } from "./api.js";
 import { button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
-import { choice, mark, note, phone, project, reads, state, tell, tile, title, to } from "./parts.js";
+import { choice, facts, mark, note, phone, project, reads, state, tell, tile, to } from "./parts.js";
 import { Box } from "./box.js";
 import { chips, held, named } from "./shown.js";
 
@@ -471,12 +471,17 @@ export function talk(id, draw) {
       read === false && box.render({ label: "Message to Pi", hint: "Write to Pi", off: gone() || row.twice, when: () => (row.state === "working" ? when : "now"), sees: row.pictures ?? null }));
   }
 
+  /// Its name, and what else is known of it: beside the conversation where there is room, else for a press of the name.
   function head() {
-    const p = project(row.project_id);
-    return h("p.about", { "data-key": "head" },
-      row.project_id ? h("a", { href: to.project(row.project_id) }, row.name ? p?.name ?? row.project_id : "Project") : h("code", null, row.directory),
-      h("span", { title: known(row.model) }, known(row.model).split("/").at(-1)),
-      row.terminal ? h("code", null, `oms --session ${row.terminal}`) : h("span", null, "in a terminal that OMS did not open"));
+    const p = project(row?.project_id);
+    const name = row?.name || p?.name || "Conversation";
+    return h("div.top", { "data-key": "top" },
+      h("div.title", null, tile(row?.project_id, p?.name), h("h1", { tabindex: "-1", title: name }, name),
+        row && h("button.down", { type: "button", popovertarget: "about", "aria-label": "About this conversation" }, icon("down"))),
+      row && h("div.about", { id: "about", popover: "auto" }, facts([
+        ["Project", row.project_id ? h("a", { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h("code", null, row.directory)],
+        ["Model", known(row.model).split("/").at(-1)],
+        ["In a terminal", row.terminal ? h("code", null, `oms --session ${row.terminal}`) : "not one that OMS opened"]])));
   }
 
   const timer = setInterval(() => {
@@ -486,6 +491,7 @@ export function talk(id, draw) {
 
   return {
     title: () => row?.name || project(row?.project_id)?.name || "Pi",
+    project: () => row?.project_id,
     up: () => (row?.project_id ? to.project(row.project_id) : "#/"),
     watches: () => `session=${encodeURIComponent(id)}`,
     render() {
@@ -501,10 +507,9 @@ export function talk(id, draw) {
         : silent() ? note("warn", "No answer now: ", error.message, ". It is asked again every few seconds.")
         : (error.kind !== "network" || !row) && note("bad", row ? "Could not refresh: " : "Could not load this: ", error.message, "."),
       !gone() && !silent() && (error.kind !== "network" || !row) && button("Try again", () => look()));
-      const name = title(row?.name || project(row?.project_id)?.name || "Conversation", tile(row?.project_id, project(row?.project_id)?.name));
       // The parts below stay the same ones whatever comes and goes, or the box would lose the focus.
       return h("div.talk", { "data-key": `talk ${id}` },
-        h("div.top", { "data-key": "top" }, name, row && head()),
+        head(),
         h("div", { "data-key": "early" }, row && (earlier
           ? button(paging ? "Loading\u2026" : "Show earlier", page, paging) : list.size > 0 && h("p.quiet", null, "This is where it begins.")),
           paged && note("bad", "Could not load what was before: ", paged.message, ".")),

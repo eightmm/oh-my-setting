@@ -606,6 +606,7 @@ fn machine_row(
         "last": last,
         "looked_at": kept.as_ref().map(|k| k.observed_at).filter(|at| *at > 0),
         "hardware": kept.as_ref().and_then(|k| Some(k.value.as_ref()?.brief())),
+        "off": kept.as_ref().and_then(|k| Some(k.value.as_ref()?.off())).unwrap_or_default(),
         "note": m.notes,
     });
     if let Some(wanted) = &m.tailscale {
