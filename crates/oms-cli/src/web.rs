@@ -39,6 +39,7 @@ mod login;
 mod pi;
 mod picture;
 mod project;
+mod shown;
 mod snapshot;
 mod tail;
 mod talk;
@@ -168,10 +169,13 @@ pub struct Server {
     board: snapshot::Board,
     tail: Arc<tail::Tail>,
     talk: talk::Talk,
+    shown: shown::Shown,
     /// Places to read files at once, and for open pages.
     reads: Arc<Semaphore>,
     streams: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
+    /// One, for the GPUs of this computer: a card that hangs holds up only who asks for it.
+    gpu: Arc<Semaphore>,
 }
 
 impl Server {
@@ -310,9 +314,11 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         board: snapshot::Board::start(manager.store.clone(), generation, move || pages.again()),
         tail,
         talk: talk::Talk::new(&paths.state),
+        shown: shown::Shown::new(&dir),
         reads: Arc::new(Semaphore::new(READS)),
         streams: Arc::new(Semaphore::new(STREAMS)),
         downloads: Arc::new(Semaphore::new(DOWNLOADS)),
+        gpu: Arc::new(Semaphore::new(1)),
         manager,
     });
     let work = async {

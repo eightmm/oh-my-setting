@@ -232,9 +232,11 @@ export function dial(path: string) {
 	const socket = connect(path);
 	let read = "";
 	const lines: Any[] = [];
+	let all = "";
 	const wait = { closed: false };
 	socket.setEncoding("utf8").on("data", (chunk: string) => {
 		read += chunk;
+		all += chunk;
 		for (let end = read.indexOf("\n"); end >= 0; end = read.indexOf("\n")) {
 			lines.push(JSON.parse(read.slice(0, end)));
 			read = read.slice(end + 1);
@@ -252,6 +254,11 @@ export function dial(path: string) {
 		/** Nothing if Pi closed without one. */
 		greeting: () => line(0, "the greeting"),
 		answer: () => line(1, "the answer"),
+		/** All that came after the greeting, once Pi has closed. */
+		rest: async () => {
+			await until(`the end on ${path}`, () => wait.closed);
+			return all.slice(all.indexOf("\n") + 1);
+		},
 		write: (ask: object) => socket.write(`${JSON.stringify({ v: 1, ...ask })}\n`),
 		close: () => socket.destroy(),
 	};

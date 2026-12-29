@@ -34,3 +34,9 @@
 {"build": "0a995de78, limit 48", "what": "the same behind an HTTP/2 proxy", "browsers": 1, "n": 123, "stuck": 0, "connections_at_once": 11}
 {"build": "0a995de78, limit 48", "what": "the same behind an HTTP/2 proxy", "browsers": 2, "n": 233, "stuck": 0, "connections_at_once": 22}
 {"build": "0a995de78, limit 48", "what": "the same behind an HTTP/2 proxy", "browsers": 4, "n": 402, "stuck": 0, "connections_at_once": 44}
+{"build": "b27e71725", "what": "first words after an idle Pi, ms until the frame that shows them, made-up Pi, headless Chromium", "n": 7, "p50": 525, "p95": 947, "max": 947}
+{"build": "b27e71725", "what": "words of a Pi at work, ms until the frame that shows them, made-up Pi, headless Chromium", "n": 24, "p50": 603, "p95": 980, "max": 989}
+{"build": "b27e71725", "what": "server CPU, ms per s", "idle": 1.02, "at work, silent": 1.3, "connections per s of each Pi": {"idle": "1.0", "at work, silent": "1.0"}, "load": "6.16"}
+{"build": "b27e71725 and three looks a second", "what": "first words after an idle Pi, ms until the frame that shows them, made-up Pi, headless Chromium", "n": 7, "p50": 250, "p95": 953, "max": 953}
+{"build": "b27e71725 and three looks a second", "what": "words of a Pi at work, ms until the frame that shows them, made-up Pi, headless Chromium", "n": 24, "p50": 176, "p95": 298, "max": 305}
+{"build": "b27e71725 and three looks a second", "what": "server CPU, ms per s", "idle": 0.9, "at work, silent": 2.82, "connections per s of each Pi": {"idle": "1.0", "at work, silent": "3.0"}, "load": "6.16"}

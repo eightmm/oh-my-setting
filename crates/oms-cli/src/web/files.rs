@@ -18,11 +18,11 @@ use oms_core::{
 };
 use serde_json::{Value, json};
 use std::{
-    fs::File,
+    fs::{File, Metadata},
     io::{self, Read, Seek, SeekFrom},
     sync::Arc,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, mpsc};
 
 /// Of a file in the page.
 const SHOWN: u64 = 64 * 1024;
@@ -84,6 +84,7 @@ pub async fn preview(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Resul
                     return Ok(json!({"picture": {"width": width, "height": height}}));
                 }
                 Some(Kind::TooLarge) => return Ok(json!({"binary": true, "too_large": true})),
+                Some(Kind::Pdf) => return Ok(json!({"pdf": true})),
                 None => file.rewind().map_err(failed)?,
             }
         }
@@ -143,8 +144,6 @@ pub async fn send(
     query.only(if shown { &["from", "at"] } else { &["from"] })?;
     let from = query.need("from")?.to_string();
     let name = from.clone();
-    let place = server.downloads.clone().try_acquire_owned();
-    let place = place.map_err(|_| Refusal::busy(&format!("{DOWNLOADS} downloads run already")))?;
     let opened = of_run(server, id, move |server, id| {
         let (mut file, row, record) = open(server, id, &from)?;
         if row.printed(&record) {
@@ -152,23 +151,63 @@ pub async fn send(
                        with those that OMS recognizes left out";
             return Err(Refusal::new(StatusCode::CONFLICT, "refused", why));
         }
-        // Never as what its name says: a page among the results would act here with our login.
-        let mut mime = "application/octet-stream";
+        let mut mime = picture::FILE;
         if shown {
             let size = row.size.unwrap_or(u64::MAX);
-            let Some(Kind::Picture { mime: is, .. }) =
-                picture::kind(&mut file, size).map_err(Failure::from)?
-            else {
-                let why = "this is no picture that the page shows";
+            let kind = picture::kind(&mut file, size).map_err(Failure::from)?;
+            let Some(kind @ (Kind::Picture { .. } | Kind::Pdf)) = kind else {
+                let why = "this is no picture that the page shows, and no PDF";
                 return Err(Refusal::new(StatusCode::CONFLICT, "refused", why));
             };
-            mime = is;
+            mime = kind.mime();
         }
-        Ok((file, row, mime))
+        Ok(Body {
+            file,
+            size: row.size.unwrap_or_default(),
+            tag: row.checksum.as_ref().map(|sum| format!("\"{sum}\"")),
+            mime,
+            name,
+            holds: Box::new(move |m| row.holds(m)),
+        })
     });
-    let (mut file, row, mime) = opened.await?;
-    let size = row.size.unwrap_or_default();
-    let tag = row.checksum.as_ref().map(|sum| format!("\"{sum}\""));
+    let body = opened.await?;
+    let place = match shown {
+        true => server.shown.turn().await?,
+        false => {
+            let place = server.downloads.clone().try_acquire_owned();
+            place.map_err(|_| Refusal::busy(&format!("{DOWNLOADS} downloads run already")))?
+        }
+    };
+    reply(place, body, headers, empty)
+}
+
+/// A file to send, as what its first bytes say that it is.
+pub struct Body {
+    pub file: File,
+    pub size: u64,
+    pub tag: Option<String>,
+    pub mime: &'static str,
+    /// Of which the last part is told.
+    pub name: String,
+    /// Whether nobody has changed it since.
+    pub holds: Box<dyn Fn(&Metadata) -> bool + Send>,
+}
+
+/// All of it, or the part that is asked for. The place is kept until the last byte.
+pub fn reply(
+    place: OwnedSemaphorePermit,
+    body: Body,
+    headers: &HeaderMap,
+    empty: bool,
+) -> Result<Reply, Refusal> {
+    let Body {
+        mut file,
+        size,
+        tag,
+        mime,
+        name,
+        holds,
+    } = body;
     let one = |name| {
         headers
             .get(name)
@@ -203,13 +242,13 @@ pub async fn send(
         tokio::task::spawn_blocking(move || {
             // Until the last piece is read, or nobody takes them any more.
             let _place = place;
-            pass(&mut file, &row, left, &to);
+            pass(&mut file, &holds, left, &to);
         });
         Out::File { left, more }
     };
     say.extend([
         (header::CONTENT_TYPE, mime.into()),
-        (header::CONTENT_DISPOSITION, saved_as(&name)),
+        (header::CONTENT_DISPOSITION, saved_as(&name, mime)),
         (header::ACCEPT_RANGES, "bytes".into()),
         (header::CONTENT_LENGTH, left.to_string()),
     ]);
@@ -230,11 +269,16 @@ fn with(mut reply: Reply, headers: Vec<(HeaderName, String)>) -> Reply {
 
 /// Reads on until the end or until somebody changes the file: then the reply breaks off, and
 /// the browser knows that it has not all of it.
-fn pass(file: &mut File, row: &Row, mut left: u64, to: &mpsc::Sender<io::Result<Bytes>>) {
+fn pass(
+    file: &mut File,
+    holds: &dyn Fn(&Metadata) -> bool,
+    mut left: u64,
+    to: &mpsc::Sender<io::Result<Bytes>>,
+) {
     while left > 0 {
         let mut piece = Vec::new();
         let read = file.take(PIECE.min(left)).read_to_end(&mut piece);
-        let same = file.metadata().is_ok_and(|m| row.holds(&m));
+        let same = file.metadata().is_ok_and(|m| holds(&m));
         let piece = match read {
             Ok(1..) if same => Ok(Bytes::from(piece)),
             Ok(_) => Err(io::ErrorKind::UnexpectedEof.into()),
@@ -270,14 +314,19 @@ fn range(text: &str, size: u64) -> Option<Option<(u64, u64)>> {
 }
 
 /// With the last part of its name, as RFC 6266 has it for any letter.
-fn saved_as(from: &str) -> String {
+fn saved_as(from: &str, mime: &str) -> String {
     let name = from.rsplit('/').next().unwrap_or_default();
     let plain = |b: u8| b.is_ascii_alphanumeric() || b".-_".contains(&b);
     let name = name.bytes().map(|b| match plain(b) {
         true => char::from(b).to_string(),
         false => format!("%{b:02X}"),
     });
-    format!("attachment; filename*=UTF-8''{}", name.collect::<String>())
+    let how = if mime == picture::FILE {
+        "attachment"
+    } else {
+        "inline"
+    };
+    format!("{how}; filename*=UTF-8''{}", name.collect::<String>())
 }
 
 #[cfg(test)]

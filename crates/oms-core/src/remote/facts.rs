@@ -540,7 +540,7 @@ pub(super) const RESERVE: &str = include_str!("reserve.sh");
 
 /// Use the same cgroup and GPU evidence as an SSH machine, without a
 /// connection, shell startup files or a GPU probe for CPU-only requests.
-pub(crate) async fn local(store: &Store, gpu: bool, now: bool) -> Result<Reading<Facts>> {
+pub async fn local(store: &Store, gpu: bool, now: bool) -> Result<Reading<Facts>> {
     use crate::process::{self, Spec};
     let key = if gpu { "local-gpu" } else { "local-cpu" };
     cache::shared(

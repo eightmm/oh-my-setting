@@ -398,7 +398,16 @@ fn each_answered_try_doubles_the_wait_for_results_until_the_ninth() {
         // With nothing here yet, the first failure leaves the manifest behind.
         match n {
             0 => assert_eq!(fetch::tries(&store, &run), 0),
-            _ => fetch::tried(&store, &run, n - 1),
+            // A program that another test starts holds our lock for a moment, as its child has all
+            // that is open here until it becomes that program.
+            _ => {
+                for _ in 0..1000 {
+                    fetch::tried(&store, &run, n - 1);
+                    if fetch::tries(&store, &run) >= n {
+                        break;
+                    }
+                }
+            }
         }
         // Counted already.
         fetch::tried(&store, &run, 77);

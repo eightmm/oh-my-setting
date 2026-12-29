@@ -9,13 +9,14 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { args, type ChatHost, chat, cut, page } from "../src/chat.ts";
+import { stateRoot } from "../src/core.ts";
 import { ask, dial, look, shortState } from "./rig.ts";
 
 // biome-ignore lint: stand-ins and samples have only what is read here.
 type Any = any;
 const samples: Any = JSON.parse(readFileSync(new URL("../../../tests/fixtures/pi-chat.json", import.meta.url), "utf8"));
 const SESSION = samples.greeting.working.session;
-const model = { provider: "vllm", id: "qwen4" };
+const model = { provider: "vllm", id: "qwen4", input: ["text", "image"] };
 
 /** Entries as Pi's session has them, each the child of the one before it. */
 function session(entries: [id: string, rest: object][]) {
@@ -59,6 +60,8 @@ async function open(work: (r: {
 	core: Any;
 	/** What Pi was given with `sendUserMessage`. */
 	given: Any[];
+	/** Pi's own settings. */
+	settings: Any;
 	emit(event: string, data?: object): Promise<Any>;
 }) => Promise<void>, entries = sample(), before: (path: string) => void = () => {}): Promise<void> {
 	const home = mkdtempSync(join(tmpdir(), "oms-chat-"));
@@ -84,12 +87,13 @@ async function open(work: (r: {
 	const host = { session: () => SESSION, barred: async () => undefined as string | undefined, busy: () => false };
 	const given: Any[] = [];
 	const core: Any = { started: false, call: async () => assert.fail("nothing starts a core") };
-	const api = { on: (event: string, handler: Any) => void (handlers[event] ??= []).push(handler), sendUserMessage: (text: string, how: object) => given.push([text, how]) };
+	const settings: Any = {};
+	const api = { getSettings: () => settings, on: (event: string, handler: Any) => void (handlers[event] ??= []).push(handler), sendUserMessage: (text: string, how: object) => given.push([text, how]), appendEntry: (customType: string, data: object) => entries.add(`o${entries.getEntries().length}`, { type: "custom", customType, data }) };
 	chat(api as unknown as ExtensionAPI, core, host);
 	try {
 		before(path);
 		await emit("session_start", { reason: "startup" });
-		await work({ path, ctx, host, core, given, emit });
+		await work({ path, ctx, host, core, given, settings, emit });
 	} finally {
 		await emit("session_shutdown", { reason: "quit" });
 		assert.equal(existsSync(path), false, "its own file goes with it");
@@ -326,12 +330,14 @@ test("time decides about a message only when nothing else can", async (t) => {
 		ahead = 10_500;
 		ctx.ui.getEditorText = () => "word    14";
 		assert.deepEqual(await states(), { 11: "unknown", 12: "unknown", 13: "handed", 14: "returned" }, "only what is in the input line was returned");
+		assert.deepEqual(notes(ctx.sessionManager), [{ id: id(11), entry: null }, { id: id(12), entry: null }]);
 		ctx.isIdle = () => false;
 		await emit("before_agent_start");
 		ahead = 59_000;
 		assert.equal((await states())[13], "handed");
 		ahead = 61_000;
 		assert.equal((await states())[13], "unknown", "nor does it keep its place while Pi works for long");
+		assert.deepEqual(notes(ctx.sessionManager).slice(2), [{ id: id(13), entry: null }]);
 		ctx.isIdle = () => true;
 		// It came after all.
 		await emit("input", { source: "extension", text: "word 13" });
@@ -453,7 +459,60 @@ test("a message is lost only if it cannot be in the conversation", async () => {
 	}), "unknown", "one after OMS changed it");
 });
 
+test("pictures go with their words to a model that sees them, and those of an entry can be read", async () => {
+	await open(async ({ path, ctx, given, settings, emit }) => {
+		const dir = join(stateRoot(), "web", "pictures");
+		mkdirSync(dir, { recursive: true });
+		const name = `${id(1)}.png`;
+		writeFileSync(join(dir, name), "a picture");
+		const send = (n: number, pictures: unknown) => ask(path, { op: "send", id: id(n), text: `look ${n}`, when: "now", pictures });
+		assert.equal((await send(1, [name])).state, "handed");
+		const image = { type: "image", data: Buffer.from("a picture").toString("base64"), mimeType: "image/png" };
+		assert.deepEqual(given[0][0], [{ type: "text", text: "look 1" }, image]);
+		assert.equal((await send(1, [name])).state, "handed", "the same once more");
+		assert.equal(given.length, 1);
+		assert.deepEqual([(await send(1, [])).state, given.length], ["refused", 1], "another message has another id");
+		for (const bad of [["../x.png"], [5], "x", Array(7).fill(name)]) assert.equal((await send(2, bad)).error.kind, "failed");
+		assert.match((await send(2, [`${id(9)}.png`])).why, /^a picture could not be read/);
+		ctx.model = { ...model, input: ["text"] };
+		assert.equal((await look(path)).pictures, false);
+		assert.deepEqual(await send(3, [name]), { v: 1, state: "refused", why: "qwen4 sees no pictures" });
+		ctx.model = model;
+		settings.images = { blockImages: true };
+		assert.equal((await look(path)).pictures, false, "Pi would send the words alone");
+		assert.equal((await send(3, [name])).state, "refused");
+		delete settings.images;
+		assert.equal(given.length, 1);
+		// Pi says in the words that it made the picture smaller.
+		await emit("input", { source: "extension", text: "look 1" });
+		const stored = await emit("message_end", { message: { role: "user", content: [{ type: "text", text: "look 1\n\n[Image: original 3000x3000, displayed at 2000x2000.]" }, image] } });
+		assert.equal(stored.message.omsId, id(1));
+
+		ctx.sessionManager.add("p1", said({ role: "user", content: [{ type: "text", text: "see" }, image] }));
+		assert.equal((await ask(path, { op: "talk", limit: 1 })).entries[0].images, 1);
+		for (const wrong of [{ entry: "p1", n: 1 }, { entry: "none", n: 0 }, { entry: "e4", n: 0 }, { entry: 5, n: 0 }, { entry: "p1", n: "length" }])
+			assert.equal((await ask(path, { op: "picture", ...wrong })).error.kind, "failed");
+		const line = dial(path);
+		const { session: here } = await line.greeting();
+		line.write({ op: "picture", session: here, entry: "p1", n: 0 });
+		assert.equal(await line.rest(), '{"v":1,"size":9}\na picture');
+	});
+});
+
+/** What the extension noted in the conversation, and what a new process makes of a message that was sent before. */
+const notes = (entries: Any) => entries.getEntries().filter((e: Any) => e.customType === "oms-web").map((e: Any) => e.data);
+const later = async (entries: Any, n: number, file?: string) => {
+	let got: Any[] = [];
+	await open(async ({ path, ctx, given }) => {
+		ctx.sessionManager.getSessionFile = () => file;
+		const { state } = await ask(path, { op: "send", id: id(n), text: `do ${n}`, when: "now", first: { boot: "00000000", age: 600 } });
+		got = [state, given.length];
+	}, entries);
+	return got;
+};
+
 test("a message whose id another extension dropped is in the conversation all the same", async () => {
+	const entries = sample();
 	await open(async ({ path, ctx, emit }) => {
 		const state = async (n: number) => (await look(path)).sent.find((m: Any) => m.id === id(n));
 		const give = async (n: number) => {
@@ -465,20 +524,80 @@ test("a message whose id another extension dropped is in the conversation all th
 		ctx.sessionManager.add("n1", { type: "custom", customType: "of another extension" });
 		ctx.sessionManager.add("n2", said({ role: "user", content: "do 1" }));
 		assert.deepEqual([(await state(1)).state, (await state(1)).entry], ["delivered", "n2"]);
+		assert.deepEqual(notes(entries), [{ id: id(1), entry: "n2" }]);
 		// Not stored, and the next message is another one.
 		await give(2);
 		ctx.sessionManager.add("n3", said({ role: "assistant", content: [] }));
 		ctx.sessionManager.add("n4", said({ role: "user", content: "typed" }));
 		await emit("agent_settled");
 		assert.equal((await state(2)).state, "lost");
-	});
+		await give(3);
+		entries.add("n5", said({ role: "user", content: "do 3", omsId: undefined }));
+		assert.equal((await state(3)).entry, "n5");
+	}, entries);
+	assert.deepEqual(notes(entries).slice(1), [{ id: id(3), entry: "n5" }]);
+	assert.deepEqual([await later(entries, 1), await later(entries, 3)], [["delivered", 0], ["delivered", 0]], "after a restart too");
 	// The first entry of all, and then the same words from the terminal.
 	await open(async ({ path, ctx, emit }) => {
 		await ask(path, { op: "send", id: id(1), text: "hello", when: "now" });
 		await emit("input", { source: "extension", text: "hello" });
 		assert.equal((await taken(emit, ctx, "hello", "e1")).omsId, id(1));
 		assert.equal((await taken(emit, ctx, "hello", "e2")).omsId, undefined);
+		await look(path);
+		assert.deepEqual(notes(ctx.sessionManager), [], "nobody had a hand in it");
 	}, session([]));
+});
+
+test("a message that another extension changed is not given to Pi again by a new process", async () => {
+	const input = (n: number, more = {}) => ({ source: "extension", text: `do ${n}`, ...more });
+	for (const order of ["after", "before"]) {
+		const entries = sample();
+		await open(async ({ path, ctx, emit }) => {
+			const states = async () => (await look(path)).sent.map((m: Any) => m.state);
+			for (const n of [1, 2]) await ask(path, { op: "send", id: id(n), text: `do ${n}`, when: "now" });
+			await emit("input", input(1, order === "before" ? { text: "do 1, in short" } : {}));
+			if (order === "before") assert.deepEqual(await states(), ["unknown", "unknown"], "it could be either");
+			await taken(emit, ctx, "do 1, in short", "n1");
+			await emit("input", input(2, { streamingBehavior: "followUp" }));
+			// Before the model is asked, also when another one waits.
+			ctx.hasPendingMessages = () => true;
+			await emit("context", { messages: [] });
+			assert.deepEqual(await states(), ["unknown", "handed"]);
+			assert.deepEqual(notes(entries)[0], { id: id(1), entry: null });
+			ctx.hasPendingMessages = () => false;
+			await taken(emit, ctx, "do 2", "n2");
+			assert.deepEqual(await states(), ["unknown", "delivered"]);
+		}, entries);
+		assert.deepEqual([await later(entries, 1), await later(entries, 2)], [["unknown", 0], ["delivered", 0]], order);
+	}
+
+	// What waited beside it and went back into the input line is known as before.
+	const entries = sample();
+	await open(async ({ path, ctx, emit }) => {
+		for (const n of [1, 2]) {
+			await ask(path, { op: "send", id: id(n), text: `do ${n}`, when: "after" });
+			await emit("input", input(n, { streamingBehavior: "followUp" }));
+		}
+		await taken(emit, ctx, "do 1, in short", "n1");
+		assert.deepEqual([(await look(path)).sent.map((m: Any) => m.state), notes(entries)], [["handed", "handed"], []], "it may be on its way");
+		ctx.ui.getEditorText = () => "do 2";
+		await emit("agent_settled");
+		assert.deepEqual((await look(path)).sent.map((m: Any) => m.state), ["unknown", "returned"]);
+	}, entries);
+	assert.deepEqual(notes(entries), [{ id: id(1), entry: null }]);
+
+	// Another Pi noted it after this one had read the file. The note may lie across two pieces of it.
+	const file = join(mkdtempSync(join(tmpdir(), "oms-chat-")), "talk.jsonl");
+	const line = `{"type":"custom","customType":"oms-web","data":{"id":"${id(1)}","entry":null},"id":"n2"}\n`;
+	try {
+		for (const before of [0, 1024 * 1024 - 80, 1024 * 1024 - 20]) {
+			writeFileSync(file, `${" ".repeat(before)}${line}`);
+			assert.deepEqual(await later(sample(), 1, file), ["unknown", 0], `${before} bytes before it`);
+		}
+		assert.deepEqual(await later(sample(), 2, file), ["handed", 1], "it tells of no other");
+	} finally {
+		rmSync(join(file, ".."), { recursive: true });
+	}
 });
 
 test("a run in a session that Pi has left is held back only for a message from the web", async () => {

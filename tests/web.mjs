@@ -61,7 +61,7 @@ Object.assign(globalThis, {
   sessionStorage: tab, addEventListener() {}, removeEventListener() {}, innerWidth: 1440,
   Node, innerHeight: 0, scrollY: 0, scrollTo() {}, requestAnimationFrame: setImmediate,
   IntersectionObserver: class { constructor(seen) { this.seen = seen; } observe(target) { this.seen([{ target, isIntersecting: true }]); } unobserve() {} disconnect() {} },
-  document: { visibilityState: "visible", getElementById: (id) => (id === "said" ? said : dialog), createElement: (nodeName) => Object.assign(new Node(), { nodeName }), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
+  document: { visibilityState: "visible", getElementById: (id) => (id === "said" ? said : dialog), createElement: (nodeName) => Object.assign(new Node(), { nodeName }), createElementNS: (_, nodeName) => Object.assign(new Node(), { nodeName }), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
 });
 
 /// What the server answers now, what it was asked, and what it was sent.
@@ -96,6 +96,15 @@ const { talk } = await import(new URL("talk.js", ui));
 const boxes = await import(new URL("box.js", ui));
 const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
+
+test("a table and a quote in a report look like one", () => {
+  const all = markdown("| a | b |\n|---|:-:|\n| 1 \\| 2 | **x** |\n| 3 |\n\n> said\n> twice\n\n---\n| no table |\n");
+  const of = (name, node = all) => [...(node.nodeName === name ? [node] : []), ...node.childNodes.flatMap((n) => of(name, n))];
+  assert.deepEqual([of("th"), of("td")].map((c) => c.map((n) => n.textContent)), [["a", "b"], ["1 | 2", "x", "3", ""]]);
+  assert.equal(of("blockquote")[0].textContent, "said\ntwice");
+  assert.equal(of("hr").length, 1);
+  assert.equal(of("pre")[0].textContent, "| no table |");
+});
 
 test("a report with a line that patterns stumble over is drawn at once", () => {
   for (const line of [`# ${" ".repeat(200_000)}x\u2028end`, `- ${" ".repeat(200_000)}x\rend`]) {
@@ -232,15 +241,15 @@ test("an older run that ends is shown as it is then", async () => {
   event("r5", "succeeded");
   await until("its end", () => row().includes("succeeded"));
   assert.equal(asked.filter((path) => path === "/runs/r5").length, 2, "once more for all that came meanwhile");
-  assert.match(row(), /patch not decided1m 0s/);
+  assert.match(row(), /1m 0spatch not decided/);
 });
 
 test("a run whose check failed does not look like a success", async () => {
   const { draw } = listed([made(2, { verified: { passed: false, exit_code: 1, command: "make" } }), made(1, { verified: { passed: true, exit_code: 0, command: "make" } })]);
   await until("both", () => draw().find("run").length === 2);
-  const [failed, passed] = draw().find("run").map((r) => r.textContent);
-  assert.match(failed, /^check failed/);
-  assert.match(passed, /^succeeded/);
+  const [failed, passed] = draw().find("run").map((r) => r.find("state").map((s) => s.textContent).join());
+  assert.equal(failed, "check failed");
+  assert.equal(passed, "succeeded");
 });
 
 test("a project says when the inbox does not list all that waits there", async () => {
@@ -695,8 +704,8 @@ test("the machine list distinguishes stored advertisements from permission to co
   button(draw(), "Reload list").onclick();
   await until("new inventory", () => draw().textContent.includes("lab2"));
   const text = draw().textContent;
-  assert.match(text, /4 registered · 3 on Tailscale · 3 inventory only/);
-  assert.match(text, /lab0linuxonline.*Inventory only.*lab1linuxoffline stale.*Inventory only.*lab2linuxnot checked.*Inventory only/);
+  assert.match(text, /4 registered, 3 on Tailscale, 3 inventory only/);
+  assert.match(text, /lab0 linuxTailscale: online.*Inventory only.*lab1 linuxTailscale: offline stale.*Inventory only.*lab2 linuxTailscale: not checked.*Inventory only/);
   assert.deepEqual(sent, []);
 });
 
@@ -776,6 +785,10 @@ test("the inbox is filtered, and what is only told can be put aside", async () =
   const rows = () => draw().find("wait").map((r) => r["data-key"]);
   await until("both", () => rows().length === 2);
   assert.match(draw().textContent, /inspect failure \(quota exhausted\)/);
+  items[0].task = "Cache the token";
+  refreshShown();
+  await until("what the patch is for", () => draw().find("what")[0].textContent === "Cache the token");
+  delete items[0].task;
   // Projects of one name are not one project.
   const [plain, was] = [answer, [...items]];
   const failed = (run, project_id) => ({ ...was[1], project: "api", project_id, run });
@@ -886,6 +899,7 @@ async function talking({ post = () => chat.sent, read_only = false, now = {}, ke
     if (init.method === "POST") return post(JSON.parse(init.body), path);
     if (path === "/overview") return { read_only, projects: [{ id: "p1", name: "shop" }] };
     if (path === "/sessions") return { sessions: state.others ?? [], silent: [], others: [] };
+    if (path === "/pi") return { installed: true, answers: true, url: "https://pi.example/" };
     looks.push(path);
     if (fail) return typeof fail === "function" ? fail() : fail;
     const after = /after=([^&]+)/.exec(path)?.[1];
@@ -1012,7 +1026,7 @@ test("a message without an answer is looked for, and sent again only by the user
     const { type, press, text, field, mine, look, state, draw, view } = await talking({ post: (...a) => post(...a) });
     type("run it");
     press();
-    await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d cannot deliver it twice\./.test(mine()[0]));
+    await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d sends the same one, not a second\./.test(mine()[0]));
     assert.equal(field().value, "", "it is not a draft too");
     await look();
     await look();
@@ -1179,6 +1193,11 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   state.session = { ...state.session, state: "asking", asks: { kind: "confirm", title: "Run it?" } };
   await look();
   assert.match(text(), /Pi waits for an answer in its terminal: Run it\?/);
+  await until("where else it can be answered", () => /may be answered in pi-mobile too\..*lists all sessions/.test(text()));
+  state.session = { ...state.session, asks: { kind: "editor", title: "Write it" } };
+  await look();
+  assert.match(text(), /in its terminal: Write it/);
+  assert.doesNotMatch(text(), /pi-mobile|lists all sessions/, "not what pi-mobile does not show");
   type("not that one");
   press();
   await until("it can be written to then too", () => sent.length === 3);
@@ -1191,10 +1210,16 @@ test("the conversation is shown as text, with a call and its result in one place
   const { slot, view, state, look, text, draw } = await talking({ now: { ...chat.session, session: chat.session.session, sent: [] } });
   draw();
   const all = slot.textContent;
-  assert.match(all, /run the tests.*I run them\.failed bash command: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
+  assert.match(all, /run the tests.*I run them\.Ran 2 commandsfailedfailed bash curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
   assert.match(all, /model vllm\/qwen4.*In the terminal: \$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running.*read.*path: README\.md/s);
   const call = slot.find("call")[0];
   call.open = true;
+  // Steps of work are one line until it is opened, and then all that belong to it are there.
+  const [steps, of] = [slot.find("steps")[0], () => slot.find("step").map((n) => n.hidden)];
+  assert.ok(of().length > 2 && of().every(Boolean));
+  steps.childNodes[0].onclick();
+  assert.deepEqual(of().slice(0, 3), [false, false, false]);
+  assert.equal(steps.childNodes[0]["aria-expanded"], "true");
   const link = "https://example.invalid/a?b=1";
   state.entries = [...state.entries, { id: "e8", at: 5, kind: "assistant", text: `See ${link}. [x](javascript:alert(1)) <b>no</b> javascript://x/%0aalert(1) file:///etc/x`, cut: 0, images: 1 }, { id: "e9", at: 6, kind: "newer", text: "of a later Pi", cut: 0, images: 0 }];
   state.live = null;
@@ -1202,8 +1227,9 @@ test("the conversation is shown as text, with a call and its result in one place
   draw();
   assert.ok(slot.find("call")[0] === call && call.open, "what is there stays the same node");
   const links = (node) => [...(node.href ? [node.href] : []), ...node.childNodes.flatMap(links)];
-  assert.deepEqual(links(slot), [link]);
-  assert.match(slot.textContent, /\[x\]\(javascript:alert\(1\)\) <b>no<\/b> javascript:\/\/x\/%0aalert\(1\) file:\/\/\/etc\/x1 picture, not shown here\..*of a later Pi/s);
+  const picture = `/api/v1/sessions/${ID}/picture?entry=e8&n=0`;
+  assert.deepEqual(links(slot), [link, picture]);
+  assert.match(slot.textContent, /\[x\]\(javascript:alert\(1\)\) <b>no<\/b> javascript:\/\/x\/%0aalert\(1\) file:\/\/\/etc\/x.*of a later Pi/s);
   assert.doesNotMatch(text(), /undefined|writes/);
   view.close();
 });
@@ -1246,7 +1272,7 @@ test("a result whose call was on the page before joins it, and no more than 500 
   assert.doesNotMatch(text(), /the very last/);
   button(draw(), "Newest").onclick();
   await until("the newest", () => /the very last/.test(text()));
-  assert.ok(slot.find("assistant").length < 30);
+  assert.ok(slot.find("assistant").filter((n) => !n.className?.includes("step")).length < 30);
   view.close();
 });
 
@@ -1267,20 +1293,126 @@ test("a conversation that Pi left names the one that is open there now", async (
   view.close();
 });
 
-test("the overview lists the sessions of Pi, and why others are missing", async () => {
+test("the overview shows each project with what was last said, what is at work, and why sessions are missing", async () => {
   const { overview } = await import(new URL("views.js", ui));
-  const counts = { running: 0 };
-  answer = (path) => (path === "/sessions" ? { ...chat.sessions, sessions: [...chat.sessions.sessions, { ...chat.sessions.sessions[0], id: "s2", name: null, project_id: null, state: "asking" }] }
-    : { read_only: false, counts, inbox_total: 0, projects: [{ id: "p1", name: "shop" }] });
+  const counts = { running: 1, done: 3, failed: 0, commands_failed: 1 };
+  const last = { kind: "assistant", text: "**All** tests\npass.", at: 5 };
+  const known = [{ id: "p1", name: "shop", waiting: 2, used_at: 9 }, { id: "p4", name: "BioColony", waiting: 0 }];
+  const work = { id: "r9", project_id: "p4", action: "delegate", status: "running", task: "Fix the parser", activity: "Reads parser.rs", provider: "codex", model: "sol", at: 1 };
+  const job = { id: "m1", project_id: "p1", machine: "hub", live: true, phase: "running", job: "77", task: "--partition=gpu --job-name=fold-7 train.sh", line: "m1 on hub: job 77", started_at: 1, seen_at: 2 };
+  const quota = [{ login: "codex", window: "weekly", last_used: 90, last_at: 1, resets_at: 9e9 }];
+  answer = (path) => (path === "/sessions" ? { ...chat.sessions, sessions: [{ ...chat.sessions.sessions[0], last }, { ...chat.sessions.sessions[0], id: "s2", name: null, project_id: null, state: "asking" }] }
+    : path === "/jobs" ? { jobs: [job, { ...job, id: "m2", live: false }] } : path.startsWith("/usage") ? { summary: { quota } } : path === "/machines" ? { machines: [] }
+    : { read_only: false, counts, inbox_total: 0, projects: known, live: [work] });
   forget();
-  const view = overview(() => {});
-  const show = () => { begin(); const page = new Node(); page.replaceChildren(...view.render().flat(9).filter((n) => n instanceof Node)); settle(); return page; };
-  await until("the sessions", () => show().find("session").length === 2);
-  const [one, two] = show().find("session");
-  assert.match(one.textContent, /^workinga talkshopvllm\/qwen4terminal repo$/);
+  const view = overview();
+  const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+  const open = () => show().find("session").filter((n) => n.href);
+  await until("the sessions", () => open().length === 2);
+  const [one, two] = open();
+  assert.equal(one.textContent, "a talkAll tests pass.workingqwen4");
   assert.equal(one.href, `#/session/${ID}`);
-  assert.match(two.textContent, /^asks in its terminalno name\/work\/repo/);
-  assert.match(show().textContent, /A Pi process \(PID 4343\) does not answer\..*other is not reachable from here: type \/reload in it, or open it with oms --session other\./s);
+  assert.match(two.textContent, /\/work\/repo.*asks in its terminal/);
+  const page = show();
+  assert.match(page.find("card")[0].textContent, /^SHshop.*2 decisions$/);
+  assert.equal(page.find("names")[0].textContent, "BCBioColony");
+  assert.match(page.textContent, /1 at work, 2 decisions for you3 done and 1 failed/);
+  assert.match(page.find("at")[0].textContent, /^BCFix the parsersolReads parser\.rs/);
+  assert.deepEqual(page.find("job").map((j) => j.find("what")[0].textContent), ["fold-7"], "only what still runs there, by the name it was given");
+  assert.match(page.find("plan")[0].textContent, /^codex weekly10% left/);
+  assert.match(show().textContent, /A Pi process \(PID 4343\) does not answer\./);
+  assert.match(show().textContent, /other is not reachable from here: type \/reload in it/);
+});
+
+test("the row of a project tells what its Pi does and with which model", async () => {
+  const { projects } = await import(new URL("views.js", ui));
+  let open = [];
+  let waiting = 0;
+  const row = (id, waiting, failed) => ({ id, name: "shop", root: "/work/shop", presence: "here", waiting, now: { counts: { running: 0, waiting: 0, failed, commands_failed: 0 }, summary: "1 failed" } });
+  answer = (path) => (path !== "/sessions" ? { projects: [row("p1", waiting, 1), row("p2", 0, 0)] }
+    : open ? { sessions: open, silent: [], others: [] } : { status: 503, error: { kind: "busy", message: "too much is read already" } });
+  for (const [states, waits, words, counts] of [
+    [null, 0, /1 failed1 failed/, [0, 0]],
+    [[], 0, /1 failed1 failed/, [0, 0]],
+    [["idle"], 0, /qwen41 failed1 failed/, [0, 0]],
+    [["idle", "working"], 0, /qwen41 failedPi works/, [0, 1]],
+    [["working", "asking"], 0, /qwen41 failedPi asks/, [1, 1]],
+    [["asking"], 2, /qwen41 failed2 decisions/, [1, 0]],
+  ]) {
+    open = states?.map((state, i) => session({ id: `s${i}`, project_id: "p1", state }));
+    waiting = waits;
+    forget();
+    const view = projects(() => {});
+    const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+    await until(`${states}`, () => words.test(show().find("project")[0]?.textContent));
+    assert.deepEqual(["Needs you", "At work"].map((w) => Number(show().find("choice")[0].childNodes.find((b) => b.textContent.startsWith(w)).textContent.slice(w.length))), counts, `${states}`);
+    // What the Pi of the other one does is not known without an answer.
+    await until("the other project", () => show().find("project")[1].textContent.endsWith(open ? "quietunknown" : "unknownunknown"));
+  }
+});
+
+test("the GPUs of this computer are shown as they are used, and nothing where there is none", async () => {
+  const { overview } = await import(new URL("views.js", ui));
+  let gpu;
+  answer = (path) => (path === "/gpu" ? gpu : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines: [] } : path.startsWith("/usage") ? { summary: { quota: [] } }
+    : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
+  const cards = [{ name: "RTX 6000", usage: "in use, 40 GB used" }, { name: "RTX 6000", usage: "free" }];
+  for (const [said, words] of [
+    [{ state: "works", why: null, looked_at: 5, cards }, /GPUs hereas of .*RTX 6000in use40 GB usedRTX 6000free/],
+    [{ state: "works", why: "it broke", looked_at: 5, cards }, /RTX 6000free.*Not read again: it broke\./],
+    [{ state: "fails", why: "no answer in 15 s", looked_at: 5, cards: [] }, /Unknown, nvidia-smi fails: no answer in 15 s\./],
+    [{ state: "unknown", why: null, looked_at: 5, cards: [] }, /GPUs hereas of .*Unknown\./],
+    [{ status: 503, error: { kind: "busy", message: "the GPUs did not answer in 18 s" } }, /GPUs hereUnknown: the GPUs did not answer in 18 s\./],
+    [{ state: "none", why: null, looked_at: 5, cards: [] }, null],
+  ]) {
+    gpu = said;
+    asked = [];
+    forget();
+    const view = overview();
+    const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page.textContent; };
+    if (words) await until(`${words}`, () => words.test(show()));
+    else {
+      await until("it is asked", () => (show(), asked.includes("/gpu")));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.doesNotMatch(show(), /GPUs/);
+    }
+  }
+});
+
+test("the overview leads with every saved plan and a week of worker usage, even without trends", async () => {
+  const { overview } = await import(new URL("views.js", ui));
+  const { now } = await import(new URL("dom.js", ui));
+  const at = Math.floor(now());
+  const q = { login: "work", window: "weekly", last_at: at - 60, last_used: 99.75, resets_at: at + 3600 };
+  const plans = [q, { ...q, window: "5h", resets_at: at }, { ...q, login: "lab", last_used: 0, resets_at: null, valid_until: at - 1 },
+    { ...q, login: "else", last_used: 100, kept: true }];
+  const groups = [{ runs: 2, unmeasured: 1, input_tokens: 1250, output_tokens: 50, cached_tokens: 250, cache_read_input: 1250 }];
+  for (const readings of [plans, []]) {
+    forget();
+    const asked = [];
+    answer = (path) => {
+      asked.push(path);
+      if (path.startsWith("/usage")) return { plans: readings, unreported: ["other"], summary: { groups, quota: [{ ...q, login: "old" }] } };
+      return { projects: [], counts: { done: 0 }, machines: [], jobs: [], sessions: [], others: [], silent: [] };
+    };
+    const view = overview();
+    const draw = () => { begin(); const node = new Node(); node.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return node; };
+    await until("quota", () => draw().textContent.includes("Remaining quota unknown: other"));
+    const page = draw();
+    assert.equal(page.find("plan").length, readings.length);
+    assert.ok(page.textContent.indexOf("Plan limits") < page.textContent.indexOf("Projects"));
+    assert.match(page.textContent, /at least 1,250.*at least 50.*at least 250/);
+    assert.deepEqual(asked.filter((p) => p.startsWith("/usage")), ["/usage?days=7&by=provider&plans=1"]);
+    if (readings.length) {
+      const [small, reset, stale, none] = page.find("plan");
+      assert.match(small.textContent, /<1% left/);
+      for (const unknown of [reset, stale]) {
+        assert.match(unknown.textContent, /unknown/);
+        assert.ok(!unknown.querySelector("progress"));
+      }
+      assert.match(none.textContent, /0% left.*old reading/);
+    } else assert.match(page.textContent, /No plan readings.*oms status/);
+  }
 });
 
 /// The page of a run or of a project beside the sessions `open`, for a login that may act unless `read_only`.
@@ -1329,15 +1461,21 @@ const draft = (id) => JSON.parse(tab[`oms-box ${id}`] ?? "{}").draft;
 test("Pi is asked about a run in its own conversation, or one of its project, and the user sends the words", async () => {
   const [own, near, far] = [session({ id: "own", project_id: "p1" }), session({ id: "near" }), session({ id: "far", project_id: "p2" })];
   const failure = { status: "failed", error: { kind: "provider_crashed", message: "it broke" } };
+  const far_away = { action: "remote", remote: { machine: "lab" } };
+  const offers = ["Follow up in Pi", "Ask Pi to try again", "Ask Pi what became of it"];
   for (const [more, open, word, to, words] of [
     [{ session: "own" }, [far, near, own], "Follow up in Pi", "own", "Follow up on run r1: "],
     [{ session: "gone", action: "delegate" }, [far, near], "Follow up in Pi", "near", "Follow up on run r1: "],
     [{ session: "own", ...failure }, [own], "Ask Pi to try again", "own", "Run r1 failed (provider crashed). Look at why and try it again."],
+    // On another machine too, but not a second one beside a first that may be done or still there.
+    [{ session: "own", ...far_away, ...failure }, [own], "Ask Pi to try again", "own", "Run r1 on lab failed (provider crashed). Look at why and try it again."],
+    [{ session: "own", ...far_away, ...failure, status: "interrupted" }, [own], "Ask Pi what became of it", "own", "Run r1 on lab ended without a known result. Find out what became of it, and do not start it again before that is known."],
   ]) {
     const { view, draw, settled } = beside(() => runView("r1", "report", () => {}), open, { run: made(1, more) });
     await settled();
     const links = (node) => [...(node.href?.startsWith("#/session/") ? [node.href] : []), ...node.childNodes.flatMap(links)];
     assert.deepEqual(links(draw()), more.session === "own" ? ["#/session/own"] : [], "only one that is open is a link");
+    if (more.remote) assert.deepEqual(offers.filter((b) => button(draw(), b)), [word]);
     button(draw(), word).onclick();
     assert.deepEqual([location.hash, draft(to), sent], [`#/session/${to}`, words, []]);
     // What stood there before is not lost.
@@ -1346,10 +1484,10 @@ test("Pi is asked about a run in its own conversation, or one of its project, an
     view.close();
   }
   // Not where nothing can be done.
-  for (const [more, options] of [[{}, { read_only: true }], [{ status: "running" }, {}], [{ action: "remote", remote: { machine: "lab" }, ...failure }, {}], [{ status: "orphaned" }, {}]]) {
+  for (const [more, options] of [[{}, { read_only: true }], [{ status: "running" }, {}], [{ ...far_away }, {}], [{ ...far_away, ...failure }, { read_only: true }], [{ status: "orphaned" }, {}]]) {
     const { view, draw, settled } = beside(() => runView("r1", "report", () => {}), [own], { run: made(1, more), ...options });
     await settled();
-    assert.deepEqual(["Follow up in Pi", "Ask Pi to try again"].filter((b) => button(draw(), b)), [], JSON.stringify([more, options]));
+    assert.deepEqual(offers.filter((b) => button(draw(), b)), [], JSON.stringify([more, options]));
     view.close();
   }
 });
@@ -1413,7 +1551,7 @@ test("a running worker is told something, once, and only where it can take it", 
   const field = () => draw().querySelector("textarea");
   field().oninput({ target: { value: chat.tell.text } });
   button(draw(), "Tell it").onclick();
-  await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d cannot deliver it twice/.test(text()));
+  await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d sends the same one, not a second/.test(text()));
   assert.deepEqual(Object.keys(sent[0]).filter((k) => !["path", "headers"].includes(k)).sort(), Object.keys(chat.tell).sort());
   assert.equal(sent[0].path, "/runs/r1/tell");
   reply = chat.told;
@@ -1433,4 +1571,214 @@ test("a running worker is told something, once, and only where it can take it", 
     assert.equal(other.draw().querySelector("textarea"), null, JSON.stringify(more));
     other.view.close();
   }
+});
+
+/// The browser's speech recognition, without a microphone or a network. The test says what is heard.
+class Recognition {
+  static made = [];
+  started = 0;
+  stopped = 0;
+  aborted = 0;
+  heard = {};
+  constructor() { Recognition.made.push(this); }
+  addEventListener(name, heard) { this.heard[name] = heard; }
+  removeEventListener(name) { delete this.heard[name]; }
+  start() { this.started++; }
+  stop() { this.stopped++; }
+  abort() { this.aborted++; }
+  emit(name, event = {}) { this[`on${name}`]?.(event); this.heard[name]?.(event); }
+  /// All results of this recognition so far, as [words, final]; `from` is the first that changed.
+  say(from, ...all) {
+    this.emit("result", { resultIndex: from, results: all.map(([transcript, isFinal]) => Object.assign([{ transcript, confidence: 1 }], { isFinal })) });
+  }
+}
+const every_node = (node, is) => [...(is(node) ? [node] : []), ...node.childNodes.flatMap((n) => every_node(n, is))];
+const mics = (node) => every_node(node, (n) => n["aria-label"] === "Voice input");
+const selects = (node) => every_node(node, (n) => n.nodeName === "select");
+/// A page is secure and has this recognition under `name`, or none with `name` null.
+function hearing(t, name = "SpeechRecognition") {
+  Recognition.made = [];
+  if (name) globalThis[name] = Recognition;
+  globalThis.isSecureContext = true;
+  t.after(() => { for (const k of ["SpeechRecognition", "webkitSpeechRecognition", "isSecureContext"]) delete globalThis[k]; });
+}
+/// A writable conversation with words in its box and the voice panel open.
+async function dictating(t, name) {
+  hearing(t, name);
+  const page = await talking();
+  t.after(page.view.close);
+  page.type("typed");
+  const [mic] = mics(page.draw());
+  assert.ok(mic, "the composer offers voice input");
+  assert.ok(mic.className.split(" ").includes("mic"));
+  mic.onclick({ preventDefault() {} });
+  const press = (word) => {
+    const found = button(page.draw(), word);
+    assert.ok(found, `the panel has ${word}`);
+    found.onclick({ preventDefault() {} });
+  };
+  const running = () => Recognition.made.filter((r) => r.started);
+  return { ...page, press, running };
+}
+const quiet = () => new Promise((r) => setTimeout(r, 20));
+
+for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
+  test(`voice input with ${name} starts only when asked, adds final words once and sends nothing`, async (t) => {
+    const { draw, field, press, running } = await dictating(t, name);
+    const panel = draw();
+    const [select] = selects(panel);
+    assert.ok(select, "a language can be chosen");
+    const options = every_node(select, (n) => n.nodeName === "option");
+    const chosen = options.find((o) => o.selected !== undefined && o.selected !== false)?.value ?? select.value ?? options[0]?.value;
+    assert.equal(chosen, "ko-KR");
+    assert.match(panel.textContent, /privacy|audio|speech (service|recognition)/i);
+    for (const word of ["Start", "Cancel"]) assert.ok(button(panel, word), word);
+    assert.equal(button(panel, "Stop"), undefined, "no stop action before Start");
+    await quiet();
+    assert.equal(running().length, 0, "opening the panel does not listen");
+
+    press("Start");
+    assert.equal(running().length, 1);
+    const [heard] = running();
+    assert.deepEqual([heard.started, heard.lang], [1, "ko-KR"]);
+    heard.emit("start");
+    heard.say(0, ["\uc548\ub155", false]);
+    assert.equal((draw(), field().value), "typed", "what may still change is not in the draft");
+    heard.say(0, ["\uc548\ub155\ud558\uc138\uc694", true]);
+    heard.say(0, ["\uc548\ub155\ud558\uc138\uc694", true]);
+    field().onkeydown({ key: "Enter", ctrlKey: true, preventDefault() {} });
+    assert.deepEqual(sent, [], "Ctrl+Enter cannot send a partial dictation");
+    heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11", false]);
+    press("Stop");
+    assert.ok(heard.stopped, "stop lets the last words come");
+    heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11\uc2b5\ub2c8\ub2e4", true]);
+    heard.emit("end");
+    await quiet();
+    draw();
+    assert.match(field().value, /^typed\s+\uc548\ub155\ud558\uc138\uc694\s+\ubc18\uac11\uc2b5\ub2c8\ub2e4$/);
+    assert.equal(draft(ID), field().value, "the words are kept like typed ones");
+    assert.equal(running().length, 1, "it does not start again by itself");
+    assert.deepEqual(sent, []);
+  });
+
+test("voice input listens in the language that was chosen", async (t) => {
+  const { draw, press, running } = await dictating(t);
+  const panel = draw();
+  const [select] = selects(panel);
+  assert.ok(every_node(select, (n) => n.nodeName === "option").some((o) => o.value === "en-US"));
+  select.value = "en-US";
+  (select.onchange ?? select.oninput)?.({ target: select });
+  // The same tree: this page does not keep a choice over a redraw as a browser does.
+  button(panel, "Start").onclick({ preventDefault() {} });
+  assert.equal(running()[0]?.lang, "en-US");
+  press("Cancel");
+});
+
+for (const [how, leave] of [["Cancel", ({ press }) => press("Cancel")], ["leaving the conversation", ({ view }) => view.close()]])
+  test(`no words come into the draft after ${how}`, async (t) => {
+    const page = await dictating(t);
+    page.press("Start");
+    const [heard] = page.running();
+    heard.emit("start");
+    heard.say(0, ["discarded", true]);
+    leave(page);
+    assert.ok(heard.aborted, "what is being heard is thrown away");
+    heard.say(0, ["too late", true]);
+    heard.emit("end");
+    await quiet();
+    page.draw();
+    assert.deepEqual([page.field().value, draft(ID), sent], ["typed", "typed", []]);
+  });
+
+test("voice input is offered only in the box of a Pi session that may be written to", async (t) => {
+  hearing(t);
+  const reader = await talking({ read_only: true });
+  await until("it is told", () => /This login only reads\./.test(reader.text()));
+  assert.deepEqual(mics(reader.draw()), []);
+  reader.view.close();
+  const worker = beside(() => runView("r1", "report", () => {}), [session()], { run: made(1, { status: "running", finished_at: null, session: ID, provider: "claude", instructions: [] }) });
+  await worker.settled();
+  assert.ok(worker.draw().querySelector("textarea"));
+  assert.deepEqual(mics(worker.draw()), []);
+  worker.view.close();
+  assert.deepEqual(Recognition.made, []);
+});
+
+test("a denied microphone is reported without the service text and a new attempt keeps the draft", async (t) => {
+  const page = await dictating(t);
+  page.press("Start");
+  const [first] = page.running();
+  const late = first.onresult;
+  first.emit("error", { error: "not-allowed", message: "private diagnostic" });
+  assert.match(page.text(), /Microphone access denied/);
+  assert.doesNotMatch(page.text(), /private diagnostic/);
+  page.press("Start");
+  late({ results: [Object.assign([{ transcript: "late" }], { isFinal: true })] });
+  const second = page.running()[1];
+  page.type("edited");
+  second.say(0, ["추가", true]);
+  second.emit("end");
+  assert.equal((page.draw(), page.field().value), "edited 추가");
+  assert.deepEqual(sent, []);
+});
+
+test("voice input respects IME composition and the message byte limit", async (t) => {
+  const page = await dictating(t);
+  page.press("Start");
+  const [heard] = page.running();
+  page.field().heard.compositionstart();
+  heard.say(0, ["추가", true]);
+  heard.emit("end");
+  page.field().heard.compositionend();
+  page.type("작성 중");
+  await until("the last IME input and dictation", () => (page.draw(), page.field().value === "작성 중 추가"));
+  const long = "a".repeat(16380);
+  page.type(long);
+  mics(page.draw())[0].onclick();
+  page.press("Start");
+  const more = page.running()[1];
+  more.say(0, ["한글", true]);
+  more.emit("end");
+  assert.match(page.text(), /exceed 16 KiB/);
+  assert.equal(page.field().value, long);
+  assert.deepEqual(sent, []);
+});
+
+test("hiding the page or restarting Pi aborts voice input and drops incoming words", async (t) => {
+  const page = await dictating(t);
+  let hidden;
+  document.addEventListener = (name, fn) => { if (name === "visibilitychange") hidden = fn; };
+  document.removeEventListener = (name, fn) => { if (hidden === fn) hidden = null; };
+  t.after(() => { delete document.addEventListener; delete document.removeEventListener; document.visibilityState = "visible"; });
+  page.press("Start");
+  const [first] = page.running();
+  first.say(0, ["discard", true]);
+  document.visibilityState = "hidden";
+  hidden();
+  assert.equal(first.aborted, 1);
+  assert.equal(hidden, null);
+  document.visibilityState = "visible";
+  mics(page.draw())[0].onclick();
+  page.press("Start");
+  const second = page.running()[1];
+  page.state.session.boot = "different";
+  await page.look();
+  assert.equal(second.aborted, 1);
+  assert.equal(hidden, null);
+  assert.equal(draft(ID), "typed");
+  assert.deepEqual(sent, []);
+});
+
+// The fallback is useful even where the browser exposes no API.
+test("a browser without speech recognition keeps the box, and nothing there can start", async (t) => {
+  hearing(t, null);
+  const { type, draw, field, view } = await talking();
+  t.after(view.close);
+  type("typed");
+  const [mic] = mics(draw());
+  mic.onclick();
+  assert.match(draw().textContent, /not available.*keyboard/i);
+  assert.equal(button(draw(), "Start"), undefined);
+  await quiet();
+  assert.deepEqual([(draw(), field().value), sent], ["typed", []]);
 });

@@ -595,6 +595,62 @@ impl Results {
     }
 }
 
+/// Opt-in bounds on what work may use. Only the user's config has them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resources {
+    /// The total CPU budget.
+    pub cpus: u16,
+    /// Optional ceiling for one project, across all its sessions.
+    pub project_cpus: Option<u16>,
+    /// Parallelism hint for each launch.
+    pub threads: Option<u16>,
+    /// The memory and task bounds apply per project.
+    pub memory_high_mib: Option<u64>,
+    pub memory_max_mib: Option<u64>,
+    pub tasks_max: Option<u32>,
+}
+
+impl Resources {
+    pub(crate) fn ceiling(&self) -> u16 {
+        self.project_cpus.unwrap_or(self.cpus)
+    }
+
+    fn check(&self) -> std::result::Result<(), String> {
+        if self.cpus == 0 {
+            return Err("resources.cpus: at least 1".into());
+        }
+        if !(1..=self.cpus).contains(&self.ceiling()) {
+            return Err("resources.project_cpus: 1 to resources.cpus".into());
+        }
+        if self
+            .threads
+            .is_some_and(|n| !(1..=self.ceiling()).contains(&n))
+        {
+            return Err("resources.threads: 1 to the project CPU budget".into());
+        }
+        for (key, mib) in [
+            ("memory_high_mib", self.memory_high_mib),
+            ("memory_max_mib", self.memory_max_mib),
+        ] {
+            if mib.is_some_and(|n| n == 0 || n.checked_mul(1 << 20).is_none()) {
+                return Err(format!(
+                    "resources.{key}: at least 1, and its bytes must fit in 64 bits"
+                ));
+            }
+        }
+        if let (Some(high), Some(max)) = (self.memory_high_mib, self.memory_max_mib)
+            && high > max
+        {
+            return Err("resources.memory_high_mib: at most memory_max_mib".into());
+        }
+        if self.tasks_max == Some(0) {
+            return Err("resources.tasks_max: at least 1".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -618,6 +674,7 @@ pub struct Config {
     pub bash: bool,
     pub goal: GoalSettings,
     pub local: LocalSettings,
+    pub resources: Option<Resources>,
     pub providers: BTreeMap<String, Provider>,
     pub accounts: BTreeMap<String, Account>,
     pub network: Network,
@@ -641,6 +698,7 @@ impl Default for Config {
             bash: true,
             goal: GoalSettings::default(),
             local: LocalSettings::default(),
+            resources: None,
             providers: BTreeMap::new(),
             accounts: BTreeMap::new(),
             network: Network::default(),
@@ -735,6 +793,9 @@ impl Config {
             return Err("local.workers: 1 to 64 runs per server".into());
         }
         self.local.settle_groups()?;
+        if let Some(resources) = &self.resources {
+            resources.check()?;
+        }
         if let Height::Rows(rows) = self.hud.height
             && !(2..=60).contains(&rows)
         {
@@ -1307,6 +1368,44 @@ mod tests {
         assert_eq!(at("a@1").as_deref(), Some("~/d/in"));
         assert_eq!((at("a@2").as_deref(), at("a@3")), (Some("/a"), None));
         assert!(toml::from_str::<Project>("[machines.lab.datasets]").is_err());
+    }
+
+    #[test]
+    fn resources_are_off_unless_the_user_sets_usable_bounds() {
+        assert!(Config::default().resources.is_none());
+        let load = |text: &str| {
+            let cfg = Config::parse(&format!("[resources]\n{text}"));
+            cfg.and_then(|c| c.checked(Path::new(".")))
+        };
+        assert!(load("cpus = 4\nthreads = 4\nmemory_max_mib = 17592186044415").is_ok());
+        let set = load("cpus = 2\nmemory_high_mib = 8\nmemory_max_mib = 8\ntasks_max = 1");
+        let set = set.unwrap().resources.unwrap();
+        assert_eq!((set.cpus, set.threads, set.tasks_max), (2, None, Some(1)));
+        for (text, said) in [
+            ("", "cpus"),
+            ("cpus = 0", "resources.cpus"),
+            ("cpus = 2\nproject_cpus = 0", "resources.project_cpus"),
+            ("cpus = 2\nproject_cpus = 3", "resources.project_cpus"),
+            (
+                "cpus = 2\nproject_cpus = 1\nthreads = 2",
+                "resources.threads",
+            ),
+            ("cpus = 2\nthreads = 0", "resources.threads"),
+            ("cpus = 2\nthreads = 3", "resources.threads"),
+            ("cpus = 2\nmemory_high_mib = 0", "memory_high_mib"),
+            ("cpus = 2\nmemory_max_mib = 0", "memory_max_mib"),
+            ("cpus = 2\nmemory_max_mib = 17592186044416", "64 bits"),
+            (
+                "cpus = 2\nmemory_high_mib = 2\nmemory_max_mib = 1",
+                "at most memory_max_mib",
+            ),
+            ("cpus = 2\ntasks_max = 0", "resources.tasks_max"),
+            ("cpus = 2\ncpu = 1", "unknown field"),
+        ] {
+            let error = load(text).unwrap_err();
+            assert!(error.contains(said), "{text}: {error}");
+        }
+        assert!(toml::from_str::<Project>("[resources]\ncpus = 1").is_err());
     }
 
     #[test]

@@ -106,6 +106,11 @@ pub struct Quota {
     pub kept: bool,
 }
 
+/// Without a reset time, a measured percentage is good for at most an hour.
+pub(crate) fn until(observed_at: i64, resets_at: Option<i64>) -> i64 {
+    resets_at.unwrap_or_else(|| observed_at.saturating_add(3600))
+}
+
 impl Quota {
     /// Active windows that apply to `group` and have not reset since they were
     /// observed. A window past its reset time says nothing about now, and one
@@ -115,9 +120,7 @@ impl Quota {
         self.windows
             .iter()
             .filter(move |w| w.group.is_none() || group.is_none() || w.group.as_deref() == group)
-            .filter(move |w| {
-                w.cause().is_some() || w.resets_at.unwrap_or(self.observed_at + 3600) > now
-            })
+            .filter(move |w| w.cause().is_some() || until(self.observed_at, w.resets_at) > now)
     }
 
     /// The most used window that applies to `group` and has not reset since it

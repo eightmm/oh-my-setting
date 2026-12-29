@@ -3,7 +3,7 @@
 // and says what it does. The web may then ask one thing. It is described in
 // docs/web.md; tests/fixtures/pi-chat.json has a sample of each line.
 import { randomBytes } from "node:crypto";
-import { chmodSync, createReadStream, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, createReadStream, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -27,6 +27,9 @@ const WROTE = 4 * KIB;
 const ARGS = KIB;
 /** A message of the user, and how many of them are kept, told and may wait. */
 const TEXT = 16 * KIB;
+const PICTURES = 6;
+/** Of a picture that a page gives, by the name under which `oms web` keeps it. */
+const PICTURE = /^[0-9a-f]{32}\.(png|jpeg|webp)$/;
 const KEPT = 64;
 const TOLD = 32;
 const WAITING = 8;
@@ -72,6 +75,7 @@ interface Sent {
 	id: string;
 	session: string;
 	text: string;
+	pictures: string[];
 	state: "handed" | "delivered" | "begun" | "returned" | "lost" | "unknown";
 	why: string | null;
 	/** Pi put it into its queue. */
@@ -89,6 +93,9 @@ interface Sent {
 /** The key that holds a message's id in the conversation, beside what Pi keeps of it. */
 const OMS_ID = "omsId";
 type Tagged = { [OMS_ID]?: string };
+/** An entry about a message that stands without its id in the conversation: which one it is, or null if nobody can say. */
+const NOTE = "oms-web";
+type Note = { id?: string; entry?: string | null };
 /** Where a message was given first, and how many seconds ago. */
 type First = { boot?: unknown; age?: unknown } | undefined;
 
@@ -225,22 +232,26 @@ export interface ChatHost {
 }
 
 /**
- * Whether the file of a conversation holds the message; undefined if nobody can say. It is read
- * in pieces, since it can be large and Pi goes on meanwhile, and only while somebody waits.
+ * Whether the file of a conversation holds the message; undefined if nobody can say, also where
+ * it is only noted. It is read in pieces, since it can be large and Pi goes on meanwhile, and only
+ * while somebody waits.
  */
 async function written(file: string | undefined, id: string, gone: () => boolean): Promise<boolean | undefined> {
 	if (!file) return false;
 	const key = Buffer.from(`"${OMS_ID}":"${id}"`);
+	const note = Buffer.from(`"customType":"${NOTE}","data":{"id":"${id}"`);
+	let noted = false;
 	let end = Buffer.alloc(0);
 	try {
 		for await (const chunk of createReadStream(file, { highWaterMark: KIB * KIB })) {
 			if (gone()) return undefined;
 			const part = Buffer.concat([end, chunk]);
 			if (part.includes(key)) return true;
+			noted ||= part.includes(note);
 			// The next piece can begin inside the key.
-			end = part.subarray(-key.length);
+			end = part.subarray(-note.length);
 		}
-		return false;
+		return noted ? undefined : false;
 	} catch (e) {
 		return (e as NodeJS.ErrnoException).code === "ENOENT" ? false : undefined;
 	}
@@ -272,9 +283,24 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		m.why = why;
 	};
 	const over = async () => host.session() !== session && (await left.promise) !== "reload";
-	/** The entry of a message: written with it, so it is there after a restart too. */
-	const stored = (ctx: ExtensionContext, id: string) =>
-		ctx.sessionManager.getEntries().findLast((e) => e.type === "message" && (e.message as Tagged)[OMS_ID] === id)?.id;
+	/** The entry of a message, written with it or noted, so it is there after a restart too; null if nobody can say. */
+	const stored = (ctx: ExtensionContext, id: string): string | null | undefined => {
+		const noted = (e: SessionEntry) => (e.type === "custom" && e.customType === NOTE ? (e.data as Note) : undefined);
+		const found = ctx.sessionManager.getEntries().findLast((e) => (e.type === "message" ? (e.message as Tagged)[OMS_ID] : noted(e)?.id) === id);
+		return found && (found.type === "message" ? found.id : (noted(found)?.entry ?? null));
+	};
+	/** Another extension had a hand in it, so the conversation does not hold its id. No model gets an entry of this kind. */
+	const note = (m: Sent) => {
+		try {
+			pi.appendEntry(NOTE, { id: m.id, entry: m.entry } satisfies Note);
+		} catch {
+			// The disk is full, or Pi leaves the session: without it only a restart forgets the message.
+		}
+	};
+	const unsure = (m: Sent, why: string) => {
+		set(m, "unknown", why);
+		note(m);
+	};
 
 	/** Looks what became of the messages that are not in the conversation yet. Without a page nobody asks, so no timer does. */
 	function look(ctx: ExtensionContext, settled = false): void {
@@ -287,22 +313,29 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			if (m.seen !== undefined) {
 				// Another extension can drop the id; the message is then the next one all the same.
 				const next = ctx.sessionManager.getEntries().slice(m.seen).find((e) => e.type === "message");
-				const same = next?.type === "message" && next.message.role === "user" && !(OMS_ID in next.message);
-				m.entry = stored(ctx, m.id) ?? (same ? next.id : null);
+				const same = next?.type === "message" && next.message.role === "user" && !(next.message as Tagged)[OMS_ID];
+				m.entry = stored(ctx, m.id) ?? null;
+				if (!m.entry && same) {
+					m.entry = next.id;
+					note(m);
+				}
 				if (m.entry) set(m, "delivered");
 				else if (settled) set(m, "lost", "Pi could not store it");
 			} else if (m.state !== "handed") {
 				continue;
 			} else if (m.passed === undefined) {
-				if (now - m.at > PASS_MS) set(m, "unknown", TAKEN);
+				if (now - m.at > PASS_MS) unsure(m, TAKEN);
+			} else if (!m.queued && m.passed < changed) {
+				// Now, whatever else waits, and not when the turn ends: the model is asked next, and Pi may not live so long.
+				unsure(m, TAKEN);
 			} else if (ctx.hasPendingMessages()) {
 				m.gone = undefined;
 			} else if (m.queued) {
 				if (!settled && now - (m.gone ??= now) < GONE_MS) continue;
 				if (flat(ctx.ui.getEditorText()).includes(flat(m.text))) set(m, "returned");
-				else set(m, "unknown", TAKEN);
+				else unsure(m, TAKEN);
 			} else if (settled || (idle && now - m.passed > BEGIN_MS)) {
-				set(m, "unknown", "Pi began nothing with it");
+				unsure(m, "Pi began nothing with it");
 			}
 		}
 	}
@@ -332,6 +365,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			asks,
 			turn: self.turn,
 			model: model ? cut(`${model.provider}/${model.id}`, KIB).text : null,
+			pictures: sees(model),
 			sent: mine().slice(-TOLD).map(({ id, state, why, queued, entry }) => ({ id, state, why, queued, entry })),
 		};
 		const all = JSON.stringify([now, sessionManager.getLeafId()]);
@@ -357,15 +391,32 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	const isId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
 	const isText = (text: unknown): text is string => typeof text === "string" && text !== "" && Buffer.byteLength(text) <= TEXT;
 
+	/** Also not if the user told Pi to keep pictures from every model: it then sends the words alone. */
+	const sees = (model: ExtensionContext["model"]): boolean => Boolean(model?.input.includes("image")) && !pi.getSettings().images?.blockImages;
+	/** Pi adds a note to the words of a picture that it made smaller. */
+	const is = (m: Sent, text: string): boolean => m.text === text || Boolean(m.pictures?.length && text.startsWith(`${m.text}\n\n[Image`));
+	const arePictures = (all: unknown): all is string[] => Array.isArray(all) && all.length <= PICTURES && all.every((name) => typeof name === "string" && PICTURE.test(name));
+
+	/** One picture of an entry: a line with its size, then its bytes. */
+	function picture(ctx: ExtensionContext, { entry, n }: Record<string, unknown>): Buffer | object {
+		const at = typeof entry === "string" ? ctx.sessionManager.getEntry(entry) : undefined;
+		const content = at?.type === "message" && "content" in at.message ? at.message.content : at?.type === "custom_message" ? at.content : undefined;
+		const found = blocks(content, "image")[n as number];
+		if (typeof found?.data !== "string") return error("failed", "there is no such picture");
+		const bytes = Buffer.from(found.data, "base64");
+		return Buffer.concat([Buffer.from(line({ v: 1, size: bytes.length })), bytes]);
+	}
+
 	/** Gives Pi a message of the user, once for each id. No `await` in here: what is looked at first still holds when Pi gets it. */
 	function send(ctx: ExtensionContext, ask: Record<string, unknown>, barred: string | undefined, file: boolean | undefined) {
-		const { id, text, when } = ask;
-		if (!isId(id) || !isText(text) || (when !== "now" && when !== "after")) return error("failed", "not a message");
+		const { id, text, when, pictures = [] } = ask;
+		if (!isId(id) || !isText(text) || (when !== "now" && when !== "after") || !arePictures(pictures)) return error("failed", "not a message");
 		const say = (state: Sent["state"] | "refused", why: string | null = null) => ({ v: 1, state, why });
 		look(ctx);
 		const known = self.sent.find((m) => m.id === id);
-		if (known) return known.text === text ? say(known.state, known.why) : say("refused", "other words were sent with this id");
-		if (stored(ctx, id)) return say("delivered");
+		if (known) return known.text === text && `${known.pictures ?? []}` === `${pictures}` ? say(known.state, known.why) : say("refused", "other words were sent with this id");
+		const entry = stored(ctx, id);
+		if (entry !== undefined) return entry ? say("delivered") : say("unknown", TAKEN);
 		// Another process got it first. It may have written it after this one had read the file.
 		// If it did not, it may still have it, unless this one began later. A clock can stand
 		// still while the computer sleeps.
@@ -384,13 +435,21 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			: barred ? barred
 			: waiting.length >= WAITING ? `${WAITING} messages wait already`
 			: waiting.some((m) => m.text === text) ? "the same words wait already"
+			: pictures.length && !sees(ctx.model) ? `${cut(ctx.model.id, 100).text} sees no pictures`
 			: undefined;
 		if (refused) return say("refused", refused);
-		const m: Sent = { id, session, text, state: "handed", why: null, queued: false, entry: null, at: performance.now() };
+		let images: { type: "image"; data: string; mimeType: string }[];
+		try {
+			const from = join(stateRoot(), "web", "pictures");
+			images = pictures.map((name) => ({ type: "image", data: readFileSync(join(from, name), "base64"), mimeType: `image/${name.split(".")[1]}` }));
+		} catch {
+			return say("refused", "a picture could not be read; add it again");
+		}
+		const m: Sent = { id, session, text, pictures, state: "handed", why: null, queued: false, entry: null, at: performance.now() };
 		if (self.sent.length >= KEPT) self.sent.splice(Math.max(0, self.sent.findIndex((old) => old.state !== "handed")), 1);
 		self.sent.push(m);
 		try {
-			pi.sendUserMessage(text, { deliverAs: when === "after" ? "followUp" : "steer" });
+			pi.sendUserMessage(images.length ? [{ type: "text", text }, ...images] : text, { deliverAs: when === "after" ? "followUp" : "steer" });
 		} catch (e) {
 			self.sent.splice(self.sent.indexOf(m), 1);
 			return say("refused", (e as Error).message.slice(0, KIB));
@@ -416,7 +475,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 
 	/** Nothing when the asker has left: what nobody waits for is not carried out. */
 	async function answer(ask: Record<string, unknown> | null, gone: () => boolean): Promise<object | undefined> {
-		if (ask?.v !== 1 || !["talk", "send", "stop", "tell"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
+		if (ask?.v !== 1 || !["talk", "send", "stop", "tell", "picture"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
 		// It can start the core and read a large file, so the rest is looked at after it.
 		let barred: string | undefined;
 		let file: boolean | undefined = false;
@@ -432,6 +491,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		}
 		if (ask.op === "send") return send(here, ask, barred, file);
 		if (ask.op === "tell") return tell(ask);
+		if (ask.op === "picture") return picture(here, ask);
 		return ask.op === "stop" ? stop(here, ask) : talk(here, ask);
 	}
 
@@ -470,7 +530,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			}
 			if (gone || !said) return void socket.destroy();
 			socket.setTimeout(IDLE_MS);
-			socket.end(line(said));
+			socket.end(Buffer.isBuffer(said) ? said : line(said));
 		};
 		socket.on("data", (chunk) => {
 			if (asked) return;
@@ -536,7 +596,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			for (const m of mine()) {
 				if (m.state !== "handed") continue;
 				// What did not pass, or passed before an unknown one was stored, may be in the conversation.
-				if (m.passed === undefined || m.passed < changed) set(m, "unknown", TAKEN);
+				if (m.passed === undefined || m.passed < changed) unsure(m, TAKEN);
 				else set(m, "lost", ELSEWHERE);
 			}
 		}
@@ -558,8 +618,11 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			}
 			m.passed = performance.now();
 			m.queued = event.streamingBehavior !== undefined;
+			if (m.state === "unknown") set(m, "handed");
 		} else {
 			others++;
+			// An extension loaded before OMS may have changed the words of one that has not passed.
+			if (here && event.source === "extension") for (const m of mine()) if (m.state === "handed" && m.passed === undefined) unsure(m, TAKEN);
 		}
 		if (!event.streamingBehavior) starting = true;
 		return undefined;
@@ -575,7 +638,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		// An extension loaded later held the message until Pi had left the session. Nothing can stop
 		// that run any more, so it is not begun: Pi waits nowhere for a prompt that an extension gave
 		// it. For one that was typed it does, and would read no other.
-		const m = event.messageType === "user" ? mine().find((m) => m.passed !== undefined && m.seen === undefined && m.text === event.prompt) : undefined;
+		const m = event.messageType === "user" ? mine().find((m) => m.passed !== undefined && m.seen === undefined && is(m, event.prompt)) : undefined;
 		if (m && (await over()) && m.state === "lost") await new Promise(() => {});
 		if (!here) return;
 		self.turn++;
@@ -599,7 +662,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		self.rev++;
 		if (message.role !== "user") return undefined;
 		const text = words(message.content);
-		const same = mine().filter((m) => m.passed !== undefined && m.seen === undefined && m.state !== "lost" && m.text === text);
+		const same = mine().filter((m) => m.passed !== undefined && m.seen === undefined && m.state !== "lost" && is(m, text));
 		const m = same.find((m) => m.state === "handed") ?? same[0];
 		if (!m) {
 			if (others > 0) others--;

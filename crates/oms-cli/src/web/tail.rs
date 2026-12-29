@@ -17,7 +17,7 @@ use std::{
 };
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, mpsc},
-    time::{Instant, Interval, interval_at, sleep, timeout},
+    time::{Instant, Interval, interval_at, sleep, sleep_until, timeout_at},
 };
 
 const EVERY: Duration = Duration::from_secs(1);
@@ -37,6 +37,8 @@ const BEHIND: usize = 128;
 const WATCHED: usize = 8;
 /// The Pi processes are given up for this round: the runs do not wait longer for them.
 const TALK: Duration = Duration::from_secs(2);
+/// Looks at the conversations in one round while a Pi writes in one; else there is one.
+const LOOKS: u32 = 3;
 
 /// What a page looks at more closely.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -187,7 +189,7 @@ impl Tail {
             if sweep {
                 swept = Some(Instant::now());
             }
-            let (runs, sessions) = self.hub().meet();
+            let (runs, mut sessions) = self.hub().meet();
             let its = server.clone();
             let looked = tokio::task::spawn_blocking(move || {
                 let mut index = index;
@@ -204,8 +206,18 @@ impl Tail {
             self.publish(news);
             // Last, so that no Pi holds up what the runs have to tell.
             let talks = async {
-                if let Ok(news) = timeout(TALK, heard(&server, &sessions, &mut seen)).await {
+                let began = Instant::now();
+                for n in 0..LOOKS {
+                    // At fixed times, so that a Pi that says nothing makes the round no longer.
+                    sleep_until(began + EVERY / LOOKS * n).await;
+                    let news = timeout_at(began + TALK, heard(&server, &sessions, &mut seen));
+                    let Ok(news) = news.await else { return };
                     self.send(news);
+                    if !seen.values().any(|s| s.works) {
+                        return;
+                    }
+                    // Who has just begun to watch has heard of it now.
+                    sessions.values_mut().for_each(|new| *new = false);
                 }
             };
             tokio::join!(talks, sleep(EVERY));

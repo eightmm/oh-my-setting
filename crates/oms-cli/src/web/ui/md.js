@@ -14,6 +14,19 @@ const inline = (text, links) =>
 
 const FENCE = /^\s*(```|~~~)/;
 const HEAD = /^(#{1,6})\s+(.*)$/;
+const QUOTE = /^\s{0,3}>\s?/;
+const RULE = /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
+const ROW = /^\s*\|/;
+/// What stands below the head of a table, and only there.
+const BELOW = /^[\s|:-]*-[\s|:-]*$/;
+const cells = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split(/(?<!\\)\|/).map((c) => c.trim().replaceAll("\\|", "|"));
+
+function table(lines, links) {
+  const [head, , ...body] = lines.map(cells);
+  const row = (tag) => (all) => h("tr", null, head.map((_, i) => h(tag, null, inline(all[i] ?? "", links))));
+  return h("div.wide", { tabindex: "0" }, h("table", null, h("thead", null, row("th")(head)), h("tbody", null, body.map(row("td")))));
+}
+
 const ITEM = /^(\s*)(?:[-*+]|(\d{1,4})[.)])\s+(.*)$/;
 
 export function markdown(text, links = false) {
@@ -30,11 +43,24 @@ export function markdown(text, links = false) {
     const fence = FENCE.exec(line);
     const head = HEAD.exec(line);
     const item = ITEM.exec(line);
-    if (fence || /^\s*\|/.test(line)) {
-      // Code, or a table, which keeps its own columns.
+    if (QUOTE.test(line)) {
+      flush();
+      const body = [line];
+      while (i + 1 < lines.length && QUOTE.test(lines[i + 1])) body.push(lines[++i]);
+      out.push(h("blockquote", null, inline(body.map((l) => l.replace(QUOTE, "")).join("\n"), links)));
+    } else if (RULE.test(line)) {
+      flush();
+      out.push(h("hr"));
+    } else if (ROW.test(line) && BELOW.test(lines[i + 1] ?? "")) {
+      flush();
+      const body = [line];
+      while (i + 1 < lines.length && ROW.test(lines[i + 1])) body.push(lines[++i]);
+      out.push(table(body, links));
+    } else if (fence || ROW.test(line)) {
+      // Code, or lines with columns of their own.
       flush();
       const body = fence ? [] : [line];
-      const more = fence ? (l) => !l.trim().startsWith(fence[1]) : (l) => /^\s*\|/.test(l);
+      const more = fence ? (l) => !l.trim().startsWith(fence[1]) : (l) => ROW.test(l);
       while (i + 1 < lines.length && more(lines[i + 1])) body.push(lines[++i]);
       if (fence) i++;
       out.push(h("pre", { tabindex: "0" }, body.join("\n")));

@@ -194,10 +194,16 @@ fn the_conversations_of_open_sessions_are_listed_and_shown() {
     });
     let row = with(http["session"]["session"].clone(), ours);
     let mut want = http["sessions"].clone();
-    want["sessions"][0] = row.clone();
+    // The list has the last thing that was said, asked for once while nothing changes.
+    let last = json!({"kind": "assistant", "text": "I run them.", "at": 1798509001});
+    want["sessions"][0] = with(row.clone(), json!({"last": last}));
     want["silent"] = json!([]);
     want["others"] = json!([other]);
     assert_eq!(told(&web, "/sessions"), want);
+    assert_eq!(told(&web, "/sessions"), want);
+    let asked = json!({"v": 1, "op": "talk", "session": S1, "limit": 40});
+    assert_eq!(pi.heard(), [asked]);
+    pi.heard.lock().unwrap().clear();
 
     // The same body as the page is tested with, but for what is hidden or cut anew here.
     let mut want = http["session"].clone();
@@ -605,7 +611,28 @@ fn a_page_that_follows_a_conversation_hears_of_it_and_no_other_does() {
     assert_eq!(until(&mut first, "talk"), json!({"id": S1}));
     assert!(was > 3, "{was}");
 
-    drop((first, second, plain));
+    // One at work is asked more often than one that waits. Who comes to it hears once of what
+    // does not change.
+    drop(first);
+    let looks = |state: &str| {
+        grow(&two, "state", json!(state));
+        std::thread::sleep(Duration::from_millis(1300));
+        let mut new = Page::open(&web, &format!("?session={S2}"), None);
+        assert_eq!(until(&mut new, "talk"), json!({"id": S2}));
+        let was = met(&two);
+        std::thread::sleep(Duration::from_secs(4));
+        let looks = met(&two) - was;
+        save(&store, &record(&rig, state, 5, RunStatus::Succeeded));
+        let names: Vec<_> =
+            std::iter::from_fn(|| Some(new.next().1).filter(|n| n != "run")).collect();
+        assert!(!names.contains(&"talk".into()), "{state}: {names:?}");
+        looks
+    };
+    let (idle, working) = (looks("idle"), looks("working"));
+    assert!((2..=6).contains(&idle), "{idle}");
+    assert!((7..=16).contains(&working), "{working}");
+
+    drop((second, plain));
     std::thread::sleep(Duration::from_millis(2500));
     let before = (met(&one), met(&two));
     std::thread::sleep(Duration::from_millis(1500));
@@ -953,6 +980,9 @@ fn whether_a_message_got_there_is_said_only_when_it_is_known() {
     let got = send("both");
     let why = "this conversation is open in two Pi processes (PID 20 and 21); close one";
     assert_eq!(said(&got), (409, json!({"result": "refused", "why": why})));
+    let again = post(&web, "sessions/both/send", &sample()["http"]["again"]);
+    let want = json!({"result": "unknown", "why": why});
+    assert_eq!(said(&again), (200, want), "one of them may have it");
     assert!(two.iter().all(|pi| pi.heard().is_empty()));
 
     let log = log(&rig);
@@ -966,6 +996,7 @@ fn whether_a_message_got_there_is_said_only_when_it_is_known() {
         "refused",
         "refused",
         "refused",
+        "unknown",
     ]);
     assert_eq!(results, want);
     let log = rig.read(ACTIONS);
@@ -1048,6 +1079,9 @@ fn pi_is_opened_once_in_a_project_and_outlives_the_server() {
     };
     rig.put(".config/oms/config.toml", "tmux = false\n");
     refused("`tmux = false`");
+    rig.put(".config/oms/config.toml", "[resources]\ncpus = 2\n");
+    refused("XDG_RUNTIME_DIR");
+    assert!(desk.opened().is_empty());
     fs::remove_file(rig.home.join(".config/oms/config.toml")).unwrap();
     for (path, why) in [
         (rig.home.join("bin/pi"), "`pi` is not in the PATH"),
@@ -1082,7 +1116,10 @@ fn pi_is_opened_once_in_a_project_and_outlives_the_server() {
         desk.opened().lines().count() == 1 && shown() == here
     });
     assert!(desk.opened().contains(" pi "), "{}", desk.opened());
+    // Limits apply to new panes, not an already open one.
+    rig.put(".config/oms/config.toml", "[resources]\ncpus = 2\n");
     assert_eq!(said(&open(json!({}))), (200, already));
+    fs::remove_file(rig.home.join(".config/oms/config.toml")).unwrap();
     let got = said(&post(&web, &format!("projects/{other}/open"), &json!({})));
     assert_eq!(
         got,
@@ -1120,4 +1157,256 @@ fn pi_is_opened_once_in_a_project_and_outlives_the_server() {
         "{}",
         got.2
     );
+}
+
+/// A picture that is text as well, of so many pixels a side.
+fn webp(side: u8) -> String {
+    let side = char::from(side - 1);
+    format!("RIFF\x16\0\0\0WEBPVP8X\n\0\0\0\0\0\0\0{side}\0\0{side}\0\0")
+}
+
+#[test]
+fn pictures_and_pdfs_that_a_text_names_can_be_opened_and_no_other_file() {
+    let rig = Rig::new();
+    let out = rig.repo.join("out");
+    fs::create_dir_all(&out).unwrap();
+    // The project is known from a run in it.
+    let mut run = record(&rig, "r1", 5, RunStatus::Succeeded);
+    save(&store(&rig), &run);
+    for (name, bytes) in [
+        ("a plot.webp", &*webp(5)),
+        ("paper.pdf", "%PDF-1.7 x"),
+        ("page.png", "<script>x</script>"),
+        (".env.png", &webp(5)),
+    ] {
+        fs::write(out.join(name), bytes).unwrap();
+    }
+    fs::write(rig.home.join("else.pdf"), "%PDF-1.7 y").unwrap();
+    std::os::unix::fs::symlink(rig.home.join("else.pdf"), out.join("link.pdf")).unwrap();
+    let text = format!(
+        "See `out/a plot.webp`, [it](out/paper.pdf), {}, out/page.png, out/.env.png, \
+         out/link.pdf, ../else.pdf, {}/else.pdf and out/none.pdf.",
+        out.join("paper.pdf").display(),
+        rig.home.display(),
+    );
+    let more = json!({"entries": [entry(&text, 0), entry("nothing", 0)]});
+    let said = greeting(&rig, 7, json!({}));
+    let pi = Pi::open(&rig, said, move |said, _| Some(talked(said, more.clone())));
+    let mut web = Web::known(&rig);
+    let talk = || web.read(&format!("/sessions/{S1}"))["entries"].take();
+    let all = talk();
+    assert!(all[1].get("files").is_none());
+    let files = all[0]["files"].as_array().unwrap();
+    let told: Vec<_> = files.iter().map(|f| (&f["name"], &f["kind"])).collect();
+    assert_eq!(
+        told,
+        [
+            (&json!("a plot.webp"), &json!("picture")),
+            (&json!("paper.pdf"), &json!("pdf"))
+        ]
+    );
+    assert_eq!(
+        (&files[0]["width"], &files[1]["size"]),
+        (&json!(5), &json!(10))
+    );
+    assert_eq!(talk()[0]["files"], json!(files), "a file keeps its name");
+
+    let path = |n: usize| format!("/api/v1/shown/{}", files[n]["id"].as_str().unwrap());
+    let picture = web.get(&path(0));
+    assert_eq!((picture.status, &picture.body), (200, &webp(5)));
+    assert!(picture.head.contains("content-type: image/webp\r\n"));
+    let paper = web.get(&path(1));
+    for header in [
+        "content-type: application/pdf\r\n",
+        "content-disposition: inline;",
+        "content-security-policy: default-src 'none'",
+        "cache-control: no-store\r\n",
+    ] {
+        assert!(paper.head.contains(header), "{header}: {}", paper.head);
+    }
+    // A page asks for all that it shows at once.
+    std::thread::scope(|s| {
+        let all: Vec<_> = (0..12)
+            .map(|_| s.spawn(|| web.get(&path(0)).status))
+            .collect();
+        assert!(all.into_iter().all(|got| got.join().unwrap() == 200));
+    });
+    let part = web.send("GET", &path(1), "Range: bytes=1-3\r\n", "");
+    assert_eq!((part.status, &*part.body), (206, "PDF"));
+    // A report names what it wrote where it wrote it: here only once its patch is in.
+    let report = |run: &RunRecord| {
+        save(&store(&rig), run);
+        fs::write(store(&rig).dir("r1").join("result.md"), "See out/paper.pdf").unwrap();
+        web.read("/runs/r1")["files"].as_array().unwrap().len()
+    };
+    assert_eq!(report(&run), 1);
+    run.mode = Mode::Write;
+    assert_eq!(report(&run), 0);
+    run.applied_at = Some(9);
+    assert_eq!(report(&run), 1);
+    // One that is made anew has another address, or a browser would keep the old one.
+    fs::write(out.join("a plot.webp"), webp(6)).unwrap();
+    let anew = &talk()[0]["files"][0];
+    assert_eq!((&anew["id"], &anew["width"]), (&files[0]["id"], &json!(6)));
+    assert_ne!(anew["at"], files[0]["at"]);
+    assert_eq!(web.get(&format!("{}?at=5", path(0))).body, webp(6));
+    // While something keeps putting a link there, never what it leads to.
+    let over = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !over.load(SeqCst) {
+                let new = out.join("new");
+                std::os::unix::fs::symlink(rig.home.join("else.pdf"), &new).unwrap();
+                fs::rename(&new, out.join("paper.pdf")).unwrap();
+                fs::write(&new, "%PDF-1.7 x").unwrap();
+                fs::rename(&new, out.join("paper.pdf")).unwrap();
+            }
+        });
+        let got: Vec<_> = (0..1500).map(|_| web.get(&path(1))).collect();
+        over.store(true, SeqCst);
+        let given = got.iter().filter(|g| g.status == 200).count();
+        assert!(
+            given > 0 && given < got.len(),
+            "{given}, so nothing was tried"
+        );
+        assert!(got.iter().all(|g| !g.body.contains("1.7 y")));
+    });
+    // It is another file by now, or none that is shown.
+    fs::write(out.join("paper.pdf"), "<script>x</script>").unwrap();
+    assert_eq!(web.get(&path(1)).status, 404);
+    fs::remove_file(out.join("paper.pdf")).unwrap();
+    std::os::unix::fs::symlink(rig.home.join("else.pdf"), out.join("paper.pdf")).unwrap();
+    assert_eq!(web.get(&path(1)).status, 404);
+    for no in ["/api/v1/shown/x", "/api/v1/shown/..%2Fout%2Fpaper.pdf"] {
+        assert!([400, 404].contains(&web.get(no).status), "{no}");
+    }
+    let place = path(0);
+    drop(pi);
+    let text = format!("See {}", out.join("a plot.webp").display());
+    let more = json!({"entries": [entry(&text, 0)]});
+    for dir in [&rig.home, Path::new("/")] {
+        let said = greeting(&rig, 8, json!({"cwd": dir.display().to_string()}));
+        let more = more.clone();
+        let _pi = Pi::open(&rig, said, move |said, _| Some(talked(said, more.clone())));
+        assert!(talk()[0].get("files").is_none(), "{dir:?} is no project");
+    }
+    web.cookie.clear();
+    assert_eq!(web.get(&place).status, 401);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_picture_goes_to_a_pi_that_takes_it_and_is_never_left_out() {
+    let rig = Rig::new();
+    let pi = obeys(&rig, 4242);
+    let web = Web::acting(&rig);
+    let give = |headers: &str, body: &str| web.send("POST", "/api/v1/pictures", headers, body);
+    let ours = web.ours().replace("application/json", "image/webp");
+    let got = give(&ours, &webp(5));
+    assert_eq!(got.status, 200, "{}", got.body);
+    let got = got.json();
+    let id = got["id"].as_str().unwrap();
+    assert_eq!((&got["width"], id.len()), (&json!(5), 37));
+    let kept = rig.home.join(STATE).join("web/pictures").join(id);
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&kept), mode(kept.parent().unwrap())), (0o600, 0o700));
+    let shown = web.get(&format!("/api/v1/pictures/{id}"));
+    assert_eq!((shown.status, &shown.body), (200, &webp(5)));
+    for no in ["..%2Fserver.json", "x", &id.replace("webp", "gif")] {
+        assert!([400, 404].contains(&web.get(&format!("/api/v1/pictures/{no}")).status));
+    }
+    for (headers, body, status) in [
+        (&*ours, "<svg/>", 400),
+        (&ours.replace("image/webp", "text/plain"), &webp(5), 415),
+        (&ours.replace("X-OMS-Act: 1\r\n", ""), &webp(5), 403),
+        (&ours, &"x".repeat(3 * 1024 * 1024 + 1), 413),
+    ] {
+        let got = give(headers, body);
+        assert_eq!(got.status, status, "{headers}{}", got.body);
+    }
+
+    let send = format!("sessions/{S1}/send");
+    let with = |pictures: Value| {
+        let mut body = sample()["http"]["send"].take();
+        body["pictures"] = pictures;
+        post(&web, &send, &body)
+    };
+    assert_eq!(with(json!([id])).status, 200);
+    assert_eq!(pi.heard().last().unwrap()["pictures"], json!([id]));
+    for wrong in [json!([]), json!(["../server.json"]), json!(vec![id; 7])] {
+        assert_eq!(with(wrong).status, 400);
+    }
+    let refused = |got: Got, why: &str| {
+        let body = got.json();
+        let told = (got.status, &body["result"], body["why"].as_str().unwrap());
+        assert_eq!(told, (409, &json!("refused"), why));
+    };
+    let none = format!("{}.png", "0".repeat(32));
+    refused(
+        with(json!([none])),
+        "a picture is no longer here; add it again",
+    );
+    pi.said.lock().unwrap()["pictures"] = false.into();
+    let why = "the model of this conversation sees no pictures";
+    refused(with(json!([id])), why);
+    // An earlier try may have arrived all the same.
+    let mut again = sample()["http"]["again"].take();
+    for (picture, why) in [
+        (id, why),
+        (&none, "a picture is no longer here; add it again"),
+    ] {
+        again["pictures"] = json!([picture]);
+        let want = json!({"result": "unknown", "why": why});
+        assert_eq!(said(&post(&web, &send, &again)), (200, want));
+    }
+    pi.said
+        .lock()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("pictures");
+    let why = "this Pi takes no pictures yet; type /reload in its terminal";
+    refused(with(json!([id])), why);
+    assert_eq!(pi.heard().len(), 1, "nothing goes without its picture");
+    drop(web);
+    // Pictures that nobody sent do not stay for ever.
+    let old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);
+    let file = fs::File::options().write(true).open(&kept).unwrap();
+    file.set_modified(old).unwrap();
+    let web = Web::known(&rig);
+    assert!(!kept.exists());
+    let got = web.send("POST", "/api/v1/pictures", &ours, &webp(5));
+    assert_eq!(got.status, 403, "a login that only reads gives none");
+}
+
+#[test]
+fn a_picture_of_a_conversation_is_shown_and_nothing_else_as_one() {
+    let rig = Rig::new();
+    let said = greeting(&rig, 7, json!({}));
+    let _pi = Pi::open(&rig, said, |_, asked| {
+        assert_eq!(
+            (&asked["op"], &asked["session"]),
+            (&json!("picture"), &json!(S1))
+        );
+        let body = match asked["n"].as_u64().unwrap() {
+            0 => webp(5),
+            1 => "<script>x</script>".into(),
+            2 => return Some("{\"v\":1,\"size\":99999999}\n".into()),
+            3 => return Some("{\"v\":1,\"size\":100}\nshort".into()),
+            _ => {
+                return Some(
+                    "{\"v\":1,\"error\":{\"kind\":\"failed\",\"message\":\"no\"}}\n".into(),
+                );
+            }
+        };
+        Some(format!("{{\"v\":1,\"size\":{}}}\n{body}", body.len()))
+    });
+    let web = Web::known(&rig);
+    let get = |n: u32| web.get(&format!("/api/v1/sessions/{S1}/picture?entry=e1&n={n}"));
+    let got = get(0);
+    assert_eq!((got.status, &got.body), (200, &webp(5)));
+    assert!(got.head.contains("content-type: image/webp\r\n"));
+    for n in [1, 2, 4] {
+        assert_eq!(get(n).status, 404, "{n}");
+    }
 }

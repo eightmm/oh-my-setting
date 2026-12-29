@@ -101,8 +101,11 @@ pub fn worker_env(
     };
     let mut env: Vec<_> = vars
         .into_iter()
-        .filter(|(name, _)| {
-            let wanted = own(name) || base(name) || cfg.pass_env.iter().any(|p| matches(p, name));
+        .filter(|(name, value)| {
+            let wanted = own(name)
+                || base(name)
+                || crate::resources::hint(name, value)
+                || cfg.pass_env.iter().any(|p| matches(p, name));
             wanted
                 && (own(name) || name != CLAUDE_TOKEN)
                 && !is_account_key(cfg, name)
