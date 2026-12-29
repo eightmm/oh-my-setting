@@ -153,7 +153,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 		emit: async (event, data = {}) => {
 			if (event !== "session_start" && event !== "resources_discover") await ready;
 			let answer: Any;
-			for (const handler of handlers[event] ?? []) answer = (await handler(data, self.ctx)) ?? answer;
+			for (const handler of handlers[event] ?? []) if ((answer = (await handler(data, self.ctx)) ?? answer)?.cancel) break;
 			return answer;
 		},
 		async replace(reason, session, between) {
@@ -183,6 +183,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 			commands[name] = command;
 		},
 		registerShortcut: () => {},
+		getThinkingLevel: () => "high",
 		on: (event: string, handler: Any) => {
 			const list = handlers[event] ??= [];
 			list.push(handler);

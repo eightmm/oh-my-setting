@@ -286,7 +286,11 @@ pub async fn act(
         return Err(Refusal::new(
             StatusCode::FORBIDDEN,
             "terminal_required",
-            "a separate terminal login is required",
+            if server.owner.is_some() {
+                "a control login through the owner's Tailscale account is required"
+            } else {
+                "a separate terminal login is required"
+            },
         ));
     }
     let act = verb.read(&api::body(request, BODY).await?)?;
@@ -344,7 +348,7 @@ pub async fn act(
     }
     let (server, id) = (server.clone(), id.to_string());
     let work = tokio::task::spawn_blocking(move || {
-        let run = || Handle::current().block_on(run(&server, &id, &act, &known.name));
+        let run = || Handle::current().block_on(run(&server, &id, &act, &known));
         let done = match &act {
             // It changes nothing.
             Act::Apply(apply) if apply.dry_run => run(),
@@ -517,7 +521,7 @@ pub fn refused(e: Failure) -> Refusal {
     }
 }
 
-async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &str) -> Done {
+async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
     match act {
         Act::Terminal(request) => server.consoles.run(server, login, id, request).await,
         Act::Cancel => cancel(server, id),

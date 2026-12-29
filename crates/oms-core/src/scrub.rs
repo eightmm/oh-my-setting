@@ -11,7 +11,7 @@ const KNOWN: &str = concat!(
     r"(?:(?:sk|rk|pk)[-_](?:live_|test_|ant-|proj-)?[A-Za-z0-9_-]{16,}",
     r"|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}",
     r"|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36,}|hf_[A-Za-z0-9]{30,}",
-    r"|xox[abprs]-[A-Za-z0-9-]{10,}|A[KS]IA[0-9A-Z]{16}\b|AIza[0-9A-Za-z_-]{35}",
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}|A[KS]IA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}",
     r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
     r"|ya29\.[A-Za-z0-9_-]{20,})",
 );
@@ -24,6 +24,12 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
         r"|[\s\\\w+/=,:-]*)",
     );
     Regex::new(&format!(r"{key}|\b{KNOWN}")).expect("static pattern")
+});
+
+/// One where something was taken out before it, which may have parted it from a word. The start
+/// of a JWT counts too: else text of many such starts is read to its end from each.
+static PARTED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!("^(?:{KNOWN}|eyJ[A-Za-z0-9_-]{{10,}})")).expect("static pattern")
 });
 
 /// In JSON the letter of an escape stands right before a token. Apart from TOKENS, which
@@ -70,15 +76,27 @@ pub fn hide(keys: impl Iterator<Item = String>) {
 
 pub fn redact(text: &str) -> Cow<'_, str> {
     if CONTROL.is_match(text) {
-        let mut clean = secrets(&plain(text)).into_owned();
-        // Without what stood between them a token can have joined the word before it.
-        let apart = CONTROL.replace_all(text, "$1\0");
-        for token in TOKENS.find_iter(&apart) {
-            clean = clean.replace(token.as_str(), MARK);
-        }
-        return Cow::Owned(clean);
+        let clean = secrets(&plain(text)).into_owned();
+        return parted(clean, &CONTROL.replace_all(text, "$1\0")).into();
     }
     secrets(text)
+}
+
+/// `clean` without the tokens that joined the word before them as something between was taken
+/// out. `apart` is the text with a NUL at each such place, also those in a token.
+fn parted(mut clean: String, apart: &str) -> String {
+    let whole = apart.replace('\0', "");
+    let (mut at, mut end) = (0, 0);
+    for part in apart.split('\0') {
+        if at >= end
+            && let Some(token) = PARTED.find(&whole[at..])
+        {
+            clean = clean.replace(token.as_str(), MARK);
+            end = at + token.end();
+        }
+        at += part.len();
+    }
+    clean
 }
 
 /// Redacts text that arrives line by line, where a private key spans calls.
@@ -207,13 +225,15 @@ pub fn unseen(c: char) -> bool {
     c.is_control()
         || matches!(
             c,
-            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}'
                 | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
         )
+        || ('\u{180b}'..='\u{180f}').contains(&c)
         || ('\u{200b}'..='\u{200f}').contains(&c)
         || ('\u{202a}'..='\u{202e}').contains(&c)
-        || ('\u{2060}'..='\u{2069}').contains(&c)
+        || ('\u{2060}'..='\u{206f}').contains(&c)
         || ('\u{fff9}'..='\u{fffb}').contains(&c)
+        || ('\u{1d173}'..='\u{1d17a}').contains(&c)
         || ('\u{e0000}'..='\u{e007f}').contains(&c)
         // An emoji needs only the selectors below U+FE10.
         || ('\u{e0100}'..='\u{e01ef}').contains(&c)
@@ -237,12 +257,9 @@ pub fn foreign(text: &str, lines: bool) -> String {
     if !text.contains(hidden) {
         return visible(&redact(text), lines);
     }
-    let mut clean = redact(&text.replace(hidden, "")).into_owned();
-    // As in `redact`: a token can have joined the word before it.
-    for token in TOKENS.find_iter(&plain(text).replace(hidden, "\0")) {
-        clean = clean.replace(token.as_str(), MARK);
-    }
-    visible(&clean, lines)
+    let clean = redact(&text.replace(hidden, "")).into_owned();
+    let apart = CONTROL.replace_all(text, "$1\0").replace(hidden, "\0");
+    visible(&parted(clean, &apart), lines)
 }
 
 /// Remote commands and benchmark records share this display bound. Near
@@ -468,6 +485,30 @@ mod tests {
             for part in [one, two, "hunt", "er2", "\u{1b}"] {
                 assert!(!clean.contains(part), "{text:?}: {clean}");
             }
+        }
+        // Also where something stood both before and in it.
+        for (text, want) in [
+            (format!("say\u{200b}{one}\u{200b}{two}"), "say"),
+            (format!("토큰\u{200b}{one}\u{200b}{two}"), "토큰"),
+            (format!("say\u{1b}[31m{one}\u{1b}[0m{two}"), "say"),
+            (format!("say\u{200b}{one}{two}\u{200b}{two}"), "say"),
+        ] {
+            assert_eq!(foreign(&text, false), format!("{want}{MARK}"), "{text:?}");
+        }
+        // One of a fixed length has a word after it.
+        let aws = ["AKIA", "ABCDEFGH", "01234567"].concat();
+        for text in [
+            format!("x\u{1b}[31m{aws}\u{1b}[0mfoo"),
+            format!("x {}\u{200b}{}\u{1b}[0mfoo", &aws[..9], &aws[9..]),
+        ] {
+            let clean = foreign(&text, false);
+            assert!(clean.ends_with(&format!("{MARK}foo")), "{text:?}: {clean}");
+        }
+        for c in ["\u{180b}", "\u{180f}", "\u{206a}", "\u{206f}", "\u{1d173}"] {
+            assert_eq!(
+                foreign(&format!("k {one}{c}{two}"), false),
+                format!("k {MARK}")
+            );
         }
         assert_eq!(foreign("a\u{202e}b\tc\nd", true), "ab c\nd");
         assert_eq!(foreign("a\nb", false), "a b");

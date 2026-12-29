@@ -431,6 +431,18 @@ esac
     await t.go("#/projects");
     await t.until("the row of a project says that its Pi asks", async () => /Pi asks/.test(await t.text(`a.project[data-key="${asks.row.project_id}"]`)));
     await t.look("projects-asking");
+    // Between the sizes too: how much stands beside the filters goes by the width and their counts.
+    const filters = (await t.text(".choice")).replace(/\s+/g, " ").trim();
+    ok("every filter counts some", /^All [1-9]\d* Needs you [1-9]\d* At work [1-9]\d* Failed [1-9]/.test(filters), filters);
+    const tight = [];
+    for (let width = 320; width <= 700; width += 10) {
+      await t.page.setViewportSize({ width, height: 844 });
+      const [over, order] = await t.page.evaluate(() => [document.documentElement.scrollWidth - document.documentElement.clientWidth, document.querySelector(".tools select").getBoundingClientRect().width]);
+      if (over > 0 || order < 100) tight.push(`${width}: ${over} too wide, the order ${Math.round(order)}`);
+    }
+    await t.page.setViewportSize({ width: 1440, height: 900 });
+    ok("the list of projects fits every phone", !tight.length, tight.join("\n"));
+    ok("a keyboard is told of its key for the search", (await t.page.getAttribute("input[type=search]", "placeholder")).endsWith("(/)"));
     // The list is another one with those, and the choice stays where it is meanwhile.
     await t.page.route("**/api/v1/projects?all=1", async (r) => { await sleep(500); await r.continue(); });
     const chosen = () => t.page.evaluate(() => document.activeElement.matches(".check input:checked"));
@@ -444,9 +456,9 @@ esac
     // Beside every page: what each Pi does, as the way to it.
     const side = async (id) => t.text(`.projs [data-key="${id}"]`);
     await t.until("the list at the side says that a Pi asks", async () => /asks you/.test(await side(asks.row.project_id)));
-    ok("and that another one is idle, with a run at work", /idle\s+1 run/.test(await side(project)), await side(project));
+    ok("and that another one is idle, with a run at work", /1 run/.test(await side(project)) && (await t.page.locator(`.projs [data-key="${project}"] .proj-session[data-state="idle"]`).count()) === 1, await side(project));
     if (await t.page.locator(".projs").isVisible()) {
-      await t.page.click(`.projs [data-key="${asks.row.project_id}"] p > a`);
+      await t.page.click(`.projs [data-key="${asks.row.project_id}"] a.proj-session[data-state="asking"]`);
       await t.until("a press of it opens the conversation", async () => /#\/session\/s-asks$/.test(t.page.url()));
       await t.until("its project is marked there", async () => (await t.page.locator('.projs .here [aria-current="true"]').count()) === 1);
       await t.go("#/projects");
@@ -720,11 +732,55 @@ esac
   },
 
   /// The conversation: how it grows, who reads above, what is typed.
+  async agents(browser) {
+    const { home, one, ids } = seeded();
+    const group = "gtest";
+    home.copy(ids.failed, "rfailed", { session: "s-open", task: "Check imports", group });
+    home.copy(ids.unchecked, "rverify", { session: "s-open", task: "Check build", group });
+    home.copy(ids.asked, "rhidden", { session: "s-other", task: "A different session" });
+    const code = await home.up();
+    const pis = [];
+    const f = await front(home, pis);
+    const t = await Tab.open(browser, f.base, code);
+    const project = (await t.api("/projects")).projects.find((p) => p.root === one).id;
+    const { pi } = talks(home, one, project);
+    pis.push(pi, new Pi({ ...pi.row, id: "s-next", name: "Plan the release", pid: 4243 }));
+    pis.forEach(f.join);
+    const { page } = t;
+    const reads = [];
+    page.on("request", (req) => { if (req.url().includes("/runs?session=")) reads.push(req.url()); });
+    await t.go("#/session/s-open");
+    await t.says("Which file is it?");
+    await page.locator(".agents .signal").waitFor();
+    const draft = page.locator(".write textarea");
+    await draft.fill("Do not send");
+    ok("no agent history read before opening", !reads.length);
+    await page.locator(".top .agents").click();
+    await t.until("only this session's three subagents", async () => (await page.locator(".worker").count()) === 3);
+    const panel = await t.text(".console");
+    ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
+    await t.look("agents");
+    await page.keyboard.press("Escape");
+    await t.until("Escape returns to Agents", async () => !await page.locator(".console").count() && await page.locator(".top .agents").evaluate((e) => document.activeElement === e));
+    ok("the draft survived the panel", await draft.inputValue() === "Do not send" && !pi.got.length);
+    await page.setViewportSize({ width: 360, height: 720 });
+    await page.locator(".switcher").click();
+    await page.locator('.projs a[href="#/session/s-next"]').click();
+    await t.until("phone switches sessions without sending the draft", async () => page.url().endsWith("/s-next") && (await t.text(".talk h1")) === "Plan the release" && await draft.inputValue() === "" && !pi.got.length);
+    await page.locator(".switcher").click();
+    await page.locator('.projs a[href="#/session/s-open"]').click();
+    await t.until("the draft belongs to its own conversation", async () => await draft.inputValue() === "Do not send");
+    await page.locator(".top .agents").click();
+    await page.locator('.worker[data-key="rfailed"]').click();
+    await t.until("a worker opens its run", async () => page.url().includes("#/run/rfailed"));
+    return [home, f];
+  },
+
   async chat(browser) {
     const { home, f, t, pi } = await talking(browser);
     await t.look("session");
     // Its head is one line; the rest is a press away.
-    ok("the head says its name and no more", (await t.text(".talk > .top")).replace(/\s+/g, " ").trim().endsWith("fix the greeting"), await t.text(".talk > .top"));
+    ok("the session title stays concise beside Agents", (await t.text(".talk > .top h1")).trim() === "fix the greeting" && (await t.text(".top .agents")).trim() === "Agents", await t.text(".talk > .top"));
     await t.page.click(".talk .down");
     ok("and in which terminal it is, once pressed", /Model[^]*In a terminal/.test(await t.page.locator("#about:popover-open").innerText()));
     await t.page.keyboard.press("Escape");
@@ -1190,6 +1246,13 @@ esac
       });
       ok(`with a keyboard at ${width} what was said can be read beside the field`, place.box - place.top >= 66 && place.end <= place.foot, JSON.stringify(place));
     }
+    // Send /help from there: its list is what the reader asked for.
+    await box.fill("/help"); await page.click('.write button:text-is("Send")');
+    await t.until("the commands are listed above the keyboard", () => page.locator('.tools[data-key="commands"]').isVisible());
+    // As low without one, such as a window beside others.
+    await page.evaluate(() => document.activeElement.blur());
+    ok("a low window without a keyboard keeps its ways and what stands above the field", await page.locator(".links").isVisible() && await page.locator('.tools[data-key="standing"]').isVisible());
+    await page.click('.tools[data-key="standing"] button:text-is("/help")');
     await page.setViewportSize({ width: 1440, height: 900 });
     if (opt.browser === "chromium") {
       const cdp = await t.context.newCDPSession(page);
@@ -1264,6 +1327,8 @@ esac
     const seen = await phone.page.evaluate(() => { const [b, n] = [".write textarea", ".links"].map((s) => document.querySelector(s).getBoundingClientRect()); return [b.bottom, n.top, innerHeight, parseFloat(getComputedStyle(document.querySelector("textarea")).fontSize)]; });
     ok("the box stands above the bar, in letters that do not zoom", seen[0] <= seen[1] && seen[1] < seen[2] && seen[3] >= 16, seen);
     if (opt.out) await phone.page.screenshot({ path: join(opt.out, "phone.png") });
+    await phone.go("#/projects");
+    if (opt.browser === "chromium") ok("a phone is not told of a key", !(await phone.page.getAttribute("input[type=search]", "placeholder")).includes("(/)"));
     return [home, f];
   },
 
@@ -1334,7 +1399,9 @@ esac
     // While Pi writes, what is drawn stays the same nodes, where the reader scrolled them to.
     await page.setViewportSize({ width: 360, height: 800 });
     const live = `One $a_1$ and\n\n$$${wide}$$\n\n`;
-    pi.live = { text: `${live}then $b`, cut: 0 };
+    // The socket withholds an unfinished ASCII word (it could be part of a key).
+    // Finish the word, not the formula, so both transports deliver the same test.
+    pi.live = { text: `${live}then $b `, cut: 0 };
     pi.put({ state: "working", turn: 5 });
     await t.until("the closed ones are drawn, the open one is text", async () => (await count(".now .katex")) === 2 && /then \$b$/.test((await t.text(".now")).trim()));
     const box = await page.locator(".now .display").elementHandle();

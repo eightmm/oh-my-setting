@@ -1844,7 +1844,7 @@ fn fallback_follows_provider_trouble_only() {
     assert_eq!(run["attempts"][0]["error"]["kind"], "quota_exhausted");
     let shown = rig.cli(&["result", run["id"].as_str().unwrap()]);
     let shown = String::from_utf8_lossy(&shown.stdout);
-    assert!(shown.contains("\ntried first: codex"), "{shown}");
+    assert!(shown.contains("\nnot used: codex"), "{shown}");
     // The first attempt's leftovers do not describe the second.
     assert_eq!(run["provider_session"], "s-claude");
 

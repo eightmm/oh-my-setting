@@ -446,13 +446,102 @@ impl Heard {
     }
 }
 
-/// At most [`FRESH`] old, or asked `now`; every session shares it. Nothing is sent to any
-/// other device.
-pub async fn network(store: &Store, daemon: &Tailscale, now: bool) -> Result<Heard> {
+/// Only the owner policy reads profiles. Keep them out of Tailnet, including Debug and cache.
+#[derive(Deserialize)]
+struct WebAnswer {
+    #[serde(flatten)]
+    answer: Answer,
+    #[serde(rename = "User", deserialize_with = "profiles")]
+    users: BTreeMap<String, Profile>,
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    #[serde(rename = "ID")]
+    id: u64,
+    #[serde(rename = "LoginName")]
+    login: String,
+}
+
+/// A plain BTreeMap silently replaces duplicate keys. No ambiguous owner may get a shell.
+fn profiles<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<BTreeMap<String, Profile>, D::Error> {
+    struct Profiles;
+    impl<'de> serde::de::Visitor<'de> for Profiles {
+        type Value = BTreeMap<String, Profile>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("unique Tailscale user profiles")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut users = BTreeMap::new();
+            while let Some((key, user)) = map.next_entry::<String, Profile>()? {
+                if users.len() >= MOST_DEVICES
+                    || user.id == 0
+                    || key != user.id.to_string()
+                    || users.insert(key, user).is_some()
+                {
+                    return Err(serde::de::Error::custom("invalid Tailscale user map"));
+                }
+            }
+            Ok(users)
+        }
+    }
+    d.deserialize_map(Profiles)
+}
+
+impl WebAnswer {
+    fn owner(&self, now: i64) -> Option<String> {
+        let own = self.answer.own.as_ref()?;
+        if self.answer.backend_state != "Running"
+            || own.online != Some(true)
+            || own.tags.as_ref().is_some_and(|t| !t.is_empty())
+            || own.sharee_node == Some(true)
+            || own.expired == Some(true)
+            || own.key_expiry.as_deref().is_some_and(|t| {
+                t != "0001-01-01T00:00:00Z" && quota::epoch(t).is_none_or(|at| at <= now)
+            })
+        {
+            return None;
+        }
+        let user = self.users.get(&own.user?.to_string())?;
+        let login = &user.login;
+        if login.is_empty()
+            || login.len() > 255
+            || !login.bytes().all(|b| b.is_ascii_graphic() && b != b',')
+            || self
+                .users
+                .values()
+                .any(|other| other.id != user.id && other.login.trim().eq_ignore_ascii_case(login))
+        {
+            return None;
+        }
+        Some(login.clone())
+    }
+}
+
+async fn network_inner(
+    store: &Store,
+    daemon: &Tailscale,
+    now: bool,
+    want_owner: bool,
+) -> Result<(Heard, Option<String>)> {
     let key = daemon.key();
     let fresh = |_: &Heard, age| age < FRESH;
+    let mut owner = None;
     let reading = cache::shared(store, &key, now, fresh, async |last| {
-        Ok(match daemon.status(true).await {
+        let answer = if want_owner {
+            daemon.status::<WebAnswer>(true).await.map(|web| {
+                owner = web.owner(crate::now());
+                web.answer
+            })
+        } else {
+            daemon.status(true).await
+        };
+        Ok(match answer {
             Ok(answer) => Heard {
                 net: Some(Tailnet::new(answer, false)),
                 at: Some(crate::now()),
@@ -463,9 +552,24 @@ pub async fn network(store: &Store, daemon: &Tailscale, now: bool) -> Result<Hea
                 ..last.unwrap_or_default()
             },
         })
-    });
-    let heard = reading.await?.value;
-    heard.ok_or_else(|| Failure::invalid("Tailscale was not asked"))
+    })
+    .await?;
+    let heard = reading
+        .value
+        .ok_or_else(|| Failure::invalid("Tailscale was not asked"))?;
+    Ok((heard, owner))
+}
+
+/// At most [`FRESH`] old, or asked `now`; every session shares it. Nothing is sent to any
+/// other device.
+pub async fn network(store: &Store, daemon: &Tailscale, now: bool) -> Result<Heard> {
+    Ok(network_inner(store, daemon, now, false).await?.0)
+}
+
+/// Fresh network status together with this computer's own Tailscale login from the same
+/// live daemon reply. The login is never cached and is `None` when no fresh reply was read.
+pub async fn web_network(store: &Store, daemon: &Tailscale) -> Result<(Heard, Option<String>)> {
+    network_inner(store, daemon, true, true).await
 }
 
 /// What it says now, or why it says nothing.
@@ -1444,6 +1548,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_live_unambiguous_personal_device_has_a_web_owner() {
+        let now = quota::epoch("2026-06-01T00:00:00Z").unwrap();
+        let owner = |s: &str| serde_json::from_str::<WebAnswer>(s).ok()?.owner(now);
+        let good = r#"{"BackendState":"Running","Self":{"Online":true,"UserID":42},"User":{"42":{"ID":42,"LoginName":"owner@test"}}}"#;
+        assert_eq!(owner(good).as_deref(), Some("owner@test"));
+        for other in ["Stopped", "NeedsLogin"] {
+            assert_eq!(owner(&good.replace("Running", other)), None);
+        }
+        for field in [
+            r#""Tags":["tag:server"]"#,
+            r#""ShareeNode":true"#,
+            r#""Expired":true"#,
+            r#""KeyExpiry":"2026-06-01T00:00:00Z""#,
+            r#""KeyExpiry":"invalid""#,
+        ] {
+            assert_eq!(
+                owner(&good.replace("\"Online\"", &format!("{field},\"Online\""))),
+                None
+            );
+        }
+        for (from, to) in [
+            ("true", "false"),
+            ("42", "0"),
+            ("\"42\"", "\"042\""),
+            ("ID\":42", "ID\":99"),
+            ("LoginName", "DisplayName"),
+            ("owner@test", "a,b"),
+            ("owner@test", "a b"),
+            ("owner@test", ""),
+        ] {
+            assert_eq!(owner(&good.replacen(from, to, 1)), None);
+        }
+        for extra in [
+            r#""42":{"ID":42,"LoginName":"other"}"#,
+            r#""7":{"ID":7,"LoginName":"OWNER@test"}"#,
+        ] {
+            assert_eq!(
+                owner(&good.replace("\"42\":", &format!("{extra},\"42\":"))),
+                None
+            );
+        }
+    }
+
+    #[test]
     fn tailscale_is_read_for_what_it_says_and_no_more() {
         let text = r#"{"BackendState":"Running","AuthURL":"https://login.example.invalid/x",
             "Self":{"DNSName":"desk.tail.example.","TailscaleIPs":["100.64.0.1"],"Online":true},
@@ -1674,5 +1822,6 @@ mod tests {
             "{all}"
         );
         assert!(all.ends_with("\n  and 1 more"), "{all}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

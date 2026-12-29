@@ -381,11 +381,33 @@ move() (
         rmdir "$state/oms"
     fi
     pi install "$share/oms-v2/pi" >/dev/null
+    # The startup unit of the old core, and one that somebody else wrote.
+    units=$cfg/systemd/user old=oms-v2-schedule-0123abcd-restore.service other=oms-v2-schedule-other-restore.service
+    mkdir -p "$units/default.target.wants"
+    echo "ExecStart=\"$bin/oms\" schedule restore ${old%-restore.service}" >"$units/$old"
+    echo 'ExecStart="/else/oms" schedule restore oms-v2-schedule-other' >"$units/$other"
+    ln -s "$units/$old" "$units/default.target.wants/$old"
+    # A copy of a project that is gone.
+    mkdir -p "$state/oms-v2/worktrees/gone"
+    echo "gitdir: $HOME/gone/.git/worktrees/gone" >"$state/oms-v2/worktrees/gone/.git"
     tmux -L oms-v2 new-session -ds here "exec 3>>'$state/oms-v2/runs/r1/log'; sleep 60; echo"
     before=$(find "$HOME" | sort)
     grep -q "^Rename: mv" <<<"$(scripts/install.sh --dry-run --binary "$binary")"
     [ "$(find "$HOME" | sort)" = "$before" ]
-    for _ in 1 2; do scripts/install.sh --binary "$binary" >/dev/null; done
+    # Killed right after a folder went, by either way: the next run goes on from there.
+    mkdir "$HOME/cut"
+    for one in mv rmdir; do
+        printf '#!/bin/sh\n/bin/%s "$@" && kill -9 $PPID\n' "$one" >"$HOME/cut/$one"
+        chmod +x "$HOME/cut/$one"
+        refute env PATH="$HOME/cut:$PATH" scripts/install.sh --binary "$binary" >/dev/null 2>&1
+        rm "$HOME/cut/$one"
+    done
+    rmdir "$HOME/cut"
+    out=$(scripts/install.sh --binary "$binary")
+    grep -q "^$old .*oms schedule startup" <<<"$out"
+    [ "$(ls "$units")" = $'default.target.wants\n'"$other" ] && [ -z "$(ls "$units/default.target.wants")" ]
+    rm "$units/$other"
+    scripts/install.sh --binary "$binary" >/dev/null
     for at in "$state/oms" "$share/oms" "$cfg/oms"; do
         [ -d "$at" ] && [ ! -L "$at" ] && [ "$(readlink "$at-v2")" = oms ]
     done
@@ -405,7 +427,8 @@ move() (
     until out=$(refute env PATH="$HOME/fake:$PATH" scripts/rename.sh --clean 2>&1) && grep -q "^  sudo tailscale serve .*$state/oms/web/serve.sock" <<<"$out"; do sleep 0.1; done
     [ -L "$state/oms-v2" ]
     rm -r "$HOME/fake"
-    until scripts/rename.sh --clean >/dev/null 2>&1; do sleep 0.1; done
+    for _ in {1..100}; do out=$(scripts/rename.sh --clean 2>&1) && break || sleep 0.1; done
+    grep -q "worktrees/gone/: left as it is: fatal: " <<<"$out"
     [ "$1" = former ] || [ "$(cat "$state/oms/runs/r1/run.json")" = "{\"log\":\"$state/oms/runs/r1/log\"}" ]
     refute grep -r oms-v2 "$HOME/.pi/agent/settings.json" "$state" "$cfg"
     [ -z "$(find "$HOME" -name '*oms-v2*')" ]

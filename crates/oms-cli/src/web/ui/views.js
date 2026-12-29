@@ -45,7 +45,7 @@ function projectList(draw, more) {
     if (ORDERS[by]) shown.sort(ORDERS[by]);
     return [
       h("div.tools", null,
-        h("input", { type: "search", "aria-label": "Search projects", placeholder: "Search projects (/)", value: text, oninput: (e) => { text = e.target.value; draw(); } }),
+        h("input", { type: "search", "aria-label": "Search projects", placeholder: `Search projects${matchMedia("(hover: hover) and (pointer: fine)").matches ? " (/)" : ""}`, value: text, oninput: (e) => { text = e.target.value; draw(); } }),
         choice("Show", Object.entries(FILTERS).filter(([name, [, test]]) => name !== "away" || name === only || projects.some(test))
           .map(([name, [word, test]]) => [name, [word, r.data && h("span.num", null, ` ${found.filter(test).length}`)]]), only, (v) => { only = v; draw(); }),
         h("label", null, "Order ", h("select", { onchange: (e) => { by = e.target.value; draw(); } },
@@ -66,10 +66,10 @@ const TOP = 4;
 function standing(d) {
   const talks = (state) => use("/sessions").data?.sessions.filter((s) => s.state === state).length ?? 0;
   const [wait, asks, works] = [d.inbox_total, talks("asking"), d.counts.running + talks("working")];
+  if (!wait && !asks && !works) return "Overview";
   // What Pi asks is not in the inbox, so it is not in that number.
-  return [wait > 0 && h("span", null, some(wait, "decision"), asks > 0 ? " and" : " for you,"), wait > 0 && " ",
-    asks > 0 && h("span", null, some(asks, "question"), " for you,"), !wait && !asks && h("span", null, "Nothing to decide,"), " ",
-    h("span", null, works ? `${count(works)} at work` : "nothing at work")];
+  const waits = [wait > 0 && some(wait, "decision"), asks > 0 && some(asks, "question")].filter(Boolean).join(" and ");
+  return [waits && h("span", null, `${waits} for you${works ? "," : ""}`), waits && works ? " " : "", works > 0 && h("span", null, `${count(works)} at work`)];
 }
 
 /// A project that has something to say: its conversations, and what is going on in it.
@@ -82,10 +82,9 @@ function card(p, talks, silent) {
       s.name && h("b", null, s.name), (s.last || !s.name) && h("span.last", null, s.last ? lastly(s) : "Open the conversation"),
       h("span.meta", null, state(s.state), model(s)))),
     silent.map((o) => h("p.session.quiet", { "data-key": o.terminal }, `Terminal ${o.terminal} is not reachable from here: type /reload in it.`)),
-    h("a.tally", { href: p.waiting ? "#/inbox" : to.project(p.id) },
+    (p.waiting > 0 || c.running > 0 || failed > 0 || c.done > 0) && h("a.tally", { href: p.waiting ? "#/inbox" : to.project(p.id) },
       p.waiting > 0 && mark("diamond", some(p.waiting, "decision")), c.running > 0 && mark("half", `${c.running} at work`),
-      failed > 0 && mark("cross", `${failed} failed`), c.done > 0 && h("span.quiet", null, `${c.done} done`),
-      !p.waiting && !c.running && !failed && !c.done && h("span.quiet", null, "Nothing today")));
+      failed > 0 && mark("cross", `${failed} failed`), c.done > 0 && h("span.quiet", null, `${c.done} done`)));
 }
 
 /// The projects with an open conversation, work or a decision as cards, and the others by name.
@@ -93,12 +92,15 @@ function board(projects) {
   return part(use("/sessions"), (d) => {
     const talks = (p) => d.sessions.filter((s) => s.project_id === p.id);
     const silent = (p) => d.others.filter((o) => o.project_id === p.id);
-    const up = (p) => talks(p).length + silent(p).length > 0 || p.waiting > 0 || p.now?.counts.running > 0;
+    const failed = (p) => p.now?.counts.failed > 0 || p.now?.counts.commands_failed > 0;
+    const up = (p) => talks(p).length + silent(p).length > 0 || p.waiting > 0 || p.now?.counts.running > 0 || failed(p);
     const rank = (p) => (p.waiting > 0 || talks(p).some((s) => s.state === "asking") ? 0 : talks(p).some((s) => s.state === "working") || p.now?.counts.running ? 1 : 2);
     const busy = projects.filter(up).sort((a, b) => rank(a) - rank(b) || (b.used_at ?? 0) - (a.used_at ?? 0));
     // One that only stands open is a line; the cards are for what goes on or waits.
-    const still = (p) => rank(p) === 2 && silent(p).length === 0;
+    const still = (p) => rank(p) === 2 && silent(p).length === 0 && !failed(p);
     const rest = projects.filter((p) => !up(p));
+    const names = h("div.names", null, rest.map((p) =>
+      h("a", { href: to.project(p.id), "data-key": p.id, title: p.root }, tile(p.id, p.name), h("span", null, known(p.name)))));
     const ids = new Set(projects.map((p) => p.id));
     const lost = d.sessions.filter((s) => !ids.has(s.project_id));
     return [
@@ -107,8 +109,8 @@ function board(projects) {
       lost.length > 0 && h("div.rows", null, lost.map((s) => sessionRow(s, s.directory))),
       d.others.filter((o) => !ids.has(o.project_id)).map(unreached),
       d.silent.map((s) => note("warn", `A Pi process (PID ${s.pid}) does not answer.`)),
-      rest.length > 0 && h("div.calm", null, h("h3", null, "Nothing open or at work"), h("div.names", null, rest.map((p) =>
-        h("a", { href: to.project(p.id), "data-key": p.id, title: p.root }, tile(p.id, p.name), h("span", null, known(p.name)))))),
+      rest.length > 0 && h("div.calm", { "data-key": "other-projects" }, busy.length && rest.length > TOP
+        ? fold("other-projects", false, `Other projects (${count(rest.length)})`, names) : names),
       !projects.length && NONE(),
       !d.sessions.length && !d.others.length && empty("No Pi session is open. ", h("code", null, "oms"), " in the directory of a project starts one."),
     ];
@@ -196,7 +198,8 @@ export function overview(draw) {
         const failures = `${count(failed)} failed`;
         return h("div.home", null,
           h("header", null, h("h1", { tabindex: "-1" }, standing(d)),
-            h("p.quiet", null, h("span", null, `${count(c.done)} done and `, failed ? h("a", { href: "#/inbox" }, failures) : failures, " in 24 hours"),
+            h("p.quiet", null, (c.done > 0 || failed > 0) && h("span", null, c.done > 0 && `${count(c.done)} done`,
+              c.done && failed ? " and " : "", failed > 0 && h("a", { href: "#/inbox" }, failures), " in 24 hours"),
               waits.data && odd(waits.data), taken(d)),
             clusters.data && outages(clusters.data)),
           remaining(),

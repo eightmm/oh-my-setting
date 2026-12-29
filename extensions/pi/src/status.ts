@@ -7,6 +7,7 @@ import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { describe, inspect } from "./main.ts";
 import { type GitState, type Goal, type Hosted, isLive, type Methods, type Reading, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, undecided } from "./protocol.ts";
+import { imported } from "./compact.ts";
 import { savedCompaction } from "./usage.ts";
 import { OLD } from "./view.ts";
 
@@ -312,49 +313,6 @@ export function recentFiles({ preparation, branchEntries }: SessionBeforeCompact
 	}
 }
 
-/** Characters a summary may have before it is told to shrink: every later request carries it. */
-const SUMMARY = 40_000;
-
-/** Pi already imported the previous file lists into fileOps and appends
- * them again after summarizing. Don't make the model copy them as prose.
- * Only remove an exact Pi-generated suffix backed by this branch's entry. */
-function previousText({ preparation, branchEntries }: SessionBeforeCompactEvent, previous: string): string {
-	const entry = branchEntries.findLast(e => e.type === "compaction");
-	if (!entry || entry.fromHook || entry.summary !== previous) return previous;
-	const details = entry.details as { readFiles?: unknown; modifiedFiles?: unknown } | undefined;
-	const { read, edited } = preparation.fileOps;
-	let suffix = "";
-	for (const [tag, list, files] of [["read", details?.readFiles, read], ["modified", details?.modifiedFiles, edited]] as const) {
-		if (!Array.isArray(list) || list.length > 8192) return previous;
-		if (!list.length) continue;
-		let length = 0;
-		for (const path of list) {
-			if (typeof path !== "string" || !files.has(path) || (length += path.length) > 1 << 20) return previous;
-		}
-		suffix += `\n\n<${tag}-files>\n${list.join("\n")}\n</${tag}-files>`;
-	}
-	if (!suffix || previous.length <= suffix.length || !previous.endsWith(suffix)) return previous;
-	const body = previous.slice(0, -suffix.length);
-	// A partial match (for example stale details missing the read list)
-	// is not enough to identify the boundary.
-	return body.endsWith("</read-files>") || body.endsWith("</modified-files>") ? previous : body;
-}
-
-/** Pi asks to preserve all of the earlier summary, so in a long session it only grows. */
-function foldSummary(event: SessionBeforeCompactEvent): void {
-	const { preparation } = event;
-	// With nothing new Pi keeps the earlier summary as it stands, and a note would stay in it.
-	if (!preparation.previousSummary || preparation.previousSummary.length <= SUMMARY || !preparation.messagesToSummarize.length) return;
-	preparation.previousSummary = previousText(event, preparation.previousSummary);
-	const size = preparation.previousSummary.length;
-	if (size <= SUMMARY) return;
-	preparation.previousSummary +=
-		`\n\n[Limits of this update, before the rule to preserve all: this summary has ${size} characters, each request carries it and writing it takes minutes. ` +
-		`Write at most ${SUMMARY} in all. Done: at most 40 one-line items, finished work merged by topic with its outcome and main path. ` +
-		"Leave out superseded results, earlier attempts, checksums and lists that a named file holds. " +
-		"Keep in full: goals, the user's constraints, work in progress, blockers, decisions still in force, next steps. Leave this note out.]";
-}
-
 /** Only Pi's projected summary changes, never its stored transcript. Register
  * the projection lazily: Pi otherwise clones the transcript on every request. */
 export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (session: string) => Run[] | undefined): void {
@@ -372,7 +330,7 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 	pi.on("session_tree", clear);
 	pi.on("session_shutdown", clear);
 	pi.on("session_before_compact", (event, ctx) => {
-		foldSummary(event);
+		imported(event);
 		recentFiles(event);
 		const session = ctx.sessionManager.getSessionId();
 		const parent = event.branchEntries.at(-1)?.id;

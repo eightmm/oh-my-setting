@@ -533,7 +533,20 @@ fn session(server: &Server, door: Door, headers: &HeaderMap) -> Option<(String, 
         .flat_map(|c| c.split(';'))
         .filter_map(|c| c.trim().strip_prefix("oms_web="));
     let now = oms_core::now();
-    tokens.find_map(|t| Some((t.to_string(), server.logins.knows(t, door, now)?)))
+    let (token, mut known) =
+        tokens.find_map(|t| Some((t.to_string(), server.logins.knows(t, door, now)?)))?;
+    if let Some(owner) = &server.owner {
+        // Serve replaces the identity header. Trust it only at its own door and never
+        // remember a match for a later request, even on the same HTTP connection.
+        let mut names = headers.get_all("tailscale-user-login").iter();
+        known.terminal = known.control
+            && door == Door::Tailnet
+            && names
+                .next()
+                .is_some_and(|v| v.as_bytes() == owner.as_bytes())
+            && names.next().is_none();
+    }
+    Some((token, known))
 }
 
 async fn answer(

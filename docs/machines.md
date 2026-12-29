@@ -495,19 +495,23 @@ and `attach`, or the next look at that project's jobs, checks again, unless the 
 used any more.
 
 With no Pi open the [timer](#when-nobody-looks) checks such a job, as after OMS or this computer
-stopped between `sbatch` and the release. It uses the same checks, and the `.oms.toml` of the directory
+stopped between `sbatch` and the release. A submission starts that timer before Slurm gets the job. It uses the same checks, and the `.oms.toml` of the directory
 where you submitted it. It never cancels: what is over a limit stays on hold. `oms schedule` says why
 one stays. What can pass, such as other jobs that fill the limits or a directory that is not there, is
 tried again with each look, for seven days after the submission. All else waits for `oms attach ID`,
 which checks it again and releases or cancels it: a time limit that is too long, a hold by an operator,
-a job that cannot be confirmed, a refusal by Slurm, and one that you
+a job that cannot be confirmed, a refusal by Slurm, one that Slurm shows was free before, and one that you
 submitted from outside a repository, or before OMS kept the directory.
 
 Without you asking, OMS tries to release a job only once. If the answer was lost and the job is on hold
 afterwards, you may have done that, or Slurm did as it came back from a power loss; then only `attach`
-releases it. If OMS knew that it had released the job, `attach` only shows the hold and names the
-`scontrol release` for it. A `scontrol hold` of a job that OMS still holds itself changes nothing in Slurm, and OMS
-cannot see it: use `oms attach ID --stop` for one that is not to run.
+releases it. If OMS knew that it had released the job, `attach` and `oms schedule` only show the hold and name the
+`scontrol release` for it; until then it counts for your limits, and the refusal of another job names it.
+
+To keep a job from running use `oms attach ID --stop` or `scancel`, not `scontrol hold`. A hold of a job that OMS
+still holds itself changes nothing in Slurm, and OMS cannot see it. If you release such a job and hold it again, OMS
+leaves it alone where Slurm had begun to count its wait (`AccrueTime`) or a look saw it free. A hold right
+after the release leaves no trace, and then the timer may still release the job.
 
 The same command on the same code is not submitted twice while
 the first one waits or runs, unless you add `--again`; nor while `sbatch` gave no answer and
@@ -554,7 +558,8 @@ For a held job on this cluster or an explicit `attach --stop`, a saved number or
 accounting row alone does not authorize release or cancellation. OMS checks the live
 queue for the job, a submit time and a working directory within the recorded remote
 worktree. Conflicting rows or a working directory outside it (including `--chdir`)
-can prevent control. The queue lookup and the action are not atomic.
+can prevent control. A job that left its copy with `--chdir` is followed if OMS saw it right after it submitted
+it; if not, nobody can tell it from another job of that number, and it ends as `lost`. The queue lookup and the action are not atomic.
 
 These limits stop mistakes. They are no wall: whoever may run commands as you can run
 `sbatch` as well. `on` without `--submit` refuses commands that name `sbatch`, `srun` or
@@ -566,7 +571,8 @@ takes a connection of its own to settle. A job `squeue`
 has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
 failed, and while the accounting is out of reach it stays open. One that only the accounting still
 shows as waiting or running, as after the loss of its node, does neither: after three such looks in a row
-it ends as `lost`, and a result that comes later still counts. Until then a new job stays on hold beside
+it ends as `lost`, and a result that comes later still counts. Only looks at least a minute apart count there. If
+Slurm gave its number to a later job that OMS submitted, it is `lost` at once, and that job's result is not taken for its own. Until then a new job stays on hold beside
 it, and `attach` or the timer looks again and releases that one. Of a failed job `attach` shows the end of its
 log and of its error file, when `--error` gave it one. For an array, OMS
 remembers observed task indices across restarts, even when the display retains only
@@ -605,7 +611,7 @@ oms jobs --gpus 2 --gpu-type "RTX 2080 Ti,A100"   # in order of preference
 oms jobs --cpus 16 --memory-gb 64 --data pdbbind@2020   # also your machines without Slurm
 ```
 
-These are all of your own jobs (`squeue --me`, and `sacct` for no more than the last 7 days),
+These are all of your own jobs (`squeue --me -a`, so also in hidden partitions, and `sacct` for no more than the last 7 days),
 also those that OMS did not submit, by machine and number: the same number on two clusters is two
 jobs. OMS only reads them. It never cancels, holds, releases, requeues or submits a job it did not
 submit, and never takes one over. A job of OMS shows its OMS id, but only while Slurm shows it

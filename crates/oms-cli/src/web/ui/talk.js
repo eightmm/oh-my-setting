@@ -4,7 +4,7 @@ import { act, get, use } from "./api.js";
 import { button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
-import { choice, facts, mark, note, phone, project, reads, state, tell, tile, to } from "./parts.js";
+import { choice, command, facts, mark, note, phone, project, reads, state, tell, tile, to } from "./parts.js";
 import { Box } from "./box.js";
 import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
@@ -24,7 +24,6 @@ const clock = (at) => {
   const all = stamp(at);
   return h("time", { title: all }, all.slice(0, 10) === stamp(Date.now() / 1000).slice(0, 10) ? all.slice(11, 16) : all.slice(0, 16));
 };
-const first = (text) => clean(text).trim().split("\n", 1)[0].slice(0, 200);
 const more = (e) => [
   e.cut > 0 && h("p.quiet", null, `${count(e.cut)} bytes more are not shown here.`),
   e.images > 0 && (e.session ? held(e.session, e) : h("p.quiet", null, `${some(e.images, "picture")}, not shown here.`))];
@@ -33,10 +32,11 @@ const code = (text, label) => h("pre", { tabindex: "0", role: "region", "aria-la
 /// One call of a tool, to which its result comes later.
 class Call {
   constructor({ id, name, args }) {
-    Object.assign(this, { id, name, line: first(args).replace(/^(command|path): /, ""), now: false, failed: false });
+    const path = ["read", "edit", "write"].includes(name) && /^path: (.+)$/m.exec(clean(args))?.[1];
+    Object.assign(this, { id, name, path, now: false, failed: false });
     this.at = h("span.at", null, mark("dash", "no result"));
     this.out = h("div");
-    this.el = h("details.call", null, h("summary", null, this.at, " ", h("b", null, name), " ", h("span.args", null, this.line)),
+    this.el = h("details.call", null, h("summary", null, this.at, " ", h("b", null, name)),
       args && code(args, `What ${name} was called with`), this.out);
   }
   works(now) {
@@ -61,16 +61,16 @@ function tally(steps) {
   for (const { e, calls } of steps) {
     for (const c of calls) {
       if (c.name === "bash") ran.push(c);
-      else if (c.name === "read") read.add(c.line);
-      else if (["edit", "write"].includes(c.name)) wrote.add(c.line);
+      else if (c.name === "read") read.add(c.path || c.id);
+      else if (["edit", "write"].includes(c.name)) wrote.add(c.path || c.id);
       else other++;
     }
     if (e.kind === "command") ran.push(e);
     else if (e.kind === "tool") other++;
     else if (!calls.length) told++;
   }
-  const all = [ran.length && `ran ${some(ran.length, "command")}`, read.size && `read ${some(read.size, "file")}`, wrote.size && `edited ${some(wrote.size, "file")}`,
-    other && some(other, "other call")].filter(Boolean).join(", ") || some(told, "notice");
+  const named = [ran.length && `ran ${some(ran.length, "command")}`, read.size && `read ${some(read.size, "file")}`, wrote.size && `edited ${some(wrote.size, "file")}`].filter(Boolean);
+  const all = [...named, other && some(other, named.length ? "other call" : "tool call")].filter(Boolean).join(", ") || some(told, "notice");
   return all.charAt(0).toUpperCase() + all.slice(1);
 }
 
@@ -82,7 +82,12 @@ class Steps {
     this.did = h("span.did");
     this.args = h("span.args");
     this.at = h("span.at");
-    this.button = h("button", { type: "button", onclick: () => { this.open = !this.open; this.show(); } }, this.did, this.args, this.at);
+    this.button = h("button", { type: "button", onclick: () => {
+      this.open = !this.open;
+      this.show();
+      // One step needs no second click.
+      if (this.open && this.steps.length === 1) for (const d of this.steps[0].el.querySelectorAll("details")) d.open = true;
+    } }, this.did, this.args, this.at);
     this.files = h("div");
     this.el = h("li.steps", null, this.button, this.files);
   }
@@ -91,10 +96,13 @@ class Steps {
     const calls = steps.flatMap((s) => s.calls);
     const works = calls.findLast((c) => c.now);
     const failed = calls.filter((c) => c.failed).length + steps.filter((s) => s.e.kind === "tool" && s.e.failed).length;
-    const only = steps.length === 1 && calls.length === 1 && calls[0];
-    this.did.textContent = only ? only.name : tally(steps);
-    this.args.textContent = works || only ? (works || only).line : steps.length === 1 && !calls.length ? first(steps[0].e.text) : "";
-    this.at.replaceChildren(...(works ? [mark("half", "running")] : failed ? [mark("cross", calls.length > 1 ? `${count(failed)} failed` : "failed")] : []));
+    this.did.textContent = tally(steps);
+    this.args.textContent = works ? works.name : "";
+    const status = [
+      failed && mark("cross", failed > 1 ? `${count(failed)} failed` : "failed"),
+      works && mark("half", "running"),
+    ].filter(Boolean);
+    this.at.replaceChildren(...status);
     const files = new Map(steps.flatMap((s) => [...(s.files ?? []), ...s.calls.flatMap((c) => c.files ?? [])]).map((f) => [f.id, f]));
     const ids = [...files.keys()].join();
     if (ids !== this.ids) {
@@ -106,8 +114,6 @@ class Steps {
   show() {
     this.button.setAttribute("aria-expanded", String(this.open));
     for (const s of this.steps) s.el.hidden = !this.open;
-    // One step needs no second click.
-    if (this.open && this.steps.length === 1) for (const d of this.steps[0].el.querySelectorAll("details")) d.open = true;
   }
 }
 
@@ -161,10 +167,10 @@ class Entries {
         if (e.error) part(false, h("p.note", { class: e.error === "stopped" ? "warn" : "bad" }, e.error === "stopped" ? "Stopped." : e.error));
       },
       tool: () => part(true, folded(e, [h("b", null, e.tool), h("span.at", null, mark(...(e.failed ? ["cross", "failed"] : ["disc", "done"])))], result(e))),
-      command: () => part(true, folded(e, ["In the terminal: ", h("code", null, first(e.text))], code(e.text, "Command and output"), more(e))),
+      command: () => part(true, folded(e, "In the terminal", code(e.text, "Command and output"), more(e))),
       summary: () => part(false, folded(e, "Summary of what was said before", markdown(e.text), more(e))),
       // What an extension tells the model can be long.
-      note: () => part(true, long ? folded(e, first(e.text), markdown(e.text), more(e)) : [h("p.quiet", null, e.text), more(e)]),
+      note: () => part(true, long ? folded(e, "Notice", markdown(e.text), more(e)) : [h("p.quiet", null, e.text), more(e)]),
     };
     // A kind that this page does not know yet is shown like a note.
     (kinds[e.kind] ?? kinds.note)();
@@ -333,10 +339,11 @@ export function talk(id, draw) {
   let held = null;
   const box = new Box(id, `${path}/send`, draw, { twice: true, look: () => look(), goes: () => newest() });
   const side = new Console(draw);
+  let inPanel = false;
   let help = false;
   const panel = (tab) => { help = false; box.closeVoice(); side.show(tab); };
   const commands = new Map([
-    ["/terminal", () => panel("terminal")], ["/resources", () => panel("resources")],
+    ["/agents", () => panel("agents")], ["/terminal", () => panel("terminal")], ["/resources", () => panel("resources")],
     ["/status", () => { location.hash = "#/"; }],
     ...["usage", "jobs", "machines", "projects"].map((name) => [`/${name}`, () => { location.hash = `#/${name}`; }]),
   ]);
@@ -426,7 +433,10 @@ export function talk(id, draw) {
     morph(now, h("div.now", null,
       last.live && h("div.assistant", { "data-key": "live" }, h("p.who", null, h("b", null, "Pi"), " ", h("span.quiet", null, "writes")),
         last.live.cut > 0 && h("p.quiet", null, `The first ${count(last.live.cut)} bytes are not shown until it is done.`), markdown(last.live.text, true)),
-      others.map((t) => h("p.call", { "data-key": t.id }, mark("half", "running"), " ", h("b", null, t.name), " ", h("span.args", null, first(t.args))))));
+      others.map((t) => t.args
+        ? h("details.call", { "data-key": t.id }, h("summary", null, h("span.at", null, mark("half", "running")), " ", h("b", null, t.name)),
+            code(t.args, `What ${t.name} was called with`))
+        : h("p.call", { "data-key": t.id }, mark("half", "running"), " ", h("b", null, t.name)))));
   }
 
   async function stop() {
@@ -490,9 +500,15 @@ export function talk(id, draw) {
   function head() {
     const p = project(row?.project_id);
     const name = row?.name || p?.name || "Conversation";
+    // Overview is capped: presence, never a purported total. No history reads until opened.
+    const active = row?.project_id && use("/overview").data?.live?.some((r) => r.project_id === row.project_id && r.session === id && !command(r));
+    const showing = side.open && side.tab === "agents";
     return h("div.top", { "data-key": "top" },
       h("div.title", null, tile(row?.project_id, p?.name), h("h1", { tabindex: "-1", title: name }, name),
         row && h("button.down", { type: "button", popovertarget: "about", "aria-label": "About this conversation" }, icon("down"))),
+      row && h("button.agents", { type: "button", "aria-expanded": String(showing),
+        onclick: () => { if (showing) { side.close(); draw(); } else panel("agents"); } },
+        icon("agents"), "Agents", active && h("span.signal", { "aria-label": "Agents active", role: "img" })),
       row && h("div.about", { id: "about", popover: "auto" }, facts([
         ["Project", row.project_id ? h("a", { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h("code", null, row.directory)],
         ["Model", known(row.model).split("/").at(-1)],
@@ -508,6 +524,12 @@ export function talk(id, draw) {
     title: () => row?.name || project(row?.project_id)?.name || "Pi",
     project: () => row?.project_id,
     up: () => (row?.project_id ? to.project(row.project_id) : "#/"),
+    dismiss() {
+      if (!side.open) return false;
+      side.close();
+      draw();
+      return true;
+    },
     watches: () => `session=${encodeURIComponent(id)}`,
     render() {
       // The place of the reader is taken now and set right once all of it is drawn.
@@ -525,12 +547,11 @@ export function talk(id, draw) {
       const left = gone() && box.r.draft.trim() && box.r.project;
       // The parts below stay the same ones whatever comes and goes, or the box would lose the focus.
       const allowed = reads() === false && use("/overview").data?.terminal === true && !gone() && !row?.twice;
-      const aside = side.render(row?.project_id ?? null, allowed);
+      const aside = side.render(row?.project_id ?? null, allowed, id);
       return h("div", { class: side.open ? "with-console" : null, "data-key": `desk ${id}` },
         h("div.talk", { "data-key": `talk ${id}` },
         head(),
-        h("div", { "data-key": "early" }, row && (earlier
-          ? button(paging ? "Loading\u2026" : "Show earlier", page, paging) : list.size > 0 && h("p.quiet", null, "This is where it begins.")),
+        h("div", { "data-key": "early" }, row && earlier && button(paging ? "Loading\u2026" : "Show earlier", page, paging),
           paged && note("bad", "Could not load what was before: ", paged.message, ".")),
         h("div", { "data-key": "list", "data-slot": "talk", role: "region", "aria-label": "Conversation" }),
         h("div.mines", { "data-key": "mine" }, (row || gone()) && box.messages({ idle: row?.state === "idle", off: gone() || row.twice })),
@@ -546,6 +567,10 @@ export function talk(id, draw) {
       const at = main.querySelector('[data-slot="talk"]');
       if (at && slot.parentNode !== at) at.replaceChildren(slot);
       if (row) box.drawn(main);
+      if (inPanel !== side.open) {
+        inPanel = side.open;
+        main.querySelector(inPanel ? '.console-head [aria-pressed="true"]' : '.top .agents')?.focus?.({ preventScroll: true });
+      }
       if (place.follow) place.end();
       else held();
     },

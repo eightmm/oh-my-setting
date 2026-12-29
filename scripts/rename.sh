@@ -22,6 +22,10 @@ bin=$HOME/.local/bin/oms
 socket=${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/oms
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 old() { exists "$1-v2" && [ ! -L "$1-v2" ]; }
+# Where a run was broken off between a move and its link.
+for at in "$state" "$share" "$config" "$socket"; do
+    if [ -L "$at-v2.link" ] && ! exists "$at-v2"; then $do mv -T "$at-v2.link" "$at-v2"; fi
+done
 
 if [ "$clean" = 1 ]; then
     links=()
@@ -57,7 +61,7 @@ if [ "$clean" = 1 ]; then
     find "$state" -path "$state/worktrees" -prune -o -name '*.json' -type f -print0 |
         { xargs -0r grep -lZF "$state-v2/" || true; } | xargs -0r sed -i "s#$state-v2/#$state/#g"
     for copy in "$state"/worktrees/*/; do
-        [ ! -e "$copy/.git" ] || git -C "$copy" worktree repair >/dev/null
+        [ ! -e "$copy/.git" ] || why=$(git -C "$copy" worktree repair 2>&1) || echo "$copy: left as it is: $why" >&2
     done
     rm "${links[@]}"
     echo "OMS has one name now"
@@ -85,6 +89,7 @@ if [ -z "$do" ] && old "$state" && [ -x "$bin" ]; then
 fi
 for at in "$state" "$share" "$config" "$socket"; do
     old "$at" || continue
+    $do ln -sfT oms "$at-v2.link"
     if [ -L "$at" ]; then $do rm "$at"; fi
     if exists "$at" && [ ! -L "$at" ]; then
         for one in "$at-v2"/* "$at-v2"/.[!.]*; do
@@ -96,9 +101,17 @@ for at in "$state" "$share" "$config" "$socket"; do
     else
         $do mv -T "$at-v2" "$at"
     fi
-    $do ln -s oms "$at-v2"
+    $do mv -T "$at-v2.link" "$at-v2"
 done
 if old "$bin"; then $do mv "$bin-v2" "$bin"; elif [ -L "$bin-v2" ] && [ "$bin-v2" -ef "$bin" ]; then $do rm "$bin-v2"; fi
+# The name of a startup unit has a hash of the old folder, which no core takes any more.
+for unit in "${config%/*}"/systemd/user/oms-v2-schedule-*-restore.service; do
+    name=${unit##*/}
+    line="\" schedule restore ${name%-restore.service}"
+    grep -qxF -e "ExecStart=\"$bin$line" -e "ExecStart=\"$bin-v2$line" "$unit" 2>/dev/null || continue
+    $do rm -f "$unit" "${unit%/*}/default.target.wants/$name"
+    echo "$name is of the old name; for a new one run: oms schedule startup"
+done
 # Pi keeps the path of the extension. The new one first, so that it never has none.
 agent=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
 settings=${agent/#"~/"/"$HOME/"}/settings.json

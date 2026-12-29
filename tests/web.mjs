@@ -1394,8 +1394,8 @@ test("the conversation is shown as text, with a call and its result in one place
   const { slot, view, state, look, text, draw } = await talking({ now: { ...chat.session, session: chat.session.session, sent: [] } });
   draw();
   const all = slot.textContent;
-  assert.match(all, /run the tests.*I run them\.Ran 2 commandsfailedfailed bash curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
-  assert.match(all, /model vllm\/qwen4.*In the terminal: \$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running.*read.*path: README\.md/s);
+  assert.match(all, /run the tests.*I run them\.Ran 2 commandsfailedfailed bashcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
+  assert.match(all, /model vllm\/qwen4.*In the terminal\$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running readpath: README\.md/s);
   const call = slot.find("call")[0];
   call.open = true;
   // Steps of work are one line until it is opened, and then all that belong to it are there.
@@ -1415,6 +1415,72 @@ test("the conversation is shown as text, with a call and its result in one place
   assert.deepEqual(links(slot), [link, picture]);
   assert.match(slot.textContent, /\[x\]\(javascript:alert\(1\)\) <b>no<\/b> javascript:\/\/x\/%0aalert\(1\) file:\/\/\/etc\/x.*of a later Pi/s);
   assert.doesNotMatch(text(), /undefined|writes/);
+  view.close();
+});
+
+test("collapsed steps hide raw arguments and metadata while keeping counts, activity, failures and partly open rows", async () => {
+  const step = (id, kind, more) => ({ id, at: 1, kind, text: "", cut: 0, images: 0, ...more });
+  const entries = [
+    step("u1", "user", { text: "Check the worker" }),
+    step("a1", "assistant", { text: "Looking now.", calls: [{ id: "c1", name: "oms_agents", args: "action: delegate\ntask: secret-arg-1\nprovider: codex" }] }),
+    step("t1", "tool", { call: "c1", tool: "oms_agents", text: "run r1 started", failed: false }),
+    step("a2", "assistant", { text: "Done." }),
+    step("n1", "note", { text: "model vllm/qwen4" }),
+    step("a3", "assistant", { text: "Next batch.", calls: [
+      { id: "c2", name: "read", args: "offset: 10\npath: src/a.rs" },
+      { id: "c3", name: "read", args: "path: src/a.rs" },
+      { id: "c4", name: "bash", args: "command: cargo test --nocapture" },
+    ] }),
+    step("t2", "tool", { call: "c2", tool: "read", text: "fn a() {}", failed: false }),
+    step("t3", "tool", { call: "c3", tool: "read", text: "fn a() {}", failed: false }),
+    step("t4", "tool", { call: "c4", tool: "bash", text: "exit 1", failed: true }),
+    step("a4", "assistant", { calls: [{ id: "c5", name: "oms_agents", args: "action: status\nid: r1" }] }),
+    step("t5", "tool", { call: "c5", tool: "oms_agents", text: "timeout", failed: true }),
+    step("n2", "note", { text: "worker metadata line 1\nworker metadata line 2" }),
+    step("a5", "assistant", { calls: [{ id: "c6", name: "edit", args: "path: src/a.rs\noldText: a\nnewText: b" }] }),
+    step("a6", "assistant", { error: "usage limit reached" }),
+  ];
+  const { slot, view, state, look, draw } = await talking({
+    now: { entries, tools: [{ id: "c6", name: "edit", args: "path: src/a.rs\noldText: a\nnewText: b" }, { id: "c7", name: "bash", args: "command: echo hi" }] },
+  });
+  draw();
+  const headers = slot.find("steps").map((s) => s.childNodes[0].textContent);
+  assert.deepEqual(headers, [
+    "1 tool call",
+    "1 notice",
+    "Ran 1 command, read 1 file, edited 1 file, 1 other calledit2 failedrunning",
+  ]);
+  for (const header of headers) assert.doesNotMatch(header, /secret-arg-1|vllm\/qwen4|cargo test|oldText|worker metadata/);
+  // Summaries inside disclosures also omit raw arguments and verbose note text, while bodies keep drill-down.
+  const summaries = slot.find("call").map((d) => d.querySelector("summary")?.textContent ?? d.textContent);
+  assert.deepEqual(summaries, [
+    "done oms_agents",
+    "done read",
+    "done read",
+    "failed bash",
+    "failed oms_agents",
+    "Notice",
+    "running edit",
+    "running bash",
+  ]);
+  assert.match(slot.textContent, /Check the worker.*Looking now\..*Done\..*Next batch\..*usage limit reached/s);
+  assert.match(slot.textContent, /secret-arg-1.*cargo test --nocapture.*worker metadata line 2.*command: echo hi/s);
+
+  // Partly open rows survive a refresh with new steps.
+  const group = slot.find("steps")[2];
+  group.childNodes[0].onclick();
+  const calls = slot.find("call");
+  calls[3].open = true; // failed bash opened; others stay closed
+  assert.equal(calls[1].open, undefined);
+  state.entries = [...state.entries, step("t6", "tool", { call: "c6", tool: "edit", text: "ok", failed: false })];
+  state.tools = [];
+  await look();
+  draw();
+  assert.equal(group.childNodes[0]["aria-expanded"], "true");
+  assert.equal(slot.find("call")[3], calls[3]);
+  assert.equal(calls[3].open, true);
+  assert.equal(calls[1].open, undefined);
+  assert.equal(slot.find("steps")[2].childNodes[0].textContent, "Ran 1 command, read 1 file, edited 1 file, 1 other call2 failed");
   view.close();
 });
 
@@ -1697,6 +1763,33 @@ test("what to do today is asked for by a press, once, and its words wait in the 
   assert.deepEqual([location.hash, draft("new"), draft("project p1"), sent], ["#/session/new", "Look at the patch of lab.", undefined, []]);
   assert.equal(page.draw().find("offer").length, 0);
   page.view.close();
+});
+
+test("overview omits empty work and zero counts, but keeps failed projects outside the idle list", async () => {
+  const { overview } = await import(new URL("views.js", ui));
+  const counts = { running: 0, done: 0, failed: 0, commands_failed: 0 };
+  const idle = Array.from({ length: 6 }, (_, i) => ({ id: `p${i}`, name: `idle${i}`, now: { counts } }));
+  const projects = [...idle];
+  answer = (path) => (path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines: [] }
+    : path === "/gpu" ? { state: "none" } : path === "/inbox" ? box([]) : path.startsWith("/usage") ? { summary: { quota: [] } }
+    : { counts, inbox_total: 0, projects, live: [] });
+  const view = overview();
+  const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+  forget();
+  await until("idle project names", () => show().find("names").length);
+  assert.doesNotMatch(show().textContent, /0 done|0 failed|At work|Other projects|Nothing to decide/);
+  assert.match(show().textContent, /idle5/);
+  counts.commands_failed = 1;
+  projects.splice(0, projects.length, ...idle.map((p) => ({ ...p, now: { counts: { ...counts, commands_failed: 0 } } })), { id: "p7", name: "review", now: { counts } });
+  forget();
+  await until("failed project", () => show().find("card").length);
+  const page = show();
+  assert.match(page.find("card")[0].textContent, /review.*1 failed/);
+  assert.match(page.textContent, /1 failed in 24 hours/);
+  const [rest] = page.find("group");
+  assert.match(rest.textContent, /Other projects \(6\).*idle5/);
+  assert.doesNotMatch(rest.textContent, /review/);
+  assert.ok(!rest.open);
 });
 
 test("the row of a project tells what its Pi does, what waits and what failed", async () => {
@@ -2062,7 +2155,7 @@ function hearing(t, name = "SpeechRecognition") {
   globalThis.isSecureContext = true;
   t.after(() => { for (const k of ["SpeechRecognition", "webkitSpeechRecognition", "isSecureContext"]) delete globalThis[k]; });
 }
-/// A writable conversation with words in its box and the voice panel open.
+/// A writable conversation with words in its box. `tap` is one press of the microphone.
 async function dictating(t, name) {
   hearing(t, name);
   const page = await talking();
@@ -2071,20 +2164,20 @@ async function dictating(t, name) {
   const [mic] = mics(page.draw());
   assert.ok(mic, "the composer offers voice input");
   assert.ok(mic.className.split(" ").includes("mic"));
-  mic.onclick({ preventDefault() {} });
+  const tap = () => mics(page.draw())[0].onclick({ preventDefault() {} });
   const press = (word) => {
     const found = button(page.draw(), word);
     assert.ok(found, `the panel has ${word}`);
     found.onclick({ preventDefault() {} });
   };
   const running = () => Recognition.made.filter((r) => r.started);
-  return { ...page, press, running };
+  return { ...page, tap, press, running };
 }
 const quiet = () => new Promise((r) => setTimeout(r, 20));
 
 for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
-  test(`voice input with ${name} starts only when asked, adds final words once and sends nothing`, async (t) => {
-    const { draw, field, press, running } = await dictating(t, name);
+  test(`voice input with ${name} starts on one tap, adds final words once and sends nothing`, async (t) => {
+    const { draw, field, tap, running } = await dictating(t, name);
     const panel = draw();
     const [select] = selects(panel);
     assert.ok(select, "a language can be chosen");
@@ -2092,13 +2185,14 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
     const chosen = options.find((o) => o.selected !== undefined && o.selected !== false)?.value ?? select.value ?? options[0]?.value;
     assert.equal(chosen, "ko-KR");
     assert.match(panel.textContent, /privacy|audio|speech (service|recognition)/i);
-    for (const word of ["Start", "Cancel"]) assert.ok(button(panel, word), word);
-    assert.equal(button(panel, "Stop"), undefined, "no stop action before Start");
+    for (const word of ["Start", "Stop", "Cancel"]) assert.equal(button(panel, word), undefined, word);
     await quiet();
-    assert.equal(running().length, 0, "opening the panel does not listen");
+    assert.equal(Recognition.made.length, 0, "nothing listens before the tap");
 
-    press("Start");
-    assert.equal(running().length, 1);
+    tap();
+    assert.equal(running().length, 1, "it listens within the tap itself");
+    assert.ok(mics(draw())[0].className.split(" ").includes("listening"));
+    assert.ok(button(draw(), "Cancel"));
     const [heard] = running();
     assert.deepEqual([heard.started, heard.lang], [1, "ko-KR"]);
     heard.emit("start");
@@ -2109,8 +2203,9 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
     field().onkeydown({ key: "Enter", ctrlKey: true, preventDefault() {} });
     assert.deepEqual(sent, [], "Ctrl+Enter cannot send a partial dictation");
     heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11", false]);
-    press("Stop");
-    assert.ok(heard.stopped, "stop lets the last words come");
+    tap();
+    tap();
+    assert.equal(heard.stopped, 1, "the second tap stops once and lets the last words come");
     heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11\uc2b5\ub2c8\ub2e4", true]);
     heard.emit("end");
     await quiet();
@@ -2122,14 +2217,13 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
   });
 
 test("voice input listens in the language that was chosen", async (t) => {
-  const { draw, press, running } = await dictating(t);
+  const { draw, tap, press, running } = await dictating(t);
   const panel = draw();
   const [select] = selects(panel);
   assert.ok(every_node(select, (n) => n.nodeName === "option").some((o) => o.value === "en-US"));
   select.value = "en-US";
   (select.onchange ?? select.oninput)?.({ target: select });
-  // The same tree: this page does not keep a choice over a redraw as a browser does.
-  button(panel, "Start").onclick({ preventDefault() {} });
+  tap();
   assert.equal(running()[0]?.lang, "en-US");
   press("Cancel");
 });
@@ -2137,7 +2231,7 @@ test("voice input listens in the language that was chosen", async (t) => {
 for (const [how, leave] of [["Cancel", ({ press }) => press("Cancel")], ["leaving the conversation", ({ view }) => view.close()]])
   test(`no words come into the draft after ${how}`, async (t) => {
     const page = await dictating(t);
-    page.press("Start");
+    page.tap();
     const [heard] = page.running();
     heard.emit("start");
     heard.say(0, ["discarded", true]);
@@ -2166,13 +2260,13 @@ test("voice input is offered only in the box of a Pi session that may be written
 
 test("a denied microphone is reported without the service text and a new attempt keeps the draft", async (t) => {
   const page = await dictating(t);
-  page.press("Start");
+  page.tap();
   const [first] = page.running();
   const late = first.onresult;
   first.emit("error", { error: "not-allowed", message: "private diagnostic" });
   assert.match(page.text(), /Microphone access denied/);
   assert.doesNotMatch(page.text(), /private diagnostic/);
-  page.press("Start");
+  page.tap();
   late({ results: [Object.assign([{ transcript: "late" }], { isFinal: true })] });
   const second = page.running()[1];
   page.type("edited");
@@ -2184,7 +2278,7 @@ test("a denied microphone is reported without the service text and a new attempt
 
 test("voice input respects IME composition and the message byte limit", async (t) => {
   const page = await dictating(t);
-  page.press("Start");
+  page.tap();
   const [heard] = page.running();
   page.field().heard.compositionstart();
   heard.say(0, ["추가", true]);
@@ -2194,8 +2288,7 @@ test("voice input respects IME composition and the message byte limit", async (t
   await until("the last IME input and dictation", () => (page.draw(), page.field().value === "작성 중 추가"));
   const long = "a".repeat(16380);
   page.type(long);
-  mics(page.draw())[0].onclick();
-  page.press("Start");
+  page.tap();
   const more = page.running()[1];
   more.say(0, ["한글", true]);
   more.emit("end");
@@ -2210,7 +2303,7 @@ test("hiding the page or restarting Pi aborts voice input and drops incoming wor
   document.addEventListener = (name, fn) => { if (name === "visibilitychange") hidden = fn; };
   document.removeEventListener = (name, fn) => { if (hidden === fn) hidden = null; };
   t.after(() => { delete document.addEventListener; delete document.removeEventListener; document.visibilityState = "visible"; });
-  page.press("Start");
+  page.tap();
   const [first] = page.running();
   first.say(0, ["discard", true]);
   document.visibilityState = "hidden";
@@ -2218,14 +2311,27 @@ test("hiding the page or restarting Pi aborts voice input and drops incoming wor
   assert.equal(first.aborted, 1);
   assert.equal(hidden, null);
   document.visibilityState = "visible";
-  mics(page.draw())[0].onclick();
-  page.press("Start");
+  page.tap();
   const second = page.running()[1];
   page.state.session.boot = "different";
   await page.look();
   assert.equal(second.aborted, 1);
   assert.equal(hidden, null);
   assert.equal(draft(ID), "typed");
+  assert.deepEqual(sent, []);
+});
+
+test("a stop that the speech service never finishes leaves the draft unchanged", async (t) => {
+  const page = await dictating(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  page.tap();
+  const [heard] = page.running();
+  heard.say(0, ["kept", true], ["not yet", false]);
+  page.tap();
+  t.mock.timers.tick(5000);
+  assert.equal(heard.aborted, 1);
+  assert.match(page.text(), /did not finish/);
+  assert.equal(page.field().value, "typed");
   assert.deepEqual(sent, []);
 });
 
@@ -2238,7 +2344,7 @@ test("a browser without speech recognition keeps the box, and nothing there can 
   const [mic] = mics(draw());
   mic.onclick();
   assert.match(draw().textContent, /not available.*keyboard/i);
-  assert.equal(button(draw(), "Start"), undefined);
+  assert.deepEqual(selects(draw()), []);
   await quiet();
   assert.deepEqual([(draw(), field().value), sent], ["typed", []]);
 });
@@ -2347,6 +2453,32 @@ test("a panel asks nothing while hidden or closed, and close forgets the termina
   assert.deepEqual([sent.length, view.draft, view.pane, page()], [before, "", null, null]);
 });
 
+test("Agents uses just the visible session page, including on a read-only login", async (t) => {
+  forget();
+  const { view, all } = panel(t);
+  const path = "/projects/p1/runs?session=s-1";
+  const run = { session: "s-1", action: "delegate", group: "g1", provider: "sample", task: "Review", status: "running" };
+  answer = (url) => url === path ? { runs: [
+    { ...run, id: "r1" }, { ...run, id: "r2", status: "succeeded", verified: { passed: false } },
+    { ...run, id: "r3", session: "s-10", task: "Another session" }, { ...run, id: "r4", action: "remote", task: "A command" },
+  ], next: "1.r2" } : { runs: [{ ...run, id: "r5", status: "cancelled" }], next: null };
+  const draw = () => { begin(); const node = view.render("p1", false, "s-1"); settle(); return node; };
+  assert.equal(draw(), null);
+  assert.deepEqual(asked, []);
+  view.show("agents");
+  await until("the two agents", () => draw().find("worker").length === 2);
+  const page = draw();
+  assert.deepEqual(page.find("worker").map((a) => a.href), ["#/run/r1", "#/run/r2"]);
+  assert.match(page.textContent, /Team · 2 agents.*running.*check failed/);
+  assert.doesNotMatch(page.textContent, /Another session|A command/);
+  all(page, "button").find((b) => b.textContent === "Earlier agents").onclick();
+  await until("earlier page", () => draw().textContent.includes("cancelled"));
+  view.close();
+  assert.equal(draw(), null);
+  assert.deepEqual(asked, [path, `${path}&before=1.r2`]);
+  assert.deepEqual(sent, []);
+});
+
 test("without permission or a project no terminal is offered, and unknown resources say so", async (t) => {
   const denied = panel(t, "p1", false);
   denied.page();
@@ -2417,4 +2549,135 @@ test("a project is archived and restored only after a question, and not while it
   refreshShown();
   await until("nothing is offered", () => !/Project list/.test(draw().textContent));
   view.close();
+});
+
+test("the sidebar nests session links with exact current state, status dots, and no nested controls", async () => {
+  const { sidebar } = await import(new URL("parts.js", ui));
+  const { morph } = await import(new URL("dom.js", ui));
+  const projects = [
+    { id: "p1", name: "alpha", root: "/work/alpha", now: { counts: { running: 1 } } },
+    { id: "p2", name: "beta", root: "/work/beta" },
+    { id: "p3", name: "gamma", root: "/work/gamma" },
+    { id: "p4", name: "delta", root: "/work/delta" },
+  ];
+  const sessions = [
+    { id: "s-ask", pid: 10, project_id: "p1", name: "Review PR", state: "asking", directory: "/work/alpha", last: { at: 50 } },
+    { id: "s-idle", pid: 11, project_id: "p1", name: "Scratch", state: "idle", directory: "/work/alpha", last: { at: 40 } },
+    { id: "s-work", pid: 20, project_id: "p2", name: "Build", state: "working", directory: "/work/beta", last: { at: 30 } },
+    { id: "s-b1", pid: 21, project_id: "p2", name: "Old 1", state: "idle", directory: "/work/beta", last: { at: 20 } },
+    { id: "s-b2", pid: 22, project_id: "p2", name: "Old 2", state: "idle", directory: "/work/beta", last: { at: 10 } },
+    { id: "s-g1", pid: 30, project_id: "p3", name: "Solo", state: "idle", directory: "/work/gamma" },
+    { id: "s-d1", pid: 40, project_id: "p4", name: "Dormant 1", state: "idle", directory: "/work/delta", last: { at: 2 } },
+    { id: "s-d2", pid: 41, project_id: "p4", name: "Dormant 2", state: "idle", directory: "/work/delta", last: { at: 1 } },
+  ];
+  forget();
+  asked = [];
+  answer = (path) => (path === "/sessions" ? { sessions, silent: [], others: [] } : { projects });
+  const keyed = (node) => {
+    if (node["data-key"]) node.dataset.key = node["data-key"];
+    if (node.data !== undefined) node.nodeType = Node.TEXT_NODE;
+    node.childNodes.forEach(keyed);
+    return node;
+  };
+  const draw = (...args) => { begin(); const nav = keyed(sidebar(projects, ...args)); settle(); return nav; };
+  await until("sessions loaded", () => draw("p1", true, "s-idle").find("proj-session").length > 0);
+  assert.deepEqual([...new Set(asked)].sort(), ["/overview", "/sessions"]);
+
+  const nav = draw("p1", true, "s-idle");
+  const row = (id) => nav.childNodes.find((n) => n["data-key"] === id);
+
+  // Project link stays clickable and never contains nested links or summaries.
+  const p1Link = row("p1").childNodes[0];
+  assert.deepEqual([p1Link.nodeName, p1Link.href, p1Link["aria-current"]], ["a", "#/project/p1", "true"]);
+  assert.equal(every_node(p1Link, (n) => n !== p1Link && ["a", "button", "summary", "details"].includes(n.nodeName)).length, 0);
+  assert.equal(row("p1").find("proj-runs").length, 1);
+
+  // Exact current session gets aria-current="page", siblings do not; dots use existing shape/tone tokens.
+  const p1Sessions = row("p1").find("proj-session");
+  assert.deepEqual(p1Sessions.map((a) => [a.href, a["aria-current"], a["data-state"]]), [
+    ["#/session/s-ask", undefined, "asking"],
+    ["#/session/s-idle", "page", "idle"],
+  ]);
+  assert.match(p1Sessions[0].find("proj-session-dot")[0].className, /\bshape\b.*\bdiamond\b.*\bwarn\b/);
+  assert.match(p1Sessions[1].find("proj-session-dot")[0].className, /\bshape\b.*\bring\b.*\bstill\b/);
+
+  // Non-active project with active session: active visible directly, 2+ idle folded in proj-sessions-more.
+  assert.deepEqual(row("p2").childNodes.find((n) => n.nodeName === "ul").find("proj-session").map((a) => a.href), ["#/session/s-work"]);
+  const p2More = row("p2").find("proj-sessions-more")[0];
+  assert.equal(p2More.open, undefined);
+  assert.equal(p2More.childNodes[0].textContent, "More sessions (2)");
+
+  // Non-active project with 1 idle session renders directly without a 1-item disclosure.
+  assert.equal(row("p3").find("proj-sessions-fold").length, 0);
+  assert.deepEqual(row("p3").find("proj-session").map((a) => a.href), ["#/session/s-g1"]);
+
+  // Non-active project with 2+ idle sessions folds by default and remembers toggle across morph/redraw.
+  const p4Fold = row("p4").find("proj-sessions-fold")[0];
+  assert.equal(p4Fold.open, undefined);
+  assert.equal(p4Fold["data-key"], "sessions-fold:p4");
+  assert.equal(p4Fold.childNodes[0].textContent, "2 idle sessions");
+  p4Fold.childNodes[0].onclick({ currentTarget: p4Fold.childNodes[0] });
+  p4Fold.open = true;
+  morph(nav, draw("p1", true, "s-idle"));
+  assert.equal(row("p4").find("proj-sessions-fold")[0], p4Fold);
+  assert.equal(p4Fold.open, true);
+  // Fresh render (as after navigating away and back) also recalls the unfolded state.
+  assert.equal(draw("p2", false).childNodes.find((n) => n["data-key"] === "p4").find("proj-sessions-fold")[0].open, "");
+
+  // Legacy 3-arg call never guesses a current session.
+  const legacy = draw("p1", true);
+  assert.equal(legacy.find("proj-session").filter((a) => a["aria-current"] === "page").length, 0);
+});
+
+test("sidebar session titles avoid raw ids/paths, sanitize text, keep duplicate-ID PIDs distinct, and bound DOM", async () => {
+  const { sidebar } = await import(new URL("parts.js", ui));
+  const projects = [
+    { id: "p1", name: "shop", root: "/work/shop" },
+    { id: "p2", name: "many", root: "/work/many" },
+  ];
+  const uuid = "0199aa00-0000-7000-8000-000000000099";
+  const many = Array.from({ length: 20 }, (_, i) => ({
+    id: `m-${i}`, pid: 500 + i, project_id: "p2", name: `Task ${i}`, state: "idle", last: { at: 100 - i },
+  }));
+  const sessions = [
+    { id: uuid, pid: 101, project_id: "p1", name: null, terminal: "shop", directory: "/secret/work/shop", state: "busy", last: { text: "Check **deploy** [docs](https://a.example) now", at: 90 } },
+    { id: "s-term", pid: 102, project_id: "p1", name: "   ", terminal: "auth-pane", directory: "/secret/work/shop", state: "idle", last: null },
+    { id: "s-plain", pid: 103, project_id: "p1", name: null, terminal: "shop", directory: "/secret/work/shop", state: "weird_state", last: null },
+    { id: "s-dirty", pid: 104, project_id: "p1", name: "\x1b[31mhi\x1b[0m\u202e", state: "working", last: { at: 80 } },
+    { id: "dup", pid: 201, project_id: "p1", name: "Shared", state: "working", last: { at: 70 } },
+    { id: "dup", pid: 202, project_id: "p1", name: "Shared", state: "working", last: { at: 60 } },
+    ...many,
+  ];
+  forget();
+  answer = (path) => (path === "/sessions" ? { sessions, silent: [], others: [] } : { projects });
+  const draw = (...args) => { begin(); const nav = sidebar(projects, ...args); settle(); return nav; };
+  await until("sessions loaded", () => draw("p1").find("proj-session").length > 0);
+
+  const nav = draw("p1", false);
+  const p1 = nav.childNodes.find((n) => n["data-key"] === "p1");
+  const p1Links = p1.find("proj-session");
+  const byHref = (id) => p1Links.filter((a) => a.href === `#/session/${id}`);
+
+  // Readable fallbacks with no raw IDs or directory paths, and cleaned text.
+  assert.equal(byHref(uuid)[0].find("proj-session-title")[0].textContent, "Check deploy docs now");
+  assert.doesNotMatch(byHref(uuid)[0].textContent, new RegExp(`${uuid}|/secret/work`));
+  assert.equal(byHref("s-term")[0].find("proj-session-title")[0].textContent, "auth-pane");
+  assert.equal(byHref("s-plain")[0].find("proj-session-title")[0].textContent, "Conversation");
+  assert.equal(byHref("s-dirty")[0].find("proj-session-title")[0].textContent, "hi<U+202E>");
+
+  // Duplicate same ID with different PIDs: not merged, no fabricated PID route, distinct data-keys and PID meta.
+  const dups = byHref("dup");
+  assert.equal(dups.length, 2);
+  assert.deepEqual(dups.map((a) => a.href), ["#/session/dup", "#/session/dup"]);
+  assert.deepEqual(dups.map((a) => a.parentNode["data-key"]), ["session:dup:201", "session:dup:202"]);
+  assert.deepEqual(dups.map((a) => a.find("proj-session-meta")[0].textContent), ["PID 201", "PID 202"]);
+
+  // Bounded DOM on project with 20 idle sessions while preserving exact currentSessionId in direct list.
+  const navMany = draw("p2", true, "m-18");
+  const p2 = navMany.childNodes.find((n) => n["data-key"] === "p2");
+  assert.equal(p2.find("proj-session").length, 12);
+  const directLinks = p2.childNodes.find((n) => n.nodeName === "ul").find("proj-session");
+  assert.ok(directLinks.some((a) => a.href === "#/session/m-18" && a["aria-current"] === "page"));
+  const cap = p2.find("proj-sessions-all")[0];
+  assert.deepEqual([cap.href, cap.textContent], ["#/project/p2", "8 more on project page"]);
 });

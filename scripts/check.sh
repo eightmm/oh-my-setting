@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The whole gate. CI and the pre-push hook run exactly this; it calls no model.
+# The whole gate. CI runs exactly this; it calls no model.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # A hook exports these, and they would point test repositories at this one.
