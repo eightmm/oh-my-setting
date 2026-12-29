@@ -6,10 +6,11 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { createServer as listenOn } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { sandboxed } from "../src/worker.ts";
 import { pilotCommand } from "./pilot-files.ts";
-import { binary, type Call, launch, model, onCluster, type Request, rig, start, until } from "./rig.ts";
+import { ask, binary, type Call, dial, launch, look, model, onCluster, type Request, rig, shortState, start, until } from "./rig.ts";
 
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
 
@@ -24,7 +25,8 @@ test("the real Pi loads the extension, runs its command and needs no core to sta
 		await session.until(/OMS core not found/);
 		session.send({ id: "3", type: "get_state" });
 		await session.until(/"id":"3"[^\n]*"success":true/);
-		assert.equal(existsSync(join(r.home, ".local/state/oms")), false);
+		// What a core writes; the socket for `oms web` is beside it.
+		assert.equal(existsSync(join(r.home, ".local/state/oms/runs")), false);
 	} finally {
 		await session.stop();
 		await r.close();
@@ -1229,6 +1231,66 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 		await session.until(/paid answer/);
 		assert.deepEqual(seen(), ["free", "paid"]);
 	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+/** A real Pi whose socket is known; it fails here if there is none, not after a minute. */
+async function listening(state: string, session: { pid: number; seen: { err: string }; send(message: object): void; until(what: RegExp): Promise<void> }): Promise<string> {
+	session.send({ id: "up", type: "get_state" });
+	await session.until(/"id":"up"/);
+	const path = join(state, `${session.pid}.sock`);
+	assert.ok(existsSync(path), `no socket at ${path} (${path.length}): ${session.seen.err}`);
+	return path;
+}
+
+test("the web sees what a live Pi does and says, and what it opened before /new harms nobody", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	const held = Promise.withResolvers<void>();
+	const { requests, close } = await model(r.home, async (turn) => {
+		if (turn === 1) return [["bash", { command: "echo out" }]];
+		await held.promise;
+		return "all done";
+	});
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/local");
+	try {
+		const path = await listening(state, session);
+		const idle = await look(path);
+		assert.deepEqual([idle.pid, idle.state, idle.cwd, idle.model, idle.turn, idle.pane], [session.pid, "idle", r.repo, "local/local", 0, null]);
+		session.send({ type: "prompt", message: "do it" });
+		await until("the second request", () => requests.length === 2);
+		const now = await ask(path, { op: "talk" });
+		assert.deepEqual([now.state, now.turn, now.rev > idle.rev], ["working", 1, true]);
+		assert.deepEqual(now.entries.map((e: { kind: string; text: string }) => [e.kind, e.text]), [["note", "model local/local"], ["user", "do it"], ["assistant", ""], ["tool", "out\n"]]);
+		assert.equal(now.entries[2].calls[0].args, "command: echo out");
+		held.resolve();
+		await session.until(/"type":"agent_settled"/);
+		const after = await ask(path, { op: "talk", after: now.entries.at(-1).id });
+		assert.deepEqual([after.state, after.reset, after.entries.map((e: { text: string }) => e.text)], ["idle", false, ["all done"]]);
+
+		// An extension context of a session that was left throws; that may not end Pi.
+		const open = dial(path);
+		const { session: old } = await open.greeting();
+		session.send({ id: "new", type: "new_session" });
+		await session.until(/"id":"new"[^\n]*"success":true/);
+		open.write({ op: "talk", session: old });
+		assert.equal(await open.answer(), undefined);
+		assert.equal((await ask(path, { op: "talk", session: old })).error.kind, "elsewhere");
+		assert.notEqual((await look(path)).session, old);
+		await session.stop();
+		assert.equal(existsSync(path), false);
+
+		// A Pi that only answers once has nobody to talk to.
+		rmSync(state, { recursive: true });
+		const args = [pi, "-p", "--no-session", "--offline", "--no-extensions", "-e", join(import.meta.dirname, "../src/oms.ts"), "--model", "local/local", "hello"];
+		const child = spawn(process.execPath, args, { cwd: r.repo, stdio: ["ignore", "pipe", "inherit"] });
+		assert.match(await text(child.stdout), /all done/);
+		assert.equal(existsSync(state), false);
+	} finally {
+		held.resolve();
 		await session.stop();
 		close();
 		await r.close();

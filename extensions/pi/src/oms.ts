@@ -5,6 +5,7 @@ import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionCont
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { changes } from "./changes.ts";
+import { chat } from "./chat.ts";
 import { type Approval, Consent, denied, type SessionGuard } from "./consent.ts";
 import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
 import * as format from "./format.ts";
@@ -1267,4 +1268,6 @@ export default function oms(pi: ExtensionAPI): void {
 		if (event.reason === "quit" || (!live.size && !groups.size)) return core.close();
 		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, anchors, missed };
 	});
+	// Last: Pi asks its handlers in order, and this one has to see what the others let through.
+	chat(pi, { session: activeSession });
 }
