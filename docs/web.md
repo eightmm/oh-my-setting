@@ -167,6 +167,10 @@ with a download that broke off. What the run printed, and files whose names ofte
 `.env`, cannot be downloaded. A file that has changed since it came is neither shown nor given out,
 and a download breaks off if it changes meanwhile.
 
+A PNG, JPEG or WebP of up to 8 MiB and 40 million pixels is shown as a picture, whatever its name:
+OMS goes by its first bytes. It is the file as it is, so what can be read in it is not left out.
+Anything else, also an SVG or a GIF, is never shown as one.
+
 ## Notices
 
 The inbox shows one project if you choose it, and the kind of a failure where OMS knows one.
@@ -201,7 +205,7 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
 and 8 agents whose output is followed at once; more get "busy". Of connections without a login
 the oldest ends when a 13th comes, here and through Tailscale each. 4 actions are under way at
-once and 30 begin within a minute, and 4 downloads run at once. A report is cut after 256 KiB and a patch after 512 KiB;
+once and 30 begin within a minute, and 4 downloads run at once, pictures included. A report is cut after 256 KiB and a patch after 512 KiB;
 `oms result ID` and `oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:

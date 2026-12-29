@@ -4,6 +4,7 @@ use super::{
     DOWNLOADS, Server, act,
     api::{Query, of_run},
     http::{Out, Refusal, Reply},
+    picture::{self, Kind},
 };
 use hyper::{
     HeaderMap, Response, StatusCode,
@@ -76,6 +77,16 @@ pub async fn preview(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Resul
     of_run(server, id, move |server, id| {
         let (mut file, row, record) = open(server, id, &from)?;
         let failed = |e: io::Error| Refusal::from(Failure::from(e));
+        if !row.printed(&record) {
+            let kind = picture::kind(&mut file, row.size.unwrap_or(u64::MAX)).map_err(failed)?;
+            match kind {
+                Some(Kind::Picture { width, height, .. }) => {
+                    return Ok(json!({"picture": {"width": width, "height": height}}));
+                }
+                Some(Kind::TooLarge) => return Ok(json!({"binary": true, "too_large": true})),
+                None => file.rewind().map_err(failed)?,
+            }
+        }
         let cut = row.size > Some(SHOWN);
         let end = cut && row.printed(&record);
         if end {
@@ -118,13 +129,15 @@ fn whole(text: &str, end: bool) -> &str {
     }
 }
 
-/// The bytes of a file as they came, whole or one range of them.
+/// The bytes of a file as they came, whole or one range of them. With `shown` only those of
+/// a picture that the page may show.
 pub async fn send(
     server: &Arc<Server>,
     id: &str,
     query: &Query<'_>,
     headers: &HeaderMap,
     empty: bool,
+    shown: bool,
 ) -> Result<Reply, Refusal> {
     query.only(&["from"])?;
     let from = query.need("from")?.to_string();
@@ -132,15 +145,27 @@ pub async fn send(
     let place = server.downloads.clone().try_acquire_owned();
     let place = place.map_err(|_| Refusal::busy(&format!("{DOWNLOADS} downloads run already")))?;
     let opened = of_run(server, id, move |server, id| {
-        let (file, row, record) = open(server, id, &from)?;
+        let (mut file, row, record) = open(server, id, &from)?;
         if row.printed(&record) {
             let why = "this is what the run printed; it may hold keys, so it is only shown, \
                        with those that OMS recognizes left out";
             return Err(Refusal::new(StatusCode::CONFLICT, "refused", why));
         }
-        Ok((file, row))
+        // Never as what its name says: a page among the results would act here with our login.
+        let mut mime = "application/octet-stream";
+        if shown {
+            let size = row.size.unwrap_or(u64::MAX);
+            let Some(Kind::Picture { mime: is, .. }) =
+                picture::kind(&mut file, size).map_err(Failure::from)?
+            else {
+                let why = "this is no picture that the page shows";
+                return Err(Refusal::new(StatusCode::CONFLICT, "refused", why));
+            };
+            mime = is;
+        }
+        Ok((file, row, mime))
     });
-    let (mut file, row) = opened.await?;
+    let (mut file, row, mime) = opened.await?;
     let size = row.size.unwrap_or_default();
     let tag = row.checksum.as_ref().map(|sum| format!("\"{sum}\""));
     let one = |name| {
@@ -182,8 +207,7 @@ pub async fn send(
         Out::File { left, more }
     };
     say.extend([
-        // Never as what it is: a page among the results would act here with our login.
-        (header::CONTENT_TYPE, "application/octet-stream".into()),
+        (header::CONTENT_TYPE, mime.into()),
         (header::CONTENT_DISPOSITION, saved_as(&name)),
         (header::ACCEPT_RANGES, "bytes".into()),
         (header::CONTENT_LENGTH, left.to_string()),

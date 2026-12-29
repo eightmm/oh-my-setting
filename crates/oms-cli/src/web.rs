@@ -37,6 +37,7 @@ mod files;
 mod http;
 mod login;
 mod pi;
+mod picture;
 mod project;
 mod snapshot;
 mod tail;

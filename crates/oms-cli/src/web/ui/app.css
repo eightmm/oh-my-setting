@@ -152,6 +152,7 @@ th.num, td.num { text-align: right; }
 .came .num, .came .tools { white-space: nowrap; flex-wrap: nowrap; }
 .came .tools { margin: 0; }
 .came ~ section { scroll-margin: 44px 0 12px; }
+.picture { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); background: #fff; }
 .came ~ section .lines { max-height: 70vh; overflow: auto; }
 .bench details .facts { gap: 0; margin: 4px 0; }
 .bench .facts > div { padding: 3px 0; }

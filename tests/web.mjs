@@ -262,10 +262,11 @@ test("fetched files say how they came, and only what the core gives can be taken
   const plain = answer;
   let collected = "partial";
   const text = "begin<b>x</b>";
+  let kind = { binary: true };
   answer = (path) => {
     if (path.endsWith("/files")) return { directory: "/s", machine: "lab", collected, later_runs: ["m2"], files: [row(odd, "checksum"), row("out/s", "size", { provisional: true }),
       row("out/big", "remote_only", { withheld: "it is only on lab" }), row("out/bad", "failed", { withheld: "it did not come: no room" }), row("/x/m1.out", "checksum", { printed: true })] };
-    if (path.includes("/preview?")) return path.endsWith("out%2Fs") ? { binary: true } : { text, cut: true };
+    if (path.includes("/preview?")) return path.endsWith("out%2Fs") ? kind : { text, cut: true };
     return plain(path);
   };
   const page = new Node();
@@ -292,6 +293,14 @@ test("fetched files say how they came, and only what the core gives can be taken
   await until("its end", () => draw().textContent.includes("Only its end:"));
   button(at("out/s"), "Preview").onclick();
   await until("no text", () => draw().textContent.includes("This is no text."));
+  kind = { binary: true, too_large: true };
+  refreshShown();
+  await until("it is too large", () => draw().textContent.includes("too large to show here. Download it"));
+  kind = { picture: { width: 640, height: 480 } };
+  refreshShown();
+  await until("a picture", () => draw().find("picture").length);
+  assert.match(draw().textContent, /640 \u00d7 480 pixels/);
+  assert.match(draw().find("picture")[0].src, /^\/api\/v1\/runs\/r1\/picture\?from=out%2Fs#/);
   button(draw(), "Close").onclick();
   assert.doesNotMatch(draw().textContent, /no text/);
   collected = "complete";

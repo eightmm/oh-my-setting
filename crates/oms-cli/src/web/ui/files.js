@@ -35,8 +35,13 @@ export class Files {
     at.scrollIntoView({ block: "nearest" });
   }
 
-  preview({ from, printed }) {
-    return part(use(`${this.path}/preview?from=${encodeURIComponent(from)}`), ({ binary, text, cut }) => binary ? empty("This is no text.")
+  preview({ from, printed, collected_at }) {
+    const name = encodeURIComponent(from);
+    // What was fetched again is another picture.
+    const src = `/api/v1${this.path}/picture?from=${name}#${collected_at}`;
+    return part(use(`${this.path}/preview?from=${name}`), ({ picture: p, binary, too_large, text, cut }) =>
+      p ? [empty(`${count(p.width)} \u00d7 ${count(p.height)} pixels`), h("img.picture", { src, width: p.width, height: p.height, alt: `The picture ${from}. If you see only this, your browser cannot show it.` })]
+      : binary ? empty(too_large ? "This picture is too large to show here. Download it to see it." : "This is no text.")
       : !text ? empty("It is empty.")
       : [cut && empty(printed ? "Only its end:" : "Only its beginning:"), h("pre.lines", { tabindex: "0", "aria-label": `Preview of ${from}` }, text)]);
   }

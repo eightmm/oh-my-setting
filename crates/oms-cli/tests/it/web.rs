@@ -3659,6 +3659,84 @@ fn fetched_files_are_shown_and_handed_out_as_they_came() {
     );
 }
 
+#[test]
+fn a_picture_is_shown_as_what_its_bytes_are_and_nothing_else_is() {
+    let rig = remote::rig();
+    remote::results(&rig, &["out"]);
+    let png = |side: u32| {
+        let side = side.to_be_bytes();
+        let head = [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", &side[..], &side];
+        [&head.concat()[..], b"<script>x</script>"].concat()
+    };
+    fs::create_dir_all(rig.home.join("far/made")).unwrap();
+    for (name, bytes) in [
+        ("plot.txt", png(5)),
+        ("huge.png", png(9000)),
+        ("page.png", b"<script>x</script>".to_vec()),
+        ("plot.svg", b"<svg onload='x'/>".to_vec()),
+        (".env.png", png(5)),
+    ] {
+        fs::write(rig.home.join("far/made").join(name), bytes).unwrap();
+    }
+    let far = rig.cli(&[
+        "on",
+        "lab",
+        "--",
+        "mkdir out; cp ~/made/* ~/made/.env.png out; cat ~/made/plot.txt",
+    ]);
+    let web = Web::known(&rig);
+    let files = Results {
+        web: &web,
+        id: remote::id(&far),
+    };
+    let picture = |from: &str| web.get(&files.path("picture", from));
+    let shown = files.preview("out/plot.txt");
+    assert_eq!(
+        shown,
+        json!({"now": shown["now"], "picture": {"width": 5, "height": 5}})
+    );
+    let got = picture("out/plot.txt");
+    assert_eq!((got.status, &got.bytes), (200, &png(5)));
+    for header in [
+        "content-type: image/png\r\n",
+        "content-disposition: attachment;",
+        "x-content-type-options: nosniff\r\n",
+        "content-security-policy: default-src 'none'",
+    ] {
+        assert!(got.head.contains(header), "{header}: {}", got.head);
+    }
+    // To download it is still only bytes.
+    let file = files.file("out/plot.txt", "").head;
+    assert!(
+        file.contains("content-type: application/octet-stream\r\n"),
+        "{file}"
+    );
+
+    let huge = files.preview("out/huge.png");
+    assert_eq!(
+        (&huge["binary"], &huge["too_large"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(files.preview("out/plot.svg")["text"], "<svg onload='x'/>");
+    let other = "this is no picture that the page shows";
+    for from in ["out/huge.png", "out/page.png", "out/plot.svg"] {
+        assert_eq!(
+            picture(from).refused(),
+            (409, "refused".into(), other.into())
+        );
+    }
+    // What is not given out is no picture either, nor is what the run printed.
+    let all = files.list();
+    let all = all["files"].as_array().unwrap();
+    let log = all.iter().find(|r| r["printed"] == true).unwrap();
+    let log = log["from"].as_str().unwrap();
+    assert_eq!(files.preview(log)["binary"], true);
+    for from in [log, "out/.env.png", "../x"] {
+        let got = picture(from).refused();
+        assert!(got.0 == 409 && got.2 != other, "{from}: {got:?}");
+    }
+}
+
 /// A log has the name that the user gave it, and is one all the same.
 #[test]
 fn the_log_of_a_job_is_only_shown() {

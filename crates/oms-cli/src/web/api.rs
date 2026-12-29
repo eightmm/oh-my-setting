@@ -96,8 +96,9 @@ pub async fn route(
         ["stream"] => {
             return stream(server, door, session, query, request.headers(), empty).await;
         }
-        ["runs", id, "file"] => {
-            return files::send(server, id, &query, request.headers(), empty).await;
+        ["runs", id, what @ ("file" | "picture")] => {
+            let shown = what == "picture";
+            return files::send(server, id, &query, request.headers(), empty, shown).await;
         }
         ["projects", id, "benchmarks.csv"] => return bench::csv(server, id, &query).await,
         _ => {}
