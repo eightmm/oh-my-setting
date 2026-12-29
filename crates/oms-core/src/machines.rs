@@ -1292,16 +1292,18 @@ fn work_line(
     let mut state = match (r.progress, slurm) {
         (Progress::Never, _) => why(r).unwrap_or_default(),
         (progress, Some(s)) => {
-            let job = s.job.as_deref().unwrap_or("?");
+            let job = s.job.as_ref().map(|job| format!("job {job}, "));
+            let job = job.unwrap_or_default();
             let said = match s.held {
                 true => "on hold, not checked",
+                false if s.state.is_empty() => "sent, not known whether it started",
                 false => &s.state,
             };
             let lost = match progress {
                 Progress::Lost => ", ended, result unknown",
                 _ => "",
             };
-            format!("job {job}, {said}{lost}")
+            format!("{job}{said}{lost}")
         }
         (Progress::Running, None) => "running".into(),
         (Progress::Ended(_), None) => "ended".into(),
@@ -1613,7 +1615,7 @@ mod tests {
         };
         let lab = [lab];
         let running = record("running", "RUNNING");
-        let root = std::env::temp_dir().join(format!("oms-v2-lines-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-lines-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let words = |record: &Record, on: &[View]| row(&store, record, on).line;
         assert_eq!(
@@ -1654,6 +1656,13 @@ mod tests {
         assert!(
             lost.contains("job 101, gone, ended, result unknown; seen now; commit"),
             "{lost}"
+        );
+        let mut unheard = record("unknown", "");
+        unheard.slurm.as_mut().unwrap().job = None;
+        let unheard = words(&unheard, &lab);
+        assert!(
+            unheard.starts_with("m1 on lab: sent, not known whether it started; seen now"),
+            "{unheard}"
         );
 
         let many: Vec<_> = (0..14).map(|_| view(|_| {})).collect();

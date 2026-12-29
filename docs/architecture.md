@@ -997,7 +997,7 @@ the session runs `select-pane -l` for a pane that has it. tmux 3.4 keeps a hook 
 pane in its session, so a hook per pane would replace that of a Pi in another window. The
 pane that closes last removes the hook, if it is still OMS's. With mouse mode most
 terminals select text with Shift held while dragging.
-Automatic panes open only in the OMS tmux server (`-L oms-v2`), never in yours. There the pane
+Automatic panes open only in the OMS tmux server (`-L oms`), never in yours. There the pane
 stands apart from Pi: a heavy border line in the theme's border colour (tmux 3.2 and later;
 earlier ones keep a thin line) and the background of a pending tool (tmux 3.1 and later).
 Both are options of that window and pane only, set again after /reload. A title on the
@@ -1463,15 +1463,17 @@ started. So a start that arrives late cannot run twice. The command has a proces
 output and exit code to files; `on` follows those files.
 
 `slurm.rs` reads the programs' own fields with a separator no name contains, and counts a line
-it cannot read as unknown. Jobs are known by machine and number. What a look finds is kept in
+it cannot read as unknown. A job that the queue does not list is not live, whatever state the accounting has for it. Jobs are known by machine and number. What a look finds is kept in
 the run's record, so every display shows the last known state and its age. All sessions share one
 look per machine (`cache.rs`). A fetch of results that finds no answer there counts as a failed look, so all of them
 keep to one pause. The manifest beside the results counts in `tries` how often the machine answered a fetch that
 nobody asked for; its file time is when the last one was made. Its `provenance` repeats what the run's record says of
 checkout, job, commit, dataset, command, intent, times and exit code, as the record may be pruned; nothing decides by it. With no Pi open `oms schedule tick` looks
 (`remote/recover.rs`, [Schedules](#schedules)), by the same `tend` as an open Pi: one look for all runs of a machine, then
-their results one after the other. In a tick it finds at most the number of an unclear submission, and releases, cancels
-and submits nothing. Where the state directory cannot be written, as on a full disk, a tick asks nobody, as it would ask again 30 seconds later. A look that got an answer without news of a run does not move `seen_at`. A fetched file is synced to disk before its rename, and
+their results one after the other. In a tick it also finds the number of an unclear submission, and after the look it lets
+go of at most one job a machine that a process left on hold; it cancels and submits nothing. That check has 20 s, and its
+failure is no failed look, so it holds back no news of other runs. Before Slurm is asked for a release the run's directory
+there gets a file `released`; where it exists, only a request of the user releases again. Where the state directory cannot be written, as on a full disk, a tick asks nobody, as it would ask again 30 seconds later. A look without an answer, or with one that has no news of a run, does not move `seen_at`; only the try of a start does. A fetched file is synced to disk before its rename, and
 its directory before the manifest says that it is here.
 
 ### Reservations
@@ -1521,15 +1523,18 @@ that a job was never sent. Check the scheduler and restore the matching
 record from backup; do not force a resubmission with a new ID.
 
 The 200 runs that ended last stay, and
-apart from them the last 200 commands started elsewhere (none that still runs is dropped, and one whose named
+apart from them the last 200 whose patch nobody decided on (what a check left behind is none) and the last 200
+commands started elsewhere (none that still runs is dropped, and one whose named
 results are still to come only when 1,000 are kept). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless
 rejected. `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` what a start
  there keeps meanwhile and the files fetched from there, which nothing prunes, and for each run `ID.follow` (`remote/recover.rs`),
- which names the `host` and `root` it was started for and a digest of the `setup` and result rules, rewritten when the user
+ which names the `host` and `root` it was started for, a digest of the `setup` and result rules and the directory here that
+ it was started from (`cwd`), and in `refused` why a job on hold was not let go with nobody there. It is rewritten when the user
  attaches it under others and dropped with its record or once the run is settled. Without it no tick asks for the run, nor
- while a client that follows a command holds its lock; `machines/` how the last
+ while a client that follows a command holds its lock. Beside it `ID.tell` names the Pi session that started the run
+ (`PI_SESSION_ID`, only with `PI_SESSION_FILE`), until that session was told of the end; `machines/` how the last
  connection to each went, `web/` the logins of [`oms web`](web.md) and the log of what they did, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.
@@ -1828,7 +1833,7 @@ Who looks:
 - `oms schedule tick` starts the agent work and looks at [remote runs](machines.md#when-nobody-looks) that are due, neither
   waiting for the other. A round of looks begins once the last one is over, so a long transfer from one machine holds up
   the looks at the others. While there is any of both, the core, `oms on` and `oms attach` arm a
-  transient systemd user timer, `oms-v2-schedule-<hash of the state directory>`, with
+  transient systemd user timer, `oms-schedule-<hash of the state directory>`, with
   `--collect`, which runs the tick 30 seconds after the last one ended. Nothing is installed:
   systemd forgets it at a reboot, and at logout unless the user lingers; the next core arms it
   again, and what fell due meanwhile fires once, late. OMS passes `systemd-run` the worker
@@ -1855,7 +1860,15 @@ starts a turn only on a verified subscription or local model, not after a quota 
 error or for a cancelled run. Otherwise Pi appends it without starting a turn. Approving a
 schedule is not permission to pay for a turn.
 
-Only the originating session in the original directory receives automatic notices. `/new`
+The end of a remote run is told in the same way (`remote::news`), as a fire of no schedule in the book, with the run's
+ID as that of the schedule: it meets no limit, does not expire and is in no list. The session that `ID.tell` names gets it in any directory, from one
+core at a time. An `oms on` or `oms attach` of that session holds a shared lock on the file while it waits, and removes the file
+before it lets go once it has shown the end; the core tells only what it finds there under an exclusive lock. So one of the two
+tells it, and a client that died does not keep it back. `delivered` removes the file too, and `{"take": SESSION}` as `op` names another
+session in it, in place, as a client may hold it: a handoff does that. Pi puts ends that come within 400 ms into one message, and those that come while the model works
+wait in OMS for the end of its turn, as Escape empties the queue of Pi. What the model attached in that turn is left out.
+
+Of schedules, only the originating session in the original directory receives automatic notices. `/new`
 and `/fork` do not inherit them. `/resume` there can recover pending notices. One core at a
 time holds the session's delivery lock; a crash releases it without clearing the book. Pi
 acknowledges a fire by schedule ID and due time only after seeing its custom message on the
@@ -1966,7 +1979,7 @@ type `/reload` once they have finished.
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (inherits scope, kind and key when omitted); optional `related_run` with `session` | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
-| `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`) | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries; optional `note` if saved but launch failed |
+| `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`), or for a remote run `{"take": SESSION}` | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries; optional `note` if saved but launch failed |
 | `schedule.list` | `session`, `cwd` (from then on the core tells that session of fires), `all`; or `id` | `schedules` that have not ended or have news, with their last 5 fires, or the one named with all; the `timer` |
 | `shutdown` | | cancels what runs, then exits |
 

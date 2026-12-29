@@ -12,7 +12,17 @@
 # N.start says when it last started and
 # N.end when it ended, or what Slurm expects of both; N.lag holds the submit time and state that
 # the accounting still names, as before it has recorded a rerun.
+# With `version` it is an old one, which knows neither `--me`, HetJobID nor a separator of
+# fields, and prints them in columns of the width that was asked for.
 cd "$HOME/slurm" || exit 1
+[ "$1" != --version ] || { cat version 2>/dev/null || echo "slurm-wlm 23.11.4"; exit; }
+case ${0##*/} in squeue | sinfo)
+	if [ -f version ] && [ -z "$columns" ]; then
+		case " $* " in *" --me "* | *HetJobID* | *"$(printf '\037')"*) echo "${0##*/}: error: Unrecognized option" >&2; exit 1 ;; esac
+		columns=1 "$0" "$@" | awk -F '\037' 'NF > 1 { for (i = 1; i < NF; i++) printf "%-600s", $i; print ""; next } { print }'
+		exit
+	fi ;;
+esac
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
 [ ! -f "fail.${0##*/}" ] || { cat "fail.${0##*/}"; exit 1; }
 row() {
@@ -55,7 +65,7 @@ squeue)
 	for id in $(ls | grep '^[0-9_]*$'); do
 		[ ! -e "$id.gone" ] || continue
 		row "$id"
-		case " $* " in *" --me "*) [ "$owner" != other ] || continue ;; esac
+		case " $* " in *" --me "* | *" -u "*) [ "$owner" != other ] || continue ;; esac
 		task=${id#*_} raw=$id
 		[ "$task" != "$id" ] || task=N/A
 		[ "$task" = N/A ] || raw=${id%_*}0$task

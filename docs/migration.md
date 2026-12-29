@@ -1,36 +1,37 @@
 # Updating OMS
 
-## From the `oms-v2` command
+## The one name
 
-Run `scripts/install.sh --pi` from `main`. The command is now `oms`;
-`oms-v2` remains a compatibility link. The installer stops for an unrelated
-command (including V1), a foreign Pi package at the destination or two
-distinct stores. Back up both and resolve any conflict rather than merging
-histories. No provider login, Pi session or project is copied or deleted.
+The command, its folders, its tmux server and its folder on other machines are all named
+`oms`. Until 2026-12-29 most of them were named `oms-v2`. `scripts/install.sh` moves an older
+installation once, while Pi, workers and tmux go on; `--dry-run` shows what it would move. Two
+separate stores are an error, never merged. Links stay at the old paths for what still runs.
+Reload each open Pi. Once each was also closed and opened again, take the links away:
 
-Fresh installs use `~/.config/oms/config.toml`, `~/.local/state/oms/` and
-`~/.local/share/oms/pi` (or the corresponding absolute XDG roots). Upgrades
-link the new names to existing files and directories, retaining the original
-absolute paths for worktrees, locks, schedule timers and Pi registration.
-The tmux socket and remote `.oms-v2` directories also stay in place.
-Keep `.oms-v2.toml` until every client is updated: new clients combine its
-denials with `.oms.toml` at each level, while old ones only read the old name.
+```bash
+scripts/rename.sh --clean   # names what still uses the old paths, or corrects the records
+```
 
-To roll back an upgrade, let jobs finish, uninstall from this checkout, then
-reinstall the previous revision with `--pi` and restart Pi. The installer
-keeps configuration and state; an old binary does not see files created
-only in the new locations. Do not run two stores side by side.
+Three things you rename yourself:
 
-## From V1
+- `.oms-v2.toml` in a project becomes `.oms.toml`. The old file **no longer counts**, so its
+  denials do not hold until you do.
+- `ROOT/.oms-v2` on each machine and cluster: `mv .oms-v2 .oms && ln -s .oms .oms-v2` there. The
+  link keeps running jobs right; remove it once they ended.
+- Where Tailscale Serve leads to `…/oms-v2/web/serve.sock`, it goes on through the link.
+  `--clean` prints the one command that names the new path, as it needs `sudo`.
 
-`main` contains V2 only; the tag `archive/oms-v1-before-v2` keeps V1. Updating an old
-checkout replaces its sources, not the installed command: preserve local work, retire
-the V1 command, then follow the [quick start](../README.md#quick-start). V2 has no
-`oms mcp-server` or `oms dashboard`: also remove the `oms-panel` MCP server and the
-`oh-my-setting` plugins that V1 registered with Claude Code (`claude mcp remove
-oms-panel`, for your user and each project; `claude plugin uninstall
-oms-panel@oh-my-setting`) and Codex (`~/.codex/config.toml`), or they fail at every start.
-OMS does not import the old project journals.
+## From the command before Rust
+
+The tag `archive/oms-v1-before-v2` keeps the version of shell scripts. Updating its checkout
+replaces the sources, not the installed command: keep your work, remove that command, then
+follow the [quick start](../README.md#quick-start). There is no `oms mcp-server` or
+`oms dashboard`: remove the `oms-panel` MCP server and the `oh-my-setting` plugins that it
+registered with Claude Code (`claude mcp remove oms-panel`, for your user and each project;
+`claude plugin uninstall oms-panel@oh-my-setting`) and Codex (`~/.codex/config.toml`), or they
+fail at every start. `AGENTS.md` and `CLAUDE.md` of a project may still hold its block between
+`<!-- oh-my-setting:…:begin -->` and `end`, which names files that are gone; take it out. OMS
+does not import the old project journals.
 
 ## Existing goals and schedules
 

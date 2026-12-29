@@ -159,8 +159,8 @@ fn told(web: &Web, path: &str) -> Value {
 fn the_conversations_of_open_sessions_are_listed_and_shown() {
     let rig = Rig::new();
     // As on a computer where the state directory got another name: Pi goes through the link.
-    fs::create_dir_all(rig.home.join(".local/state/oms-v2")).unwrap();
-    std::os::unix::fs::symlink("oms-v2", rig.home.join(STATE)).unwrap();
+    fs::create_dir_all(rig.home.join(".local/state/elsewhere")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", rig.home.join(STATE)).unwrap();
     let elsewhere = rig.home.join("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     sessions(

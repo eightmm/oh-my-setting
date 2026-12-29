@@ -843,7 +843,7 @@ export interface Methods {
 	"usage.summary": [{ request_root?: string; since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
 	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
 	"schedule.set": [
-		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean },
+		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered" | { take: string }; due?: number; approved?: boolean },
 		{ schedule: Schedule; needs_approval: boolean; digest: string | null; note?: string },
 	];
 	/** With `session` and `cwd`, the core tells that session of fires from now on; with `id`, that one with all its fires. */
@@ -861,5 +861,5 @@ export type Notice =
 	| { method: "schedule.fired"; params: { schedule: Schedule; fire: Fire } };
 
 export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);
-/** It wrote something that nobody took, by a verdict or by applying it. */
-export const undecided = (run: Run): boolean => !!run.patch && !run.verdict && !run.applied_at;
+/** It wrote something that nobody took, by a verdict or by applying it. What a check left behind is no patch for anybody. */
+export const undecided = (run: Run): boolean => !!run.patch && !run.of && !isLive(run) && !run.verdict && !run.applied_at;

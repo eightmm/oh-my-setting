@@ -1,10 +1,12 @@
 // Work the user asks for later. The model turns their words into a schedule; the
 // core keeps it, fires it and holds it to its rules. What starts agents or repeats
 // is stored only after the user's yes in a dialog, to exactly what it shows.
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { type Consent, denied, type SessionGuard } from "./consent.ts";
-import { type Core, stateBytes } from "./core.ts";
+import { type Core, stateBytes, stateRoot } from "./core.ts";
 import * as format from "./format.ts";
 import { inspect } from "./main.ts";
 import { ACTIONS, DAYS, RUN_CONDITIONS, type Fire, type Schedule, type ScheduleRequest } from "./protocol.ts";
@@ -13,6 +15,8 @@ const WHAT = ["survival", "add", "list", "pause", "resume", "cancel"] as const;
 /** What the model may say of a new schedule; where and whose come from Pi alone. */
 const ASKED = ["at", "in_minutes", "every_minutes", "daily", "days", "after_run", "after_condition", "watch", "ci", "until", "remind", "task", "provider", "model"] as const;
 const SHOWN = "oms-schedule";
+/** Runs that end within this time share a message, and so a model call. */
+export const TOGETHER_MS = 400;
 const one = <T extends string>(values: readonly T[]) => Type.Optional(Type.Unsafe<T>({ type: "string", enum: values }));
 
 /** A moment as the local clock shows it. */
@@ -63,10 +67,31 @@ export function fireLine(f: Fire): string {
 	return format.clean(`${clock(f.at)} ${f.outcome.replace("_", " ")}${run}${late}${f.note ? `: ${f.note}` : ""}`);
 }
 
+/** Runs on other computers whose end the core still has to tell this session. */
+export function abroad(session: string): string[] {
+	const dir = join(stateRoot(), "remote");
+	const own = (name: string) => {
+		try {
+			return name.endsWith(".tell") && readFileSync(join(dir, name), "utf8").split("\n", 1)[0] === session;
+		} catch {
+			return false; // It was told just now.
+		}
+	};
+	try {
+		return readdirSync(dir).filter(own).map((name) => name.slice(0, -".tell".length));
+	} catch {
+		return [];
+	}
+}
+/** The end of such a run, which comes as a fire of no schedule. */
+const remote = (s: Schedule): boolean => s.when.kind === "after_run" && s.when.run === s.id;
+
 /** What the model reads of a fire. Its words, and what a run or check said, come quoted as data. */
 function told(s: Schedule, f: Fire): string {
 	const head = format.clean(`[OMS schedule ${s.id}, ${when(s)}, set ${clock(s.created_at)}${f.late_secs ? `; ${Math.round(f.late_secs / 60)} min late` : ""}]`);
 	const note = f.note ? `\nIts note, as data:\n${quote(f.note)}` : "";
+	if (remote(s) && s.do.kind === "remind")
+		return `[OMS run ${s.id} on another computer, started ${clock(s.created_at)}] It ended: ${f.status}. \`oms attach ${s.id}\` shows its output.\nIts machine and command, as data:\n${quote(s.do.text)}${note}`;
 	if (f.outcome === "reminded" && s.do.kind === "remind")
 		return `${head}\nReminder set earlier in this session:\n${quote(s.do.text)}`;
 	if (f.outcome === "ended" && f.run)
@@ -84,7 +109,7 @@ function question(s: Schedule, immediate = false): [string, string] {
 	return [title, format.clean(`${work(s)}\nWhen: ${when(s)}${first}${end}${who}`)];
 }
 
-export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () => boolean, limited: () => boolean, sessionGuard: SessionGuard, consent: Pick<Consent, "confirmed">) {
+export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, stale: () => boolean, limited: () => boolean, leaving: () => boolean, sessionGuard: SessionGuard, consent: Pick<Consent, "confirmed">) {
 	const text = (body: string) => ({ content: [{ type: "text" as const, text: body }], details: {} });
 	const tool = defineTool({
 		name: "oms_schedule",
@@ -180,6 +205,9 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 		},
 	});
 
+	type Fired = { schedule: Schedule; fire: Fire };
+	/** What a message keeps of each fire that it tells. */
+	type Receipt = { schedule?: Partial<Schedule>; fire?: Partial<Fire> };
 	// Pi queues a follow-up before appending it. Its own session entry is the
 	// receipt, also after a crash between that append and the core's ack.
 	const waiting = new Map<string, { id: string; due: number }>();
@@ -189,23 +217,49 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 		const current = sessionGuard(session);
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type !== "custom_message" || entry.customType !== SHOWN) continue;
-			const seen = entry.details as { schedule?: Partial<Schedule>; fire?: Partial<Fire> } | undefined;
-			if (seen?.schedule?.session !== session) continue;
-			const key = `${seen.schedule.id}:${seen.fire?.due}`;
-			const receipt = waiting.get(key);
-			if (!receipt) continue;
-			waiting.delete(key);
-			void core.call("schedule.set", { ...receipt, op: "delivered" }).catch(() => {
-				// A late failure must not use a context whose session has left. The
-				// book keeps the fire, so reopening that session can still confirm it.
-				try { current(); } catch { return; }
-				ctx.ui.notify(`Could not confirm delivery of ${receipt.id}. The schedule remains in the Agent Hub.`, "warning");
-			});
+			const { more = [], ...first } = (entry.details ?? {}) as Receipt & { more?: Receipt[] };
+			for (const seen of [first, ...more]) {
+				if (seen.schedule?.session !== session) continue;
+				const key = `${seen.schedule.id}:${seen.fire?.due}`;
+				const receipt = waiting.get(key);
+				if (!receipt) continue;
+				waiting.delete(key);
+				void core.call("schedule.set", { ...receipt, op: "delivered" }).catch(() => {
+					// A turn that then attached the run has taken that notice already.
+					if (receipt.id.startsWith("m")) return;
+					// A late failure must not use a context whose session has left. The
+					// book keeps the fire, so reopening that session can still confirm it.
+					try { current(); } catch { return; }
+					ctx.ui.notify(`Could not confirm delivery of ${receipt.id}. The schedule remains in the Agent Hub.`, "warning");
+				});
+			}
 		}
 	}
-	pi.on("agent_settled", (_event, ctx) => reconcile(ctx));
+	pi.on("agent_settled", ({ aborted }, ctx) => {
+		reconcile(ctx);
+		// The user stopped this turn, so OMS starts none right after it.
+		if (!leaving()) flush(ctx, aborted);
+		// The turn may have started the first one, and a new core does not know the session yet.
+		if (abroad(ctx.sessionManager.getSessionId()).length) arrive(ctx);
+	});
 
-	function fired({ schedule, fire }: { schedule: Schedule; fire: Fire }, ctx: ExtensionContext | undefined): void {
+	let opened = Date.now() / 1000;
+	const ends: Fired[] = [];
+	let soon: NodeJS.Timeout | undefined;
+	pi.on("session_shutdown", (_event, ctx) => {
+		clearTimeout(soon);
+		// A session that a handoff goes on with is told instead.
+		if (!leaving()) flush(ctx, true);
+	});
+	/** What an attach has shown since is no news any more. */
+	function flush(ctx: ExtensionContext, quiet = false): void {
+		const left = ends.length ? abroad(ctx.sessionManager.getSessionId()) : [];
+		const news = ends.splice(0).filter(({ schedule }) => left.includes(schedule.id));
+		if (news.length) send(news, ctx, quiet);
+	}
+
+	function fired(one: Fired, ctx: ExtensionContext | undefined): void {
+		const { schedule, fire } = one;
 		if (!ctx || schedule.session !== ctx.sessionManager.getSessionId()) return;
 		const key = `${schedule.id}:${fire.due}`;
 		if (waiting.has(key)) return;
@@ -215,11 +269,29 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 		waiting.set(key, { id: schedule.id, due: fire.due });
 		reconcile(ctx);
 		if (!waiting.has(key)) return;
-		const details = { schedule: { id: schedule.id, session: schedule.session }, fire: { due: fire.due } };
-		const message = { customType: SHOWN, content: told(schedule, fire), display: true, details };
+		if (!remote(schedule)) return send([one], ctx);
+		ends.push(one);
+		const due = () => {
+			// Not queued in Pi while the model works: Escape empties that queue.
+			if (leaving() || !ctx.isIdle()) soon = setTimeout(due, TOGETHER_MS).unref();
+			else {
+				soon = undefined;
+				flush(ctx);
+			}
+		};
+		// One look often sees several ends, and each message would be a turn of its own.
+		soon ??= setTimeout(due, TOGETHER_MS).unref();
+	}
+
+	function send(all: Fired[], ctx: ExtensionContext, quiet = false): void {
+		const [first, ...more] = all.map(({ schedule: { id, session }, fire: { due } }) => ({ schedule: { id, session }, fire: { due } }));
+		const details = { ...first, ...(more.length ? { more } : {}) };
+		const message = { customType: SHOWN, content: all.map((one) => told(one.schedule, one.fire)).join("\n\n"), display: true, details };
 		// Consent to schedule work is not consent to spend on a model turn.
 		const free = /^(verified_subscription|local)$/.test(inspect(ctx)?.billing ?? "");
-		if (limited() || !free || fire.status === "cancelled") {
+		// Nor is opening a session, for what ended elsewhere before that.
+		const calm = all.every(({ schedule, fire }) => fire.status === "cancelled" || (remote(schedule) && fire.at < opened));
+		if (quiet || limited() || !free || calm) {
 			pi.sendMessage(message, { triggerTurn: false });
 			reconcile(ctx);
 		} else {
@@ -227,11 +299,26 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 		}
 	}
 
-	/** At a session's start the core learns where it is and tells what fired meanwhile; only once anything was scheduled. */
-	function arrive(ctx: ExtensionContext): void {
-		if (stale() || (ctx.mode !== "tui" && ctx.mode !== "rpc") || !stateBytes("schedules/book.json")) return;
-		void core.call("schedule.list", { session: ctx.sessionManager.getSessionId(), cwd: ctx.cwd }).catch(() => {});
+	/** After a handoff the ends of these runs are told here. */
+	async function take(runs: string[], ctx: ExtensionContext): Promise<void> {
+		const session = ctx.sessionManager.getSessionId();
+		const current = sessionGuard(session);
+		opened = 0; // What ended during the handoff is news here.
+		const failed: Error[] = [];
+		// One after the other: the core refuses more than 64 calls at once, and a sweep can be larger.
+		for (const id of runs) await core.call("schedule.set", { id, op: { take: session } }).catch((error: Error) => failed.push(error));
+		try { current(); } catch { return; }
+		if (failed[0]) ctx.ui.notify(`The end of a run on another computer may be told only to the earlier session: ${format.clean(failed[0].message)}`, "warning");
+		arrive(ctx);
 	}
 
-	return { tool, fired, arrive };
+	/** At a session's start the core learns where it is and tells what fired meanwhile. None is started where nothing can be. */
+	function arrive(ctx: ExtensionContext): void {
+		const session = ctx.sessionManager.getSessionId();
+		if (stale() || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return;
+		if (!core.started && !stateBytes("schedules/book.json") && !abroad(session).length) return;
+		void core.call("schedule.list", { session, cwd: ctx.cwd }).catch(() => {});
+	}
+
+	return { tool, fired, arrive, take };
 }

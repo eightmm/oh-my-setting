@@ -310,6 +310,20 @@ fn a_broken_connection_is_taken_up_again_and_nothing_runs_twice() {
     assert_eq!(rig.read("far/times"), "");
     let next = rig.cli(&["on", "lab", "--", "cat a.txt"]);
     assert_eq!(out(&next), "other", "{next:?}");
+    // It goes away after the code came: the start was refused then, not when it began.
+    rig.put("repo/a.txt", "third");
+    let push = "PATH=${PATH#*:}\ngit-receive-pack \"$@\"\nsleep 2";
+    let gone = format!("#!/bin/sh\n{push}\necho '{AWAY}' >~/../far.fail\n");
+    rig.program("far/bin/git-receive-pack", &gone);
+    let refused = rig.cli(&["on", "lab", "--", "echo x >> ~/times"]);
+    assert!(err(&refused).contains("timed out"), "{refused:?}");
+    let all = fs::read_dir(rig.home.join(".local/state/oms/runs")).unwrap();
+    let mut all = all.map(|d| run(&rig, d.unwrap().file_name().to_str().unwrap()));
+    let refused = all.find(|r| r["error"]["message"] == AWAY).unwrap();
+    let at = |name: &str| refused[name].as_i64().unwrap();
+    assert!(at("finished_at") >= at("started_at") + 2, "{refused}");
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
+    fs::remove_file(rig.home.join("far/bin/git-receive-pack")).unwrap();
     rig.git(&["checkout", "-q", "a.txt"]);
     let script =
         "echo x >> ~/times; for i in $(seq 1 400); do echo line $i; done; sleep 1; echo last";
@@ -377,7 +391,7 @@ fn a_broken_connection_is_taken_up_again_and_nothing_runs_twice() {
     fs::rename(&away, &far).unwrap();
     rig.put("far/go", "");
     // It ended while nobody followed, by a clock that is far ahead of this one.
-    let there = rig.home.join(format!("far/.oms-v2/{place}/runs/{id}"));
+    let there = rig.home.join(format!("far/.oms/{place}/runs/{id}"));
     eventually("it ends there", || there.join("exit").exists());
     for (name, at) in [("began", 2_000_000_000), ("exit", 2_000_000_005)] {
         let file = fs::File::options().write(true).open(there.join(name));
@@ -473,7 +487,7 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
         .spawn()
         .unwrap();
     let place = record["place"].as_str().unwrap();
-    let run = format!("far/.oms-v2/{place}/runs/{id}");
+    let run = format!("far/.oms/{place}/runs/{id}");
     fs::remove_file(rig.home.join(&run).join("exit")).unwrap();
     fs::remove_file(rig.home.join(&run).join("stopped")).unwrap();
     rig.put(&format!("{run}/pid"), &format!("{} 1\n", other.id()));
@@ -1634,7 +1648,7 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
     ];
     assert_eq!(rooms, want.map(|(a, b)| (Some(a), Some(b))));
     // Looking made nothing, and still says what is free where the root would be.
-    assert!(!rig.home.join("far/.oms-v2").exists());
+    assert!(!rig.home.join("far/.oms").exists());
     assert!(facts["rooms"][0]["free_kb"].as_u64().is_some(), "{bad}");
     assert!(
         bad["description"].to_string().contains("not there yet"),
@@ -1749,14 +1763,14 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
         "{all:?}"
     );
     assert_eq!(connections(&rig), before + 3);
-    assert!(!rig.home.join("far-login/.oms-v2").exists());
+    assert!(!rig.home.join("far-login/.oms").exists());
 
     // A root that is there, and one that a file stands in the way of.
     let root = |rig: &Rig| rig.json(&["machines", "lab", "--refresh"])["facts"]["rooms"][0].clone();
-    fs::create_dir(rig.home.join("far/.oms-v2")).unwrap();
+    fs::create_dir(rig.home.join("far/.oms")).unwrap();
     assert_eq!(root(&rig)["state"], "writable");
-    fs::remove_dir(rig.home.join("far/.oms-v2")).unwrap();
-    rig.put("far/.oms-v2", "");
+    fs::remove_dir(rig.home.join("far/.oms")).unwrap();
+    rig.put("far/.oms", "");
     assert_eq!(root(&rig)["state"], "uncreatable");
 }
 
@@ -1915,6 +1929,52 @@ fn a_job_number_that_came_round_again_is_the_newest_submission() {
     assert_eq!(all["jobs"][0]["oms"], second.as_str(), "{all:#}");
 }
 
+/// Slurm 19.05 has no `--me`, HetJobID or separator of fields in its lists.
+#[test]
+fn an_old_slurm_says_the_same_as_a_new_one() {
+    let rig = rig();
+    cluster(&rig);
+    job(
+        &rig,
+        "far",
+        "7",
+        &["RUNNING", "None", "1", "1:00", "0:0", "/w", "other"],
+    );
+    let submit = |time: &str| {
+        let words = ["on", "lab", "--submit", "--again", "--", time, "job.sh"];
+        let text = out(&rig.cli(&words));
+        let id = text
+            .split("attach ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{text}"));
+        id.split('`').next().unwrap().to_string()
+    };
+    submit("--time=1:00:00");
+    let seen = || {
+        let facts = rig.json(&["machines", "lab", "--refresh"])["description"].take();
+        // The load and the free memory of this computer move meanwhile.
+        let facts = facts.as_array().unwrap().iter().map(Value::to_string);
+        let facts: Vec<_> = facts
+            .filter(|l| l.contains("Slurm") || l.contains("a100"))
+            .collect();
+        (
+            rig.json(&["jobs", "--machine", "lab"])["jobs"].take(),
+            facts,
+        )
+    };
+    let new = seen();
+    assert_eq!(new.0.as_array().unwrap().len(), 1, "{new:#?}");
+    assert!(new.1.concat().contains("GPUs free"), "{new:#?}");
+    rig.put("far/slurm/version", "slurm-wlm 19.05.5\n");
+    assert_eq!(seen(), new);
+    // What OMS submits there is found and followed to its end.
+    let id = submit("--time=2:00:00");
+    set(&rig, "103", 1, "COMPLETED");
+    let end = rig.cli(&["attach", &id]);
+    assert!(end.status.success(), "{end:?}");
+    assert_eq!(run(&rig, &id)["status"], "succeeded");
+}
+
 /// Sets one line of a job: 1 its state, 2 the reason, 5 the exit code.
 pub(crate) fn set(rig: &Rig, job: &str, line: usize, word: &str) {
     let file = rig.home.join("far/slurm").join(job);
@@ -1955,7 +2015,8 @@ fn what_a_run_needs_is_on_disk_before_it_begins() {
     assert_eq!(calls(), "sync \nruns\n");
     fs::remove_file(rig.home.join("far/old")).unwrap();
 
-    // Slurm may begin a job as soon as it has it, and only its number stops it.
+    // Slurm may begin a job as soon as it has it, and only its number stops it. That it is
+    // let go is noted before Slurm does it.
     rig.put("far/slurm/calls", "");
     let words = ["--gpus=1", "--time=1:00:00", "job.sh"];
     let sent = rig.cli(&[&["on", "lab", "--submit", "--"][..], &words].concat());
@@ -1970,7 +2031,7 @@ fn what_a_run_needs_is_on_disk_before_it_begins() {
     });
     assert_eq!(
         order.by_ref().collect::<Vec<_>>(),
-        ["sync", "sbatch", "sync", "scontrol release"],
+        ["sync", "sbatch", "sync", "sync", "scontrol release"],
         "{calls}"
     );
     assert!(!calls.contains("no "), "{calls}");
@@ -1991,10 +2052,7 @@ fn a_run_whose_files_a_power_loss_emptied_is_lost_and_not_running() {
     let mark = format!(".local/state/oms/remote/{id}.follow");
     let saved = [&record, &mark].map(|name| (name, rig.read(name)));
     let running = || saved.iter().for_each(|(name, text)| rig.put(name, text));
-    let there = format!(
-        "far/.oms-v2/{}/runs/{id}",
-        live()["place"].as_str().unwrap()
-    );
+    let there = format!("far/.oms/{}/runs/{id}", live()["place"].as_str().unwrap());
     // The command itself ends; nothing may be read from what it leaves.
     rig.put("far/go", "");
     let file = |name: &str| rig.home.join(&there).join(name);
@@ -2099,7 +2157,8 @@ fn a_run_whose_files_a_power_loss_emptied_is_lost_and_not_running() {
 #[test]
 fn whoever_follows_a_run_is_noted_before_the_run_is() {
     use std::os::unix::fs::PermissionsExt;
-    let rig = rig();
+    let mut rig = rig();
+    in_session(&mut rig, "s1");
     assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
     let state = rig.home.join(".local/state/oms");
     let mode = |mode| {
@@ -2109,7 +2168,8 @@ fn whoever_follows_a_run_is_noted_before_the_run_is() {
     let marks = || {
         let all = fs::read_dir(state.join("remote")).unwrap();
         let all = all.map(|f| f.unwrap().path());
-        all.filter(|f| f.extension().is_some_and(|e| e == "follow"))
+        let kind = |f: &std::path::PathBuf| f.extension().map(|e| e.to_owned());
+        all.filter(|f| kind(f).is_some_and(|e| e == "follow" || e == "tell"))
             .collect::<Vec<_>>()
     };
     // As when the power goes between the two.
@@ -2120,14 +2180,23 @@ fn whoever_follows_a_run_is_noted_before_the_run_is() {
     assert_eq!(rig.read("far/starts"), "");
     // A record may come yet, and after a minute none will.
     rig.cli(&["schedule"]);
-    let [mark] = &marks()[..] else {
-        panic!("{:?}", marks());
-    };
-    let file = fs::File::options().write(true).open(mark).unwrap();
+    // Which place follows it, and which session is told of its end.
+    assert_eq!(marks().len(), 2, "{:?}", marks());
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(61);
-    file.set_modified(old).unwrap();
+    for mark in marks() {
+        let file = fs::File::options().write(true).open(mark).unwrap();
+        file.set_modified(old).unwrap();
+    }
     rig.cli(&["schedule"]);
     assert!(marks().is_empty());
+    // What a write left that was cut goes with a later start, one under way does not.
+    let left = ["old", "new"].map(|name| state.join(format!("remote/{name}.tmp-1-0")));
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(90_000);
+    for (file, at) in left.iter().zip([old, std::time::SystemTime::now()]) {
+        fs::File::create(file).unwrap().set_modified(at).unwrap();
+    }
+    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    assert_eq!(left.map(|file| file.exists()), [false, true]);
 }
 
 #[test]
@@ -2254,7 +2323,7 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
     let lost = text.split("`oms attach ").nth(1).unwrap();
     let lost = lost.split('`').next().unwrap();
     // The controller may only be late: looks count once it had five minutes.
-    let runs = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+    let runs = fs::read_dir(rig.home.join("far/.oms")).unwrap();
     let trying = runs.map(|p| p.unwrap().path().join("runs").join(lost).join("trying"));
     let trying = trying.filter(|p| p.exists()).last().unwrap();
     let age = |secs| {
@@ -3060,13 +3129,39 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         .unwrap();
     let file = format!(".local/state/oms/runs/{id}/run.json");
     let kept = || serde_json::from_str::<Value>(&rig.read(&file)).unwrap();
-    let submissions = || rig.read("far/slurm/calls").matches("sbatch").count();
-    let before = submissions();
-    set(&rig, "103", 1, "UNRECOGNIZED");
+    let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
+    // Its node is lost: the queue has forgotten it, and the accounting says for ever that it
+    // runs. A job submitted meanwhile is neither let go for that nor cancelled.
+    set(&rig, "103", 1, "RUNNING");
     rig.put("far/slurm/103.gone", "");
+    rig.put("far/slurm/103.bare", "");
+    let next = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "d.sh"]);
+    let said = err(&next);
+    assert!(
+        !next.status.success()
+            && said.contains("stays on hold: job 103 is RUNNING only in the accounting, and may"),
+        "{said}"
+    );
+    assert_eq!((calls("release 104"), calls("scancel 104")), (0, 0));
     let lost = rig.cli(&["attach", id, "--every", "1"]);
     assert!(!lost.status.success(), "{lost:?}");
     assert_eq!(kept()["remote"]["progress"]["state"], "lost");
+    let why = kept()["remote"]["why"].take();
+    let why = why.as_str().unwrap();
+    assert!(why.starts_with("RUNNING only in the accounting"), "{why}");
+    let more = rig.cli(&["attach", id]);
+    assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{more:?}");
+    assert!(!err(&more).contains("ran this job again"), "{more:?}");
+    // It counts no more, so there is room.
+    let next = said.split("`oms attach ").nth(1).unwrap();
+    let mut wait = rig.command();
+    let wait = wait.args(["attach", next.split('`').next().unwrap(), "--every", "1"]);
+    let mut wait = wait.spawn().unwrap();
+    eventually("it is released", || calls("release 104") == 1);
+    set(&rig, "104", 1, "COMPLETED");
+    assert!(wait.wait().unwrap().success());
+    let submissions = || calls("sbatch");
+    let before = submissions();
     let job = rig.read("far/slurm/103");
     let submitted = job.lines().nth(7).unwrap();
     set(&rig, "103", 1, "FAILED");
@@ -3599,7 +3694,7 @@ fn a_machine_name_that_means_another_place_settles_no_run() {
     let text = "started on lab.invalid (root ~), and lab means new (root ~) now";
     refused(command, &[], text);
     assert_eq!(state(command), "starting");
-    assert!(!rig.home.join("far-new/.oms-v2").exists());
+    assert!(!rig.home.join("far-new/.oms").exists());
     rig.config(&plain);
     rig.put("far/go", "");
     assert!(rig.cli(&["attach", command]).status.success());
@@ -3618,7 +3713,7 @@ fn what_a_run_was_started_for_is_kept_until_the_user_follows_it_elsewhere() {
     eventually("it runs", || rig.home.join("far/two").exists());
     let live = rig.json(&["machines"])["running"][0]["id"].clone();
     let live = live.as_str().unwrap();
-    let first = grant(&rig, live);
+    let mut first = grant(&rig, live);
     assert_eq!(
         (&first["host"], &first["root"]),
         (&json!("lab.invalid"), &json!("~"))
@@ -3662,6 +3757,9 @@ fn what_a_run_was_started_for_is_kept_until_the_user_follows_it_elsewhere() {
     fs::remove_file(&path).unwrap();
     rig.config(&config);
     attach(live);
+    // Where it was started nobody can say any more.
+    let cwd = first.as_object_mut().unwrap().remove("cwd");
+    assert_eq!(cwd, Some(json!(rig.repo)));
     assert_eq!(grant(&rig, live), first);
     rig.put("far/go", "");
 
@@ -3753,9 +3851,208 @@ fn left(rig: &Rig, script: &str) -> String {
 }
 const GO: &str = "echo x >> ~/starts; until [ -e ~/go ]; do sleep 0.1; done";
 
+/// As if a Pi session ran every command from here on.
+fn in_session(rig: &mut Rig, session: &str) {
+    rig.env.push(("PI_SESSION_ID".into(), session.into()));
+    let file = format!("/sessions/{session}.jsonl");
+    rig.env.push(("PI_SESSION_FILE".into(), file));
+}
+/// What a core of that session tells it now of a remote run, if anything new.
+fn told(rig: &Rig, core: &mut crate::rig::Client, session: &str) -> Option<Value> {
+    told_in(&rig.repo, core, session)
+}
+fn told_in(cwd: &Path, core: &mut crate::rig::Client, session: &str) -> Option<Value> {
+    core.notices.clear();
+    let here = json!({"session": session, "cwd": cwd});
+    core.call("schedule.list", here).unwrap();
+    core.drain(std::time::Duration::from_millis(700));
+    let mut all = core.notices.iter();
+    let one = all.find(|n| n["method"] == "schedule.fired")?;
+    assert!(
+        all.all(|n| n["method"] != "schedule.fired"),
+        "one at a time"
+    );
+    Some(one["params"].clone())
+}
+
+#[test]
+fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
+    let mut rig = rig();
+    cluster(&rig);
+    in_session(&mut rig, "s1");
+    let rig = rig;
+    let submit = |change: &dyn Fn(&mut std::process::Command)| {
+        let mut on = rig.command();
+        on.args(["on", "lab", "--submit", "--again", "--request-id"]);
+        let key = connections(&rig).to_string();
+        on.args([&key, "--", "--time=1:00:00", "job.sh"]);
+        change(&mut on);
+        let sent = on.output().unwrap();
+        assert!(sent.status.success(), "{sent:?}");
+        (id(&sent), out(&sent), on)
+    };
+    let mark = |id: &str| rig.home.join(format!(".local/state/oms/remote/{id}.tell"));
+    let see = |id: &str| {
+        eventually("a tick sees its end", || {
+            pause_over(&rig);
+            tick(&rig);
+            run(&rig, id)["status"] != "running"
+        })
+    };
+    let read = |core: &mut crate::rig::Client, news: &Value| {
+        let fire = &news["fire"];
+        let done = json!({"id": fire["run"], "op": "delivered", "due": fire["due"]});
+        core.call("schedule.set", done).unwrap();
+    };
+    let mut core = rig.serve();
+
+    // From a terminal, or in a session that Pi does not save, there is nobody to tell.
+    let same = |_: &mut std::process::Command| {};
+    let (first, text, _) = submit(&same);
+    assert!(
+        text.contains("this Pi session is told of its end"),
+        "{text}"
+    );
+    for name in ["PI_SESSION_ID", "PI_SESSION_FILE"] {
+        let (other, text, _) = submit(&|on| _ = on.env_remove(name));
+        assert!(text.contains("` waits for its end"), "{text}");
+        assert_eq!(
+            (mark(&first).exists(), mark(&other).exists()),
+            (true, false)
+        );
+    }
+    assert!(told(&rig, &mut core, "s1").is_none());
+    // Who waits elsewhere does not take the news away, nor who was killed as he waited.
+    let mut wait = rig.command();
+    wait.args(["attach", &first, "--every", "1"]);
+    let mut killed = wait.spawn().unwrap();
+    let queue = || run(&rig, &first)["remote"]["slurm"]["rows"][0]["reason"] == "Priority";
+    eventually("it waits", queue);
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    set(&rig, "101", 1, "COMPLETED");
+    let seen = wait.env_remove("PI_SESSION_ID").output().unwrap();
+    assert!(out(&seen).contains("COMPLETED"), "{seen:?}");
+    let news = told(&rig, &mut core, "s1").unwrap();
+    assert_eq!(
+        (&news["fire"]["run"], &news["fire"]["status"]),
+        (&json!(first), &json!("succeeded"))
+    );
+    assert_eq!(news["schedule"]["do"]["text"], "lab: --time=1:00:00 job.sh");
+    read(&mut core, &news);
+    assert!(!mark(&first).exists());
+
+    // One that a client of this session saw end, or its repeated request, is no news.
+    let (second, _, mut again) = submit(&same);
+    let (third, ..) = submit(&same);
+    set(&rig, "104", 1, "COMPLETED");
+    set(&rig, "105", 1, "FAILED");
+    assert_eq!(
+        (mark(&second).exists(), mark(&third).exists()),
+        (true, true)
+    );
+    see(&second);
+    assert!(again.output().unwrap().status.success());
+    let seen = rig.cli(&["attach", &third]);
+    assert!(out(&seen).contains("FAILED"), "{seen:?}");
+    assert_eq!(
+        (mark(&second).exists(), mark(&third).exists()),
+        (false, false)
+    );
+    assert!(told(&rig, &mut core, "s1").is_none());
+
+    // A cancel that nobody here asked for is as unexpected as a failure.
+    let (by_admin, ..) = submit(&same);
+    set(&rig, "106", 1, "CANCELLED");
+    see(&by_admin);
+    let news = told(&rig, &mut core, "s1").unwrap();
+    assert_eq!(
+        (&news["fire"]["run"], &news["fire"]["status"]),
+        (&json!(by_admin), &json!("failed"))
+    );
+    read(&mut core, &news);
+    assert_eq!(
+        news["fire"]["note"],
+        "CANCELLED, and OMS knows of no stop by its user"
+    );
+    // Also when the connection broke before Slurm could say that it took the user's own.
+    for cut in [false, true] {
+        let (by_user, ..) = submit(&same);
+        if cut {
+            rig.put("far.cut", "5 1");
+        }
+        let stop = rig.cli(&["attach", &by_user, "--stop"]);
+        assert_eq!(
+            err(&stop).contains("may have been stopped"),
+            cut,
+            "{stop:?}"
+        );
+        see(&by_user);
+        let news = told(&rig, &mut core, "s1").unwrap();
+        assert_eq!(
+            (&news["fire"]["run"], &news["fire"]["status"]),
+            (&json!(by_user), &json!("cancelled"))
+        );
+        // Its ID alone is no receipt.
+        let bare = json!({"id": by_user, "op": "delivered"});
+        assert!(core.call("schedule.set", bare).is_err());
+        assert!(mark(&by_user).exists());
+        read(&mut core, &news);
+    }
+
+    // The session that goes on with the work is told instead.
+    let (taken, ..) = submit(&same);
+    let take = json!({"id": taken, "op": {"take": "s2"}});
+    core.call("schedule.set", take).unwrap();
+    set(&rig, "109", 1, "TIMEOUT");
+    see(&taken);
+    assert!(told(&rig, &mut core, "s1").is_none());
+    let news = told(&rig, &mut core, "s2").unwrap();
+    assert_eq!(
+        (&news["fire"]["run"], &news["fire"]["status"]),
+        (&json!(taken), &json!("failed"))
+    );
+    // A client of the session that waits for the end tells it, and nobody else beside it.
+    let (last, ..) = submit(&same);
+    let mut wait = rig.command();
+    wait.args(["attach", &last, "--every", "1"]);
+    let wait = wait.stdout(std::process::Stdio::piped());
+    let wait = wait.stderr(std::process::Stdio::null()).spawn().unwrap();
+    eventually("it waits", || {
+        run(&rig, &last)["remote"]["slurm"]["rows"][0]["reason"] == "Priority"
+    });
+    assert!(mark(&last).exists());
+    set(&rig, "110", 1, "COMPLETED");
+    let seen = wait.wait_with_output().unwrap();
+    assert!(out(&seen).contains("COMPLETED"), "{seen:?}");
+    assert!(!mark(&last).exists());
+    assert!(told(&rig, &mut core, "s1").is_none());
+    // The same of a command, whose first client was killed.
+    let (mut on, command) = following(&rig, GO);
+    on.kill().unwrap();
+    on.wait().unwrap();
+    assert!(mark(&command).exists());
+    rig.put("far/go", "");
+    assert!(rig.cli(&["attach", &command]).status.success());
+    assert!(!mark(&command).exists());
+    // Nothing is promised of one that nobody asks for.
+    let (_, text, mut again) = submit(&same);
+    assert!(text.contains("is told of its end"), "{text}");
+    let follow = mark(&id(&again.output().unwrap())).with_extension("follow");
+    fs::remove_file(follow).unwrap();
+    let text = out(&again.output().unwrap());
+    assert!(text.contains("` waits for its end"), "{text}");
+    // Nor is anybody told of one that is given up.
+    assert!(mark(&taken).exists());
+    assert!(rig.cli(&["attach", &taken, "--forget"]).status.success());
+    assert!(!mark(&taken).exists());
+    assert!(rig.model_calls().is_empty());
+}
+
 #[test]
 fn a_run_settles_and_its_results_come_with_nobody_there() {
-    let rig = rig();
+    let mut rig = rig();
+    in_session(&mut rig, "s1");
     reports(&rig);
     let (mut on, id) = following(&rig, &format!("{GO}; {REPORT}"));
     let state = || run(&rig, &id)["status"].clone();
@@ -3799,6 +4096,19 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     // Its own client may be just fetching what it left, for a minute.
     assert_eq!(tick(&rig), 0);
     assert_eq!(timer(&rig), (1, true));
+    // Its session is told once they are here: only that one, by one core of the two, also
+    // where it is open in two directories. Those that never come do not keep it for ever.
+    let mark = rig.home.join(format!(".local/state/oms/remote/{id}.tell"));
+    ended_ago(&rig, &id, 601);
+    let mut late = rig.serve();
+    let news = told(&rig, &mut late, "s1").unwrap();
+    assert_eq!(news["fire"]["note"], Value::Null, "{news}");
+    // That core has gone over to another session.
+    assert!(told(&rig, &mut late, "s2").is_none());
+    ended_ago(&rig, &id, -601);
+    let (mut second, mut first) = (rig.serve(), rig.serve());
+    assert!(told(&rig, &mut second, "s1").is_none());
+    assert!(mark.exists());
     ended_ago(&rig, &id, 61);
     assert_eq!(tick(&rig), 1);
     let all = manifest(&rig, &id);
@@ -3810,6 +4120,23 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     assert_eq!(file(&all, &path)["level"], "checksum");
     assert_eq!(came(&all, &path), "ok\n");
     assert_eq!(run(&rig, &id)["exit_code"], 0);
+    let next = told(&rig, &mut second, "s1").unwrap();
+    assert!(told_in(&rig.home, &mut first, "s1").is_none());
+    let (schedule, fire) = (&next["schedule"], &next["fire"]);
+    assert_eq!((&schedule["id"], &fire["run"]), (&json!(id), &json!(id)));
+    assert_eq!(fire["status"], "succeeded");
+    let note = fire["note"].as_str().unwrap();
+    assert!(note.starts_with("results: in "), "{note}");
+    assert!(told(&rig, &mut second, "s1").is_none(), "once");
+    // Pi died before it kept that, so the next one is told.
+    drop(second);
+    let again = told_in(&rig.home, &mut first, "s1").unwrap();
+    assert_eq!(&again["fire"], fire);
+    let read = json!({"id": id, "op": "delivered", "due": fire["due"]});
+    first.call("schedule.set", read).unwrap();
+    drop(first);
+    assert!(told(&rig, &mut rig.serve(), "s1").is_none());
+    assert!(!mark.exists());
     // Nothing is left to do, so nothing stays behind.
     assert_eq!(timer(&rig), (1, false));
     assert_eq!(followed(&rig, &id), None);
@@ -4033,7 +4360,7 @@ fn nobody_asks_for_a_run_under_other_settings_until_they_are_restored() {
 }
 
 #[test]
-fn a_tick_finds_the_number_of_a_job_and_never_lets_it_go() {
+fn a_tick_lets_a_job_go_that_oms_left_on_hold_and_cancels_none() {
     let rig = rig();
     cluster(&rig);
     rig.put("far/slurm/fail.squeue", "no answer\n");
@@ -4074,16 +4401,20 @@ fn a_tick_finds_the_number_of_a_job_and_never_lets_it_go() {
     fs::create_dir(rig.home.join(".local/state/oms/cache")).unwrap();
     ended_ago(&rig, lost, 200);
     rig.put("far.fail", AWAY);
+    let seen = || run(&rig, lost)["remote"]["seen_at"].take();
+    let before = seen();
     assert_eq!((tick(&rig), looks().1["failures"].take()), (1, json!(1)));
-    later(100);
+    // Nobody has seen it by that: only the pause of its machine holds the next look.
+    assert_eq!(seen(), before);
+    later(30);
     assert_eq!((tick(&rig), looks().1["failures"].take()), (0, json!(1)));
-    ended_ago(&rig, lost, 200);
+    later(60);
     assert_eq!((tick(&rig), looks().1["failures"].take()), (1, json!(2)));
-    ended_ago(&rig, lost, 200);
     assert_eq!(tick(&rig), 0);
     assert!(followed(&rig, lost).unwrap().0.unwrap() > 72);
-    // It answers: its number is known, and that is all.
+    // It answers: its number is known. The project keeps off the machine now, so that is all.
     fs::remove_file(rig.home.join("far.fail")).unwrap();
+    rig.put("repo/.oms.toml", "deny_machines = ['lab']\n");
     later(200);
     assert!(tick(&rig) > 0);
     let found = run(&rig, lost)["remote"]["slurm"].take();
@@ -4100,6 +4431,14 @@ fn a_tick_finds_the_number_of_a_job_and_never_lets_it_go() {
         (1, 0, 0)
     );
     assert!(!timer(&rig).1);
+    // Not any more: it goes, once.
+    fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
+    pause_over(&rig);
+    assert!(tick(&rig) > 0);
+    assert_eq!(run(&rig, lost)["remote"]["slurm"]["held"], false);
+    pause_over(&rig);
+    assert_eq!(tick(&rig), 1);
+    assert_eq!(calls("release 101"), 1);
     set(&rig, "101", 1, "COMPLETED");
     rig.cli(&["attach", lost, "--every", "1"]);
     assert_eq!(run(&rig, lost)["status"], "succeeded");
@@ -4127,10 +4466,348 @@ fn a_tick_finds_the_number_of_a_job_and_never_lets_it_go() {
     assert_eq!(followed(&rig, lost).unwrap(), (None, why));
     assert_eq!(
         (calls("sbatch"), calls("release"), calls("scancel")),
-        (2, 0, 0)
+        (2, 1, 0)
     );
     rig.cli(&["attach", lost]);
-    assert_eq!((calls("release"), calls("scancel 102")), (0, 1));
+    assert_eq!((calls("release"), calls("scancel 102")), (1, 1));
+}
+
+/// Submits a job that nobody can check, so that it stays on hold: its run, its number and
+/// what was started there for it.
+fn on_hold(rig: &Rig, from: &Path, words: &[&str]) -> (String, String, String) {
+    rig.put("far/slurm/fail.squeue", "no answer\n");
+    let mut on = rig.command();
+    on.args(["on", "lab", "--submit"]);
+    let (options, words) = words.split_at(if words[0] == "--in" { 2 } else { 0 });
+    let on = on.args(options).args(["--", "--time=1:00:00"]).args(words);
+    let sent = on.current_dir(from).output().unwrap();
+    fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    assert!(err(&sent).contains("nobody could check it"), "{sent:?}");
+    let run = run(rig, &id(&sent))["remote"].take();
+    let word = |of: &Value| of.as_str().unwrap().to_string();
+    let there = format!("far/.oms/{}/runs/{}", word(&run["place"]), id(&sent));
+    (id(&sent), word(&run["slurm"]["job"]), there)
+}
+
+#[test]
+fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
+    let rig = rig();
+    cluster(&rig);
+    let config = rig.read(".config/oms/config.toml");
+    let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
+    let held = |id: &str| run(&rig, id)["remote"]["slurm"]["held"] == true;
+    let round = || {
+        pause_over(&rig);
+        tick(&rig)
+    };
+    // Another job runs all the time, so that each look also learns about the one on hold.
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "base.sh"]);
+    assert!(sent.status.success(), "{sent:?}");
+    set(&rig, "101", 1, "RUNNING");
+    let project = rig.repo.join(".oms.toml");
+    let lock = rig.home.join(".local/state/oms/remote/submit-lab.lock");
+    let other = rig.home.join(".local/state/oms/runs/mother");
+    let submit = "[machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n";
+    assert!(config.contains(submit), "{config}");
+    let with = |from: &str, to: &str| rig.config(&config.replacen(from, to, 1));
+    // What it says then, and whether it is tried again by itself.
+    for (n, (what, why, again)) in [
+        ("off", "lab is disabled", false),
+        ("over", "on hold; `oms attach", false),
+        ("unsubmitted", "on hold; `oms attach", false),
+        ("barred", "on hold; `oms attach", false),
+        ("unread", ".oms.toml", true),
+        ("locked", "", true),
+        ("damaged", "mother", true),
+        ("crowded", "3 GPUs, and max_gpus = 2", true),
+        (
+            "long",
+            "on hold: its time limit is over max_hours = 4; `oms attach",
+            false,
+        ),
+        (
+            "another time",
+            "on hold: cannot confirm that held job",
+            false,
+        ),
+        (
+            "another place",
+            "on hold: cannot confirm that held job",
+            false,
+        ),
+        ("by an operator", "on hold: somebody else holds job", false),
+        ("old mark", "on hold; `oms attach", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("{n}.sh");
+        let words = ["--gpus=1", &name];
+        let (id, job, _) = on_hold(&rig, &rig.repo, &words[usize::from(what != "crowded")..]);
+        let mark = format!(".local/state/oms/remote/{id}.follow");
+        let file = format!("far/slurm/{job}");
+        let record = format!(".local/state/oms/runs/{id}/run.json");
+        let kept = [&mark, &file, &record].map(|name| (name, rig.read(name)));
+        let turn = fs::File::create(&lock).unwrap();
+        match what {
+            "off" => with("scheduler =", "enabled = false\nscheduler ="),
+            "over" => with("scheduler =", "until = '2020-01-01'\nscheduler ="),
+            "unsubmitted" => with(submit, ""),
+            "barred" => rig.put("repo/.oms.toml", "deny_machines = ['*']\n"),
+            "unread" => rig.put("repo/.oms.toml", "deny_machines = ["),
+            "locked" => turn.lock().unwrap(),
+            "damaged" => rig.put(".local/state/oms/runs/mother/run.json", "{"),
+            "crowded" => set(&rig, "101", 3, "2"),
+            "long" => set(&rig, &job, 4, "5:00:00"),
+            "another time" => set(&rig, &job, 8, "1700000000"),
+            "another place" => set(&rig, &job, 6, "/another"),
+            "by an operator" => set(&rig, &job, 2, "JobHeldAdmin"),
+            "old mark" => {
+                let mut old: Value = serde_json::from_str(&kept[0].1).unwrap();
+                old.as_object_mut().unwrap().remove("cwd").unwrap();
+                rig.put(&mark, &old.to_string());
+            }
+            _ => unreachable!(),
+        }
+        round();
+        let (release, cancel) = (format!("release {job}"), format!("scancel {job}"));
+        assert_eq!((calls(&release), calls(&cancel)), (0, 0), "{what}");
+        assert!(held(&id), "{what}");
+        let says = || {
+            let (next, said) = followed(&rig, &id).unwrap();
+            assert!(said.contains(why), "{what}: {said}");
+            assert_eq!(next.is_some(), again, "{what}: {said}");
+        };
+        says();
+        if !again {
+            // One look, for the job that runs. It says no more of this one than before.
+            assert_eq!(round(), usize::from(what != "off"), "{what}");
+            says();
+        }
+        // Without that, and with nothing else changed, it goes.
+        rig.config(&config);
+        let _ = fs::remove_file(&project);
+        let _ = fs::remove_dir_all(&other);
+        turn.unlock().unwrap();
+        set(&rig, "101", 3, "0");
+        kept.iter().for_each(|(name, text)| rig.put(name, text));
+        round();
+        assert_eq!((calls(&release), calls(&cancel)), (1, 0), "{what}");
+        assert!(!held(&id), "{what}");
+        set(&rig, &job, 1, "COMPLETED");
+    }
+    assert_eq!(calls("scancel"), 0);
+
+    // One that the user let go meanwhile is his: also when he holds it again after a look.
+    let (id, job, _) = on_hold(&rig, &rig.repo, &["user.sh"]);
+    rig.put("repo/.oms.toml", "deny_machines = ['lab']\n");
+    set(&rig, &job, 2, "Priority");
+    ended_ago(&rig, &id, 100);
+    round();
+    fs::remove_file(&project).unwrap();
+    set(&rig, &job, 2, "JobHeldUser");
+    round();
+    assert_eq!((held(&id), calls(&format!("release {job}"))), (false, 0));
+    // `attach` says who can let it go, which the user cannot where an operator holds it.
+    let hint = format!("`scontrol release {job}` on lab lets it go");
+    for (reason, last, his) in [
+        ("JobHeldAdmin", "(JobHeldAdmin)", false),
+        ("JobHeldUser", &*hint, true),
+    ] {
+        set(&rig, &job, 2, reason);
+        let mut attach = rig.command();
+        let said = fs::File::create(rig.home.join("attach.err")).unwrap();
+        let mut attach = attach.args(["attach", &id]).stderr(said).spawn().unwrap();
+        eventually("it is told", || rig.read("attach.err").contains(last));
+        // Both notes are written in one go.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        attach.kill().unwrap();
+        attach.wait().unwrap();
+        assert_eq!(rig.read("attach.err").contains(&hint), his, "{reason}");
+    }
+    set(&rig, &job, 1, "COMPLETED");
+
+    // Started outside a repository, no project's rules can be read: only the user lets it go.
+    let (id, job, _) = on_hold(&rig, &rig.home, &["--in", "~", "bare.sh"]);
+    round();
+    assert!(held(&id) && calls(&format!("release {job}")) == 0);
+    let (next, why) = followed(&rig, &id).unwrap();
+    assert!(
+        next.is_none() && why.starts_with("on hold; `oms attach"),
+        "{why}"
+    );
+    assert!(rig.cli(&["attach", &id, "--forget"]).status.success());
+
+    // From a linked worktree the rules there count, and no other's.
+    let tree = rig.home.join("linked");
+    rig.git(&["worktree", "add", "-q", tree.to_str().unwrap()]);
+    let (id, job, _) = on_hold(&rig, &tree, &["linked.sh"]);
+    let release = format!("release {job}");
+    rig.put("linked/.oms.toml", "deny_machines = ['lab']\n");
+    round();
+    assert!(held(&id) && calls(&release) == 0);
+    fs::remove_file(tree.join(".oms.toml")).unwrap();
+    // Nobody knows them while it is not there, as before its disk is.
+    let away = rig.home.join("away");
+    fs::rename(&tree, &away).unwrap();
+    round();
+    assert!(held(&id) && calls(&release) == 0);
+    let gone = "the directory it was started in is not there";
+    assert_eq!(followed(&rig, &id).unwrap(), (Some(120), gone.into()));
+    // Another repository in its place is not the project it was started for.
+    rig.git(&["init", "-q", tree.to_str().unwrap()]);
+    round();
+    assert!(held(&id) && calls(&release) == 0);
+    assert_eq!(followed(&rig, &id).unwrap().0, None);
+    fs::remove_dir_all(&tree).unwrap();
+    fs::rename(&away, &tree).unwrap();
+    // Nor is one tried for ever that waits for something.
+    let file = format!(".local/state/oms/runs/{id}/run.json");
+    let kept = rig.read(&file);
+    let mut old: Value = serde_json::from_str(&kept).unwrap();
+    let at = old["remote"]["started_at"].as_i64().unwrap();
+    old["remote"]["started_at"] = json!(at - 8 * 86_400);
+    rig.put(&file, &old.to_string());
+    pause_over(&rig);
+    let (next, why) = followed(&rig, &id).unwrap();
+    assert!(next.is_none() && why.contains("checks it again"), "{why}");
+    rig.put(&file, &kept);
+    round();
+    assert!(!held(&id) && calls(&release) == 1);
+}
+
+#[test]
+fn a_release_that_was_tried_is_repeated_only_for_the_user() {
+    let rig = rig();
+    cluster(&rig);
+    let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
+    let held = |id: &str| run(&rig, id)["remote"]["slurm"]["held"] == true;
+    let round = || {
+        pause_over(&rig);
+        tick(&rig)
+    };
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "base.sh"]);
+    assert!(sent.status.success(), "{sent:?}");
+    set(&rig, "101", 1, "RUNNING");
+    let attached = |id: &str, job: &str, releases: usize| {
+        let mut attach = rig.command();
+        let mut attach = attach.args(["attach", id]).spawn().unwrap();
+        eventually("it goes", || !held(id));
+        attach.kill().unwrap();
+        attach.wait().unwrap();
+        assert_eq!(calls(&format!("release {job}")), releases);
+        set(&rig, job, 1, "COMPLETED");
+    };
+
+    // It was let go, the answer to that was lost on the way, and it is on hold again: the user
+    // did that, or Slurm did after a power loss there. Nobody can tell which.
+    let (id, job, there) = on_hold(&rig, &rig.repo, &["a.sh"]);
+    let before = rig.read(&format!(".local/state/oms/runs/{id}/run.json"));
+    round();
+    assert_eq!(calls(&format!("release {job}")), 1);
+    assert!(!held(&id) && rig.home.join(&there).join("released").exists());
+    rig.put(&format!(".local/state/oms/runs/{id}/run.json"), &before);
+    set(&rig, &job, 2, "JobHeldUser");
+    let says = || {
+        let (next, why) = followed(&rig, &id).unwrap();
+        assert!(
+            next.is_none() && why.starts_with("on hold: a release was tried before, "),
+            "{why}"
+        );
+        assert!(why.contains(&format!("`oms attach {id}`")), "{why}");
+    };
+    for _ in 0..3 {
+        round();
+        assert!(held(&id));
+        assert_eq!(calls(&format!("release {job}")), 1);
+        says();
+    }
+    // Nor does a session that is open, which does not even ask.
+    let mut server = rig.serve();
+    let ask = json!({"cwd": rig.repo, "refresh": true});
+    let kept = rig.read(&format!(".local/state/oms/remote/{id}.follow"));
+    for fresh in [false, true] {
+        if fresh {
+            // As if no tick had tried it before.
+            let mut mark: Value = serde_json::from_str(&kept).unwrap();
+            mark.as_object_mut().unwrap().remove("refused").unwrap();
+            let file = format!(".local/state/oms/remote/{id}.follow");
+            rig.put(&file, &mark.to_string());
+        }
+        pause_over(&rig);
+        fs::create_dir(rig.home.join(".local/state/oms/cache")).unwrap();
+        ended_ago(&rig, &id, 100);
+        server.call("machines.status", ask.clone()).unwrap();
+        assert!(held(&id));
+        assert_eq!(calls(&format!("release {job}")), 1);
+        says();
+    }
+    drop(server);
+    // The user asks for it: it goes.
+    attached(&id, &job, 2);
+
+    // Slurm refuses: its words are kept, and the user can have it tried again.
+    let (id, job, _) = on_hold(&rig, &rig.repo, &["b.sh"]);
+    rig.put("far/slurm/fail.scontrol", "slurm_update error: Busy\n");
+    round();
+    fs::remove_file(rig.home.join("far/slurm/fail.scontrol")).unwrap();
+    let (next, why) = followed(&rig, &id).unwrap();
+    assert!(
+        next.is_none() && why.starts_with("on hold: slurm_update error: Busy"),
+        "{why}"
+    );
+    round();
+    assert!(held(&id));
+    assert_eq!((calls(&format!("release {job}")), calls("scancel")), (1, 0));
+    attached(&id, &job, 2);
+}
+
+#[test]
+fn a_slow_check_of_a_job_on_hold_keeps_no_news_of_others_back() {
+    let rig = rig();
+    cluster(&rig);
+    fs::create_dir(rig.home.join("far/real")).unwrap();
+    let real = rig.home.join("far/real/squeue");
+    fs::rename(rig.home.join("far/modules/squeue"), real).unwrap();
+    // The first answers at once, each one after that not for a while.
+    tool(
+        &rig,
+        "squeue",
+        "#!/bin/sh\n[ ! -e ~/slow ] || { mv ~/slow ~/slower; exec ~/real/squeue \"$@\"; }\nn=600; while [ -e ~/slower ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done\nexec ~/real/squeue \"$@\"\n",
+    );
+    let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
+    let submit =
+        |name: &str| id(&rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", name]));
+    let other = submit("a.sh");
+    let (held, job, _) = on_hold(&rig, &rig.repo, &["b.sh"]);
+    set(&rig, "101", 1, "COMPLETED");
+    // A look counts only when it is later than what the record last learned.
+    ended_ago(&rig, &other, 100);
+    rig.put("far/slow", "");
+    pause_over(&rig);
+    tick(&rig);
+    assert!(rig.home.join("far/slower").exists());
+    assert_eq!(run(&rig, &other)["status"], "succeeded");
+    assert_eq!(run(&rig, &held)["remote"]["slurm"]["held"], true);
+    // Its machine did answer: no pause for that, and it is tried again with the next look.
+    let (next, why) = followed(&rig, &held).unwrap();
+    assert_eq!(why, "its check took more than 20 s");
+    assert!((1..=120).contains(&next.unwrap()), "{next:?}");
+    let cache = fs::read_dir(rig.home.join(".local/state/oms/cache")).unwrap();
+    let mut cache = cache.map(|f| f.unwrap().file_name().into_string().unwrap());
+    let look = cache.find(|f| f.starts_with("machine-") && f.ends_with(".json"));
+    let look = rig.read(&format!(".local/state/oms/cache/{}", look.unwrap()));
+    let look: Value = serde_json::from_str(&look).unwrap();
+    assert_eq!(
+        (&look["failures"], &look["error"]),
+        (&json!(0), &Value::Null)
+    );
+    fs::remove_file(rig.home.join("far/slower")).unwrap();
+    pause_over(&rig);
+    tick(&rig);
+    assert_eq!(run(&rig, &held)["remote"]["slurm"]["held"], false);
+    let release = format!("release {job}");
+    assert_eq!((calls(&release), calls("scancel")), (1, 0));
 }
 
 #[test]
@@ -4226,7 +4903,7 @@ fn what_a_machine_answers_without_is_given_up_after_a_week() {
     assert!(followed(&rig, &live).unwrap().0.unwrap() > 0);
     // What is there of it is gone, or another login node answers.
     let gone = |id: &str| {
-        let mut all = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+        let mut all = fs::read_dir(rig.home.join("far/.oms")).unwrap();
         let dir =
             all.find_map(|d| Some(d.ok()?.path().join("runs").join(id)).filter(|d| d.exists()));
         fs::remove_dir_all(dir.unwrap()).unwrap();
@@ -4568,16 +5245,26 @@ fn a_strict_schedule_rechecks_slurm_before_accepting_previous_success() {
     let first = rig.read("far/slurm/101");
     let submit = first.lines().nth(7).unwrap().parse::<i64>().unwrap();
     set(&rig, "101", 1, "RUNNING");
-    set(&rig, "101", 8, &(submit + 1).to_string());
     let mut server = rig.serve();
     for condition in ["succeeded", "cancelled"] {
         let ask = json!({"session":"s1","cwd":rig.repo,"after_run":run_id,"after_condition":condition,"remind":"look"});
         server.call("schedule.set", ask).unwrap();
     }
     drop(server);
+    // The queue has forgotten it and the accounting lags behind: that undoes no known end.
+    rig.put("far/slurm/101.gone", "");
+    for _ in 0..4 {
+        ended_ago(&rig, &run_id, 200);
+        pause_over(&rig);
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+        assert_eq!(run(&rig, &run_id)["status"], "succeeded");
+    }
+    // A later run of it does, also where only the accounting knows it.
+    set(&rig, "101", 8, &(submit + 1).to_string());
     assert!(rig.cli(&["schedule", "tick"]).status.success());
     assert_eq!(run(&rig, &run_id)["status"], "running");
     assert!(rig.schedules().iter().all(|s| s["fires"] == 0));
+    fs::remove_file(rig.home.join("far/slurm/101.gone")).unwrap();
     set(&rig, "101", 1, "CANCELLED");
     let done = rig.cli(&["attach", &run_id, "--every", "1"]);
     assert!(!done.status.success(), "{done:?}");
@@ -4991,7 +5678,7 @@ fn a_look_brings_the_results_of_a_job_that_nobody_followed() {
     results(&rig, &["out/*.json"]);
     fs::create_dir_all(rig.repo.join("exp")).unwrap();
     fs::create_dir_all(rig.home.join("far/disk")).unwrap();
-    symlink(rig.home.join("far/disk"), rig.home.join("far/.oms-v2")).unwrap();
+    symlink(rig.home.join("far/disk"), rig.home.join("far/.oms")).unwrap();
     // The answer of sbatch is lost: only its directory tells which job it is.
     let late = ["--", "--late", "--time=1:00:00", "job.sh"];
     let sent = rig.cli(&[&["on", "lab", "--submit"], &late[..]].concat());
@@ -5140,6 +5827,8 @@ fn only_copies_that_hold_nothing_of_value_go_and_only_when_asked() {
         .unwrap();
     fs::create_dir_all(place.join("mine")).unwrap();
     fs::write(place.join("mine/notes"), "mine").unwrap();
+    // Something else may have a folder of its own beside the projects.
+    rig.put("far/.oms/hooks/tree/keep", "theirs");
 
     let seen = copies(&rig, &["storage", "--size"]);
     assert_eq!(seen.len(), 6, "{seen:?}");
@@ -5232,6 +5921,7 @@ fn only_copies_that_hold_nothing_of_value_go_and_only_when_asked() {
     assert_eq!((&copy["differs"], &copy["ignored"]), (&json!(0), &json!(1)));
     assert_eq!(copy["keep"], "only ignored files (caches or results)");
     assert!(copy["size_kb"].as_u64().is_some(), "{copy}");
+    assert_eq!(rig.read("far/.oms/hooks/tree/keep"), "theirs");
 }
 
 #[test]
@@ -5356,14 +6046,14 @@ fn a_full_disk_stops_a_start_before_it_leaves_anything_half_made() {
     let rig = rig();
     assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
     let trees = || {
-        let all = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+        let all = fs::read_dir(rig.home.join("far/.oms")).unwrap();
         let all = all.flat_map(|p| fs::read_dir(p.unwrap().path().join("trees")).unwrap());
         let mut names: Vec<_> = all.map(|t| t.unwrap().file_name()).collect();
         names.sort();
         names
     };
     let uses = || {
-        let all = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+        let all = fs::read_dir(rig.home.join("far/.oms")).unwrap();
         let all = all.flat_map(|p| fs::read_dir(p.unwrap().path().join("runs")).unwrap());
         all.filter(|r| r.as_ref().unwrap().path().join("tree").exists())
             .count()
@@ -5441,7 +6131,7 @@ fn no_run_takes_a_copy_while_anything_of_an_earlier_one_there_may_matter() {
     rig.put("far/go", "");
     let (unread, dir) = (record["id"].as_str().unwrap(), record["directory"].clone());
     let exit = format!(
-        "far/.oms-v2/{}/runs/{unread}/exit",
+        "far/.oms/{}/runs/{unread}/exit",
         record["place"].as_str().unwrap()
     );
     eventually("it ends there", || rig.home.join(&exit).exists());
@@ -6044,6 +6734,14 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     let stop = rig.cli(&["attach", &oms, "--stop"]);
     assert!(err(&stop).contains("it is another job"), "{stop:?}");
     oms_job(&[(6, &dir)]);
+    // A look that finds it ends the row of those that did not: three would settle it as lost.
+    let mut wait = rig.command();
+    let mut wait = wait.args(["attach", &oms, "--every", "1"]).spawn().unwrap();
+    eventually("it is found again", || {
+        run(&rig, &oms)["remote"]["slurm"]["unsure"] == 0
+    });
+    wait.kill().unwrap();
+    wait.wait().unwrap();
     // A stored job number is not permission to cancel when the queue has
     // forgotten it and accounting is unavailable.
     rig.put("far/slurm/101.gone", "");
@@ -7650,7 +8348,7 @@ fn a_running_core_does_not_probe_a_retargeted_machine_for_its_watches() {
 }
 
 fn launch_goal(rig: &Rig, server: &mut crate::rig::Client, cmd: &str) -> Value {
-    let request = json!({"command":cmd,"cwd":rig.repo,"session":"proof","env":{"HOME":rig.home,"PATH":format!("{}/bin:/usr/bin:/bin",rig.home.display())}});
+    let request = json!({"command":cmd,"cwd":rig.repo,"session":"proof","env":{"PI_SESSION_ID":"proof","PI_SESSION_FILE":"x","HOME":rig.home,"PATH":format!("{}/bin:/usr/bin:/bin",rig.home.display())}});
     let id = server.call("job.start", request).unwrap()["run"]["id"].take();
     let run = server.wait(id.as_str().unwrap());
     assert_eq!(run["status"], "succeeded", "{run}");
@@ -7937,6 +8635,12 @@ fn a_goal_rejects_unfinished_and_requeued_slurm_children() {
         .unwrap()
         .0;
     let id = format!("m{child}");
+    // The goal reads it, so its session is not told besides.
+    let told = |id: &str| {
+        let mark = format!(".local/state/oms/remote/{id}.tell");
+        rig.home.join(mark).exists()
+    };
+    assert!(!told(&id));
     assert!(server.call("goal.update", tick()).is_err());
     set(&rig, "101", 1, "COMPLETED");
     assert!(rig.cli(&["attach", &id]).status.success());
@@ -7956,6 +8660,11 @@ fn a_goal_rejects_unfinished_and_requeued_slurm_children() {
     assert_eq!(next["goal"]["items"][0]["verified"], false);
     assert_eq!(run(&rig, &id)["status"], "running");
     assert_eq!(rig.read("far/slurm/calls").matches("sbatch").count(), 1);
+    let mut own = rig.command();
+    own.args(["on", "lab", "--submit", "--", "--time=1:00:00", "own.sh"]);
+    own.env("PI_SESSION_ID", "proof")
+        .env("PI_SESSION_FILE", "x");
+    assert!(told(&crate::remote::id(&own.output().unwrap())));
 }
 
 #[test]
@@ -8045,6 +8754,16 @@ fn remote_request_keys_survive_restart_and_reject_changes_or_missing_evidence() 
     let second = again("retry_key.02", command);
     assert_ne!(run_id, id(&second));
     assert_eq!(rig.read("far/starts"), "one\none\n");
+    // One that never began is told as that, not as one that is gone.
+    rig.put("far.fail", AWAY);
+    assert!(!again("retry_key.03", command).status.success());
+    let never = again("retry_key.03", command);
+    let text = err(&never);
+    assert!(
+        !never.status.success() && text.contains(" on lab never started: ssh: connect"),
+        "{text}"
+    );
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
 
     // An identical command without a key is new work every time. Use the
     // full random suffix, not a short counter that repeats under concurrency.
@@ -8061,7 +8780,8 @@ fn remote_request_keys_survive_restart_and_reject_changes_or_missing_evidence() 
 
 #[test]
 fn remote_request_keys_reconcile_a_lost_submission_once_and_still_check_the_hold() {
-    let rig = rig();
+    let mut rig = rig();
+    in_session(&mut rig, "s1");
     cluster(&rig);
     let words = [
         "on",
@@ -8106,15 +8826,45 @@ fn remote_request_keys_reconcile_a_lost_submission_once_and_still_check_the_hold
     over[4] = "test02";
     over[7] = "--time=5:00:00";
     rig.put("far/slurm/fail.squeue", "no answer\n");
-    assert!(!rig.cli(&over).status.success());
+    let told = |id: &str| {
+        let mark = format!(".local/state/oms/remote/{id}.tell");
+        rig.home.join(mark).exists()
+    };
+    let held = id(&rig.cli(&over));
+    assert!(told(&held));
     fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
     let denied = rig.cli(&over);
+    // That says that it never began, so it is no news.
+    assert!(!told(&held));
     assert!(!denied.status.success(), "{denied:?}");
     assert!(err(&denied).contains("max_hours"), "{denied:?}");
-    assert!(!rig.cli(&over).status.success());
+    let never = |words: &[&str], why: &str| {
+        let replay = rig.cli(words);
+        assert!(
+            !replay.status.success()
+                && out(&replay).contains(" on lab never started: ")
+                && out(&replay).contains(why),
+            "{replay:?}"
+        );
+    };
+    never(&over, "job 102 was cancelled before it started: ");
     assert_eq!(calls().matches("sbatch").count(), 2);
     assert_eq!(calls().matches("scancel 102").count(), 1);
     assert!(!calls().contains("release 102"));
+    // Nor is there a number to tell of what Slurm refused.
+    let mut wrong = words;
+    (wrong[4], wrong[6]) = ("test03", "--broken");
+    assert!(!rig.cli(&wrong).status.success());
+    never(&wrong, "sbatch: error: no such partition");
+    // Nor is it news after an attach that found it over the limits.
+    over[4] = "test04";
+    rig.put("far/slurm/fail.squeue", "no answer\n");
+    let held = id(&rig.cli(&over));
+    assert!(told(&held));
+    fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    let denied = rig.cli(&["attach", &held]);
+    assert!(err(&denied).contains("max_hours"), "{denied:?}");
+    assert!(!told(&held));
 }
 
 #[test]

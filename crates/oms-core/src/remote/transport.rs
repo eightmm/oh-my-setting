@@ -140,6 +140,7 @@ impl<'a> Link<'a> {
             name,
             machine,
             collection: None,
+            by: super::By::User,
         }
     }
 
@@ -223,7 +224,7 @@ impl<'a> Link<'a> {
         // What another device says would be taken for this machine's.
         machines::same_device(self.store, self.name, self.machine).await?;
         self.check_collection()?;
-        let mark = format!("oms-v2-{:016x}", fresh());
+        let mark = format!("oms-{:016x}", fresh());
         let root = sh(&self.machine.root);
         let setup = sh(self.machine.setup.as_deref().unwrap_or_default());
         let mut text = format!("MARK={mark}\nROOT={root}\nSETUP={setup}\n");

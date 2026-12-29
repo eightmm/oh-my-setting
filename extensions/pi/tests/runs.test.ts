@@ -785,8 +785,8 @@ function tui(r: Rig) {
 }
 
 run("a [hud] table in the settings reaches Pi as written", async (r) => {
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), '[hud]\nmode = "minimal"\nheight = 12\nmouse = false\n');
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), '[hud]\nmode = "minimal"\nheight = 12\nmouse = false\n');
 	const core = new Core({ onNotice() {}, onRecovered() {}, onLost() {}, onSkew() {}, command: binary });
 	assert.deepEqual(await core.hud(), { mode: "minimal", height: 12, mouse: false });
 	await core.close();

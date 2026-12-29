@@ -10,7 +10,6 @@ What OMS protects, and what it does not:
 - Read-only runs use the provider's own sandbox or tool limits. They can still
   **read** what your user can read, and what they read goes to that provider.
   Keep a provider away from a project with `deny_providers` in `.oms.toml`.
-  Denials in `.oms-v2.toml` also apply, even when both files exist.
 - Write runs are confined by the provider's sandbox to a disposable worktree.
   Review a patch before you apply it.
 - A worker's report may repeat text from files or the web. The main model gets it

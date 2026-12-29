@@ -7,7 +7,7 @@ import { Type } from "typebox";
 import { changes } from "./changes.ts";
 import { chat } from "./chat.ts";
 import { type Approval, Consent, denied, type SessionGuard } from "./consent.ts";
-import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
+import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, replaced } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Revision, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
@@ -20,7 +20,7 @@ import { handoff } from "./handoff.ts";
 import { meter } from "./usage.ts";
 import { memory } from "./memory.ts";
 import { type Deferred, deliveries, nextPrompt, ticket, waits } from "./notify.ts";
-import { schedules } from "./schedule.ts";
+import { schedules, TOGETHER_MS } from "./schedule.ts";
 import { bridge, later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
@@ -32,9 +32,6 @@ const requirementsSchema = Type.Optional(Type.Unsafe<RouteRequirements>({
 	type: "object",
 	description: `preference: ${ROUTE_PREFERENCES.join("|")}`,
 }));
-
-/** Runs that end within this time share a message, and so a model call. */
-const TOGETHER_MS = 400;
 
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
@@ -70,9 +67,9 @@ function heightIn(args: string): HudHeight | undefined {
 	return rows >= 2 && rows <= 60 ? rows : undefined;
 }
 
-const KEPT = Symbol.for("oms-v2.kept");
+const KEPT: unique symbol = lasting("kept") as never;
 /** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
-const CHOSEN = Symbol.for("oms-v2.chosen");
+const CHOSEN: unique symbol = lasting("chosen") as never;
 const shelf = globalThis as {
 	[KEPT]?: Kept;
 	[CHOSEN]?: { deferred?: Deferred[]; limited?: boolean; footer?: boolean; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
@@ -112,6 +109,8 @@ export default function oms(pi: ExtensionAPI): void {
 	const reports: ReturnType<typeof groupMessage>[] = [];
 	/** Whether a turn goes on. Not `isIdle`, which also says no while a compaction runs and no turn's end follows. */
 	let working = false;
+	/** When the user stopped the last turn, in seconds, until the next one. */
+	let halted = 0;
 	const owners = kept?.owners ?? new Map<string, string>();
 	const owner = (run: Run) => owners.get(run.id) ?? run.session;
 	const anchors = kept?.anchors ?? new Map<string, string>();
@@ -520,7 +519,10 @@ export default function oms(pi: ExtensionAPI): void {
 		const report = reports.shift();
 		if (report) pi.sendMessage(report, { deliverAs: "steer", triggerTurn: true });
 	});
-	pi.on("agent_start", () => void (working = true));
+	pi.on("agent_start", () => {
+		working = true;
+		halted = 0;
+	});
 
 	/** What no end of a step took: a turn that failed is followed by one that reads it, one the user stopped is not. */
 	function rest(stopped: boolean): void {
@@ -528,11 +530,12 @@ export default function oms(pi: ExtensionAPI): void {
 			if (stopped || goal.limited()) defer(context, report);
 			else pi.sendMessage(report, { deliverAs: "steer", triggerTurn: true });
 		}
-		if (ready.size && !soon) flush(false, stopped);
+		halted = stopped ? Date.now() / 1000 : 0;
+		if (ready.size && !soon) flush();
 	}
 
 	/** A session that is being left gets them without a turn. */
-	function flush(leaving = false, stopped = false): void {
+	function flush(leaving = false): void {
 		clearTimeout(soon);
 		soon = undefined;
 		const all = [...ready.values()].filter((run) => {
@@ -542,6 +545,8 @@ export default function oms(pi: ExtensionAPI): void {
 		});
 		ready.clear();
 		if (!all.length) return;
+		// Also of one that OMS heard of, or was still looking at, only after the turn it ended in.
+		const stopped = all.every((run) => (run.finished_at ?? Infinity) <= halted);
 		const result = message(all);
 		for (const run of all) forget(run.id);
 		if (!leaving && (stopped || goal.limited())) {
@@ -604,7 +609,7 @@ export default function oms(pi: ExtensionAPI): void {
 	function next(run: Run): Next[] {
 		if (isLive(run)) return [{ tool: "oms_agents", args: { action: "cancel", id: run.id }, why: "stop it" }];
 		const steps: Next[] = [];
-		if (undecided(run) && run.root && !run.of) steps.push({ tool: "oms_changes", args: { id: run.id }, why: "inspect its patch" });
+		if (undecided(run) && run.root) steps.push({ tool: "oms_changes", args: { id: run.id }, why: "inspect its patch" });
 		if (run.action !== "job" && !run.verdict) steps.push({ tool: "oms_agents", args: { action: "result", id: run.id }, why: "record your verdict" });
 		return steps;
 	}
@@ -996,6 +1001,7 @@ export default function oms(pi: ExtensionAPI): void {
 			owners.set(run, to);
 			incoming.push(run);
 		},
+		take: (runs, ctx) => void scheduling.take(runs, ctx),
 	});
 
 	const goal = goals(pi, {
@@ -1214,7 +1220,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const changesTool = changes(pi, core);
 	pi.registerTool({ ...teamTool, exposure: "deferred" });
 	const { tool: memoryTool } = memory(pi, core, sessionGuard, consent);
-	const scheduling = schedules(pi, core, () => stale, goal.limited, sessionGuard, consent);
+	const scheduling = schedules(pi, core, () => stale, goal.limited, () => passing.busy, sessionGuard, consent);
 
 	/** Whether the user has other computers; while that is unknown their tool stays findable. */
 	let machinesHere: boolean | undefined;

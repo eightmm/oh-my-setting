@@ -421,7 +421,7 @@ fn leak(text: &str) -> &'static str {
     Box::leak(text.to_string().into_boxed_str())
 }
 
-/// An `oms serve` (or legacy `oms-v2 serve`) of this user, which a Pi started.
+/// An `oms serve` of this user, which a Pi started.
 struct Serving {
     pid: u32,
     /// Device and inode of its binary, also when that was replaced since.
@@ -449,8 +449,7 @@ fn serving(home: &std::ffi::OsStr) -> Vec<Serving> {
         let cmdline = std::fs::read(dir.join("cmdline")).ok()?;
         let args: Vec<_> = cmdline.split(|b| *b == 0).collect();
         let binary = args.first().and_then(|a| a.rsplit(|b| *b == b'/').next());
-        if !matches!(binary, Some(b"oms") | Some(b"oms-v2")) || args.get(1) != Some(&&b"serve"[..])
-        {
+        if binary != Some(b"oms") || args.get(1) != Some(&&b"serve"[..]) {
             return None;
         }
         let env = std::fs::read(dir.join("environ")).unwrap_or_default();
@@ -492,7 +491,7 @@ async fn sessions(cores: &[Serving], limit: Duration) -> std::collections::HashM
         return Default::default();
     }
     let format = "#{pane_id} #{session_name}";
-    let args = ["-u", "-L", "oms-v2", "list-panes", "-a", "-F", format];
+    let args = ["-u", "-L", "oms", "list-panes", "-a", "-F", format];
     let ask = probe("tmux", &args, 2);
     let answer = tokio::time::timeout(limit, ask).await.ok().flatten();
     let list = answer.filter(|(code, ..)| *code == 0).unwrap_or_default().1;

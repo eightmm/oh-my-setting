@@ -56,8 +56,8 @@ export function place(width: number, height: number, asked = false, rows = 8, fi
 
 /**
  * tmux runs here: in a session that `oms` made, or in one of the user's own. Ours is the
- * socket `tmux -L oms-v2` reaches, as `is_ours` in `session.rs` says; a user's own server at
- * another path named `oms-v2` is theirs.
+ * socket `tmux -L oms` reaches, as `is_ours` in `session.rs` says; a user's own server at
+ * another path named `oms` is theirs.
  */
 export function inTmux(): "ours" | "theirs" | undefined {
 	if (!process.env.TMUX || !process.env.TMUX_PANE) return undefined;
@@ -69,7 +69,7 @@ export function inTmux(): "ours" | "theirs" | undefined {
 		}
 	};
 	const dir = join(process.env.TMUX_TMPDIR || "/tmp", `tmux-${process.getuid?.() ?? 0}`);
-	const ours = real(join(dir, "oms-v2"));
+	const ours = real(join(dir, "oms"));
 	return ours !== undefined && real(process.env.TMUX.split(",")[0] ?? "") === ours ? "ours" : "theirs";
 }
 

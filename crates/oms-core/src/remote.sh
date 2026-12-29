@@ -11,7 +11,7 @@ no() {
 	exit 0
 }
 place() { case $1 in "~" | "~/"*) printf '%s' "$HOME${1#\~}" ;; *) printf '%s' "$1" ;; esac }
-base=$(place "$ROOT")/.oms-v2
+base=$(place "$ROOT")/.oms
 home=$base/$PROJECT
 run=$home/runs/$ID
 me="${HOSTNAME:-$(hostname)} $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
@@ -404,17 +404,56 @@ refuse() {
 	say refused "$*"
 }
 
+# Slurm before 20.11 knows no `--me`, and ends no field with a byte of ours. There
+# functions stand for its programs: they give each field a width and cut the rows by it.
+oms_old() {
+	[[ $(squeue --version 2>/dev/null) =~ ([0-9]+)\.([0-9]+) ]] || return 0
+	export OMS_SLURM=$((10#${BASH_REMATCH[1]}${BASH_REMATCH[2]}))
+	((OMS_SLURM < 2011)) || return 0
+	squeue() { oms_cut squeue "$@"; }
+	sinfo() { oms_cut sinfo "$@"; }
+	export -f oms_cut squeue sinfo
+}
+oms_cut() {
+	local tool=$1 args=() wide= one
+	shift
+	for one; do
+		case $one in
+		--me) args+=(-u "$(id -un)") && continue ;;
+		*:0$'\037'*)
+			one=${one//:0$'\037'/:600} wide=1
+			((OMS_SLURM >= 2002)) || one=${one/HetJobID/PackJobID}
+			;;
+		esac
+		args+=("$one")
+	done
+	if [ -z "$wide" ]; then
+		command "$tool" "${args[@]}"
+		return
+	fi
+	command "$tool" "${args[@]}" | LC_ALL=C awk '{
+		row = ""
+		for (at = 1; at <= length($0); at += 600) {
+			one = substr($0, at, 600)
+			sub(/ +$/, "", one)
+			row = row one "\037"
+		}
+		print row
+	}'
+	return "${PIPESTATUS[0]}"
+}
 # One answer of Slurm: rows of fields that end with the byte 0x1f, or the words of
 # a program that failed. It is found as `sbatch` is, by the login files and `setup`.
 # What those print, and their settings that filter or reformat, stay out.
 quiet() {
 	local all code
 	# Every user can read a command line there, and only its owner the environment.
-	all=$(set -o pipefail; OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
+	all=$(set -o pipefail; OMS_RUN=$ID SETUP=$SETUP OMS_OLD=$(declare -f oms_old oms_cut) timeout 60 bash -lc 'eval "$SETUP"
 		unset SETUP SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
 		export SLURM_TIME_FORMAT=%s
 		printf "\036"
-		exec "$@"' oms "$@" 2>&1 | head -c 4194305)
+		case $1 in squeue | bash) eval "$OMS_OLD"; oms_old ;; esac
+		if declare -F "$1" >/dev/null; then "$@"; else unset OMS_OLD; exec "$@"; fi' oms "$@" 2>&1 | head -c 4194305)
 	code=$?
 	case $all in
 	*$'\036'*) printf '%s' "${all#*$'\036'}" ;;
@@ -435,7 +474,7 @@ fields() {
 # settings. A hanging `sinfo` must not take the rest along.
 nodes() {
 	local rows code
-	rows=$(quiet bash -c 'timeout -k 1 8 sinfo --noheader -N -O "$1" || exit
+	rows=$(quiet bash -c 'timeout -k 1 8 bash -c "sinfo --noheader -N -O \"\$1\"" oms "$1" || exit
 		printf "\035\n"
 		timeout -k 1 8 scontrol show partition -o 2>/dev/null
 		exit 0' oms "$(fields Partition Available StateLong CPUsState Memory AllocMem Gres GresUsed Time NodeHost)")
@@ -853,6 +892,16 @@ control)
 	# Only a job that OMS submitted, by the number Slurm gave for it.
 	found
 	[ "$(cat "$run/slurm" 2>/dev/null)" = "$JOB" ] || no "that is not the job of this run"
+	# The answer may be lost, and then the user hold the job, or Slurm after a restart: OMS
+	# cannot tell that hold from its own. So the try is on disk before Slurm is asked, and
+	# only the user makes another.
+	case $HOW in *release)
+		[ -z "$ALONE" ] || [ ! -e "$run/released" ] ||
+			no "a release was tried before, and since then you may have put it on hold, or Slurm after a restart"
+		{ : >"$run/released"; } 2>/dev/null || no "cannot write to $run"
+		keep
+		;;
+	esac
 	words=$(quiet $HOW "$JOB")
 	code=$?
 	# Without a last word: nobody knows whether Slurm did it.

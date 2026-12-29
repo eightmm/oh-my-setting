@@ -355,7 +355,8 @@ pub(super) fn prune(store: &Store) {
         let old = crate::store::age(&file).is_some_and(|age| age > day);
         let marks =
             name.ends_with(".gone") && crate::store::age(&file).is_some_and(|a| a > day * 7);
-        if marks || (old && (name.contains(".index") || name.ends_with(".tar"))) {
+        let part = [".index", ".tmp-"].iter().any(|p| name.contains(p)) || name.ends_with(".tar");
+        if marks || (old && part) {
             let _ = std::fs::remove_file(file.path());
         }
     }
@@ -394,6 +395,7 @@ fn discard(store: &Store, id: &str) -> Result<()> {
     // First the mark, so that a look under way does not write it again.
     std::fs::write(tombstone(store, id), "")?;
     recover::revoke(store, id);
+    recover::heard(store, id);
     let _turn = turn_of(store, id)?;
     // Drop the visible name in one step, before deleting any files.
     let (_stage, name) = staging(store)?;

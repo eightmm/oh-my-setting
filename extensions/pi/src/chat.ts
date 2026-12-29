@@ -7,7 +7,7 @@ import { chmodSync, createReadStream, mkdirSync, readFileSync, rmSync } from "no
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { type Core, stateRoot } from "./core.ts";
+import { type Core, lasting, stateRoot } from "./core.ts";
 import { inTmux } from "./pane.ts";
 
 const KIB = 1024;
@@ -109,7 +109,7 @@ interface Shelf {
 	turn: number;
 	sent: Sent[];
 }
-const CHAT = Symbol.for("oms-v2.chat");
+const CHAT: unique symbol = lasting("chat") as never;
 const shelf = globalThis as { [CHAT]?: Shelf };
 
 /** The first bytes of a text, or its last ones; never half a character. */

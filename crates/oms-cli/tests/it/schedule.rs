@@ -226,7 +226,7 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
     assert_eq!(armed.len(), 1, "{armed:?}");
     let listed: Value = serde_json::from_slice(&rig.cli(&["schedule"]).stdout).unwrap();
     let unit = listed["timer"]["unit"].as_str().unwrap();
-    assert!(unit.starts_with("oms-v2-schedule-"), "{listed}");
+    assert!(unit.starts_with("oms-schedule-"), "{listed}");
     for word in [
         "--user",
         &format!("--unit={unit}"),

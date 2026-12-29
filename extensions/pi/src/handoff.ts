@@ -5,10 +5,11 @@
 import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { SessionGuard } from "./consent.ts";
-import type { Core } from "./core.ts";
+import { type Core, lasting } from "./core.ts";
 import * as format from "./format.ts";
 import { allowed, describe, inspect } from "./main.ts";
 import type { MainPolicy, Run } from "./protocol.ts";
+import { abroad } from "./schedule.ts";
 import { repository, uncommitted } from "./status.ts";
 import type { meter } from "./usage.ts";
 
@@ -28,6 +29,8 @@ export interface HandoffHost {
 	background: Set<string>;
 	/** Makes the results of a run arrive in another session. */
 	give(run: string, session: string): void;
+	/** The same for the ends of runs on other computers. */
+	take(runs: string[], ctx: ExtensionContext): void;
 	/** Keeps news of the agents back until `release`, which may come twice. */
 	hold(): void;
 	release(): void;
@@ -39,12 +42,14 @@ interface Handed {
 	model: Pick<Model, "provider" | "id">;
 	thinking: ExtensionContext["thinkingLevel"];
 	runs: string[];
+	/** Runs on other computers whose end the old session was still to be told. */
+	abroad: string[];
 	/** The session it came from, and the goal that session had when the handoff began. */
 	from: { session: string; goal?: string };
 	expected?: string;
 	finish?: () => Promise<void>;
 }
-const HANDED = Symbol.for("oms-v2.handed");
+const HANDED: unique symbol = lasting("handed") as never;
 const shelf = globalThis as { [HANDED]?: Handed };
 
 const name = (m: Pick<Model, "provider" | "id">): string => `${m.provider}/${m.id}`;
@@ -247,15 +252,18 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 				const runs = host.onBranch(here).filter((r) => background.has(r.id));
 				// Only words of OMS and of the main model: a worker's text must not pass for the user's.
 				const rows = runs.map((r) => `- ${r.id} ${r.action} ${format.who(r)}${r.action === "job" ? "" : `: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`}`);
+				const away = abroad(here);
+				const more = away.length > 20 ? ` and ${away.length - 20} more` : "";
 				const message = [
 					brief,
 					"",
 					["Known to OMS at the handover:", ...known].join("\n"),
 					...(rows.length ? ["Still working; their results will arrive here as messages:", ...rows.map(format.clean)] : []),
+					...(away.length ? [`Runs on other computers: ${away.slice(0, 20).join(", ")}${more}. When one ends, a message says so here; \`oms attach ID\` shows its output.`] : []),
 					file ? `Earlier session, only if something is missing: ${file}` : "The earlier session was not saved.",
 				].join("\n");
 				const same = ctx.model && name(ctx.model) === name(model);
-				const handed: Handed = { usage: host.usage.handoff(), model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id), from: { session: here, goal } };
+				const handed: Handed = { usage: host.usage.handoff(), model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id), abroad: away, from: { session: here, goal } };
 				shelf[HANDED] = handed;
 				const { cancelled } = await ctx.newSession({
 					...(file ? { parentSession: file } : {}),
@@ -313,6 +321,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 				}
 				if (handed.usage) host.usage.inherit(handed.usage);
 				for (const run of handed.runs) host.give(run, here);
+				if (handed.abroad.length) host.take(handed.abroad, ctx);
 				landing = true;
 			};
 			handed.finish = async () => {

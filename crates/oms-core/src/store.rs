@@ -976,12 +976,15 @@ impl Store {
             let saved = fs::metadata(self.dir(&r.id).join("run.json"));
             std::cmp::Reverse(saved.and_then(|m| m.modified()).ok())
         });
-        let (jobs, agents): (Vec<_>, Vec<_>) = runs.iter().partition(|r| r.action == Action::Job);
-        for run in jobs
-            .into_iter()
-            .skip(keep)
-            .chain(agents.into_iter().skip(keep))
-        {
+        // A patch that waits for the user is counted by itself: later runs must not take it
+        // away unseen, and those that nobody ever decides on must not pile up.
+        let kind = |r: &RunRecord| match r.action {
+            Action::Job => 0,
+            _ if r.undecided() => 1,
+            _ => 2,
+        };
+        let old = (0..3).flat_map(|n| runs.iter().filter(move |r| kind(r) == n).skip(keep));
+        for run in old {
             // Retrying batches hold a shared lock until their last use of the patch.
             let Ok(dir) = fs::File::open(self.dir(&run.id)) else {
                 continue;
@@ -1320,7 +1323,7 @@ mod tests {
 
     #[test]
     fn a_legacy_group_survives_pruning_while_its_owner_is_running() {
-        let root = std::env::temp_dir().join(format!("oms-v2-legacy-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-legacy-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let id = store.new_group_id().unwrap();
         let file = store.group_dir(&id).join("group.json");
@@ -1358,7 +1361,7 @@ mod tests {
 
     #[test]
     fn of_all_watches_of_one_work_the_latest_stays_and_no_two_end_each_other() {
-        let root = std::env::temp_dir().join(format!("oms-v2-work-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-work-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let watch = || watch(&store, RunStatus::Running);
         let take = |work: &[&str], id: &str| store.take_over(work, None, id).unwrap().is_some();
@@ -1404,7 +1407,7 @@ mod tests {
 
     #[test]
     fn a_watch_ends_none_that_is_over_and_none_goes_unseen_that_may_be_at_work() {
-        let root = std::env::temp_dir().join(format!("oms-v2-ended-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-ended-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let running = || watch(&store, RunStatus::Running);
         let work = ["ci", "/p"];
@@ -1480,7 +1483,7 @@ mod tests {
 
     #[test]
     fn a_watch_that_is_over_gives_up_its_own_work_and_none_that_was_taken_since() {
-        let root = std::env::temp_dir().join(format!("oms-v2-release-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-release-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let (old, new) = (
             watch(&store, RunStatus::Running),
@@ -1560,7 +1563,7 @@ mod tests {
     #[test]
     fn an_offset_means_the_same_before_and_after_the_middle_is_dropped() {
         const LINE: u64 = 64;
-        let root = std::env::temp_dir().join(format!("oms-v2-store-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-store-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let id = store.new_id().unwrap();
         const JOB_HEAD: u64 = 3 * 1024 * 1024;
@@ -1604,7 +1607,7 @@ mod tests {
 
     #[test]
     fn a_full_event_log_keeps_room_for_status_and_says_where_it_cut() {
-        let root = std::env::temp_dir().join(format!("oms-v2-events-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-events-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let id = store.new_id().unwrap();
         let mut seq = 0;
@@ -1659,7 +1662,7 @@ mod tests {
     #[test]
     fn a_run_that_a_live_verify_checks_is_not_pruned() {
         use crate::types::{Action, Mode, RunRecord, RunStatus};
-        let root = std::env::temp_dir().join(format!("oms-v2-prune-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-prune-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let store = Store::open(&root).unwrap();
         let mut ra = RunRecord::new(
@@ -1806,6 +1809,35 @@ mod tests {
         for (id, kept) in [("lb", true), ("la", false), ("ld", false), ("le", true)] {
             assert_eq!(store.load(id).is_ok(), kept, "{id}");
         }
+
+        // A patch that nobody decided on outlasts later runs, up to the same count of its
+        // own. One that was decided on, and what a check left behind, do not.
+        store.prune(0);
+        let patch = |id: &str, change: fn(&mut RunRecord)| {
+            let mut run = rb.clone();
+            (run.id, run.patch) = (id.into(), Some("change.patch".into()));
+            change(&mut run);
+            store.make_dir(id).unwrap();
+            store.save(&run).unwrap();
+            let file = fs::File::open(store.dir(id).join("run.json")).unwrap();
+            let at = std::time::Duration::from_secs(1_700_000_000 + id.as_bytes()[1] as u64);
+            file.set_modified(std::time::UNIX_EPOCH + at).unwrap();
+        };
+        patch("pa", |_| ());
+        patch("pb", |r| r.status = RunStatus::TimedOut);
+        patch("pc", |_| ());
+        patch("pd", |r| r.applied_at = Some(1));
+        patch("pe", |r| r.verdict = Some(crate::types::Verdict::Rejected));
+        patch("pf", |r| r.of = Some("pc".into()));
+        for id in ["pg", "ph"] {
+            patch(id, |r| r.patch = None);
+        }
+        store.prune(2);
+        let left: Vec<_> = ["pa", "pb", "pc", "pd", "pe", "pf", "pg", "ph"]
+            .into_iter()
+            .filter(|id| store.load(id).is_ok())
+            .collect();
+        assert_eq!(left, ["pb", "pc", "pg", "ph"]);
         fs::remove_dir_all(root).unwrap();
     }
 }

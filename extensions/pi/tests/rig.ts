@@ -61,8 +61,30 @@ export function onCluster(r: Rig): void {
 	writeFileSync(join(r.home, ".config/oms/config.toml"), text);
 }
 
+/** Submits a job there as a command of that Pi session would; returns its run ID. */
+export function submit(r: Rig, session: string): string {
+	const args = ["on", "lab", "--submit", "--again", "--", "--time=1:00:00", "job.sh"];
+	const env = { ...process.env, PI_SESSION_ID: session, PI_SESSION_FILE: "x" };
+	return /`oms attach (m\w+)`/.exec(execFileSync(binary, args, { cwd: r.repo, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }))?.[1] ?? "";
+}
+/** Ends these jobs as Slurm does, and lets the timer's look see it. */
+export function finish(r: Rig, jobs: Record<string, string>, state = "COMPLETED"): void {
+	const status = (id: string) => JSON.parse(readFileSync(join(r.home, `.local/state/oms/runs/${id}/run.json`), "utf8")).status;
+	for (const job of Object.values(jobs)) {
+		const file = join(r.home, "far/slurm", job);
+		writeFileSync(file, readFileSync(file, "utf8").replace(/^.*/, state));
+	}
+	// A look in the second of the last one learns nothing new.
+	for (let n = 0; Object.keys(jobs).some((id) => status(id) === "running"); n++) {
+		if (n === 20) throw new Error("no look saw the end");
+		if (n) execFileSync("sleep", ["0.3"]);
+		rmSync(join(r.home, ".local/state/oms/cache"), { recursive: true, force: true });
+		execFileSync(binary, ["schedule", "tick"], { cwd: r.repo, stdio: "ignore" });
+	}
+}
+
 export function rig(options: { bin?: string } = {}): Rig {
-	const home = realpathSync(mkdtempSync(join(tmpdir(), "oms-v2-pi-")));
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "oms-pi-")));
 	const repo = join(home, "repo");
 	mkdirSync(join(home, "bin"));
 	mkdirSync(repo);

@@ -2856,9 +2856,7 @@ fn unsupported_choices_are_refused_before_any_call() {
 fn a_project_can_keep_a_provider_out_and_nothing_below_lets_it_in() {
     let rig = Rig::new();
     let file = rig.repo.join(".oms.toml");
-    fs::write(&file, "deny_providers = [\"codex\"]\n").unwrap();
-    // An empty or narrower new policy must not supersede a legacy denial.
-    rig.put("repo/.oms-v2.toml", "deny_providers = [\"agy\"]\n");
+    fs::write(&file, "deny_providers = [\"codex\", \"agy\"]\n").unwrap();
     fs::create_dir(rig.repo.join("sub")).unwrap();
     let nested = rig.repo.join("sub/.oms.toml");
     fs::write(&nested, "deny_providers = []\n").unwrap();
@@ -3125,7 +3123,7 @@ fn two_subscriptions_of_one_provider_work_side_by_side() {
     assert_eq!(rig.read("calls"), before);
 
     // What denies a provider denies each account of it.
-    rig.put("repo/.oms-v2.toml", "deny_providers = [\"codex\"]");
+    rig.put("repo/.oms.toml", "deny_providers = [\"codex\"]");
     let error = c
         .try_run("x", json!({"provider": "codex-work"}))
         .unwrap_err();
@@ -3744,27 +3742,15 @@ fn a_broken_config_is_an_error_everywhere() {
 }
 
 #[test]
-fn a_fresh_install_and_an_upgrade_each_use_just_one_store() {
-    for (namespace, unused) in [("oms", "oms-v2"), ("oms-v2", "oms")] {
-        let rig = Rig::new();
-        rig.put(".oms/state.json", "v1");
-        rig.put(".config/oms/other", "mine");
-        if namespace == "oms-v2" {
-            rig.put(".local/state/oms-v2/x", "keep");
-            rig.put(".config/oms-v2/config.toml", "order = [\"claude\"]\n");
-        }
-        let result = rig.json(&["run", "x"]);
-        if namespace == "oms-v2" {
-            assert_eq!(result["run"]["provider"], "claude");
-            assert_eq!(rig.read(".local/state/oms-v2/x"), "keep");
-        }
-        let state = rig.home.join(".local/state");
-        assert!(state.join(namespace).join("runs").is_dir());
-        assert!(!state.join(unused).exists());
-        assert_eq!(rig.read(".oms/state.json"), "v1");
-        assert_eq!(rig.read(".config/oms/other"), "mine");
-        assert_eq!(rig.git(&["status", "--porcelain"]), "");
-    }
+fn an_install_uses_one_store_and_leaves_what_is_not_its_own() {
+    let rig = Rig::new();
+    rig.put(".oms/state.json", "other");
+    rig.put(".config/oms/other", "mine");
+    rig.json(&["run", "x"]);
+    assert!(rig.home.join(".local/state/oms/runs").is_dir());
+    assert_eq!(rig.read(".oms/state.json"), "other");
+    assert_eq!(rig.read(".config/oms/other"), "mine");
+    assert_eq!(rig.git(&["status", "--porcelain"]), "");
 }
 
 /// Starts of provider CLIs so far; no run was made, so every line is a probe.
@@ -3817,7 +3803,7 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
     let shells: [&[(&str, &str)]; 3] = [
         &[("SHLVL", "1"), ("LANG", "C.UTF-8")],
         &[
-            ("TMUX", "/tmp/tmux-1/oms-v2,7,0"),
+            ("TMUX", "/tmp/tmux-1/oms,7,0"),
             ("TMUX_PANE", "%3"),
             ("SHLVL", "3"),
             ("_", "/usr/bin/oms"),

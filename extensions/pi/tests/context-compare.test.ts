@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import type { Report } from "./context-compare.ts";
 
-const dir = mkdtempSync(join(tmpdir(), "oms-v2-context-"));
+const dir = mkdtempSync(join(tmpdir(), "oms-context-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
 const cost = (standalone: number, overhead: number) => ({

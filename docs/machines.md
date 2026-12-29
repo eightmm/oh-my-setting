@@ -13,7 +13,7 @@ In `~/.config/oms/config.toml`, any number of them:
 host = "lab"                      # what you would give to ssh; the name above when left out
 role = "slurm-login"              # workstation, development, slurm-login or compute
 scheduler = "slurm"
-root = "~"                        # OMS keeps its copies in ROOT/.oms-v2
+root = "~"                        # OMS keeps its copies in ROOT/.oms
 data = "~/data"                   # becomes $OMS_DATA of every command
 scratch = "/scratch/me"           # becomes $OMS_SCRATCH
 setup = "module load cuda"        # runs before every command, also Slurm's
@@ -138,7 +138,7 @@ minute another call does not connect again, `--refresh` does, and `oms machines
 age, and load, free memory and free GPUs as they were `then`; the command then ends with
 exit code 1. `fresh` in the JSON says which part still counts: hardware for a day, programs
 for 6 hours, room for 5 minutes, the rest for a minute. `oms machines` alone never connects.
-Inspection does not create `ROOT/.oms-v2`. A `missing` root reports the nearest existing
+Inspection does not create `ROOT/.oms`. A `missing` root reports the nearest existing
 parent's space when measurable; `uncreatable` means a file, link or permission blocks creation.
 A writable parent is not a guarantee of quota or future access.
 
@@ -180,8 +180,7 @@ ambiguous changes. It does not contact the machine or certify its current files.
 `oms --json machines` has them as `ended`, beside registrations and `running`; `oms --json machines lab`
 returns `facts` with one field for each thing above, and `description` with the lines of the text.
 
-A project keeps its code off some or all of them in `.oms.toml`. Denials in
-`.oms-v2.toml` also count:
+A project keeps its code off some or all of them in `.oms.toml`:
 `deny_machines = ["lab"]` or `["*"]`.
 
 ## Running something there
@@ -218,7 +217,7 @@ older jobs or on trouble, it waits a minute between looks. `--every SECONDS`
 sets a fixed interval (1–3600) instead. Sessions share a machine's reading.
 
 A successful submission is **not** a successful calculation. Run `oms attach ID`
-to wait for the outcome before `oms --json attach ID --get PATH`. Fetching
+to wait for the outcome, or let your Pi session be [told of it](#when-nobody-looks), before `oms --json attach ID --get PATH`. Fetching
 while the job can still write yields provisional files or no match yet.
 
 The key identifies one execution across projects in this OMS state directory.
@@ -324,7 +323,7 @@ fetch it again, or explicitly give up recovery with `oms attach ID --forget`.
 
 What you delete after the output was read does not come back by itself; `attach ID --get PATTERN` fetches it.
 
-Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
+Each run gets a copy of the code (`ROOT/.oms/NAME-…/trees`) for itself: one that a run has
 not finished with, whose output was not read here yet, whose named results are not
 all here, or that holds a changed file or a new one Git does not ignore, is never given to another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
 `target/` or `__pycache__`, so builds go on where they stopped; the code is sent only once, and
@@ -389,14 +388,23 @@ On Linux with a systemd user manager, `oms on`, `oms attach` and an open Pi star
 as long as something that you started or attached still runs elsewhere or has results to bring.
 It is the one that [schedules](architecture.md#schedules) use. It asks each machine for all of
 its runs at once, every two minutes, and then fetches their results one after the other.
-It only looks and fetches: it starts, releases, cancels and ends nothing, and asks no model. A
-job that stayed on hold waits for an open Pi or `oms attach ID`. While a client follows a
-command, the timer leaves it to that client. When nothing is left the timer stops by itself.
+It looks and fetches, and lets go of a [job that OMS left on hold](#slurm): it starts, cancels and
+ends nothing, and asks no model. While a client follows a command, the timer leaves it to that client. When nothing is left the timer stops by itself.
 
 ```bash
 oms schedule                              # `remote`: each run, when it is asked for next, or why not; `timer`: its unit
-systemctl --user list-timers 'oms-v2-*'   # the same from systemd
+systemctl --user list-timers 'oms-schedule-*'   # the same from systemd
 ```
+
+**A Pi session is told when a run that it started ends**, once and without asking a model to look: within
+about three minutes of the end, and with the named results if they came within ten more. That message starts a turn,
+also when the job was lost or somebody else cancelled it. It starts none when you stopped the run through OMS, on a login
+that is not a verified subscription, right after a turn that you stopped, or for what was seen to end before the session was opened: then you see the message, and the
+model reads it with your next one. If Pi is closed, the session is told when you open it again. An `oms on` or `oms attach` of that session
+that shows the end itself takes the place of the message; one that was killed, or failed before the end, does not. A handoff
+passes this on to the new session; `/new` and `/fork` do not. Nobody is told of a run from a terminal or from a Pi session that is not saved,
+nor of the check of a goal, which the goal reads itself, and not of a run that nobody asks for any more, as below.
+Without the timer it is an open Pi's own look at its project that sees the end.
 
 To end it:
 
@@ -475,7 +483,8 @@ What to know about it:
 
 ## Slurm
 
-OMS was tried with Slurm 21.08, 23.11 and 24.11; before 20.02 `squeue` lacks a field it needs.
+OMS was tried with Slurm 19.05, 21.08, 23.11, 24.11 and 25.11. What a Slurm before 20.11 does not know, `--me` and separators of
+fields, OMS words another way for it; versions between 20.02 and 20.11 were not tried.
 
 A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its options
 (`#SBATCH` lines too), compares it with `[machines.NAME.submit]`, and then releases it. One
@@ -483,7 +492,24 @@ over a limit is cancelled before it starts, with the reason. That, and a job tha
 `--clusters` sent to another cluster, is all OMS cancels without being asked; a job that
 somebody has released meanwhile is left alone. If nobody can check it, a job stays on hold
 and `attach`, or the next look at that project's jobs, checks again, unless the machine may not be
-used any more. The same command on the same code is not submitted twice while
+used any more.
+
+With no Pi open the [timer](#when-nobody-looks) checks such a job, as after OMS or this computer
+stopped between `sbatch` and the release. It uses the same checks, and the `.oms.toml` of the directory
+where you submitted it. It never cancels: what is over a limit stays on hold. `oms schedule` says why
+one stays. What can pass, such as other jobs that fill the limits or a directory that is not there, is
+tried again with each look, for seven days after the submission. All else waits for `oms attach ID`,
+which checks it again and releases or cancels it: a time limit that is too long, a hold by an operator,
+a job that cannot be confirmed, a refusal by Slurm, and one that you
+submitted from outside a repository, or before OMS kept the directory.
+
+Without you asking, OMS tries to release a job only once. If the answer was lost and the job is on hold
+afterwards, you may have done that, or Slurm did as it came back from a power loss; then only `attach`
+releases it. If OMS knew that it had released the job, `attach` only shows the hold and names the
+`scontrol release` for it. A `scontrol hold` of a job that OMS still holds itself changes nothing in Slurm, and OMS
+cannot see it: use `oms attach ID --stop` for one that is not to run.
+
+The same command on the same code is not submitted twice while
 the first one waits or runs, unless you add `--again`; nor while `sbatch` gave no answer and
 nobody can tell whether Slurm has the job. That takes three looks at a queue without it, the first
 no sooner than five minutes after the submission.
@@ -538,7 +564,10 @@ OMS looks at its jobs with one connection and one `squeue` per cluster, at most 
 while any of them lives, once for all sessions, and not at all otherwise. A submission that got no answer
 takes a connection of its own to settle. A job `squeue`
 has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
-failed, and while the accounting is out of reach it stays open. Of a failed job `attach` shows the end of its
+failed, and while the accounting is out of reach it stays open. One that only the accounting still
+shows as waiting or running, as after the loss of its node, does neither: after three such looks in a row
+it ends as `lost`, and a result that comes later still counts. Until then a new job stays on hold beside
+it, and `attach` or the timer looks again and releases that one. Of a failed job `attach` shows the end of its
 log and of its error file, when `--error` gave it one. For an array, OMS
 remembers observed task indices across restarts, even when the display retains only
 20 rows. A new or duplicate task cannot stand in for a missing one. Even a failed

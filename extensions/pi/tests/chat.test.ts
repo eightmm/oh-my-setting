@@ -100,7 +100,7 @@ async function open(work: (r: {
 		for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
 		Object.assign(process.env, env);
 		// The next one is another process.
-		delete (globalThis as Any)[Symbol.for("oms-v2.chat")];
+		delete (globalThis as Any)[Symbol.for("oms.chat")];
 		rmSync(home, { recursive: true, force: true });
 	}
 }
@@ -152,10 +152,10 @@ test("the pane is told only for a terminal of OMS's own server", async () => {
 	const inside = (server: string) => (path: string) => {
 		const dir = join(path, "../..", `tmux-${process.getuid?.() ?? 0}`);
 		mkdirSync(dir, { recursive: true });
-		for (const name of ["oms-v2", "default"]) writeFileSync(join(dir, name), "");
+		for (const name of ["oms", "default"]) writeFileSync(join(dir, name), "");
 		Object.assign(process.env, { TMUX_TMPDIR: join(dir, ".."), TMUX: `${join(dir, server)},1,0`, TMUX_PANE: "%5" });
 	};
-	await open(async ({ path }) => assert.equal((await look(path)).pane, samples.greeting.working.pane), undefined, inside("oms-v2"));
+	await open(async ({ path }) => assert.equal((await look(path)).pane, samples.greeting.working.pane), undefined, inside("oms"));
 	await open(async ({ path }) => assert.equal((await look(path)).pane, null), undefined, inside("default"));
 });
 
