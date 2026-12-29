@@ -48,6 +48,7 @@ function route() {
     login(decodeURIComponent(code[1]));
     return;
   }
+  document.querySelector("#switcher:popover-open")?.hidePopover();
   const next = parts();
   const same = here && next[0] === "run" && here[0] === "run" && next[1] === here[1];
   const from = here && `#/${here.map(encodeURIComponent).join("/")}`;
@@ -155,17 +156,23 @@ function setTheme(name) {
 /// The project that the page is about, also where it shows a conversation of it.
 const inside = () => (["project", "change"].includes(here[0]) ? here[1] : view.project?.());
 
+const compact = matchMedia("(max-width: 1000px)");
+compact.addEventListener("change", () => draw());
 function frame() {
   const over = use("/overview").data;
+  const projects = sidebar(over?.projects, inside(), here[0] === "session", here[0] === "session" ? here[1] : null);
+  projects.id = "switcher";
+  if (compact.matches) projects.setAttribute("popover", "auto");
   const on = `#/${here.slice(0, 1).join("")}`;
   return [
     h("div.side", null,
-      h("div.head", null, h("a.brand", { href: "#/" }, "OMS"),
+      h("div.head", null, h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": "Projects and sessions" }, icon("sessions")),
+        h("a.brand", { href: "#/" }, "OMS"),
         h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, "asked for once a minute"))),
       h("nav.links", { "aria-label": "Main" }, LINKS.map(([href, text]) =>
         h("a", { href, "aria-current": href === on || href === `${on}s` ? "page" : null }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
           text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null))),
-      sidebar(over?.projects, inside(), here[0] === "session"),
+      projects,
       h("details.menu", null, h("summary", { "aria-label": "Settings" }, icon("more"), h("span", null, "Settings")),
         h("div.tail", null,
           h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
@@ -315,7 +322,7 @@ addEventListener("keydown", (e) => {
     if (field) {
       if (field.type === "search" && field.value) { field.value = ""; field.oninput({ target: field }); }
       field.blur();
-    } else if (view.up) location.hash = view.up();
+    } else if (!view.dismiss?.() && view.up) location.hash = view.up();
     return;
   }
   if (field) return;

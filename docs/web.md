@@ -112,13 +112,13 @@ A patch goes only where OMS knows the repository that it was made in: not into a
 same path, also after you moved the original. A project that is new to OMS takes a few
 seconds until then, and a new name or place a minute or two.
 
-**Voice input** in a writable Pi conversation is optional. Open the microphone panel, choose
-Korean or English and press **Start**. Your browser may send audio to its speech recognition
-service. Do not start if that is unsuitable for the conversation. OMS does not capture or store
-audio. Press **Stop** to finish (automatic after one minute), review the draft, then press
-**Send** yourself. **Cancel**, hiding the tab or leaving the conversation discards unfinished
-dictation. The text you keep stays in this tab like any typed draft. This needs a secure page
-(HTTPS or localhost). If the browser does not support it, try your keyboard's dictation instead.
+**Voice input** in a writable Pi conversation is optional. Choose Korean (the default) or English
+below the box, then tap the microphone: it listens at once. Your browser may send audio to its
+speech recognition service; do not tap if that is unsuitable for the conversation. OMS does not
+capture or store audio. Tap the microphone again to finish (automatic after one minute), review
+the draft, then press **Send** yourself. **Cancel**, hiding the tab or leaving the conversation discards
+unfinished dictation. The text you keep stays in this tab like any typed draft. This needs a secure
+page (HTTPS or localhost). If the browser does not support it, try your keyboard's dictation instead.
 
 A message can bring up to 6 pictures: paste them into the box, or choose or take them with "+". The
 browser draws each anew, at most 2,000 pixels a side, so the place where a phone took it does not go
@@ -196,8 +196,14 @@ opens the login page to the internet.
 The overview shows each project that has a session of Pi open on this computer, a run at work or a
 decision for you, with the last thing that was said in it, its model and whether Pi works or asks; the
 others stand below it by name. Right below its first line it names
-the nodes of a cluster that are down and the partitions that are closed, as OMS last saw them. The list at the side, on every page of a wide screen, says of each project whether its Pi works, is
-idle or asks. A conversation can be opened and read: what was said, which tools ran and the
+the nodes of a cluster that are down and the partitions that are closed, as OMS last saw them.
+
+Switch conversations under their projects in the sidebar, or tap **Projects and sessions**
+at the top left on a phone. The current session is highlighted. Open a folded list for idle
+sessions or the project itself for all of them. If two Pi processes have the same conversation
+open, their process numbers distinguish them in the list, but neither link chooses a process.
+
+A conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
 newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
 shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
@@ -239,10 +245,17 @@ and links to pi-mobile for plain choices, yes or no, or a line of text. The pane
 
 ## Commands and the side panel
 
-Use **/help** in a conversation. `/terminal` and `/resources` open the panel beside the chat
+Use **/help** in a conversation. `/agents`, `/terminal` and `/resources` open the panel beside the chat
 (on a phone, over it). `/status`, `/projects`, `/usage`, `/machines` and `/jobs` open web views.
 Use Send or Ctrl+Enter. These exact commands stay in the browser. Other `/` and `!` lines are
 not sent to Pi or a shell. The chat draft and the terminal input are separate.
+
+**Agents** opens the subagents of this conversation in this project. A dot means at least
+one appeared in the latest activity snapshot; without a dot there may still be more. The
+panel shows 50 runs per page, grouped by team within the page. Select a run to see its
+report, progress or changes. **Earlier agents** goes back; **Latest agents** returns to the
+newest page. This works for read-only logins too. It lists OMS runs with a matching session
+ID, not commands, unlabelled runs or work started inside another app's own terminal.
 
 **Resources** shows the host load, available memory, swap and pressure. On Linux with an
 existing [project scope](usage.md#limit-compute-use) it also shows kernel counters and
@@ -258,8 +271,26 @@ oms web --control --terminal              # opt in at startup; do not use --open
 oms web link --control --terminal         # explicitly grant another login
 ```
 
-A normal control login cannot read or type into the panel. The extra grant expires in eight
-hours or at logout or server restart. This does not shorten the underlying control login.
+In this mode a normal control login cannot read or type into the panel. The extra grant
+expires in eight hours or at logout or server restart. This does not shorten the control login.
+
+For a personal, untagged Tailscale computer there is a **different** opt-in:
+
+```sh
+oms web --tailscale --control --owner-terminal
+oms web link --control        # only when you need a new control login
+```
+
+Use the HTTPS address through Tailscale Serve. A control login you already have there works
+on reload, including after a clean restart with the same option. There is no separate shell
+code or eight-hour timer. Logout, revocation or expiry of the web login ends access. On
+startup OMS checks the owner with the local Tailscale daemon. Each request must carry that
+exact login from Serve. Restart after changing the server's Tailscale account. No shell for
+read-only logins, other accounts, missing identity, or the local port, even with a control
+cookie. Do not put another proxy in front of this mode. Never share the login: **a lost or
+compromised device signed into both accounts can run commands as you**. To turn this off,
+restart without `--owner-terminal`.
+
 Choose Shell, Claude, Codex or AGY and confirm. The CLI shortcuts require a subscription
 reading from `oms status` within five minutes, project permission and overage off. The check
 is at launch, not continuous billing supervision. CLI settings can change during a session.

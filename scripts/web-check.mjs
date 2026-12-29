@@ -444,9 +444,9 @@ esac
     // Beside every page: what each Pi does, as the way to it.
     const side = async (id) => t.text(`.projs [data-key="${id}"]`);
     await t.until("the list at the side says that a Pi asks", async () => /asks you/.test(await side(asks.row.project_id)));
-    ok("and that another one is idle, with a run at work", /idle\s+1 run/.test(await side(project)), await side(project));
+    ok("and that another one is idle, with a run at work", /1 run/.test(await side(project)) && (await t.page.locator(`.projs [data-key="${project}"] .proj-session[data-state="idle"]`).count()) === 1, await side(project));
     if (await t.page.locator(".projs").isVisible()) {
-      await t.page.click(`.projs [data-key="${asks.row.project_id}"] p > a`);
+      await t.page.click(`.projs [data-key="${asks.row.project_id}"] a.proj-session[data-state="asking"]`);
       await t.until("a press of it opens the conversation", async () => /#\/session\/s-asks$/.test(t.page.url()));
       await t.until("its project is marked there", async () => (await t.page.locator('.projs .here [aria-current="true"]').count()) === 1);
       await t.go("#/projects");
@@ -531,11 +531,55 @@ esac
   },
 
   /// The conversation: how it grows, who reads above, what is typed.
+  async agents(browser) {
+    const { home, one, ids } = seeded();
+    const group = "gtest";
+    home.copy(ids.failed, "rfailed", { session: "s-open", task: "Check imports", group });
+    home.copy(ids.unchecked, "rverify", { session: "s-open", task: "Check build", group });
+    home.copy(ids.asked, "rhidden", { session: "s-other", task: "A different session" });
+    const code = await home.up();
+    const pis = [];
+    const f = await front(home, pis);
+    const t = await Tab.open(browser, f.base, code);
+    const project = (await t.api("/projects")).projects.find((p) => p.root === one).id;
+    const { pi } = talks(home, one, project);
+    pis.push(pi, new Pi({ ...pi.row, id: "s-next", name: "Plan the release", pid: 4243 }));
+    pis.forEach(f.join);
+    const { page } = t;
+    const reads = [];
+    page.on("request", (req) => { if (req.url().includes("/runs?session=")) reads.push(req.url()); });
+    await t.go("#/session/s-open");
+    await t.says("Which file is it?");
+    await page.locator(".agents .signal").waitFor();
+    const draft = page.locator(".write textarea");
+    await draft.fill("Do not send");
+    ok("no agent history read before opening", !reads.length);
+    await page.locator(".top .agents").click();
+    await t.until("only this session's three subagents", async () => (await page.locator(".worker").count()) === 3);
+    const panel = await t.text(".console");
+    ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
+    await t.look("agents");
+    await page.keyboard.press("Escape");
+    await t.until("Escape returns to Agents", async () => !await page.locator(".console").count() && await page.locator(".top .agents").evaluate((e) => document.activeElement === e));
+    ok("the draft survived the panel", await draft.inputValue() === "Do not send" && !pi.got.length);
+    await page.setViewportSize({ width: 360, height: 720 });
+    await page.locator(".switcher").click();
+    await page.locator('.projs a[href="#/session/s-next"]').click();
+    await t.until("phone switches sessions without sending the draft", async () => page.url().endsWith("/s-next") && (await t.text(".talk h1")) === "Plan the release" && await draft.inputValue() === "" && !pi.got.length);
+    await page.locator(".switcher").click();
+    await page.locator('.projs a[href="#/session/s-open"]').click();
+    await t.until("the draft belongs to its own conversation", async () => await draft.inputValue() === "Do not send");
+    await page.locator(".top .agents").click();
+    await page.locator('.worker[data-key="rfailed"]').click();
+    await t.until("a worker opens its run", async () => page.url().includes("#/run/rfailed"));
+    return [home, f];
+  },
+
   async chat(browser) {
     const { home, f, t, pi } = await talking(browser);
     await t.look("session");
     // Its head is one line; the rest is a press away.
-    ok("the head says its name and no more", (await t.text(".talk > .top")).replace(/\s+/g, " ").trim().endsWith("fix the greeting"), await t.text(".talk > .top"));
+    ok("the session title stays concise beside Agents", (await t.text(".talk > .top h1")).trim() === "fix the greeting" && (await t.text(".top .agents")).trim() === "Agents", await t.text(".talk > .top"));
     await t.page.click(".talk .down");
     ok("and in which terminal it is, once pressed", /Model[^]*In a terminal/.test(await t.page.locator("#about:popover-open").innerText()));
     await t.page.keyboard.press("Escape");
@@ -1145,7 +1189,9 @@ esac
     // While Pi writes, what is drawn stays the same nodes, where the reader scrolled them to.
     await page.setViewportSize({ width: 360, height: 800 });
     const live = `One $a_1$ and\n\n$$${wide}$$\n\n`;
-    pi.live = { text: `${live}then $b`, cut: 0 };
+    // The socket withholds an unfinished ASCII word (it could be part of a key).
+    // Finish the word, not the formula, so both transports deliver the same test.
+    pi.live = { text: `${live}then $b `, cut: 0 };
     pi.put({ state: "working", turn: 5 });
     await t.until("the closed ones are drawn, the open one is text", async () => (await count(".now .katex")) === 2 && /then \$b$/.test((await t.text(".now")).trim()));
     const box = await page.locator(".now .display").elementHandle();
