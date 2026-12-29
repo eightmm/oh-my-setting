@@ -2,7 +2,7 @@
 import { age, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { experiments } from "./bench.js";
-import { checkout, goals } from "./project.js";
+import { changes, checkout, goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
 import { choice, decides, empty, facts, flags, jobTable, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
 
@@ -231,6 +231,7 @@ export function project(id, draw) {
           goals(id, p.root),
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
           bench.render(),
+          changes(id, p.root),
           section("Runs", null, list.render()),
         ];
       })];

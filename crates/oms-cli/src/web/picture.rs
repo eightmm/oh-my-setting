@@ -159,7 +159,7 @@ mod tests {
             assert_eq!(of(&jpeg[..cut], 100), Some(Kind::TooLarge));
         }
         assert_eq!(
-            of(b"\xff\xd8\xff\xe1\0\0123456789", 100),
+            of(b"\xff\xd8\xff\xe1\0\0abcdefghij", 100),
             Some(Kind::TooLarge)
         );
         for other in [

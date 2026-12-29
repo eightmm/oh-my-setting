@@ -68,15 +68,15 @@ Such a login can
 - look at another machine now, as `oms machines NAME` does: one connection with your SSH that
   reads what the machine has and starts nothing. What it said within the last minute is not asked
   for again. One that is switched off, or whose `until` is over, is refused, as is a second look
-  while one runs. After 120 seconds the page stops waiting.
+  while one runs. After 120 seconds it is given up.
 
 A patch goes only where OMS knows the repository that it was made in: not into a clone at the
 same path, also after you moved the original. A project that is new to OMS takes a minute or two
 until then.
 
 The page asks before each of these, once, and sends it once. The buttons are on the page of the
-run, or of the machine, those for a patch above the patch itself. Before the question for a patch it looks at what
-would change, and says what speaks against it, such as a check that failed. If no answer comes it
+run, or of the machine, those for a patch above the patch itself. Before the question for a patch
+it looks at what would change, and says what speaks against it, such as a check that failed. If no answer comes it
 says so and does not try again: the action may have been carried out.
 
 It starts, retries and instructs nothing: that is done in Pi. An action goes on to its end when
@@ -139,6 +139,13 @@ The page of a project shows the goals set in it that OMS still has, the last 20:
 reached, how many turns it took, what the last check said, and why one is paused. A criterion is
 "verified" only where a run has shown it; what the model only says is marked as such. That is as OMS
 last checked: the page checks nothing anew. To set, resume or end a goal, use Pi.
+
+## Changes
+
+"Changes" are those that turns of Pi and patches made in the files of the project and of its linked
+worktrees, the last 50. One can be opened and read like a patch, with keys that OMS recognizes
+left out. Reading writes nothing: what is kept beyond its time ends when Pi next lists it.
+Git keeps the text of a change for about two weeks. To take one back, ask Pi.
 
 ## Experiments
 
@@ -213,6 +220,6 @@ of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
 the logins, the code, where the server runs, and the log of actions. Besides these it writes by
 itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
-something new; an action also changes the run it is for, and one that applies a patch the files
+something new; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
 of its repository and the list of changes. To log out every browser, stop it and delete
 `web/sessions.json`.

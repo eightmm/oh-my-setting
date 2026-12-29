@@ -63,6 +63,7 @@ const until = async (what, done) => {
 const ui = new URL("../crates/oms-cli/src/web/ui/", import.meta.url);
 const { markdown } = await import(new URL("md.js", ui));
 const { Output } = await import(new URL("lines.js", ui));
+const { change } = await import(new URL("project.js", ui));
 const { inbox, project } = await import(new URL("views.js", ui));
 const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
@@ -133,7 +134,7 @@ test("output goes on after a request that failed", async () => {
 });
 
 /// The page of a project that has `runs`, the newest first.
-function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [], goals = []) {
+function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [], goals = [], changes = []) {
   answer = (path) => {
     if (path.endsWith("/benchmarks")) return { records, damaged_lines: 0, earlier: [] };
     if (path.includes("/compare?")) return records.verdict;
@@ -145,6 +146,7 @@ function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [],
     }
     if (path.startsWith("/runs/")) return { run: all.find((r) => `/runs/${r.id}` === path) };
     if (path === "/inbox") return inbox;
+    if (path.endsWith("/changes")) return { changes, total: changes.length };
     if (path.endsWith("/checkout")) return { checkout: { name: "repo", branch: "topic", commit: "1a2b3c4d", ahead: 2, behind: 0, changed: 3, staged: 1, untracked: 0, conflicts: 0, added: 5, deleted: 1 } };
     if (path.endsWith("/goals")) return { goals, total: goals.length };
     if (path === "/jobs") return { jobs: [] };
@@ -223,6 +225,28 @@ test("a project says when the inbox does not list all that waits there", async (
 test("the checkout of a project that is here is shown", async () => {
   const { draw } = listed([made(1)], undefined, 0, [], []);
   await until("the branch", () => /Checkouttopic at 1a2b3c4d, 2 ahead of and 0 behind its upstream as last fetched3 changed, 1 of them staged \(\+5 \u22121\)/.test(draw().textContent));
+});
+
+test("the changes of a project are listed, and one is read", async () => {
+  const row = (n, more) => ({ id: `k-c${n}`, at: n, label: `turn ${n}`, kind: "turn", of: null, files: ["a", "b", "c"], total: 5, left_out: [], kept_until: null, directory: "/linked", gone: false, ...more });
+  const all = [7, 6, 5, 4, 3, 2].map((n) => row(n));
+  all[0] = row(7, { kind: "apply", of: "r9", gone: true });
+  const { draw } = listed([made(1)], undefined, 0, [], [], all);
+  await until("the changes", () => /Changes/.test(draw().textContent));
+  assert.match(draw().textContent, /turn 7a patch put in of r9, .*5 files: a, b, c and 2 more, in \/linked\. Its text is gone/);
+  assert.match(draw().textContent, /1 beforeturn 2/);
+  const links = (node) => [...(node.href?.startsWith("#/change") ? [node.href] : []), ...node.childNodes.flatMap(links)];
+  assert.deepEqual(links(draw()), [6, 5, 4, 3, 2].map((n) => `#/change/p1/k-c${n}`));
+
+  answer = () => ({ change: row(6, { left_out: [".env"] }), files: [{ path: "a", added: 1, deleted: 0 }, { path: "b", added: 1, deleted: 0 }], more_files: 0, text: "diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\n", next: null, cut: 0, redacted: true, tree: "t" });
+  const view = change("p1", "k-c6", () => {});
+  const page = new Node();
+  const slot = new Node();
+  const show = () => { begin(); page.replaceChildren(...[view.render()].flat(9)); view.drawn({ querySelector: () => slot }); settle(); };
+  await until("the change", () => { show(); return slot.childNodes.length; });
+  assert.match(page.textContent, /turn 6.*To take it back, ask Pi\..*Not in it\.env.*Keys that OMS recognizes/);
+  assert.match(slot.textContent, /2 files.*\+x/s);
+  assert.equal(slot.find("pick").length, 0, "nothing is chosen here");
 });
 
 test("a goal tells what is verified from what is only said", async () => {

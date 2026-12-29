@@ -17,6 +17,7 @@ use oms_core::{
     cache::{self, Reading},
     config::Config,
     machines,
+    patches::Patch,
     projects::{self, registry},
     remote::{self, facts::Facts},
     rpc, scrub,
@@ -50,7 +51,7 @@ const REPORT: usize = 256 * 1024;
 /// Of a patch at once.
 const PATCH_PAGE: usize = 512 * 1024;
 /// And in all: every page is made from the whole of this.
-const PATCH_READ: u64 = 8 * 1024 * 1024;
+pub const PATCH_READ: u64 = 8 * 1024 * 1024;
 
 /// What is sent and not read.
 pub fn posts(path: &str) -> bool {
@@ -240,6 +241,10 @@ async fn read(
             runs(server, id, query).await
         }
         ["projects", id, "checkout"] => project::checkout(server, id, &query).await,
+        ["projects", id, "changes"] => project::changes(server, id, &query).await,
+        ["projects", id, "changes", change, "patch"] => {
+            project::change(server, id, change, &query).await
+        }
         ["projects", id, "goals"] => project::goals(server, id, &query).await,
         ["projects", id, "benchmarks"] => bench::list(server, id, &query).await,
         ["projects", id, "compare"] => bench::compare(server, id, &query).await,
@@ -291,14 +296,7 @@ async fn read(
                 }
                 let patch = server.manager.patch_up_to(id, PATCH_READ);
                 let patch = Handle::current().block_on(patch)?;
-                let mut said = diff_page(&patch.text, patch.cut, offset)?;
-                // Names what is shown here to whoever applies it.
-                said["tree"] = json!(patch.tree);
-                if offset == 0 {
-                    said["files"] = json!(patch.files);
-                    said["more_files"] = json!(patch.more);
-                }
-                Ok(said)
+                patch_page(patch, offset)
             })
             .await
         }
@@ -343,11 +341,11 @@ async fn read(
     }
 }
 
-/// A diff from `offset` on, as somebody looks at it: `cut` counts what comes after it, `beyond`
-/// with it, which is not read here. Every page is taken from the whole of what is read, so no
+/// A patch from `offset` on, as somebody looks at it: `cut` counts what comes after this page,
+/// with what is not read here at all. Every page is taken from the whole of what is read, so no
 /// key is hidden in one page and half of it shown in the next.
-fn diff_page(raw: &str, beyond: u64, offset: usize) -> Result<Value, Refusal> {
-    let (all, redacted) = shown(raw);
+pub fn patch_page(patch: Patch, offset: usize) -> Result<Value, Refusal> {
+    let (all, redacted) = shown(&patch.text);
     let begins = offset == 0 || all.as_bytes().get(offset - 1) == Some(&b'\n');
     let rest = all.get(offset..).filter(|_| begins);
     let rest = rest.ok_or_else(|| Refusal::bad("no page of it begins at this `offset`"))?;
@@ -356,12 +354,19 @@ fn diff_page(raw: &str, beyond: u64, offset: usize) -> Result<Value, Refusal> {
     let end = after.iter().position(|b| *b == b'\n');
     let end = end.map_or(rest.len(), |at| PATCH_PAGE + at + 1);
     let left = rest.len() - end;
-    Ok(json!({
+    let mut said = json!({
         "text": rest[..end],
         "next": (left > 0).then_some(offset + end),
-        "cut": left as u64 + beyond,
+        "cut": left as u64 + patch.cut,
         "redacted": redacted,
-    }))
+        // Names what is shown here to whoever applies it.
+        "tree": patch.tree,
+    });
+    if offset == 0 {
+        said["files"] = json!(patch.files);
+        said["more_files"] = json!(patch.more);
+    }
+    Ok(said)
 }
 
 /// A patch as somebody decides on it, and whether keys were left out. Its control characters

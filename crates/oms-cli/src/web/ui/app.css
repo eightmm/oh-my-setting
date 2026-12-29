@@ -135,6 +135,7 @@ a.row:hover, button.row:hover { background: var(--press) !important; }
 .goal { border-top: 1px solid var(--line); padding: 8px 0; }
 .goal > .facts { margin: 6px 0; }
 .said li { overflow-wrap: anywhere; max-width: 110ch; }
+.changes li { border-top: 1px solid var(--line); padding: 6px 0; overflow-wrap: anywhere; }
 .plain { list-style: none; }
 .plain li + li { margin-top: 3px; }
 summary { cursor: pointer; }
@@ -321,6 +322,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .line { grid-template-columns: minmax(0, 1fr); padding: 0 6px; }
   .no { display: none; }
   .jump { min-height: 36px; padding: 6px 2px; }
+  section > details > summary { padding: 8px 0; }
   .lines { padding: 6px; }
   .lines.code { padding: 0; }
 

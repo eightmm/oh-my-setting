@@ -1181,6 +1181,10 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
         "/runs/r999/output",
         &format!("/projects/{project}/benchmarks"),
         &format!("/projects/{project}/goals"),
+        &format!("/projects/{project}/checkout"),
+        &format!("/projects/{project}/changes"),
+        "/machines/lab",
+        "/machines/away",
         "/runs/m1/files",
     ] {
         web.read(path);
@@ -3030,6 +3034,172 @@ fn the_checkout_of_a_project_is_read_and_left_alone() {
         web.read(&format!("/projects/{id}"))["project"]["replaced"] == true
     });
     assert_eq!(web.read(&path)["checkout"], Value::Null);
+}
+
+#[test]
+fn the_changes_of_a_project_are_shown_and_nothing_is_written_for_it() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let linked = rig.home.join("linked");
+    rig.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+    let mut turn = |label: &str, dir: &Path, change: &dyn Fn()| {
+        let since = client
+            .call("workspace.changes", json!({"cwd": dir}))
+            .unwrap();
+        change();
+        let turn = json!({"cwd": dir, "since": since["tree"], "label": label});
+        client.call("history.record", turn).unwrap()["entry"]["id"].take()
+    };
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let first = turn("first", &rig.repo, &|| {
+        rig.put("repo/z.txt", &format!("{key}\n"));
+        rig.put("repo/a.txt", "hello\nyou\n");
+        rig.put("repo/pic", "\0\u{1}");
+    });
+    let second = turn("second", &rig.repo, &|| rig.put("repo/a.txt", "bye\n"));
+    turn("there", &linked, &|| {
+        fs::write(linked.join("l"), "l\n").unwrap()
+    });
+    let other = rig.home.join("other");
+    rig.git(&["clone", "-q", ".", other.to_str().unwrap()]);
+    turn("other", &other, &|| {
+        fs::write(other.join("o"), "o\n").unwrap()
+    });
+    // Kept for a time that is over, and Git has cleaned up another.
+    let keep = json!({"cwd": rig.repo, "id": first, "release": false});
+    client.call("history.keep", keep).unwrap();
+    let kept = rig.home.join(STATE).join("history");
+    let lists = fs::read_dir(&kept).unwrap().flatten().map(|e| e.path());
+    let list = lists.filter(|p| p.extension().is_some_and(|x| x == "json"));
+    let list = list.map(|p| (serde_json::from_slice(&fs::read(&p).unwrap()).unwrap(), p));
+    let (mut saved, at) = list
+        .into_iter()
+        .find(|(v, _): &(Value, _)| v["root"] == json!(rig.repo))
+        .unwrap();
+    saved["entries"][0]["kept_until"] = 1.into();
+    let mut lost = saved["entries"][1].clone();
+    lost["id"] = "c1".into();
+    lost["at"] = 1.into();
+    lost["before"] = "0123456789".repeat(4).into();
+    saved["entries"].as_array_mut().unwrap().insert(0, lost);
+    fs::write(&at, saved.to_string()).unwrap();
+    drop(client);
+    let kept_runs = store(&rig);
+    save(&kept_runs, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let mut theirs = record(&rig, "r2", 5, RunStatus::Succeeded);
+    theirs.cwd = other.display().to_string();
+    save(&kept_runs, &theirs);
+
+    let web = Web::known(&rig);
+    let id = project(&web, &rig);
+    // A plain `git diff` would note in the index that this one is as it was.
+    let same = fs::File::options()
+        .append(true)
+        .open(rig.repo.join("a.txt"));
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(9);
+    same.unwrap().set_modified(old).unwrap();
+    let all = || {
+        (
+            files(&rig.repo, &[]),
+            files(&linked, &[]),
+            files(&kept, &[]),
+        )
+    };
+    let before = all();
+    let got = web.read(&format!("/projects/{id}/changes"));
+    let rows = got["changes"].as_array().unwrap();
+    let mut labels: Vec<_> = rows
+        .iter()
+        .map(|r| (r["label"].as_str().unwrap(), r["gone"].clone()))
+        .collect();
+    labels.sort_by_key(|(label, gone)| (*label, gone == true));
+    let (yes, no) = (json!(true), json!(false));
+    assert_eq!(
+        labels,
+        [
+            ("first", no.clone()),
+            ("second", no.clone()),
+            ("second", yes),
+            ("there", no)
+        ],
+        "{got:#}"
+    );
+    assert_eq!((&got["total"], &rows[3]["gone"]), (&json!(4), &json!(true)));
+    let row = |label: &str| rows.iter().find(|r| r["label"] == label).unwrap();
+    assert_eq!(row("there")["directory"], json!(linked));
+    let one = row("first");
+    assert_eq!(
+        (&one["kept_until"], &one["total"], &one["kind"]),
+        (&Value::Null, &json!(3), &json!("turn"))
+    );
+    let path = |row: &Value| {
+        format!(
+            "/projects/{id}/changes/{}/patch",
+            row["id"].as_str().unwrap()
+        )
+    };
+    let shown = web.read(&path(one));
+    let names = shown["files"].as_array().unwrap().iter();
+    let names: Vec<_> = names
+        .map(|f| (f["path"].as_str().unwrap(), &f["added"]))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("a.txt", &json!(1)),
+            ("pic", &Value::Null),
+            ("z.txt", &json!(1))
+        ]
+    );
+    let text = shown["text"].as_str().unwrap();
+    assert!(
+        text.contains(" hello\n+you\n") && text.contains("+[redacted]\n"),
+        "{text}"
+    );
+    assert_eq!(
+        (
+            &shown["redacted"],
+            &shown["next"],
+            &shown["change"]["label"]
+        ),
+        (&json!(true), &Value::Null, &json!("first"))
+    );
+    let there = web.read(&path(row("there")));
+    assert!(there["text"].as_str().unwrap().ends_with("+l\n"), "{there}");
+    let gone = web.get(&format!("/api/v1{}", path(&rows[3])));
+    let why = "Git has cleaned up the files of this change; it keeps them for about two weeks";
+    assert_eq!(gone.refused(), (409, "refused".into(), why.into()));
+    for name in ["x", "-", &format!("0-{}", second.as_str().unwrap())] {
+        let got = web.get(&format!("/api/v1/projects/{id}/changes/{name}/patch"));
+        assert_eq!(
+            (got.status, got.kind()),
+            (404, "not_found".into()),
+            "{name}"
+        );
+    }
+    assert!(all() == before);
+
+    // Neither listed nor shown as this project's.
+    let theirs = web.read("/runs/r2")["project_id"].take();
+    let theirs = format!("/projects/{}/changes", theirs.as_str().unwrap());
+    let listed = web.read(&theirs)["changes"].take();
+    assert_eq!(
+        (&listed[0]["label"], &listed[1]),
+        (&json!("other"), &Value::Null)
+    );
+    assert_eq!(web.get(&format!("/api/v1{}", path(&listed[0]))).status, 404);
+
+    // What is no longer there cannot be read.
+    fs::rename(&rig.repo, rig.home.join("away")).unwrap();
+    assert_eq!(
+        web.read(&format!("/projects/{id}/changes"))["changes"][0]["gone"],
+        true
+    );
+    let got = web.get(&format!("/api/v1{}", path(one)));
+    assert_eq!(
+        got.refused().2,
+        "the directory of this project is not there now"
+    );
 }
 
 /// Asks for a look at a machine and gives what it says, without the clock.

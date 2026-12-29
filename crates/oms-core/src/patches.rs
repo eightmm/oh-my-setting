@@ -51,18 +51,23 @@ fn prefix(patch: &Path, limit: u64) -> Result<(String, u64)> {
     Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
 }
 
-async fn read(patch: &Path, limit: u64) -> Result<Patch> {
-    let (text, cut) = prefix(patch, limit)?;
-    let mut files = workspace::counts(patch).await?;
-    let more = files.len().saturating_sub(MAX_FILES);
-    files.truncate(MAX_FILES);
-    Ok(Patch {
-        files,
-        more,
-        text,
-        cut,
-        tree: None,
-    })
+impl Patch {
+    pub(crate) fn of(
+        mut files: Vec<Changed>,
+        text: String,
+        cut: u64,
+        tree: Option<String>,
+    ) -> Self {
+        let more = files.len().saturating_sub(MAX_FILES);
+        files.truncate(MAX_FILES);
+        Self {
+            files,
+            more,
+            text,
+            cut,
+            tree,
+        }
+    }
 }
 
 /// The paths in `M<TAB>path` and `R100<TAB>old<TAB>new`.
@@ -205,9 +210,11 @@ impl Manager {
                 "run {id} has no patch"
             )));
         }
-        let mut patch = read(&self.store.patch(id), limit).await?;
-        patch.tree = run.patch_identity.map(|identity| identity.tree);
-        Ok(patch)
+        let patch = self.store.patch(id);
+        let (text, cut) = prefix(&patch, limit)?;
+        let files = workspace::counts(&patch).await?;
+        let tree = run.patch_identity.map(|identity| identity.tree);
+        Ok(Patch::of(files, text, cut, tree))
     }
 
     /// A main often puts a patch in with Git itself. After a turn, notes which of the

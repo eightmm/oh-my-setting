@@ -1,7 +1,8 @@
-// What the page of a project shows besides its runs.
+// What the page of a project shows besides its runs, and the page of one of its changes.
 import { age, count, h, known, some, stamp, when } from "./dom.js";
-import { use } from "./api.js";
-import { empty, facts, mark, note, part, section, state, to } from "./parts.js";
+import { get, use } from "./api.js";
+import { diff } from "./diff.js";
+import { empty, facts, mark, note, part, section, state, title, to, unheard } from "./parts.js";
 
 const at = (id, what) => `/projects/${encodeURIComponent(id)}/${what}`;
 
@@ -62,4 +63,61 @@ export function goals(id, root) {
       d.total > d.goals.length && empty(`The last ${count(d.goals.length)} of ${count(d.total)}.`),
     ];
   }));
+}
+
+const DID = { turn: "a turn of Pi", undo: "taken back", apply: "a patch put in" };
+const what = (c) => c.label || "no words with it";
+const named = (c) => [c.files.join(", "), c.total > c.files.length && ` and ${count(c.total - c.files.length)} more`];
+/// Of a change of its own, or of a run.
+const source = (c) => c.of && (/^r/.test(c.of) ? h("a", { href: to.run(c.of) }, h("code", null, c.of)) : h("code", null, c.of));
+
+const changed = (id, root) => (c) => h("li", { "data-key": c.id },
+  c.gone ? what(c) : h("a", { href: to.change(id, c.id) }, what(c)),
+  h("div.quiet", null, DID[c.kind] || known(c.kind), c.of && [" of ", source(c)], ", ", when(c.at), ", ", some(c.total, "file"), c.total > 0 && [": ", named(c)],
+    c.directory !== root && [", in ", h("code", null, known(c.directory))], c.gone && ". Its text is gone"));
+
+const FEW = 5;
+/// What turns and patches changed in the files. They are only shown: Pi takes one back.
+export function changes(id, root) {
+  const r = use(at(id, "changes"));
+  if (!r.error && !r.data?.total) return null;
+  return section("Changes", null, part(r, ({ changes: all, total }) => {
+    const list = (some) => h("ul.plain.changes", null, some.map(changed(id, root)));
+    return [
+      list(all.slice(0, FEW)),
+      all.length > FEW && h("details", null, h("summary", null, `${count(all.length - FEW)} before`), list(all.slice(FEW))),
+      total > all.length && empty(`The last ${count(all.length)} of ${count(total)}.`),
+    ];
+  }));
+}
+
+export function change(id, name, draw) {
+  const path = at(id, `changes/${encodeURIComponent(name)}/patch`);
+  let shown = null; // {got, el}: drawn once, as a change stays what it is
+  return {
+    title: () => (shown ? what(shown.got.change) : "Change"),
+    up: () => to.project(id),
+    render() {
+      const r = use(path);
+      if (unheard(r)) return [title("Change"), note("warn", "OMS keeps no such change of this project any more."), h("a", { href: to.project(id) }, "Go to the project")];
+      return [title(r.data ? what(r.data.change) : "Change"), part(r, ({ change: c }) => [
+        note("quiet", "What was changed then; the files can be others by now. To take it back, ask Pi."),
+        facts([
+          ["Came of", [DID[c.kind] || known(c.kind), c.of && [" of ", source(c)]]],
+          ["When", when(c.at)],
+          ["Kept until", c.kept_until && stamp(c.kept_until)],
+          ["Not in it", c.left_out.length > 0 && h("ul.plain", null, c.left_out.map((f) => h("li", null, h("code", null, f))))],
+        ], "wide"),
+        r.data.redacted && note("quiet", "Keys that OMS recognizes are left out here."),
+        h("div", { "data-slot": "patch" }),
+      ])];
+    },
+    drawn(main) {
+      const slot = main.querySelector('[data-slot="patch"]');
+      const got = slot && use(path).data;
+      if (!got) return;
+      shown ??= { got, el: diff({ ...got }, (offset) => get(`${path}?offset=${offset}`), draw) };
+      if (shown.el.parentNode !== slot) slot.replaceChildren(shown.el);
+    },
+  };
 }

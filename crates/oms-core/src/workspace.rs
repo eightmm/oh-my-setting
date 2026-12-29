@@ -17,6 +17,7 @@ mod checkout;
 mod inspection;
 mod review;
 pub use checkout::{Base, Change, Checkout, PatchIdentity};
+pub(crate) use inspection::numstat;
 pub use inspection::{Changed, Changes, Overview, changes, counts, overview};
 pub(crate) use inspection::{differ, observe};
 pub use review::diff;

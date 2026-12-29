@@ -14,6 +14,7 @@ pub mod goal;
 pub mod history;
 pub mod machines;
 pub mod memory;
+pub mod past;
 pub mod patches;
 pub mod process;
 pub mod projects;

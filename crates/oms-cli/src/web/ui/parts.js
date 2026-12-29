@@ -4,6 +4,7 @@ import { refresh, use } from "./api.js";
 
 /// Addresses in the page. Only these build one, so an id can never be more than an id.
 export const to = {
+  change: (project, id) => `#/change/${encodeURIComponent(project)}/${encodeURIComponent(id)}`,
   machine: (name) => `#/machine/${encodeURIComponent(name)}`,
   project: (id) => `#/project/${encodeURIComponent(id)}`,
   run: (id, tab) => `#/run/${encodeURIComponent(id)}${tab ? `/${tab}` : ""}`,
