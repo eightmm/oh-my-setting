@@ -327,6 +327,7 @@ class Tab {
             "scrolls sideways": document.documentElement.scrollWidth > wide ? `${document.documentElement.scrollWidth} of ${wide}` : "",
             "goes over the edge": told(all("button, a, select, input, textarea, h1, h2, h3, p, dd, td, summary, .state").filter((e) => (at(e).right > wide + 1 || at(e).left < -1) && !scrolled(e))),
             "is cut": told(all("button:not(.row, .fold), nav.links a, .state, .tag, h1, h2").filter((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== "contents" && getComputedStyle(e).display !== "inline")),
+            "is squeezed out": told([...document.querySelectorAll(".row .state, .row b")].filter((e) => e.offsetParent && e.textContent.trim() && at(e.parentElement).width * at(e).width < 400)),
             "is too small to touch": wide < 1000 ? told(all("button, select, textarea, input:not([type=checkbox]), nav a, a.row, summary, .head a").filter((e) => at(e).height < 32 && !e.closest(".chunk"))) : "",
             "holds a word of the program": (document.body.innerText.match(/\b(undefined|NaN|null|\[object [A-Z]\w+\])/g) || []).join(),
           };
@@ -672,6 +673,8 @@ const PARTS = {
       await t.go("#/session/s-open");
       await t.says("Open in two Pi processes; close one to write from here.");
     }
+    const [off, plain] = await page.evaluate(() => [".write button", ":root"].map((s) => getComputedStyle(document.querySelector(s))).map((c) => [c.backgroundColor, c.getPropertyValue("--accent")])).then(([a, b]) => [a[0], b[1]]);
+    ok("and the button looks so", off !== await page.evaluate((c) => { const e = document.body.appendChild(document.createElement("i")); e.style.color = c; const v = getComputedStyle(e).color; e.remove(); return v; }, plain), off);
     ok("nothing can be sent then", (await page.locator(".write button").getAttribute("aria-disabled")) === "true"); await shot("twice");
     // It goes on to another conversation.
     twin.leave?.();

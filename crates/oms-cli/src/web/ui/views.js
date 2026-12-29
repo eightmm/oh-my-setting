@@ -9,7 +9,7 @@ import { choice, decides, empty, facts, flags, jobTable, mobile, note, opens, pa
 
 const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "patches to decide", "patch to decide"],
   ["failed", "agents failed in 24 h", "agent failed in 24 h"], ["commands_failed", "commands failed in 24 h", "command failed in 24 h"],
-  ["done", "done in 24 h"], ["projects", "projects", "project"], ["sessions", "sessions", "session"]];
+  ["done", "done in 24 h"], ["projects", "projects", "project"]];
 
 const TOP = 8;
 
