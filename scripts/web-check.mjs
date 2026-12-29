@@ -664,10 +664,19 @@ const PARTS = {
     const twin = new Pi({ ...pi.row, pid: 4299 }); // the server finds it out by itself
     if (opt.socket) f.join(twin);
     await t.says("Open in two Pi processes; close one to write from here.");
+    if (opt.socket) {
+      const both = (await t.api("/sessions")).sessions.filter((s) => s.id === "s-open");
+      ok("both processes are told of", both.length === 2 && both.every((s) => s.twice), JSON.stringify(both));
+      await t.go("#/");
+      await t.until("both have a row", async () => (await page.locator(".row.session").count()) === 3);
+      await t.go("#/session/s-open");
+      await t.says("Open in two Pi processes; close one to write from here.");
+    }
     ok("nothing can be sent then", (await page.locator(".write button").getAttribute("aria-disabled")) === "true"); await shot("twice");
     // It goes on to another conversation.
     twin.leave?.();
-    pi.put({ twice: false });
+    if (!opt.socket) pi.put({ twice: false });
+    await t.until("one of them is closed", async () => !(await t.main()).includes("Open in two Pi processes"));
     const next = new Pi({ id: "s-next", pid: pi.row.pid, name: "the next one", project_id: pi.row.project_id, directory: pi.row.directory, terminal: "shop" });
     pi.closed = true; pi.leave?.(); f.join(next); t.pis.push(next); f.tell("sessions", {});
     pi.touch();
