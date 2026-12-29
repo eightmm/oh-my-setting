@@ -559,9 +559,14 @@ fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
     assert_eq!(ask(&web, "GET", overview, ours, "").status, 200);
     assert_eq!(web.get(overview).status, 401);
 
-    // Asked once for the name, and nothing was changed there.
+    // Asked for the name and for what Serve has. A client that ends at once is not begged.
     let asked = rig.read("asked");
-    assert!(asked.lines().all(|l| l == "status --json"), "{asked}");
+    let serves = asked.lines().filter(|l| l.starts_with("serve --https"));
+    assert_eq!(
+        serves.count(),
+        usize::from(cfg!(target_os = "linux")),
+        "{asked}"
+    );
     let stopped = rig.cli(&["web", "stop"]);
     assert!(text(&stopped).contains("tailscale serve --https=443 off"));
     assert!(!socket.exists());
@@ -587,6 +592,163 @@ fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
         rig.home.join("opened").exists()
     });
     assert_eq!(rig.read("opened").trim(), url);
+}
+
+/// A client that serves for as long as it runs, as `tailscale serve` does without `--bg`: the
+/// daemon ends a mapping with the connection of its client.
+#[cfg(target_os = "linux")]
+const SERVES: &str = r#"#!/bin/sh
+echo "$@" >>$HOME/asked
+case "$*" in
+status*) cat $HOME/net.json ;;
+"serve status"*)
+  if kill -0 "$(cat $HOME/client)" 2>/dev/null; then cat $HOME/front.json; else cat $HOME/serve.json; fi ;;
+serve*)
+  [ ! -e $HOME/denied ] || { echo 'Access denied: serve config denied' >&2; exit 1; }
+  port=${2#--https=}
+  printf '{"Foreground":{"a":{"TCP":{"%s":{"HTTPS":true}},"Web":{"desk.t.example:%s":{"Handlers":{"/":{"Proxy":"%s"}}}}}}}' \
+    "$port" "$port" "$3" >$HOME/front.new
+  mv $HOME/front.new $HOME/front.json
+  echo $$ >$HOME/client.new
+  mv $HOME/client.new $HOME/client
+  while :; do sleep 0.1; done ;;
+esac
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn without_root_the_users_own_client_serves_for_as_long_as_the_web_runs() {
+    let mut rig = Rig::new();
+    let socket = in_tailnet(&mut rig);
+    rig.program("bin/tailscale", SERVES);
+    rig.put("serve.json", "{}");
+    let alive = |pid: &str| Path::new("/proc").join(pid.trim()).join("exe").exists();
+    let port = || {
+        let front: Value = serde_json::from_str(&rig.read("front.json")).unwrap();
+        let web = front["Foreground"]["a"]["Web"].as_object().unwrap().clone();
+        let to = web.values().next().unwrap()["Handlers"]["/"]["Proxy"].clone();
+        let to = to.as_str().unwrap().rsplit(':').next().unwrap();
+        to.parse::<u16>().unwrap()
+    };
+    let ask = |web: &Web, method: &str, path: &str, more: &str, body: &str| {
+        let io = std::net::TcpStream::connect(("127.0.0.1", port())).unwrap();
+        let headers = format!("Host: desk.t.example\r\nX-Forwarded-Host: desk.t.example\r\n{more}");
+        exchange(io, &web.request(method, path, &headers, body))
+    };
+    let mut web = Web::with(&rig, &["--tailscale"]);
+    assert_eq!(
+        rig.read("asked")
+            .matches("serve --https=443 http://127.0.0.1:")
+            .count(),
+        1
+    );
+    assert_eq!(ask(&web, "GET", "/", "", "").status, 200);
+    let wrong = web.request("GET", "/", &format!("Host: {}\r\n", web.host()), "");
+    let io = std::net::TcpStream::connect(("127.0.0.1", port())).unwrap();
+    assert_eq!(
+        exchange(io, &wrong).status,
+        421,
+        "it is no way in for this computer"
+    );
+    let login = "Content-Type: application/json\r\nOrigin: https://desk.t.example\r\n";
+    let body = json!({"code": web.code}).to_string();
+    let got = ask(&web, "POST", "/api/v1/login", login, &body);
+    assert_eq!(got.status, 200, "{}", got.body);
+    web.cookie = cookie(&got);
+    let overview = "/api/v1/overview";
+    assert_eq!(ask(&web, "GET", overview, "", "").status, 200);
+    assert_eq!(web.get(overview).status, 401);
+
+    // One that ends, as with its daemon, is started again.
+    let first = rig.read("client");
+    let kill = |how: &str, pid: &str| {
+        let done = std::process::Command::new("kill")
+            .args([how, pid.trim()])
+            .status();
+        assert!(done.unwrap().success());
+    };
+    kill("-TERM", &first);
+    eventually("another client serves", || rig.read("client") != first);
+    assert_eq!(ask(&web, "GET", overview, "", "").status, 200);
+
+    // An end in order takes the client along, and the login goes on.
+    let last = rig.read("client");
+    let stopped = rig.cli(&["web", "stop"]);
+    assert!(!text(&stopped).contains("off"), "{}", text(&stopped));
+    assert!(!alive(&last));
+    let kept = web.cookie.clone();
+    let mut web = Web::with(&rig, &["--tailscale"]);
+    web.cookie = kept;
+    assert_eq!(ask(&web, "GET", overview, "", "").status, 200);
+
+    // Where OMS is killed its client holds the port, so nobody else can answer there.
+    let (left, held) = (rig.read("client"), port());
+    web.child.kill().unwrap();
+    web.child.wait().unwrap();
+    assert!(alive(&left) && std::net::TcpListener::bind(("127.0.0.1", held)).is_err());
+    let kept = web.cookie.clone();
+    let mut web = Web::with(&rig, &["--tailscale"]);
+    eventually("the one left over has ended", || !alive(&left));
+    web.cookie = kept;
+    assert_eq!(ask(&web, "GET", overview, "", "").status, 401);
+    drop(web);
+    rig.cli(&["web", "stop"]);
+
+    // What leads to the socket already is known, also by a linked path, unless all can get in.
+    std::os::unix::fs::symlink(rig.home.join("s"), rig.home.join("link")).unwrap();
+    let to = format!(
+        "unix:{}",
+        rig.home.join("link/oms/web/serve.sock").display()
+    );
+    let mut serve = json!({"TCP": {"443": {}, "8443": {"HTTPS": true}},
+        "Web": {"desk.t.example:8443": {"Handlers": {"/": {"Proxy": to}}}}});
+    rig.put("serve.json", &serve.to_string());
+    rig.put("asked", "");
+    let web = Web::with(&rig, &["--tailscale"]);
+    assert!(
+        !rig.read("asked").contains("serve --https"),
+        "{}",
+        rig.read("asked")
+    );
+    let link = rig.json(&["web", "link"]);
+    assert!(
+        link["tailnet_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("https://desk.t.example:8443/")
+    );
+    let headers = "X-Forwarded-Host: desk.t.example:8443\r\n";
+    assert_eq!(through(&socket, &web, "GET", "/", headers, "").status, 200);
+    let stopped = rig.cli(&["web", "stop"]);
+    assert!(text(&stopped).contains("tailscale serve --https=8443 off"));
+    serve["AllowFunnel"] = json!({"desk.t.example:8443": true});
+    rig.put("serve.json", &serve.to_string());
+    let open = refused(&rig, &["--port", "0", "--tailscale"]);
+    assert!(
+        text(&open).contains("to the whole internet"),
+        "{}",
+        text(&open)
+    );
+
+    // Its client may not: the web runs, and says why and what else there is.
+    rig.put("serve.json", "{}");
+    rig.put("denied", "");
+    let mut child = rig.command();
+    child.args(["web", "--port", "0", "--tailscale"]);
+    let mut child = child.stdout(Stdio::piped()).spawn().unwrap();
+    let mut said = String::new();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    while !said.contains("443 off") && out.read_line(&mut said).unwrap() > 0 {}
+    assert!(
+        said.contains("yet:\n  Access denied: serve config denied"),
+        "{said}"
+    );
+    assert!(
+        said.contains("tailscale serve --bg --https=443 unix:"),
+        "{said}"
+    );
+    rig.cli(&["web", "stop"]);
+    child.wait().unwrap();
 }
 
 /// Adds pi-mobile to the Pi of a rig, on this port.
@@ -639,14 +801,21 @@ fn a_port_of_its_own_leaves_443_to_pi_mobile() {
         child.wait().unwrap();
         said
     };
-    let hint = "pi-mobile is there now. Use --tailscale=8443, or its phones must be paired again.";
-    let off = format!("run `{client} serve --https=443 off`");
-    let usual = said("--tailscale", &off);
-    assert!(usual.contains(hint) && usual.contains(&off), "{usual}");
+    // Without a port it takes the first free one, and never one of somebody else.
+    let off = format!("run `{client} serve --https=8443 off`");
+    assert!(said("--tailscale", &off).contains(&off));
+    for taken in ["443", "10000"] {
+        let taken = refused(&rig, &["--port", "0", &format!("--tailscale={taken}")]);
+        assert!(
+            text(&taken).contains("passes something else on"),
+            "{}",
+            text(&taken)
+        );
+    }
     let off = format!("run `{client} serve --https=8443 off`");
     let other = said("--tailscale=8443", &off);
     let to = format!("{client} serve --bg --https=8443 unix:{}", socket.display());
-    let root = "with sudo, also where your tailscaled runs as you";
+    let root = "only from root, also where it runs as you";
     for part in [&to, &off, "\n  https://desk.t.example:8443/#login=", root] {
         assert!(other.contains(part), "{part}: {other}");
     }
@@ -656,6 +825,7 @@ fn a_port_of_its_own_leaves_443_to_pi_mobile() {
 
     rig.put("asked", "");
     let mut web = Web::with(&rig, &["--tailscale=8443"]);
+    let at_start = rig.read("asked");
     let get = |web: &Web, path: &str, host: &str| {
         let host = format!("X-Forwarded-Host: {host}\r\n");
         through(&socket, web, "GET", path, &host, "")
@@ -689,11 +859,10 @@ fn a_port_of_its_own_leaves_443_to_pi_mobile() {
         (&json!(true), &json!(null))
     );
 
+    let asked = rig.read("asked");
+    assert_eq!(asked, at_start, "no page asks Tailscale");
     let stopped = rig.cli(&["web", "stop"]);
     assert!(text(&stopped).contains(&off), "{}", text(&stopped));
-    let asked = rig.read("asked");
-    let count = |what: &str| asked.lines().filter(|l| l.ends_with(what)).count();
-    assert_eq!(count("serve status --json"), 1, "{asked}");
     let through = format!("--socket={} ", daemon.display());
     assert!(asked.lines().all(|l| l.starts_with(&through)), "{asked}");
     assert!(!rig.home.join("wrong").exists());

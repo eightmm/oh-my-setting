@@ -128,11 +128,12 @@ pub struct Logins {
 impl Logins {
     /// With the sessions from before a restart, but for those of the loopback port: while OMS
     /// was off any account here could have that, and was sent their cookies.
-    pub fn open(dir: &Path) -> Self {
+    /// `clean`: nobody else can have been where the last server was reached from Tailscale.
+    pub fn open(dir: &Path, clean: bool) -> Self {
         let kept = fs::read(dir.join("logins.json")).ok();
         let kept = kept.and_then(|text| serde_json::from_slice(&text).ok());
         let mut kept: Vec<Session> = kept.unwrap_or_default();
-        kept.retain(|s| s.door == Door::Tailnet);
+        kept.retain(|s| clean && s.door == Door::Tailnet);
         Self {
             dir: dir.into(),
             sessions: Mutex::new(kept),

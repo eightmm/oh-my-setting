@@ -4,7 +4,6 @@
 use super::{Server, address, api::reading, http::Refusal, login::Door};
 use crate::doctor;
 use hyper::StatusCode;
-use oms_core::config::Tailscale;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{net::Ipv4Addr, sync::Arc, time::Duration};
@@ -48,19 +47,12 @@ fn mobile() -> Result<Option<Mobile>, String> {
 /// Where Tailscale Serve passes on to it.
 pub struct Served {
     port: u16,
-    pub https: u16,
     url: String,
 }
 
-/// Asked once, when the server starts: no page asks Tailscale.
-pub async fn served(tailscale: &Tailscale) -> Option<Served> {
+/// By what Serve says once, when the server starts: no page asks Tailscale.
+pub fn served(status: &Value) -> Option<Served> {
     let port = mobile().ok()??.port;
-    let args = ["serve", "status", "--json"];
-    let (code, out, _) = tailscale.ask(&args, Duration::from_secs(5)).await.ok()?;
-    if code != 0 {
-        return None;
-    }
-    let status: Value = serde_json::from_str(&out).ok()?;
     status["Web"].as_object()?.iter().find_map(|(at, web)| {
         let to = web["Handlers"]["/"]["Proxy"].as_str()?;
         let (name, https) = at.rsplit_once(':')?;
@@ -70,7 +62,6 @@ pub async fn served(tailscale: &Tailscale) -> Option<Served> {
         let https = https.parse().ok()?;
         (ours && secure).then(|| Served {
             port,
-            https,
             url: address(name, https) + "/",
         })
     })
