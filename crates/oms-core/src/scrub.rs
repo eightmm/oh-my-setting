@@ -163,12 +163,10 @@ fn patterns(text: &str) -> Cow<'_, str> {
     if text.contains("PRIVATE KEY") {
         // Line by line, as its lines can have something before and after them.
         let mut lines = Lines::default();
-        let kept = text.split_inclusive('\n').filter(|l| !lines.inside(l));
-        let whole = |l: &str| {
-            let words = l.trim_end_matches('\n');
-            TOKENS.replace_all(words, MARK).into_owned() + &l[words.len()..]
-        };
-        let kept = kept.map(whole).collect::<String>();
+        let whole = text.strip_suffix('\n').unwrap_or(text);
+        let kept = whole.split('\n').filter(|l| !lines.inside(l));
+        let kept: Vec<_> = kept.map(|l| TOKENS.replace_all(l, MARK)).collect();
+        let kept = kept.join("\n") + &text[whole.len()..];
         first = REST.replace_all(&kept, MARK).into_owned().into();
     }
     if first.contains('\\') {

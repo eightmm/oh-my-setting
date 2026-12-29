@@ -843,12 +843,14 @@ const PARTS = {
     ok("the box is reached with Tab", (await on()) === "TEXTAREA");
     const ring = await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle);
     ok("where the focus is can be seen", ring === "solid", ring);
+    await page.evaluate(() => { document.querySelector("#said").textContent = ""; });
     await page.keyboard.type("by keys");
     await page.keyboard.press("Tab");
     ok("then the button", (await on()) === "BUTTON");
     await page.keyboard.press("Enter");
     await t.until("it is sent once", async () => pi.got.length === had + 1);
     ok("it is said aloud", await t.until("aloud", async () => /Pi has it/.test(await page.locator("#said").textContent())), await page.locator("#said").textContent());
+    await t.until("the next one can be written", async () => (await box.getAttribute("readonly")) === null);
     await page.keyboard.press("Shift+Tab"); await page.keyboard.type("x"); await page.keyboard.press("Escape");
     ok("Escape leaves the field and keeps the text", (await on()) !== "TEXTAREA" && (await box.inputValue()) === "x");
     const names = await page.evaluate(() => [...document.querySelectorAll("#main :is(button, a, textarea, select, input)")].filter((e) => !(e.getAttribute("aria-label") || e.textContent.trim())).length);
