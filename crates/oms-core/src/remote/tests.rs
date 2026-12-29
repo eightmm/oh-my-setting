@@ -4,10 +4,26 @@ use crate::types::ProcessId;
 use crate::types::{Happened, RunStatus};
 use RunStatus::*;
 
-fn store(name: &str) -> Store {
+/// A store that goes with its test.
+struct Own(Store, std::path::PathBuf);
+
+impl std::ops::Deref for Own {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        &self.0
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.1);
+    }
+}
+
+fn store(name: &str) -> Own {
     let root = std::env::temp_dir().join(format!("oms-remote-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    Store::open(&root).unwrap()
+    Own(Store::open(&root).unwrap(), root)
 }
 pub(super) fn job(id: &str, progress: Progress) -> Record {
     Record {

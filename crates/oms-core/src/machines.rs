@@ -1674,5 +1674,6 @@ mod tests {
             "{all}"
         );
         assert!(all.ends_with("\n  and 1 more"), "{all}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
