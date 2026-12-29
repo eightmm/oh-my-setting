@@ -25,6 +25,16 @@ const PAGE = 512 * KIB;
 const SAID = 32 * KIB;
 const WROTE = 4 * KIB;
 const ARGS = KIB;
+/** A message of the user, and how many of them are kept, told and may wait. */
+const TEXT = 16 * KIB;
+const KEPT = 64;
+const TOLD = 32;
+const WAITING = 8;
+/** Alt+Up empties the queue and ends no run, but a message is on its way through it too. */
+const GONE_MS = 1000;
+/** After this long in an idle Pi a message that began nothing, or that never passed, is not awaited any more. */
+const BEGIN_MS = 10_000;
+const PASS_MS = 60_000;
 
 type Message = Extract<SessionEntry, { type: "message" }>["message"];
 type Session = Pick<ExtensionContext["sessionManager"], "getEntry" | "getLeafId">;
@@ -42,6 +52,8 @@ interface Row {
 	text: string;
 	cut: number;
 	images: number;
+	/** The id of a message from the web. */
+	web?: string;
 	model?: string;
 	error?: string;
 	calls?: Call[];
@@ -49,6 +61,32 @@ interface Row {
 	tool?: string;
 	failed?: boolean;
 }
+
+/**
+ * What became of a message from the web. `returned` and `unknown` are the last word only
+ * until the message comes after all. A refused one is not kept.
+ */
+interface Sent {
+	id: string;
+	session: string;
+	text: string;
+	state: "handed" | "delivered" | "begun" | "returned" | "lost" | "unknown";
+	why: string | null;
+	/** Pi put it into its queue. */
+	queued: boolean;
+	/** Its entry in the conversation. */
+	entry: string | null;
+	/** When Pi was given it, and when it had passed the input handlers up to this one. */
+	at: number;
+	passed?: number;
+	/** Pi is about to store it. */
+	seen?: boolean;
+	/** Since when nothing waits in Pi's queue. */
+	gone?: number;
+}
+/** The key that holds a message's id in the conversation, beside what Pi keeps of it. */
+const OMS_ID = "omsId";
+type Tagged = { [OMS_ID]?: string };
 
 /** What outlives /new and /reload, as plain data: Pi builds the extension anew for each. */
 interface Shelf {
@@ -58,6 +96,7 @@ interface Shelf {
 	rev: number;
 	/** The runs begun in this process. */
 	turn: number;
+	sent: Sent[];
 }
 const CHAT = Symbol.for("oms-v2.chat");
 const shelf = globalThis as { [CHAT]?: Shelf };
@@ -117,7 +156,10 @@ function row(entry: SessionEntry): Row | undefined {
 	if (entry.type === "custom_message") return entry.display ? show("note", entry.content) : undefined;
 	if (entry.type !== "message") return undefined;
 	const { message } = entry;
-	if (message.role === "user") return show("user", message.content);
+	if (message.role === "user") {
+		const web = (message as Tagged)[OMS_ID];
+		return show("user", message.content, SAID, web ? { web } : {});
+	}
 	if (message.role === "bashExecution") return show("command", `$ ${message.command}\n${message.output}`, WROTE);
 	if (message.role === "toolResult") {
 		return show("tool", message.content, WROTE, { call: message.toolCallId, tool: message.toolName, failed: message.isError });
@@ -170,10 +212,14 @@ export function page(session: Session, { before, after, limit = GIVEN }: { befor
 export interface ChatHost {
 	/** The session that is open; none while Pi leaves it. */
 	session(): string | undefined;
+	/** Why OMS would stop a request to Pi's model now. */
+	barred(ctx: ExtensionContext): Promise<string | undefined>;
+	/** A handoff is under way. */
+	busy(): boolean;
 }
 
 export function chat(pi: ExtensionAPI, host: ChatHost): void {
-	const self = (shelf[CHAT] ??= { boot: randomBytes(4).toString("hex"), rev: 0, turn: 0 });
+	const self = (shelf[CHAT] ??= { boot: randomBytes(4).toString("hex"), rev: 0, turn: 0, sent: [] });
 	let here: ExtensionContext | undefined;
 	let server: Server | undefined;
 	const sockets = new Set<Socket>();
@@ -186,8 +232,46 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 	const tools = new Map<string, { name: string; args: unknown }>();
 	let pane: string | null = null;
 	let told = "";
+	/** The session of this instance, also after it was left, and how it was left. */
+	let session = "";
+	const left = Promise.withResolvers<string>();
+	const mine = () => self.sent.filter((m) => m.session === session);
+	const set = (m: Sent, state: Sent["state"], why: string | null = null) => {
+		m.state = state;
+		m.why = why;
+	};
+	/** The entry of a message: written with it, so it is there after a restart too. */
+	const stored = (ctx: ExtensionContext, id: string) =>
+		ctx.sessionManager.getEntries().findLast((e) => e.type === "message" && (e.message as Tagged)[OMS_ID] === id)?.id;
+
+	/** Looks what became of the messages that are not in the conversation yet. Without a page nobody asks, so no timer does. */
+	function look(ctx: ExtensionContext, settled = false): void {
+		// A run can go on in a session that Pi has left, and then its context only throws.
+		if (!here) return;
+		const now = performance.now();
+		const idle = ctx.isIdle();
+		for (const m of mine()) {
+			if (m.state === "delivered" || m.state === "begun" || m.state === "lost") continue;
+			if (m.seen) {
+				m.entry = stored(ctx, m.id) ?? null;
+				if (m.entry) set(m, "delivered");
+				else if (settled) set(m, "lost", "Pi could not store it");
+			} else if (m.state !== "handed") {
+				continue;
+			} else if (m.passed === undefined) {
+				if (idle && now - m.at > PASS_MS) set(m, "unknown", "an extension of Pi may have taken it");
+			} else if (ctx.hasPendingMessages()) {
+				m.gone = undefined;
+			} else if (m.queued) {
+				if (settled || now - (m.gone ??= now) >= GONE_MS) set(m, "returned");
+			} else if (settled || (idle && now - m.passed > BEGIN_MS)) {
+				set(m, "unknown", "Pi began nothing with it");
+			}
+		}
+	}
 
 	function doing(ctx: ExtensionContext): { state: "idle" | "working" | "asking" | "busy"; why: string | null } {
+		if (host.busy()) return { state: "busy", why: "a handoff is under way" };
 		const idle = ctx.isIdle();
 		// A run that could not start is never settled.
 		if (idle) running = false;
@@ -197,10 +281,11 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 
 	/** Not each change has an event, so what is told is compared as well. */
 	function greeting(ctx: ExtensionContext) {
-		const { sessionManager: session, model } = ctx;
-		const name = session.getSessionName();
+		look(ctx);
+		const { sessionManager, model } = ctx;
+		const name = sessionManager.getSessionName();
 		const now = {
-			session: session.getSessionId(),
+			session,
 			name: name ? cut(name, KIB).text : null,
 			cwd: cut(ctx.cwd, 4 * KIB).text,
 			pane,
@@ -208,9 +293,9 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 			asks,
 			turn: self.turn,
 			model: model ? cut(`${model.provider}/${model.id}`, KIB).text : null,
-			sent: [],
+			sent: mine().slice(-TOLD).map(({ id, state, why, queued, entry }) => ({ id, state, why, queued, entry })),
 		};
-		const all = JSON.stringify([now, session.getLeafId()]);
+		const all = JSON.stringify([now, sessionManager.getLeafId()]);
 		if (all !== told) self.rev++;
 		told = all;
 		return { v: 1, pid: process.pid, boot: self.boot, rev: self.rev, ...now };
@@ -230,12 +315,66 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 
 	const error = (kind: "elsewhere" | "unsupported" | "failed", message: string) => ({ v: 1, error: { kind, message } });
 
+	/** Gives Pi a message of the user, once for each id. No `await` in here: what is looked at first still holds when Pi gets it. */
+	function send(ctx: ExtensionContext, ask: Record<string, unknown>, barred: string | undefined) {
+		const { id, text, when } = ask;
+		if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id) || typeof text !== "string" || !text || Buffer.byteLength(text) > TEXT || (when !== "now" && when !== "after")) {
+			return error("failed", "not a message");
+		}
+		const say = (state: Sent["state"] | "refused", why: string | null = null) => ({ v: 1, state, why });
+		look(ctx);
+		const known = self.sent.find((m) => m.id === id);
+		if (known) return say(known.state, known.why);
+		if (stored(ctx, id)) return say("delivered");
+		// Another process may have this conversation too. It wrote the message after this one had
+		// read the file, unless this one began later. A clock can stand still while the computer sleeps.
+		const first = ask.first as { boot?: unknown; age?: unknown } | undefined;
+		const runs = Math.max(performance.now(), Date.now() - performance.timeOrigin) / 1000;
+		if (first && first.boot !== self.boot && !(runs < Number(first.age))) {
+			return say("unknown", "another Pi process may have it");
+		}
+		const { state, why } = doing(ctx);
+		const waiting = mine().filter((m) => m.state === "handed");
+		const refused =
+			state === "busy" ? why
+			: !ctx.model ? "no model is chosen; use /model in the terminal"
+			: !ctx.modelRegistry.hasConfiguredAuth(ctx.model) ? `${cut(ctx.model.provider, 100).text} has no login; use /login in the terminal`
+			: barred ? barred
+			: waiting.length >= WAITING ? `${WAITING} messages wait already`
+			: waiting.some((m) => m.text === text) ? "the same words wait already"
+			: undefined;
+		if (refused) return say("refused", refused);
+		const m: Sent = { id, session, text, state: "handed", why: null, queued: false, entry: null, at: performance.now() };
+		if (self.sent.length >= KEPT) self.sent.splice(Math.max(0, self.sent.findIndex((old) => old.state !== "handed")), 1);
+		self.sent.push(m);
+		try {
+			pi.sendUserMessage(text, { deliverAs: when === "after" ? "followUp" : "steer" });
+		} catch (e) {
+			self.sent.splice(self.sent.indexOf(m), 1);
+			return say("refused", (e as Error).message.slice(0, KIB));
+		}
+		return say(m.state, m.why);
+	}
+
+	/** Ends the run the asker saw, not one that began since. */
+	function stop(ctx: ExtensionContext, turn: unknown) {
+		const same = turn === self.turn && running && !ctx.isIdle();
+		if (same) ctx.abort();
+		return { v: 1, result: same ? "asked" : "ended" };
+	}
+
 	/** Nothing when the asker has left: what nobody waits for is not carried out. */
-	async function answer(ask: Record<string, unknown> | null, left: () => boolean): Promise<object | undefined> {
-		if (ask?.v !== 1 || ask.op !== "talk") return error("unsupported", "this Pi does not know that");
-		if (left() || !here) return undefined;
-		if (ask.session !== host.session()) return error("elsewhere", "another conversation is open here");
-		return talk(here, ask);
+	async function answer(ask: Record<string, unknown> | null, gone: () => boolean): Promise<object | undefined> {
+		if (ask?.v !== 1 || !["talk", "send", "stop"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
+		// It can start the core, so the rest is looked at after it.
+		const barred = ask.op === "send" && here && ask.session === host.session() ? await host.barred(here) : undefined;
+		if (gone() || !here) return undefined;
+		if (ask.session !== host.session()) {
+			const was = self.sent.find((m) => m.id === ask.id);
+			return { ...error("elsewhere", "another conversation is open here"), ...(was ? { was: { state: was.state, why: was.why } } : {}) };
+		}
+		if (ask.op === "send") return send(here, ask, barred);
+		return ask.op === "stop" ? stop(here, ask.turn) : talk(here, ask);
 	}
 
 	// Half of a surrogate pair is no JSON for the web.
@@ -327,18 +466,33 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 
 	pi.on("session_start", (_event, ctx) => {
 		here = ctx;
+		session = ctx.sessionManager.getSessionId();
 		if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
 		pane = inTmux() === "ours" ? (process.env.TMUX_PANE ?? null) : null;
 		listen();
 	});
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", ({ reason }, ctx) => {
+		// After /reload the same session goes on.
+		if (here && reason !== "reload") {
+			look(ctx);
+			for (const m of mine()) if (m.state === "handed") set(m, "lost", "Pi went on to another conversation");
+		}
+		left.resolve(reason);
 		here = undefined;
 		server?.close();
 		server = undefined;
 		for (const socket of sockets) socket.destroy();
 	});
 
-	pi.on("input", (event) => {
+	// The other handlers of OMS have let it pass; an extension loaded later can still take or change it.
+	pi.on("input", async (event) => {
+		const m = event.source === "extension" ? mine().findLast((m) => m.passed === undefined && m.text === event.text) : undefined;
+		if (m) {
+			// Pi 1.10 would begin a run in the session that it has left.
+			if (host.session() !== session && (await left.promise) !== "reload") return { action: "handled" };
+			m.passed = performance.now();
+			m.queued = event.streamingBehavior !== undefined;
+		}
 		if (!event.streamingBehavior) starting = true;
 		return undefined;
 	});
@@ -354,8 +508,12 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 		running = true;
 		starting = false;
 	});
-	pi.on("message_start", ({ message }) => {
-		if (message.role === "assistant") live = message;
+	pi.on("message_start", ({ message }, ctx) => {
+		if (message.role === "assistant") {
+			live = message;
+			look(ctx);
+			for (const m of mine()) if (m.state === "delivered") set(m, "begun");
+		}
 		self.rev++;
 	});
 	pi.on("message_update", ({ message }) => {
@@ -365,7 +523,22 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 	pi.on("message_end", ({ message }) => {
 		if (message.role === "assistant") live = undefined;
 		self.rev++;
-		return undefined;
+		if (message.role !== "user") return undefined;
+		const text = words(message.content);
+		const same = mine().filter((m) => m.passed !== undefined && !m.seen && m.state !== "lost" && m.text === text);
+		const m = same.find((m) => m.state === "handed") ?? same[0];
+		if (!m) return undefined;
+		m.seen = true;
+		// Pi stores what this returns, in one piece.
+		return { message: { ...message, [OMS_ID]: m.id } as typeof message };
+	});
+	// The id is for the conversation, not for a model: most of Pi's APIs send only the fields
+	// they know, `pi-messages` sends a message whole. These are copies that Pi made for this
+	// request. A new list would make Pi gather its system messages at the front, and with that
+	// change what a provider has cached.
+	pi.on("context", ({ messages }, ctx) => {
+		for (const message of messages) if (OMS_ID in message) delete (message as Tagged)[OMS_ID];
+		look(ctx);
 	});
 	pi.on("tool_execution_start", (event) => {
 		tools.set(event.toolCallId, { name: event.toolName, args: event.args });
@@ -375,7 +548,8 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 		tools.delete(event.toolCallId);
 		self.rev++;
 	});
-	pi.on("agent_settled", () => {
+	pi.on("agent_settled", (_event, ctx) => {
+		look(ctx, true);
 		running = false;
 		live = undefined;
 		tools.clear();

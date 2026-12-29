@@ -246,7 +246,7 @@ export default function oms(pi: ExtensionAPI): void {
 		for (const tell of missed.splice(0)) tell(listener);
 	}
 
-	guard(pi, core);
+	const barred = guard(pi, core);
 	const hud = new Hud(
 		{
 			core,
@@ -1269,5 +1269,5 @@ export default function oms(pi: ExtensionAPI): void {
 		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, anchors, missed };
 	});
 	// Last: Pi asks its handlers in order, and this one has to see what the others let through.
-	chat(pi, { session: activeSession });
+	chat(pi, { session: activeSession, barred, busy: () => passing.busy });
 }

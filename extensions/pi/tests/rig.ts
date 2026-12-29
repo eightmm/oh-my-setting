@@ -259,9 +259,10 @@ export type Request = any;
 
 /**
  * Local models that answer each request with text, with tool calls or with an error. Each
- * provider has an address of its own: any but the first counts as remote.
+ * provider has an address of its own: any but the first counts as remote. With the API
+ * `pi-messages` a request is Pi's own messages as they are.
  */
-export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Error | Promise<string | Call[] | Error>, ids: Record<string, string[]> = { local: ["local"] }, usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }) {
+export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Error | Promise<string | Call[] | Error>, ids: Record<string, string[]> = { local: ["local"] }, usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }, api = "openai-completions") {
 	const requests: Request[] = [];
 	const listen = async (request: IncomingMessage, response: ServerResponse) => {
 		if (request.method === "GET") {
@@ -276,6 +277,19 @@ export async function model(home: string, answer: (turn: number, request: Reques
 		if (said instanceof Error) {
 			response.writeHead(429, { "content-type": "application/json" });
 			return void response.end(JSON.stringify({ error: { message: said.message } }));
+		}
+		if (request.url === "/v1/messages") {
+			const none = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+			const usage = { ...none, totalTokens: 0, cost: none };
+			const events = typeof said === "string"
+				? [{ type: "text_start", contentIndex: 0 }, { type: "text_delta", contentIndex: 0, delta: said }, { type: "text_end", contentIndex: 0, content: said }]
+				: said.flatMap(([name, args], contentIndex) => {
+					const id = `call-${requests.length}-${contentIndex}`;
+					return [{ type: "toolcall_start", contentIndex, id, toolName: name }, { type: "toolcall_end", contentIndex, toolCall: { type: "toolCall", id, name, arguments: args } }];
+				});
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			for (const event of [{ type: "start" }, ...events, { type: "done", reason: typeof said === "string" ? "stop" : "toolUse", usage }]) response.write(`data: ${JSON.stringify(event)}\n\n`);
+			return void response.end();
 		}
 		const calls = (said: Call[]) =>
 			said.map(([name, args], index) => ({
@@ -299,7 +313,7 @@ export async function model(home: string, answer: (turn: number, request: Reques
 		servers.map(async ({ name, models, host, server }) => {
 			await new Promise<void>((done) => server.listen(0, host, done));
 			const baseUrl = `http://${host}:${(server.address() as AddressInfo).port}/v1`;
-			return [name, { baseUrl, api: "openai-completions", apiKey: "none", models: models.map((id) => ({ id })) }];
+			return [name, { baseUrl, api, apiKey: "none", models: models.map((id) => ({ id })) }];
 		}),
 	);
 	mkdirSync(join(home, ".pi/agent"), { recursive: true });
