@@ -5,7 +5,7 @@ import { Opening, button } from "./act.js";
 import { experiments } from "./bench.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
-import { choice, decides, empty, facts, flags, fold, jobRow, jobTable, lastly, line, liveRow, logins, mark, mobile, model, note, omsState, openIn, opens, part, projectRow, reads, runRow, section, sessionRow, stands, state, summary, table, taken, tile, title, to, troubles, unheard, unreached, waitingRow } from "./parts.js";
+import { broke, choice, decides, empty, facts, flags, fold, ill, jobRow, jobTable, lastly, line, liveRow, logins, mark, mobile, model, note, omsState, openIn, opens, part, projectRow, reads, runRow, section, sessionRow, stands, state, summary, table, taken, tile, title, to, troubles, unheard, unreached, waitingRow } from "./parts.js";
 
 const waitingList = (items) => h("div.rows", null, items.map((i) => waitingRow(i)));
 
@@ -18,7 +18,7 @@ function owners(items) {
   return all.map((p) => [p.id, label(p)]).sort(([, a], [, b]) => (a < b ? -1 : 1));
 }
 
-/// Search, filter and order of a list of projects, kept while the page is open. `more` stands beside them.
+/// Search, filter and order of a list of projects, kept while the page is open. What `more` makes stands beside them.
 function projectList(draw, more) {
   let text = "";
   let only = "all";
@@ -35,7 +35,8 @@ function projectList(draw, more) {
     name: (a, b) => String(a.name).localeCompare(String(b.name)) || String(a.root).localeCompare(String(b.root)),
     used: (a, b) => used(b) - used(a),
   };
-  return (projects, none) => {
+  return (r, none) => {
+    const projects = r.data?.projects ?? [];
     const find = text.trim().toLowerCase();
     const found = projects.filter((p) => !find || [p.name, p.root, p.id].some((s) => String(s ?? "").toLowerCase().includes(find)));
     const shown = found.filter(FILTERS[only][1]);
@@ -43,12 +44,13 @@ function projectList(draw, more) {
     return [
       h("div.tools", null,
         h("input", { type: "search", "aria-label": "Search projects", placeholder: "Search projects (/)", value: text, oninput: (e) => { text = e.target.value; draw(); } }),
-        choice("Show", Object.entries(FILTERS).map(([name, [word, test]]) => [name, [word, " ", h("span.num", null, found.filter(test).length)]]), only, (v) => { only = v; draw(); }),
+        choice("Show", Object.entries(FILTERS).filter(([name, [, test]]) => name !== "away" || name === only || projects.some(test))
+          .map(([name, [word, test]]) => [name, [word, r.data && h("span.num", null, ` ${found.filter(test).length}`)]]), only, (v) => { only = v; draw(); }),
         h("label", null, "Order ", h("select", { onchange: (e) => { by = e.target.value; draw(); } },
-          h("option", { value: "first" }, "What needs you first"), h("option", { value: "used" }, "Last used"), h("option", { value: "name" }, "Name"))),
-        more),
-      shown.length ? h("div.rows", null, shown.map(projectRow))
-        : projects.length ? empty("No project fits this search and filter.") : none,
+          h("option", { value: "first" }, "Needs you first"), h("option", { value: "used" }, "Last used"), h("option", { value: "name" }, "Name"))),
+        more()),
+      part(r, () => (shown.length ? h("div.rows", null, shown.map(projectRow))
+        : projects.length ? empty("No project fits this search and filter.") : none)),
     ];
   };
 }
@@ -103,7 +105,7 @@ function board(projects) {
       lost.length > 0 && h("div.rows", null, lost.map((s) => sessionRow(s, s.directory))),
       d.others.filter((o) => !ids.has(o.project_id)).map(unreached),
       d.silent.map((s) => note("warn", `A Pi process (PID ${s.pid}) does not answer.`)),
-      rest.length > 0 && h("div.calm", null, h("h3", null, busy.length ? "Quiet now" : "All quiet"), h("div.names", null, rest.map((p) =>
+      rest.length > 0 && h("div.calm", null, h("h3", null, "Nothing open or at work"), h("div.names", null, rest.map((p) =>
         h("a", { href: to.project(p.id), "data-key": p.id, title: p.root }, tile(p.id, p.name), h("span", null, known(p.name)))))),
       !projects.length && NONE(),
       !d.sessions.length && !d.others.length && empty("No Pi session is open. ", h("code", null, "oms"), " in the directory of a project starts one."),
@@ -167,6 +169,21 @@ function atWork(work, name) {
 
 /// OMS connects to none of these.
 const CLOSED = ["disabled", "expired"];
+const usable = (d) => d.machines.filter((m) => !CLOSED.includes(m.state));
+
+/// What of each cluster is out of service, said at the top. The page of the machine names all of it.
+const NAMED = 2;
+const outages = (d) => usable(d).filter((m) => m.off?.length > 0).map((m) =>
+  h("a.off", { href: to.machine(m.name), "data-key": m.name }, `${m.name}: ${m.off.slice(0, NAMED).join("; ")}`,
+    m.off.length > NAMED && ` and ${count(m.off.length - NAMED)} more`, ", ", when(m.looked_at)));
+
+/// What went wrong without a failure, such as a lost connection, and was not put aside.
+function odd({ items, total }) {
+  const before = seen();
+  const n = items.filter((i) => !decides(i) && !broke(i) && !before.has(aside(i))).length;
+  return n > 0 && h("a", { href: "#/inbox" }, `${total > items.length ? "at least " : ""}${count(n)} more to look at`);
+}
+
 export function overview() {
   return {
     title: () => "Overview",
@@ -178,12 +195,17 @@ export function overview() {
         const work = (d.live ?? []).filter((w) => w.action !== "remote");
         const c = d.counts;
         const failed = (c.failed || 0) + (c.commands_failed || 0);
+        const waits = use("/inbox");
+        const clusters = use("/machines");
+        const failures = `${count(failed)} failed`;
         return h("div.home", null,
           h("header", null, h("h1", { tabindex: "-1" }, standing(d)),
-            h("p.quiet", null, h("span", null, `${count(c.done)} done and ${count(failed)} failed in 24 hours`), taken(d))),
+            h("p.quiet", null, h("span", null, `${count(c.done)} done and `, failed ? h("a", { href: "#/inbox" }, failures) : failures, " in 24 hours"),
+              waits.data && odd(waits.data), taken(d)),
+            clusters.data && outages(clusters.data)),
           remaining(),
           d.inbox_total > 0 && h("section.first", { "data-key": "first" }, h("div.title", null, h("h2", null, "Needs you"), h("a", { href: "#/inbox" }, `All ${count(d.inbox_total)}`)),
-            part(use("/inbox"), (i) => waitingList(i.items.filter(decides).slice(0, TOP)))),
+            part(waits, (i) => waitingList(i.items.filter(decides).slice(0, TOP)))),
           h("div.beside", { "data-key": "beside" },
             atWork(work, name),
             gpus(),
@@ -191,8 +213,8 @@ export function overview() {
               const on = j.jobs.filter((x) => x.live);
               return on.length ? section("On other machines", h("a", { href: "#/jobs" }, "All jobs"), h("div.rows", null, on.slice(0, AT_WORK).map(jobRow))) : null;
             }),
-            part(use("/machines"), (m) => {
-              const on = m.machines.filter((x) => !CLOSED.includes(x.state));
+            part(clusters, (m) => {
+              const on = usable(m);
               const off = m.machines.length - on.length;
               return m.machines.length ? section("Machines", h("a", { href: "#/machines" }, `All ${count(m.machines.length)}`),
                 h("div.rows", null, on.map(roomRow)), off > 0 && empty(`${some(off, "machine")} not in use.`)) : null;
@@ -237,12 +259,12 @@ export function inbox(draw) {
 
 export function projects(draw) {
   let all = false;
-  const list = projectList(draw, h("label.check", null, h("input", { type: "checkbox", onchange: (e) => { all = e.target.checked; draw(); } }), " Archived too"));
+  const list = projectList(draw, () => h("label.check", null, h("input", { type: "checkbox", checked: all, onchange: (e) => { all = e.target.checked; draw(); } }), " Archived too"));
   return {
     title: () => "Projects",
     render() {
       const r = use(all ? "/projects?all=1" : "/projects");
-      return [title("Projects", taken(r.data)), part(r, (d) => list(d.projects, NONE()))];
+      return [title("Projects", taken(r.data)), list(r, NONE())];
     },
   };
 }
@@ -362,6 +384,8 @@ export function project(id, draw) {
         const cut = waits.data?.total > waits.data?.items.length;
         const all = waits.data?.items.filter((i) => i.project_id === id) || [];
         const mine = all.filter(decides);
+        // The inbox says of a goal only since when it waits.
+        const aim = (i) => i.kind === "goal_paused" && use(`/projects/${encodeURIComponent(id)}/goals`).data?.goals.find((g) => g.state === "paused" && g.touched_at === i.at)?.objective;
         const news = all.filter((i) => !decides(i));
         const runs = use("/overview").data?.live?.filter((w) => w.project_id === id && w.action !== "remote") ?? [];
         const work = use("/jobs");
@@ -378,13 +402,13 @@ export function project(id, draw) {
             ["Summary", h("div.meta", null, summary(p).map((part) => h("span", null, part)))],
           ], "wide")),
           p.waiting || mine.length ? section("Needs you", null, part(waits, () => (mine.length ? [
-            h("div.rows", null, mine.map((i) => waitingRow(i, false))),
+            h("div.rows", null, mine.map((i) => waitingRow({ ...i, task: i.task ?? aim(i) }, false))),
             reads() && h("p.note.quiet", null, "To decide, open the Agent Hub with /oms in Pi, in this project."),
-            cut && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
+            cut && mine.length < p.waiting && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
           ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
           talks(p),
-          runs.length > 0 && section("At work", null, h("div.rows", null, runs.map((w) => liveRow(w, p.name)))),
-          news.length > 0 && fold(`news ${id}`, false, troubles(news), h("div.rows", null, news.map((i) => waitingRow(i, false)))),
+          runs.length > 0 && section("At work", null, h("div.rows", null, runs.map((w) => liveRow(w, null, false)))),
+          news.length > 0 && fold(`news ${id}`, false, [cut && "At least ", troubles(news)], h("div.rows", null, news.map((i) => waitingRow(i, false)))),
           goals(id, p.root),
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
           bench.render(),
@@ -399,8 +423,6 @@ export function project(id, draw) {
   };
 }
 
-/// The nodes and partitions of a cluster that take no job, as of the last look.
-const ill = (m, dated = true) => m.off?.length > 0 && h("span.off", null, m.off.join("; "), dated && [", ", when(m.looked_at)]);
 /// Slurm has names like nvidia_geforce_rtx_4070.
 const free = (gpus) => {
   const some = gpus.filter((g) => g.free).map((g) => `${g.free} \u00d7 ${g.kind.replace(/^nvidia_|geforce_/g, "").replaceAll("_", " ")}`);
@@ -414,7 +436,7 @@ const roomRow = (m) => line("a.row.machine", { href: to.machine(m.name), "data-k
 /// How it last stood, what it is good for and what is wrong with it. Its own page has the rest.
 const machineRow = (m) => line("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, {
   lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, m.name),
-  meta: CLOSED.includes(m.state) ? [m.tailscale?.os, m.role] : [stands(m), m.gpus?.length > 0 && h("span.free", null, free(m.gpus)), h("span.what", null, m.note || m.hardware || "OMS has not looked at it yet."), ill(m)],
+  meta: CLOSED.includes(m.state) ? [m.tailscale?.os, m.role] : [stands(m), ill(m), m.gpus?.length > 0 && h("span.free", null, free(m.gpus)), h("span.what", null, m.note || m.hardware || "OMS has not looked at it yet.")],
   side: m.state === "expired" && omsState(m.state),
 });
 
@@ -424,8 +446,8 @@ export function machines() {
     render() {
       const r = use("/machines");
       return [title("Machines", button("Reload list", () => refresh(r.path))), part(r, (d) => {
-        const closed = d.machines.filter((m) => CLOSED.includes(m.state));
-        const on = d.machines.filter((m) => !closed.includes(m));
+        const on = usable(d);
+        const closed = d.machines.filter((m) => !on.includes(m));
         return [
           h("p.note.quiet", null, "As OMS last heard of them. This page connects to no machine."),
           on.length > 0 && h("div.rows", null, on.map(machineRow)),
@@ -446,7 +468,7 @@ export function jobs() {
         const [live, over] = [true, false].map((is) => d.jobs.filter((j) => Boolean(j.live) === is));
         return [
           h("p.note.quiet", null, "What OMS started on other machines, as it last heard. This page asks none of them."),
-          live.length > 0 && section("Running and queued", null, jobTable(live)),
+          live.length > 0 && section("Not ended", null, jobTable(live)),
           over.length > 0 && section("Ended", null, jobTable(over)),
           !d.jobs.length && empty("OMS has started nothing on another machine."),
         ];
@@ -482,7 +504,7 @@ export function usage(draw) {
         h("div.tools", null, choice("Period", DAYS, days, (v) => { days = v; draw(); }), choice("Grouped by", BY, by, (v) => { by = v; draw(); })),
         part(use(`/usage?days=${days}&by=${by}`), ({ summary: s }) => [
           section("Left in your plans", h("span.quiet", null, "as each provider last said it"), s.quota.length ? logins(s.quota) : empty("No provider reported its plan in this period.")),
-          section("Runs that ended", [h("span.quiet", null, `since ${stamp(s.since).slice(0, 10)}`), s.groups.length > 0 && h("button.narrow", { type: "button", "aria-pressed": String(all), onclick: () => { all = !all; draw(); } }, all ? "Fewer numbers" : "All numbers")],
+          section("Runs that ended", [h("span.quiet", null, `since ${stamp(s.since).slice(0, 10)}`), s.groups.length > 0 && h("button.narrow", { type: "button", onclick: () => { all = !all; draw(); } }, all ? "Fewer numbers" : "All numbers")],
             s.groups.length ? table("Runs that ended", [[BY.find(([k]) => k === by)[1]], ["Runs", n], ["Succeeded", more], ["Failed", n], ["Cancelled", more], ["Median time", more],
               ["Input tokens", n], ["Output tokens", n], ["Of input cached", more], ["Runs without a token count", more], ["Checks passed", more], ["Patches taken", more]], s.groups.map(group), all)
               : empty("No run ended in this period.")),

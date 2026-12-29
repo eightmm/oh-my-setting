@@ -147,6 +147,7 @@ input[type="search"] { width: 260px; }
 .home > header h1 { font-size: 34px; line-height: 42px; letter-spacing: -.028em; }
 .home > header h1 span { white-space: nowrap; }
 .home > header p { display: flex; flex-wrap: wrap; gap: 0 16px; margin-top: 2px; }
+.home > header > .off { display: block; margin-top: 4px; overflow-wrap: anywhere; }
 .home > .board, .home > .first { grid-column: 1; }
 .home > .beside { grid-column: 2; grid-row: 3 / span 2; }
 .cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
@@ -198,7 +199,7 @@ a.row:hover, button.row:hover { background: var(--raise) !important; }
 .meta > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .meta > :is(.last, .off, .stands, .why) { flex: 0 1 100%; }
 .meta > :is(.off, .stands, .why) { white-space: normal; overflow-wrap: anywhere; }
-.meta > .off { color: var(--warn); }
+.off { color: var(--warn); }
 .meta > .what { flex: 0 1 100%; white-space: normal; }
 .machine { align-items: start !important; }
 .row .what code { font-size: 12.5px; }
@@ -211,7 +212,7 @@ a.row:hover, button.row:hover { background: var(--raise) !important; }
 .facts dt { color: var(--dim); font-size: 13px; }
 .facts dd { overflow-wrap: anywhere; min-width: 0; }
 .facts.wide { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px 24px; background: var(--sheet); border-radius: 14px; padding: 16px 18px; }
-.facts.wide > [data-key="Note"] { grid-column: 1 / -1; }
+.facts.wide > :is([data-key="Tailscale"], [data-key="Note"], [data-key="Stops when"], [data-key="Progress"]) { grid-column: 1 / -1; }
 .facts details { margin-top: 2px; }
 .facts pre { max-height: 280px; overflow: auto; margin-top: 4px; padding: 6px; background: var(--page); white-space: pre-wrap; overflow-wrap: anywhere; }
 .goal { background: var(--sheet); border-radius: 14px; padding: 14px 18px; }
@@ -498,7 +499,8 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .row > .tile { grid-row: 1 / span 2; align-self: start; margin-top: 2px; }
   .row > :is(.body, .side) { grid-column: 2; }
   .row .side { flex-direction: row; gap: 14px; }
-  .beside .row, .row.job { display: flex; }
+  /* A reason takes the whole width, above the state. */
+  :is(.beside .row, .row.job):not(:has(.why)) { display: flex; }
   .run, .alone { grid-template-columns: minmax(0, 1fr); }
   .run > :is(.body, .side), .alone > :is(.body, .side) { grid-column: 1; }
   .row .root { display: none; }
@@ -506,10 +508,8 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .login { grid-template-columns: 84px minmax(0, 1fr); gap: 0 10px; padding: 7px 0; border-radius: 0; }
   .login + .login { border-top: 1px solid var(--line); }
   .login h3 { grid-row: 1 / span 9; flex-direction: column; justify-content: start; gap: 0; font-size: 14px; }
-  .window { grid-column: 2; grid-template-columns: minmax(0, 11ch) minmax(30px, 1fr) 4.5ch 5.5ch; padding: 2px 0; }
+  .window { grid-column: 2; grid-template-columns: minmax(0, 11ch) minmax(24px, 1fr) minmax(4.5ch, auto) 5.5ch; padding: 1px 0; }
   .window > .num { text-align: right; }
-  .choice { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
-  .choice button { flex: none; }
   .tools label:has(select) { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .tools label:has(select):has(+ .check) { flex: 1; flex-wrap: nowrap; }
   .tools select { flex: 1; min-width: 0; max-width: 100%; }

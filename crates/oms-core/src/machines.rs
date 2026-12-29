@@ -1265,9 +1265,12 @@ pub fn why(r: &Record) -> Option<String> {
             Some(format!("never started{}", why.unwrap_or_default()))
         }
         (Progress::Running, Some(s)) if s.held => Some("on hold, not checked".into()),
-        (Progress::Running, _) => slurm?.rows.iter().find_map(|row| row.reason.clone()),
+        (Progress::Running, _) => {
+            let reason = slurm?.rows.iter().find_map(|row| row.reason.as_ref())?;
+            Some(format!("waits: {reason}"))
+        }
         (Progress::Ended(0), _) => None,
-        (Progress::Ended(code), Some(s)) => Some(format!("{}, exit {code}", s.state)),
+        (Progress::Ended(code), Some(s)) => Some(format!("Slurm: {}, exit {code}", s.state)),
         (Progress::Ended(code), None) => Some(format!("exit {code}")),
         (Progress::Unknown, Some(s)) if !s.state.is_empty() => {
             Some(format!("last heard: {}", s.state))
@@ -1620,7 +1623,12 @@ mod tests {
         for (progress, state, want, reason) in [
             ("running", "PENDING", Phase::Queued, None),
             ("running", "2 RUNNING, 1 PENDING", Phase::Running, None),
-            ("ended", "FAILED", Phase::Failed, Some("FAILED, exit 3")),
+            (
+                "ended",
+                "FAILED",
+                Phase::Failed,
+                Some("Slurm: FAILED, exit 3"),
+            ),
             ("never", "", Phase::Failed, Some("never started")),
             (
                 "unknown",
@@ -1635,6 +1643,11 @@ mod tests {
             assert_eq!(why(&record).as_deref(), reason, "{progress} {state}");
         }
         let mut held = record("running", "PENDING");
+        held.slurm.as_mut().unwrap().rows = vec![slurm::Job {
+            reason: Some("Resources".into()),
+            ..Default::default()
+        }];
+        assert_eq!(why(&held).as_deref(), Some("waits: Resources"));
         held.slurm.as_mut().unwrap().held = true;
         assert_eq!(why(&held).as_deref(), Some("on hold, not checked"));
         let lost = words(&record("lost", "gone"), &lab);
