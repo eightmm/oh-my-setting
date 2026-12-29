@@ -327,6 +327,26 @@ pub async fn capture(spec: Spec) -> Result<(i32, String, String)> {
     }
 }
 
+/// The same for output of any size, which `sink` sees as it comes: exit code and stderr.
+pub async fn pour(spec: Spec, mut sink: impl FnMut(&[u8])) -> Result<(i32, String)> {
+    let (_keep, cancel) = watch::channel(false);
+    let mut helper = None;
+    let started = |id: ProcessId| helper = Some(Helper::new(&id));
+    let all = |bytes: &[u8]| {
+        sink(bytes);
+        true
+    };
+    let exit = stream(spec, None, cancel, started, all).await?;
+    drop(helper);
+    match exit.end {
+        End::Exited(code) => Ok((code, exit.stderr)),
+        _ => Err(Failure::new(
+            FailureKind::Timeout,
+            "helper command timed out",
+        )),
+    }
+}
+
 /// Process groups of the probes and short helpers that run now. Each has a group of
 /// its own, which a signal to this process does not reach, so a stop signal ends them
 /// here first. Runs and jobs are not listed: they end their own way, or outlive us.

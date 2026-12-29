@@ -41,7 +41,7 @@ export function repository(g: GitState): string {
 	const upstream = g.ahead === null || g.behind === null ? "no upstream" : `${g.ahead} ahead, ${g.behind} behind upstream`;
 	const files = [
 		g.conflicts && `${g.conflicts} in conflict`,
-		(g.changed || g.added || g.deleted) && `${g.changed} changed (+${g.added} -${g.deleted})`,
+		(g.changed || g.added || g.deleted) && `${g.changed} changed${g.added === null ? "" : ` (+${g.added} -${g.deleted})`}`,
 		g.staged && `${g.staged} staged`,
 		g.untracked && `${g.untracked} untracked`,
 	].filter(Boolean);

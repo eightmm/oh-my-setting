@@ -14,6 +14,10 @@ use std::{
     time::Duration,
 };
 
+mod reader;
+pub(crate) use reader::Reader;
+pub use reader::Withheld;
+
 /// Enough to read; the file itself is not cut.
 const MAX_TEXT: u64 = 512 * 1024;
 const MAX_FILES: usize = 2000;
@@ -33,6 +37,9 @@ pub struct Patch {
     pub cut: u64,
     /// Binds a selection in the Hub to the original worker output.
     pub tree: Option<String>,
+    /// What `text` holds only the names of. None for a reader who gets it whole.
+    #[serde(skip)]
+    pub withheld: Withheld,
 }
 
 fn prefix(patch: &Path, limit: u64) -> Result<(String, u64)> {
@@ -49,25 +56,6 @@ fn prefix(patch: &Path, limit: u64) -> Result<(String, u64)> {
     }
     let cut = size.saturating_sub(bytes.len() as u64);
     Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
-}
-
-impl Patch {
-    pub(crate) fn of(
-        mut files: Vec<Changed>,
-        text: String,
-        cut: u64,
-        tree: Option<String>,
-    ) -> Self {
-        let more = files.len().saturating_sub(MAX_FILES);
-        files.truncate(MAX_FILES);
-        Self {
-            files,
-            more,
-            text,
-            cut,
-            tree,
-        }
-    }
 }
 
 /// The paths in `M<TAB>path` and `R100<TAB>old<TAB>new`.
@@ -198,23 +186,48 @@ impl Api {
 }
 
 impl Manager {
+    /// Whole, for who decides on it in Pi.
     pub async fn patch(&self, id: &str) -> Result<Patch> {
-        self.patch_up_to(id, MAX_TEXT).await
+        let (patch, tree) = self.patch_file(id)?;
+        let (text, cut) = prefix(&patch, MAX_TEXT)?;
+        let mut files = workspace::counts(&patch).await?;
+        let more = files.len().saturating_sub(MAX_FILES);
+        files.truncate(MAX_FILES);
+        Ok(Patch {
+            files,
+            more,
+            text,
+            cut,
+            tree,
+            withheld: Withheld::default(),
+        })
     }
 
-    /// With more of its text, for who can go on reading.
-    pub async fn patch_up_to(&self, id: &str, limit: u64) -> Result<Patch> {
+    /// With more of its text, but without that of files whose names often hold keys: for the
+    /// browser, where also who may only look sees it.
+    pub fn patch_to_show(&self, id: &str, limit: usize) -> Result<Patch> {
+        let (patch, tree) = self.patch_file(id)?;
+        let mut file = std::fs::File::open(patch)?;
+        let mut seen = Reader::new(limit);
+        let mut piece = vec![0; 64 * 1024];
+        loop {
+            match file.read(&mut piece)? {
+                0 => return Ok(seen.done(tree)),
+                n => seen.push(&piece[..n]),
+            }
+        }
+    }
+
+    /// Where the patch of a run is, and what it makes of the files.
+    fn patch_file(&self, id: &str) -> Result<(PathBuf, Option<String>)> {
         let run = self.get(id)?;
         if run.patch.is_none() {
             return Err(crate::types::Failure::invalid(format!(
                 "run {id} has no patch"
             )));
         }
-        let patch = self.store.patch(id);
-        let (text, cut) = prefix(&patch, limit)?;
-        let files = workspace::counts(&patch).await?;
         let tree = run.patch_identity.map(|identity| identity.tree);
-        Ok(Patch::of(files, text, cut, tree))
+        Ok((self.store.patch(id), tree))
     }
 
     /// A main often puts a patch in with Git itself. After a turn, notes which of the

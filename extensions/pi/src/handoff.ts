@@ -88,6 +88,8 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 	let pending: { brief: string; model: Model; here: string; leaf: string | null; goal?: string } | undefined;
 	let receive: ((prompt?: string, model?: Model) => Promise<void>) | undefined;
 	let landing = false;
+	/** The command works; the session can be replaced at any moment. */
+	let going = false;
 	/** The turn has ended, so the command may take the brief. */
 	let settledOnce = false;
 	/** The user spoke in this session after the tool was called. */
@@ -204,6 +206,10 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 		get waiting(): boolean {
 			return pending !== undefined;
 		},
+		/** From the tool's call until the brief has arrived: a message in between would end up nowhere, or in its place. */
+		get busy(): boolean {
+			return pending !== undefined || going || receive !== undefined || landing;
+		},
 
 		/** The agent has ended its turn: time to go, unless the user stopped it. */
 		settled(aborted: boolean, ctx: ExtensionContext): void {
@@ -228,6 +234,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			const { brief, model, here, leaf, goal } = pending;
 			pending = undefined;
 			const current = host.sessionGuard(here);
+			going = true;
 			try {
 				current();
 				// Read when the command actually switches, after the old turn settles.
@@ -278,6 +285,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 				});
 				if (cancelled) ctx.ui.notify("Another extension refused the new session; this one goes on.", "warning");
 			} finally {
+				going = false;
 				delete shelf[HANDED];
 				host.release();
 			}

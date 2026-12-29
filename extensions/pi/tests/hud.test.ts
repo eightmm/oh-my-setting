@@ -5,7 +5,7 @@ import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/prot
 import { clock, middle, provider as describe, who } from "../src/format.ts";
 import { goesOn, Hud, type HudHost } from "../src/hud.ts";
 import { above } from "../src/pane.ts";
-import { elsewhere } from "../src/status.ts";
+import { elsewhere, repository } from "../src/status.ts";
 import { activity, band, column, command, compact, goal, hosted, label, NARROW, needed, type Paint, quota, span, type View, work } from "../src/view.ts";
 
 const now = 1_800_000_000;
@@ -259,6 +259,11 @@ test("a repository is shown as it is", () => {
 	assert.deepEqual(work(git({ name: null }), theme), []);
 	assert.deepEqual(work(git({ changed: 1 }), theme), ["1 file"]);
 	assert.equal(work(git({ changed: 2, untracked: 1, staged: 2, ahead: 1, behind: 4, added: 5, deleted: 6, conflicts: 1 }), theme).join(" · "), "✗ 1 in conflict · 2 files +5 −6 · 1 new · 2 staged · ↑1 ↓4");
+	// A partial clone may lack what is needed to count its lines.
+	const unknown = git({ changed: 2, added: null, deleted: null });
+	assert.equal(work(unknown, theme).join(" · "), "2 files");
+	assert.match(repository(unknown), /; 2 changed$/);
+	assert.match(repository(git({ changed: 2, added: 5 })), /; 2 changed \(\+5 -0\)$/);
 	assert.match(side(git({ changed: 16, added: 519, deleted: 40, untracked: 54, commit: "9309547a" })), /^ oh-my-setting · main 9309547a\n 16 files \+519 −40 · 54 new$/m);
 	assert.match(compact({ ...heavy(), attention: [] }, theme, 120, now).join("\n"), /✗ 1 in conflict/);
 });

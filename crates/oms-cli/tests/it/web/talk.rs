@@ -1,0 +1,1102 @@
+//! Conversations that are open in Pi: the real server, and stand-ins for the socket of a Pi.
+use super::*;
+use std::{
+    os::unix::net::{UnixListener, UnixStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+    },
+};
+
+const S1: &str = "0199aa00-0000-7000-8000-000000000001";
+const S2: &str = "0199aa00-0000-7000-8000-000000000002";
+
+/// One sample of each line and of each body, which the extension and the page are tested with
+/// as well.
+fn sample() -> Value {
+    serde_json::from_str(include_str!("../../../../../tests/fixtures/pi-chat.json")).unwrap()
+}
+
+/// What a Pi says of itself, with these fields instead of the sample's.
+fn greeting(rig: &Rig, pid: u32, more: Value) -> Value {
+    let mut said = sample()["greeting"]["working"].take();
+    said["pid"] = pid.into();
+    said["cwd"] = rig.repo.display().to_string().into();
+    with(said, more)
+}
+
+fn with(mut said: Value, more: Value) -> Value {
+    for (name, value) in more.as_object().unwrap() {
+        said[name] = value.clone();
+    }
+    said
+}
+
+/// The sample's page of a conversation as this Pi says it.
+fn talked(said: &Value, more: Value) -> String {
+    let said = with(sample()["answer"]["talk"].take(), said.clone());
+    format!("{}\n", with(said, more))
+}
+
+/// The socket of a Pi, served by a thread for each connection.
+struct Pi {
+    path: PathBuf,
+    over: Arc<AtomicBool>,
+    /// How often somebody came.
+    met: Arc<AtomicUsize>,
+    said: Arc<Mutex<Value>>,
+    heard: Arc<Mutex<Vec<Value>>>,
+}
+
+impl Pi {
+    fn raw(
+        rig: &Rig,
+        pid: u32,
+        serve: impl Fn(&mut UnixStream) -> std::io::Result<()> + Send + Sync + 'static,
+    ) -> Self {
+        let dir = rig.home.join(STATE).join("pi");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{pid}.sock"));
+        let listener = UnixListener::bind(&path).unwrap();
+        let pi = Self {
+            path,
+            over: Arc::default(),
+            met: Arc::default(),
+            said: Arc::default(),
+            heard: Arc::default(),
+        };
+        let (over, met, serve) = (pi.over.clone(), pi.met.clone(), Arc::new(serve));
+        std::thread::spawn(move || {
+            for io in listener.incoming() {
+                if over.load(SeqCst) {
+                    return;
+                }
+                met.fetch_add(1, SeqCst);
+                let (serve, mut io) = (serve.clone(), io.unwrap());
+                // The other end may go at any moment.
+                std::thread::spawn(move || drop(serve(&mut io)));
+            }
+        });
+        pi
+    }
+
+    /// Greets, hears one request and answers it; without an answer it keeps the connection.
+    fn open(
+        rig: &Rig,
+        said: Value,
+        answer: impl Fn(&Value, &Value) -> Option<String> + Send + Sync + 'static,
+    ) -> Self {
+        let pid = said["pid"].as_u64().unwrap() as u32;
+        let (now, heard) = (
+            Arc::new(Mutex::new(said)),
+            Arc::<Mutex<Vec<Value>>>::default(),
+        );
+        let (greets, hears) = (now.clone(), heard.clone());
+        let mut pi = Self::raw(rig, pid, move |io| {
+            let said = greets.lock().unwrap().clone();
+            io.write_all(format!("{said}\n").as_bytes())?;
+            let mut line = String::new();
+            BufReader::new(&mut *io).read_line(&mut line)?;
+            if line.is_empty() {
+                return Ok(());
+            }
+            let asked: Value = serde_json::from_str(&line)?;
+            // The real one does nothing for an asker that has left.
+            io.set_nonblocking(true)?;
+            if io.read(&mut [0]).is_ok() {
+                return Ok(());
+            }
+            io.set_nonblocking(false)?;
+            hears.lock().unwrap().push(asked.clone());
+            match answer(&said, &asked) {
+                Some(text) => io.write_all(text.as_bytes()),
+                None => io.read(&mut [0]).map(drop),
+            }
+        });
+        (pi.said, pi.heard) = (now, heard);
+        pi
+    }
+
+    /// One that has the sample's conversation to tell.
+    fn talks(rig: &Rig, said: Value) -> Self {
+        Self::open(rig, said, |said, _| Some(talked(said, json!({}))))
+    }
+
+    fn heard(&self) -> Vec<Value> {
+        self.heard.lock().unwrap().clone()
+    }
+}
+
+impl Drop for Pi {
+    fn drop(&mut self) {
+        self.over.store(true, SeqCst);
+        let _ = UnixStream::connect(&self.path);
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// A tmux that has these sessions: name, directory, the account and the pane of each.
+fn sessions(rig: &Rig, all: &[(&str, &Path, &str, &str)]) {
+    let line = |(name, dir, account, pane): &(&str, &Path, &str, &str)| {
+        format!(
+            "$1 0 50 1:5:{account} {pane} [{pane}] {name}:{}\n",
+            dir.display()
+        )
+    };
+    rig.put("tmux.list", &all.iter().map(line).collect::<String>());
+    let text =
+        "#!/bin/sh\ncase \"$*\" in *list-sessions*) cat \"$HOME/tmux.list\";; *) exit 1;; esac\n";
+    rig.program("bin/tmux", text);
+}
+
+fn told(web: &Web, path: &str) -> Value {
+    let mut body = web.read(path);
+    body.as_object_mut().unwrap().remove("now");
+    body
+}
+
+#[test]
+fn the_conversations_of_open_sessions_are_listed_and_shown() {
+    let rig = Rig::new();
+    // As on a computer where the state directory got another name: Pi goes through the link.
+    fs::create_dir_all(rig.home.join(".local/state/oms-v2")).unwrap();
+    std::os::unix::fs::symlink("oms-v2", rig.home.join(STATE)).unwrap();
+    let elsewhere = rig.home.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    sessions(
+        &rig,
+        &[
+            ("repo", &rig.repo, "", "%5"),
+            ("other", &elsewhere, "", "%6"),
+            // The CLI of an account is no Pi.
+            ("repo@work", &rig.repo, "work", "%7"),
+        ],
+    );
+    let web = Web::known(&rig);
+    let of = |dir: &Path| {
+        let all = web.read("/projects?all=1")["projects"].take();
+        let mut all = all.as_array().unwrap().iter();
+        all.find(|p| p["root"] == dir.display().to_string())
+            .unwrap()["id"]
+            .clone()
+    };
+    let other = json!({"terminal": "other", "project_id": of(&elsewhere)});
+    let none = json!({"sessions": [], "silent": [], "others": [
+        {"terminal": "repo", "project_id": of(&rig.repo)}, other,
+    ]});
+    assert_eq!(told(&web, "/sessions"), none, "no Pi has ever listened");
+
+    let pi = Pi::talks(&rig, greeting(&rig, 4242, json!({})));
+    let http = sample()["http"].take();
+    let ours = json!({
+        "project_id": of(&rig.repo),
+        "directory": rig.repo.display().to_string(),
+    });
+    let row = with(http["session"]["session"].clone(), ours);
+    let mut want = http["sessions"].clone();
+    want["sessions"][0] = row.clone();
+    want["silent"] = json!([]);
+    want["others"] = json!([other]);
+    assert_eq!(told(&web, "/sessions"), want);
+
+    // The same body as the page is tested with, but for what is hidden or cut anew here.
+    let mut want = http["session"].clone();
+    want["session"] = row.clone();
+    let args = &mut want["entries"][1]["calls"][0]["args"];
+    *args = args
+        .as_str()
+        .unwrap()
+        .replace("hunter2hunter2", "[redacted]")
+        .into();
+    (want["entries"][2]["text"], want["entries"][2]["cut"]) = (json!("no such"), json!(17));
+    let path = format!("/sessions/{S1}");
+    assert_eq!(told(&web, &path), want);
+    web.read(&format!("{path}?after=e1&limit=500"));
+    web.read(&format!("{path}?before=e1"));
+    let asked = sample()["request"].take();
+    let newest = json!({"v": 1, "op": "talk", "session": S1, "limit": 50});
+    assert_eq!(
+        pi.heard(),
+        [newest, asked["talk"].clone(), asked["earlier"].clone()]
+    );
+    for wrong in ["after=e1&before=e2", "after=", "limit=x", "run=1"] {
+        let got = web.get(&format!("/api/v1{path}?{wrong}"));
+        assert_eq!(
+            (got.status, got.kind().as_str()),
+            (400, "invalid_request"),
+            "{wrong}"
+        );
+    }
+    assert_eq!(pi.heard().len(), 3);
+
+    // A Pi that crashed, and what is no socket or none of a Pi.
+    let dir = pi.path.parent().unwrap();
+    drop(UnixListener::bind(dir.join("1.sock")).unwrap());
+    fs::write(dir.join("2.sock"), "").unwrap();
+    std::os::unix::fs::symlink(&pi.path, dir.join("3.sock")).unwrap();
+    // One outside tmux in no project, and one that has the same conversation.
+    let outside = with(
+        sample()["greeting"]["outside"].take(),
+        json!({"pid": 5, "session": S2, "cwd": "/nowhere"}),
+    );
+    let second = Pi::talks(&rig, outside);
+    let third = Pi::talks(&rig, greeting(&rig, 6, json!({"pane": null, "boot": "0b"})));
+    let all = web.read("/sessions");
+    let mut rows = all["sessions"].as_array().unwrap().clone();
+    rows.sort_by_key(|r| r["pid"].as_u64());
+    let facts = |r: &Value| ["pid", "id", "project_id", "terminal", "twice"].map(|k| r[k].clone());
+    let ours = of(&rig.repo);
+    let row = |pid: u32, id: &str, ours: Value, terminal: Value, twice: bool| {
+        [json!(pid), json!(id), ours, terminal, json!(twice)]
+    };
+    assert_eq!(
+        rows.iter().map(facts).collect::<Vec<_>>(),
+        [
+            row(5, S2, Value::Null, Value::Null, false),
+            row(6, S1, ours.clone(), Value::Null, true),
+            row(4242, S1, ours, json!("repo"), true),
+        ]
+    );
+    assert_eq!(all["silent"], json!([]));
+    assert_eq!(web.read(&path)["session"]["twice"], true);
+
+    // It is read by any login and by nobody without one.
+    let closed = |id: &str| web.get(&format!("/api/v1/sessions/{id}")).refused();
+    let gone = "this conversation is not open in any Pi now";
+    drop((pi, third));
+    for id in [S1, "x", "..", "a%2fb", &"a".repeat(129)] {
+        assert_eq!(closed(id), (404, "not_open".into(), gone.into()), "{id}");
+    }
+    drop(second);
+    let mut web = web;
+    web.cookie.clear();
+    for path in ["/api/v1/sessions".into(), format!("/api/v1/sessions/{S1}")] {
+        assert_eq!(web.get(&path).status, 401, "{path}");
+    }
+}
+
+/// One entry as Pi tells it.
+fn entry(text: &str, cut: u64) -> Value {
+    json!({"id": "e1", "at": 1, "kind": "tool", "text": text, "cut": cut, "images": 0})
+}
+
+#[test]
+fn what_pi_says_is_shown_without_keys_and_with_all_its_lines() {
+    let mut rig = Rig::new();
+    let own = "correct horse battery";
+    rig.env.push(("WORK_KEY".into(), own.into()));
+    rig.config(
+        "[accounts.work]\nprovider = \"claude\"\nkey_env = \"WORK_KEY\"\n\
+         [accounts.away]\nprovider = \"claude\"\nkey_env = \"AWAY_KEY\"\n",
+    );
+    let key = format!("sk-ant-{}", "a1B2".repeat(8));
+    let entries = json!([
+        entry(&format!("a {key} b {own} c"), 0),
+        // The cut went through a key, and what is left of it is not known as one.
+        entry("the first line\nthe key is sk-ant-a1B2", 20),
+        // A terminal would take all that follows into an unfinished title.
+        entry("one\u{1b}]0;title\ntwo\nthree\u{202e}", 0),
+        entry(&"\u{1b}".repeat(30_000), 0),
+        {"id": key, "at": 1, "kind": "assistant", "text": "", "cut": 0, "images": 0,
+            "error": format!("401 for {key}"), "more": key,
+            "calls": [{"id": "c1", "name": "bash",
+                "args": "command: curl -d {\"password\":\"hunter2hunter2\"} x\nAPI_KEY=abcd1234abcd1234"}]},
+    ]);
+    let said = greeting(
+        &rig,
+        7,
+        json!({"name": format!("about {key}"), "why": key, "asks": {"kind": "select",
+            "title": format!("{} sk-ant-a1B2", "x ".repeat(506))}}),
+    );
+    let live = json!({"text": format!("2B2\nnext {key} then\npassword: hunt"), "cut": 9});
+    let tools = json!([{"id": "c2", "name": "bash", "args": format!("command: echo {key}")}]);
+    let more = json!({"entries": entries, "live": live, "tools": tools, "extra": key});
+    let _pi = Pi::open(&rig, said, move |said, _| Some(talked(said, more.clone())));
+
+    let web = Web::known(&rig);
+    let list = web.get("/api/v1/sessions").body;
+    let got = web.get(&format!("/api/v1/sessions/{S1}"));
+    assert_eq!(got.status, 200, "{}", got.body);
+    for secret in [&key, own, "hunt", "abcd1234", "a1B2"] {
+        assert!(!got.body.contains(secret), "{secret}: {}", got.body);
+        assert!(!list.contains(secret), "{secret}: {list}");
+    }
+    let body = got.json();
+    let text = |n: usize| body["entries"][n]["text"].as_str().unwrap();
+    assert_eq!(text(0), "a [redacted] b [redacted] c");
+    assert_eq!(text(1), "the first line\nthe key is");
+    assert_eq!(body["entries"][1]["cut"], 32);
+    assert_eq!(text(2), "one<U+001B>]0;title\ntwo\nthree\u{202e}");
+    assert!(text(3).len() <= 64 * 1024, "{}", text(3).len());
+    assert_eq!(
+        body["entries"][3]["cut"].as_u64().unwrap() as usize,
+        30_000 * 8 - text(3).len()
+    );
+    assert_eq!(
+        body["live"],
+        json!({"text": "next [redacted] then\npassword: ", "cut": 13})
+    );
+    assert_eq!(body["tools"][0]["args"], "command: echo [redacted]");
+    // Only its owner can say which keys of no known form there are.
+    drop(web);
+    let mut start = rig.command();
+    let start = start.args(["web", "--port", "0"]).stdout(Stdio::null());
+    let mut again = start.stderr(Stdio::piped()).spawn().unwrap();
+    let mut said = String::new();
+    let mut err = BufReader::new(again.stderr.take().unwrap());
+    err.read_line(&mut said).unwrap();
+    again.kill().unwrap();
+    again.wait().unwrap();
+    let missing = "oms web: AWAY_KEY is not set here, so that key is left out of what is shown \
+                   only if its form is known\n";
+    assert_eq!(said, missing);
+}
+
+/// Writes the same again and again until the other end has enough, and counts it.
+fn flood(io: &mut UnixStream, text: &[u8], count: &AtomicUsize) -> std::io::Result<()> {
+    loop {
+        count.fetch_add(io.write(text)?, SeqCst);
+    }
+}
+
+#[test]
+fn a_pi_that_says_nothing_or_nonsense_costs_a_moment_and_holds_up_nobody() {
+    let rig = Rig::new();
+    let web = Web::known(&rig);
+    let line = |pid: u32| format!("{}\n", greeting(&rig, pid, json!({"session": S2})));
+    let hold = |io: &mut UnixStream| io.read(&mut [0]).map(drop);
+    let says = |pid: u32, bytes: Vec<u8>| {
+        Pi::raw(&rig, pid, move |io| {
+            io.write_all(&bytes)?;
+            io.read(&mut [0]).map(drop)
+        })
+    };
+    let much = Arc::new(AtomicUsize::new(0));
+    let counted = much.clone();
+    let slow = line(24);
+    // As one that was stopped while many asked it: there is no room even to wait.
+    let full = rig.home.join(STATE).join("pi/19.sock");
+    fs::create_dir_all(full.parent().unwrap()).unwrap();
+    let stopped = UnixListener::bind(&full).unwrap();
+    rustix::net::listen(&stopped, 0).unwrap();
+    let _before = UnixStream::connect(&full).unwrap();
+    let _more = [50, 51, 52, 53, 54, 55, 56, 57].map(|pid| Pi::raw(&rig, pid, hold));
+    let _odd = [
+        Pi::raw(&rig, 20, hold),
+        says(21, b"\n".to_vec()),
+        says(22, b"{\"v\":1}\n".to_vec()),
+        Pi::raw(&rig, 23, move |io| flood(io, &[b'['; 4096], &counted)),
+        Pi::raw(&rig, 24, move |io| {
+            for byte in slow.bytes() {
+                io.write_all(&[byte])?;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        }),
+        says(
+            25,
+            line(25)
+                .replace("a talk", "a \u{fffd}")
+                .replace('\u{fffd}', "\\ud800")
+                .into(),
+        ),
+        says(
+            26,
+            [
+                b"{\"v\":1,\"name\":\"\xff\xfe\",".as_slice(),
+                &line(26).as_bytes()[1..],
+            ]
+            .concat(),
+        ),
+        says(27, line(27).replace("\"v\":1", "\"v\":2").into()),
+        says(28, (line(28) + "{\"v\":1}\n").into()),
+        says(29, line(29).replace(S2, "../x").into()),
+        says(30, line(30).replace("\"working\"", "\"dreaming\"").into()),
+        Pi::raw(&rig, 31, |_| Ok(())),
+        says(32, [b"[".repeat(60_000), b"\n".to_vec()].concat()),
+    ];
+    let _pi = Pi::talks(&rig, greeting(&rig, 4242, json!({})));
+    let began = Instant::now();
+    let all = web.read("/sessions");
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(1500), "{took:?}");
+    assert_eq!(all["sessions"].as_array().unwrap().len(), 1, "{all}");
+    let mut silent: Vec<_> = all["silent"].as_array().unwrap().iter().collect();
+    silent.sort_by_key(|s| s["pid"].as_u64());
+    // Elsewhere one without room refuses as one that is gone.
+    let first = if cfg!(target_os = "linux") { 19 } else { 20 };
+    let want: Vec<_> = (first..33)
+        .chain(50..58)
+        .map(|pid| json!({"pid": pid}))
+        .collect();
+    assert_eq!(silent, want.iter().collect::<Vec<_>>());
+    assert!(much.load(SeqCst) < 1024 * 1024, "{much:?}");
+    let shown = web.read(&format!("/sessions/{S1}"));
+    assert_eq!(shown["entries"].as_array().unwrap().len(), 7);
+    // It may be the one, and nobody can tell.
+    let (status, kind, why) = web.get(&format!("/api/v1/sessions/{S2}")).refused();
+    assert_eq!((status, kind.as_str()), (503, "silent"), "{why}");
+    assert!(
+        why.contains("does not answer") && why.contains("20"),
+        "{why}"
+    );
+}
+
+#[test]
+fn an_answer_that_is_none_is_given_up_and_other_pages_do_not_wait() {
+    let rig = Rig::new();
+    let web = Web::known(&rig);
+    let much = Arc::new(AtomicUsize::new(0));
+    let asks = |answer: Option<String>| {
+        let said = greeting(&rig, 40, json!({}));
+        let _pi = Pi::open(&rig, said, move |_, _| answer.clone());
+        let began = Instant::now();
+        let got = web.get(&format!("/api/v1/sessions/{S1}")).refused();
+        (got.0, got.1, got.2, began.elapsed())
+    };
+    let never = std::thread::scope(|s| {
+        let never = s.spawn(|| asks(None));
+        std::thread::sleep(Duration::from_millis(300));
+        let began = Instant::now();
+        for path in ["/overview", "/sessions", "/inbox"] {
+            web.read(path);
+        }
+        assert!(began.elapsed() < Duration::from_secs(2), "others waited");
+        never.join().unwrap()
+    });
+    let why = "Pi (PID 40) did not answer in 3 s";
+    assert_eq!((never.0, &*never.1, &*never.2), (503, "silent", why));
+    assert!((3..9).contains(&never.3.as_secs()), "{:?}", never.3);
+
+    let odd = "Pi (PID 40) answered something that OMS does not understand";
+    let entry = entry("x", 0);
+    let many = |n: usize| json!({ "entries": vec![entry.clone(); n] });
+    for (what, answer) in [
+        ("no JSON", "nonsense\n".to_string()),
+        ("a list", "[]\n".into()),
+        (
+            "another conversation",
+            talked(&greeting(&rig, 40, json!({"session": S2})), json!({})),
+        ),
+        (
+            "another process",
+            talked(&greeting(&rig, 40, json!({"boot": "ff"})), json!({})),
+        ),
+        (
+            "more than was asked for",
+            talked(&greeting(&rig, 40, json!({})), many(51)),
+        ),
+        (
+            "an unknown kind",
+            talked(
+                &greeting(&rig, 40, json!({})),
+                json!({"entries": [{"kind": "x"}]}),
+            ),
+        ),
+        ("a deep one", "[".repeat(1_000_000) + "\n"),
+    ] {
+        let got = asks(Some(answer));
+        assert_eq!((got.0, &*got.1, &*got.2), (502, "failed", odd), "{what}");
+    }
+    // It breaks off, and it never ends.
+    assert_eq!(asks(Some("{\"v\":1".into())).0, 503);
+    let counted = much.clone();
+    let _pi = Pi::raw(&rig, 41, {
+        let said = format!("{}\n", greeting(&rig, 41, json!({"session": S2})));
+        move |io| {
+            io.write_all(said.as_bytes())?;
+            BufReader::new(&mut *io).read_line(&mut String::new())?;
+            flood(io, &[b' '; 64 * 1024], &counted)
+        }
+    });
+    let got = web.get(&format!("/api/v1/sessions/{S2}")).refused();
+    assert_eq!((got.0, got.1.as_str()), (503, "silent"));
+    assert!((4..6).contains(&(much.load(SeqCst) >> 20)), "{much:?}");
+
+    // Words of Pi for what it refuses.
+    let answers = sample()["answer"].take();
+    let refuses = |name: &str| {
+        let answer = format!("{}\n", answers[name]);
+        let got = asks(Some(answer));
+        (got.0, got.1, got.2)
+    };
+    let gone = (
+        404,
+        "not_open".into(),
+        "another conversation is open here".into(),
+    );
+    assert_eq!(refuses("elsewhere"), gone);
+    let old = (
+        502,
+        "failed".into(),
+        "Pi: this Pi does not know that".into(),
+    );
+    assert_eq!(refuses("unsupported"), old);
+}
+
+/// The next event of this kind.
+fn until(page: &mut Page, name: &str) -> Value {
+    let began = Instant::now();
+    loop {
+        // Every 15 seconds something comes in any case.
+        assert!(began.elapsed() < WAIT, "no {name}");
+        let (_, kind, data) = page.next();
+        if kind == name {
+            return data;
+        }
+    }
+}
+
+#[test]
+fn a_page_that_follows_a_conversation_hears_of_it_and_no_other_does() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    let web = Web::known(&rig);
+    let one = Pi::talks(&rig, greeting(&rig, 4242, json!({})));
+    let two = Pi::talks(&rig, greeting(&rig, 4243, json!({"session": S2})));
+    std::thread::sleep(Duration::from_millis(1500));
+    let met = |pi: &Pi| pi.met.load(SeqCst);
+    assert_eq!((met(&one), met(&two)), (0, 0), "nobody has a page");
+    let mut plain = first_page(&web, "");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((met(&one), met(&two)), (0, 0), "nobody follows one");
+
+    let mut first = Page::open(&web, &format!("?session={S1}"), None);
+    let mut second = Page::open(&web, &format!("?session={S2}"), None);
+    // It may have changed since the page was made.
+    assert_eq!(until(&mut first, "talk"), json!({"id": S1}));
+    assert_eq!(until(&mut second, "talk"), json!({"id": S2}));
+    let grow = |pi: &Pi, field: &str, to: Value| pi.said.lock().unwrap()[field] = to;
+    for (field, to) in [
+        ("rev", json!(8)),
+        ("boot", json!("beef")),
+        ("rev", json!(9)),
+    ] {
+        std::thread::sleep(Duration::from_millis(1300));
+        let began = Instant::now();
+        grow(&one, field, to);
+        let (_, name, data) = first.next();
+        assert_eq!((name.as_str(), data), ("talk", json!({"id": S1})));
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+    // Every page is told that a Pi went, and who follows it that it does not answer.
+    let was = met(&one);
+    drop(one);
+    let mut names = [first.next().1, first.next().1];
+    names.sort();
+    assert_eq!(names, ["sessions", "talk"]);
+    // Whatever was only for one of them, the others did not get.
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    for page in [&mut plain, &mut second] {
+        assert_eq!(page.next().1, "sessions");
+        assert_eq!(page.next().1, "run");
+    }
+    // It is open again.
+    let one = Pi::talks(&rig, greeting(&rig, 4242, json!({})));
+    assert_eq!(until(&mut first, "talk"), json!({"id": S1}));
+    assert!(was > 3, "{was}");
+
+    drop((first, second, plain));
+    std::thread::sleep(Duration::from_millis(2500));
+    let before = (met(&one), met(&two));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((met(&one), met(&two)), before, "nobody is there any more");
+}
+
+#[test]
+fn a_pi_that_does_not_answer_holds_up_no_other_news() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    let hold = |io: &mut UnixStream| io.read(&mut [0]).map(drop);
+    let _silent = [1, 2, 3].map(|pid| Pi::raw(&rig, pid, hold));
+    let pi = Pi::talks(&rig, greeting(&rig, 4242, json!({})));
+    let web = Web::known(&rig);
+    let mut page = Page::open(&web, &format!("?session={S1}"), None);
+    until(&mut page, "talk");
+    let mut run = at_work(&rig, "r1");
+    save(&store, &run);
+    until(&mut page, "run");
+    for n in 1..6 {
+        run.seq += 1;
+        let began = Instant::now();
+        save(&store, &run);
+        pi.said.lock().unwrap()["rev"] = json!(100 + n);
+        let mut names = [page.next().1, page.next().1];
+        names.sort();
+        assert_eq!(names, ["run", "talk"]);
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
+    // Runs and conversations share the places.
+    for n in 0..7 {
+        save(&store, &at_work(&rig, &format!("q{n}")));
+    }
+    let _seven: Vec<_> = (0..7)
+        .map(|n| Page::open(&web, &format!("?run=q{n}"), None))
+        .collect();
+    let got = web.get(&format!("/api/v1/stream?session={S2}")).refused();
+    let full = "8 runs and conversations are followed already";
+    assert_eq!(got, (503, "busy".into(), full.into()));
+    assert_eq!(web.get("/api/v1/stream?run=r1").status, 503);
+    let _same = Page::open(&web, &format!("?session={S1}"), None);
+    for wrong in [
+        format!("run=r1&session={S1}"),
+        "session=".into(),
+        "session=a%20b".into(),
+    ] {
+        assert_eq!(
+            web.get(&format!("/api/v1/stream?{wrong}")).status,
+            400,
+            "{wrong}"
+        );
+    }
+}
+
+/// Asks as the page does, below `/api/v1/`.
+#[cfg(target_os = "linux")]
+fn post(web: &Web, what: &str, body: &Value) -> Got {
+    let path = format!("/api/v1/{what}");
+    web.send("POST", &path, &web.ours(), &body.to_string())
+}
+
+/// The status and the body, but for the time that each has.
+#[cfg(target_os = "linux")]
+fn said(got: &Got) -> (u16, Value) {
+    let mut body = got.json();
+    assert!(body.as_object_mut().unwrap().remove("now").is_some());
+    (got.status, body)
+}
+
+/// One that carries out what it is told, in the words of the sample.
+#[cfg(target_os = "linux")]
+fn obeys(rig: &Rig, pid: u32) -> Pi {
+    Pi::open(rig, greeting(rig, pid, json!({})), |_, asked| {
+        let op = asked["op"].as_str().unwrap();
+        Some(format!("{}\n", sample()["answer"][op]))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn log(rig: &Rig) -> Vec<Value> {
+    let lines = rig.read(ACTIONS);
+    let lines = lines.lines().map(|l| serde_json::from_str(l).unwrap());
+    lines.collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_message_reaches_the_one_pi_that_it_is_for_and_the_log_has_no_word_of_it() {
+    let rig = Rig::new();
+    let mut run = at_work(&rig, "r1");
+    run.session = Some(S1.into());
+    save(&store(&rig), &run);
+    run.id = "alone".into();
+    run.session = None;
+    save(&store(&rig), &run);
+    let pi = obeys(&rig, 4242);
+    let other = Pi::talks(&rig, greeting(&rig, 4243, json!({"session": S2})));
+    let mut web = Web::acting(&rig);
+    let (http, request) = (sample()["http"].take(), sample()["request"].take());
+    let (send, stop) = (format!("sessions/{S1}/send"), format!("sessions/{S1}/stop"));
+    for (path, body, asked, answer) in [
+        (&*send, "send", "send", "sent"),
+        (&*stop, "stop", "stop", "stopped"),
+        ("runs/r1/tell", "tell", "tell", "told"),
+    ] {
+        let got = post(&web, path, &http[body]);
+        assert_eq!(said(&got), (200, http[answer].clone()), "{path}");
+        assert_eq!(pi.heard().last(), Some(&request[asked]));
+    }
+    // A server that was started anew knows of no message, and Pi knows them all by their id.
+    drop(web);
+    web = Web::acting(&rig);
+    assert_eq!(post(&web, &send, &http["again"]).status, 200);
+    assert_eq!(pi.heard().last(), Some(&request["again"]));
+    assert_eq!(pi.heard().len(), 4);
+    let got = post(&web, "runs/alone/tell", &http["tell"]);
+    let why = "this run was not started from a conversation in Pi";
+    let refused = json!({"result": "refused", "why": why});
+    assert_eq!(said(&got), (409, refused));
+    assert_eq!(pi.heard().len(), 4);
+    assert_eq!(other.heard(), Vec::<Value>::new());
+
+    let log = log(&rig);
+    let ended: Vec<_> = log.iter().filter(|l| l["step"] == "ended").collect();
+    assert_eq!((log.len(), ended.len()), (10, 5));
+    let id = &http["send"]["id"];
+    for (line, want) in ended.iter().zip([
+        json!({"act": "send", "session": S1, "id": id, "bytes": 13, "result": "handed"}),
+        json!({"act": "stop", "session": S1, "turn": 3, "result": "asked"}),
+        json!({"act": "tell", "run": "r1", "id": id, "bytes": 18, "result": "acknowledged"}),
+        json!({"act": "send", "session": S1, "id": id, "bytes": 13, "result": "handed"}),
+        json!({"act": "tell", "run": "alone", "id": id, "bytes": 18, "result": "refused"}),
+    ]) {
+        for (name, value) in want.as_object().unwrap() {
+            assert_eq!(&line[name], value, "{line}");
+        }
+    }
+    let log = rig.read(ACTIONS);
+    for word in ["run the tests", "other file"] {
+        assert!(!log.contains(word), "{log}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_that_hides_or_runs_something_gets_to_pi() {
+    let rig = Rig::new();
+    let mut run = at_work(&rig, "r1");
+    run.session = Some(S1.into());
+    save(&store(&rig), &run);
+    let pi = obeys(&rig, 4242);
+    let mut web = Web::acting(&rig);
+    let send = format!("sessions/{S1}/send");
+    let with = |more: Value| with(sample()["http"]["send"].take(), more);
+    let hidden = |c: &str| format!("the text holds a control or invisible character (U+{c})");
+    let command = "Pi runs no commands from here; begin with a word";
+    for (text, why) in [
+        ("a\u{1b}[31mb", &*hidden("001B")),
+        ("a\rb", &hidden("000D")),
+        ("a\u{202e}b", &hidden("202E")),
+        ("a\u{200b}b", &hidden("200B")),
+        ("a\u{e0041}b", &hidden("E0041")),
+        ("a\0b", &hidden("0000")),
+        ("", "the text is empty"),
+        (" \n\t\u{200d}", "the text is empty"),
+        (&"é".repeat(8193), "the text is longer than 16 KiB"),
+        ("/quit", command),
+        (" \n\u{200d}!rm -rf x", command),
+    ] {
+        let got = post(&web, &send, &with(json!({"text": text}))).refused();
+        assert_eq!(got, (400, "invalid_request".into(), why.into()), "{text:?}");
+        if why != command {
+            let body = json!({"id": "0".repeat(32), "text": text});
+            assert_eq!(post(&web, "runs/r1/tell", &body).refused().2, why);
+        }
+    }
+    let id = sample()["http"]["send"]["id"].as_str().unwrap().to_string();
+    for wrong in [
+        json!({"id": id.to_uppercase()}),
+        json!({"id": id[1..]}),
+        json!({"when": "later"}),
+        json!({"text": 5}),
+        json!({"model": "x"}),
+        json!({"first": {"boot": "../../x1", "age": 1}}),
+        json!({"first": {"boot": "a1b2c3d4", "age": -1}}),
+    ] {
+        assert_eq!(
+            post(&web, &send, &with(wrong.clone())).status,
+            400,
+            "{wrong}"
+        );
+    }
+    let stop = format!("sessions/{S1}/stop");
+    for wrong in [
+        json!({}),
+        json!({"turn": "3"}),
+        json!({"turn": 3, "all": true}),
+    ] {
+        assert_eq!(post(&web, &stop, &wrong).status, 400, "{wrong}");
+    }
+    // One that may only read, and another site.
+    let writes = web.cookie.clone();
+    web.code = rig.json(&["web", "link"])["code"].as_str().unwrap().into();
+    web.log_in();
+    let reads = std::mem::replace(&mut web.cookie, writes);
+    for path in [&*send, &stop, "runs/r1/tell"] {
+        let (path, body) = (
+            format!("/api/v1/{path}"),
+            sample()["http"]["send"].to_string(),
+        );
+        let ours = web.ours();
+        let writes = std::mem::replace(&mut web.cookie, reads.clone());
+        let got = web.send("POST", &path, &ours, &body).refused();
+        assert_eq!((got.0, &*got.1), (403, "read_only"));
+        web.cookie = writes;
+        let theirs = ours.replace("127.0.0.1", "localhost");
+        assert_eq!(web.send("POST", &path, &theirs, &body).status, 403);
+    }
+    assert_eq!(pi.met.load(SeqCst), 0);
+    assert!(!rig.home.join(ACTIONS).exists());
+
+    // What is only unusual gets there as it is, and an instruction may begin as it likes.
+    let text = "é\t👩\u{200d}💻 \"$(x)\"\r\n/quit";
+    assert_eq!(post(&web, &send, &with(json!({"text": text}))).status, 200);
+    assert_eq!(pi.heard()[0]["text"], text.replace('\r', ""));
+    let long = "\"".repeat(16 * 1024);
+    assert_eq!(post(&web, &send, &with(json!({"text": long}))).status, 200);
+    let body = json!({"id": id, "text": "/x"});
+    assert_eq!(post(&web, "runs/r1/tell", &body).status, 200);
+    assert_eq!(pi.heard()[2]["text"], "/x");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn whether_a_message_got_there_is_said_only_when_it_is_known() {
+    let rig = Rig::new();
+    let web = Web::acting(&rig);
+    let body = sample()["http"]["send"].take();
+    let send = |session: &str| post(&web, &format!("sessions/{session}/send"), &body);
+    // Each has a conversation of its own.
+    let of = |n: u32| format!("s{n}");
+    let pi = |n: u32, answer: Option<&str>| {
+        let answer = answer.map(ToString::to_string);
+        let said = greeting(&rig, n, json!({"session": of(n)}));
+        Pi::open(&rig, said, move |_, _| answer.clone())
+    };
+    let got = send("s1").refused();
+    let why = "this conversation is not open in any Pi now";
+    assert_eq!(got, (404, "not_open".into(), why.into()));
+
+    // Certainly not: it left before a word was sent, or none says that it has it.
+    let gone = {
+        let said = greeting(&rig, 1, json!({"session": of(1)}));
+        Pi::raw(&rig, 1, move |io| {
+            io.write_all(format!("{said}\n").as_bytes())
+        })
+    };
+    let silent = Pi::raw(&rig, 2, |io| io.read(&mut [0]).map(drop));
+    for (session, pid) in [("s1", 1), ("s2", 2)] {
+        let got = send(session);
+        assert!(got.head.contains("retry-after: 5\r\n"), "{}", got.head);
+        let (status, kind, why) = got.refused();
+        assert_eq!((status, &*kind), (503, "silent"), "{why}");
+        assert!(why.contains(&format!("(PID {pid})")), "{why}");
+    }
+    drop((gone, silent));
+
+    // It had all of it.
+    let failed =
+        r#"{"v":1,"error":{"kind":"failed","message":"run the tests: password=hunter2hunter2"}}"#;
+    let failed = format!("{failed}\n");
+    for (n, answer) in [
+        (3, "{\"v\":1,\"state\":\"han"),
+        (4, "{\"v\":1}\n"),
+        (5, "{\"v\":1,\"state\":\"eaten\",\"why\":null}\n"),
+        (6, "no\n"),
+        (7, "\n"),
+        (8, &failed),
+    ] {
+        let pi = pi(n, Some(answer));
+        let (status, kind, why) = send(&of(n)).refused();
+        assert_eq!((status, &*kind), (504, "timeout"), "{answer}: {why}");
+        assert!(!why.contains("hunter2"), "{why}");
+        assert_eq!(pi.heard().len(), 1, "nothing is sent twice");
+    }
+    let mute = pi(9, None);
+    let began = Instant::now();
+    let got = post(&web, "sessions/s9/stop", &json!({"turn": 3})).refused();
+    let why = "Pi (PID 9) got it and did not answer";
+    assert_eq!(got, (504, "timeout".into(), why.into()));
+    assert!((3..9).contains(&began.elapsed().as_secs()));
+    assert_eq!(mute.heard().len(), 1);
+    // A message may take longer.
+    let slow = Pi::open(
+        &rig,
+        greeting(&rig, 10, json!({"session": "s10"})),
+        |_, _| {
+            std::thread::sleep(Duration::from_millis(3500));
+            Some(format!("{}\n", sample()["answer"]["send"]))
+        },
+    );
+    assert_eq!(send("s10").status, 200);
+    assert_eq!(slow.heard().len(), 1);
+
+    let http = sample()["http"].take();
+    let answer = |name: &str| format!("{}\n", sample()["answer"][name]);
+    let secret = answer("refused").replace("no model is chosen", "password=hunter2hunter2");
+    for (n, answer, want) in [
+        (11, answer("refused"), http["refused"].clone()),
+        (12, answer("elsewhere"), http["elsewhere"].clone()),
+        (
+            13,
+            answer("unsupported"),
+            json!({"result": "refused", "why": "this Pi does not know that"}),
+        ),
+        (
+            14,
+            secret,
+            json!({"result": "refused", "why": "password=[redacted]; use /model in the terminal"}),
+        ),
+    ] {
+        let _pi = pi(n, Some(&answer));
+        let got = send(&of(n));
+        assert_eq!(said(&got), (409, want));
+    }
+
+    // Which of two it is for nobody can say.
+    let two = [20, 21].map(|n| {
+        let said = greeting(&rig, n, json!({"session": "both"}));
+        Pi::open(&rig, said, |_, _| {
+            Some(format!("{}\n", sample()["answer"]["send"]))
+        })
+    });
+    let got = send("both");
+    let why = "this conversation is open in two Pi processes (PID 20 and 21); close one";
+    assert_eq!(said(&got), (409, json!({"result": "refused", "why": why})));
+    assert!(two.iter().all(|pi| pi.heard().is_empty()));
+
+    let log = log(&rig);
+    let results: Vec<_> = log.iter().filter_map(|l| l["result"].as_str()).collect();
+    let mut want = vec!["failed"; 3];
+    want.extend(["unknown"; 7]);
+    want.extend([
+        "handed",
+        "refused",
+        "elsewhere",
+        "refused",
+        "refused",
+        "refused",
+    ]);
+    assert_eq!(results, want);
+    let log = rig.read(ACTIONS);
+    for word in ["run the tests", "hunter2", "model", "does not know"] {
+        assert!(!log.contains(word), "{log}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pi_is_opened_once_in_a_project_and_outlives_the_server() {
+    let Some(mut desk) = crate::session::Desk::new() else {
+        return;
+    };
+    // The user's systemd is not needed for this.
+    desk.rig.env.retain(|(name, _)| name != "XDG_RUNTIME_DIR");
+    let rig = &desk.rig;
+    save(&store(rig), &record(rig, "r1", 5, RunStatus::Succeeded));
+    // The server runs in the other one. A tmux format would read this name.
+    let second = rig.home.join("#{pid}");
+    let run = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        let git = git.args(args).env("HOME", &rig.home);
+        assert!(git.status().unwrap().success());
+    };
+    run(&[
+        "clone",
+        "-q",
+        rig.repo.to_str().unwrap(),
+        second.to_str().unwrap(),
+    ]);
+    let mut there = record(rig, "r2", 5, RunStatus::Succeeded);
+    there.cwd = second.display().to_string();
+    save(&store(rig), &there);
+    let mut web = Web::acting(rig);
+    let all = web.read("/projects")["projects"].take();
+    let id = |root: &Path| {
+        let root = root.display().to_string();
+        let mut all = all.as_array().unwrap().iter();
+        all.find(|p| p["root"] == root).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (id, other) = (id(&rig.repo), id(&second));
+    // One that may only read, and another site.
+    let path = format!("/api/v1/projects/{id}/open");
+    let writes = web.cookie.clone();
+    web.code = rig.json(&["web", "link"])["code"].as_str().unwrap().into();
+    web.log_in();
+    let ours = web.ours();
+    let got = web.send("POST", &path, &ours, "{}").refused();
+    assert_eq!((got.0, &*got.1), (403, "read_only"));
+    web.cookie = writes;
+    let theirs = ours.replace("127.0.0.1", "localhost");
+    assert_eq!(web.send("POST", &path, &theirs, "{}").status, 403);
+
+    let open = |body: Value| post(&web, &format!("projects/{id}/open"), &body);
+    assert_eq!(open(json!({"directory": "/"})).status, 400);
+    let got = post(&web, "projects/x/open", &json!({}));
+    assert_eq!(got.refused().0, 404);
+
+    // Each refusal opens nothing.
+    let away = rig.home.join("away");
+    let refused = |why: &str| {
+        let got = open(json!({})).refused();
+        assert_eq!((got.0, &*got.1), (409, "refused"), "{}", got.2);
+        assert!(got.2.contains(why), "{}", got.2);
+        assert_eq!(desk.tmux.run(&["list-sessions"]), "", "{why}");
+    };
+    rig.put(".config/oms/config.toml", "tmux = false\n");
+    refused("`tmux = false`");
+    fs::remove_file(rig.home.join(".config/oms/config.toml")).unwrap();
+    for (path, why) in [
+        (rig.home.join("bin/pi"), "`pi` is not in the PATH"),
+        (rig.home.join(".local/share/oms/pi"), "not installed"),
+        (rig.repo.clone(), "not where OMS knows it"),
+    ] {
+        fs::rename(&path, &away).unwrap();
+        refused(why);
+        fs::rename(&away, &path).unwrap();
+    }
+    // Another repository at its path is another project.
+    fs::rename(&rig.repo, &away).unwrap();
+    fs::create_dir(&rig.repo).unwrap();
+    rig.git(&["init", "-q"]);
+    refused("not where OMS knows it");
+    fs::remove_dir_all(&rig.repo).unwrap();
+    fs::rename(&away, &rig.repo).unwrap();
+
+    // Two clicks at once.
+    let all = std::thread::scope(|s| {
+        let two = [0, 1].map(|_| s.spawn(|| said(&open(json!({})))));
+        two.map(|t| t.join().unwrap())
+    });
+    let opened = sample()["http"]["opened"].clone();
+    let already = json!({"result": "already", "terminal": "repo"});
+    assert!(all.contains(&(200, opened)), "{all:?}");
+    assert!(all.contains(&(200, already.clone())), "{all:?}");
+    let format = "#{session_name} #{pane_current_path}";
+    let shown = || desk.tmux.run(&["list-panes", "-a", "-F", format]);
+    let here = format!("repo {}\n", rig.repo.display());
+    eventually("Pi runs there", || {
+        desk.opened().lines().count() == 1 && shown() == here
+    });
+    assert!(desk.opened().contains(" pi "), "{}", desk.opened());
+    assert_eq!(said(&open(json!({}))), (200, already));
+    let got = said(&post(&web, &format!("projects/{other}/open"), &json!({})));
+    assert_eq!(
+        got,
+        (200, json!({"result": "opened", "terminal": "--pid-"}))
+    );
+    let format = "#{pane_current_path}";
+    let path = desk
+        .tmux
+        .run(&["list-panes", "-t", "=--pid-:", "-F", format]);
+    assert_eq!(path, format!("{}\n", second.display()));
+    desk.tmux.run(&["kill-session", "-t", "=--pid-:"]);
+    let log = rig.read(ACTIONS);
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        (&last["act"], &last["project"]),
+        (&json!("open"), &json!(other))
+    );
+
+    drop(web);
+    assert_eq!(shown(), here);
+    let pid = desk.opened().split(' ').next().unwrap().to_string();
+    assert!(crate::rig::alive(&pid));
+    // A person has no more than these on purpose.
+    desk.tmux.run(&["rename-session", "-t", "repo", "s0"]);
+    desk.tmux
+        .run(&["set-option", "-t", "s0", "@oms-place", "0:0:"]);
+    for n in 1..20 {
+        desk.tmux
+            .run(&["new-session", "-d", "-s", &format!("s{n}"), "cat"]);
+    }
+    let web = Web::acting(rig);
+    let got = post(&web, &format!("projects/{id}/open"), &json!({})).refused();
+    assert!(
+        got.0 == 409 && got.2.starts_with("20 sessions are open"),
+        "{}",
+        got.2
+    );
+}

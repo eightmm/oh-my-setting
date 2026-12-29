@@ -17,7 +17,6 @@ mod checkout;
 mod inspection;
 mod review;
 pub use checkout::{Base, Change, Checkout, PatchIdentity};
-pub(crate) use inspection::numstat;
 pub use inspection::{Changed, Changes, Overview, changes, counts, overview};
 pub(crate) use inspection::{differ, observe};
 pub use review::diff;
@@ -164,6 +163,24 @@ pub(crate) async fn git_with(
     git_full(cwd, args, env, stdin).await.map(|(out, _)| out)
 }
 
+/// For who only looks: Git would ask the server of a partial clone for what it lacks, and keep it.
+pub(crate) fn alone() -> [(&'static str, &'static Path); 1] {
+    [("GIT_NO_LAZY_FETCH", Path::new("1"))]
+}
+
+/// As [`git`], for output of any size: `sink` sees the bytes as they come.
+pub(crate) async fn git_pour(
+    cwd: &Path,
+    args: &[&str],
+    env: &[(&str, &Path)],
+    sink: impl FnMut(&[u8]),
+) -> Result<()> {
+    match process::pour(spec(cwd, args, env, Vec::new()), sink).await? {
+        (0, _) => Ok(()),
+        (_, err) => Err(refused(args, &err)),
+    }
+}
+
 /// The output and what Git said on stderr although it succeeded.
 async fn git_full(
     cwd: &Path,
@@ -171,6 +188,27 @@ async fn git_full(
     env: &[(&str, &Path)],
     stdin: Vec<u8>,
 ) -> Result<(String, String)> {
+    let (code, out, err) = process::capture(spec(cwd, args, env, stdin)).await?;
+    match code {
+        0 => Ok((out, err)),
+        _ => Err(refused(args, &err)),
+    }
+}
+
+fn refused(args: &[impl AsRef<std::ffi::OsStr>], err: &str) -> Failure {
+    let what = args
+        .first()
+        .map_or("".into(), |a| a.as_ref().to_string_lossy());
+    let why = format!("git {what}: {}", err.trim());
+    Failure::new(FailureKind::InvalidRequest, why)
+}
+
+fn spec(
+    cwd: &Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+    env: &[(&str, &Path)],
+    stdin: Vec<u8>,
+) -> Spec {
     let mut vars: Vec<(String, String)> = process::own_env()
         .into_iter()
         .filter(|(k, _)| matches!(k.as_str(), "PATH" | "HOME" | "XDG_CONFIG_HOME" | "LANG"))
@@ -195,7 +233,7 @@ async fn git_full(
     .map(Into::into)
     .into();
     full.extend(args.iter().map(|a| a.as_ref().to_owned()));
-    let (code, out, err) = process::capture(Spec {
+    Spec {
         program: "git".into(),
         args: full,
         env: vars,
@@ -204,20 +242,6 @@ async fn git_full(
         stdin,
         hold_stdin: false,
         timeout: Duration::from_secs(120),
-    })
-    .await?;
-    if code == 0 {
-        Ok((out, err))
-    } else {
-        Err(Failure::new(
-            FailureKind::InvalidRequest,
-            format!(
-                "git {}: {}",
-                args.first()
-                    .map_or("".into(), |a| a.as_ref().to_string_lossy()),
-                err.trim()
-            ),
-        ))
     }
 }
 

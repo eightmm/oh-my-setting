@@ -2,14 +2,15 @@
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as listenOn } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { sandboxed } from "../src/worker.ts";
 import { pilotCommand } from "./pilot-files.ts";
-import { binary, type Call, launch, model, onCluster, type Request, rig, start, until } from "./rig.ts";
+import { ask, binary, type Call, dial, launch, look, model, onCluster, type Request, rig, shortState, start, until } from "./rig.ts";
 
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
 
@@ -24,7 +25,8 @@ test("the real Pi loads the extension, runs its command and needs no core to sta
 		await session.until(/OMS core not found/);
 		session.send({ id: "3", type: "get_state" });
 		await session.until(/"id":"3"[^\n]*"success":true/);
-		assert.equal(existsSync(join(r.home, ".local/state/oms")), false);
+		// What a core writes; the socket for `oms web` is beside it.
+		assert.equal(existsSync(join(r.home, ".local/state/oms/runs")), false);
 	} finally {
 		await session.stop();
 		await r.close();
@@ -1156,6 +1158,335 @@ test("a first reminder reaches real Pi without listing schedules and is acknowle
 	}
 });
 
+/** What the tests need from another extension: input that waits for a file, a new session that waits until one is gone, `/again` and `/back`. */
+function helper(r: { home: string }): string {
+	const path = join(r.home, "helper.ts");
+	writeFileSync(path, `import { existsSync } from "node:fs";
+export default (pi) => {
+	pi.on("input", async ({ text }) => {
+		while (text.startsWith("slow") && !existsSync(${JSON.stringify(join(r.home, "open"))})) await new Promise((r) => setTimeout(r, 10));
+	});
+	pi.on("session_before_switch", async () => {
+		while (existsSync(${JSON.stringify(join(r.home, "stay"))})) await new Promise((r) => setTimeout(r, 10));
+	});
+	pi.registerCommand("again", { handler: (_args, ctx) => ctx.reload() });
+	pi.registerCommand("back", { handler: async (_args, ctx) => {
+		const first = ctx.sessionManager.getBranch().find((e) => e.type === "message" && e.message.role === "user");
+		await ctx.navigateTree(first.id, { summarize: true });
+		ctx.ui.notify("went back", "info");
+	} });
+};\n`);
+	return path;
+}
+const id = (n: number) => n.toString(16).padStart(32, "0");
+const send = (path: string, n: number, text: string, more: object = {}) => ask(path, { op: "send", id: id(n), text, when: "now", ...more });
+/** What became of the messages, by their number. */
+const states = async (path: string): Promise<Record<number, string>> =>
+	Object.fromEntries((await look(path)).sent.map((m: { id: string; state: string }) => [Number.parseInt(m.id, 16), m.state]));
+
+test("a message from the web reaches the real Pi once, also after a crash, and no request has its id", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	const held = Promise.withResolvers<void>();
+	const { requests, close } = await model(r.home, async (turn) => {
+		// A tool that is loaded in the middle leaves a system message there.
+		if (turn === 1) return [["tool_search", { query: "undo" }]];
+		if (turn === 2) await held.promise;
+		return `answer ${turn}`;
+	}, undefined, undefined, "pi-messages");
+	writeFileSync(join(r.home, ".pi/agent/settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+	const args = ["--session-dir", join(r.home, "sessions"), "--model", "local/local", "-e", "builtin:tool-search", "-e", helper(r)];
+	let session = start(r.repo, ...args);
+	try {
+		let path = await listening(state, session);
+		assert.deepEqual(await send(path, 1, "from the page"), { v: 1, state: "handed", why: null });
+		await until("the second request", () => requests.length === 2);
+		assert.equal((await send(path, 2, "a correction")).state, "handed");
+		assert.equal((await send(path, 3, "and then this", { when: "after" })).state, "handed");
+		assert.equal((await send(path, 2, "a correction")).state, "handed");
+		const waiting = await look(path);
+		assert.deepEqual(waiting.sent.map((m: { state: string; queued: boolean }) => [m.state, m.queued]), [["begun", false], ["handed", true], ["handed", true]]);
+		held.resolve();
+		await session.until(/"type":"agent_settled"/);
+		assert.deepEqual(await states(path), { 1: "begun", 2: "begun", 3: "begun" });
+		assert.equal((await send(path, 1, "from the page")).state, "begun");
+		const talk = await ask(path, { op: "talk" });
+		assert.deepEqual(talk.entries.filter((e: { kind: string }) => e.kind === "user").map((e: { text: string; web: string }) => [e.text, e.web]), [["from the page", id(1)], ["a correction", id(2)], ["and then this", id(3)]]);
+
+		// A provider that caches what it got gets the same beginning each time.
+		assert.equal(requests.length, 4);
+		const sent = requests.map((q) => q.context.messages);
+		assert.ok(sent[1].slice(1).some((m: { role: string }) => m.role === "system"), "a system message in the middle stays there");
+		for (let i = 1; i < sent.length; i++) assert.deepEqual(sent[i].slice(0, sent[i - 1].length), sent[i - 1], `request ${i + 1}`);
+		assert.match(JSON.stringify(sent[3]), /from the page[^]*a correction[^]*and then this/);
+
+		// What Pi sends for summaries is text alone.
+		session.send({ id: "cut", type: "compact" });
+		await session.until(/"id":"cut"[^\n]*"success":true/);
+		session.send({ type: "prompt", message: "/back" });
+		await session.until(/went back/);
+		assert.ok(requests.length >= 6);
+		for (const request of requests.slice(4)) assert.match(JSON.stringify(request), /\[User\]: (from the page|a correction|and then this)/);
+		assert.doesNotMatch(JSON.stringify(requests), /omsId|0{31}[123]/);
+
+		const file = readdirSync(join(r.home, "sessions")).map((name) => join(r.home, "sessions", name))[0] as string;
+		assert.equal(readFileSync(file, "utf8").split(`"omsId":"${id(1)}"`).length, 2);
+		await session.stop("SIGKILL");
+		assert.ok(existsSync(path));
+		const before = requests.length;
+		session = start(r.repo, ...args, "--session", file);
+		path = await listening(state, session);
+		const first = { boot: waiting.boot, age: 60 };
+		assert.equal((await send(path, 3, "and then this", { first })).state, "delivered");
+		assert.deepEqual((await look(path)).sent, []);
+		assert.equal(requests.length, before);
+	} finally {
+		held.resolve();
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a real Pi that is stopped, slow, busy or gone on tells the web so and delivers nothing late", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	let hold: PromiseWithResolvers<void> | undefined;
+	const { requests, close } = await model(r.home, async (turn) => {
+		await hold?.promise;
+		return `answer ${turn}`;
+	});
+	writeFileSync(join(r.home, ".pi/agent/settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+	const gate = join(r.home, "open");
+	const entry = join(import.meta.dirname, "../src/oms.ts");
+	// The slow one is asked before OMS.
+	const session = launch(r.repo, ["--session-dir", join(r.home, "sessions"), "--model", "local/local", "-e", helper(r), "-e", entry], { oms: false });
+	const settled = () => session.seen.out.split('"type":"agent_settled"').length - 1;
+	const reply = async (n: string, message: object) => {
+		session.send({ id: n, ...message });
+		await session.until(new RegExp(`"id":"${n}"[^\\n]*"success":true`));
+	};
+	const pause = (ms: number) => new Promise((next) => setTimeout(next, ms));
+	try {
+		const path = await listening(state, session);
+		// Stopped before the greeting, then between it and the message: the asker gives up.
+		const late = dial(path);
+		const { session: here } = await late.greeting();
+		process.kill(session.pid, "SIGSTOP");
+		const silent = dial(path);
+		late.write({ op: "send", session: here, id: id(1), text: "too late", when: "now" });
+		silent.write({ op: "send", session: here, id: id(2), text: "too late", when: "now" });
+		await pause(300);
+		late.close();
+		silent.close();
+		await pause(50);
+		process.kill(session.pid, "SIGCONT");
+		assert.deepEqual(await states(path), {});
+		await pause(300);
+		assert.deepEqual([requests.length, await states(path)], [0, {}]);
+
+		// While Pi summarises.
+		assert.equal((await send(path, 3, "hello")).state, "handed");
+		await until("the first turn", () => settled() === 1);
+		hold = Promise.withResolvers<void>();
+		session.send({ id: "cut", type: "compact" });
+		await until("the summary to be asked for", () => requests.length === 2);
+		assert.deepEqual(await send(path, 4, "meanwhile"), { v: 1, state: "refused", why: "Pi compacts or summarises" });
+		hold.resolve();
+		await session.until(/"id":"cut"[^\n]*"success":true/);
+		assert.equal((await send(path, 4, "meanwhile")).state, "handed");
+		await until("the second turn", () => settled() === 2);
+
+		// A turn is ended by its number. RPC mode keeps the queue, so the message waits for the next turn.
+		hold = Promise.withResolvers<void>();
+		await send(path, 5, "long work");
+		await until("the request", () => requests.length === 4);
+		await send(path, 6, "one more thing");
+		const { turn } = await look(path);
+		assert.deepEqual([await ask(path, { op: "stop", turn: turn - 1 }), await ask(path, { op: "stop", turn })], [{ v: 1, result: "ended" }, { v: 1, result: "asked" }]);
+		await until("the end", () => settled() === 3);
+		hold.resolve();
+		assert.equal((await ask(path, { op: "talk" })).entries.at(-1).error, "stopped");
+		await reply("again", { type: "prompt", message: "/again" });
+		assert.deepEqual(await states(path), { 3: "begun", 4: "begun", 5: "begun", 6: "handed" });
+		await reply("next", { type: "prompt", message: "go on" });
+		await until("the fourth turn", () => settled() === 4);
+		assert.equal((await states(path))[6], "begun");
+
+		// Another conversation is open by the time the message has passed the slow extension.
+		const before = requests.length;
+		assert.equal((await send(path, 7, "slow words")).state, "handed");
+		await reply("new", { type: "new_session" });
+		writeFileSync(gate, "");
+		assert.deepEqual(await send(path, 7, "slow words", { session: here }), {
+			v: 1,
+			error: { kind: "elsewhere", message: "another conversation is open here" },
+			was: { state: "lost", why: "Pi went on to another conversation" },
+		});
+		await pause(300);
+		assert.deepEqual([requests.length, await states(path)], [before, {}]);
+	} finally {
+		hold?.resolve();
+		process.kill(session.pid, "SIGCONT");
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+const hasTmux = spawnSync("tmux", ["-V"]).status === 0;
+test("in the terminal Alt+Up and Esc give queued words back to the user, and the web is told", { skip: !hasTmux && "no tmux here" }, async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	let hold = Promise.withResolvers<void>();
+	const { requests, close } = await model(r.home, async (turn) => {
+		if (turn < 4) await hold.promise;
+		return `answer ${turn}`;
+	});
+	const tmux = (...args: string[]) => execFileSync("tmux", ["-L", "chat", "-f", "/dev/null", ...args], { env: { ...process.env, TMUX_TMPDIR: r.home }, encoding: "utf8" });
+	const command = [process.execPath, pi, "--no-session", "--offline", "--no-extensions", "-e", join(import.meta.dirname, "../src/oms.ts"), "--model", "local/local"];
+	try {
+		tmux("new-session", "-d", "-s", "t", "-x", "110", "-y", "40", "-c", r.repo, `exec ${command.map((part) => `'${part}'`).join(" ")}`);
+		const path = join(state, `${tmux("display-message", "-p", "-t", "t", "#{pane_pid}").trim()}.sock`);
+		await until(`the socket ${path}`, () => existsSync(path));
+		const became = (n: number, what: string) => until(`${n} ${what}`, async () => (await states(path))[n] === what);
+		const shown = (what: RegExp) => until(`${what}`, () => what.test(tmux("capture-pane", "-p", "-t", "t")));
+		await send(path, 1, "first work");
+		await until("the request", () => requests.length === 1);
+		await send(path, 2, "taken back");
+		await shown(/Steering: taken back/);
+		tmux("send-keys", "-t", "t", "M-Up");
+		await became(2, "returned");
+		assert.equal((await look(path)).state, "working", "Alt+Up ends no turn");
+		// The user sends it after all.
+		await shown(/^ *taken back/m);
+		tmux("send-keys", "-t", "t", "Enter");
+		hold.resolve();
+		await became(2, "begun");
+		await until("rest", async () => (await look(path)).state === "idle");
+		hold = Promise.withResolvers();
+		await send(path, 3, "second work");
+		await until("the third request", () => requests.length === 3);
+		await send(path, 4, "never read", { when: "after" });
+		await shown(/Follow-up: never read/);
+		tmux("send-keys", "-t", "t", "Escape");
+		await became(4, "returned");
+		await shown(/^ *never read/m);
+		assert.equal((await look(path)).state, "idle");
+		assert.doesNotMatch(JSON.stringify(requests), /never read/);
+	} finally {
+		hold.resolve();
+		try {
+			tmux("kill-server");
+		} catch {
+			// Pi and with it the server have ended.
+		}
+		close();
+		await r.close();
+	}
+});
+
+test("a message from the web and a handoff do not cross", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	const { requests, close } = await model(r.home, (_turn, { messages }) =>
+		messages.at(-1).role === "user" && JSON.stringify(messages.at(-1)).includes("go on elsewhere") ? [["oms_handoff", { goal: "GOAL", next: "NEXT" }]] : "fine");
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/local", "-e", helper(r));
+	try {
+		const path = await listening(state, session);
+		const { session: old } = await look(path);
+		writeFileSync(join(r.home, "stay"), "");
+		session.send({ type: "prompt", message: "go on elsewhere" });
+		await until("the handoff", async () => (await look(path)).state === "busy");
+		assert.deepEqual(await send(path, 1, "word 1"), { v: 1, state: "refused", why: "a handoff is under way" });
+		rmSync(join(r.home, "stay"));
+		// Somebody writes all the time until the brief is answered: each word is refused, or a model gets it.
+		const taken: string[] = [];
+		for (let n = 2, now = old; now === old || (await look(path))?.state !== "idle"; n++) {
+			if ((await send(path, n, `word ${n}`))?.state === "handed") taken.push(`word ${n}`);
+			now = (await look(path))?.session ?? now;
+			assert.ok(n < 5000, "the handoff did not end");
+		}
+		await until("rest", async () => Object.values(await states(path)).every((state) => state === "begun"));
+		const sent = JSON.stringify(requests.map(({ messages }) => messages));
+		for (const word of taken) assert.ok(sent.includes(`"${word}"`), `${word} reached no model`);
+		assert.doesNotMatch(sent, /word 1"/);
+		assert.match(sent, /Goal: GOAL/);
+		assert.doesNotMatch(session.seen.out, /did not arrive unchanged/);
+		assert.notEqual((await look(path)).session, old);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("the web instructs a worker that the real Pi waits for, once", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	const { requests, close } = await model(r.home, (turn) => (turn === 1 ? [["oms_agents", { action: "ask", task: "FAKE=steer", provider: "claude" }]] : "done"));
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/local");
+	const tell = async (path: string, run: string, n = 1) => ask(path, { op: "tell", run, id: id(n), text: "use the other file" });
+	try {
+		const path = await listening(state, session);
+		session.send({ type: "prompt", message: "ask it" });
+		await session.until(/at work/);
+		const [run] = readdirSync(join(state, "../runs")).filter((name) => /^r\w+$/.test(name)) as [string];
+		assert.deepEqual((await ask(path, { op: "talk" })).tools.map((t: { name: string }) => t.name), ["oms_agents"]);
+		assert.deepEqual(await tell(path, run), { v: 1, result: "acknowledged", why: null });
+		await session.until(/"type":"agent_settled"/);
+		assert.match(readFileSync(join(r.home, "more.claude"), "utf8"), /use the other file/);
+		assert.match(JSON.stringify(requests[1].messages.at(-1)), /heard it/);
+		// The same id is the same instruction, also after the end; another one comes too late.
+		assert.equal((await tell(path, run)).result, "acknowledged");
+		const late = await tell(path, run, 2);
+		assert.equal(late.result, "rejected");
+		assert.match(late.why, /has ended/);
+		assert.equal((await tell(path, "r404", 3)).error.kind, "failed");
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("a message Pi cannot store is lost, and one OMS does not pay for is refused and leaves no trace", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	const { requests, close } = await model(r.home, (turn) => `answer ${turn}`, { free: ["free"], paid: ["paid"] });
+	const sessions = join(r.home, "sessions");
+	const session = start(r.repo, "--session-dir", sessions, "--model", "paid/paid");
+	const settled = () => session.seen.out.split('"type":"agent_settled"').length - 1;
+	try {
+		const path = await listening(state, session);
+		const refused = await send(path, 1, "same words");
+		assert.equal(refused.state, "refused");
+		assert.match(refused.why, /^OMS did not send this: paid\/paid: verified metered, API key/);
+		assert.deepEqual([requests.length, await states(path)], [0, {}]);
+		session.send({ id: "free", type: "set_model", provider: "free", modelId: "free" });
+		await session.until(/"id":"free"[^\n]*"success":true/);
+		session.send({ type: "prompt", message: "same words" });
+		await until("the turn", () => settled() === 1);
+		const { entries } = await ask(path, { op: "talk" });
+		const typed = entries.find((e: { kind: string }) => e.kind === "user");
+		assert.deepEqual([typed.text, typed.web], ["same words", undefined]);
+
+		// Nothing can be appended to a directory, not even by root.
+		const file = join(sessions, readdirSync(sessions)[0] as string);
+		renameSync(file, `${file}.kept`);
+		mkdirSync(file);
+		assert.equal((await send(path, 2, "nowhere to put it")).state, "handed");
+		await until("the failed turn", () => settled() === 2);
+		const [m] = (await look(path)).sent;
+		assert.deepEqual([m.state, m.why, m.entry], ["lost", "Pi could not store it", null]);
+		assert.equal(requests.length, 1);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("a bash that another extension brings wins, even when that is loaded after OMS", async () => {
 	const r = rig();
 	const { requests, close } = await model(r.home, (turn) => (turn === 1 ? [["bash", { command: "touch ran", background: true }]] : "done"));
@@ -1229,6 +1560,66 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 		await session.until(/paid answer/);
 		assert.deepEqual(seen(), ["free", "paid"]);
 	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+/** A real Pi whose socket is known; it fails here if there is none, not after a minute. */
+async function listening(state: string, session: { pid: number; seen: { err: string }; send(message: object): void; until(what: RegExp): Promise<void> }): Promise<string> {
+	session.send({ id: "up", type: "get_state" });
+	await session.until(/"id":"up"/);
+	const path = join(state, `${session.pid}.sock`);
+	assert.ok(existsSync(path), `no socket at ${path} (${path.length}): ${session.seen.err}`);
+	return path;
+}
+
+test("the web sees what a live Pi does and says, and what it opened before /new harms nobody", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	const held = Promise.withResolvers<void>();
+	const { requests, close } = await model(r.home, async (turn) => {
+		if (turn === 1) return [["bash", { command: "echo out" }]];
+		await held.promise;
+		return "all done";
+	});
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/local");
+	try {
+		const path = await listening(state, session);
+		const idle = await look(path);
+		assert.deepEqual([idle.pid, idle.state, idle.cwd, idle.model, idle.turn, idle.pane], [session.pid, "idle", r.repo, "local/local", 0, null]);
+		session.send({ type: "prompt", message: "do it" });
+		await until("the second request", () => requests.length === 2);
+		const now = await ask(path, { op: "talk" });
+		assert.deepEqual([now.state, now.turn, now.rev > idle.rev], ["working", 1, true]);
+		assert.deepEqual(now.entries.map((e: { kind: string; text: string }) => [e.kind, e.text]), [["note", "model local/local"], ["user", "do it"], ["assistant", ""], ["tool", "out\n"]]);
+		assert.equal(now.entries[2].calls[0].args, "command: echo out");
+		held.resolve();
+		await session.until(/"type":"agent_settled"/);
+		const after = await ask(path, { op: "talk", after: now.entries.at(-1).id });
+		assert.deepEqual([after.state, after.reset, after.entries.map((e: { text: string }) => e.text)], ["idle", false, ["all done"]]);
+
+		// An extension context of a session that was left throws; that may not end Pi.
+		const open = dial(path);
+		const { session: old } = await open.greeting();
+		session.send({ id: "new", type: "new_session" });
+		await session.until(/"id":"new"[^\n]*"success":true/);
+		open.write({ op: "talk", session: old });
+		assert.equal(await open.answer(), undefined);
+		assert.equal((await ask(path, { op: "talk", session: old })).error.kind, "elsewhere");
+		assert.notEqual((await look(path)).session, old);
+		await session.stop();
+		assert.equal(existsSync(path), false);
+
+		// A Pi that only answers once has nobody to talk to.
+		rmSync(state, { recursive: true });
+		const args = [pi, "-p", "--no-session", "--offline", "--no-extensions", "-e", join(import.meta.dirname, "../src/oms.ts"), "--model", "local/local", "hello"];
+		const child = spawn(process.execPath, args, { cwd: r.repo, stdio: ["ignore", "pipe", "inherit"] });
+		assert.match(await text(child.stdout), /all done/);
+		assert.equal(existsSync(state), false);
+	} finally {
+		held.resolve();
 		await session.stop();
 		close();
 		await r.close();

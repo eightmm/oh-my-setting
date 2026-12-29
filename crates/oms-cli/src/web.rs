@@ -41,6 +41,7 @@ mod picture;
 mod project;
 mod snapshot;
 mod tail;
+mod talk;
 
 use login::{Door, Logins};
 
@@ -50,6 +51,9 @@ const STOP_WAIT: Duration = Duration::from_secs(20);
 const READS: usize = 8;
 const STREAMS: usize = 24;
 const DOWNLOADS: usize = 4;
+
+/// What else a login may do that was given for it.
+const WRITES: &str = "It can also write to your Pi sessions, which is as good as a shell of yours.";
 
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -70,8 +74,9 @@ pub struct Web {
         value_parser = PossibleValuesParser::new(["443", "8443", "10000"])
             .map(|p| p.parse::<u16>().expect("one of these")))]
     tailscale: Option<u16>,
-    /// Logins given for it may also stop runs, judge results, apply patches and look at machines. Without it
-    /// the page only reads.
+    /// Logins given for it may also write to your Pi sessions, which is as good as a shell of
+    /// yours, stop runs, judge results, apply patches and look at machines. Without it the page
+    /// only reads.
     #[arg(long)]
     control: bool,
 }
@@ -82,7 +87,8 @@ enum Verb {
     Status,
     /// Print a new address to log in with, once, within 10 minutes.
     Link {
-        /// Whoever logs in with it may also stop runs, judge results, apply patches and look at machines.
+        /// Whoever logs in with it may also write to your Pi sessions, which is as good as a
+        /// shell of yours, stop runs, judge results, apply patches and look at machines.
         #[arg(long)]
         control: bool,
     },
@@ -161,6 +167,7 @@ pub struct Server {
     manager: Arc<Manager>,
     board: snapshot::Board,
     tail: Arc<tail::Tail>,
+    talk: talk::Talk,
     /// Places to read files at once, and for open pages.
     reads: Arc<Semaphore>,
     streams: Arc<Semaphore>,
@@ -256,7 +263,17 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         .mode(0o700)
         .create(&dir)?;
     let _lock = claim(&dir)?;
-    let asked = Config::load(&Paths::from_env()?)?.network.tailscale;
+    let paths = Paths::from_env()?;
+    let cfg = Config::load(&paths)?;
+    let absent = |name: &&String| std::env::var_os(name).is_none_or(|v| v.is_empty());
+    let keys = cfg.accounts.values().filter_map(|a| a.key_env.as_ref());
+    for name in keys.filter(absent) {
+        eprintln!(
+            "oms web: {name} is not set here, so that key is left out of what is shown only if \
+             its form is known"
+        );
+    }
+    let asked = cfg.network.tailscale;
     let (tailscale, pi) = match web.tailscale {
         Some(_) => (
             Some(own_name(&manager, &asked).await?),
@@ -297,6 +314,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         acts: act::Acts::new(&dir),
         board: snapshot::Board::start(manager.store.clone(), generation, move || pages.again()),
         tail,
+        talk: talk::Talk::new(&paths.state),
         reads: Arc::new(Semaphore::new(READS)),
         streams: Arc::new(Semaphore::new(STREAMS)),
         downloads: Arc::new(Semaphore::new(DOWNLOADS)),
@@ -418,6 +436,9 @@ fn announce(record: &Record, code: &str, local: bool, control: bool, json: bool)
     say!("The code alone, to type it: {code}");
     if control {
         say!("This login may also stop runs, judge results, apply patches and look at machines.");
+        say!("{WRITES}");
+    } else {
+        say!("It reads all that OMS shows, also what is said in your open Pi sessions.");
     }
 }
 
@@ -426,8 +447,8 @@ fn explain(dir: &Path, record: &Record, pi: Option<&pi::Served>) {
     let to = remote::sh(&format!("unix:{}", dir.join("serve.sock").display()));
     let (client, port) = (&record.client, record.tailnet_port);
     say!(
-        "\nTailscale passes your devices on to it after you run this once, with sudo unless your \
-         tailscaled runs as you:\n  \
+        "\nTailscale passes your devices on to it after you run this once, with sudo, also where \
+         your tailscaled runs as you: it takes a socket only from root.\n  \
          {client} serve --bg --https={port} {to}\nIt takes the place of what port {port} serves \
          now, which `{client} serve status` shows."
     );
@@ -476,6 +497,7 @@ fn status(json: bool) -> Result<ExitCode> {
             say!(
                 "Logins given for it may stop runs, judge results, apply patches and look at machines."
             );
+            say!("{WRITES}");
         }
         if r.revision != oms_core::build().1 {
             say!("This command is of another revision; start `oms web` anew to use it there.");

@@ -139,6 +139,11 @@ for the worker.
   already, is deleted. A `.git` at the top leads nowhere, so Git there stops
   instead. If a move or either step fails, the copy stays and is named instead.
 
+**The socket of your Pi.** Each open Pi session listens on [a private socket](web.md#the-socket-of-a-pi-session),
+and a program of yours that reaches it can write to that session as you. Workers of Codex, Claude
+and Pi do not reach it on Linux, and read-only Claude and Kiro are offered no shell. Whether
+agy in write mode does, or any worker on macOS, is unknown: nobody has tried.
+
 **Instructions during a run.** Claude takes headless input. Pi workers now use
 [`--mode rpc`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md)
 with steering. OMS keeps the same isolated tool list, disabled MCP and resource

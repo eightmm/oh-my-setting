@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod talk;
+
 const STATE: &str = ".local/state/oms";
 const WAIT: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
@@ -27,6 +29,8 @@ const ACTS: &str = "Content-Type: application/json\r\nX-OMS-Act: 1\r\n";
 struct Web {
     child: Child,
     port: u16,
+    /// Asked here, as Tailscale does, and not at its port.
+    door: Option<PathBuf>,
     code: String,
     cookie: String,
 }
@@ -111,6 +115,7 @@ impl Web {
         Self {
             child,
             port,
+            door: None,
             code: said["code"].as_str().unwrap().into(),
             cookie: String::new(),
         }
@@ -161,6 +166,9 @@ impl Web {
         )
     }
     fn send(&self, method: &str, path: &str, headers: &str, body: &str) -> Got {
+        if let Some(door) = &self.door {
+            return through(door, self, method, path, headers, body);
+        }
         exchange(self.connect(), &self.request(method, path, headers, body))
     }
     fn get(&self, path: &str) -> Got {
@@ -168,7 +176,10 @@ impl Web {
     }
     /// What the page sends with every action.
     fn ours(&self) -> String {
-        format!("Origin: http://{}\r\n{ACTS}", self.host())
+        match self.door {
+            Some(_) => format!("Origin: https://desk.t.example\r\n{ACTS}"),
+            None => format!("Origin: http://{}\r\n{ACTS}", self.host()),
+        }
     }
     /// An action as the page asks for it: `r1/cancel`.
     fn act(&self, what: &str, body: &Value) -> Got {
@@ -310,18 +321,23 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
         fs::metadata(file).unwrap().permissions().mode() & 0o777
     };
     assert_eq!(mode(""), 0o700);
-    for name in ["sessions.json", "server.json", "lock"] {
+    for name in ["logins.json", "server.json", "lock"] {
         assert_eq!(mode(name), 0o600, "{name}");
     }
-    // It outlives a restart, but not its own end.
+    let out = web.send("POST", "/api/v1/logout", "", "");
+    assert_eq!(out.status, 200, "{}", out.body);
+    assert!(out.head.contains("oms_web=; ") && out.head.contains("max-age=0"));
+    // Also what was not sent yet.
+    let clear = "clear-site-data: \"storage\"\r\n";
+    assert!(out.head.contains(clear), "{}", out.head);
+    assert_eq!(web.get("/api/v1/nowhere").status, 401);
+    // While nobody serves here, others can take the port and are sent the cookie.
+    let code = rig.json(&["web", "link"])["code"].take();
+    web.cookie = cookie(&web.log_in_with(code.as_str().unwrap()));
     let kept = web.cookie.clone();
     drop(web);
     let mut web = Web::start(&rig);
     web.cookie = kept;
-    assert_eq!(web.get("/api/v1/nowhere").status, 404);
-    let out = web.send("POST", "/api/v1/logout", "", "");
-    assert_eq!(out.status, 200, "{}", out.body);
-    assert!(out.head.contains("oms_web=; ") && out.head.contains("max-age=0"));
     assert_eq!(web.get("/api/v1/nowhere").status, 401);
 }
 
@@ -552,7 +568,11 @@ fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
         "bin/xdg-open",
         "#!/bin/sh\necho \"$1\" >$HOME/opened.new; mv $HOME/opened.new $HOME/opened",
     );
-    let web = Web::with(&rig, &["--tailscale", "--open"]);
+    let kept = web.cookie.clone();
+    let mut web = Web::with(&rig, &["--tailscale", "--open"]);
+    // Nobody else can have this way in while OMS is off, so the login goes on.
+    web.cookie = kept;
+    assert_eq!(ask(&web, "GET", overview, ours, "").status, 200);
     let body = json!({"code": web.code}).to_string();
     assert_eq!(
         ask(&web, "POST", "/api/v1/login", &login, &body).status,
@@ -623,7 +643,8 @@ fn a_port_of_its_own_leaves_443_to_pi_mobile() {
     let off = format!("run `{client} serve --https=8443 off`");
     let other = said("--tailscale=8443", &off);
     let to = format!("{client} serve --bg --https=8443 unix:{}", socket.display());
-    for part in [&to, &off, "\n  https://desk.t.example:8443/#login="] {
+    let root = "with sudo, also where your tailscaled runs as you";
+    for part in [&to, &off, "\n  https://desk.t.example:8443/#login=", root] {
         assert!(other.contains(part), "{part}: {other}");
     }
     assert!(!other.contains("pi-mobile"), "{other}");
@@ -1034,6 +1055,10 @@ fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
     let mut run = record(&rig, "r2", 40, RunStatus::Failed);
     run.cwd = other.display().to_string();
     save(&store, &run);
+    let mut client = rig.serve();
+    let goal = json!({"op": "start", "session": "s1", "cwd": other, "objective": "it is done",
+        "check": "make", "approved": true});
+    client.call("goal.update", goal).unwrap();
     let web = Web::known(&rig);
     let ours = project(&web, &rig);
     let run = web.read("/runs/r2");
@@ -1071,7 +1096,17 @@ fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
     let runs = web.read(&format!("/projects/{theirs}/runs"));
     assert_eq!(runs["runs"][0]["id"], "r2", "{runs}");
     assert_eq!(web.read("/runs/r2")["project_id"], theirs);
-    assert_eq!(web.read("/inbox")["items"][0]["project"], "Second");
+    // A goal keeps the path it was set in, also when it is written after the move.
+    let pause = json!({"op": "pause", "session": "s1", "reason": "wait"});
+    client.call("goal.update", pause).unwrap();
+    eventually("it waits", || web.read("/inbox")["total"] == 2);
+    let waits = web.read("/inbox")["items"][0].take();
+    assert_eq!(
+        (&waits["kind"], &waits["project_id"], &waits["project"]),
+        (&json!("goal_paused"), &json!(theirs), &json!("Second"))
+    );
+    let goals = web.read(&format!("/projects/{theirs}/goals"));
+    assert_eq!(goals["goals"][0]["state"], "paused", "{goals}");
 }
 
 #[test]
@@ -1674,12 +1709,20 @@ fn a_server_nobody_asks_reads_nothing() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    // A login through Tailscale, since only that outlives the server.
+    in_tailnet(&mut rig);
+    rig.env.clear();
+    let start = |args: &[&str]| {
+        let mut web = Web::with(&rig, &[&["--tailscale"], args].concat());
+        web.door = Some(rig.home.join(STATE).join("web/serve.sock"));
+        web
+    };
     let read_only = |web: &Web| web.read("/overview")["read_only"].clone();
     save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
     let undecided = files(&rig.home.join(STATE).join("runs"), &[]);
     let refused = |web: &Web, why: &str| {
-        for verb in ["verdict", "cancel", "apply", "stop"] {
+        for verb in ["verdict", "cancel", "apply", "stop", "tell"] {
             let got = web.act(&format!("r1/{verb}"), &json!({"verdict": "accepted"}));
             assert_eq!(got.refused(), (403, "read_only".into(), why.into()));
         }
@@ -1688,7 +1731,8 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     };
     let server = "this server only reads; start it with `oms web --control`";
     let login = "this login only reads; `oms web link --control` prints one that may act";
-    let web = Web::known(&rig);
+    let mut web = start(&[]);
+    web.log_in();
     assert_eq!(read_only(&web), true);
     refused(&web, server);
     let code = fs::read(rig.home.join(STATE).join("web/code")).ok();
@@ -1697,16 +1741,16 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     assert_eq!((out.status.code(), text(&out).as_str()), (Some(1), said));
     // The code from before is worth what it was.
     assert_eq!(fs::read(rig.home.join(STATE).join("web/code")).ok(), code);
-    assert!(!text(&rig.cli(&["web", "status"])).contains("may stop runs"));
+    assert!(!text(&rig.cli(&["web", "status"])).contains("Logins given for it"));
     let old = web.cookie.clone();
     // As a file from before a login could be given for it.
     let before = |all: &mut Value| {
         all[0].as_object_mut().unwrap().remove("control").unwrap();
     };
     drop(web);
-    edit(&rig, "sessions.json", before);
+    edit(&rig, "logins.json", before);
 
-    let mut web = Web::with(&rig, &["--control"]);
+    let mut web = start(&["--control"]);
     let line =
         "Logins given for it may stop runs, judge results, apply patches and look at machines.\n";
     assert!(text(&rig.cli(&["web", "status"])).contains(line));
@@ -1718,7 +1762,9 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     let first = web.cookie.clone();
     assert_eq!(read_only(&web), false);
     let plain = text(&rig.cli(&["web", "link"]));
-    assert!(!plain.contains("may also stop runs"), "{plain}");
+    assert!(!plain.contains("This login may"), "{plain}");
+    let reads = "It reads all that OMS shows, also what is said in your open Pi sessions.\n";
+    assert!(plain.contains(reads), "{plain}");
     let link = |web: &mut Web, args: &[&str]| {
         let said = rig.json(args);
         assert_eq!(said["control"], args.contains(&"--control"));
@@ -1736,15 +1782,18 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
         ),
         "{more}"
     );
+    let writes = "It can also write to your Pi sessions, which is as good as a shell of yours.\n";
+    assert!(more.contains(writes), "{more}");
+    assert!(text(&rig.cli(&["web", "status"])).contains(writes));
     // What it was given for is worth nothing at a server that only reads.
     drop(web);
-    web = Web::start(&rig);
+    web = start(&[]);
     web.cookie = first.clone();
     assert_eq!(read_only(&web), true);
     refused(&web, server);
     // And all it needs is one that lets it.
     drop(web);
-    web = Web::with(&rig, &["--control"]);
+    web = start(&["--control"]);
     web.cookie = first;
     let got = web.act("r1/verdict", &json!({"verdict": "accepted"}));
     assert_eq!(got.status, 200, "{}", got.body);
@@ -2886,6 +2935,31 @@ fn a_run_on_another_machine_is_stopped_by_its_own_way() {
         "{away:?}"
     );
     assert!(away.2.contains("No route to host"), "{away:?}");
+    // Its time is in seconds, and that of the job is one of them.
+    std::thread::sleep(Duration::from_millis(1100));
+    let away = web.act(&format!("{id}/stop"), &json!({})).refused();
+    assert!(away.2.contains("No route to host"), "{away:?}");
+    // The inbox says so, and goes on saying it after somebody tried in vain to attach.
+    let lost = || {
+        let all = web.read("/inbox")["items"].take();
+        let one = all.as_array().unwrap().iter();
+        let one = one.filter(|i| i["kind"] == "connection_lost");
+        one.map(|i| (i["run"].clone(), i["at"].clone())).next()
+    };
+    eventually("its connection is lost", || lost().is_some());
+    let first = lost().unwrap();
+    assert_eq!(first.0, json!(id));
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut attach = rig.command();
+    let attach = attach.args(["attach", &id]).stdout(Stdio::null());
+    let mut attach = attach.stderr(Stdio::piped()).spawn().unwrap();
+    let mut said = BufReader::new(attach.stderr.take().unwrap()).lines();
+    assert!(said.any(|l| l.unwrap().contains("looking again")));
+    attach.kill().unwrap();
+    attach.wait().unwrap();
+    // The page gets a new inbox within a second or two.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(lost(), Some(first));
     fs::remove_file(rig.home.join("far.fail")).unwrap();
     let pid = rig.read("far/pid").trim().to_string();
     assert!(alive(&pid));
@@ -3003,6 +3077,11 @@ fn the_checkout_of_a_project_is_read_and_left_alone() {
     rig.put("repo/new.txt", "new\n");
     rig.put("repo/staged.txt", "one\ntwo\n");
     rig.git(&["add", "staged.txt"]);
+    rig.git(&["clone", "-q", "--bare", ".", "../bare"]);
+    rig.git(&["-C", "../bare", "worktree", "add", "-q", "../tree"]);
+    let mut run = record(&rig, "r2", 5, RunStatus::Succeeded);
+    run.cwd = rig.home.join("tree").display().to_string();
+    save(&store(&rig), &run);
     let web = Web::known(&rig);
     let id = project(&web, &rig);
     // Its time is no longer that of the index, so a plain `git status` would write that.
@@ -3025,6 +3104,14 @@ fn the_checkout_of_a_project_is_read_and_left_alone() {
         assert_eq!(seen[name], is, "{name}: {seen}");
     }
     assert!(files(&rig.repo, &[]) == before);
+    // One without files of its own is a repository all the same.
+    let bare = web.read("/runs/r2")["project_id"].take();
+    let bare = web.read(&format!("/projects/{}/checkout", bare.as_str().unwrap()));
+    assert_eq!(
+        (&bare["bare"], &bare["checkout"]["name"]),
+        (&json!(true), &Value::Null)
+    );
+    assert_eq!(web.read(&path)["bare"], false);
     // Another repository at its place is not it.
     fs::rename(&rig.repo, rig.home.join("away")).unwrap();
     assert_eq!(web.read(&path)["checkout"], Value::Null);
@@ -3089,6 +3176,10 @@ fn the_changes_of_a_project_are_shown_and_nothing_is_written_for_it() {
     let mut theirs = record(&rig, "r2", 5, RunStatus::Succeeded);
     theirs.cwd = other.display().to_string();
     save(&kept_runs, &theirs);
+    let mut plain = record(&rig, "r3", 5, RunStatus::Succeeded);
+    plain.cwd = rig.home.join("plain").display().to_string();
+    fs::create_dir(&plain.cwd).unwrap();
+    save(&kept_runs, &plain);
 
     let web = Web::known(&rig);
     let id = project(&web, &rig);
@@ -3189,17 +3280,104 @@ fn the_changes_of_a_project_are_shown_and_nothing_is_written_for_it() {
     );
     assert_eq!(web.get(&format!("/api/v1{}", path(&listed[0]))).status, 404);
 
-    // What is no longer there cannot be read.
+    // Outside Git there is nothing to list, and that is no failure.
+    let plain = web.read("/runs/r3")["project_id"].take();
+    let plain = web.read(&format!("/projects/{}/changes", plain.as_str().unwrap()));
+    assert_eq!(
+        (&plain["total"], &plain["changes"]),
+        (&json!(0), &json!([]))
+    );
+
+    // Whether Git still has them nobody can tell while the directory is away.
     fs::rename(&rig.repo, rig.home.join("away")).unwrap();
     assert_eq!(
         web.read(&format!("/projects/{id}/changes"))["changes"][0]["gone"],
-        true
+        Value::Null
     );
     let got = web.get(&format!("/api/v1{}", path(one)));
     assert_eq!(
         got.refused().2,
         "the directory of this project is not there now"
     );
+}
+
+#[test]
+fn what_a_private_file_holds_is_not_shown_and_its_name_is() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    rig.put("repo/LINK", "one\n");
+    let since = client.call("workspace.changes", json!({"cwd": rig.repo}));
+    rig.put("repo/.env", "DB_PASS=tr0ub4dor\nSTRIPE_KEY=whsec_abc\n");
+    rig.put("repo/sub/prod \t1.tfvars", "db_pw = \"tr0ub4dor\"\n");
+    rig.put("repo/zed", "zed\n");
+    fs::remove_file(rig.repo.join("LINK")).unwrap();
+    std::os::unix::fs::symlink("a.txt", rig.repo.join("LINK")).unwrap();
+    let turn = json!({"cwd": rig.repo, "since": since.unwrap()["tree"], "label": "turn"});
+    client.call("history.record", turn).unwrap();
+    let how = json!({"action": "delegate", "mode": "write", "provider": "claude"});
+    let run = client.finish("FAKE=edit", how);
+    let run = run["id"].as_str().unwrap();
+    // A secret that got another name, or had one, is one all the same.
+    let moved = "diff --git a/.env.local b/plain\nsimilarity index 50%\nrename from .env.local\n\
+        rename to plain\nindex 1111111..2222222 100644\n--- a/.env.local\n+++ b/plain\n\
+        @@ -1 +1 @@\n-A=tr0ub4dor\n+A=tr0ub4dor2\n";
+    let binary = "diff --git a/id_rsa b/id_rsa\nnew file mode 100644\nindex 0000000..3333333\n\
+        GIT binary patch\nliteral 9\nQcmZtr0ub4dor\n\nliteral 0\nHcmV?d00001\n\n";
+    let env = added(".env", &["A=tr0ub4dor".into(), "diff --git a/x b/x".into()]);
+    let patch = env + binary + moved + &added("zed", &["zed".into()]);
+    let at = rig.home.join(STATE).join("runs").join(run);
+    fs::write(at.join("change.patch"), patch).unwrap();
+
+    let web = Web::known(&rig);
+    let id = project(&web, &rig);
+    let change = web.read(&format!("/projects/{id}/changes"))["changes"][0]["id"].take();
+    let change = format!("/projects/{id}/changes/{}/patch", change.as_str().unwrap());
+    let odd = "sub/prod \t1.tfvars";
+    let (none, one, two) = (&Value::Null, &json!(1), &json!(2));
+    for (path, files, hidden) in [
+        (
+            change,
+            // One that changed its kind is taken away and made anew.
+            vec![
+                (".env", two),
+                ("LINK", &json!(0)),
+                ("LINK", one),
+                (odd, one),
+                ("zed", one),
+            ],
+            json!({"files": [".env", odd], "total": 2}),
+        ),
+        (
+            format!("/runs/{run}/patch"),
+            vec![
+                (".env", two),
+                ("id_rsa", none),
+                ("plain", one),
+                ("zed", one),
+            ],
+            json!({"files": [".env", "id_rsa", "plain"], "total": 3}),
+        ),
+    ] {
+        let got = web.read(&path);
+        let text = got["text"].as_str().unwrap();
+        assert!(!got.to_string().contains("tr0ub4dor"), "{text}");
+        assert!(
+            !text.contains("whsec") && text.ends_with("+zed\n"),
+            "{text}"
+        );
+        let named = got["files"].as_array().unwrap().iter();
+        let named: Vec<_> = named
+            .map(|f| (f["path"].as_str().unwrap(), &f["added"]))
+            .collect();
+        assert_eq!(named, files, "{path}");
+        // The page pairs the two by their order.
+        let blocks = text.lines().filter(|l| l.starts_with("diff --git "));
+        assert_eq!(blocks.count(), files.len(), "{text}");
+        assert_eq!(got["withheld"], hidden, "{path}");
+    }
+    // Pi, where the user reads and applies it, has it whole.
+    let whole = client.call("agent.patch", json!({"id": run})).unwrap();
+    assert!(whole["text"].as_str().unwrap().contains("tr0ub4dor"));
 }
 
 /// Asks for a look at a machine and gives what it says, without the clock.
@@ -3993,6 +4171,11 @@ fn a_picture_is_shown_as_what_its_bytes_are_and_nothing_else_is() {
     ] {
         assert!(got.head.contains(header), "{header}: {}", got.head);
     }
+    // One that was fetched again has another address: a browser would keep the one it has.
+    let path = files.path("picture", "out/plot.txt");
+    assert_eq!(web.get(&format!("{path}&at=17")).bytes, png(5));
+    let file = files.path("file", "out/plot.txt");
+    assert_eq!(web.get(&format!("{file}&at=17")).status, 400);
     // To download it is still only bytes.
     let file = files.file("out/plot.txt", "").head;
     assert!(

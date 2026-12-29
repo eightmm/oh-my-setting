@@ -66,8 +66,8 @@ directory outside Git has its own, and so does each account you open with
 options OMS sets stay away from your tmux; a plain `tmux ls` does not list them, but
 `oms sessions` or `tmux -L oms-v2 ls` does.
 
-To look on from a browser or a phone, and to stop runs and decide on patches there if you
-allow it, there is [`oms web`](web.md).
+To read your Pi sessions and look on from a browser or a phone, and to write to them, stop runs
+and decide on patches there if you allow it, there is [`oms web`](web.md).
 
 ## Optional Pi packages
 

@@ -419,12 +419,38 @@ async fn an_overview_counts_without_touching_the_repository() {
     assert_eq!(seen.branch.as_deref(), Some("topic"));
     assert_eq!((seen.ahead, seen.behind), (Some(1), Some(0)));
     assert_eq!((seen.changed, seen.staged, seen.untracked), (2, 2, 2));
-    assert_eq!((seen.added, seen.deleted, seen.linked), (2, 1, false));
+    let lines = |of: &Overview| (of.added, of.deleted);
+    assert_eq!((lines(&seen), seen.linked), ((Some(2), Some(1)), false));
     assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
     let copy = overview(&tmp.join("copy")).await.unwrap();
     assert_eq!((copy.name.as_deref(), copy.linked), (Some("app"), true));
     assert_eq!((copy.branch, copy.ahead), (None, None));
-    assert_eq!(overview(&tmp.join("bare")).await.unwrap().name, None);
+    let bare = overview(&tmp.join("bare")).await.unwrap();
+    assert_eq!((bare.name, bare.bare, seen.bare), (None, true, false));
+    // A file that only got another name has no line that is new.
+    sh(&repo, "git reset -q --hard; git mv old other");
+    let moved = overview(&repo).await.unwrap();
+    assert_eq!((moved.changed, lines(&moved)), (1, (Some(0), Some(0))));
+
+    // Nothing is fetched for it where a clone lacks what was committed before.
+    sh(
+        &repo,
+        "git commit -qm moved; seq 90 > long; git add long; git commit -qm long
+            sed -i.old s/^5/6/ long; rm long.old; git commit -qam after
+            git config uploadpack.allowFilter true
+            git clone -q --filter=blob:none \"file://$PWD\" ../part; cd ../part
+            git reset -q --soft HEAD~1; git mv long longer",
+    );
+    let part = tmp.join("part");
+    let missing = "git rev-list --objects --missing=print HEAD | grep -c '^?'";
+    let lacks = sh(&part, missing);
+    let packs = || sh(&part, "ls .git/objects/pack");
+    let before = packs();
+    let seen = overview(&part).await.unwrap();
+    assert_eq!((packs(), sh(&part, missing)), (before, lacks));
+    // Without its text nobody can tell that it is the same file, or how many lines are new.
+    assert_eq!((seen.branch.as_deref(), seen.staged), (Some("topic"), 2));
+    assert_eq!(lines(&seen), (None, None));
     std::fs::remove_dir_all(&tmp).unwrap();
 }
 

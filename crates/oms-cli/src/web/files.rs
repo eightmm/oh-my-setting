@@ -108,7 +108,7 @@ pub async fn preview(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Resul
 }
 
 /// Without what the cut may have split: half a key is not known as one.
-fn whole(text: &str, end: bool) -> &str {
+pub fn whole(text: &str, end: bool) -> &str {
     let part = |c: char| c.is_ascii_alphanumeric() || "+/=_.~:@%\\-\u{fffd}".contains(c);
     if !end {
         // A password may have any letter; but one long line of data has no space for long.
@@ -139,7 +139,8 @@ pub async fn send(
     empty: bool,
     shown: bool,
 ) -> Result<Reply, Refusal> {
-    query.only(&["from"])?;
+    // Another `at` is another address of the picture, for a browser that keeps the last one.
+    query.only(if shown { &["from", "at"] } else { &["from"] })?;
     let from = query.need("from")?.to_string();
     let name = from.clone();
     let place = server.downloads.clone().try_acquire_owned();

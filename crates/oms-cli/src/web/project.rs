@@ -39,7 +39,7 @@ pub async fn goals(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<
     reading(server, move |server| {
         let mut all = goal::all(&server.manager.store);
         all.retain(|(goal, at)| {
-            let owner = now.registry.owner(Path::new(&goal.cwd), *at);
+            let owner = now.registry.owner_of_goal(Path::new(&goal.cwd), *at);
             owner.is_some_and(|e| e.id == project.id)
         });
         let shown: Vec<_> = all.iter().take(GOALS).map(aim).collect();
@@ -59,7 +59,8 @@ pub async fn checkout(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Resu
             return Ok(json!({"checkout": null}));
         };
         let seen = Handle::current().block_on(workspace::overview(&root));
-        Ok(json!({"checkout": seen.map_err(refused)?}))
+        let seen = seen.map_err(refused)?;
+        Ok(json!({"checkout": seen, "bare": seen.bare}))
     })
     .await
 }
@@ -111,8 +112,8 @@ pub async fn changes(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Resul
             let mut row = change_row(e);
             row["id"] = format!("{key}-{}", e.id).into();
             row["directory"] = json!(root);
-            // Where nobody can look nothing is to be read either.
-            row["gone"] = json!(e.gone || here.is_none());
+            // Unknown where nobody can look.
+            row["gone"] = json!(here.is_some().then_some(e.gone));
             row
         });
         Ok(json!({"changes": rows.collect::<Vec<_>>(), "total": total}))
@@ -164,7 +165,7 @@ pub async fn change(
                 "Git has cleaned up the files of this change; it keeps them for about two weeks",
             ));
         }
-        let diff = past::diff(&root, &one, PATCH_READ as usize);
+        let diff = past::diff(&root, &one, PATCH_READ);
         let mut said = patch_page(Handle::current().block_on(diff).map_err(refused)?, offset)?;
         if offset == 0 {
             said["change"] = change_row(&one);

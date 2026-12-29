@@ -540,8 +540,9 @@ export interface GitState {
 	staged: number;
 	untracked: number;
 	conflicts: number;
-	added: number;
-	deleted: number;
+	/** Null where a partial clone lacks what is needed to count them. */
+	added: number | null;
+	deleted: number | null;
 }
 
 export interface Check {

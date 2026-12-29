@@ -1,5 +1,5 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
-import { clean, h, morph, span } from "./dom.js";
+import { apart, clean, h, morph, span } from "./dom.js";
 import { begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
@@ -149,16 +149,6 @@ function setTheme(name) {
   document.documentElement.dataset.theme = name;
 }
 
-/// As much of the directories above as tells projects of one name apart.
-function apart(p, all) {
-  const above = (o, n) => String(o.root ?? "").split("/").slice(0, -1).slice(-n).join("/");
-  const twins = all.filter((o) => o.name === p.name && o !== p);
-  if (!p.root || !twins.length) return null;
-  let n = 1;
-  while (n < 6 && twins.some((o) => above(o, n) === above(p, n))) n++;
-  return h("small", null, ` ${above(p, n)}`);
-}
-
 function frame() {
   const over = use("/overview").data;
   const on = `#/${here.slice(0, 1).join("")}`;
@@ -171,7 +161,7 @@ function frame() {
           text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null))),
       h("nav.projs", { "aria-label": "Projects" }, over?.projects.map((p) =>
         h("a", { href: to.project(p.id), title: p.root, "data-key": p.id, "aria-current": ["project", "change"].includes(here[0]) && here[1] === p.id ? "page" : null },
-          h("span", null, p.name ?? "unknown", apart(p, over.projects)), p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting)
+          h("span", null, p.name ?? "unknown", [apart(p, over.projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))), p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting)
             : p.now?.counts.running ? h("i.shape.half.live", { role: "img", "aria-label": "running" }) : null))),
       h("div.tail", null,
         h("label", null, h("span", null, "Theme "), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },

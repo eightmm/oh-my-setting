@@ -6,6 +6,8 @@ use super::{
     login::{Door, Known, SESSION_SECS},
     pi, project,
     snapshot::Snapshot,
+    tail::Subject,
+    talk,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{
@@ -51,7 +53,7 @@ const REPORT: usize = 256 * 1024;
 /// Of a patch at once.
 const PATCH_PAGE: usize = 512 * 1024;
 /// And in all: every page is made from the whole of this.
-pub const PATCH_READ: u64 = 8 * 1024 * 1024;
+pub const PATCH_READ: usize = 8 * 1024 * 1024;
 
 /// What is sent and not read.
 pub fn posts(path: &str) -> bool {
@@ -90,6 +92,9 @@ pub async fn route(
         server.logins.end(&session)?;
         let mut reply = told(StatusCode::OK, json!({}));
         cookie(&mut reply, "", door, 0);
+        // Such as what somebody began to write.
+        let kept = HeaderValue::from_static("\"storage\"");
+        reply.headers_mut().insert("clear-site-data", kept);
         return Ok(reply);
     }
     if let Some((verb, id)) = act::verb(path) {
@@ -112,7 +117,7 @@ pub async fn route(
     Ok(told(StatusCode::OK, body))
 }
 
-/// Events of the runs that change, until the page or its login goes.
+/// Events of the runs and conversations that change, until the page or its login goes.
 async fn stream(
     server: &Arc<Server>,
     door: Door,
@@ -121,20 +126,27 @@ async fn stream(
     headers: &HeaderMap,
     empty: bool,
 ) -> Result<Reply, Refusal> {
-    query.only(&["run"])?;
+    query.only(&["run", "session"])?;
     let place = server.streams.clone().try_acquire_owned();
     let place = place.map_err(|_| Refusal::busy("too many pages are open"))?;
-    let run = query.get("run").map(ToString::to_string);
-    if let Some(run) = &run {
-        of_run(server, run, |_, _| Ok(Value::Null)).await?;
-    }
+    let subject = match (query.get("run"), query.get("session")) {
+        (Some(_), Some(_)) => return Err(Refusal::bad("`run` or `session`, not both")),
+        (Some(run), None) => {
+            of_run(server, run, |_, _| Ok(Value::Null)).await?;
+            Some(Subject::Run(run.into()))
+        }
+        // It may be open again soon.
+        (None, Some(id)) if talk::plain(id) => Some(Subject::Session(id.into())),
+        (None, Some(_)) => return Err(Refusal::bad("`session` is no id of a conversation")),
+        (None, None) => None,
+    };
     let last = headers.get("last-event-id").and_then(|l| l.to_str().ok());
     let out = if empty {
         Out::Text(Bytes::new())
     } else {
         let to = server.clone();
         let allowed = move || to.logins.knows(&session, door, oms_core::now()).is_some();
-        Out::Events(Box::new(server.tail.follow(last, run, allowed, place)?))
+        Out::Events(Box::new(server.tail.follow(last, subject, allowed, place)?))
     };
     let mut reply = Response::new(out);
     let kind = HeaderValue::from_static("text/event-stream");
@@ -199,7 +211,7 @@ impl<'a> Query<'a> {
         };
         self.get(name).map(read).transpose()
     }
-    fn count(&self, usual: usize, most: usize) -> Result<usize, Refusal> {
+    pub fn count(&self, usual: usize, most: usize) -> Result<usize, Refusal> {
         let asked = self.number("limit")?.unwrap_or(usual);
         Ok(asked.clamp(1, most))
     }
@@ -294,14 +306,14 @@ async fn read(
                 if server.manager.get(id)?.patch.is_none() {
                     return Err(Refusal::missing(format!("run {id} has no patch")));
                 }
-                let patch = server.manager.patch_up_to(id, PATCH_READ);
-                let patch = Handle::current().block_on(patch)?;
-                patch_page(patch, offset)
+                patch_page(server.manager.patch_to_show(id, PATCH_READ)?, offset)
             })
             .await
         }
         ["runs", id, "files"] => files::list(server, id, &query).await,
         ["runs", id, "preview"] => files::preview(server, id, &query).await,
+        ["sessions"] => talk::list(server, &query).await,
+        ["sessions", id] => talk::show(server, id, &query).await,
         ["machines"] => {
             query.only(&[])?;
             reading(server, machines).await
@@ -365,13 +377,14 @@ pub fn patch_page(patch: Patch, offset: usize) -> Result<Value, Refusal> {
     if offset == 0 {
         said["files"] = json!(patch.files);
         said["more_files"] = json!(patch.more);
+        said["withheld"] = json!(patch.withheld);
     }
     Ok(said)
 }
 
-/// A patch as somebody decides on it, and whether keys were left out. Its control characters
-/// are named: taken out as from what a terminal got, some take the lines after them along.
-fn shown(patch: &str) -> (String, bool) {
+/// A patch as somebody decides on it, or what Pi said, and whether keys were left out. Its control
+/// characters are named: taken out as from what a terminal got, some take the lines after them along.
+pub fn shown(patch: &str) -> (String, bool) {
     // The colors around a key would keep it from being known as one. Then they go too, but
     // never what opens a text of its own, which can go on over lines.
     let open = named(patch, |_, next| next.is_some_and(|c| "]PX^_".contains(c)));

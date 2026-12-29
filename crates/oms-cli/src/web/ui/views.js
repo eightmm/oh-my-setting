@@ -1,5 +1,5 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
-import { age, count, h, known, short, some, span, stamp, when } from "./dom.js";
+import { age, apart, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { Opening, button } from "./act.js";
 import { experiments } from "./bench.js";
@@ -16,6 +16,15 @@ const TOP = 8;
 /// What was not put aside. What wants a decision always counts.
 const fresh = (items, before = seen()) => items.filter((i) => decides(i) || !before.has(aside(i)));
 const waitingList = (items) => h("div.rows", null, items.map((i) => waitingRow(i)));
+
+const whose = (item) => item.project_id ?? item.project;
+/// The projects of these items by what tells them apart, each with a name that does so too.
+function owners(items) {
+  const known = use("/overview").data?.projects ?? [];
+  const all = [...new Map(items.map((i) => [whose(i), i.project]))].map(([id, name]) => ({ id, name, root: known.find((p) => p.id === id)?.root }));
+  const label = (p) => (all.some((o) => o !== p && o.name === p.name) ? `${p.name} ${apart(p, all) || p.id}` : p.name);
+  return all.map((p) => [p.id, label(p)]).sort(([, a], [, b]) => (a < b ? -1 : 1));
+}
 
 /// Search, filter and order of a list of projects, kept while the page is open.
 function projectList(draw) {
@@ -89,8 +98,9 @@ export function inbox(draw) {
       const r = use("/inbox");
       return [title("Inbox", taken(r.data)), setting(draw), part(r, (d) => {
         if (!d.items.length) return empty("Nothing waits for you.");
-        const names = [...new Set(d.items.map((i) => i.project))].sort();
-        const here = names.includes(only) ? d.items.filter((i) => i.project === only) : d.items;
+        const all = owners(d.items);
+        const one = all.some(([id]) => id === only);
+        const here = one ? d.items.filter((i) => whose(i) === only) : d.items;
         const now = fresh(here);
         const old = here.filter((i) => !now.includes(i));
         const news = now.filter((i) => !decides(i));
@@ -98,8 +108,8 @@ export function inbox(draw) {
         return [
           reads() && h("p.note.quiet", null, "This page is read-only. Decide on a patch or answer a run in Pi: /oms opens the Agent Hub."),
           h("div.tools", null,
-            names.length > 1 && h("label", null, "Project ", h("select", { onchange: (e) => { only = e.target.value; draw(); } },
-              h("option", { value: "", selected: !names.includes(only) }, "all"), names.map((n) => h("option", { value: n, selected: n === only }, n)))),
+            all.length > 1 && h("label", null, "Project ", h("select", { onchange: (e) => { only = e.target.value; draw(); } },
+              h("option", { value: "", selected: !one }, "all"), all.map(([id, name]) => h("option", { value: id, selected: id === only }, name)))),
             news.length > 0 && h("button", { type: "button", onclick: () => put(new Set([...seen(), ...news.map(aside)])) }, `Mark ${count(news.length)} as seen`)),
           now.length ? waitingList(now) : empty("Nothing new here."),
           old.length > 0 && section("Seen in this browser", h("button", { type: "button", onclick: () => put(new Set([...seen()].filter((k) => !old.some((i) => aside(i) === k)))) }, "Show as new"), waitingList(old)),

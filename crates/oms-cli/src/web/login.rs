@@ -126,13 +126,16 @@ pub struct Logins {
 }
 
 impl Logins {
-    /// With the sessions from before a restart.
+    /// With the sessions from before a restart, but for those of the loopback port: while OMS
+    /// was off any account here could have that, and was sent their cookies.
     pub fn open(dir: &Path) -> Self {
-        let kept = fs::read(dir.join("sessions.json")).ok();
+        let kept = fs::read(dir.join("logins.json")).ok();
         let kept = kept.and_then(|text| serde_json::from_slice(&text).ok());
+        let mut kept: Vec<Session> = kept.unwrap_or_default();
+        kept.retain(|s| s.door == Door::Tailnet);
         Self {
             dir: dir.into(),
-            sessions: Mutex::new(kept.unwrap_or_default()),
+            sessions: Mutex::new(kept),
         }
     }
 
@@ -190,7 +193,7 @@ impl Logins {
 
     fn write(&self, sessions: &[Session]) -> Result<()> {
         keep(
-            &self.dir.join("sessions.json"),
+            &self.dir.join("logins.json"),
             serde_json::json!(sessions).to_string().as_bytes(),
         )
     }

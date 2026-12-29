@@ -1,0 +1,447 @@
+// The socket of a Pi session with a stand-in for Pi's API, against the samples
+// that the web's tests read too. load.test.ts does the same with the real Pi.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { args, type ChatHost, chat, cut, page } from "../src/chat.ts";
+import { ask, dial, look, shortState } from "./rig.ts";
+
+// biome-ignore lint: stand-ins and samples have only what is read here.
+type Any = any;
+const samples: Any = JSON.parse(readFileSync(new URL("../../../tests/fixtures/pi-chat.json", import.meta.url), "utf8"));
+const SESSION = samples.greeting.working.session;
+const model = { provider: "vllm", id: "qwen4" };
+
+/** Entries as Pi's session has them, each the child of the one before it. */
+function session(entries: [id: string, rest: object][]) {
+	const all = new Map<string, Any>();
+	let leaf: string | null = null;
+	const add = (id: string, rest: object) => {
+		all.set(id, { id, parentId: leaf, timestamp: new Date((1798509000 + all.size - 2) * 1000).toISOString(), ...rest });
+		leaf = id;
+	};
+	for (const [id, rest] of entries) add(id, rest);
+	return { add, getEntry: (id: string) => all.get(id), getLeafId: () => leaf, getEntries: () => [...all.values()] };
+}
+const said = (message: object) => ({ type: "message", message });
+const user = (text: string, more = {}) => said({ role: "user", content: [{ type: "text", text }], ...more });
+const assistant = (text: string, more = {}) => said({ role: "assistant", ...{ provider: "vllm", model: "qwen4", stopReason: "stop" }, content: text ? [{ type: "text", text }] : [], ...more });
+
+/** The entries behind the sample answer. */
+const sample = () =>
+	session([
+		["e-1", user("before")],
+		["e0", { type: "thinking_level_change", thinkingLevel: "off" }],
+		["e1", user("run the tests", { omsId: samples.request.send.id })],
+		["e2", assistant("I run them.", { content: [
+			{ type: "thinking", thinking: "hidden" },
+			{ type: "text", text: "I run them." },
+			{ type: "toolCall", id: "c1", name: "bash", arguments: { command: 'curl -d {"password":"hunter2hunter2"} localhost', timeout: 5 } },
+		] })],
+		["e3", said({ role: "toolResult", toolCallId: "c1", toolName: "bash", isError: true, content: [{ type: "text", text: "no such host" }] })],
+		["e4", { type: "model_change", provider: "vllm", modelId: "qwen4" }],
+		["e5", said({ role: "bashExecution", command: "ls", output: "README.md" })],
+		["e6", { type: "compaction", summary: "Earlier: tests were run." }],
+		["e7", assistant("", { stopReason: "error", errorMessage: "usage limit reached" })],
+	]);
+
+/** `chat` on a socket of its own, and Pi's side of it. */
+async function open(work: (r: {
+	path: string;
+	ctx: Any;
+	host: { -readonly [K in keyof ChatHost]: ChatHost[K] };
+	/** The core, whose calls end up here. */
+	core: Any;
+	/** What Pi was given with `sendUserMessage`. */
+	given: Any[];
+	emit(event: string, data?: object): Promise<Any>;
+}) => Promise<void>, entries = sample(), before: (path: string) => void = () => {}): Promise<void> {
+	const home = mkdtempSync(join(tmpdir(), "oms-chat-"));
+	const env = { ...process.env };
+	for (const key of Object.keys(process.env)) if (key.startsWith("TMUX")) delete process.env[key];
+	const path = join(shortState(home), `${process.pid}.sock`);
+	const handlers: Record<string, Any[]> = {};
+	const ctx: Any = {
+		mode: "rpc",
+		cwd: "/work/repo",
+		model,
+		isIdle: () => true,
+		hasPendingMessages: () => false,
+		modelRegistry: { hasConfiguredAuth: () => true },
+		sessionManager: { ...entries, getSessionId: () => SESSION, getSessionName: () => "a talk" },
+	};
+	const emit = async (event: string, data = {}) => {
+		let answer: Any;
+		for (const handler of handlers[event] ?? []) answer = (await handler(data, ctx)) ?? answer;
+		return answer;
+	};
+	const host = { session: () => SESSION, barred: async () => undefined as string | undefined, busy: () => false };
+	const given: Any[] = [];
+	const core: Any = { started: false, call: async () => assert.fail("nothing starts a core") };
+	const api = { on: (event: string, handler: Any) => void (handlers[event] ??= []).push(handler), sendUserMessage: (text: string, how: object) => given.push([text, how]) };
+	chat(api as unknown as ExtensionAPI, core, host);
+	try {
+		before(path);
+		await emit("session_start", { reason: "startup" });
+		await work({ path, ctx, host, core, given, emit });
+	} finally {
+		await emit("session_shutdown", { reason: "quit" });
+		assert.equal(existsSync(path), false, "its own file goes with it");
+		for (const key of Object.keys(process.env)) if (!(key in env)) delete process.env[key];
+		Object.assign(process.env, env);
+		// The next one is another process.
+		delete (globalThis as Any)[Symbol.for("oms-v2.chat")];
+		rmSync(home, { recursive: true, force: true });
+	}
+}
+
+/** What differs from process to process, and what these tests did before. */
+const known = ({ pid, boot, rev, turn, ...rest }: Any) => {
+	assert.ok(pid === process.pid && /^[0-9a-f]{8}$/.test(boot) && rev > 0 && turn >= 0);
+	return rest;
+};
+const expected = ({ pid: _pid, boot: _boot, rev: _rev, turn: _turn, ...rest }: Any) => rest;
+
+test("greeting and page are the samples the web reads", async () => {
+	await open(async ({ path, ctx, emit }) => {
+		assert.equal(statSync(join(path, "..")).mode & 0o777, 0o700);
+		const first = await look(path);
+		assert.equal((await look(path)).rev, first.rev, "nothing changed");
+		ctx.isIdle = () => false;
+		assert.deepEqual([(await look(path)).state, (await look(path)).why], ["busy", "Pi compacts or summarises"]);
+		await emit("before_agent_start");
+		const { sent: _sent, pane: _pane, ...working } = expected(samples.greeting.working);
+		const { pane, ...now } = known(await look(path));
+		assert.deepEqual([now, pane], [{ ...working, sent: [] }, null]);
+		assert.equal((await look(path)).turn, first.turn + 1);
+
+		await emit("ui_prompt_start", { kind: "custom" });
+		assert.equal((await look(path)).state, "working", "the user's own Hub asks nothing");
+		await emit("ui_prompt_start", { kind: "confirm", title: "Run it?" });
+		const asking = await look(path);
+		assert.deepEqual([asking.state, asking.asks], ["asking", samples.greeting.asking.asks]);
+		await emit("ui_prompt_end");
+
+		await emit("message_update", { message: { role: "assistant", content: [{ type: "thinking", thinking: "no" }, { type: "text", text: "The tests " }] } });
+		await emit("tool_execution_start", { toolCallId: "c2", toolName: "read", args: { path: "README.md" } });
+		const { entries, more, reset, live, tools } = await ask(path, { op: "talk", limit: 7 });
+		const want = samples.answer.talk;
+		const plain = want.entries.map((e: Any) => (e.id === "e3" ? { ...e, cut: 0 } : e));
+		assert.deepEqual({ entries, more, reset, live, tools }, { entries: plain, more: want.more, reset: want.reset, live: want.live, tools: want.tools });
+
+		await emit("message_end", { message: { role: "assistant" } });
+		await emit("agent_settled");
+		ctx.isIdle = () => true;
+		[ctx.model, ctx.sessionManager.getSessionName] = [undefined, () => undefined];
+		assert.deepEqual(known(await look(path)), expected(samples.greeting.outside));
+		assert.deepEqual([(await ask(path, { op: "talk" })).live, (await ask(path, { op: "talk" })).tools], [null, []]);
+	});
+});
+
+test("the pane is told only for a terminal of OMS's own server", async () => {
+	const inside = (server: string) => (path: string) => {
+		const dir = join(path, "../..", `tmux-${process.getuid?.() ?? 0}`);
+		mkdirSync(dir, { recursive: true });
+		for (const name of ["oms-v2", "default"]) writeFileSync(join(dir, name), "");
+		Object.assign(process.env, { TMUX_TMPDIR: join(dir, ".."), TMUX: `${join(dir, server)},1,0`, TMUX_PANE: "%5" });
+	};
+	await open(async ({ path }) => assert.equal((await look(path)).pane, samples.greeting.working.pane), undefined, inside("oms-v2"));
+	await open(async ({ path }) => assert.equal((await look(path)).pane, null), undefined, inside("default"));
+});
+
+test("pages follow the branch from an entry in both directions and say when one is not there", () => {
+	const talk = session([["m", { type: "model_change", provider: "a", modelId: "b" }]]);
+	for (let i = 0; i < 120; i++) talk.add(`u${i}`, user(`word ${i}`));
+	const ids = (ask: object) => {
+		const { entries, more, reset } = page(talk as Any, ask);
+		return [entries[0]?.id, entries.at(-1)?.id, entries.length, more, reset];
+	};
+	assert.deepEqual(ids({}), ["u70", "u119", 50, "u70", false]);
+	assert.deepEqual(ids({ before: "u70" }), ["u20", "u69", 50, "u20", false]);
+	assert.deepEqual(ids({ before: "u20" }), ["m", "u19", 21, null, false]);
+	assert.deepEqual(ids({ after: "u116" }), ["u117", "u119", 3, null, false]);
+	assert.deepEqual(ids({ after: "u119" }), [undefined, undefined, 0, null, false]);
+	// More came than one page holds, or the branch was left: the newest page takes the place of what is shown.
+	assert.deepEqual(ids({ after: "u69" }), ["u70", "u119", 50, null, false]);
+	assert.deepEqual(ids({ after: "u68" }), ["u70", "u119", 50, "u70", true]);
+	assert.deepEqual(ids({ after: "gone" }), ["u70", "u119", 50, "u70", true]);
+	assert.deepEqual(ids({ before: "gone", limit: 1 }), ["u119", "u119", 1, "u119", true]);
+
+	// What is not shown is looked at for 400 entries, and only what can be shown is announced.
+	const quiet = session([["old", user("old")]]);
+	for (let i = 0; i < 500; i++) quiet.add(`q${i}`, { type: "custom", customType: "x" });
+	assert.deepEqual([page(quiet as Any, {}).entries.length, page(quiet as Any, {}).more], [0, "q100"]);
+	assert.deepEqual(page(quiet as Any, { before: "q100" }).entries.map((e) => e.id), ["old"]);
+	const start = session([["t", { type: "thinking_level_change" }], ["a", user("a")]]);
+	assert.equal(page(start as Any, { limit: 1 }).more, null);
+
+	const long = session([]);
+	for (let i = 0; i < 40; i++) long.add(`l${i}`, assistant("가".repeat(20_000)));
+	const { entries, more } = page(long as Any, {});
+	assert.deepEqual([entries.length, more], [17, "l23"], "512 KiB of text end a page");
+	assert.equal(Buffer.byteLength(entries[0]?.text ?? "") + (entries[0]?.cut ?? 0), 60_000);
+});
+
+test("a cut splits no character and arguments stay lines a key is found in", () => {
+	assert.deepEqual(cut("ab가나", 6), { text: "ab가", cut: 3 });
+	assert.deepEqual(cut("ab가나", 4, true), { text: "나", cut: 5 });
+	assert.deepEqual(cut("aa😀", 3), { text: "aa", cut: 4 });
+	assert.deepEqual(cut("😀aa", 3, true), { text: "aa", cut: 4 });
+	assert.deepEqual(cut("abc", 3), { text: "abc", cut: 0 });
+	assert.equal(args({ edits: [{ oldText: "a\nb", newText: "" }], deep: { on: true, no: null } }), "edits.0.oldText: a\nb\nedits.0.newText: \ndeep.on: true\ndeep.no: null");
+	assert.equal(args("raw"), "raw");
+	assert.equal(args(undefined), "");
+	const half = args({ command: `${"x ".repeat(505)}password=hunter2hunter2` });
+	assert.match(half, /x …$/, "half a key is left out, as nobody would know it for one");
+	assert.ok(args({ text: "y".repeat(100_000) }).length < 1100);
+});
+
+test("a line that is no request harms nobody: unknown, long, broken, late or in pieces", async () => {
+	await open(async ({ path, host }) => {
+		assert.deepEqual(await ask(path, { op: "dance" }), samples.answer.unsupported);
+		assert.deepEqual(await ask(path, { op: "talk", v: 2 }), samples.answer.unsupported);
+		assert.equal((await ask(path, { op: "talk", session: "other" })).error.kind, "elsewhere");
+		const raw = async (...parts: string[]) => {
+			const line = dial(path);
+			await line.greeting();
+			for (const part of parts) {
+				line.socket.write(part);
+				await new Promise((r) => setTimeout(r, 5));
+			}
+			const answer = await line.answer();
+			line.close();
+			return answer;
+		};
+		assert.equal((await raw("{nonsense}\n")).error.kind, "failed");
+		assert.deepEqual(await raw("null\n"), samples.answer.unsupported);
+		assert.equal((await raw('{"v":1,"op":"talk","ses', `sion":"${SESSION}"}\n{"v":1}\n`)).entries.length, 8);
+		assert.equal(await raw(`{"v":1,"op":"${"x".repeat(70_000)}"}\n`), undefined);
+		const seventeen = Array.from({ length: 17 }, () => dial(path));
+		const greeted = await Promise.all(seventeen.map((line) => line.greeting()));
+		assert.equal(greeted.filter(Boolean).length, 16);
+		for (const line of seventeen) line.close();
+		host.session = () => undefined as unknown as string;
+		assert.equal(await look(path), undefined, "a session that is being left does not greet");
+	});
+});
+
+const id = (n: number) => n.toString(16).padStart(32, "0");
+
+/** Pi's part in a message that it takes: the handlers, the entry, the request. Returns the entry's message. */
+const taken = async (emit: (event: string, data?: object) => Promise<Any>, ctx: Any, text: string, entry: string, stores = true) => {
+	const message = { role: "user", content: [{ type: "text", text }], timestamp: 1 };
+	const kept = (await emit("message_end", { message }))?.message ?? message;
+	if (stores) ctx.sessionManager.add(entry, said(kept));
+	return kept;
+};
+
+test("a message is given to Pi once and its state follows what Pi does with it", async () => {
+	await open(async ({ path, ctx, given, emit }) => {
+		const { again: _again, send } = samples.request;
+		const { session: _s, ...first } = { ...send, id: id(1) };
+		const state = async (n: number) => (await look(path)).sent.find((m: Any) => m.id === id(n));
+		assert.deepEqual(await ask(path, first), samples.answer.send);
+		assert.deepEqual(await ask(path, first), samples.answer.send, "the same id again");
+		assert.deepEqual(given, [["run the tests", { deliverAs: "steer" }]]);
+		assert.deepEqual(await ask(path, { ...first, id: id(2) }), { v: 1, state: "refused", why: "the same words wait already" });
+		await emit("input", { source: "interactive", text: "run the tests" });
+		await emit("input", { source: "extension", text: "run the tests" });
+		await emit("before_agent_start");
+		ctx.isIdle = () => false;
+		assert.deepEqual(await state(1), { id: id(1), state: "handed", why: null, queued: false, entry: null });
+		const { rev } = await look(path);
+		const kept = await taken(emit, ctx, "run the tests", "e8");
+		assert.equal(kept.omsId, id(1));
+		// A request gets copies of what is kept.
+		const messages = [structuredClone(kept), { role: "assistant", content: [] }];
+		const [same] = messages;
+		assert.equal(await emit("context", { messages }), undefined);
+		assert.ok(messages[0] === same && !("omsId" in same) && kept.omsId === id(1));
+		assert.deepEqual(await state(1), { ...samples.greeting.working.sent[0], id: id(1), entry: "e8" });
+		assert.ok((await look(path)).rev > rev);
+		await emit("message_start", { message: { role: "assistant", content: [] } });
+		assert.equal((await state(1)).state, "begun");
+		assert.equal((await ask(path, first)).state, "begun");
+		assert.equal((await ask(path, { op: "talk" })).entries.at(-1).web, id(1));
+		// Known from the conversation too, as after a restart; and stopped by its number only.
+		assert.equal((await ask(path, { ...samples.request.again })).state, "delivered");
+		let aborts = 0;
+		ctx.abort = () => aborts++;
+		const { turn } = await look(path);
+		assert.deepEqual([await ask(path, { op: "stop", turn: turn - 1 }), aborts], [{ v: 1, result: "ended" }, 0]);
+		assert.deepEqual([await ask(path, { op: "stop", turn }), aborts], [samples.answer.stop, 1]);
+		assert.equal(given.length, 1);
+
+		// Queued, then the words come from the terminal: the id is that of the message, once.
+		await ask(path, { ...first, id: id(3), text: "later", when: "after" });
+		assert.deepEqual(given[1], ["later", { deliverAs: "followUp" }]);
+		await emit("input", { source: "extension", text: "later", streamingBehavior: "followUp" });
+		assert.equal((await state(3)).queued, true);
+		await emit("agent_settled");
+		assert.equal((await state(3)).state, "returned");
+		assert.equal((await ask(path, { ...first, id: id(3), text: "later" })).state, "returned");
+		assert.equal((await taken(emit, ctx, "later", "e9")).omsId, id(3));
+		assert.equal((await taken(emit, ctx, "later", "e10")).omsId, undefined);
+		assert.deepEqual([(await state(3)).state, (await state(3)).entry], ["delivered", "e9"]);
+
+		// Pi announced it and could not write it.
+		ctx.isIdle = () => true;
+		await ask(path, { ...first, id: id(4), text: "no room" });
+		await emit("input", { source: "extension", text: "no room" });
+		await taken(emit, ctx, "no room", "", false);
+		assert.equal((await state(4)).state, "handed");
+		await emit("agent_settled");
+		assert.deepEqual([(await state(4)).state, (await state(4)).why], ["lost", "Pi could not store it"]);
+	});
+});
+
+test("time decides about a message only when nothing else can", async (t) => {
+	await open(async ({ path, ctx, emit }) => {
+		let ahead = 0;
+		const now = performance.now.bind(performance);
+		t.mock.method(performance, "now", () => now() + ahead);
+		const send = (n: number, more = {}) => ask(path, { op: "send", id: id(n), text: `word ${n}`, when: "now", ...more });
+		const states = async () => Object.fromEntries((await look(path)).sent.map((m: Any) => [Number.parseInt(m.id, 16), m.state]));
+		for (const n of [11, 12, 13]) await send(n);
+		await emit("input", { source: "extension", text: "word 11", streamingBehavior: "steer" });
+		await emit("input", { source: "extension", text: "word 12" });
+		ctx.hasPendingMessages = () => true;
+		await states();
+		ahead = 9000;
+		assert.deepEqual(await states(), { 11: "handed", 12: "handed", 13: "handed" });
+		ctx.hasPendingMessages = () => false;
+		assert.equal((await states())[11], "handed", "one look can fall between two steps of Pi");
+		ahead = 10_500;
+		assert.deepEqual(await states(), { 11: "returned", 12: "unknown", 13: "handed" });
+		ctx.isIdle = () => false;
+		await emit("before_agent_start");
+		ahead = 61_000;
+		assert.equal((await states())[13], "handed", "Pi works, so it may still come to it");
+		ctx.isIdle = () => true;
+		assert.equal((await states())[13], "unknown");
+		// It came after all.
+		await emit("input", { source: "extension", text: "word 13" });
+		await taken(emit, ctx, "word 13", "late");
+		assert.equal((await states())[13], "delivered");
+
+		// Another process may have written it after this one read the file, unless this one is younger.
+		const first = (age: unknown, boot = "00000000") => ({ first: { boot, age } });
+		assert.deepEqual(await send(21, first(5)), { v: 1, state: "unknown", why: "another Pi process may have it" });
+		assert.equal((await send(21, first("x"))).state, "unknown");
+		assert.equal((await send(21, first(100_000))).state, "handed");
+		assert.equal((await send(22, first(5, (await look(path)).boot))).state, "handed");
+		// The clock of the process stood still while the computer slept.
+		t.mock.method(performance, "now", () => 1);
+		t.mock.method(Date, "now", () => performance.timeOrigin + 60_000);
+		assert.equal((await send(23, first(30))).state, "unknown");
+	});
+});
+
+test("what Pi cannot take is refused with the reason, and a session that was left gets nothing", async () => {
+	await open(async ({ path, ctx, host, given, emit }) => {
+		const send = (n: number, more = {}) => ask(path, { op: "send", id: id(n), text: `say ${n}`, when: "now", ...more });
+		for (const bad of [{ id: "x" }, { text: "" }, { text: "가".repeat(6000) }, { when: "soon" }, { text: 5 }]) {
+			assert.equal((await send(31, bad)).error.kind, "failed");
+		}
+		assert.equal((await send(30, { text: "가".repeat(5461) })).state, "handed", "16 KiB");
+		const refused = async (set: () => void, back: () => void, why: RegExp) => {
+			set();
+			const answer = await send(31);
+			back();
+			assert.equal(answer.state, "refused");
+			assert.match(answer.why, why);
+		};
+		await refused(() => (host.busy = () => true), () => (host.busy = () => false), /^a handoff is under way$/);
+		await refused(() => (ctx.isIdle = () => false), () => (ctx.isIdle = () => true), /^Pi compacts or summarises$/);
+		await refused(() => (ctx.model = undefined), () => (ctx.model = model), new RegExp(`^${samples.answer.refused.why}$`));
+		await refused(() => (ctx.modelRegistry.hasConfiguredAuth = () => false), () => (ctx.modelRegistry.hasConfiguredAuth = () => true), /^vllm has no login; use \/login in the terminal$/);
+		await refused(() => (host.barred = async () => "OMS did not send this"), () => (host.barred = async () => undefined), /^OMS did not send this$/);
+		assert.equal(given.length, 1);
+		for (let n = 32; n < 39; n++) assert.equal((await send(n)).state, "handed");
+		assert.deepEqual(await send(31), { v: 1, state: "refused", why: "8 messages wait already" });
+
+		// Whoever asked leaves while OMS looks whether the model may be used.
+		const looked = Promise.withResolvers<undefined>();
+		host.barred = () => looked.promise;
+		const line = dial(path);
+		const { session: here } = await line.greeting();
+		line.write({ op: "send", session: here, id: id(40), text: "too late", when: "now" });
+		await new Promise((r) => setTimeout(r, 50));
+		line.close();
+		await new Promise((r) => setTimeout(r, 50));
+		looked.resolve(undefined);
+		await new Promise((r) => setTimeout(r, 50));
+		assert.ok(!given.some(([text]) => text === "too late"));
+
+		// The input handlers of another extension are slow, and Pi leaves the session meanwhile.
+		host.session = () => undefined as unknown as string;
+		const late = emit("input", { source: "extension", text: "say 32" });
+		await emit("session_shutdown", { reason: "new" });
+		assert.deepEqual(await late, { action: "handled" });
+		host.session = () => "next";
+		await emit("session_start", { reason: "new" });
+		assert.deepEqual((await ask(path, { op: "send", session: SESSION, id: id(32), text: "say 32", when: "now" })), samples.answer.elsewhere);
+	});
+});
+
+test("a run that goes on in a session Pi has left still sends no id, and no handler fails", async () => {
+	await open(async ({ ctx, emit }) => {
+		await emit("session_shutdown", { reason: "new" });
+		ctx.isIdle = () => assert.fail("This extension ctx is stale");
+		const messages = [{ role: "user", content: "hello", omsId: id(1) }];
+		await emit("message_start", { message: { role: "assistant", content: [] } });
+		await emit("context", { messages });
+		await emit("agent_settled");
+		assert.deepEqual(messages, [{ role: "user", content: "hello" }]);
+	});
+});
+
+test("an instruction goes to the core that runs, with its id as the key", async () => {
+	await open(async ({ path, core }) => {
+		const { session: _s, ...tell } = samples.request.tell;
+		assert.deepEqual(await ask(path, tell), { v: 1, result: "rejected", why: "no agent of this session works now" });
+		const calls: Any[] = [];
+		core.started = true;
+		core.call = async (...call: Any[]) => {
+			calls.push(call);
+			return { delivery: "acknowledged", why: null, run: {}, duplicate: false };
+		};
+		assert.deepEqual(await ask(path, tell), samples.answer.tell);
+		assert.deepEqual(calls, [["agent.steer", { id: tell.run, text: tell.text, key: tell.id, session: SESSION }]]);
+		for (const bad of [{ id: "x" }, { text: "" }, { text: "가".repeat(6000) }, { run: 1 }]) assert.equal((await ask(path, { ...tell, ...bad })).error.kind, "failed");
+		assert.equal(calls.length, 1);
+		core.call = async () => {
+			throw new Error("run r1 is not known");
+		};
+		assert.deepEqual(await ask(path, tell), { v: 1, error: { kind: "failed", message: "run r1 is not known" } });
+	});
+});
+
+test("a socket left by a crash is replaced, one in use is not", async () => {
+	const crashed = (path: string) => {
+		mkdirSync(join(path, ".."), { recursive: true });
+		const bind = "require('net').createServer().listen(process.argv[1], () => process.kill(process.pid, 'SIGKILL'))";
+		assert.throws(() => execFileSync(process.execPath, ["-e", bind, path], { stdio: "ignore" }));
+		assert.ok(existsSync(path));
+	};
+	await open(async ({ path }) => {
+		// It is asked first whether somebody is there.
+		for (let i = 0; i < 100 && !(await look(path)); i++) await new Promise((r) => setTimeout(r, 10));
+		assert.equal((await look(path)).pid, process.pid);
+	}, undefined, crashed);
+
+	let theirs: ReturnType<typeof createServer> | undefined;
+	await open(async ({ path }) => {
+		await new Promise((r) => setTimeout(r, 100));
+		assert.equal((await look(path)).theirs, true);
+		await new Promise((done) => theirs?.close(done));
+	}, undefined, (path) => {
+		mkdirSync(join(path, ".."), { recursive: true });
+		theirs = createServer((socket) => socket.on("error", () => {}).end('{"theirs":true}\n')).listen(path);
+	});
+});
