@@ -1756,7 +1756,8 @@ fn the_gpus_of_this_computer_are_read_once_for_all_pages() {
     web.read("/overview");
     assert_eq!(questions(), 0);
     std::thread::scope(|s| {
-        let all: Vec<_> = (0..5).map(|_| s.spawn(|| web.read("/gpu"))).collect();
+        // More than may read files at once.
+        let all: Vec<_> = (0..9).map(|_| s.spawn(|| web.read("/gpu"))).collect();
         eventually("a question", || questions() == 1);
         // A card that takes its time holds up nothing else.
         let began = Instant::now();

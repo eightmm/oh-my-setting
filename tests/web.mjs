@@ -1302,21 +1302,26 @@ test("the row of a project tells what its Pi does and with which model", async (
   const { projects } = await import(new URL("views.js", ui));
   let open = [];
   let waiting = 0;
-  answer = (path) => (path === "/sessions" ? { sessions: open, silent: [], others: [] } : { projects: [{ id: "p1", name: "shop", root: "/work/shop", presence: "here", waiting, now: { counts: { running: 0, waiting: 0, failed: 1, commands_failed: 0 }, summary: "1 failed" } }] });
+  const row = (id, waiting, failed) => ({ id, name: "shop", root: "/work/shop", presence: "here", waiting, now: { counts: { running: 0, waiting: 0, failed, commands_failed: 0 }, summary: "1 failed" } });
+  answer = (path) => (path !== "/sessions" ? { projects: [row("p1", waiting, 1), row("p2", 0, 0)] }
+    : open ? { sessions: open, silent: [], others: [] } : { status: 503, error: { kind: "busy", message: "too much is read already" } });
   for (const [states, waits, words, counts] of [
+    [null, 0, /1 failed1 failed/, [0, 0]],
     [[], 0, /1 failed1 failed/, [0, 0]],
     [["idle"], 0, /qwen41 failed1 failed/, [0, 0]],
     [["idle", "working"], 0, /qwen41 failedPi works/, [0, 1]],
     [["working", "asking"], 0, /qwen41 failedPi asks/, [1, 1]],
     [["asking"], 2, /qwen41 failed2 decisions/, [1, 0]],
   ]) {
-    open = states.map((state, i) => session({ id: `s${i}`, project_id: "p1", state }));
+    open = states?.map((state, i) => session({ id: `s${i}`, project_id: "p1", state }));
     waiting = waits;
     forget();
     const view = projects(() => {});
     const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
     await until(`${states}`, () => words.test(show().find("project")[0]?.textContent));
     assert.deepEqual(["Needs you", "At work"].map((w) => Number(show().find("choice")[0].childNodes.find((b) => b.textContent.startsWith(w)).textContent.slice(w.length))), counts, `${states}`);
+    // What the Pi of the other one does is not known without an answer.
+    await until("the other project", () => show().find("project")[1].textContent.endsWith(open ? "quietunknown" : "unknownunknown"));
   }
 });
 

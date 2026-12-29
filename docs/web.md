@@ -179,8 +179,9 @@ out. One of no known form, as that of your own gateway, it knows only if its var
 An open conversation is followed: new words appear after about a third of a second while its Pi
 works, and up to about a second after it was idle, or a little later while some Pi does not answer.
 For that every open Pi is asked which conversation it has, three times a second while a followed one
-is at work and else once, and only while a page follows one. The overview, opening a conversation
-and each action ask once.
+is at work and else once, and only while a page follows one. A page that names what is
+open, as the overview and the list of projects, asks every five seconds while it is in view; opening a
+conversation and each action ask once.
 
 There is no terminal in the browser, and what Pi asks in a dialog is answered in its terminal; the
 page shows the question. A plain choice, yes or no, or line of text can be answered in pi-mobile too, so

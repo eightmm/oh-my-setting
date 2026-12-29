@@ -238,7 +238,8 @@ function standing(p) {
   if (c?.waiting) return mark("ring", `${c.waiting} waiting`);
   if (openIn(p, "working").length) return mark("half", "Pi works");
   if (c && c.failed + c.commands_failed) return mark("cross", `${c.failed + c.commands_failed} failed`);
-  return mark("dash", "quiet");
+  // Until its Pi was asked, or where that failed, nobody knows.
+  return use("/sessions").data ? mark("dash", "quiet") : state("unknown");
 }
 
 /// Presence is told only where it is not the plain case.
