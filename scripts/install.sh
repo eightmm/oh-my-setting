@@ -17,8 +17,8 @@ usage: scripts/install.sh [--dry-run] [--pi] [--web | --binary FILE] [--with NAM
 
   --dry-run      show planned changes without building, registering or writing
   --pi           also register the extension in Pi (`pi install`)
-  --web          compile it with `oms web`, for a browser (docs/web.md); say it
-                 again at every update, or the command goes away
+  --web          compile it with `oms web`, for a browser (docs/web.md); an
+                 update of an oms that has it keeps it
   --binary FILE  install this build instead of compiling one
   --with NAME    also install a tested Pi package (needs pi and node); repeat for more
   --without NAME remove a package that this script installed
@@ -284,9 +284,13 @@ if [ ${#ops[@]} -gt 0 ] && [ "$register$web" = 00 ] && [ -z "$built" ]; then
     exit "$failed"
 fi
 # Only a build with it knows the command. The file is ours by its record above.
-if [ "$web" = 0 ] && [ -x "$bin" ] && "$bin" web --help >/dev/null 2>&1 &&
-    { [ -z "$built" ] || ! { core "$built" && "$built" web --help; } >/dev/null 2>&1; }; then
-    echo "The installed oms has \`oms web\` and the new one does not; keep it with --web"
+if [ "$web" = 0 ] && [ -x "$bin" ] && "$bin" web --help >/dev/null 2>&1; then
+    if [ -z "$built" ]; then
+        web=1
+        echo "Keep \`oms web\`, which the installed oms has"
+    elif ! { core "$built" && "$built" web --help; } >/dev/null 2>&1; then
+        echo "The installed oms has \`oms web\` and this build does not"
+    fi
 fi
 if [ "$preview" = 1 ]; then
     [ -z "$built" ] || core "$built" || { echo "not an OMS build: $built" >&2; exit 1; }

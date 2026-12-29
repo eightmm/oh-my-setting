@@ -1523,7 +1523,8 @@ that a job was never sent. Check the scheduler and restore the matching
 record from backup; do not force a resubmission with a new ID.
 
 The 200 runs that ended last stay, and
-apart from them the last 200 commands started elsewhere (none that still runs is dropped, and one whose named
+apart from them the last 200 whose patch nobody decided on (what a check left behind is none) and the last 200
+commands started elsewhere (none that still runs is dropped, and one whose named
 results are still to come only when 1,000 are kept). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless
 rejected. `cache/` holds

@@ -889,6 +889,12 @@ impl RunRecord {
         self.verdict.is_some() || self.applied_at.is_some()
     }
 
+    /// It wrote something that nobody decided on. What a check left behind is no patch
+    /// for anybody.
+    pub fn undecided(&self) -> bool {
+        self.patch.is_some() && self.of.is_none() && !self.status.is_live() && !self.decided()
+    }
+
     /// Either no check was requested, or the check ran and passed.
     pub fn check_satisfied(&self) -> bool {
         self.pending_verify.is_none() && self.verified.as_ref().is_none_or(|v| v.passed)

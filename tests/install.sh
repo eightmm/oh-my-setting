@@ -85,7 +85,7 @@ PI
 )
 scripts/install.sh --binary "$binary" >/dev/null
 refute test -e "$home/.local/share/oms/pi/marker"
-# `oms web` is built on request, and an update without it says that it goes away.
+# `oms web` is built on request and kept by an update; a given build without it is told.
 (
     export HOME=$home/web CARGO_TARGET_DIR=$home/web/target
     mkdir -p "$HOME/bin" "$HOME/.local/bin"
@@ -101,11 +101,13 @@ CARGO
     printf '#!/bin/sh\necho "$*" >>"$HOME/asked"\nexit 0\n\0oms-v2 build 1 1\0' >"$with"
     chmod +x "$with"
     refute scripts/install.sh --web --binary "$binary" >/dev/null 2>&1
-    grep -q 'keep it with --web' < <(scripts/install.sh --dry-run)
-    refute grep -q "keep it with --web" < <(scripts/install.sh --dry-run --web)
+    grep -q 'this build does not' < <(scripts/install.sh --dry-run --binary "$binary")
+    grep -q 'Keep `oms web`' < <(scripts/install.sh --dry-run)
+    refute grep -q 'Keep `oms web`' < <(scripts/install.sh --dry-run --web)
     refute test -e "$HOME/calls"
     cp "$with" "$HOME/with"
-    scripts/install.sh --web >/dev/null
+    # The first keeps it. The stand-in then builds one without it, which stays so.
+    scripts/install.sh >/dev/null
     grep -q -- '-p oms-cli --features web$' "$HOME/calls"
     scripts/install.sh >/dev/null
     grep -q -- '-p oms-cli$' "$HOME/calls"
