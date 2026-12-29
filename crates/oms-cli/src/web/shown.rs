@@ -17,10 +17,11 @@ use hyper::{
     header::{self, HeaderValue},
 };
 use oms_core::{types::Failure, workspace};
+use rustix::fs::{self as at, Mode, OFlags};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io::Cursor,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
@@ -41,9 +42,10 @@ const NAMES: usize = 4096;
 const PLACES: usize = 4;
 const TURN: Duration = Duration::from_secs(15);
 const KINDS: [&str; 5] = [".pdf", ".png", ".jpg", ".jpeg", ".webp"];
-/// Bytes of a picture for a conversation, and how many are kept for how long: one that was not
+/// Bytes of a picture for a conversation: Pi makes a larger one smaller, and changes the words
+/// that it came with. And how many are kept for how long: one that was not
 /// delivered may be sent again.
-pub const PICTURE: usize = 4 * 1024 * 1024;
+pub const PICTURE: usize = 3 * 1024 * 1024;
 const PICTURES: usize = 200;
 const DAYS: Duration = Duration::from_secs(7 * 24 * 3600);
 
@@ -63,7 +65,7 @@ struct Names {
     old: VecDeque<String>,
 }
 
-/// A file, and the project in which it must still be when it is opened.
+/// A project, and a file by its place in it.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Place {
     root: PathBuf,
@@ -109,11 +111,25 @@ fn names(text: &str) -> Vec<&str> {
     all
 }
 
-/// A regular file in the project, wherever links lead, and none that may hold a secret.
+/// Where a file of the project is below its root, wherever links lead, if it may hold no secret.
 fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
-    let name = path.strip_prefix(root).ok()?.to_str()?;
-    (!workspace::is_private(name) && path.is_file()).then_some(path)
+    let path = path.strip_prefix(root).ok()?;
+    (!workspace::is_private(path.to_str()?)).then(|| path.into())
+}
+
+/// Opens it there. By then something else may stand at that place: no link is followed, and
+/// nothing but a regular file is opened.
+fn open(place: &Place) -> Option<(File, Metadata)> {
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let mut fd = at::open(&place.root, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    for part in &place.path {
+        fd = at::openat(&fd, part, flags, Mode::empty()).ok()?;
+    }
+    let file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    meta.is_file().then_some((file, meta))
 }
 
 fn kind(file: &mut File) -> std::io::Result<Option<Kind>> {
@@ -123,11 +139,13 @@ fn kind(file: &mut File) -> std::io::Result<Option<Kind>> {
 
 impl Shown {
     pub fn new(dir: &Path) -> Self {
-        Self {
+        let shown = Self {
             names: Mutex::default(),
             places: Arc::new(Semaphore::new(PLACES)),
             dir: dir.join("pictures"),
-        }
+        };
+        shown.clear();
+        shown
     }
 
     pub async fn turn(&self) -> Result<OwnedSemaphorePermit, Refusal> {
@@ -162,32 +180,39 @@ impl Shown {
         let Ok(root) = root.canonicalize() else {
             return Vec::new();
         };
-        let mut all: Vec<(PathBuf, Value)> = Vec::new();
+        let mut all: Vec<(Place, Value)> = Vec::new();
         for name in names(text) {
-            let found = [dir, &root]
-                .iter()
-                .find_map(|d| inside(&root, &d.join(name)));
-            let Some(path) = found.filter(|p| !all.iter().any(|(had, _)| had == p)) else {
+            let found = [dir, &root].iter().find_map(|d| {
+                let path = inside(&root, &d.join(name))?;
+                let root = root.clone();
+                let place = Place { root, path };
+                open(&place).map(|opened| (place, opened))
+            });
+            let Some((place, (mut file, meta))) = found else {
                 continue;
             };
-            let Ok(mut file) = File::open(&path) else {
+            if all.iter().any(|(had, _)| *had == place) {
                 continue;
-            };
-            let size = file.metadata().map_or(0, |m| m.len());
+            }
             let Ok(Some(kind)) = kind(&mut file) else {
                 continue;
             };
-            let place = Place {
-                root: root.clone(),
-                path: path.clone(),
+            let Some(id) = self.name(place.clone()) else {
+                break;
             };
-            let Some(id) = self.name(place) else { break };
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let mut said = json!({"id": id, "name": name, "size": size, "kind": kind.word()});
+            let name = place.path.file_name().unwrap_or_default();
+            let mut said = json!({
+                "id": id,
+                "name": name.to_string_lossy(),
+                "size": meta.len(),
+                "kind": kind.word(),
+                // A browser keeps the picture of an address, and this may be made anew.
+                "at": meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000,
+            });
             if let Kind::Picture { width, height, .. } = kind {
                 (said["width"], said["height"]) = (width.into(), height.into());
             }
-            all.push((path, said));
+            all.push((place, said));
             if all.len() == GIVEN {
                 break;
             }
@@ -260,7 +285,7 @@ pub async fn send(
     headers: &HeaderMap,
     empty: bool,
 ) -> Result<Reply, Refusal> {
-    query.only(&[])?;
+    query.only(&["at"])?;
     let place = {
         let names = server.shown.names.lock().unwrap_or_else(|e| e.into_inner());
         names.by.get(id).cloned()
@@ -269,21 +294,16 @@ pub async fn send(
     let place = place.ok_or_else(gone)?;
     let turn = server.shown.turn().await?;
     let body = reading(server, move |_| {
-        let path = inside(&place.root, &place.path).filter(|p| *p == place.path);
-        let path = path.ok_or_else(gone)?;
-        let mut file = File::open(&path).map_err(Failure::from)?;
-        let mime = match kind(&mut file).map_err(Failure::from)? {
-            Some(kind) => kind.mime(),
-            None => return Err(gone()),
-        };
-        let meta = file.metadata().map_err(Failure::from)?;
+        let (mut file, meta) = open(&place).ok_or_else(gone)?;
+        let kind = kind(&mut file).map_err(Failure::from)?;
+        let mime = kind.ok_or_else(gone)?.mime();
         let was = (meta.len(), meta.mtime(), meta.mtime_nsec());
         Ok(files::Body {
             size: meta.len(),
             file,
             tag: None,
             mime,
-            name: path.to_string_lossy().into(),
+            name: place.path.to_string_lossy().into(),
             holds: Box::new(move |m| (m.len(), m.mtime(), m.mtime_nsec()) == was),
         })
     });

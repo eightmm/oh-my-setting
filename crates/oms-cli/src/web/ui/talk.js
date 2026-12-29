@@ -349,6 +349,7 @@ export function talk(id, draw) {
         row = got.session;
         list.session = typeof row.pictures === "boolean" ? id : null;
         last = got;
+        if (box.boot !== row.boot || row.twice) box.closeVoice();
         box.boot = row.boot;
         coming.push({ got, from, newest });
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
@@ -457,6 +458,7 @@ export function talk(id, draw) {
 
   function writing() {
     const read = reads();
+    if (read !== false || gone()) box.closeVoice();
     return h("div.box", { "data-key": `at ${id}` },
       standing(),
       h("div", { "data-key": "why" },
@@ -528,6 +530,7 @@ export function talk(id, draw) {
     close() {
       closed = true;
       clearInterval(timer);
+      box.closeVoice();
       place.close();
     },
   };

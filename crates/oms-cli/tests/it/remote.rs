@@ -1255,6 +1255,80 @@ fn a_daemon_of_the_users_own_is_told_and_asked_only_once_it_is_set() {
 }
 
 #[test]
+fn inventory_prints_disabled_toml_for_new_uniquely_owned_peers_only() {
+    let rig = rig();
+    rig.program("bin/tailscale", TAILSCALE);
+    let config = "[machines.lab]\nhost = \"lab.invalid\"\ntailscale = \"lab\"\n";
+    rig.config(config);
+    let mut net = knows("nLab");
+    net["Self"]["TailscaleIPs"] = json!(["100.64.0.1"]);
+    let peers = net["Peer"].as_object_mut().unwrap();
+    let mut add = |k: &str, id: &str, dns: &str, user: u64, ip: &str| {
+        peers.insert(
+            k.into(),
+            json!({"ID": id, "DNSName": dns, "UserID": user, "Online": true,
+                   "TailscaleIPs": [ip]}),
+        );
+    };
+    add("b", "nGpu", "gpu.t.example.", 1, "100.64.0.9");
+    add("c", "nFor", "foreign.t.example.", 2, "100.64.0.10");
+    add("d", "nTag", "tagged.t.example.", 1, "100.64.0.11");
+    add("e", "", "noid.t.example.", 1, "100.64.0.12");
+    add("f", "nDup", "dup1.t.example.", 1, "100.64.0.13");
+    add("g", "nDup", "dup2.t.example.", 1, "100.64.0.14");
+    add("h", "nTw1", "twin.one.example.", 1, "100.64.0.15");
+    add("i", "nTw2", "twin.two.example.", 1, "100.64.0.16");
+    add("j", "nLoc", "local.t.example.", 1, "100.64.0.17");
+    add("k", "nNon", "nonip.t.example.", 1, "192.0.2.5");
+    add("l", "nHidden", "hidden.t.example.", 1, "100.64.0.18");
+    add("m", "nSame", "same.t.example.", 1, "100.64.0.18");
+    add("n", "nExpired", "expired.t.example.", 1, "100.64.0.19");
+    peers["d"]["Tags"] = json!(["tag:s"]);
+    peers["l"]["ShareeNode"] = json!(true);
+    peers["n"]["Expired"] = json!(true);
+    peers["b"]["Online"] = json!(false);
+    peers["b"]["TailscaleIPs"] = json!(["fd7a:115c:a1e0::9", "100.64.0.9"]);
+    rig.put("net.json", &net.to_string());
+
+    let inv = rig.cli(&["machines", "--inventory"]);
+    assert!(inv.status.success(), "{inv:?}");
+    let snippet = out(&inv);
+    assert_eq!(snippet.matches("[machines.").count(), 1, "{snippet}");
+    for want in [
+        "[machines.gpu]",
+        "host = \"100.64.0.9\"",
+        "tailscale = \"nGpu\"",
+        "enabled = false",
+        "network_policy = \"tailscale_required\"",
+    ] {
+        assert!(snippet.contains(want), "missing {want}:\n{snippet}");
+    }
+    let data = rig.json(&["machines", "--inventory"]);
+    assert_eq!(data["toml"].as_str().unwrap().trim(), snippet.trim());
+    for flag in ["--refresh", "--discover", "lab", "--ping=lab"] {
+        let denied = rig.cli(&["machines", "--inventory", flag]);
+        assert_eq!(denied.status.code(), Some(2), "{flag}");
+    }
+    rig.put("net.json", r#"{"BackendState":"Stopped"}"#);
+    assert!(!rig.cli(&["machines", "--inventory"]).status.success());
+    rig.put("net.json", &net.to_string());
+    assert_eq!(connections(&rig), 0);
+    assert_eq!(rig.read(".config/oms/config.toml"), config);
+
+    let merged = format!("{config}\n{snippet}");
+    rig.config(&merged);
+    let rows = rig.json(&["machines"])["machines"].take();
+    let gpu = rows.as_array().unwrap().iter().find(|m| m["name"] == "gpu");
+    assert_eq!(gpu.unwrap()["state"], "disabled", "{rows}");
+    let no = rig.cli(&["on", "gpu", "--", "true"]);
+    assert!(!no.status.success() && err(&no).contains("switched off"));
+    let again = rig.cli(&["machines", "--inventory"]);
+    assert!(again.status.success() && !out(&again).contains("[machines."));
+    assert_eq!(connections(&rig), 0);
+    assert_eq!(rig.read(".config/oms/config.toml"), merged);
+}
+
+#[test]
 fn a_computer_without_tailscale_still_reaches_its_machines() {
     let mut rig = rig();
     rig.uninstall("tailscale");
@@ -3931,11 +4005,14 @@ fn nobody_asks_for_a_run_under_other_settings_until_they_are_restored() {
     assert_eq!(tick(&rig), 1);
     // Whoever follows it under other rules takes these over.
     rig.config(&config.replace("*.json", "*.csv"));
+    let before = connections(&rig);
     let mut attach = rig.command();
     let mut attach = attach.args(["attach", &live]).spawn().unwrap();
     eventually("the rules are taken over", || {
         followed(&rig, &live).unwrap().1 == "a client follows it"
     });
+    // Its `ssh` outlives it, and must not be counted as one of the next tick.
+    eventually("it has connected", || connections(&rig) > before);
     attach.kill().unwrap();
     attach.wait().unwrap();
     pause_over(&rig);

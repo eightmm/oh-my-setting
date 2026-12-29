@@ -1,11 +1,11 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
 import { age, apart, count, h, icon, known, short, some, span, stamp, when } from "./dom.js";
-import { get, use } from "./api.js";
+import { get, refresh, use } from "./api.js";
 import { Opening, button } from "./act.js";
 import { experiments } from "./bench.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
-import { choice, decides, empty, facts, flags, jobRow, jobTable, lastly, line, liveRow, mark, mobile, model, note, openIn, opens, part, plan, projectRow, reads, runRow, section, sessionRow, state, summary, table, taken, tile, title, to, unheard, unreached, waitingRow } from "./parts.js";
+import { choice, decides, empty, facts, flags, jobRow, jobTable, lastly, line, liveRow, mark, mobile, model, networkNote, note, omsState, openIn, opens, part, plan, projectRow, reads, runRow, section, sessionRow, state, summary, table, tailscale, taken, tile, title, to, unheard, unreached, waitingRow } from "./parts.js";
 
 /// What was not put aside. What wants a decision always counts.
 const fresh = (items, before = seen()) => items.filter((i) => decides(i) || !before.has(aside(i)));
@@ -122,6 +122,36 @@ function gpus() {
     : empty([NO_USE[d.state] ?? "Unknown", d.why].filter(Boolean).join(": "), "."));
 }
 
+/// What the runs of all providers used together. What no run reported is unknown, not none.
+function spent(groups) {
+  const sum = (key) => groups.reduce((n, g) => n + (g[key] ?? 0), 0);
+  const runs = sum("runs");
+  const unmeasured = sum("unmeasured");
+  const amount = (n, partly) => Number.isSafeInteger(n) ? `${partly ? "at least " : ""}${count(n)}` : "unknown";
+  const tokens = (key, open) => (runs && unmeasured === runs ? "unknown" : amount(sum(key), unmeasured > 0 || groups.some((g) => g[open])));
+  const reported = groups.some((g) => typeof g.cached_tokens === "number");
+  const partly = unmeasured > 0 || sum("cache_read_input") < sum("input_tokens") || groups.some((g) => g.input_incomplete);
+  const cached = reported ? amount(sum("cached_tokens"), partly) : runs ? "unknown" : "0";
+  return facts([["Worker runs, 7 days", count(runs)], ["Input tokens", tokens("input_tokens", "input_incomplete")],
+    ["Output tokens", tokens("output_tokens", "output_incomplete")], ["Cache reads, part of input", cached]], "spent");
+}
+
+/// What is left of each plan and what a week used, above everything else on the main page.
+function remaining() {
+  return h("section.quota", { "data-key": "quota" },
+    h("div.title", null, h("h2", null, "Plan limits and usage"), h("a", { href: "#/usage" }, "Usage")),
+    part(use("/usage?days=7&by=provider&plans=1"), ({ summary: s, plans, unreported }) => {
+      const all = plans ?? s.quota ?? [];
+      const silent = unreported ?? [];
+      return [
+        all.length ? h("div.plans", null, all.map(plan))
+          : empty("No plan readings yet. Run ", h("code", null, "oms status"), " on the OMS host to check your providers."),
+        silent.length > 0 && empty(`Remaining quota unknown: ${silent.join(", ")}.`),
+        s.groups && spent(s.groups),
+      ];
+    }));
+}
+
 const HERE = ["available", "registered"];
 export function overview() {
   return {
@@ -137,6 +167,7 @@ export function overview() {
         return h("div.home", null,
           h("header", null, h("h1", { tabindex: "-1" }, standing(d)),
             h("p.quiet", null, h("span", null, `${count(c.done)} done and ${count(failed)} failed in 24 hours`), taken(d))),
+          remaining(),
           d.inbox_total > 0 && h("section.first", { "data-key": "first" }, h("div.title", null, h("h2", null, "Waits for you"), h("a", { href: "#/inbox" }, `All ${count(d.inbox_total)}`)),
             part(use("/inbox"), (i) => (fresh(i.items).length ? waitingList(fresh(i.items).slice(0, TOP)) : empty("You have seen all of it.")))),
           h("section.board", { "data-key": "board" }, h("div.title", null, h("h2", null, "Projects"), h("a", { href: "#/projects" }, `All ${count(d.projects.length)}`)), board(d.projects)),
@@ -148,7 +179,6 @@ export function overview() {
               const on = j.jobs.filter((x) => x.live);
               return on.length ? section("On other machines", h("a", { href: "#/jobs" }, "All jobs"), h("div.rows", null, on.slice(0, AT_WORK).map(jobRow))) : null;
             }),
-            part(use("/usage?days=7&by=provider"), ({ summary: s }) => (s.quota.length ? section("Plans", h("a", { href: "#/usage" }, "Usage"), h("div.plans", null, s.quota.map(plan))) : null)),
             part(use("/machines"), (m) => {
               const on = m.machines.filter((x) => HERE.includes(x.state));
               const off = m.machines.length - on.length;
@@ -352,9 +382,9 @@ export function project(id, draw) {
 }
 
 const machineRow = (m) => line("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, {
-  lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, m.name),
-  meta: [m.hardware, m.scheduler, m.role, m.note],
-  side: [state(m.state), h("span.age", null, typeof m.last?.at === "number" ? when(m.last.at) : "never")],
+  lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: [h("b", null, m.name), m.tailscale?.os && h("span.quiet", null, ` ${m.tailscale.os}`)],
+  meta: [m.tailscale && h("span.net", null, "Tailscale: ", tailscale(m.tailscale)), m.hardware, m.scheduler, m.role, m.note, m.last?.detail],
+  side: [omsState(m.state), typeof m.last?.at === "number" && h("span.age", null, "seen ", when(m.last.at))],
 });
 
 export function machines() {
@@ -362,12 +392,17 @@ export function machines() {
     title: () => "Machines",
     render() {
       const r = use("/machines");
-      return [title("Machines"), part(r, (d) => [
-        h("p.note.quiet", null, "As OMS last saw them. This page connects to no machine, so a state can be older than it looks."),
-        d.local && facts([["This computer", known(d.local.hardware)], ["Looked at", d.local.looked_at ? [when(d.local.looked_at)] : "never"]], "wide"),
-        d.machines.length ? h("div.rows", null, d.machines.map(machineRow))
-          : empty("No machine is configured. Machines are added in the OMS configuration."),
-      ])];
+      return [title("Machines", button("Reload list", () => refresh(r.path))), part(r, (d) => {
+        const net = d.machines.filter((m) => m.tailscale).length;
+        const off = d.machines.filter((m) => m.state === "disabled").length;
+        return [
+          h("p.note.quiet", null, `${count(d.machines.length)} registered`, net > 0 && `, ${count(net)} on Tailscale`, off > 0 && `, ${count(off)} inventory only (OMS does not connect to them)`, "."),
+          net > 0 ? networkNote() : note("quiet", "As OMS last saw them. This page connects to no machine, so a state can be older than it looks."),
+          d.local && facts([["This computer", known(d.local.hardware)], ["Looked at", d.local.looked_at ? [when(d.local.looked_at)] : "never"]], "wide"),
+          d.machines.length ? h("div.rows", null, d.machines.map(machineRow))
+            : empty("No machine is configured. Machines are added in the OMS configuration."),
+        ];
+      })];
     },
   };
 }

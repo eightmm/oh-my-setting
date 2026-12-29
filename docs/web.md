@@ -23,6 +23,19 @@ oms web stop                    # agents and commands go on
 One runs at a time. It reads the settings when it starts; after a change, or an update of
 OMS, start it again. To keep it when you close the terminal, run it inside tmux.
 
+## Plan limits on Overview
+
+The first section shows the remaining percentage for each reported plan window, the reset in
+local time, and when OMS last read it. These are saved observations, not a guarantee that a
+request will run. A window that reset is unknown, not full. A reading without a reset expires
+after an hour. A login that reports no usable limits is named without a fabricated balance.
+
+Opening the page does not contact providers. `oms status` on the host asks the installed CLIs;
+the page rereads saved data within a minute. The server uses the logins configured at startup.
+Overview uses the latest saved plan or a newer recorded reading. **Usage** shows the recorded
+changes over the selected period. The seven-day totals count ended worker runs, not the whole
+Pi conversation. Cache reads are included in input, not added to it.
+
 ## Logging in
 
 The printed address holds a code. It works once, for 10 minutes, and is worth nothing after
@@ -93,11 +106,20 @@ A patch goes only where OMS knows the repository that it was made in: not into a
 same path, also after you moved the original. A project that is new to OMS takes a few
 seconds until then, and a new name or place a minute or two.
 
+**Voice input** in a writable Pi conversation is optional. Open the microphone panel, choose
+Korean or English and press **Start**. Your browser may send audio to its speech recognition
+service. Do not start if that is unsuitable for the conversation. OMS does not capture or store
+audio. Press **Stop** to finish (automatic after one minute), review the draft, then press
+**Send** yourself. **Cancel**, hiding the tab or leaving the conversation discards unfinished
+dictation. The text you keep stays in this tab like any typed draft. This needs a secure page
+(HTTPS or localhost). If the browser does not support it, try your keyboard's dictation instead.
+
 A message can bring up to 6 pictures: paste them into the box, or choose or take them with "+". The
 browser draws each anew, at most 2,000 pixels a side, so the place where a phone took it does not go
 along. Pi gives them to the model of the conversation; if that sees no pictures, or the Pi is older
 than this, the message is refused and not sent without them. They are kept in `web/pictures/` for a
-week, the last 200, as one that did not arrive may be sent again.
+week, the last 200, as one that did not arrive may be sent again; older ones go when `oms web`
+starts or the next one comes.
 
 The page asks before each of these but a message and the end of a turn, once, and sends it once. The buttons are on the page of the
 run, or of the machine, those for a patch above the patch itself. Before the question for a patch
@@ -116,7 +138,7 @@ that ended there without a known result they ask what became of it first. An act
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
 15 seconds for one, but not for another machine.
 
-Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
+Every action but the adding of a picture leaves two lines in `web/actions.jsonl` of the state directory, one before and one
 after: when, which login (by a name that opens nothing), what, for which run, machine, project or
 conversation, and what came of it, `unknown` where it may have been done. Of a message it has the id and the length,
 never the text. A look at what a patch would do is not among them, though it counts for the limits. Where
@@ -260,7 +282,8 @@ The same goes for the files of a project on this computer that a conversation or
 as `plots/loss.png`: up to 12 of a text are shown below it, and a click opens one. The page gets a
 name for each that OMS made up, and never says a path. A file outside the project, also one that a
 link in it leads to, one whose name often holds keys, and one that is not what its bytes should say
-gets none.
+gets none, nor does any where OMS knows no project. A report of a run names files only if they are
+here: not for one on another machine, nor for a patch that was not applied.
 
 ## Notices
 
@@ -289,6 +312,11 @@ patch that waits or a login that is needed: for those look into the inbox.
   what OMS keeps of it, your limits for jobs there, and what OMS started there. Opening a page
   connects to none and does not ask Tailscale: only "Look now" and stopping a run do. One with
   `tailscale` set is therefore `unknown` where it would be available. Jobs there are as old as `seen_at` says.
+- **Machines** lists all configured machines. **Inventory only** means `enabled = false`:
+  OMS cannot start work there. It says nothing about whether the device is online. The
+  Tailscale column shows the saved advertisement and its age, marked stale after 30 seconds.
+  It is not a ping, SSH check or permission to run. Run `oms machines --discover` on the OMS
+  host to update that reading. **Reload list** rereads the configuration and saved results only.
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
   unchanged, and is applied with them. Of files whose names often hold keys, such as `.env`, only
@@ -304,7 +332,7 @@ patch that waits or a login that is needed: for those look into the inbox.
 16 logins are kept, here and through Tailscale together: one more ends the oldest. 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
 and 8 agents or conversations that are followed at once; more get "busy". Of connections without a login
 the oldest ends when a 49th comes, here and through Tailscale each. 4 actions are under way at
-once and 30 begin within a minute, and 4 downloads run at once; pictures wait for their turn. A picture that is sent has up to 4 MiB. A report is cut after 256 KiB, and
+once and 30 begin within a minute, and 4 downloads run at once; pictures wait for their turn. A picture that is sent has up to 3 MiB. A report is cut after 256 KiB, and
 of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 `oms result ID --patch` print all of it.
 

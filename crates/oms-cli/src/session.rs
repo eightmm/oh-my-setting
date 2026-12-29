@@ -4,7 +4,7 @@
 use clap::{Args, CommandFactory};
 use oms_core::{
     billing,
-    config::{Config, Paths},
+    config::{Config, Paths, Resources},
     provider::Kind,
     remote,
     types::{Failure, FailureKind, Result},
@@ -38,6 +38,9 @@ pub struct Open {
     /// How OMS starts itself in the session it made.
     #[arg(long, hide = true)]
     inside: bool,
+    /// Refuse a different or missing policy when the pane reloads config.
+    #[arg(long, hide = true, requires = "inside")]
+    expected_limits: Option<String>,
 }
 
 impl Open {
@@ -67,12 +70,15 @@ pub fn pi(open: &Open) -> Failure {
     }
     let start = || {
         let paths = Paths::from_env()?;
-        // A broken config must not keep Pi closed; the first agent reports it.
-        let wanted = Config::load(&paths).map_or(true, |cfg| cfg.tmux);
+        // A broken config must not keep a session from being opened again. It does
+        // stop a new one, which before started anyway: it may ask for limits.
+        let cfg = Config::load(&paths);
+        let wanted = cfg.as_ref().map_or(true, |cfg| cfg.tmux);
         become_kept(wanted, open, "", &["--inside"], || {
+            let limits = cfg.as_ref().map_err(Clone::clone)?.resources;
             let mut pi = Command::new("pi");
             pi.arg("-e").arg(extension(&paths)?);
-            Ok(pi)
+            Ok((pi, limits))
         })
     };
     start().unwrap_or_else(|e| e)
@@ -130,7 +136,7 @@ pub fn account(id: &str, open: &Open, args: &[OsString]) -> Failure {
             if alone && login.kind == Kind::Pi {
                 cli.arg("-e").arg(extension(&paths)?);
             }
-            Ok(cli)
+            Ok((cli, cfg.resources))
         };
         become_kept(cfg.tmux && alone, open, id, &["cli", "--inside", id], cli)
     };
@@ -151,6 +157,14 @@ fn failed(command: &mut Command) -> Failure {
     Failure::invalid(format!("cannot start {name}: {e}"))
 }
 
+/// Moving ourselves into a scope is the final step before exec, never attach.
+fn launch((mut command, limits): (Command, Option<Resources>)) -> Result<Failure> {
+    if let Some(limits) = limits {
+        oms_core::resources::enter(&mut command, limits)?;
+    }
+    Ok(failed(&mut command))
+}
+
 /// Becomes the program, or a terminal of the tmux session in which this binary, started
 /// with `args`, does that. One per directory and account: a second program on the same
 /// files is never what opening it again means. `program` also checks what only a start
@@ -160,17 +174,26 @@ fn become_kept(
     open: &Open,
     label: &str,
     args: &[&str],
-    program: impl Fn() -> Result<Command>,
+    program: impl Fn() -> Result<(Command, Option<Resources>)>,
 ) -> Result<Failure> {
     let refuse = |text: &str| Err(Failure::invalid(text));
     if open.inside {
-        return Ok(failed(&mut apart(program()?)));
+        let (command, limits) = program()?;
+        if open.expected_limits.is_some() && open.expected_limits != limits.map(policy_id) {
+            return refuse("resource limits changed while starting the session; try again");
+        }
+        if limits.is_none() {
+            return Ok(failed(&mut apart(command)));
+        }
+        // Wait for tmux to place the pane, but don't add a second scope.
+        ask(&["list-sessions"]);
+        return launch((command, limits));
     }
     if !wanted || !has_tmux() {
         if open.existing() {
             return refuse("sessions need a terminal and tmux, and `tmux = false` turns them off");
         }
-        return Ok(failed(&mut program()?));
+        return launch(program()?);
     }
     if open.view && in_our_tmux() {
         return refuse(
@@ -209,12 +232,18 @@ fn become_kept(
             let what = open.session.as_deref().unwrap_or("for this directory");
             return refuse(&format!("no session {what}; `oms sessions` lists them"));
         };
-        let mut program = program()?;
-        if !on_path(program.get_program()) {
-            return Ok(failed(&mut program));
+        let start = program()?;
+        if !on_path(start.0.get_program()) {
+            if start.1.is_some() {
+                return refuse(&format!(
+                    "cannot start {}: not found on PATH",
+                    start.0.get_program().display()
+                ));
+            }
+            return launch(start);
         }
         let name = here.free(&sessions);
-        match here.create(&name, args) {
+        match here.create(&name, args, start.1) {
             Ok(id) => return Ok(failed(&mut enter(&id, open))),
             Err(_) if list().iter().any(|s| s.info.name == name) => {}
             Err(e) => return Err(e),
@@ -233,7 +262,8 @@ const OPENED: usize = 20;
 pub fn open_at(dir: &Path) -> Result<(bool, String)> {
     let refuse = |text: &str| Err(Failure::invalid(text));
     let paths = Paths::from_env()?;
-    if !Config::load(&paths).map_or(true, |cfg| cfg.tmux) || !has_tmux() {
+    let cfg = Config::load(&paths);
+    if !cfg.as_ref().map_or(true, |cfg| cfg.tmux) || !has_tmux() {
         return refuse("sessions need tmux, and `tmux = false` turns them off");
     }
     extension(&paths)?;
@@ -257,7 +287,7 @@ pub fn open_at(dir: &Path) -> Result<(bool, String)> {
         )));
     }
     let name = here.free(&sessions);
-    match here.create(&name, &["--inside"]) {
+    match here.create(&name, &["--inside"], cfg?.resources) {
         Ok(_) => Ok((true, name)),
         // A terminal may have been first.
         Err(e) => open(&list()).map(|name| (false, name)).ok_or(e),
@@ -337,6 +367,10 @@ fn on_path(program: &OsStr) -> bool {
         || std::env::split_paths(&path).any(|dir| dir.join(program).is_file())
 }
 
+fn policy_id(limits: Resources) -> String {
+    oms_core::cache::name("limits", &[&format!("{limits:?}")])
+}
+
 /// Where a session belongs.
 struct Here {
     cwd: std::path::PathBuf,
@@ -402,7 +436,8 @@ impl Here {
     }
 
     /// Starts this binary with `args` in a new session and returns tmux's id of it.
-    fn create(&self, name: &str, args: &[&str]) -> Result<String> {
+    fn create(&self, name: &str, args: &[&str], limits: Option<Resources>) -> Result<String> {
+        oms_core::resources::preflight(&self.cwd, limits)?;
         let wrong = |e: String| Failure::invalid(format!("cannot start a session: {e}"));
         let me = std::env::current_exe().map_err(|e| wrong(e.to_string()))?;
         // Only for the list. A `;` at the end of an argument would end the command.
@@ -428,6 +463,9 @@ impl Here {
             new.args(["-y", &size.ws_row.to_string()]);
         }
         new.arg(me).args(args);
+        if let Some(r) = limits {
+            new.arg("--expected-limits").arg(policy_id(r));
+        }
         new.args([";", "set-option", "-t", &target, "@oms-place", &self.place]);
         new.args([";", "set-option", "-t", &target, "@oms-dir"]);
         new.arg(OsStr::from_bytes(&directory));

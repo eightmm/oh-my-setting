@@ -2,10 +2,10 @@
 import { count, h, known, some, when } from "./dom.js";
 import { refresh, use } from "./api.js";
 import { Actions, ask, button } from "./act.js";
-import { empty, facts, jobTable, note, part, reads, section, state, title, unheard } from "./parts.js";
+import { empty, facts, jobTable, networkNote, note, omsState, part, reads, section, tailscale, title, unheard } from "./parts.js";
 
 /// Where nothing may be started nothing is looked at either.
-const CLOSED = { disabled: "It is switched off in the configuration, so OMS does not connect to it.", expired: "Its use has ended, so OMS does not connect to it." };
+const CLOSED = { disabled: "This machine is registered, but the configuration blocks OMS connections.", expired: "Its use has ended, so OMS does not connect to it." };
 
 const limits = (s) => [s.max_gpus ? `jobs of at most ${some(s.max_gpus, "GPU")}` : "jobs without a GPU", `, ${count(s.max_hours)} h each, ${count(s.max_jobs)} at once`,
   s.partitions.length > 0 && `, in ${s.partitions.join(", ")}`, s.account && `, charged to ${s.account}`];
@@ -26,13 +26,16 @@ export function machine(name, draw) {
       const r = use(path);
       if (unheard(r)) return [title("Machine ", h("code", null, name)), note("warn", "The configuration has no machine of this name."),
         h("a", { href: "#/machines" }, "Go to the machines")];
-      return [title(name, r.data && state(r.data.state)), part(r, (m) => {
+      return [title(name, r.data && omsState(r.data.state)), part(r, (m) => {
         const may = reads() === false && !CLOSED[m.state];
         return [
           note("quiet", CLOSED[m.state] || (may ? "As OMS last saw it. This page connects to it only when you say so." : "As OMS last saw it. This page does not connect to it.")),
           may && h("div.tools", null, button("Look now\u2026", sure, actions.busy)),
           actions.told({}, "look"),
+          m.tailscale && networkNote(),
           facts([
+            ["Tailscale", m.tailscale && tailscale(m.tailscale)],
+            ["System", m.tailscale?.os],
             ["Last connection", m.last ? [when(m.last.at), m.last.detail && h("div.quiet", null, m.last.detail)] : "never"],
             ["Looked at", m.looked_at ? when(m.looked_at) : "never"],
             ["Last look failed", m.failed && [when(m.failed.at), h("div.quiet", null, m.failed.message)]],
@@ -46,7 +49,7 @@ export function machine(name, draw) {
           section("What it has", m.looked_at && h("span.quiet", null, "as of ", when(m.looked_at)), m.facts.length ? [
             h("ul.plain.said", null, m.facts.map((line) => h("li", null, line))),
             m.facts.some((line) => / then\b/.test(line)) && empty("\u201cthen\u201d marks what changes fast and is old by now."),
-          ] : empty("OMS has not looked at it yet.")),
+          ] : empty(CLOSED[m.state] ? "No hardware details on file." : "OMS has not looked at it yet.")),
           section("Started there by OMS", null, m.jobs.length ? jobTable(m.jobs) : empty("Nothing that OMS still keeps.")),
         ];
       })];

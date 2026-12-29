@@ -2879,6 +2879,24 @@ No final suite was confirmed on the candidate. Worker cache writes were
 not always reported, so total input excluding both cache categories is
 unknown for the OMS arms. This is not evidence to prefer delegation.
 
+By list price the gap is smaller, and still a gap. At the prices in Pi's
+catalogue the ten trials cost $1.639 with native Pi, $3.314 with the baseline
+and $3.468 with the candidate: 6.6 times the tokens was 2.1 times the price, as
+85% of the candidate's input was read from a cache. These are flat plans, so
+this is a measure and no bill. Neon has no price under agy; the Gemini API price
+stands in for it, and whether agy counts thinking as output is unknown, so it
+may cost more. Without agy the totals are $1.639, $2.387 and $2.383.
+
+Workers were 68% of what the candidate cost more ($1.252 of $1.828). A cheaper
+one would not have been enough: in all eight trials with workers the main alone
+cost more than native Pi on the same task, for 6.5 more requests per worker. On
+the settlement task a worker that costs nothing breaks even once the main costs
+27% less, GPT-6 Luna at 30%, GPT-6.1 Terra at 54–57% and GPT-6.2 Sol at 80–86%;
+with Neon it never does. That takes the main's work as it was. Without a worker
+OMS still cost 17% more in five candidate trials and 25% more in seven of the
+baseline. So OMS does not route by price: fewer round trips of the main for each
+job come first. [How to compute it again](evidence/README.md#list-price-of-the-natural-requests).
+
 One trial in each arm had `contract:rates-mutation` with unknown detection.
 Grading took 21.24–21.67 seconds in those trials; elapsed time cannot prove
 a timeout. In [nine offline controls](evidence/mutation-observation.csv),

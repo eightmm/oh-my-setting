@@ -2012,6 +2012,23 @@ pause; the second was refused. The first reached its one-minute timeout as
 intended. No issue, assignment or comment was changed. Reopening and
 reassignment remain fixture tests.
 
+## List price of the natural requests
+
+`natural-price.csv` has the tokens of the 30 trials on 2d94178a66a2, one row for each main
+and worker, with the catalogue entry used for each and its cost. `price.py` holds no price: it reads
+the catalogue of the Pi that is installed in `extensions/pi`, checks the tokens against
+`natural-2d94178a.csv`, and prints every figure of the evaluation. For agy it takes the Gemini API
+price of the same model. Codex reported no served model, so the requested one is priced.
+
+```bash
+python3 -I docs/evidence/price.py docs/evidence/natural-price.csv \
+    extensions/pi/node_modules/@earendil-works/pi-ai /tmp/again.csv \
+    openai-codex/gpt-6-luna openai-codex/gpt-6.1-terra openai-codex/gpt-6.2-sol &&
+    cmp docs/evidence/natural-price.csv /tmp/again.csv
+```
+
+pi-ai 1.10.0 and 1.12.0 give the same file. A later catalogue may not, if a price changed.
+
 ## Code and rollback boundaries
 
 From `1326f1c0f876` through `bab5dc0fd87b`, Rust under `crates/*/src` grew

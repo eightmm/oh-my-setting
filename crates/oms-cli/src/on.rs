@@ -136,6 +136,9 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             ping: Some(device), ..
         } => return ping(&cfg.network.tailscale, &device, json).await,
         Command::Machines { discover: true, .. } => return discover(&store, &cfg, json).await,
+        Command::Machines {
+            inventory: true, ..
+        } => return inventory(&store, &cfg, json).await,
         other => {
             if matches!(other, Command::Machines { refresh: true, .. }) {
                 refresh_all(&store, &cfg).await;
@@ -368,10 +371,23 @@ async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
             net.others
         );
     }
-    if devices.iter().any(|d| d.machine.is_none()) {
+    if devices
+        .iter()
+        .any(|d| !d.device.local && !d.device.foreign && d.machine.is_none())
+    {
         say!(
-            "To use one, let `ssh` reach it, then add [machines.NAME] with tailscale = \"ID\" to the configuration."
+            "`oms machines --inventory` previews disabled entries for eligible devices of your own."
         );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn inventory(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
+    let toml = machines::inventory(store, cfg).await?;
+    if json {
+        say!("{:#}", serde_json::json!({ "toml": toml }));
+    } else {
+        say!("{toml}");
     }
     Ok(ExitCode::SUCCESS)
 }
