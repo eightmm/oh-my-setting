@@ -109,8 +109,8 @@ export default function oms(pi: ExtensionAPI): void {
 	const reports: ReturnType<typeof groupMessage>[] = [];
 	/** Whether a turn goes on. Not `isIdle`, which also says no while a compaction runs and no turn's end follows. */
 	let working = false;
-	/** The user stopped the turn in which these ended, before OMS had looked at all of them. */
-	let halted = false;
+	/** When the user stopped the last turn, in seconds, until the next one. */
+	let halted = 0;
 	const owners = kept?.owners ?? new Map<string, string>();
 	const owner = (run: Run) => owners.get(run.id) ?? run.session;
 	const anchors = kept?.anchors ?? new Map<string, string>();
@@ -503,7 +503,7 @@ export default function oms(pi: ExtensionAPI): void {
 		void Promise.all(looks.values()).then(() => {
 			if (soon !== timer) return;
 			soon = undefined;
-			if (!working) flush(false, halted);
+			if (!working) flush();
 		});
 	}
 
@@ -521,7 +521,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	pi.on("agent_start", () => {
 		working = true;
-		halted = false;
+		halted = 0;
 	});
 
 	/** What no end of a step took: a turn that failed is followed by one that reads it, one the user stopped is not. */
@@ -530,16 +530,14 @@ export default function oms(pi: ExtensionAPI): void {
 			if (stopped || goal.limited()) defer(context, report);
 			else pi.sendMessage(report, { deliverAs: "steer", triggerTurn: true });
 		}
-		if (ready.size && !soon) flush(false, stopped);
-		// What OMS still looks at ended in this turn too.
-		halted = stopped && ready.size > 0;
+		halted = stopped ? Date.now() / 1000 : 0;
+		if (ready.size && !soon) flush();
 	}
 
 	/** A session that is being left gets them without a turn. */
-	function flush(leaving = false, stopped = false): void {
+	function flush(leaving = false): void {
 		clearTimeout(soon);
 		soon = undefined;
-		halted = false;
 		const all = [...ready.values()].filter((run) => {
 			if (!offBranch(run.id)) return true;
 			forget(run.id);
@@ -547,6 +545,8 @@ export default function oms(pi: ExtensionAPI): void {
 		});
 		ready.clear();
 		if (!all.length) return;
+		// Also of one that OMS heard of, or was still looking at, only after the turn it ended in.
+		const stopped = all.every((run) => (run.finished_at ?? Infinity) <= halted);
 		const result = message(all);
 		for (const run of all) forget(run.id);
 		if (!leaving && (stopped || goal.limited())) {
