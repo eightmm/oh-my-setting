@@ -4331,16 +4331,23 @@ fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
     set(&rig, &job, 2, "JobHeldUser");
     round();
     assert_eq!((held(&id), calls(&format!("release {job}"))), (false, 0));
-    // `attach` says who can let it go.
-    let mut attach = rig.command();
-    let said = fs::File::create(rig.home.join("attach.err")).unwrap();
-    let mut attach = attach.args(["attach", &id]).stderr(said).spawn().unwrap();
-    eventually("it is told", || {
-        let hint = format!("`scontrol release {job}` on lab lets it go");
-        rig.read("attach.err").contains(&hint)
-    });
-    attach.kill().unwrap();
-    attach.wait().unwrap();
+    // `attach` says who can let it go, which the user cannot where an operator holds it.
+    let hint = format!("`scontrol release {job}` on lab lets it go");
+    for (reason, last, his) in [
+        ("JobHeldAdmin", "(JobHeldAdmin)", false),
+        ("JobHeldUser", &*hint, true),
+    ] {
+        set(&rig, &job, 2, reason);
+        let mut attach = rig.command();
+        let said = fs::File::create(rig.home.join("attach.err")).unwrap();
+        let mut attach = attach.args(["attach", &id]).stderr(said).spawn().unwrap();
+        eventually("it is told", || rig.read("attach.err").contains(last));
+        // Both notes are written in one go.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        attach.kill().unwrap();
+        attach.wait().unwrap();
+        assert_eq!(rig.read("attach.err").contains(&hint), his, "{reason}");
+    }
     set(&rig, &job, 1, "COMPLETED");
 
     // Started outside a repository, no project's rules can be read: only the user lets it go.
@@ -4961,16 +4968,26 @@ fn a_strict_schedule_rechecks_slurm_before_accepting_previous_success() {
     let first = rig.read("far/slurm/101");
     let submit = first.lines().nth(7).unwrap().parse::<i64>().unwrap();
     set(&rig, "101", 1, "RUNNING");
-    set(&rig, "101", 8, &(submit + 1).to_string());
     let mut server = rig.serve();
     for condition in ["succeeded", "cancelled"] {
         let ask = json!({"session":"s1","cwd":rig.repo,"after_run":run_id,"after_condition":condition,"remind":"look"});
         server.call("schedule.set", ask).unwrap();
     }
     drop(server);
+    // The queue has forgotten it and the accounting lags behind: that undoes no known end.
+    rig.put("far/slurm/101.gone", "");
+    for _ in 0..4 {
+        ended_ago(&rig, &run_id, 200);
+        pause_over(&rig);
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+        assert_eq!(run(&rig, &run_id)["status"], "succeeded");
+    }
+    // A later run of it does, also where only the accounting knows it.
+    set(&rig, "101", 8, &(submit + 1).to_string());
     assert!(rig.cli(&["schedule", "tick"]).status.success());
     assert_eq!(run(&rig, &run_id)["status"], "running");
     assert!(rig.schedules().iter().all(|s| s["fires"] == 0));
+    fs::remove_file(rig.home.join("far/slurm/101.gone")).unwrap();
     set(&rig, "101", 1, "CANCELLED");
     let done = rig.cli(&["attach", &run_id, "--every", "1"]);
     assert!(!done.status.success(), "{done:?}");

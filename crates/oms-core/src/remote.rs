@@ -951,7 +951,8 @@ struct Here<'a> {
 
 /// One machine's turn: at most one look for these runs, then what those that have ended owe,
 /// one after the other. Without `here` they are of any project and nobody is there: then
-/// nothing is cancelled or ended, and only what OMS left on hold is let go. Says in how many seconds it is worth asking again.
+/// nothing is cancelled or ended, and only what OMS left on hold is let go. Says in how many
+/// seconds it is worth asking again.
 async fn tend(
     store: &Store,
     cfg: &Config,
@@ -1190,7 +1191,8 @@ async fn outlast(
             let reason = slurm.rows.iter().find_map(|r| r.reason.clone());
             let reason = reason.map_or(String::new(), |r| format!(" ({r})"));
             on(Event::Note(format!("{}{reason}", slurm.state)));
-            if !slurm.held && slurm.rows.iter().any(Job::held) {
+            let yours = |r: &Job| r.reason.as_deref() == Some("JobHeldUser");
+            if !slurm.held && slurm.rows.iter().any(yours) {
                 let (job, name) = (slurm.job.unwrap_or_default(), link.name);
                 on(Event::Note(format!(
                     "it was let go before, so you hold it, or Slurm since a restart: \

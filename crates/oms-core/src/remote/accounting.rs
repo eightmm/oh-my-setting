@@ -394,6 +394,14 @@ pub(crate) async fn confirmed(
                 if !reading.jobs.iter().any(|j| r.owns(j)) || !learn(&mut r, &reading) {
                     continue;
                 }
+                // What nobody can tell for sure, as of an accounting that lags behind, undoes
+                // no end that is known.
+                if r.live()
+                    && r.attempt() == before
+                    && r.slurm.as_ref().is_some_and(|s| s.unsure > 0)
+                {
+                    continue;
+                }
                 if before != r.attempt() || r.live() {
                     r.seen_at = crate::now();
                     if save(&store, &r).is_ok() {
