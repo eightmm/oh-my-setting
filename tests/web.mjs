@@ -1392,8 +1392,8 @@ test("the conversation is shown as text, with a call and its result in one place
   const { slot, view, state, look, text, draw } = await talking({ now: { ...chat.session, session: chat.session.session, sent: [] } });
   draw();
   const all = slot.textContent;
-  assert.match(all, /run the tests.*I run them\.Ran 2 commandsfailedfailed bash curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
-  assert.match(all, /model vllm\/qwen4.*In the terminal: \$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running.*read.*path: README\.md/s);
+  assert.match(all, /run the tests.*I run them\.Ran 2 commandsfailedfailed bashcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
+  assert.match(all, /model vllm\/qwen4.*In the terminal\$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running readpath: README\.md/s);
   const call = slot.find("call")[0];
   call.open = true;
   // Steps of work are one line until it is opened, and then all that belong to it are there.
@@ -1413,6 +1413,72 @@ test("the conversation is shown as text, with a call and its result in one place
   assert.deepEqual(links(slot), [link, picture]);
   assert.match(slot.textContent, /\[x\]\(javascript:alert\(1\)\) <b>no<\/b> javascript:\/\/x\/%0aalert\(1\) file:\/\/\/etc\/x.*of a later Pi/s);
   assert.doesNotMatch(text(), /undefined|writes/);
+  view.close();
+});
+
+test("collapsed steps hide raw arguments and metadata while keeping counts, activity, failures and partly open rows", async () => {
+  const step = (id, kind, more) => ({ id, at: 1, kind, text: "", cut: 0, images: 0, ...more });
+  const entries = [
+    step("u1", "user", { text: "Check the worker" }),
+    step("a1", "assistant", { text: "Looking now.", calls: [{ id: "c1", name: "oms_agents", args: "action: delegate\ntask: secret-arg-1\nprovider: codex" }] }),
+    step("t1", "tool", { call: "c1", tool: "oms_agents", text: "run r1 started", failed: false }),
+    step("a2", "assistant", { text: "Done." }),
+    step("n1", "note", { text: "model vllm/qwen4" }),
+    step("a3", "assistant", { text: "Next batch.", calls: [
+      { id: "c2", name: "read", args: "offset: 10\npath: src/a.rs" },
+      { id: "c3", name: "read", args: "path: src/a.rs" },
+      { id: "c4", name: "bash", args: "command: cargo test --nocapture" },
+    ] }),
+    step("t2", "tool", { call: "c2", tool: "read", text: "fn a() {}", failed: false }),
+    step("t3", "tool", { call: "c3", tool: "read", text: "fn a() {}", failed: false }),
+    step("t4", "tool", { call: "c4", tool: "bash", text: "exit 1", failed: true }),
+    step("a4", "assistant", { calls: [{ id: "c5", name: "oms_agents", args: "action: status\nid: r1" }] }),
+    step("t5", "tool", { call: "c5", tool: "oms_agents", text: "timeout", failed: true }),
+    step("n2", "note", { text: "worker metadata line 1\nworker metadata line 2" }),
+    step("a5", "assistant", { calls: [{ id: "c6", name: "edit", args: "path: src/a.rs\noldText: a\nnewText: b" }] }),
+    step("a6", "assistant", { error: "usage limit reached" }),
+  ];
+  const { slot, view, state, look, draw } = await talking({
+    now: { entries, tools: [{ id: "c6", name: "edit", args: "path: src/a.rs\noldText: a\nnewText: b" }, { id: "c7", name: "bash", args: "command: echo hi" }] },
+  });
+  draw();
+  const headers = slot.find("steps").map((s) => s.childNodes[0].textContent);
+  assert.deepEqual(headers, [
+    "1 tool call",
+    "1 notice",
+    "Ran 1 command, read 1 file, edited 1 file, 1 other calledit2 failedrunning",
+  ]);
+  for (const header of headers) assert.doesNotMatch(header, /secret-arg-1|vllm\/qwen4|cargo test|oldText|worker metadata/);
+  // Summaries inside disclosures also omit raw arguments and verbose note text, while bodies keep drill-down.
+  const summaries = slot.find("call").map((d) => d.querySelector("summary")?.textContent ?? d.textContent);
+  assert.deepEqual(summaries, [
+    "done oms_agents",
+    "done read",
+    "done read",
+    "failed bash",
+    "failed oms_agents",
+    "Notice",
+    "running edit",
+    "running bash",
+  ]);
+  assert.match(slot.textContent, /Check the worker.*Looking now\..*Done\..*Next batch\..*usage limit reached/s);
+  assert.match(slot.textContent, /secret-arg-1.*cargo test --nocapture.*worker metadata line 2.*command: echo hi/s);
+
+  // Partly open rows survive a refresh with new steps.
+  const group = slot.find("steps")[2];
+  group.childNodes[0].onclick();
+  const calls = slot.find("call");
+  calls[3].open = true; // failed bash opened; others stay closed
+  assert.equal(calls[1].open, undefined);
+  state.entries = [...state.entries, step("t6", "tool", { call: "c6", tool: "edit", text: "ok", failed: false })];
+  state.tools = [];
+  await look();
+  draw();
+  assert.equal(group.childNodes[0]["aria-expanded"], "true");
+  assert.equal(slot.find("call")[3], calls[3]);
+  assert.equal(calls[3].open, true);
+  assert.equal(calls[1].open, undefined);
+  assert.equal(slot.find("steps")[2].childNodes[0].textContent, "Ran 1 command, read 1 file, edited 1 file, 1 other call2 failed");
   view.close();
 });
 

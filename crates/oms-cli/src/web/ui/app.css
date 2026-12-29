@@ -394,7 +394,7 @@ h3:has(.fold) { display: contents; }
 .steps button:hover { color: var(--ink); }
 .steps .did { flex: 0 1 auto; min-width: 0; }
 .steps .args { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12px; }
-.steps .at { flex: none; margin-left: auto; font-size: 13px; }
+.steps .at { display: flex; flex-wrap: wrap; justify-content: end; gap: 2px 8px; margin-left: auto; font-size: 13px; }
 .entries > .step { margin-left: 5px; padding: 0 0 0 16px; border-left: 2px solid var(--line); color: var(--dim); }
 .entries > .note > .call summary { display: block; }
 .entries > .note .report { font-size: 13px; line-height: 21px; }
@@ -411,15 +411,15 @@ h3:has(.fold) { display: contents; }
 .call summary { display: flex; align-items: baseline; gap: 8px; list-style: none; padding: 3px 0; color: var(--dim); }
 .call summary::-webkit-details-marker { display: none; }
 .call .at { order: 1; margin-left: auto; }
-.call .args, .note > .call summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.note > .call summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 0; color: var(--dim); }
 .call summary:hover { color: var(--ink); }
 .call b { color: var(--ink); font-weight: 600; }
-.call .args { font-family: var(--mono); font-size: 12px; }
 .call pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; background: var(--sheet); border-radius: 10px; padding: 10px 14px; margin: 4px 0 8px; }
 .report + .call { margin-top: 10px; }
 .box { position: sticky; bottom: var(--foot); z-index: 2; margin: auto 0 -48px; padding: 8px 0 16px; background: var(--page); }
-.box > .tools { margin-bottom: 6px; min-height: 28px; }
+.box > .tools { margin-bottom: 6px; min-height: 28px; gap: 6px; }
+.box > .tools > button { padding-inline: 8px; }
 .write { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 8px; align-items: end; padding: 6px; background: var(--sheet); border: 1px solid var(--line); border-radius: 16px; }
 .write:focus-within { border-color: var(--accent); }
 .write textarea { border: 0; background: none; border-radius: 10px; }
