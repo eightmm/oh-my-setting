@@ -1054,6 +1054,9 @@ fn pi_is_opened_once_in_a_project_and_outlives_the_server() {
     };
     rig.put(".config/oms/config.toml", "tmux = false\n");
     refused("`tmux = false`");
+    rig.put(".config/oms/config.toml", "[resources]\ncpus = 2\n");
+    refused("XDG_RUNTIME_DIR");
+    assert!(desk.opened().is_empty());
     fs::remove_file(rig.home.join(".config/oms/config.toml")).unwrap();
     for (path, why) in [
         (rig.home.join("bin/pi"), "`pi` is not in the PATH"),
@@ -1088,7 +1091,10 @@ fn pi_is_opened_once_in_a_project_and_outlives_the_server() {
         desk.opened().lines().count() == 1 && shown() == here
     });
     assert!(desk.opened().contains(" pi "), "{}", desk.opened());
+    // Limits apply to new panes, not an already open one.
+    rig.put(".config/oms/config.toml", "[resources]\ncpus = 2\n");
     assert_eq!(said(&open(json!({}))), (200, already));
+    fs::remove_file(rig.home.join(".config/oms/config.toml")).unwrap();
     let got = said(&post(&web, &format!("projects/{other}/open"), &json!({})));
     assert_eq!(
         got,

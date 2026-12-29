@@ -389,6 +389,63 @@ pub struct Heard {
     pub error: Option<String>,
 }
 
+/// A cached advertisement, not an SSH result or a grant. Never expose peer
+/// addresses, device IDs, daemon errors, keys or unrelated peers to the web.
+#[derive(Serialize)]
+pub struct Advertisement<'a> {
+    state: &'static str,
+    os: Option<&'a str>,
+    at: Option<i64>,
+    stale: bool,
+}
+
+impl Heard {
+    /// No daemon call, pin creation, or cache update, even on a miss.
+    pub fn saved(store: &Store, cfg: &Config) -> Self {
+        if cfg.machines.values().any(|m| m.tailscale.is_some())
+            && let Some(read) = cache::peek::<Self>(store, &cfg.network.tailscale.key())
+            && read.error.is_none()
+        {
+            return read.value.unwrap_or_default();
+        }
+        Self::default()
+    }
+
+    pub fn advertised(&self, store: &Store, name: &str, wanted: &str) -> Advertisement<'_> {
+        let now = crate::now();
+        let mut ad = Advertisement {
+            state: "unknown",
+            os: None,
+            at: None,
+            stale: true,
+        };
+        if self.error.is_some() {
+            ad.state = "unavailable";
+            return ad;
+        }
+        let (Some(net), Some(at)) = (&self.net, self.at.filter(|t| *t > 0 && *t <= now)) else {
+            return ad;
+        };
+        ad.at = Some(at);
+        ad.stale = now - at >= FRESH;
+        let pin = device(store, name, wanted);
+        let pin = pin.as_deref();
+        let network = net.sees(wanted, pin);
+        ad.state = match network {
+            Net::Replaced { .. } => "replaced",
+            Net::Unavailable { .. } => "unavailable",
+            Net::Online => "online",
+            Net::Local => "local",
+            Net::Offline { .. } => "offline",
+            _ => "unknown",
+        };
+        if !matches!(network, Net::Replaced { .. } | Net::Unavailable { .. }) {
+            ad.os = net.meant(wanted, pin).and_then(|d| d.os.as_deref());
+        }
+        ad
+    }
+}
+
 /// At most [`FRESH`] old, or asked `now`; every session shares it. Nothing is sent to any
 /// other device.
 pub async fn network(store: &Store, daemon: &Tailscale, now: bool) -> Result<Heard> {
@@ -465,6 +522,90 @@ async fn whole(daemon: &Tailscale) -> std::result::Result<Tailnet, String> {
     }
 }
 
+fn peer_addresses(device: &Device) -> impl Iterator<Item = IpAddr> {
+    device
+        .addresses
+        .iter()
+        .filter_map(|a| a.parse::<IpAddr>().ok())
+        .filter(|ip| match ip {
+            IpAddr::V4(v4) => matches!(v4.octets(), [100, 64..=127, ..]),
+            IpAddr::V6(v6) => matches!(v6.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
+        })
+}
+
+/// An explicit inventory preview, never a grant. Use a full, fresh answer:
+/// cached ownership is unknown, and a hidden peer may make a match ambiguous.
+pub async fn inventory(store: &Store, cfg: &Config) -> Result<String> {
+    let net = whole(&cfg.network.tailscale)
+        .await
+        .map_err(Failure::invalid)?;
+    let normalize = |s: &str| {
+        s.parse::<IpAddr>().map_or_else(
+            |_| s.trim_end_matches('.').to_ascii_lowercase(),
+            |ip| ip.to_string(),
+        )
+    };
+    let keys = |d: &Device| {
+        [Some(d.name()), d.dns_name.as_deref(), d.id.as_deref()]
+            .into_iter()
+            .flatten()
+            .chain(d.addresses.iter().map(String::as_str))
+            .map(normalize)
+            .collect::<BTreeSet<_>>()
+    };
+    // One device may have the same host and DNS name. Count devices, not aliases.
+    let mut counts = BTreeMap::new();
+    for d in &net.devices {
+        for key in keys(d) {
+            *counts.entry(key).or_insert(0usize) += 1;
+        }
+    }
+    // No ssh -G, DNS lookup, or implicit probe of an unregistered machine.
+    let mut taken = BTreeSet::new();
+    for (name, m) in &cfg.machines {
+        taken.insert(normalize(name));
+        taken.insert(normalize(m.host(name)));
+        if let Some(wanted) = &m.tailscale {
+            taken.insert(normalize(wanted));
+            if let Some(id) = device(store, name, wanted) {
+                taken.insert(normalize(&id));
+            }
+        }
+    }
+    let mut out = String::new();
+    for d in &net.devices {
+        if !d.owned
+            || d.local
+            || d.expired == Some(true)
+            || d.key_expiry
+                .as_deref()
+                .and_then(quota::epoch)
+                .is_some_and(|at| at <= crate::now())
+        {
+            continue;
+        }
+        let (Some(id), Some(ip)) = (&d.id, peer_addresses(d).find(IpAddr::is_ipv4)) else {
+            continue;
+        };
+        let name = d.name().to_ascii_lowercase();
+        if keys(d)
+            .iter()
+            .any(|k| taken.contains(k) || counts.get(k) != Some(&1))
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+            || !crate::config::machine_name(&name)
+        {
+            continue;
+        }
+        // Both bare key and ID are restricted above; no untrusted text in comments.
+        out += &format!(
+            "[machines.{name}]\nhost = \"{ip}\"\ntailscale = \"{id}\"\nenabled = false\nnetwork_policy = \"tailscale_required\"\n\n"
+        );
+    }
+    Ok(out)
+}
+
 /// Pings one device of the user's network, by the name that discovery shows. Nothing
 /// is logged in to or changed.
 pub async fn ping(daemon: &Tailscale, wanted: &str) -> Result<Pinged> {
@@ -487,14 +628,8 @@ pub async fn ping(daemon: &Tailscale, wanted: &str) -> Result<Pinged> {
     }
     // `tailscale ping` can also reach subnet routes. Only pass a unique
     // peer address in Tailscale's own IPv4 or IPv6 range.
-    let address = device
-        .addresses
-        .iter()
-        .filter_map(|a| a.parse::<IpAddr>().ok())
-        .find(|ip| match ip {
-            IpAddr::V4(v4) => matches!(v4.octets(), [100, 64..=127, ..]),
-            IpAddr::V6(v6) => matches!(v6.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
-        })
+    let address = peer_addresses(device)
+        .next()
         .ok_or_else(|| Failure::invalid("Tailscale gives no peer address for it"))?;
     if net
         .devices
@@ -870,6 +1005,18 @@ pub fn met(store: &Store, name: &str, state: State, detail: Option<String>) {
 
 pub(crate) fn last(store: &Store, name: &str) -> Option<Last> {
     serde_json::from_slice(&std::fs::read(store.machines().join(name)).ok()?).ok()
+}
+
+/// Last connection only. Without a live check, don't imply that a machine
+/// tied to a Tailscale identity is currently reachable.
+pub fn last_seen(store: &Store, name: &str, machine: &Machine) -> (State, Option<Last>) {
+    let last = last(store, name);
+    let state = match (closed(machine), last.as_ref().map(|l| l.state)) {
+        (Some((state, _)), _) => state,
+        (_, Some(State::Available)) if machine.tailscale.is_some() => State::Unknown,
+        (_, state) => state.unwrap_or(State::Registered),
+    };
+    (state, last)
 }
 
 /// Not in Tailscale since the last connection, which may have gone another way.

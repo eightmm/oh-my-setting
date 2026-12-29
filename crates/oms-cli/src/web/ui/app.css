@@ -201,6 +201,8 @@ tbody tr:last-child > * { border-bottom: 0; }
 thead th { color: var(--dim); font-size: 13px; line-height: 18px; vertical-align: bottom; }
 tbody th { font-weight: 600; overflow-wrap: anywhere; }
 th.num, td.num { text-align: right; }
+tbody th .quiet { font-weight: 400; }
+.net > .state { font-weight: 600; }
 
 .bench thead th:first-child { width: 19%; }
 .bench tbody th > div > :not(:first-child) { font-weight: 400; }

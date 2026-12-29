@@ -272,6 +272,11 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
   what OMS keeps of it, your limits for jobs there, and what OMS started there. Opening a page
   connects to none and does not ask Tailscale: only "Look now" and stopping a run do. One with
   `tailscale` set is therefore `unknown` where it would be available. Jobs there are as old as `seen_at` says.
+- **Machines** lists all configured machines. **Inventory only** means `enabled = false`:
+  OMS cannot start work there. It says nothing about whether the device is online. The
+  Tailscale column shows the saved advertisement and its age, marked stale after 30 seconds.
+  It is not a ping, SSH check or permission to run. Run `oms machines --discover` on the OMS
+  host to update that reading. **Reload list** rereads the configuration and saved results only.
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
   unchanged, and is applied with them. Of files whose names often hold keys, such as `.env`, only

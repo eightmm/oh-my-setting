@@ -1,11 +1,11 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
 import { age, apart, count, h, icon, known, short, some, span, stamp, when } from "./dom.js";
-import { get, use } from "./api.js";
+import { get, refresh, use } from "./api.js";
 import { Opening, button } from "./act.js";
 import { experiments } from "./bench.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
-import { choice, decides, empty, facts, flags, jobRow, jobTable, lastly, line, liveRow, mark, mobile, note, opens, part, plan, projectRow, reads, runRow, section, sessionRow, state, summary, table, taken, tile, title, to, unheard, unreached, waitingRow } from "./parts.js";
+import { choice, decides, empty, facts, flags, jobRow, jobTable, lastly, line, liveRow, mark, mobile, networkNote, note, omsState, opens, part, plan, projectRow, reads, runRow, section, sessionRow, state, summary, table, tailscale, taken, tile, title, to, unheard, unreached, waitingRow } from "./parts.js";
 
 /// What was not put aside. What wants a decision always counts.
 const fresh = (items, before = seen()) => items.filter((i) => decides(i) || !before.has(aside(i)));
@@ -338,9 +338,9 @@ export function project(id, draw) {
 }
 
 const machineRow = (m) => line("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, {
-  lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, m.name),
-  meta: [m.hardware, m.scheduler, m.role, m.note],
-  side: [state(m.state), h("span.age", null, typeof m.last?.at === "number" ? when(m.last.at) : "never")],
+  lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: [h("b", null, m.name), m.tailscale?.os && h("span.quiet", null, ` ${m.tailscale.os}`)],
+  meta: [m.tailscale && h("span.net", null, "Tailscale: ", tailscale(m.tailscale)), m.hardware, m.scheduler, m.role, m.note, m.last?.detail],
+  side: [omsState(m.state), typeof m.last?.at === "number" && h("span.age", null, "seen ", when(m.last.at))],
 });
 
 export function machines() {
@@ -348,12 +348,17 @@ export function machines() {
     title: () => "Machines",
     render() {
       const r = use("/machines");
-      return [title("Machines"), part(r, (d) => [
-        h("p.note.quiet", null, "As OMS last saw them. This page connects to no machine, so a state can be older than it looks."),
-        d.local && facts([["This computer", known(d.local.hardware)], ["Looked at", d.local.looked_at ? [when(d.local.looked_at)] : "never"]], "wide"),
-        d.machines.length ? h("div.rows", null, d.machines.map(machineRow))
-          : empty("No machine is configured. Machines are added in the OMS configuration."),
-      ])];
+      return [title("Machines", button("Reload list", () => refresh(r.path))), part(r, (d) => {
+        const net = d.machines.filter((m) => m.tailscale).length;
+        const off = d.machines.filter((m) => m.state === "disabled").length;
+        return [
+          h("p.note.quiet", null, `${count(d.machines.length)} registered`, net > 0 && `, ${count(net)} on Tailscale`, off > 0 && `, ${count(off)} inventory only (OMS does not connect to them)`, "."),
+          net > 0 ? networkNote() : note("quiet", "As OMS last saw them. This page connects to no machine, so a state can be older than it looks."),
+          d.local && facts([["This computer", known(d.local.hardware)], ["Looked at", d.local.looked_at ? [when(d.local.looked_at)] : "never"]], "wide"),
+          d.machines.length ? h("div.rows", null, d.machines.map(machineRow))
+            : empty("No machine is configured. Machines are added in the OMS configuration."),
+        ];
+      })];
     },
   };
 }

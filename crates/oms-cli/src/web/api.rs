@@ -17,7 +17,7 @@ use hyper::{
 };
 use oms_core::{
     cache::{self, Reading},
-    config::Config,
+    config::{Config, Machine, Paths},
     machines,
     patches::Patch,
     projects::{self, registry},
@@ -27,14 +27,8 @@ use oms_core::{
     usage,
 };
 use serde_json::{Value, json};
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
-use tokio::{runtime::Handle, time::timeout};
+use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use tokio::time::timeout;
 
 const V1: &str = "/api/v1/";
 /// The most that a login is.
@@ -535,60 +529,64 @@ async fn runs(server: &Arc<Server>, id: &str, query: Query<'_>) -> Result<Value,
     .await
 }
 
-/// The machines as the configuration has them now and as they were last seen. Nothing
-/// connects, and Tailscale is not asked: without its word a machine that worked is not said
-/// to be there.
-fn last_seen(server: &Server, cfg: &Config) -> Vec<(machines::View, Option<Reading<Facts>>)> {
+/// Read only this machine's stored facts. A page never asks the daemon or
+/// the peer and must not pin a device ID as a side effect of viewing it.
+fn machine_row(
+    server: &Server,
+    heard: &machines::Heard,
+    name: &str,
+    m: &Machine,
+) -> (Value, Option<Reading<Facts>>) {
     let store = &server.manager.store;
-    let mut quiet = cfg.clone();
-    for machine in quiet.machines.values_mut() {
-        machine.tailscale = None;
-    }
-    let started = BTreeSet::new();
-    let all = machines::list(store, &quiet, None, &started, Path::new("/"));
-    let all = Handle::current().block_on(all);
-    let with = |mut view: machines::View| {
-        // What is kept of it goes by its whole entry.
-        let machine = cfg.machines.get(&view.name)?;
-        if machine.tailscale.is_some() && view.state == machines::State::Available {
-            view.state = machines::State::Unknown;
-        }
-        let kept = remote::facts::kept(store, &view.name, machine);
-        Some((view, kept))
-    };
-    all.into_iter().filter_map(with).collect()
-}
-
-fn machine_row((view, kept): &(machines::View, Option<Reading<Facts>>)) -> Value {
-    json!({
-        "name": view.name,
-        "role": view.role,
-        "scheduler": view.scheduler,
-        "state": view.state,
-        "last": view.last,
+    let (state, last) = machines::last_seen(store, name, m);
+    let kept = remote::facts::kept(store, name, m);
+    let mut row = json!({
+        "name": name,
+        "role": m.role,
+        "scheduler": m.scheduler,
+        "state": state,
+        "last": last,
         "looked_at": kept.as_ref().map(|k| k.observed_at).filter(|at| *at > 0),
         "hardware": kept.as_ref().and_then(|k| Some(k.value.as_ref()?.brief())),
-        "note": view.notes,
-    })
+        "note": m.notes,
+    });
+    if let Some(wanted) = &m.tailscale {
+        row["tailscale"] = json!(heard.advertised(store, name, wanted));
+    }
+    (row, kept)
+}
+
+fn inventory() -> Result<Config, Refusal> {
+    Paths::from_env()
+        .and_then(|paths| Config::for_machines(&paths))
+        .map_err(act::refused)
 }
 
 fn machines(server: &Server) -> Result<Value, Refusal> {
-    let all = last_seen(server, &act::settings()?);
+    let cfg = inventory()?;
+    let heard = machines::Heard::saved(&server.manager.store, &cfg);
+    let all: Vec<_> = cfg
+        .machines
+        .iter()
+        .map(|(name, m)| machine_row(server, &heard, name, m).0)
+        .collect();
     // As the core last looked for work that was asked for here.
     let local = ["local-gpu", "local-cpu"].iter().find_map(|key| {
         let kept = cache::peek::<Facts>(&server.manager.store, key)?;
         Some(json!({"hardware": kept.value?.brief(), "looked_at": kept.observed_at}))
     });
-    Ok(json!({"machines": all.iter().map(machine_row).collect::<Vec<_>>(), "local": local}))
+    Ok(json!({"machines": all, "local": local}))
 }
 
 /// One of them, with all that is kept of it and what OMS started there.
 fn machine(server: &Server, name: &str, now: Option<&Snapshot>) -> Result<Value, Refusal> {
-    let mut all = last_seen(server, &act::settings()?).into_iter();
-    let found = all.find(|(view, _)| view.name == name);
-    let found = found.ok_or_else(|| Refusal::missing(format!("unknown machine `{name}`")))?;
-    let mut said = machine_row(&found);
-    let (view, kept) = found;
+    let cfg = inventory()?;
+    let view = cfg
+        .machines
+        .get(name)
+        .ok_or_else(|| Refusal::missing(format!("unknown machine `{name}`")))?;
+    let heard = machines::Heard::saved(&server.manager.store, &cfg);
+    let (mut said, kept) = machine_row(server, &heard, name, view);
     let kept = kept.as_ref();
     let facts = kept.and_then(|k| Some((k.value.as_ref()?, oms_core::now() - k.observed_at)));
     let facts = facts.map(|(f, age)| f.lines(age.max(0), view.scheduler.is_some()));

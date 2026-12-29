@@ -88,7 +88,7 @@ const ui = new URL("../crates/oms-cli/src/web/ui/", import.meta.url);
 const { markdown } = await import(new URL("md.js", ui));
 const { Output } = await import(new URL("lines.js", ui));
 const { change } = await import(new URL("project.js", ui));
-const { inbox, project } = await import(new URL("views.js", ui));
+const { inbox, machines, project } = await import(new URL("views.js", ui));
 const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
 const { diff } = await import(new URL("diff.js", ui));
@@ -681,6 +681,32 @@ test("all that can be chosen is not all where the page cannot name every file", 
     await until("it is sent", () => sent.length);
     assert.deepEqual(sent[0].files, named, `${more_files} more`);
   }
+});
+
+test("the machine list distinguishes stored advertisements from permission to connect", async () => {
+  forget();
+  sent = [];
+  const peers = ["online", "offline", "unknown"].map((state, i) => ({ name: `lab${i}`, state: "disabled",
+    tailscale: { state, os: "linux", at: i === 2 ? null : 50, stale: i !== 0 } }));
+  let all = [{ name: "plain", state: "registered" }];
+  answer = () => ({ machines: all });
+  const view = machines();
+  const draw = () => {
+    begin();
+    const page = new Node();
+    page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node));
+    settle();
+    return page;
+  };
+  await until("the list", () => draw().textContent.includes("plain"));
+  assert.doesNotMatch(draw().textContent, /--discover/);
+  all = [...all, ...peers];
+  button(draw(), "Reload list").onclick();
+  await until("new inventory", () => draw().textContent.includes("lab2"));
+  const text = draw().textContent;
+  assert.match(text, /4 registered, 3 on Tailscale, 3 inventory only/);
+  assert.match(text, /lab0 linuxTailscale: online.*Inventory only.*lab1 linuxTailscale: offline stale.*Inventory only.*lab2 linuxTailscale: not checked.*Inventory only/);
+  assert.deepEqual(sent, []);
 });
 
 test("a machine is looked at only where that is allowed, and says what came of it", async () => {
