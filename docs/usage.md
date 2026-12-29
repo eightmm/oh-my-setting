@@ -326,6 +326,11 @@ and `attempts_missing_tokens` before comparing totals. A successful fallback
 can provide a worker subtotal without covering its failed first attempt.
 The two missing counts can overlap; don't add them. A local command that waits for Slurm can overlap both
 scheduler queue time and execution; use `wall_ms` for the observed span.
+
+Look there first whether the main or its workers are the larger part. For a lookup, `--profile fast`
+tries a local model that fits before the light model of a plan. It is not meant for reviews or edits.
+A lighter main is chosen in Pi, and Pi's own compaction setting decides how much of a long
+conversation is read again with each request.
 A separate terminal's `oms on` isn't automatically charged to a Pi request.
 
 By default, OMS routes work to subscription logins and can use

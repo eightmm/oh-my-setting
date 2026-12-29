@@ -572,7 +572,8 @@ normalize this figure itself. It is not a separate charge, a worker total or
 a substitute for an invoice. Credits and missing reports have their own fields.
 A null count is unknown. Reported sums can be partial when a provider omitted
 usage, a write failed, results are still pending or older rows rotated out.
-Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
+Even a failed attempt can have missing tokens. Pi's price estimate is excluded: it is no bill, and its
+built-in and refreshed tables can disagree.
 
 Replaying the same turn, admission or worker attempt within one request
 counts once. An admission is identified by run ID and attempt number. Its
@@ -813,6 +814,8 @@ be observed:
    count against Gemini. Skip this comparison if any peer lacks a usable
    reading, has an unresolved pool or relies on a reading kept after a failure.
    Percentages indicate headroom, not equal token budgets or monetary value.
+   List prices are not compared: what 1% of a week was worth at list price differed
+   more than tenfold between plans when it was measured (2026-12-29).
 
 To prefer Claude for coding without pinning every job, set the top-level
 `order = ["claude", "codex", "agy"]` before the first TOML section (retain any
