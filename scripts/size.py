@@ -10,8 +10,10 @@ import subprocess
 from pathlib import Path
 
 PRODUCT = ("core_rust", "cli_rust", "src_shell", "pi_ts")
+# Of others: counted, but in no sum.
+VENDORED = "crates/oms-cli/src/web/ui/katex/"
 CATEGORIES = PRODUCT + ("rust_tests", "external_tests", "docs", "evidence",
-                        "build_scripts", "other")
+                        "build_scripts", "other", "vendored")
 BUILD_NAMES = {"Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",
                "package.json", "package-lock.json", "tsconfig.json", ".node-version"}
 
@@ -55,6 +57,8 @@ def inline_test_lines(source):
 def category(path):
     parts = path.split("/")
     name = parts[-1]
+    if path.startswith(VENDORED):
+        return "vendored"
     if path.startswith("docs/evidence/") or path == "docs/paired-144.csv":
         return "evidence"
     if parts[0] == "tests" or (parts[0] in ("crates", "extensions") and "tests" in parts[2:-1]):
@@ -110,7 +114,7 @@ def audit(repo, revision):
     return {
         "revision": commit,
         "files": len(entries),
-        "total": sum(totals.values()),
+        "total": sum(totals.values()) - totals["vendored"],
         "product": sum(totals[kind] for kind in PRODUCT),
         "tests_and_fixtures": totals["rust_tests"] + totals["external_tests"],
         "categories": totals,

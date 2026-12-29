@@ -268,26 +268,73 @@ aside .facts dt { line-height: 18px; }
 .tabs a:hover { color: var(--ink); }
 .tabs a[aria-current] { box-shadow: inset 0 -3px var(--accent); color: var(--ink); font-weight: 650; }
 .report { font-size: 15px; line-height: 25px; max-width: 76ch; }
-.report > * + * { margin-top: 12px; }
-.report > .item + .item { margin-top: 5px; }
+:is(.report, .item > div, blockquote) > * + * { margin-top: 12px; }
 .report p, .report .item > div, .report :is(h3, h4, h5, h6), blockquote, .words { overflow-wrap: anywhere; word-break: keep-all; min-width: 0; }
-.report p, blockquote { white-space: pre-line; }
+.report p { white-space: pre-line; }
 .report :is(h3, h4, h5, h6) { font-size: 16px; line-height: 24px; margin-top: 24px; }
 .report h3 { font-size: 19px; line-height: 27px; letter-spacing: -.01em; }
 .report > :first-child { margin-top: 0; }
-.report pre { overflow-x: auto; background: var(--sheet); border-radius: 10px; padding: 12px 14px; font-size: 13px; line-height: 20px; }
+.report pre { overflow-x: auto; background: var(--sheet); border-radius: 10px; padding: 12px 14px; font-size: 13px; line-height: 20px; tab-size: 4; }
 .report code { background: var(--press); border-radius: 5px; padding: 1px 5px; }
 .report blockquote { margin: 12px 0 0; padding: 2px 0 2px 16px; border-left: 3px solid var(--accent); color: var(--dim); }
 .report blockquote strong { color: var(--ink); }
 .report hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0; }
-.wide { overflow-x: auto; background: var(--sheet); border-radius: 12px; }
-.wide th, .wide td { padding: 8px 14px; line-height: 22px; word-break: keep-all; min-width: 84px; }
-.wide thead th { color: var(--ink); font-size: inherit; font-weight: 650; background: var(--raise); }
+.report del { color: var(--dim); }
+.host { color: var(--dim); font-size: .85em; }
+.host::before { content: "("; }
+.host::after { content: ")"; }
+.wide { --under: var(--sheet); overflow-x: auto; background-color: var(--sheet); border-radius: 12px; }
+.wide table { width: max-content; min-width: 100%; }
+.wide th, .wide td { padding: 7px 14px; font-size: 14px; line-height: 22px; word-break: keep-all; max-width: min(32ch, 45vw); overflow-wrap: break-word; }
+.wide :is(th, td):has(.math) { max-width: 32ch; }
+.wide thead th { color: var(--ink); font-weight: 650; background: var(--raise); }
+.wide .right { text-align: right; font-variant-numeric: tabular-nums; }
+.wide .middle { text-align: center; }
+.wide.tall { max-height: 70vh; overflow-y: auto; }
+.tall thead th { position: sticky; top: 0; z-index: 1; }
+.items { list-style: none; }
 .item { display: flex; gap: 8px; }
-.item .dot { flex: none; min-width: 14px; text-align: right; color: var(--dim); }
-.deep1 { margin-left: 20px; }
-.deep2 { margin-left: 40px; }
-.deep3, .deep4 { margin-left: 60px; }
+.item + .item { margin-top: 5px; }
+.item:has(> div > :is(.listing, .wide)) + .item { margin-top: 12px; }
+.item > div { flex: 1; }
+.item > div > .items { margin-top: 5px; }
+.item > .dot { flex: none; min-width: 14px; text-align: right; color: var(--dim); }
+.tick { flex: none; position: relative; width: 15px; height: 15px; margin-top: 5px; border: 1.5px solid var(--dim); border-radius: 4px; }
+.tick.done { background: var(--accent); border-color: var(--accent); }
+.tick.done::after { content: ""; position: absolute; left: 3.5px; top: 0; width: 5px; height: 9px; border: solid var(--sheet); border-width: 0 2px 2px 0; transform: rotate(45deg); }
+.listing { background: var(--sheet); border-radius: 10px; }
+.listing > .bar { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 0 14px; color: var(--dim); font-size: 12px; line-height: 18px; user-select: none; }
+.listing button { min-height: 32px; padding: 0 10px; border: 0; background: none; color: var(--dim); font-size: 12px; }
+.listing button:hover { color: var(--ink); }
+.listing > pre { padding-top: 2px; }
+.t-note { color: var(--dim); font-style: italic; }
+.t-text { color: var(--good); }
+.t-digit { color: var(--warn); }
+.t-word { color: var(--accent); }
+.t-gone { color: var(--bad); }
+
+/* A formula is in a box as wide as its text at most, and scrolls there. Its signs may stand 2px
+   out of that, which are no reason for a scrollbar. */
+.math { display: inline-flex; max-width: 100%; white-space: normal; word-break: normal; overflow-wrap: normal; }
+.math > .katex { overflow: auto hidden; padding: 4px 2px; margin: -4px -2px; font-size: 1.12em; font-family: KaTeX_Main, Pretendard, system-ui, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
+.math.display { display: block; overflow: auto hidden; margin: 8px -2px; padding: 6px 2px; }
+/* A browser may break a line at every box, also before what belongs to the formula. */
+.near { display: inline-flex; align-items: last baseline; max-width: 100%; }
+.near > .math { min-width: 0; }
+/* The source is words like any other. */
+:is(.near, .math:not(.display)):has(code) { display: inline; }
+/* The shade at an edge is there as long as more is behind that edge: it stays while its cover scrolls. */
+.math.display, .wide { --shade: light-dark(rgb(18 34 43 / .11), rgb(0 0 0 / .55));
+  background-image: linear-gradient(90deg, var(--under, var(--page)) 40%, transparent), linear-gradient(270deg, var(--under, var(--page)) 40%, transparent),
+    linear-gradient(90deg, var(--shade), transparent), linear-gradient(270deg, var(--shade), transparent);
+  background-position: left, right, left, right; background-size: 40px 100%, 40px 100%, 12px 100%, 12px 100%; background-repeat: no-repeat; background-attachment: local, local, scroll, scroll; }
+/* The number of a formula stands beside it, not on it. */
+.katex-display > .katex > .katex-html:has(> .katex-tag) { display: flex; align-items: baseline; width: max-content; min-width: 100%; }
+.katex-html:has(> .katex-tag)::before { content: ""; flex: 1; }
+.math > .katex-display > .katex > .katex-html > .katex-tag { position: static; flex: 1; padding-left: 1em; text-align: right; }
+.math > .katex-display { margin: 0; }
+.math > .katex-display > .katex { font-size: 1.15em; }
+.math > code { white-space: pre-wrap; }
 .log { list-style: none; margin-bottom: 10px; }
 .log { background: var(--sheet); border-radius: 14px; padding: 4px 16px; }
 .log li:last-child { border: 0; }

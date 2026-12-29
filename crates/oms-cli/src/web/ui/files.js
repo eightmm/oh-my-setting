@@ -1,6 +1,7 @@
 // The files that came of a run on another machine. The core says which it gives, and why not.
 import { count, h, known, some, when } from "./dom.js";
 import { use } from "./api.js";
+import { markdown } from "./md.js";
 import { empty, facts, mark, note, part, table, to } from "./parts.js";
 
 const LEVELS = {
@@ -44,7 +45,7 @@ export class Files {
       : pdf ? h("p", null, h("a", { href: src, target: "_blank", rel: "noopener" }, "Open the PDF"))
       : binary ? empty(too_large ? "This picture is too large to show here. Download it to see it." : "This is no text.")
       : !text ? empty("It is empty.")
-      : [cut && empty(printed ? "Only its end:" : "Only its beginning:"), h("pre.lines", { tabindex: "0", "aria-label": `Preview of ${from}` }, text)]);
+      : [cut && empty(printed ? "Only its end:" : "Only its beginning:"), !printed && /\.(md|markdown)$/i.test(from) ? markdown(text) : h("pre.lines", { tabindex: "0", "aria-label": `Preview of ${from}` }, text)]);
   }
 
   row(f, machine) {

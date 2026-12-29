@@ -274,25 +274,56 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
         assert!(page.head.contains(header), "{header}: {}", page.head);
         assert!(web.get("/nowhere").head.contains(header), "{header}");
     }
+    // Letters for formulas come from here too, and from nowhere else.
+    assert!(
+        page.head.contains("; font-src 'self';") && !page.head.contains("unsafe"),
+        "{}",
+        page.head
+    );
     // Every file of the page, and as the browser needs it to run one.
     let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web/ui");
-    for file in fs::read_dir(ui).unwrap().flatten() {
-        let name = file.file_name().into_string().unwrap();
-        let (path, kind) = match name.rsplit_once('.').unwrap().1 {
-            "html" => ("/".to_string(), "text/html; charset=utf-8"),
-            "css" => (format!("/{name}"), "text/css; charset=utf-8"),
-            "js" => (format!("/{name}"), "text/javascript; charset=utf-8"),
-            "webmanifest" => (format!("/{name}"), "application/manifest+json"),
-            "png" => (format!("/{name}"), "image/png"),
-            other => panic!("the page has a file of a kind that is not served: {other}"),
-        };
-        let got = web.get(&path);
-        assert_eq!(got.status, 200, "{name}");
-        assert!(
-            got.head.contains(&format!("content-type: {kind}\r\n")),
-            "{name}"
-        );
-        assert!(got.bytes == fs::read(file.path()).unwrap(), "{name}");
+    let mut dirs = vec![ui.clone()];
+    let mut fonts = 0;
+    while let Some(dir) = dirs.pop() {
+        for file in fs::read_dir(dir).unwrap().flatten() {
+            let file = file.path();
+            if file.is_dir() {
+                dirs.push(file);
+                continue;
+            }
+            let name = file.strip_prefix(&ui).unwrap().to_str().unwrap();
+            let kind = match name.rsplit_once('.').unwrap().1 {
+                "html" => "text/html; charset=utf-8",
+                "css" => "text/css; charset=utf-8",
+                "js" => "text/javascript; charset=utf-8",
+                "txt" => "text/plain; charset=utf-8",
+                "webmanifest" => "application/manifest+json",
+                "png" => "image/png",
+                "woff2" => "font/woff2",
+                "md" => continue,
+                other => panic!("the page has a file of a kind that is not served: {other}"),
+            };
+            fonts += usize::from(kind == "font/woff2");
+            let path = match name {
+                "index.html" => "/".to_string(),
+                name => format!("/{name}"),
+            };
+            let got = web.get(&path);
+            assert_eq!(got.status, 200, "{name}");
+            assert!(
+                got.head.contains(&format!("content-type: {kind}\r\n")),
+                "{name}"
+            );
+            assert!(got.bytes == fs::read(&file).unwrap(), "{name}");
+        }
+    }
+    // Its style sheet asks for the fonts that are here, once each, and for nothing else.
+    let sheet = web.get("/katex/katex.min.css").body;
+    let asked: Vec<_> = sheet.split("url(").skip(1).collect();
+    assert_eq!(asked.len(), fonts);
+    for at in asked {
+        let name = at.split(')').next().unwrap();
+        assert!(ui.join("katex").join(name).is_file(), "{name}");
     }
     let refused = web.get("/api/v1/overview");
     assert_eq!(

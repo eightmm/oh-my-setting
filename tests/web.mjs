@@ -23,6 +23,7 @@ class Node {
   addEventListener(name, heard) { (this.heard ??= {})[name] = heard; }
   hasAttribute(name) { return this[name] !== undefined; }
   querySelector(what) { return this.childNodes.map((n) => (n.nodeName === what ? n : n.querySelector(what))).find(Boolean) ?? null; }
+  querySelectorAll(what) { return what === ".math" ? this.find("math") : []; }
   focus() {}
   blur() { this.heard?.compositionend?.({}); }
   setSelectionRange() {}
@@ -106,12 +107,137 @@ test("a table and a quote in a report look like one", () => {
   assert.equal(of("pre")[0].textContent, "| no table |");
 });
 
+const { finder, given } = await import(new URL("math.js", ui));
+const of = (name, node) => [...(node.nodeName === name ? [node] : []), ...node.childNodes.flatMap((n) => of(name, n))];
+/// The formulas in a text, as their sources.
+const math = (text) => markdown(text, true).find("math").map((m) => m["data-tex"]);
+
 test("a report with a line that patterns stumble over is drawn at once", () => {
-  for (const line of [`# ${" ".repeat(200_000)}x\u2028end`, `- ${" ".repeat(200_000)}x\rend`]) {
+  const many = (sign, n = 100_000) => sign.repeat(n / sign.length);
+  for (const text of [`# ${" ".repeat(200_000)}x\u2028end`, `- ${" ".repeat(200_000)}x\rend`,
+    ...["$", "$$ ", "$a ", "$a$b", "*", "*a ", "*a* ", "**a", "* a ", "~~a ", "[", "[a", "[a](https://x", "[a](https://x(", "|", "| $a ", "`", "` `` ", "\\", "\\(", "\\[ ", "\\$", "{", "https://", "https://!", "<", "<br", "[[a]", "a**b", "$x$a", "\\begin{align}", "\\begin{align}x\\end{align} "].map((sign) => `${many(sign)} end`),
+    ...["$$\na\n\n", "$$ a\n\n", "\\[\n", "> ", "- ", "- a\n\n\n", "1. a\n", "```\n", "$$", "| a |\n", " - a\n   "].map((line) => `${many(line)}\nend`),
+    `|${many("a|")}\n|-|\n${many("|\n")}end`, `- a${many("\n")}end`, `$${many("{")}$ end`, `$$\n${many("\\frac{")}\n$$ end`,
+    `|a|\n|${many("-")}x\nend`, `|a|\n${many("|")}x\nend`, `[a](https://x${many(" ")}\nend`, `1.${many(" ")}2 end`,
+    ...["python", "bash", "rust", "js", "json", "toml", "yaml", "c", "diff"].flatMap((name) => ["\"", "'", "/*", "a-", "\"a\" ", "$", "#", "1e", "\\", "`", "b"].map((sign) => `\`\`\`${name}\n${many(sign, 19_000)}\n\`\`\`\nend`))]) {
     const began = performance.now();
-    assert.match(markdown(line).textContent, /end/);
-    assert.ok(performance.now() - began < 1000, `${performance.now() - began} ms`);
+    assert.match(markdown(text, true).textContent, /end/);
+    assert.ok(performance.now() - began < 1000, `${performance.now() - began} ms for ${text.slice(0, 40)}`);
   }
+});
+
+test("a formula is told from a price and from a shell", () => {
+  for (const [text, ...found] of [
+    ["$E$\ub294 \uc5d0\ub108\uc9c0, $\\psi$\uc758 \uac12($x$)", "$E$", "$\\psi$", "$x$"],
+    ["a 3$\\times$3 matrix, $n$-th, $|x|$ and $x_1$, $x_2$.", "$\\times$", "$n$", "$|x|$", "$x_1$", "$x_2$"],
+    ["\\(a*b\\) and *it* \\(c*d\\)", "$a*b$", "$c*d$"],
+    ["see $$a_1$$ there", "$$a_1$$"],
+    ["\\[ x \\]", "$$x$$"],
+    ["so:\n$$\n- a\n\n+ b\n$$\nthen", "$$- a\n+ b$$"],
+    ["```math\n\\frac{1}{2}\n```", "$$\\frac{1}{2}$$"],
+    ["- one\n\n  $$\n  x\n  $$", "$$x$$"],
+    ["## The $x$ of **the $y*z*$** > ~~$q$~~\n\n> - $r$", "$x$", "$y*z*$", "$q$", "$r$"],
+    ["$\\$5$ is \\$5 and \\$6", "$\\$5$"],
+    // Next to a letter or a number, as units, chemistry and ends of words are written.
+    ["H$_2$O, CO$_2$, 37$^\\circ$C, Ca$^{2+}$, 10$^{-5}$ M, cm$^{-1}$, m$^2$ and $^{13}$C", "$_2$", "$_2$", "$^\\circ$", "$^{2+}$", "$^{-5}$", "$^{-1}$", "$^2$", "$^{13}$"],
+    ["$k$NN, $n$th, $H_2$O, $10^{-5}$M, $5\\,\\mu$g, $N$D", "$k$", "$n$", "$H_2$", "$10^{-5}$", "$5\\,\\mu$", "$N$"],
+    ["it is $\\alpha +\n\\beta$ long", "$\\alpha +\n\\beta$"],
+    ["\\begin{align}\na &= b \\\\\n- c &= d\n\\end{align}", "$$\\begin{align}\na &= b \\\\\n- c &= d\n\\end{align}$$"],
+    // None of these is one.
+    ["$5 and $10"], ["cost $3.50/$15"], ["US$ 5, US$5 or 5$, A$5"], ["$HOME:$PATH and ${A}${B} or $(a)$(b)"], ["echo $1 $2 $@ '$x' and '$y' $? $$"],
+    ["\\$x\\$"], ["`$x$` and ``$`$``"], ["```\n$x$\n$$\ny\n$$\n```"], ["$5 million, then 10$"], ["cost ($) and price ($)"], ["$5\uc5d0\uc11c 10$\uae4c\uc9c0"],
+    ['"$PATH", "$@"'], ["$x$y or $_GET,$_POST"], ["^foo$|^bar$ or ^[a-z]+$|^[0-9]+$"], ["sed -e 's/^/$/;s/$/x/'"], ["$$HOME and $$x"], ["costs $5 a\nmonth, not 10$"], ["$HOME\nor$PATH_2$"],
+    // Nor is what has no end yet.
+    ["so $x"], ["so \\(x"], ["$$\nx\n"], ["\\[ x"], ["```math\nx"], ["$$"], ["$$$$"], ["\\[ \\]"],
+  ]) assert.deepEqual(math(text), found, text);
+  assert.equal(markdown("\\$5 \\*a\\* a\\_b C:\\dir \\\\(x\\\\)").textContent, "$5 *a* a_b C:\\dir \\\\(x\\\\)");
+  assert.equal(markdown("so $x").textContent, "so $x");
+  // Signs in a formula are no emphasis, and the source is there until it is drawn.
+  const all = markdown("$a_1*b$ and $c*d_2$");
+  assert.deepEqual([of("em", all).length, all.textContent], [0, "$a_1*b$ and $c*d_2$"]);
+  assert.equal(finder("a$x$")(1), null);
+});
+
+test("a formula says all that its author wrote, or stays as it is", () => {
+  // Each short one of these stands for a text that no browser can hold.
+  for (const tex of [`\\def\\a{${"x".repeat(400)}}${"\\a".repeat(400)}`, "\\gdef\\a{x}", "\\newcommand{\\a}{x}", "\\providecommand\\a{x}", "\\global\\let\\a=b", "\\futurelet\\a b",
+    // And these can turn words round.
+    "\\text{a\\char\"202E b}", "\\@char{8238}", "x".repeat(4001)]) assert.equal(given(`$${tex}$`, false), null, tex);
+  assert.equal(given("$95% \\% \\\\%$", false), "95\\% \\% \\\\\\%");
+  assert.equal(given("$$\\label{eq:a} \\left( \\delta \\right)$$", true), " \\left( \\delta \\right)");
+});
+
+test("a | in a formula or in code splits no cell, and columns stand as they say", () => {
+  const all = markdown("| $P(a|b)$ | n | c |\n|:--|--:|:-:|\n| `x|y` | \\(|q|\\) | $5 | 6$ |\n| a \\| b | **$\\|v\\|$** |\n");
+  assert.deepEqual([of("th", all), of("td", all)].map((c) => c.map((n) => n.textContent)), [["$P(a|b)$", "n", "c"], ["x|y", "$|q|$", "$5", "a | b", "$\\|v\\|$", ""]]);
+  assert.deepEqual(of("td", all).slice(0, 3).map((n) => n.className), ["", "right", "middle"]);
+  assert.equal(of("td", markdown("| a | b |\n---|---\n| 1 | 2 |")).length, 2);
+  assert.equal(markdown("| a |\n- b").textContent, "| a |\u2022b");
+  const bare = markdown("Name | Value\n--- | ---\na<br>b | $|x|$\n\nx | y");
+  assert.deepEqual([of("td", bare).map((n) => n.textContent), of("br", bare).length, of("p", bare)[0].textContent], [["ab", "$|x|$"], 1, "x | y"]);
+  assert.equal(markdown(`|a|\n|-|\n${"|b|\n".repeat(30)}`).find("tall").length, 1);
+});
+
+test("lists hold what stands below their items", () => {
+  const all = markdown("1. one\n\n   more\n   ```bash\nls $HOME\n   ```\n2. two\n   - [x] in\n     - deep\n   - [ ] out\n\nafter\n\n> - q\n> - r");
+  const [list, , quote] = all.childNodes;
+  assert.deepEqual(list.childNodes.map((n) => n.find("dot")[0].textContent), ["1.", "2."]);
+  assert.match(list.childNodes[0].textContent, /^1\.onemorebashCopyls \$HOME$/);
+  assert.deepEqual(list.find("tick").map((n) => n["aria-label"]), ["done", "to do"]);
+  assert.equal(of("ul", list).length, 3);
+  assert.deepEqual([quote.nodeName, of("li", quote).length], ["blockquote", 2]);
+  // A date is none.
+  for (const date of ["2026. 12. 29. \ud68c\uc758", "2026. 12. 29."]) assert.deepEqual([of("li", markdown(date)).length, markdown(date).textContent], [0, date]);
+  assert.equal(markdown("1. 2026. 12. 29. \ud68c\uc758").textContent, "1.2026. 12. 29. \ud68c\uc758");
+});
+
+test("words are set off as Markdown says, and stars of a program stay", () => {
+  const signs = (text) => { const all = markdown(text); return ["em", "strong", "del"].map((name) => of(name, all).map((n) => n.textContent)); };
+  assert.deepEqual(signs("*a* **b *c* d** ***e*** ~~f~~ **\uac15\uc870**\ub294"), [["a", "c", "e"], ["b c d", "e", "\uac15\uc870"], ["f"]]);
+  assert.deepEqual(signs("**x *y***"), [["y"], ["x y"], []]);
+  assert.deepEqual(signs("3**\ubc30**, 2**\ubc30**. Python**\uc740** GPU**(\ud544\uc218)**\uc640 CPU**(\uc120\ud0dd)** API**s**")[1], ["\ubc30", "\ubc30", "\uc740", "(\ud544\uc218)", "(\uc120\ud0dd)", "s"]);
+  assert.deepEqual(signs("x**2 + y**2, so **this**")[1], ["this"]);
+  assert.deepEqual(signs("*.py and *.js, f(*args, **kwargs) and *this* of **that**"), [["this"], ["that"], []]);
+  assert.deepEqual(signs("f(*args, **kwargs), int *p, **p and *it* and **that**\ub294, GPU**\uba54\ubaa8\ub9ac**\ub294")[1], ["that", "\uba54\ubaa8\ub9ac"]);
+  assert.deepEqual(signs("**GPU**\uc640**CPU**, **a *b* GPU**\ub97c **c**")[1], ["GPU", "CPU", "a b GPU", "c"]);
+  assert.deepEqual(signs("2 * 3 * 4, a*b*c, 2**3 and 4**5, *p, `**a**`, **open"), [[], [], []]);
+  assert.equal(markdown("**open *a `x").textContent, "**open *a `x");
+});
+
+test("a link shows where it leads, and only in what Pi says", () => {
+  const text = "[the guide](https://docs.example.invalid/a_(b)?c=1), [x](https://good.example@evil.example/), [https://a.example/x](https://a.example/x), [y](javascript:alert(1)) and **https://b.example/z**.";
+  const links = of("a", markdown(text, true));
+  assert.deepEqual(links.map((n) => [n.href, n.textContent]), [["https://docs.example.invalid/a_(b)?c=1", "the guide docs.example.invalid"],
+    ["https://good.example@evil.example/", "x evil.example"], ["https://a.example/x", "https://a.example/x"], ["https://b.example/z", "https://b.example/z"]]);
+  assert.equal(links[0].title, links[0].href);
+  assert.ok(links.every((n) => n.rel === "noopener noreferrer"));
+  const more = markdown('See ![plot](https://a.example/p.png), [RFC](https://b.example/r "HTTP") and [[1]](https://c.example/a).', true);
+  assert.deepEqual([more.textContent, of("a", more).length], ["See plot a.example, RFC b.example and [1] c.example.", 3]);
+  const worker = markdown(text);
+  assert.equal(of("a", worker).length, 0);
+  assert.match(worker.textContent, /^\[the guide\]\(https:\/\/docs.*\[y\]\(javascript:alert\(1\)\) and https:\/\/b\.example\/z\.$/);
+});
+
+test("code has its language, a button and a few colours", async () => {
+  const code = (name, text) => markdown(`\`\`\`${name}\n${text}\n\`\`\``);
+  const colours = (name, text) => ["t-note", "t-text", "t-digit", "t-word"].map((c) => code(name, text).find(c).map((n) => n.textContent));
+  assert.deepEqual(colours("python", "def f(x):  # it's\n    return 'a # b' + str(1e-5) + define"), [["# it's"], ["'a # b'"], ["1e-5"], ["def", "return"]]);
+  assert.deepEqual(colours("sh", "if [ $# ]; then echo a#b \"$X\"; fi # end"), [["# end"], ['"$X"'], ["$#"], ["if", "then", "fi"]]);
+  assert.deepEqual(colours("Rust", "fn f<'a>(c: &'a str) -> u8 { b'x' /* no\n fn */ }"), [["/* no\n fn */"], ["'x'"], [], ["fn"]]);
+  assert.deepEqual(colours("json", '{"a": "b", "c" : [1.5, true]}'), [[], ['"b"'], ["1.5"], ['"a"', '"c"', "true"]]);
+  assert.deepEqual(colours("yaml", "a.b-c: x#y # z\nurl: http://a"), [["# z"], [], [], ["a.b-c", "url"]]);
+  assert.deepEqual(colours("c++", "#include <a.h>\nint x = 0x1F; // c"), [["// c"], [], ["0x1F"], ["#include", "int"]]);
+  assert.deepEqual(["t-text", "t-gone"].map((c) => code("diff", "-a\n+b\n c").find(c).map((n) => n.textContent)), [["+b\n"], ["-a\n"]]);
+  assert.deepEqual(colours("constructor", "if 1 'a'"), [[], [], [], []]);
+  // What is copied is the code as it was, also where it is indented.
+  const all = markdown("- a\n  ```py\n  if x:\n      y\n  ```");
+  assert.equal(all.find("bar")[0].childNodes[0].textContent, "py");
+  let copied;
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async (text) => { copied = text; } } } });
+  const press = of("button", all)[0];
+  press.onclick({ currentTarget: press });
+  await until("it is copied", () => press.textContent === "Copied");
+  assert.equal(copied, "if x:\n    y");
 });
 
 /// The output of a run: `text` is what it has written.
@@ -372,11 +498,12 @@ test("fetched files say how they came, and only what the core gives can be taken
   const plain = answer;
   let collected = "partial";
   const text = "begin<b>x</b>";
+  const notes = "# Notes\n\n$E$ is <b>x</b>, see [x](https://a.example/)";
   let kind = { binary: true };
   answer = (path) => {
     if (path.endsWith("/files")) return { directory: "/s", machine: "lab", collected, later_runs: ["m2"], files: [row(odd, "checksum"), row("out/s", "size", { provisional: true }),
-      row("out/big", "remote_only", { withheld: "it is only on lab" }), row("out/bad", "failed", { withheld: "it did not come: no room" }), row("/x/m1.out", "checksum", { printed: true })] };
-    if (path.includes("/preview?")) return path.endsWith("out%2Fs") ? kind : { text, cut: true };
+      row("out/big", "remote_only", { withheld: "it is only on lab" }), row("out/bad", "failed", { withheld: "it did not come: no room" }), row("/x/m1.out", "checksum", { printed: true }), row("out/notes.md", "checksum")] };
+    if (path.includes("/preview?")) return path.endsWith("out%2Fs") ? kind : { text: path.endsWith(".md") ? notes : text, cut: true };
     return plain(path);
   };
   const page = new Node();
@@ -390,7 +517,7 @@ test("fetched files say how they came, and only what the core gives can be taken
   assert.match(at("out/big").textContent, /only on lab/);
   assert.match(at("out/bad").textContent, /it did not come: no room/);
   const links = (node) => [...(node.href && node.download ? [[node.href, node.download]] : []), ...node.childNodes.flatMap(links)];
-  assert.deepEqual(links(draw()).map(([href]) => href), ["out%2Fa%20b%26c%3D1.csv", "out%2Fs"].map((f) => `/api/v1/runs/r1/file?from=${f}`));
+  assert.deepEqual(links(draw()).map(([href]) => href), ["out%2Fa%20b%26c%3D1.csv", "out%2Fs", "out%2Fnotes.md"].map((f) => `/api/v1/runs/r1/file?from=${f}`));
   assert.equal(links(draw())[0][1], "a b&c=1.csv");
   assert.ok(!button(at("out/big"), "Preview") && at("/x/m1.out").textContent.startsWith("What it printed"));
 
@@ -399,6 +526,11 @@ test("fetched files say how they came, and only what the core gives can be taken
   assert.equal(asked.find((p) => p.includes("preview")), "/runs/r1/preview?from=out%2Fa%20b%26c%3D1.csv");
   // Text of another machine stays text.
   assert.ok(draw().find("lines").some((n) => n.textContent === text));
+  // Notes are drawn as a report is.
+  button(at("out/notes.md"), "Preview").onclick();
+  await until("the notes", () => draw().find("report").length);
+  assert.equal(draw().find("report")[0].textContent, "Notes$E$ is <b>x</b>, see [x](https://a.example/)");
+  assert.equal(draw().find("math").length, 1);
   button(at("/x/m1.out"), "Preview").onclick();
   await until("its end", () => draw().textContent.includes("Only its end:"));
   button(at("out/s"), "Preview").onclick();
