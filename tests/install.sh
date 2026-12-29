@@ -299,7 +299,7 @@ refute test -e "$home/.local/bin/oms"
 refute test -e "$home/.local/share/oms/pi"
 refute grep -q '/oms/pi' "$settings"
 [ -d "$home/.local/state/oms/runs" ]
-[ "$(cat "$home/.local/share/oms/data")" = v1 ]
+[ "$(cat "$home/.local/share/oms/data")" = other ]
 
 # A package listed twice, by us and by the user. Pi replaces the first entry of a name and
 # removes them all, so it is not asked: both stay, in either order, with filters or without.
