@@ -1964,9 +1964,11 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await r.command("handoff");
 	assert.deepEqual(told, [2, 2], "the brief is first, then the result");
 	assert.match(sent.join(), /Files not committed: a\.txt/, "Git is read at the switch, not when the tool queued it");
-	await new Promise((next) => setTimeout(next, 600));
-	await r.emit("turn_end", { message: { role: "assistant", stopReason: "stop" } });
-	await until("the result in the new session", () => r.messages.length === 3);
+	// It comes at the first end of a step after OMS has heard of it, and has waited for others that end with it.
+	await until("the result in the new session", async () => {
+		await r.emit("turn_end", { message: { role: "assistant", stopReason: "stop" } });
+		return r.messages.length === 3;
+	});
 	assert.equal(r.messages[2]?.message.details.runs[0].id, id);
 	// What was only suggested is not passed on as a request.
 	assert.match(sent.join(), /^Go on with this work\.[^\n]* Do what the user asked; a proposal needs their yes first\.\n\n/);
