@@ -433,8 +433,8 @@ fn foreign_requests_are_refused() {
     let fine = (404, "not_found".to_string());
     let host = (421, "wrong_host".to_string());
     let origin = (403, "wrong_origin".to_string());
-    assert_eq!(ask(&format!("Host: LocalHost:{port}\r\n")), fine);
     for wrong in [
+        format!("Host: localhost:{port}\r\n"),
         "Host: evil.example\r\n".to_string(),
         "Host: 127.0.0.1\r\n".into(),
         format!("Host: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n"),
@@ -1117,7 +1117,18 @@ fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
     eventually("the new one is there", || {
         names("/projects") == ["Second", "new"]
     });
-    assert!(began.elapsed() < Duration::from_secs(20));
+    // Nor does one that sent its first work to another machine.
+    let away = rig.home.join("away");
+    rig.git(&["clone", "-q", ".", away.to_str().unwrap()]);
+    let mut run = remote_job(&rig, "m4", 0);
+    run.cwd = away.display().to_string();
+    let job = run.remote.as_mut().unwrap();
+    (job.project, job.place) = ("away".into(), "away-0".into());
+    save(&store, &run);
+    eventually("the one with a job is there", || {
+        names("/projects").contains(&"away".to_string())
+    });
+    assert!(began.elapsed() < Duration::from_secs(30));
 }
 
 #[test]

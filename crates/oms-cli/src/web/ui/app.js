@@ -223,6 +223,7 @@ function watch() {
 }
 
 const SNAPSHOT = /^\/(overview|inbox|sessions$|projects(\?|$))/;
+let later = null;
 listenLive((name, e) => {
   if (name === "reset") {
     refreshShown();
@@ -233,6 +234,8 @@ listenLive((name, e) => {
     const about = [e.id, e.project_id].filter(Boolean).map(encodeURIComponent);
     refreshShown((path) => SNAPSHOT.test(path) || path === "/jobs" || path.startsWith("/machines/") || (!/\/(patch|benchmarks|checkout|changes)$/.test(path) && path.split(/[/?]/).some((p) => about.includes(p))));
     view?.event?.(name, e);
+    // Its project is new, and the server looks for it a few seconds later.
+    if (name === "run" && !e.project_id) later ??= setTimeout(() => { later = null; if (seen()) refreshShown((path) => SNAPSHOT.test(path)); }, 5000);
   } else {
     if (name === "sessions") refresh("/sessions");
     if (name !== "state") view?.event?.(name, e);

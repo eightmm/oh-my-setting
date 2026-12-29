@@ -39,14 +39,14 @@ const SOON: Duration = Duration::from_secs(3);
 struct Look {
     began: Instant,
     at: i64,
-    /// Where something runs that this look found no project for.
+    /// Where something ran before this look that it found no project for.
     outside: BTreeSet<String>,
 }
 
 /// The directories of sessions, and of runs since then, that are in no project of the list.
 fn outside(store: &Store, registry: &Registry, all: &[Session], since: i64) -> BTreeSet<String> {
     let runs = store.recent(since).into_iter();
-    let runs = runs.filter(|r| r.remote.is_none() && registry.of(r).is_none());
+    let runs = runs.filter(|r| registry.of(r).is_none());
     let of = |s: &&Session| registry.owner(Path::new(&s.directory), s.used_at).is_none();
     let sessions = all.iter().filter(of).map(|s| s.directory.clone());
     runs.map(|r| r.cwd).chain(sessions).collect()
@@ -216,8 +216,10 @@ fn read(
         since >= DISCOVER || (since >= SOON && new())
     });
     if due {
+        let before = outside(store, &registry, &sessions, at - 60);
         registry = registry::discover(store, &sessions, at)?;
-        let outside = outside(store, &registry, &sessions, at - 60);
+        // What began meanwhile may not have been seen.
+        let outside = &outside(store, &registry, &sessions, at - 60) & &before;
         *last = Some(Look { began, at, outside });
     }
     let rows = registry::board(store, &registry, "", sessions, at);

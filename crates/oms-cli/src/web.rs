@@ -179,14 +179,9 @@ impl Server {
     fn origin(&self, door: Door, host: &str) -> Option<String> {
         match door {
             Door::Local => {
-                let names = [
-                    format!("127.0.0.1:{}", self.port),
-                    format!("localhost:{}", self.port),
-                ];
-                names
-                    .iter()
-                    .any(|n| n == host)
-                    .then(|| format!("http://{host}"))
+                // Not `localhost`: a browser may ask [::1] for that, where another account can listen.
+                let ours = host == format!("127.0.0.1:{}", self.port);
+                ours.then(|| format!("http://{host}"))
             }
             Door::Tailnet => {
                 let name = self.tailscale.as_deref()?;
