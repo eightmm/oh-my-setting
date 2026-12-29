@@ -1463,7 +1463,7 @@ started. So a start that arrives late cannot run twice. The command has a proces
 output and exit code to files; `on` follows those files.
 
 `slurm.rs` reads the programs' own fields with a separator no name contains, and counts a line
-it cannot read as unknown. Jobs are known by machine and number. What a look finds is kept in
+it cannot read as unknown. A job that the queue does not list is not live, whatever state the accounting has for it. Jobs are known by machine and number. What a look finds is kept in
 the run's record, so every display shows the last known state and its age. All sessions share one
 look per machine (`cache.rs`). A fetch of results that finds no answer there counts as a failed look, so all of them
 keep to one pause. The manifest beside the results counts in `tries` how often the machine answered a fetch that
@@ -1471,7 +1471,7 @@ nobody asked for; its file time is when the last one was made. Its `provenance` 
 checkout, job, commit, dataset, command, intent, times and exit code, as the record may be pruned; nothing decides by it. With no Pi open `oms schedule tick` looks
 (`remote/recover.rs`, [Schedules](#schedules)), by the same `tend` as an open Pi: one look for all runs of a machine, then
 their results one after the other. In a tick it finds at most the number of an unclear submission, and releases, cancels
-and submits nothing. Where the state directory cannot be written, as on a full disk, a tick asks nobody, as it would ask again 30 seconds later. A look that got an answer without news of a run does not move `seen_at`. A fetched file is synced to disk before its rename, and
+and submits nothing. Where the state directory cannot be written, as on a full disk, a tick asks nobody, as it would ask again 30 seconds later. A look without an answer, or with one that has no news of a run, does not move `seen_at`; only the try of a start does. A fetched file is synced to disk before its rename, and
 its directory before the manifest says that it is here.
 
 ### Reservations

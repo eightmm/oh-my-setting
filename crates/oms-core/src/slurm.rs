@@ -495,7 +495,10 @@ pub fn beyond(limits: &Submit, id: &str, jobs: &[&Job]) -> Option<String> {
         ));
     }
     match held_gpus(jobs.iter().copied()) {
-        None => Some("this cluster does not say how many GPUs a job gets".into()),
+        None => Some(match jobs.iter().find(|j| j.gpus.is_none()) {
+            Some(j) => format!("this cluster does not say how many GPUs job {} gets", j.id),
+            None => "too many GPUs to count".into(),
+        }),
         Some(n) if n > limits.max_gpus => Some(format!(
             "that would be {n} GPUs, and max_gpus = {}",
             limits.max_gpus
@@ -937,13 +940,13 @@ mod tests {
         let no = |id: &str, jobs: &[&Job]| beyond(&limits, id, jobs).unwrap();
         assert!(no("18", &[wait, group]).contains("5 jobs at once"));
         assert!(no("24", &[group]).contains("partition main"));
-        assert!(no("9", &[silent]).contains("does not say how many GPUs"));
+        assert!(no("9", &[silent]).contains("does not say how many GPUs job 9 gets"));
         assert!(no("7", &[wait]).contains("does not show it"));
         assert_eq!(seconds("18446744073709551615-00:00:00"), None);
         assert_eq!(seconds("01:99:00"), None);
         let mut overflow = wait.clone();
         overflow.gpus = Some(u64::MAX);
-        assert!(no("18", &[wait, &overflow]).contains("GPUs"));
+        assert!(no("18", &[wait, &overflow]).contains("too many GPUs to count"));
     }
 
     /// As 21.08 and 24.11 gave them, for jobs that no limit of one part alone would stop.

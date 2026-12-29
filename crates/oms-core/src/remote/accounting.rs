@@ -460,6 +460,18 @@ pub(super) async fn vet(
                 .filter(|r| r.live() && r.machine == record.machine)
                 .filter_map(|r| r.slurm.as_ref()?.job.as_ref())
                 .collect();
+            // It has ended for sure only once enough looks agree: until then it is neither
+            // counted nor left out.
+            let mut gone = seen.jobs.iter().skip(seen.queued);
+            if let Some(old) =
+                gone.find(|j| j.id != job && j.phase() == Phase::Unknown && ours.contains(&&j.id))
+            {
+                return Err(Failure::invalid(format!(
+                    "{0} stays on hold: job {1} is {2}, and may count until {SURE} looks in a \
+                     row find it so; `oms attach {0}` looks again and releases this one",
+                    record.id, old.id, old.state
+                )));
+            }
             let jobs = seen
                 .jobs
                 .iter()
@@ -647,7 +659,13 @@ async fn ask(
                 row.failed_steps = job.failed_steps;
             }
         } else if !found.jobs[..found.queued].iter().any(|r| r.id == job.id) {
-            found.jobs.push(job);
+            // The controller was asked just before and has no such job, so nothing of it waits
+            // or runs, whatever is left of it here, as after the loss of a node.
+            let state = match job.live() {
+                true => format!("{} only in the accounting", job.state),
+                false => job.state.clone(),
+            };
+            found.jobs.push(Job { state, ..job });
         }
     }
     Ok(found)

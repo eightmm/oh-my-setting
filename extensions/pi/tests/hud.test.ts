@@ -641,6 +641,8 @@ test("work on another computer shows its last known state, and never a guess", (
 		[job("COMPLETED", { phase: "succeeded", progress: { state: "ended", code: 0 } }), machine(), "✓ lab job 101 completed 2 GPU 9m"],
 		// Cancelled for a limit: it still says "on hold", and never began.
 		[{ ...job("", { phase: "failed", progress: { state: "never" } }), slurm: { job: "101", held: true, state: "", rows: [] } }, machine(), "✗ lab job 101 never started 9m"],
+		// Slurm never gave it a number.
+		[{ ...job("", { phase: "failed", progress: { state: "never" } }), slurm: { job: null, held: false, state: "", rows: [] } }, machine(), "✗ lab job.sh never started 9m"],
 		// Out of reach is no failure.
 		[job("RUNNING"), machine({ state: "offline" }), "! lab job 101 running 2 GPU offline, seen 1m ago"],
 		[job("RUNNING", { saved_only: true }), machine(), "! lab job 101 running 2 GPU saved only, seen 1m ago"],

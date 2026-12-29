@@ -355,7 +355,8 @@ pub(super) fn prune(store: &Store) {
         let old = crate::store::age(&file).is_some_and(|age| age > day);
         let marks =
             name.ends_with(".gone") && crate::store::age(&file).is_some_and(|a| a > day * 7);
-        if marks || (old && (name.contains(".index") || name.ends_with(".tar"))) {
+        let part = [".index", ".tmp-"].iter().any(|p| name.contains(p)) || name.ends_with(".tar");
+        if marks || (old && part) {
             let _ = std::fs::remove_file(file.path());
         }
     }

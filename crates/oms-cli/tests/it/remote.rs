@@ -310,6 +310,20 @@ fn a_broken_connection_is_taken_up_again_and_nothing_runs_twice() {
     assert_eq!(rig.read("far/times"), "");
     let next = rig.cli(&["on", "lab", "--", "cat a.txt"]);
     assert_eq!(out(&next), "other", "{next:?}");
+    // It goes away after the code came: the start was refused then, not when it began.
+    rig.put("repo/a.txt", "third");
+    let push = "PATH=${PATH#*:}\ngit-receive-pack \"$@\"\nsleep 2";
+    let gone = format!("#!/bin/sh\n{push}\necho '{AWAY}' >~/../far.fail\n");
+    rig.program("far/bin/git-receive-pack", &gone);
+    let refused = rig.cli(&["on", "lab", "--", "echo x >> ~/times"]);
+    assert!(err(&refused).contains("timed out"), "{refused:?}");
+    let all = fs::read_dir(rig.home.join(".local/state/oms/runs")).unwrap();
+    let mut all = all.map(|d| run(&rig, d.unwrap().file_name().to_str().unwrap()));
+    let refused = all.find(|r| r["error"]["message"] == AWAY).unwrap();
+    let at = |name: &str| refused[name].as_i64().unwrap();
+    assert!(at("finished_at") >= at("started_at") + 2, "{refused}");
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
+    fs::remove_file(rig.home.join("far/bin/git-receive-pack")).unwrap();
     rig.git(&["checkout", "-q", "a.txt"]);
     let script =
         "echo x >> ~/times; for i in $(seq 1 400); do echo line $i; done; sleep 1; echo last";
@@ -2128,6 +2142,14 @@ fn whoever_follows_a_run_is_noted_before_the_run_is() {
     file.set_modified(old).unwrap();
     rig.cli(&["schedule"]);
     assert!(marks().is_empty());
+    // What a write left that was cut goes with a later start, one under way does not.
+    let left = ["old", "new"].map(|name| state.join(format!("remote/{name}.tmp-1-0")));
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(90_000);
+    for (file, at) in left.iter().zip([old, std::time::SystemTime::now()]) {
+        fs::File::create(file).unwrap().set_modified(at).unwrap();
+    }
+    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    assert_eq!(left.map(|file| file.exists()), [false, true]);
 }
 
 #[test]
@@ -3060,13 +3082,39 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         .unwrap();
     let file = format!(".local/state/oms/runs/{id}/run.json");
     let kept = || serde_json::from_str::<Value>(&rig.read(&file)).unwrap();
-    let submissions = || rig.read("far/slurm/calls").matches("sbatch").count();
-    let before = submissions();
-    set(&rig, "103", 1, "UNRECOGNIZED");
+    let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
+    // Its node is lost: the queue has forgotten it, and the accounting says for ever that it
+    // runs. A job submitted meanwhile is neither let go for that nor cancelled.
+    set(&rig, "103", 1, "RUNNING");
     rig.put("far/slurm/103.gone", "");
+    rig.put("far/slurm/103.bare", "");
+    let next = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "d.sh"]);
+    let said = err(&next);
+    assert!(
+        !next.status.success()
+            && said.contains("stays on hold: job 103 is RUNNING only in the accounting, and may"),
+        "{said}"
+    );
+    assert_eq!((calls("release 104"), calls("scancel 104")), (0, 0));
     let lost = rig.cli(&["attach", id, "--every", "1"]);
     assert!(!lost.status.success(), "{lost:?}");
     assert_eq!(kept()["remote"]["progress"]["state"], "lost");
+    let why = kept()["remote"]["why"].take();
+    let why = why.as_str().unwrap();
+    assert!(why.starts_with("RUNNING only in the accounting"), "{why}");
+    let more = rig.cli(&["attach", id]);
+    assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{more:?}");
+    assert!(!err(&more).contains("ran this job again"), "{more:?}");
+    // It counts no more, so there is room.
+    let next = said.split("`oms attach ").nth(1).unwrap();
+    let mut wait = rig.command();
+    let wait = wait.args(["attach", next.split('`').next().unwrap(), "--every", "1"]);
+    let mut wait = wait.spawn().unwrap();
+    eventually("it is released", || calls("release 104") == 1);
+    set(&rig, "104", 1, "COMPLETED");
+    assert!(wait.wait().unwrap().success());
+    let submissions = || calls("sbatch");
+    let before = submissions();
     let job = rig.read("far/slurm/103");
     let submitted = job.lines().nth(7).unwrap();
     set(&rig, "103", 1, "FAILED");
@@ -4072,12 +4120,15 @@ fn a_tick_finds_the_number_of_a_job_and_never_lets_it_go() {
     fs::create_dir(rig.home.join(".local/state/oms/cache")).unwrap();
     ended_ago(&rig, lost, 200);
     rig.put("far.fail", AWAY);
+    let seen = || run(&rig, lost)["remote"]["seen_at"].take();
+    let before = seen();
     assert_eq!((tick(&rig), looks().1["failures"].take()), (1, json!(1)));
-    later(100);
+    // Nobody has seen it by that: only the pause of its machine holds the next look.
+    assert_eq!(seen(), before);
+    later(30);
     assert_eq!((tick(&rig), looks().1["failures"].take()), (0, json!(1)));
-    ended_ago(&rig, lost, 200);
+    later(60);
     assert_eq!((tick(&rig), looks().1["failures"].take()), (1, json!(2)));
-    ended_ago(&rig, lost, 200);
     assert_eq!(tick(&rig), 0);
     assert!(followed(&rig, lost).unwrap().0.unwrap() > 72);
     // It answers: its number is known, and that is all.
@@ -6042,6 +6093,14 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     let stop = rig.cli(&["attach", &oms, "--stop"]);
     assert!(err(&stop).contains("it is another job"), "{stop:?}");
     oms_job(&[(6, &dir)]);
+    // A look that finds it ends the row of those that did not: three would settle it as lost.
+    let mut wait = rig.command();
+    let mut wait = wait.args(["attach", &oms, "--every", "1"]).spawn().unwrap();
+    eventually("it is found again", || {
+        run(&rig, &oms)["remote"]["slurm"]["unsure"] == 0
+    });
+    wait.kill().unwrap();
+    wait.wait().unwrap();
     // A stored job number is not permission to cancel when the queue has
     // forgotten it and accounting is unavailable.
     rig.put("far/slurm/101.gone", "");
@@ -8043,6 +8102,16 @@ fn remote_request_keys_survive_restart_and_reject_changes_or_missing_evidence() 
     let second = again("retry_key.02", command);
     assert_ne!(run_id, id(&second));
     assert_eq!(rig.read("far/starts"), "one\none\n");
+    // One that never began is told as that, not as one that is gone.
+    rig.put("far.fail", AWAY);
+    assert!(!again("retry_key.03", command).status.success());
+    let never = again("retry_key.03", command);
+    let text = err(&never);
+    assert!(
+        !never.status.success() && text.contains(" on lab never started: ssh: connect"),
+        "{text}"
+    );
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
 
     // An identical command without a key is new work every time. Use the
     // full random suffix, not a short counter that repeats under concurrency.
@@ -8109,10 +8178,24 @@ fn remote_request_keys_reconcile_a_lost_submission_once_and_still_check_the_hold
     let denied = rig.cli(&over);
     assert!(!denied.status.success(), "{denied:?}");
     assert!(err(&denied).contains("max_hours"), "{denied:?}");
-    assert!(!rig.cli(&over).status.success());
+    let never = |words: &[&str], why: &str| {
+        let replay = rig.cli(words);
+        assert!(
+            !replay.status.success()
+                && out(&replay).contains(" on lab never started: ")
+                && out(&replay).contains(why),
+            "{replay:?}"
+        );
+    };
+    never(&over, "job 102 was cancelled before it started: ");
     assert_eq!(calls().matches("sbatch").count(), 2);
     assert_eq!(calls().matches("scancel 102").count(), 1);
     assert!(!calls().contains("release 102"));
+    // Nor is there a number to tell of what Slurm refused.
+    let mut wrong = words;
+    (wrong[4], wrong[6]) = ("test03", "--broken");
+    assert!(!rig.cli(&wrong).status.success());
+    never(&wrong, "sbatch: error: no such partition");
 }
 
 #[test]

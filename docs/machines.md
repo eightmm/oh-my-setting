@@ -537,7 +537,10 @@ OMS looks at its jobs with one connection and one `squeue` per cluster, at most 
 while any of them lives, once for all sessions, and not at all otherwise. A submission that got no answer
 takes a connection of its own to settle. A job `squeue`
 has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
-failed, and while the accounting is out of reach it stays open. Of a failed job `attach` shows the end of its
+failed, and while the accounting is out of reach it stays open. One that only the accounting still
+shows as waiting or running, as after the loss of its node, does neither: after three such looks in a row
+it ends as `lost`, and a result that comes later still counts. Until then a new job stays on hold beside
+it, and `attach` looks again and releases that one. Of a failed job `attach` shows the end of its
 log and of its error file, when `--error` gave it one. For an array, OMS
 remembers observed task indices across restarts, even when the display retains only
 20 rows. A new or duplicate task cannot stand in for a missing one. Even a failed

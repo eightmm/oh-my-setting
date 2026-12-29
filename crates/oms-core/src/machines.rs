@@ -1270,16 +1270,18 @@ fn work_line(
             format!("never started{}", why.unwrap_or_default())
         }
         (progress, Some(s)) => {
-            let job = s.job.as_deref().unwrap_or("?");
+            let job = s.job.as_ref().map(|job| format!("job {job}, "));
+            let job = job.unwrap_or_default();
             let said = match s.held {
                 true => "on hold, not checked",
+                false if s.state.is_empty() => "sent, not known whether it started",
                 false => &s.state,
             };
             let lost = match progress {
                 Progress::Lost => ", ended, result unknown",
                 _ => "",
             };
-            format!("job {job}, {said}{lost}")
+            format!("{job}{said}{lost}")
         }
         (Progress::Running, None) => "running".into(),
         (Progress::Ended(_), None) => "ended".into(),
@@ -1612,6 +1614,13 @@ mod tests {
         assert!(
             lost.contains("job 101, gone, ended, result unknown; seen now; commit"),
             "{lost}"
+        );
+        let mut unheard = record("unknown", "");
+        unheard.slurm.as_mut().unwrap().job = None;
+        let unheard = words(&unheard, &lab);
+        assert!(
+            unheard.starts_with("m1 on lab: sent, not known whether it started; seen now"),
+            "{unheard}"
         );
 
         let many: Vec<_> = (0..14).map(|_| view(|_| {})).collect();

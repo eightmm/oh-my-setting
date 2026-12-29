@@ -7,7 +7,7 @@ use oms_core::{
     remote::{self, Asked, Event, Progress, Record, facts},
     scrub,
     store::Store,
-    types::{Failure, Result},
+    types::{Failure, FailureKind, Result},
     workspace,
 };
 use std::{collections::BTreeSet, io::Write, path::Path, process::ExitCode};
@@ -148,6 +148,8 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
         }
     };
     let Record { id, machine, .. } = &record;
+    let why = record.why.as_ref().map(|why| format!(": {why}"));
+    let never = format!("{id} on {machine} never started{}", why.unwrap_or_default());
     if let Some(slurm) = &record.slurm {
         if json_submit {
             // A replay may already be terminal. The receipt has the same shape either way.
@@ -158,6 +160,8 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                     "commit": record.commit, "tree": record.tree,
                 })
             );
+        } else if record.progress == Progress::Never {
+            say!("[{never}]");
         } else {
             let job = slurm.job.as_deref().unwrap_or("?");
             say!("[{id}: job {job} on {machine}: {}]", slurm.state);
@@ -174,6 +178,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             eprintln!("[{id} on {machine} ended after {after}s with exit code {code}]");
             Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
         }
+        Progress::Never => Err(Failure::new(FailureKind::CommandFailed, never)),
         _ => Err(Failure::invalid(format!(
             "{id} on {machine} is gone and left no exit code; that machine may have started anew"
         ))),

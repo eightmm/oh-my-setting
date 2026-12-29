@@ -1476,6 +1476,7 @@ async fn follow(
         }
         let (mut last, mut met, mut span, mut checked) = (None, None, None, false);
         let events = Mutex::new(&mut *on);
+        let began = start;
         let contact = link
             .contact(
                 &vars,
@@ -1525,12 +1526,15 @@ async fn follow(
             known = true;
             (start, quiet, tries, pause) = (false, None, 0, Duration::from_secs(2));
         }
-        record.seen_at = crate::now();
+        let answered = matches!(contact, Contact::Said);
+        // No answer is no news. Of a start it is when it was tried: the end of one refused.
+        if answered || began || at != from.to_string() {
+            record.seen_at = crate::now();
+        }
         if let Some(span) = span {
             record.ran(span);
         }
         let no = |why: String| Err(Failure::new(FailureKind::CommandFailed, why));
-        let answered = matches!(contact, Contact::Said);
         let why = match (contact, last) {
             (Contact::Said, Some(Word::Need(repo))) => {
                 let code = first.and_then(|f| f.code).filter(|_| start && !sent);
