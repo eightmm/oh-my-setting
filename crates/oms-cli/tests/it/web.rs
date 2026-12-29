@@ -1041,6 +1041,8 @@ fn a_run_is_shown_with_its_project_events_output_and_a_patch_without_keys() {
         (&inbox["total"], &inbox["items"][0]["run"]),
         (&json!(1), &json!(id))
     );
+    assert_eq!(inbox["items"][0]["task"], "FAKE=edit");
+    assert_eq!(all["live"], json!([]), "nothing is at work");
     let usage = web.read("/usage?days=1&by=action");
     assert_eq!(usage["summary"]["groups"][0]["key"], "delegate");
 
@@ -1246,6 +1248,7 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
         (&jobs["jobs"][0]["live"], &jobs["jobs"][0]["machine"]),
         (&json!(true), &json!("lab"))
     );
+    assert!(jobs["jobs"][0]["task"].is_string(), "{jobs}");
     for path in [
         "/overview",
         "/inbox",
@@ -1472,7 +1475,13 @@ fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
     assert_eq!(name, "run");
     let said = json!({"id": "r2", "project_id": project, "status": "running", "seq": 7});
     assert_eq!(data, said);
-    assert_eq!(web.read("/overview")["counts"]["running"], 1);
+    let all = web.read("/overview");
+    assert_eq!(all["counts"]["running"], 1);
+    let live = &all["live"][0];
+    assert_eq!(
+        (&live["id"], &live["project_id"], &live["task"]),
+        (&json!("r2"), &json!(project), &json!(new.task))
+    );
     // What is shown after an event is not older than the event, however new it is.
     new.status = RunStatus::Succeeded;
     new.finished_at = Some(oms_core::now());

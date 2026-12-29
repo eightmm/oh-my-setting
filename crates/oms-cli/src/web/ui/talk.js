@@ -4,10 +4,12 @@ import { act, get, use } from "./api.js";
 import { button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
-import { choice, mark, note, project, reads, state, tell, title, to } from "./parts.js";
+import { choice, mark, note, project, reads, state, tell, tile, title, to } from "./parts.js";
 import { Box } from "./box.js";
 
 const PAGE = 50;
+/// Pages that are asked for by themselves until one has something that was said.
+const FAR = 4;
 /// Entries held at once: those at the other end go, and are asked for again.
 const HELD = 500;
 /// Without a stream, or while Pi does not answer, it is looked at this often.
@@ -26,18 +28,20 @@ const code = (text, label) => h("pre", { tabindex: "0", role: "region", "aria-la
 /// One call of a tool, to which its result comes later.
 class Call {
   constructor({ id, name, args }) {
-    this.id = id;
+    Object.assign(this, { id, name, line: first(args).replace(/^(command|path): /, ""), now: false, failed: false });
     this.at = h("span.at", null, mark("dash", "no result"));
     this.out = h("div");
-    this.el = h("details.call", null, h("summary", null, this.at, " ", h("b", null, name), " ", h("span.args", null, first(args))),
+    this.el = h("details.call", null, h("summary", null, this.at, " ", h("b", null, name), " ", h("span.args", null, this.line)),
       args && code(args, `What ${name} was called with`), this.out);
   }
   works(now) {
-    if (this.now === now) return;
+    if (this.now === now) return false;
     this.now = now;
     this.at.replaceChildren(now ? mark("half", "running") : mark("dash", "no result"));
+    return true;
   }
   fill(e) {
+    Object.assign(this, { now: false, failed: Boolean(e.failed) });
     this.at.replaceChildren(mark(...(e.failed ? ["cross", "failed"] : ["disc", "done"])));
     this.out.replaceChildren(...result(e));
   }
@@ -45,26 +49,79 @@ class Call {
 const result = (e) => [e.text ? code(e.text, `What ${e.tool} answered`) : h("p.quiet", null, "It answered nothing."), ...more(e).filter(Boolean)];
 const folded = (e, what, ...body) => h("details.call", null, h("summary", null, what), body);
 
-const WHO = { user: "You", assistant: "Pi" };
+/// What some steps did, in words: `Ran 3 commands, read 2 files`.
+function tally(steps) {
+  const [ran, read, wrote] = [[], new Set(), new Set()];
+  let [other, told] = [0, 0];
+  for (const { e, calls } of steps) {
+    for (const c of calls) {
+      if (c.name === "bash") ran.push(c);
+      else if (c.name === "read") read.add(c.line);
+      else if (["edit", "write"].includes(c.name)) wrote.add(c.line);
+      else other++;
+    }
+    if (e.kind === "command") ran.push(e);
+    else if (e.kind === "tool") other++;
+    else if (!calls.length) told++;
+  }
+  const all = [ran.length && `ran ${some(ran.length, "command")}`, read.size && `read ${some(read.size, "file")}`, wrote.size && `edited ${some(wrote.size, "file")}`,
+    other && some(other, "other call")].filter(Boolean).join(", ") || some(told, "notice");
+  return all.charAt(0).toUpperCase() + all.slice(1);
+}
+
+/// The one line of the steps between two things that were said. They stay in the list and are hidden
+/// until it is opened, so that nothing in them is made twice.
+class Steps {
+  constructor() {
+    this.open = false;
+    this.did = h("span.did");
+    this.args = h("span.args");
+    this.at = h("span.at");
+    this.button = h("button", { type: "button", onclick: () => { this.open = !this.open; this.show(); } }, this.did, this.args, this.at);
+    this.el = h("li.steps", null, this.button);
+  }
+  take(steps) {
+    this.steps = steps;
+    const calls = steps.flatMap((s) => s.calls);
+    const works = calls.findLast((c) => c.now);
+    const failed = calls.filter((c) => c.failed).length + steps.filter((s) => s.e.kind === "tool" && s.e.failed).length;
+    const only = steps.length === 1 && calls.length === 1 && calls[0];
+    this.did.textContent = only ? only.name : tally(steps);
+    this.args.textContent = works || only ? (works || only).line : steps.length === 1 && !calls.length ? first(steps[0].e.text) : "";
+    this.at.replaceChildren(...(works ? [mark("half", "running")] : failed ? [mark("cross", calls.length > 1 ? `${count(failed)} failed` : "failed")] : []));
+    this.show();
+  }
+  show() {
+    this.button.setAttribute("aria-expanded", String(this.open));
+    for (const s of this.steps) s.el.hidden = !this.open;
+    // One step needs no second click.
+    if (this.open && this.steps.length === 1) for (const d of this.steps[0].el.querySelectorAll("details")) d.open = true;
+  }
+}
 
 /// The entries of a conversation, oldest first. Each is made once: what the reader opened stays open.
 class Entries {
   constructor() {
+    this.heads = new Set(); // the lines of steps
     this.el = h("ol.entries");
     this.clear();
   }
   clear() {
-    this.items = new Map(); // by id: {e, el, calls, said}; `el` is null for a result that stands with its call
+    // By id: {e, parts, calls, said}. A result that stands with its call has no part.
+    this.items = new Map();
+    this.changed = true;
     this.calls = new Map(); // that have no result yet
     this.sent = new Set(); // ids of the messages from the web
     this.el.replaceChildren();
   }
   get size() { return this.items.size; }
   get first() { return this.items.keys().next().value; }
+  /// Whether anything in it was said, by either.
+  get words() { return [...this.items.values()].some((i) => i.parts.some((p) => !p.step)); }
   get last() { return [...this.items.keys()].at(-1); }
 
   make(e, calls) {
-    const item = { e, el: null, calls: [], said: null };
+    const item = { e, parts: [], calls: [], said: null };
     if (e.kind === "tool") {
       const call = calls.get(e.call);
       if (call) {
@@ -77,18 +134,25 @@ class Entries {
     for (const c of item.calls) calls.set(c.id, c);
     item.said = h("p.quiet");
     if (e.web) this.sent.add(e.web);
-    const body = {
-      user: () => [e.text && h("p.words", null, e.text), more(e), item.said],
-      assistant: () => [e.text && markdown(e.text, true), more(e), item.calls.map((c) => c.el),
-        e.error && h("p.note", { class: e.error === "stopped" ? "warn" : "bad" }, e.error === "stopped" ? "Stopped." : e.error)],
-      tool: () => folded(e, [mark(...(e.failed ? ["cross", "failed"] : ["disc", "done"])), " ", h("b", null, e.tool)], result(e)),
-      command: () => folded(e, ["In the terminal: ", h("code", null, first(e.text))], code(e.text, "Command and output"), more(e)),
-      summary: () => folded(e, "Summary of what was said before", markdown(e.text), more(e)),
-    }[e.kind];
-    item.el = h("li", { class: e.kind, "data-key": e.id },
-      WHO[e.kind] && h("p.who", null, h("b", null, WHO[e.kind]), " ", clock(e.at)),
-      // Notes, and kinds that this page does not know yet.
-      body ? body() : [h("p.quiet", null, e.text), more(e)]);
+    const part = (step, ...body) => item.parts.push({ e, step, calls: step ? item.calls : [], head: null,
+      el: h("li", { class: step ? `${e.kind} step` : e.kind, "data-key": [e.id, item.parts.length || null].filter(Boolean).join(" ") }, body) });
+    const who = (name) => h("p.who", null, h("b", null, name), " ", clock(e.at));
+    const long = e.text.trim().includes("\n") || e.text.length > 160;
+    const kinds = {
+      user: () => part(false, who("You"), e.text && h("p.words", null, e.text), more(e), item.said),
+      assistant: () => {
+        if (e.text || e.images) part(false, who("Pi"), e.text && markdown(e.text, true), more(e));
+        if (item.calls.length) part(true, item.calls.map((c) => c.el));
+        if (e.error) part(false, h("p.note", { class: e.error === "stopped" ? "warn" : "bad" }, e.error === "stopped" ? "Stopped." : e.error));
+      },
+      tool: () => part(true, folded(e, [h("b", null, e.tool), h("span.at", null, mark(...(e.failed ? ["cross", "failed"] : ["disc", "done"])))], result(e))),
+      command: () => part(true, folded(e, ["In the terminal: ", h("code", null, first(e.text))], code(e.text, "Command and output"), more(e))),
+      summary: () => part(false, folded(e, "Summary of what was said before", markdown(e.text), more(e))),
+      // What an extension tells the model can be long.
+      note: () => part(true, long ? folded(e, first(e.text), markdown(e.text), more(e)) : [h("p.quiet", null, e.text), more(e)]),
+    };
+    // A kind that this page does not know yet is shown like a note.
+    (kinds[e.kind] ?? kinds.note)();
     return item;
   }
 
@@ -99,11 +163,11 @@ class Entries {
     for (const e of entries) {
       const item = had.get(e.id);
       // A result whose call is not on this page stands by itself.
-      if (!item || (!item.el && !this.calls.has(e.call))) continue;
+      if (!item || (!item.parts.length && !this.calls.has(e.call))) continue;
       this.items.set(e.id, item);
       for (const c of item.calls) this.calls.set(c.id, c);
       if (e.web) this.sent.add(e.web);
-      if (!item.el) this.calls.delete(e.call);
+      if (!item.parts.length) this.calls.delete(e.call);
     }
     const kept = this.items;
     this.items = new Map();
@@ -111,7 +175,8 @@ class Entries {
   }
   put(item) {
     this.items.set(item.e.id, item);
-    if (item.el) this.el.append(item.el);
+    this.el.append(...item.parts.map((p) => p.el));
+    this.changed = true;
   }
   add(entries) {
     const fresh = entries.filter((e) => !this.items.has(e.id));
@@ -124,15 +189,17 @@ class Entries {
     // Results whose call was on the page before.
     for (const item of this.items.values()) {
       if (item.e.kind !== "tool") break;
-      const call = item.el && calls.get(item.e.call);
+      const [own] = item.parts;
+      const call = own && calls.get(item.e.call);
       if (!call) continue;
       call.fill(item.e);
-      call.el.open = item.el.querySelector("details").open;
-      item.el.remove();
-      item.el = null;
+      call.el.open = own.el.querySelector("details").open;
+      own.el.remove();
+      item.parts = [];
     }
     this.items = new Map([...items.map((i) => [i.e.id, i]), ...this.items]);
-    this.el.prepend(...items.map((i) => i.el).filter(Boolean));
+    this.el.prepend(...items.flatMap((i) => i.parts.map((p) => p.el)));
+    this.changed = true;
   }
   /// Takes entries away at the start or at the end until HELD are left.
   trim(start) {
@@ -140,14 +207,40 @@ class Entries {
     let n = all.length - HELD;
     if (n <= 0) return false;
     // Not a call without its results, which would be held and not seen.
-    while (start && n < all.length && !all[n].el) n++;
+    while (start && n < all.length && !all[n].parts.length) n++;
     for (const item of start ? all.slice(0, n) : all.slice(-n)) {
       this.items.delete(item.e.id);
       this.sent.delete(item.e.web);
-      item.el?.remove();
+      for (const p of item.parts) p.el.remove();
       for (const c of item.calls) this.calls.delete(c.id);
     }
+    this.changed = true;
     return true;
+  }
+  /// Which calls run now, by their ids. Steps that follow each other then get their one line.
+  works(ids) {
+    for (const c of this.calls.values()) if (c.works(ids.has(c.id))) this.changed = true;
+    if (!this.changed) return;
+    this.changed = false;
+    const heads = new Set();
+    let steps = [];
+    const end = () => {
+      if (!steps.length) return;
+      // The line that is there already stays, also when earlier steps come before it.
+      const head = steps.findLast((s) => s.head && !heads.has(s.head))?.head ?? new Steps();
+      heads.add(head);
+      for (const s of steps) s.head = head;
+      if (head.el.nextSibling !== steps[0].el) this.el.insertBefore(head.el, steps[0].el);
+      head.take(steps);
+      steps = [];
+    };
+    for (const p of [...this.items.values()].flatMap((i) => i.parts)) {
+      if (p.step) steps.push(p);
+      else end();
+    }
+    end();
+    for (const head of this.heads) if (!heads.has(head)) head.el.remove();
+    this.heads = heads;
   }
   /// What became of the last message from the web, at its entry.
   tell(sent, working) {
@@ -217,6 +310,7 @@ export function talk(id, draw) {
   let busy = false;
   let again = false;
   let paging = false;
+  let back = 0; // pages asked for because none before had a word
   let paged = null; // why an earlier page did not come
   let closed = false;
   let when = "now";
@@ -299,8 +393,7 @@ export function talk(id, draw) {
   }
 
   function current() {
-    const busy = new Set(last.tools.map((t) => t.id));
-    for (const c of list.calls.values()) c.works(busy.has(c.id));
+    list.works(new Set(last.tools.map((t) => t.id)));
     list.tell(last.sent, row.state === "working");
     const others = last.tools.filter((t) => !list.calls.has(t.id));
     morph(now, h("div.now", null,
@@ -364,9 +457,9 @@ export function talk(id, draw) {
   function head() {
     const p = project(row.project_id);
     return h("p.about", { "data-key": "head" },
-      row.project_id ? h("a", { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h("code", null, row.directory),
-      h("span", null, "model ", known(row.model)),
-      row.terminal ? h("span", null, "in the terminal: ", h("code", null, `oms --session ${row.terminal}`)) : h("span", null, "in a terminal that OMS did not open"));
+      row.project_id ? h("a", { href: to.project(row.project_id) }, row.name ? p?.name ?? row.project_id : "Project") : h("code", null, row.directory),
+      h("span", { title: known(row.model) }, known(row.model).split("/").at(-1)),
+      row.terminal ? h("code", null, `oms --session ${row.terminal}`) : h("span", null, "in a terminal that OMS did not open"));
   }
 
   const timer = setInterval(() => {
@@ -384,15 +477,17 @@ export function talk(id, draw) {
       const came = coming;
       coming = [];
       came.forEach(take);
+      // Work without a word says little of what it is for.
+      if (came.length && earlier && !paging && !list.words && back < FAR) { back++; setTimeout(page); }
       if (last) current();
       const failed = error && h("div.failed", null, gone() ? note("warn", "This conversation is not open in any Pi now.", elsewhere())
         : silent() ? note("warn", "No answer now: ", error.message, ". It is asked again every few seconds.")
         : (error.kind !== "network" || !row) && note("bad", row ? "Could not refresh: " : "Could not load this: ", error.message, "."),
       !gone() && !silent() && (error.kind !== "network" || !row) && button("Try again", () => look()));
-      const name = title(row?.name || "Conversation without a name");
+      const name = title(row?.name || project(row?.project_id)?.name || "Conversation", tile(row?.project_id, project(row?.project_id)?.name));
       // The parts below stay the same ones whatever comes and goes, or the box would lose the focus.
       return h("div.talk", { "data-key": `talk ${id}` },
-        h("div", { "data-key": "top" }, name, row && head()),
+        h("div.top", { "data-key": "top" }, name, row && head()),
         h("div", { "data-key": "early" }, row && (earlier
           ? button(paging ? "Loading\u2026" : "Show earlier", page, paging) : list.size > 0 && h("p.quiet", null, "This is where it begins.")),
           paged && note("bad", "Could not load what was before: ", paged.message, ".")),

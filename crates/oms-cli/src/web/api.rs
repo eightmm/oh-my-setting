@@ -347,7 +347,13 @@ async fn read(
         ["inbox"] => {
             query.only(&[])?;
             let now = server.board.get().await?;
-            Ok(json!({"items": now.inbox, "total": now.inbox_total, "snapshot_at": now.at}))
+            let item = |w| {
+                let mut item = json!(w);
+                item["task"] = json!(item["run"].as_str().and_then(|id| now.tasks.get(id)));
+                item
+            };
+            let items: Vec<_> = now.inbox.iter().map(item).collect();
+            Ok(json!({"items": items, "total": now.inbox_total, "snapshot_at": now.at}))
         }
         _ => Err(Refusal::missing("there is nothing here")),
     }
@@ -482,6 +488,7 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
         "counts": counts,
         "inbox_total": now.inbox_total,
         "projects": rows,
+        "live": now.live,
         "snapshot_at": now.at,
     }))
 }
@@ -595,6 +602,8 @@ fn jobs(server: &Server, now: Option<&Snapshot>, on: Option<&str>) -> Value {
             "project_id": now.zip(run).and_then(|(n, run)| n.of(&run)),
             "phase": row.phase,
             "line": scrub::redact(&row.line),
+            "task": scrub::redact(&record.command),
+            "job": record.slurm.as_ref().map(|s| &s.job),
             "started_at": record.started_at,
             "seen_at": record.seen_at,
             "live": record.live(),

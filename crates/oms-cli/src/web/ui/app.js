@@ -1,10 +1,10 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
-import { apart, clean, h, morph, span } from "./dom.js";
+import { apart, clean, h, morph, span, icon } from "./dom.js";
 import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
 import { change } from "./project.js";
-import { mark, note, title, to } from "./parts.js";
+import { mark, note, title, to, tile } from "./parts.js";
 import * as box from "./box.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
@@ -126,6 +126,7 @@ function leave() {
 
 const door = () => h("main.door", { id: "main" },
   h("h1", { tabindex: "-1" }, "OMS"),
+  h("p.quiet", null, "Your projects, agents and machines."),
   session === "asking" ? h("p.note.quiet", { role: "status" }, "Logging in\u2026") : [
     h("form", { onsubmit: (e) => { e.preventDefault(); login(e.target.elements.code.value); } },
       h("label", { for: "code" }, "Login code"),
@@ -158,17 +159,18 @@ function frame() {
       h("div.head", null, h("a.brand", { href: "#/" }, "OMS"),
         h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, "asked for once a minute"))),
       h("nav.links", { "aria-label": "Main" }, LINKS.map(([href, text]) =>
-        h("a", { href, "aria-current": href === on || href === `${on}s` ? "page" : null }, h("span", null, text),
+        h("a", { href, "aria-current": href === on || href === `${on}s` ? "page" : null }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
           text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null))),
       h("nav.projs", { "aria-label": "Projects" }, over?.projects.map((p) =>
         h("a", { href: to.project(p.id), title: p.root, "data-key": p.id, "aria-current": ["project", "change"].includes(here[0]) && here[1] === p.id ? "page" : null },
-          h("span", null, p.name ?? "unknown", [apart(p, over.projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))), p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting)
+          tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, over.projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))), p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting)
             : p.now?.counts.running ? h("i.shape.half.live", { role: "img", "aria-label": "running" }) : null))),
-      h("div.tail", null,
-        h("label", null, h("span", null, "Theme "), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
-          ["system", "light", "dark"].map((t) => h("option", { value: t, selected: t === theme() }, t)))),
-        h("button", { type: "button", onclick: logout }, "Log out"),
-        h("button.help", { type: "button", onclick: help, "aria-label": "Keys" }, "?"))),
+      h("details.menu", null, h("summary", { "aria-label": "Settings" }, icon("more"), h("span", null, "Settings")),
+        h("div.tail", null,
+          h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
+            [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, word)))),
+          h("button.help", { type: "button", onclick: help }, "Keys"),
+          h("button", { type: "button", onclick: logout }, "Log out")))),
     // Its place stays, or what follows would be drawn anew and a field in it lose the focus.
     h("main", { id: "main" }, h("div", { "data-key": "lost" }, net.lost && note("bad", `No connection for ${span(Date.now() / 1000 - net.lost)}. What you see is from before; it is refreshed when the server answers.`)),
       view.render()),
@@ -247,6 +249,11 @@ document.addEventListener("visibilitychange", () => {
   // What sends no event may have changed while the stream was open for notices alone.
   if (seen() && stream.state === "open") refreshShown();
   watch();
+});
+/// The menu closes when something else is touched, or something in it was done.
+document.addEventListener("click", (e) => {
+  const menu = document.querySelector(".menu[open]");
+  if (menu && (!menu.contains(e.target) || e.target.closest("button"))) menu.open = false;
 });
 addEventListener("pagehide", () => want(null));
 addEventListener("pageshow", (e) => { if (e.persisted) watch(); });

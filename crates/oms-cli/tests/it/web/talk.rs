@@ -194,10 +194,16 @@ fn the_conversations_of_open_sessions_are_listed_and_shown() {
     });
     let row = with(http["session"]["session"].clone(), ours);
     let mut want = http["sessions"].clone();
-    want["sessions"][0] = row.clone();
+    // The list has the last thing that was said, asked for once while nothing changes.
+    let last = json!({"kind": "assistant", "text": "I run them.", "at": 1798509001});
+    want["sessions"][0] = with(row.clone(), json!({"last": last}));
     want["silent"] = json!([]);
     want["others"] = json!([other]);
     assert_eq!(told(&web, "/sessions"), want);
+    assert_eq!(told(&web, "/sessions"), want);
+    let asked = json!({"v": 1, "op": "talk", "session": S1, "limit": 40});
+    assert_eq!(pi.heard(), [asked]);
+    pi.heard.lock().unwrap().clear();
 
     // The same body as the page is tested with, but for what is hidden or cut anew here.
     let mut want = http["session"].clone();

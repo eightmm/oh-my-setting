@@ -24,7 +24,7 @@ use std::{
     fs, io,
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
@@ -56,6 +56,9 @@ const LINE: usize = 64 * 1024;
 const ANSWER: usize = 4 * 1024 * 1024;
 /// Entries of one page, and what else a page may hold.
 const PAGE: usize = 50;
+/// Entries among which the last words of a conversation are looked for, and bytes shown of them.
+const LATEST: usize = 40;
+const GIST: usize = 300;
 const CALLS: usize = 256;
 const SENT: usize = 32;
 /// Bytes of one text as it is shown: a control character takes more room by its number.
@@ -71,6 +74,8 @@ pub struct Talk {
     looks: Arc<Semaphore>,
     /// tmux is asked by one at a time: if it hangs, one thread does.
     terminals: Arc<Semaphore>,
+    /// The last words of each open conversation, by process: of which boot and revision.
+    said: Mutex<HashMap<u32, (String, u64, Option<Last>)>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -517,8 +522,24 @@ async fn line(io: &mut UnixStream, most: usize) -> Option<Vec<u8>> {
     }
 }
 
+/// Whose connections a look keeps, to ask more on them.
+#[derive(Clone)]
+enum Keep {
+    None,
+    One(String),
+    All,
+}
+
+/// The last thing that was said in a conversation, for a list of them.
+#[derive(Clone, Serialize)]
+struct Last {
+    kind: Kind,
+    text: String,
+    at: i64,
+}
+
 /// None where nobody listens, or somebody else does.
-async fn greet(pid: u32, path: &Path, want: Option<&str>) -> Option<Met> {
+async fn greet(pid: u32, path: &Path, keep: &Keep) -> Option<Met> {
     let by = Instant::now() + GREETING;
     let mut io = match timeout_at(by, UnixStream::connect(path)).await {
         Ok(Ok(io)) => io,
@@ -542,7 +563,11 @@ async fn greet(pid: u32, path: &Path, want: Option<&str>) -> Option<Met> {
     let Some(said) = said.and_then(|line| Greeting::read(&line)) else {
         return Some(Met::Silent(pid));
     };
-    let kept = want == Some(said.session.as_str());
+    let kept = match keep {
+        Keep::None => false,
+        Keep::One(id) => *id == said.session,
+        Keep::All => true,
+    };
     Some(Met::Open(Box::new(said), kept.then_some(io)))
 }
 
@@ -569,12 +594,13 @@ impl Talk {
             dir: state.join("pi"),
             looks: Arc::new(Semaphore::new(LOOKS)),
             terminals: Arc::new(Semaphore::new(1)),
+            said: Mutex::default(),
         }
     }
 
     /// Asks every Pi who it is. One that keeps us waiting holds up only this look, and that
-    /// for a moment. Connections of the conversation `want` are kept.
-    async fn look(&self, want: Option<&str>) -> Result<Vec<Met>, Refusal> {
+    /// for a moment.
+    async fn look(&self, keep: Keep) -> Result<Vec<Met>, Refusal> {
         let busy = || Refusal::busy("too many ask for the sessions of Pi");
         let place = timeout(PLACE_WAIT, self.looks.clone().acquire_owned()).await;
         let place = place.map_err(|_| busy())?.map_err(super::http::no_place)?;
@@ -590,8 +616,8 @@ impl Talk {
             while asked.len() < AT_ONCE.min(SOCKETS - met.len())
                 && let Some((n, (pid, path))) = left.next()
             {
-                let want = want.map(ToString::to_string);
-                asked.spawn(async move { (n, greet(pid, &path, want.as_deref()).await) });
+                let keep = keep.clone();
+                asked.spawn(async move { (n, greet(pid, &path, &keep).await) });
             }
             match asked.join_next().await {
                 Some(Ok((n, Some(one)))) => drop(met.insert(n, one)),
@@ -599,6 +625,49 @@ impl Talk {
                 None => return Ok(met.into_values().collect()),
             }
         }
+    }
+
+    /// What was last said in each of these, by process. Only one in which something changed is
+    /// asked again, and one that does not answer in time has nothing to show.
+    async fn last(&self, open: Vec<(&Greeting, UnixStream)>) -> HashMap<u32, Last> {
+        let mut kept = std::mem::take(&mut *self.said.lock().unwrap_or_else(|e| e.into_inner()));
+        kept.retain(|pid, (boot, _, _)| open.iter().any(|(s, _)| s.pid == *pid && s.boot == *boot));
+        let mut asked = JoinSet::new();
+        for (said, mut io) in open {
+            if kept.get(&said.pid).is_some_and(|k| k.1 == said.rev) {
+                continue;
+            }
+            let request = json!({"v": 1, "op": "talk", "session": said.session, "limit": LATEST});
+            let (pid, boot, rev) = (said.pid, said.boot.clone(), said.rev);
+            asked.spawn(async move {
+                let Asked::Answer(answer) = ask(&mut io, &request, GREETING).await else {
+                    return None;
+                };
+                let page = Page::read(&answer, LATEST)?;
+                let spoken = |e: &Entry| {
+                    matches!(e.kind, Kind::User | Kind::Assistant) && !e.text.trim().is_empty()
+                };
+                let last = page.entries.into_iter().rfind(spoken).map(|e| Last {
+                    kind: e.kind,
+                    text: scrub::head(e.text.trim(), GIST).into(),
+                    at: e.at,
+                });
+                Some((pid, (boot, rev, last)))
+            });
+        }
+        while let Some(got) = asked.join_next().await {
+            if let Ok(Some((pid, (boot, rev, last)))) = got {
+                // A turn can end in so many calls that no word is among the latest entries.
+                let last = last.or_else(|| kept.remove(&pid).and_then(|k| k.2));
+                kept.insert(pid, (boot, rev, last));
+            }
+        }
+        let all = kept
+            .iter()
+            .filter_map(|(pid, k)| Some((*pid, k.2.clone()?)));
+        let all = all.collect();
+        *self.said.lock().unwrap_or_else(|e| e.into_inner()) = kept;
+        all
     }
 
     /// When a socket was last made or removed.
@@ -612,7 +681,7 @@ impl Talk {
         &self,
         ids: impl Iterator<Item = &String>,
     ) -> Result<HashMap<String, Seen>, Refusal> {
-        let met = self.look(None).await?;
+        let met = self.look(Keep::None).await?;
         let of = |id: &String| {
             let of = met.iter().filter_map(|m| match m {
                 Met::Open(said, _) if said.session == *id => Some((said.boot.clone(), said.rev)),
@@ -630,7 +699,7 @@ impl Talk {
     async fn find(&self, id: &str) -> Result<(Vec<(Greeting, UnixStream)>, String), Refusal> {
         known(id)?;
         let (mut open, mut silent) = (Vec::new(), Vec::new());
-        for met in self.look(Some(id)).await? {
+        for met in self.look(Keep::One(id.into())).await? {
             match met {
                 Met::Open(said, Some(io)) => open.push((*said, io)),
                 Met::Open(..) => {}
@@ -854,12 +923,16 @@ fn owners<'a>(
 pub async fn list(server: &Arc<Server>, query: &Query<'_>) -> Result<Value, Refusal> {
     query.only(&[])?;
     let (mut open, mut silent) = (Vec::new(), Vec::new());
-    for met in server.talk.look(None).await? {
+    for met in server.talk.look(Keep::All).await? {
         match met {
-            Met::Open(said, _) => open.push(said),
+            Met::Open(said, io) => open.push((said, io)),
             Met::Silent(pid) => silent.push(json!({"pid": pid})),
         }
     }
+    let (open, lines): (Vec<_>, Vec<_>) = open.into_iter().unzip();
+    let asks = open.iter().map(|s| &**s).zip(lines);
+    let asks = asks.filter_map(|(said, io)| Some((said, io?)));
+    let last = server.talk.last(asks.collect()).await;
     let terminals = server.talk.terminals().await;
     let now = server.board.get().await.ok();
     reading(server, move |_| {
@@ -870,7 +943,9 @@ pub async fn list(server: &Arc<Server>, query: &Query<'_>) -> Result<Value, Refu
         let own = owners(now.as_ref().map(|n| &n.registry), places);
         let rows = open.iter().map(|said| {
             let same = open.iter().filter(|s| s.session == said.session).count();
-            said.row(same > 1, own.get(said.cwd.as_str()), &terminals)
+            let mut row = said.row(same > 1, own.get(said.cwd.as_str()), &terminals);
+            row["last"] = json!(last.get(&said.pid));
+            row
         });
         let rest = others
             .iter()

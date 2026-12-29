@@ -147,13 +147,18 @@ opens the login page to the internet.
 
 ## Conversations
 
-The overview lists the sessions of Pi that are open on this computer: what each does, its model,
-its project and its terminal. One can be opened and read: what was said, which tools ran and the
+The overview shows each project that has a session of Pi open on this computer, a run at work or a
+decision for you, with the last thing that was said in it; the others stand below it by name. A
+conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
 newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
 shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
 
-OMS asks the Pi processes themselves and keeps nothing of what they say. A conversation that is
+Commands, reads and other steps between two things that were said stand on one line, "Ran 3
+commands, read 2 files", which opens to all of them and says if one failed.
+
+OMS asks the Pi processes themselves. Of what they say it keeps only the first 300 bytes of the last
+thing said, in memory, for the overview. A conversation that is
 open in no Pi now can therefore not be read here: open it in a terminal first. A Pi that does not
 answer within 0.3 seconds, such as one that was stopped, is named by its process number. Sessions
 of `oms` that no Pi answers for are listed apart: type `/reload` there if the extension is from

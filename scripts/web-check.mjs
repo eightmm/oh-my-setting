@@ -455,13 +455,14 @@ const PARTS = {
     const { page } = t;
     ok("what comes from Pi is text", await page.evaluate(() => !document.querySelector(".talk b b, .talk script, .talk .words b") && [...document.querySelectorAll(".entries a")].every((a) => /^https?:/.test(a.getAttribute("href")) && a.rel.includes("noopener") && a.textContent === a.getAttribute("href"))), await t.main());
     ok("an address can be opened", (await page.locator('.entries a[href="https://example.invalid/a?b=1"]').count()) === 1);
-    const states = (await page.locator(".call summary").allInnerTexts()).join();
-    ok("a call that failed says so", /failed\s*bash/.test(states), states);
+    const states = (await page.locator(".steps button").allInnerTexts()).join();
+    ok("steps are one line, which says that one failed", /Ran \d+ commands[^]*failed/.test(states) && (await page.locator(".call:visible").count()) < 3, states);
 
     for (let i = 0; i < 40; i++) pi.say("assistant", `Line ${i} of a long talk.\n\nWith two parts.`);
     await t.says("Line 39 of");
     ok("the end is followed", (await t.gap()) < 5, await t.gap());
     // Somebody reads above, with something opened.
+    await page.locator(".steps button").first().click();
     await page.locator(".call summary").first().click();
     await page.mouse.move(600, 400);
     await t.leaves("it can be left");
