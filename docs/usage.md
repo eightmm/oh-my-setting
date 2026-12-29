@@ -24,11 +24,21 @@ oms                  # in the project: the session that is open there, or a new 
 oms sessions         # all that are open, the last used first
 oms projects         # what runs, waits or failed in each project, and what waits for you
 oms projects --with ../api  # per-checkout Git changes and actions; repeat for up to seven others
+oms projects list    # every project with its id, also those at rest; --unused 30, --all
 oms status --usage --by model  # ended runs and plan readings over the last week
 oms --session NAME   # one of them, from any directory
 oms --view           # only look; also with --session
 oms --takeover       # detach the other terminals from it
 oms --new            # another session beside it
+```
+
+A project keeps its id and its runs when you move its directory and say where it is now:
+
+```bash
+oms projects relink api ~/work/api   # an id, a path or a name, then the new directory
+oms projects name p3f9a1c7e "API"    # without a name: the directory's again
+oms projects pin API                 # first in the list; unpin
+oms projects archive API             # out of the list, nothing is deleted; unarchive
 ```
 
 From a laptop, an entry in its `~/.ssh/config` makes that one command. `desk` stands for the
@@ -55,6 +65,9 @@ directory outside Git has its own, and so does each account you open with
 `oms cli ACCOUNT`. The sessions run on a tmux server of OMS's own (`-L oms-v2`), so the
 options OMS sets stay away from your tmux; a plain `tmux ls` does not list them, but
 `oms sessions` or `tmux -L oms-v2 ls` does.
+
+To read your Pi sessions and look on from a browser or a phone, and to write to them, stop runs
+and decide on patches there if you allow it, there is [`oms web`](web.md).
 
 ## Optional Pi packages
 
@@ -95,7 +108,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Remind me when CI finishes" or "Check CI every morning": Pi asks for approval
   before [scheduling](architecture.md#schedules) recurring reminders or agent work.
   On Linux, `oms schedule startup` opts into restoring pending agent schedules
-  when your systemd user manager next starts. Remove with `oms schedule startup --remove`.
+  and the following of [remote runs](machines.md#when-nobody-looks) when your systemd user manager next starts.
+  At boot that needs linger, and for remote runs a key that works without your login's agent. Remove with `oms schedule startup --remove`.
   Ask Pi what survives a disconnect or reboot to see the current timer and reconnect options.
 - "How is everything going?": repository, checks and pull request, agents, limits and context use.
 - "Push this and fix it if CI fails", "handle the review remarks when they come": it waits in
@@ -187,7 +201,7 @@ oms run --dry-run --candidates --preference local-only x  # inspect loopback cho
 oms cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms agents                                       # recent runs and their IDs
 oms result ID --patch                            # inspect a worker's patch
-oms schedule                                     # list work scheduled in Pi
+oms schedule                                     # list work scheduled in Pi, and remote runs that are followed
 oms status --usage --days 30 --by login           # group by provider, login, model, route or action
 oms result ID --recheck 'cargo test'             # isolated check on the current files plus the patch
 oms ci                                           # waits for GitHub's checks of this commit
@@ -198,6 +212,7 @@ oms ci --pr 42 --follow --reviewer               # independent review, revisions
 oms machines                                     # registered hosts, remote runs and where their results are
 oms machines --discover                          # devices of your Tailscale network
 oms on lab -- make bench                         # run on a registered host named lab
+oms reserve --require gpus=1 -- python train.py  # here, with a GPU that no other run of OMS gets
 oms storage                                      # inspect remote copies of the code
 oms bench NAME --metric M -- make bench          # records M with the code, compares it with earlier runs
 ```

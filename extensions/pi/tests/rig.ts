@@ -2,7 +2,7 @@
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
@@ -199,6 +199,57 @@ export async function until(what: string, test: () => boolean | Promise<boolean>
 	}
 }
 
+/** A short state directory: a socket's path has little room, and a runner's temporary directory can be long. */
+export function shortState(home: string): string {
+	process.env.XDG_STATE_HOME = join(home, "s");
+	return join(home, "s/oms/pi");
+}
+
+/** A connection as `oms web` makes it: Pi greets, then one request can be asked. */
+export function dial(path: string) {
+	const socket = connect(path);
+	let read = "";
+	const lines: Any[] = [];
+	const wait = { closed: false };
+	socket.setEncoding("utf8").on("data", (chunk: string) => {
+		read += chunk;
+		for (let end = read.indexOf("\n"); end >= 0; end = read.indexOf("\n")) {
+			lines.push(JSON.parse(read.slice(0, end)));
+			read = read.slice(end + 1);
+		}
+	});
+	socket.on("error", () => {}).on("close", () => {
+		wait.closed = true;
+	});
+	const line = async (n: number, what: string): Promise<Any> => {
+		await until(`${what} on ${path}`, () => lines.length > n || wait.closed);
+		return lines[n];
+	};
+	return {
+		socket,
+		/** Nothing if Pi closed without one. */
+		greeting: () => line(0, "the greeting"),
+		answer: () => line(1, "the answer"),
+		write: (ask: object) => socket.write(`${JSON.stringify({ v: 1, ...ask })}\n`),
+		close: () => socket.destroy(),
+	};
+}
+/** What one look at a Pi says, and what it answers to one request. */
+export async function look(path: string): Promise<Any> {
+	const line = dial(path);
+	const greeting = await line.greeting();
+	line.close();
+	return greeting;
+}
+export async function ask(path: string, request: object): Promise<Any> {
+	const line = dial(path);
+	const { session } = (await line.greeting()) ?? {};
+	line.write({ session, ...request });
+	const answer = await line.answer();
+	line.close();
+	return answer;
+}
+
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
 const entry = join(import.meta.dirname, "../src/oms.ts");
 
@@ -208,9 +259,10 @@ export type Request = any;
 
 /**
  * Local models that answer each request with text, with tool calls or with an error. Each
- * provider has an address of its own: any but the first counts as remote.
+ * provider has an address of its own: any but the first counts as remote. With the API
+ * `pi-messages` a request is Pi's own messages as they are.
  */
-export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Error | Promise<string | Call[] | Error>, ids: Record<string, string[]> = { local: ["local"] }, usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }) {
+export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Error | Promise<string | Call[] | Error>, ids: Record<string, string[]> = { local: ["local"] }, usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }, api = "openai-completions") {
 	const requests: Request[] = [];
 	const listen = async (request: IncomingMessage, response: ServerResponse) => {
 		if (request.method === "GET") {
@@ -225,6 +277,19 @@ export async function model(home: string, answer: (turn: number, request: Reques
 		if (said instanceof Error) {
 			response.writeHead(429, { "content-type": "application/json" });
 			return void response.end(JSON.stringify({ error: { message: said.message } }));
+		}
+		if (request.url === "/v1/messages") {
+			const none = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+			const usage = { ...none, totalTokens: 0, cost: none };
+			const events = typeof said === "string"
+				? [{ type: "text_start", contentIndex: 0 }, { type: "text_delta", contentIndex: 0, delta: said }, { type: "text_end", contentIndex: 0, content: said }]
+				: said.flatMap(([name, args], contentIndex) => {
+					const id = `call-${requests.length}-${contentIndex}`;
+					return [{ type: "toolcall_start", contentIndex, id, toolName: name }, { type: "toolcall_end", contentIndex, toolCall: { type: "toolCall", id, name, arguments: args } }];
+				});
+			response.writeHead(200, { "content-type": "text/event-stream" });
+			for (const event of [{ type: "start" }, ...events, { type: "done", reason: typeof said === "string" ? "stop" : "toolUse", usage }]) response.write(`data: ${JSON.stringify(event)}\n\n`);
+			return void response.end();
 		}
 		const calls = (said: Call[]) =>
 			said.map(([name, args], index) => ({
@@ -248,7 +313,7 @@ export async function model(home: string, answer: (turn: number, request: Reques
 		servers.map(async ({ name, models, host, server }) => {
 			await new Promise<void>((done) => server.listen(0, host, done));
 			const baseUrl = `http://${host}:${(server.address() as AddressInfo).port}/v1`;
-			return [name, { baseUrl, api: "openai-completions", apiKey: "none", models: models.map((id) => ({ id })) }];
+			return [name, { baseUrl, api, apiKey: "none", models: models.map((id) => ({ id })) }];
 		}),
 	);
 	mkdirSync(join(home, ".pi/agent"), { recursive: true });
@@ -278,13 +343,14 @@ export function launch(cwd: string, args: string[], { oms = true } = {}) {
 	});
 	return {
 		seen,
+		pid: child.pid as number,
 		send: (message: object) => child.stdin.write(`${JSON.stringify(message)}\n`),
 		until: (what: RegExp) =>
 			until(`${what}`, () => what.test(seen.out)).catch((error) => {
 				throw new Error(`${error.message}\n${seen.err}\n${seen.out.slice(-3000)}`);
 			}),
-		async stop() {
-			child.kill();
+		async stop(signal?: NodeJS.Signals) {
+			child.kill(signal);
 			await closed;
 		},
 	};

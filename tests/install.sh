@@ -85,6 +85,34 @@ PI
 )
 scripts/install.sh --binary "$binary" >/dev/null
 refute test -e "$home/.local/share/oms/pi/marker"
+# `oms web` is built on request, and an update without it says that it goes away.
+(
+    export HOME=$home/web CARGO_TARGET_DIR=$home/web/target
+    mkdir -p "$HOME/bin" "$HOME/.local/bin"
+    cat >"$HOME/bin/cargo" <<'CARGO'
+#!/bin/sh
+echo "cargo $*" >>"$HOME/calls"
+mkdir -p "$CARGO_TARGET_DIR/release"
+cp "$binary" "$CARGO_TARGET_DIR/release/oms"
+CARGO
+    chmod +x "$HOME/bin/cargo"
+    export binary PATH=$HOME/bin:$PATH
+    with=$HOME/.local/bin/oms
+    printf '#!/bin/sh\necho "$*" >>"$HOME/asked"\nexit 0\n\0oms-v2 build 1 1\0' >"$with"
+    chmod +x "$with"
+    refute scripts/install.sh --web --binary "$binary" >/dev/null 2>&1
+    grep -q 'keep it with --web' < <(scripts/install.sh --dry-run)
+    refute grep -q "keep it with --web" < <(scripts/install.sh --dry-run --web)
+    refute test -e "$HOME/calls"
+    cp "$with" "$HOME/with"
+    scripts/install.sh --web >/dev/null
+    grep -q -- '-p oms-cli --features web$' "$HOME/calls"
+    scripts/install.sh >/dev/null
+    grep -q -- '-p oms-cli$' "$HOME/calls"
+    cp "$HOME/with" "$with"
+    scripts/install.sh --uninstall >/dev/null
+    grep -qx 'web stop' "$HOME/asked"
+)
 # Packages, with a stand-in npm: the user's own stay untouched, ours are recorded.
 ln -s "$root/tests/fake/npm.sh" "$home/.local/bin/npm"
 settings=$home/.pi/agent/settings.json owned=$home/.local/state/oms/packages

@@ -22,11 +22,16 @@ sh -n tests/fake/slurm.sh
 bash -n crates/oms-core/src/remote.sh
 bash -n crates/oms-core/src/remote/hardware.sh
 bash -n crates/oms-core/src/remote/preflight.sh
+bash -n crates/oms-core/src/remote/reserve.sh
 bash -n crates/oms-core/src/remote/submit.sh
 sh -n tests/fake/npm.sh
 sh -n tests/fake/systemd.sh
 tests/compute.sh
 cargo fmt --check
+# The optional part first: what follows needs the plain build in target/debug.
+cargo clippy -p oms-cli --features web --all-targets --locked -- -D warnings
+cargo test -p oms-cli --features web --locked web
+node --test tests/web.mjs
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 

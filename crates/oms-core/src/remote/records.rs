@@ -1,6 +1,6 @@
 //! Durable remote runs and their retention.
 
-use super::{Collected, Progress, Record, fetch::collected, seen, storage};
+use super::{Collected, Progress, Record, fetch::collected, recover, seen, storage};
 use crate::{
     store::{Store, write_atomic},
     types::{Action, Failure, FailureKind, Happened, Mode, Result, RunRecord, RunStatus},
@@ -149,6 +149,8 @@ pub(super) fn save_with_request(
             }
             Err(e) => return Err(std::io::Error::from(e).into()),
         }
+        // The name too, before anything begins there under it.
+        let _ = std::fs::File::open(store.dir("")).and_then(|d| d.sync_all());
     }
     if let Some((root, times, allocations)) = usage {
         crate::usage::request::remote(store, root, &run.id, times, allocations);
@@ -391,6 +393,7 @@ pub fn forget(store: &Store, id: &str) -> Result<()> {
 fn discard(store: &Store, id: &str) -> Result<()> {
     // First the mark, so that a look under way does not write it again.
     std::fs::write(tombstone(store, id), "")?;
+    recover::revoke(store, id);
     let _turn = turn_of(store, id)?;
     // Drop the visible name in one step, before deleting any files.
     let (_stage, name) = staging(store)?;

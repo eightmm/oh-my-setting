@@ -23,19 +23,26 @@ pub mod facts;
 mod fetch;
 mod preflight;
 mod records;
+mod recover;
 mod related;
 pub mod storage;
 mod transport;
 
-use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
+use accounting::{
+    SURE, again, brief, gone, look, mine, order, resting, resume, settle, submits, turn, vet,
+};
 pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
-pub use fetch::{Collected, fetch, file, kept, results};
-pub(crate) use fetch::{collection, required_text};
+pub use fetch::{Collected, Manifest, Row, fetch, file, kept, manifest, open, results};
+pub(crate) use fetch::{collection, pending, required_text};
+pub use preflight::reserved;
+pub(crate) use preflight::reserves;
 pub use records::{forget, load, records};
 use records::{prune, save};
+pub(crate) use recover::recover;
+pub use recover::{Followed, followed, next};
 pub(crate) use transport::Contact;
-use transport::{Span, Word, settled, word};
+use transport::{Span, Word, ended, word};
 
 /// How long a broken connection is tried again while nothing answers.
 const PATIENCE: Duration = Duration::from_secs(600);
@@ -208,9 +215,10 @@ pub struct Submitted {
     /// showed is of then, and only a start since then is news.
     #[serde(default)]
     pub asked_at: Option<i64>,
-    /// The user stopped it before it was let go: from then on it is only cancelled.
+    /// The user stopped it. Of a job on hold that is a wish, and from then on it is only
+    /// cancelled; of any other, Slurm took the cancel.
     #[serde(default)]
-    stopping: bool,
+    pub stopping: bool,
 }
 
 impl Submitted {
@@ -268,6 +276,11 @@ impl Submitted {
 }
 
 impl Record {
+    /// Whether a look can ask for it: a job only by its number.
+    fn numbered(&self) -> bool {
+        self.slurm.as_ref().is_none_or(|s| s.job.is_some())
+    }
+
     pub(crate) fn status(&self) -> crate::types::RunStatus {
         records::outcome(self).0
     }
@@ -583,6 +596,12 @@ pub async fn start(
         return Err(Failure::invalid(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
         ));
+    } else if machine.scheduler.is_some() && preflight::wants_gpu(asked.requirements) {
+        return Err(Failure::invalid(format!(
+            "{} hands out GPUs through Slurm, and this would run on its login node: \
+             use --submit with --gpus=N after --",
+            asked.machine
+        )));
     }
     let mut preparation_ms = None;
     let code = match asked.within {
@@ -683,6 +702,8 @@ pub async fn start(
         }
         return Ok(*prior);
     }
+    // Only what is new: earlier runs were looked at above.
+    machines::required(store, asked.machine, machine).await?;
     let expand = |p: &String| p.replace("$OMS_RUN", &id);
     let required: Vec<_> = results
         .iter()
@@ -843,10 +864,12 @@ pub async fn start(
         ("SET", asked.data.unwrap_or_default()),
         ("SET_PATH", &set_path),
     ];
+    // First the mark: a power loss between the two would leave a run that nobody follows.
+    let link = Link::new(store, asked.machine, machine);
+    recover::grant(&link, cfg, &record, on);
     records::save_with_request(store, &record, request_root)?;
     drop(claim);
     prune(store);
-    let link = Link::new(store, asked.machine, machine);
     let done = follow(
         &link,
         &mut record,
@@ -863,7 +886,7 @@ pub async fn start(
     if let Some(limits) = machine.submit.as_ref().filter(|_| asked.submit) {
         vet(&link, &mut record, limits, Some(asked.cwd)).await?;
     } else {
-        finish(&link, &record, true, true, on).await;
+        finish(&link, cfg, &record, true, true, on).await;
     }
     Ok(record)
 }
@@ -873,14 +896,144 @@ pub async fn start(
 /// user, `sure` whether that was of its last run.
 async fn finish(
     link: &Link<'_>,
+    cfg: &Config,
     record: &Record,
     shown: bool,
     sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
 ) {
-    if collect(link, record, sure, on).await && shown && sure {
+    if !matches!(collect(link, record, sure, on).await, Ok(true)) {
+        // Where it was followed to its end is where the rest is.
+        recover::grant(link, cfg, record, on);
+    } else if shown && sure {
         seen(link.store, record);
     }
+}
+
+/// Fetches what a run owes with nobody there to be told. False when its machine did not
+/// answer: then nothing else is asked of it either, until its pause is over.
+async fn unasked(link: &Link<'_>, record: &Record, sure: bool) -> bool {
+    let before = fetch::tries(link.store, record);
+    match collect(link, record, sure, &mut |_| {}).await {
+        Ok(_) => {}
+        Err(e) if matches!(e.kind, FailureKind::TransportError | FailureKind::Timeout) => {
+            gone(link, e);
+            return false;
+        }
+        // Whoever changed the settings meanwhile stopped it: that was no try.
+        Err(_) if link.check_collection().is_err() => {}
+        Err(_) => fetch::tried(link.store, record, before),
+    }
+    true
+}
+
+/// What only a look with its user there has: the project, and which of the results that are
+/// `due` it has room for.
+struct Here<'a> {
+    place: &'a str,
+    cwd: &'a Path,
+    due: &'a [String],
+    room: &'a tokio::sync::OnceCell<BTreeSet<String>>,
+}
+
+/// One machine's turn: at most one look for these runs, then what those that have ended owe,
+/// one after the other. Without `here` they are of any project and nobody is there: then
+/// nothing is released, cancelled or ended. Says in how many seconds it is worth asking again.
+async fn tend(
+    store: &Store,
+    cfg: &Config,
+    name: &str,
+    live: bool,
+    ids: &[String],
+    here: Option<Here<'_>>,
+    age: i64,
+) -> Option<i64> {
+    let link = Link::new(store, name, cfg.machines.get(name)?);
+    let mut next = None;
+    if !live && let rest @ 1.. = resting(&link) {
+        return Some(rest);
+    }
+    if live {
+        resume(&link, ids, here.as_ref().map(|h| h.cwd), age).await;
+        let reading = match here {
+            Some(_) => look(&link, false, age).await.ok(),
+            None => brief(&link, age).await,
+        };
+        let pause = reading.as_ref().and_then(|r| r.retry_secs());
+        next = Some(pause.unwrap_or(PACE));
+        if reading.is_none_or(|r| r.error.is_some()) {
+            return next;
+        }
+    }
+    // Refresh just the affected records after a look or requeue.
+    for id in ids {
+        let Ok(mut record) = load(store, id) else {
+            continue;
+        };
+        let elsewhere = here.as_ref().is_some_and(|h| h.place != record.place);
+        if elsewhere || record.machine != name || !link.holds(&record) {
+            continue;
+        }
+        let mut wait = fetch::retry_in(store, &record);
+        if wait == Some(0) {
+            let before = fetch::tries(store, &record);
+            // A Slurm retry can contact the scheduler before the locked transfer, so it
+            // needs a fresh check of the room here, as does what no display waits for.
+            let room = match &here {
+                Some(here) if record.slurm.is_none() => {
+                    let room = here.room.get_or_try_init(async || {
+                        let (store, place, due) =
+                            (store.clone(), here.place.to_string(), here.due.to_vec());
+                        crate::blocking(move || Ok(fetch::capacity(&store, &place, &due))).await
+                    });
+                    match room.await {
+                        Ok(room) => room.contains(id),
+                        Err(_) => return Some(PACE),
+                    }
+                }
+                _ => {
+                    let (store, record) = (store.clone(), record.clone());
+                    let room = move || Ok(fetch::remaining(&store, &record) > 0);
+                    crate::blocking(room).await.unwrap_or(false)
+                }
+            };
+            if !room {
+                // Counted, as nobody is to walk all that is kept again for it so soon.
+                if here.is_none() {
+                    fetch::tried(store, &record, before);
+                }
+                continue;
+            }
+            // The settings may have changed during the transfer before this one.
+            let project = record.project.clone();
+            let retry = Link {
+                collection: Some((&project, cfg.results(&project))),
+                ..link
+            };
+            let asked = crate::now();
+            // Nobody has seen its output for that.
+            match again(&retry, &mut record, &mut |_| {}).await {
+                // Its machine did not answer that, so it is not asked for the files either.
+                Ok(false) if let Some(why) = accounting::silent(&link, asked) => {
+                    gone(&link, why);
+                    return Some(resting(&link));
+                }
+                Ok(sure) => {
+                    if !unasked(&retry, &record, sure).await {
+                        return Some(resting(&link));
+                    }
+                }
+                // The record could not be saved here.
+                Err(_) => fetch::tried(store, &record, before),
+            }
+            wait = fetch::retry_in(store, &record);
+        }
+        next = next
+            .into_iter()
+            .chain(wait.map(|secs| secs.max(PACE / 6)))
+            .min();
+    }
+    next
 }
 
 /// What OMS started for a project elsewhere: all that lives, and what ended in the
@@ -934,83 +1087,27 @@ pub(crate) async fn work(
         if r.slurm.is_none() {
             due.push(r.id.clone());
         }
-        let (_, live, ids, _) = names.entry(r.machine.clone()).or_insert_with(|| {
-            (
-                machine.clone(),
-                false,
-                Vec::new(),
-                cfg.results(&r.project).cloned(),
-            )
-        });
+        let (live, ids) = names
+            .entry(r.machine.clone())
+            .or_insert_with(|| (false, Vec::new()));
         *live |= r.live();
         ids.push(r.id.clone());
     }
-    let due = std::sync::Arc::new(due);
-    let capacity = std::sync::Arc::new(tokio::sync::OnceCell::new());
+    let cfg = std::sync::Arc::new(cfg.clone());
+    let (due, room) = (std::sync::Arc::new(due), std::sync::Arc::default());
     let mut looks = Vec::new();
-    for (name, (machine, live, ids, rules)) in names {
-        let (due, capacity) = (due.clone(), capacity.clone());
-        let store = store.clone();
+    for (name, (live, ids)) in names {
+        let (store, cfg) = (store.clone(), cfg.clone());
+        let (due, room) = (due.clone(), std::sync::Arc::clone(&room));
         let (place, cwd) = (place.to_string(), cwd.to_path_buf());
         looks.push(tokio::spawn(async move {
-            let link = Link::new(&store, &name, &machine);
-            let mut next = None;
-            if live {
-                resume(&link, &place, &cwd, age).await;
-                let reading = look(&link, false, age).await.ok();
-                let pause = reading.as_ref().and_then(|r| r.retry_secs());
-                next = Some(pause.unwrap_or(PACE));
-                if reading.is_none_or(|r| r.error.is_some()) {
-                    return next;
-                }
-            }
-            // Refresh just the affected records after a look or requeue.
-            for id in ids {
-                let Ok(mut record) = load(&store, &id) else {
-                    continue;
-                };
-                if record.place != place || record.machine != name || !link.holds(&record) {
-                    continue;
-                }
-                // A Slurm retry can contact the scheduler before the locked
-                // transfer, so it still needs a fresh capacity check here.
-                let mut wait = if record.slurm.is_some() {
-                    fetch::owed(&store, &record)
-                } else {
-                    fetch::retry_in(&store, &record)
-                };
-                if wait == Some(0) && record.slurm.is_none() {
-                    let available = capacity
-                        .get_or_init(|| async {
-                            let (store, place, due) = (store.clone(), place.clone(), due.clone());
-                            crate::blocking(move || Ok(fetch::capacity(&store, &place, &due))).await
-                        })
-                        .await;
-                    let Ok(room) = available else {
-                        return Some(PACE);
-                    };
-                    if !room(&id) {
-                        continue;
-                    }
-                }
-                if wait == Some(0) {
-                    // Nobody has seen its output for that.
-                    let quiet = &mut |_: Event| {};
-                    if let Ok(sure) = again(&link, &mut record, quiet).await {
-                        let retry = Link {
-                            collection: Some((&record.project, rules.as_ref())),
-                            ..link
-                        };
-                        collect(&retry, &record, sure, quiet).await;
-                        wait = fetch::retry_in(&store, &record);
-                    }
-                }
-                next = next
-                    .into_iter()
-                    .chain(wait.map(|secs| secs.max(PACE / 6)))
-                    .min();
-            }
-            next
+            let here = Here {
+                place: &place,
+                cwd: &cwd,
+                due: &due,
+                room: &room,
+            };
+            tend(&store, &cfg, &name, live, &ids, Some(here), age).await
         }));
     }
     let until = Instant::now() + SOON;
@@ -1193,22 +1290,29 @@ pub async fn attach(
     let link = Link::new(store, &name, machine);
     machines::same_device(store, &name, machine).await?;
     link.held(&record)?;
+    if record.live() {
+        recover::grant(&link, cfg, &record, on);
+    }
     let Some(slurm) = &record.slurm else {
         let done = follow(&link, &mut record, None, PATIENCE, on).await;
         // One read again is no newer for it.
         record.seen_at = ended.unwrap_or(record.seen_at);
         save(store, &record)?;
         done?;
-        finish(&link, &record, true, true, on).await;
+        finish(&link, cfg, &record, true, true, on).await;
         return Ok(record);
     };
     if slurm.job.is_none() || (record.live() && slurm.held) {
         settle(&link, &mut record, PATIENCE, None, None, on).await?;
     }
     let sure = again(&link, &mut record, on).await?;
+    if record.live() {
+        // Also one that had ended and that Slurm runs again.
+        recover::grant(&link, cfg, &record, on);
+    }
     on(Event::About(&record));
     let shown = outlast(&link, &mut record, every.into(), on).await?;
-    finish(&link, &record, shown, sure, on).await;
+    finish(&link, cfg, &record, shown, sure, on).await;
     Ok(record)
 }
 
@@ -1263,7 +1367,16 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     }
     if let Some(job) = record.slurm.as_ref().and_then(|s| s.job.clone()) {
         mine(&link, &record, &job).await?;
-        control(&link, &record, "scancel").await?;
+        let (contact, heard) = order(&link, &record, "scancel").await?;
+        ended(id, contact, heard)?;
+        // Slurm can take its time to show it, and whoever reads the record is to know.
+        let kept = load(store, id).and_then(|mut record| {
+            if let Some(slurm) = &mut record.slurm {
+                slurm.stopping = true;
+            }
+            save(store, &record)
+        });
+        kept.map_err(|e| unkept("Slurm took the cancel", &e))?;
         // Said as Slurm shows it after the cancel, not as it was before.
         let seen = look(&link, true, 0).await;
         let mut record = load(store, id)?;
@@ -1290,13 +1403,18 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
             &mut |_| true,
         )
         .await?;
-    let progress = settled(contact, heard)?;
-    record.progress = progress;
+    record.progress = ended(id, contact, heard)?;
     record.ran(span);
     record.why = None;
     record.seen_at = crate::now();
-    save(store, &record)?;
+    save(store, &record).map_err(|e| unkept(&format!("{id} has ended there"), &e))?;
     Ok(record)
+}
+
+/// What was done there and is not in the record: that is no failure to do it.
+fn unkept(done: &str, e: &Failure) -> Failure {
+    let why = format!("{done}, but that could not be kept: {}", e.message);
+    Failure::new(FailureKind::Interrupted, why)
 }
 
 /// What only a start needs.
@@ -1316,11 +1434,26 @@ async fn follow(
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<()> {
     let (id, place) = (record.id.clone(), record.place.clone());
+    // A look for a job is shared with whoever else asks, so only a command needs it.
+    let _mine = record
+        .slurm
+        .is_none()
+        .then(|| recover::mine(link.store, &id))
+        .flatten();
     let (mut start, mut from, mut sent) = (first.is_some(), 0u64, false);
     let (mut pause, mut quiet) = (Duration::from_secs(2), None::<Instant>);
     let (mut tries, mut unsent) = (0, None);
     let mut known = first.is_none();
     loop {
+        // Sending the code may have taken long.
+        if start
+            && sent
+            && let Err(e) = machines::required(link.store, link.name, link.machine).await
+        {
+            record.progress = Progress::Never;
+            record.because(&e.message);
+            return Err(e);
+        }
         let at = from.to_string();
         let mut vars = vec![
             (

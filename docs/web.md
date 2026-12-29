@@ -1,0 +1,315 @@
+# In a browser
+
+`oms web` shows the projects, open conversations with Pi, agents, patches, machines and usage of
+this computer in your browser, also on your phone. It only reads, unless you start it with `--control`: then a login
+that you gave for it can also [act](#letting-it-act).
+
+## Install and run
+
+It is not part of a usual build:
+
+```bash
+scripts/install.sh --pi --web   # say --web again at every update, or the command goes away
+oms web                         # runs until Ctrl-C and prints an address to log in with
+oms web --open                  # opens it in the browser of this computer as well; on macOS type the code
+oms web --port 8080             # instead of 7717
+oms web --control               # logins given for it may act
+oms web status                  # whether it runs, and where
+oms web link                    # another address to log in with, which only reads
+oms web link --control          # the same for a login that may act
+oms web stop                    # agents and commands go on
+```
+
+One runs at a time. It reads the settings when it starts; after a change, or an update of
+OMS, start it again. To keep it when you close the terminal, run it inside tmux.
+
+## Logging in
+
+The printed address holds a code. It works once, for 10 minutes, and is worth nothing after
+10 wrong tries or once there is a newer one. On this computer the browser then stays
+logged in until `oms web` ends, and through Tailscale for 30 days, also over a restart. Typing
+the code works too; small letters and spaces do not matter.
+
+The server listens on 127.0.0.1 only. On Linux it also refuses connections of other
+accounts of this computer. macOS does not tell whose a connection is, so there the login
+alone keeps them out. Browsers send the cookie of `127.0.0.1` to every port of it: do not
+open untrusted local servers under that name in the same browser.
+
+Do not open the address of this computer while OMS does not serve it. Where there are other
+accounts any of them can have the port then. The cookie that it gets opens nothing any more, but
+what it serves can stay in your browser and read along once OMS is back. Each login with a code
+clears what the browser kept for the address; an open page goes on until you reload it, also one
+through which you logged in. If you did open it, log in with a new code and then reload the page.
+
+A logout also removes from the browser what you wrote and did not send.
+
+## Letting it act
+
+`oms web --control` starts a server that can act, and the code it prints is for a login that
+may. `oms web link --control` prints another; one of `oms web link` only reads. Both are
+needed: a login that only reads stays so at such a server, and one that may act only reads at
+a server without `--control`. On macOS only a login through Tailscale may act, and
+`--control` asks for `--tailscale`: nothing there tells whose a connection to 127.0.0.1 is.
+
+**Such a login is as strong as a shell of yours.** What it writes to a Pi session is a message of
+yours: Pi's model does it, with the tools and rights that Pi has. Give one only to a browser that
+you would give your terminal.
+
+It can
+
+- write to a conversation that is open in Pi, now or after the turn, and end the turn. The page
+  says what became of each message. The text goes to Pi as you wrote it: commands (`/…`, `!…`)
+  are refused, as are control and invisible characters and more than 16 KiB.
+- open Pi in a project that OMS knows, in its folder, in a session as `oms` makes one there. If one
+  is open, it is named instead. No model is called. The session goes on when `oms web` ends and
+  has the environment that `oms web` was started with, so start that in a terminal or in tmux and
+  not as a service. If Pi asks something first, such as whether it may trust the folder, answer
+  in its terminal: `oms --session NAME`. For a second session of a folder there is `oms --new`.
+- instruct an agent at work that a conversation in Pi started, while that is open there.
+- cancel an agent or a command of this computer, one run at a time. That is a request: the
+  run ends when its owner has stopped it. If the process that owned it is gone, its worker is
+  told to stop and the run stays orphaned until Pi or the CLI next look.
+- stop a command or job of OMS on another machine, as `oms attach ID --stop` does. This
+  connects to that machine, with your SSH. For a job it asks Slurm to cancel, and the page says
+  so until the job has ended. When the connection breaks, Slurm does not answer or 150 seconds
+  have passed, the run may have been stopped all the same: look with `oms attach ID`.
+- accept or reject a result that nobody has decided on. A decision made meanwhile stands, by
+  whom ever; to change one, use Pi.
+- put a patch, or some of its files, into the checkout that the run was made for. It is the
+  patch that was shown: another one is refused, and so is one that was accepted, rejected, or
+  applied and taken out again meanwhile. A file that was renamed takes its old name along. Your
+  edits stay, and where one is in the same place nothing is changed. A run whose check failed
+  can be applied too, and stays one whose check failed. Nothing is committed, pushed or merged.
+  To take a patch out again, ask Pi.
+- look at another machine now, as `oms machines NAME` does: one connection with your SSH that
+  reads what the machine has and starts nothing. What it said within the last minute is not asked
+  for again. One that is switched off, or whose `until` is over, is refused, as is a second look
+  while one runs. After 120 seconds it is given up.
+
+A patch goes only where OMS knows the repository that it was made in: not into a clone at the
+same path, also after you moved the original. A project that is new to OMS takes a few
+seconds until then, and a new name or place a minute or two.
+
+The page asks before each of these but a message and the end of a turn, once, and sends it once. The buttons are on the page of the
+run, or of the machine, those for a patch above the patch itself. Before the question for a patch
+it looks at what would change, and says what speaks against it, such as a check that failed. If no answer comes it
+says so and does not try again: the action may have been carried out.
+
+A message goes only to the Pi process that has said, on the same connection, that the conversation
+is open in it. If two that answer have it open,
+neither gets it; one that does not answer is not counted. "Pi does not answer" means that nothing was
+sent; "it is not known whether" that Pi had the message and did not say what it did with it.
+Sending the same one again is safe, as Pi knows it by its id.
+
+It starts and retries no agent: ask for that in a conversation. An action goes on to its end when
+the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
+15 seconds for one, but not for another machine.
+
+Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
+after: when, which login (by a name that opens nothing), what, for which run, machine, project or
+conversation, and what came of it, `unknown` where it may have been done. Of a message it has the id and the length,
+never the text. A look at what a patch would do is not among them, though it counts for the limits. Where
+the first cannot be written nothing is done. At 1 MiB it begins anew and the one before is kept
+as `actions.old.jsonl`.
+
+## On your phone, with Tailscale
+
+```bash
+oms web --tailscale
+```
+
+This needs Tailscale with MagicDNS and HTTPS certificates. OMS prints two commands, for the
+Tailscale that [your settings](machines.md) name, and runs neither:
+
+- `tailscale serve --bg --https=443 unix:…/web/serve.sock` lets the devices of your Tailscale
+  network reach the login. It takes the place of what port 443 serves now, which
+  `tailscale serve status` shows. Tailscale takes a socket only from root, so put `sudo` before
+  both, also where your tailscaled runs as you.
+- `tailscale serve --https=443 off` ends it. Stopping `oms web` does not: until you run
+  this, Tailscale goes on answering there with an error.
+
+If port 443 is in use, by [pi-mobile](extensions.md) for example, take another one with
+`oms web --tailscale=8443` or `=10000`; the address then ends in it. A phone is paired with
+pi-mobile at one address, port included: once pi-mobile has to move, each must be paired again.
+Browsers send the cookie of one port to the others of the same name, so pi-mobile's server, a
+program of your own, gets that of OMS too. Its page cannot act with it.
+
+Then open the printed `https://` address on the phone, or the address without the code and
+type the code. For another device, `oms web link` prints a new one. A login on the phone is
+no login on this computer, and the other way round. The browser of a phone can put the page on
+the home screen, where it opens without an address bar. Nothing of it is kept there: without a
+connection it does not open. Being in your network is no login, nor
+is the name that Tailscale adds to a request. Never use `tailscale funnel` for it: that
+opens the login page to the internet.
+
+## Conversations
+
+The overview lists the sessions of Pi that are open on this computer: what each does, its model,
+its project and its terminal. One can be opened and read: what was said, which tools ran and the
+beginning of what they printed, the answer that is being written, and why one broke off. The
+newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
+shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
+
+OMS asks the Pi processes themselves and keeps nothing of what they say. A conversation that is
+open in no Pi now can therefore not be read here: open it in a terminal first. A Pi that does not
+answer within 0.3 seconds, such as one that was stopped, is named by its process number. Sessions
+of `oms` that no Pi answers for are listed apart: type `/reload` there if the extension is from
+before this, or look with `oms --session NAME`.
+
+Every login sees the conversations, also one that only reads. Keys that OMS recognizes are left
+out. One of no known form, as that of your own gateway, it knows only if its variable
+([`key_env`](providers.md#several-accounts)) is set where you start `oms web`, which then names those that are not.
+
+An open conversation is followed: new words appear after 1 to 2 seconds. For that every open Pi is
+asked once a second which conversation it has, and only while a page follows one. The overview,
+opening a conversation and each action ask once.
+
+There is no terminal in the browser, and what Pi asks in a dialog is answered in its terminal; the
+page shows the question.
+
+## Talking to Pi in pi-mobile
+
+Where a session of Pi is open in a project, its page and that of a patch to decide on link to
+pi-mobile, or say what is missing for that. The link opens the list of all sessions that it
+shares, not one of them. OMS reads the port and `publicUrl` in pi-mobile's settings and looks
+whether something listens there. With `--tailscale` it also asks Tailscale for pi-mobile's
+address, once, when it starts.
+
+## Where its files stand
+
+The page of a project also shows the branch and commit of its directory and how many files are
+changed, as Git says without changing or fetching anything, not even its index. It is read when you open the
+page and once a minute, not at each change of a run. Of a directory that is gone, or holds another
+repository now, nothing is said.
+
+## Goals
+
+The page of a project shows the goals set in it that OMS still has, the last 20: what is to be
+reached, how many turns it took, what the last check said, and why one is paused. A criterion is
+"verified" only where a run has shown it; what the model only says is marked as such. That is as OMS
+last checked: the page checks nothing anew. To set, resume or end a goal, use Pi.
+
+## Changes
+
+"Changes" are those that turns of Pi and patches made in the files of the project and of its linked
+worktrees, the last 50. One can be opened and read like a patch, with
+[the same left out](#what-it-shows-and-what-not). Reading writes nothing: what is kept beyond its
+time ends when Pi next lists it. Git keeps the text of a change for about two weeks. To take one
+back, ask Pi.
+
+## Experiments
+
+The page of a project lists what [`oms bench`](machines.md#comparing-runs) measured in it: the
+values, data, seed, commit, machine and GPU, and below "Details" the conditions, the command and, of a run on another
+machine, how long each phase took. What was not recorded is `unknown`. A measurement that failed
+or lacks one of its numbers is marked as such. The search finds names, runs, machines, commits, data
+and seeds.
+
+Choose a baseline and a candidate of one benchmark to compare them, or some of each with different
+seeds and how many must match. OMS decides as `oms bench NAME --baseline … --candidate …` does: any
+loss counts, and what was measured under other conditions "cannot be compared". A tolerance or a
+target is only for the command. "Save as CSV" and "Save as JSON" hold all that is kept, at most the
+last 1000 numbers. The numbers from before a project moved are not among them; the page then names
+the command that shows them.
+
+## Fetched files
+
+"Files" of a run on another machine lists what [came of it](machines.md#running-something-there) to this
+computer, how each file was compared with the one there, and whether all that the project names has
+come. The page fetches nothing itself: for a file that is only there it names the command.
+
+"Preview" shows the first 64 KiB of a text, or the last of what the run printed, with keys that OMS
+recognizes left out. **"Download" gives the file as it is, with any key in it.** Browsers can go on
+with a download that broke off. What the run printed, and files whose names often hold keys, such as
+`.env`, cannot be downloaded. A file that has changed since it came is neither shown nor given out,
+and a download breaks off if it changes meanwhile.
+
+A PNG, JPEG or WebP of up to 8 MiB and 40 million pixels is shown as a picture, whatever its name:
+OMS goes by its first bytes. It is the file as it is, so what can be read in it is not left out.
+Anything else, also an SVG or a GIF, is never shown as one.
+
+## Notices
+
+The inbox shows one project if you choose it, and the kind of a failure where OMS knows one.
+"Mark as seen" puts aside what only tells you something, in this browser and until it changes;
+the number beside the menu still counts it. What wants a decision stays where it is.
+
+The inbox has a setting for notices of your desktop's browser, which are off at first:
+decisions, failures too, or also every other end of a run. They come only while a page of OMS is
+open, which can be hidden, and tell of what has changed since. Each is told once and says
+the project and what to do, never a task or a path, as it can be read on a locked screen.
+Nothing is sent to anybody for it. A phone's browser stops a hidden page: there use
+[pi-mobile](extensions.md), which has notices of its own.
+
+## What it shows, and what not
+
+- Projects are those of `oms projects list --all`, with the names, pins and places they have
+  there; an archived one is shown on request. A new one appears within
+  seconds, and a new name takes a minute or two.
+- An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
+- Other machines are shown as OMS last saw them, with the time. The page of one has
+  what OMS keeps of it, your limits for jobs there, and what OMS started there. Opening a page
+  connects to none and does not ask Tailscale: only "Look now" and stopping a run do. One with
+  `tailscale` set is therefore `unknown` where it would be available. Jobs there are as old as `seen_at` says.
+- Patches are shown with keys that OMS recognizes left out, and control characters by their
+  number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
+  unchanged, and is applied with them. Of files whose names often hold keys, such as `.env`, only
+  the names and the numbers of lines are shown. The page says so, also in the question before you
+  apply the patch; `oms result ID --patch` prints their text. Of a long one "Show more" reads on.
+  As long as something of it is not shown, the question before you apply it says so. Up to 200
+  files can be chosen by name.
+- An open page is told of changes, about a second later. For a run that has ended and is not
+  among the 2,000 that changed last it can take ten. Without a page the server reads nothing.
+
+## Limits
+
+16 logins are kept, here and through Tailscale together: one more ends the oldest. 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
+and 8 agents or conversations that are followed at once; more get "busy". Of connections without a login
+the oldest ends when a 49th comes, here and through Tailscale each. 4 actions are under way at
+once and 30 begin within a minute, and 4 downloads run at once, pictures included. A report is cut after 256 KiB, and
+of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
+`oms result ID --patch` print all of it.
+
+Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
+the logins, the code, where the server runs, and the log of actions. Besides these it writes by
+itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
+something new, with `--tailscale` at its start what Tailscale said (`cache/tailnet.json` and its lock), and nothing of a conversation; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
+of its repository and the list of changes. To log out every browser, stop it and delete
+`web/logins.json`.
+
+## The socket of a Pi session
+
+Each Pi with the OMS extension, in a terminal or in RPC mode, listens on `pi/PID.sock` in the
+state directory of OMS, a private directory. Only programs of the same user can open it. `oms web`
+is its one client: it opens no file of a conversation and starts no second agent.
+
+Lines are JSON. On a connection Pi writes a **greeting** at once: its process, the conversation
+that is open, its directory, what it does (`idle`, `working`, `asking` or `busy`), a number that
+grows with each change, and the last messages from the web with what became of them. The web may
+then write one **request**, Pi writes one **answer** and closes. No greeting means that nothing was
+sent. `tests/fixtures/pi-chat.json` has one sample of each line and of each body over HTTP; the
+tests of both sides read it.
+
+| Request | Does |
+|---|---|
+| `talk` | one page of the conversation, the answer that is being written, the tools at work |
+| `send` | gives the user's message to Pi, `now` (after the current step) or `after` (the turn) |
+| `stop` | ends the turn with this number in this process and no other |
+| `tell` | gives a running worker of this session an instruction, once, as Pi's own tool does |
+
+A message has an id that the page makes. Pi keeps it with the message in the conversation, so the
+same id is not delivered twice, also after Pi or the web was started again. If another Pi process
+got the message first, Pi looks for the id in the file of the conversation too, and says `unknown`
+if it cannot read that file. The id is not sent to a model. What became of a message:
+
+| State | Means |
+|---|---|
+| `refused` | not taken, for the reason given |
+| `handed` | Pi has it, and it is not in the conversation yet |
+| `delivered`, `begun` | it is in the conversation; the model has begun to answer |
+| `returned` | Pi put it back into the terminal's input line, and it is there |
+| `lost` | it will not arrive: Pi went on to another conversation or could not store it |
+| `unknown` | nobody can say, for example because another extension took or changed it; the page does not send it again by itself |
+
+Every request names the conversation. If another one is open by then, Pi answers `elsewhere` and
+does nothing. A request whose asker has gone before Pi read it is not carried out.

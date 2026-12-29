@@ -18,6 +18,7 @@ data = "~/data"                   # becomes $OMS_DATA of every command
 scratch = "/scratch/me"           # becomes $OMS_SCRATCH
 setup = "module load cuda"        # runs before every command, also Slurm's
 tailscale = "nXyZ1CNTRL"          # its id there (or name, address), to show whether it is online
+# network_policy = "tailscale_required"   # nothing new goes there but over Tailscale
 notes = "A100s; long queue on weekdays"
 until = "2027-03-31"              # nothing new is started after this day
 enabled = true
@@ -56,6 +57,51 @@ name does not become it. Commands to that machine are then refused until you wri
 the new id. Without Tailscale, or while it does not answer, all else works as before, and `ssh`
 and its host keys alone decide.
 
+**Which Tailscale is asked.** The one that `tailscale` in your `PATH` talks to by itself.
+For another program or daemon, such as one you run without root, name it:
+
+```toml
+[network.tailscale]               # both optional; from `/` or `~/`
+binary = "~/.local/bin/tailscale"
+socket = "~/.local/run/tailscale/tailscaled.sock"   # given to each command as --socket=PATH
+```
+
+`oms machines`, `--discover`, `--ping`, `tailscale_required` below and `oms doctor` all ask
+that one. When it does not answer they say so and name it; no other daemon is asked in its place,
+as the same name can be another device in another tailnet. A daemon of your own is asked only once
+`socket` names it; `oms doctor --deep` says so where the usual one is silent and yours listens at
+the socket above. `oms doctor` shows the program, the socket, the state and this device's id. OMS
+never starts, stops or changes a daemon.
+
+`--discover --json` also has `relay`, `cur_addr`, `last_handshake`, `rx_bytes`, `tx_bytes`,
+`key_expiry` and `expired` of each device and how many troubles the daemon reports (`health`),
+`null` where Tailscale does not tell. An idle device has a relay, no current address and an old
+handshake, and is online all the same: OMS takes none of them for offline. `oms machines` says when
+a machine's key has expired or does so within 7 days.
+
+**Only over Tailscale.** `network_policy = "tailscale_required"` in `[machines.NAME]`, which
+needs `tailscale` there, refuses a new command, job or code transfer before anything is sent unless
+Tailscale, asked at that moment, knows the device, no other one has its name, and `ssh` goes to it.
+Where that is comes from `hostname` in `ssh -G`: each address that this computer finds for it must be
+one of the device's own in Tailscale. `/etc/hosts` or your network's name server may know a short name
+as another computer; write the device's address or full name as `HostName` then.
+
+A `ProxyJump` is refused, as another computer then decides where the name leads, and so is a
+`ProxyCommand` other than `tailscale nc %h %p` by the same program (the `tailscale` in your `PATH`, or
+`binary`) and `socket`. That one hands the name to the daemon itself. A daemon in userspace networking,
+as one without root is, carries nothing else, so it needs it in `~/.ssh/config`. With the two settings
+above:
+
+```
+ProxyCommand ~/.local/bin/tailscale --socket=$HOME/.local/run/tailscale/tailscaled.sock nc %h %p
+```
+
+Earlier runs are still followed, stopped and collected, and the machine can be looked at, under the
+checks that hold without the policy. Host keys are checked by `ssh` as you have set it. There is no
+other value. What you may look for as `ssh_only` is a machine without `tailscale`, and
+`tailscale_preferred` is one with `tailscale` and no policy: Tailscale is asked, and `ssh` and its
+host keys decide alone while it does not answer.
+
 **Testing a route.** `oms machines --ping lab` explicitly sends up to five Tailscale pings
 (two seconds each) to one uniquely named device of your own, even if `online` is false.
 Use the name from `--discover`, not an SSH alias, address or device ID. This requires a fresh
@@ -69,8 +115,9 @@ between replies. A relayed pong still proves reachability, not permission to run
 driver and the newest CUDA it runs, the CUDA toolkit (`nvcc`), programs, the room in `root`, `data` and
 `scratch` and, with Slurm, the partitions, their free processors and GPUs and your accounts. Behind a login node
 its own hardware is named as that and not as the cluster's. What could not be read is
-`unknown`, never 0; a GPU counts as free when no program computes on it and at most 1 GB of its
-memory is in use. The answer is kept: for a
+`unknown`, never 0; a GPU counts as free when no program computes on it, no run of OMS has
+[reserved it](#reserve-what-a-run-needs) and at most 1 GB of its memory is in use. Of one that is
+not free it says how much memory can still be reserved. The answer is kept: for a
 minute another call does not connect again, `--refresh` does, and `oms machines
 --refresh` asks every machine that may be used. When a machine does not answer, its last answer is shown with its
 age, and load, free memory and free GPUs as they were `then`; the command then ends with
@@ -88,6 +135,16 @@ machine's settings or this project's result rules differ from startup, the affec
 runs show saved state only. Review the new settings before reloading OMS. This does not
 restart workers, reload their provider policy or change existing grants. When adding the
 first machine, reload Pi to expose the tool if it was hidden at startup.
+
+Keep a machine's `host` and `root` as they are while something runs there. A run
+belongs to the ones it was started with. Under others OMS asks nobody about it, as a
+machine that does not know it would call it lost: it keeps its last state, and `attach`,
+`--stop` and `--get` say what to restore. This holds also when only the `ssh` alias of
+the same machine was renamed. Once a run has ended, `attach ID` fetches what is still
+owed from the new place. OMS does not see that an alias in `~/.ssh/config` now leads
+elsewhere; `tailscale` names the device itself. Which edits also stop
+the timer from looking is under [When nobody looks](#when-nobody-looks). Runs started by an OMS without this
+check are protected once you `attach` them.
 
 If status fails, the HUD labels previously seen live jobs `saved only` and retries.
 A job pinned to a Tailscale device stays unverified if you remove `tailscale`.
@@ -176,7 +233,8 @@ benchmarks keep the name. Runs of the same commit with another dataset or versio
 code, so what a project prepares beside its code from one is not taken for the other.
 
 **Check the execution environment.** Repeat `--require KEY=VALUE` to check the
-command host or the allocated Slurm batch node before the work starts.
+command host or the allocated Slurm batch node before the work starts. Without Slurm
+`gpus`, `gpu`, `vram_mb`, `cpus` and `ram_mb` [reserve](#reserve-what-a-run-needs) instead.
 
 ```bash
 oms on lab --require program=g++ --require file=config.toml --require dir=vendor/pkg -- make
@@ -188,8 +246,8 @@ oms on hpc --submit --data samples@1 --require dataset=x --require results_mb=10
 `--data` and a relative path that resolves inside the selected dataset. For a file
 elsewhere use `file=PATH`. `dir` expects a nonempty
 directory. `scratch_mb` checks free MiB on `$OMS_SCRATCH` (otherwise `$TMPDIR` or
-`/tmp`), `results_mb` on the current directory. Only GPU checks (`gpu=MODEL`,
-`gpus=COUNT`, `vram_mb=FREE`) need Python 3 and a loadable CUDA driver and runtime.
+`/tmp`), `results_mb` on the current directory. In a Slurm job `gpu=MODEL`,
+`gpus=COUNT` and `vram_mb=FREE` need Python 3 and a loadable CUDA driver and runtime.
 They check the first COUNT visible devices (one by default) through the runtime.
 A failed check exits 78 before the payload starts. The checks share a 30 second limit.
 
@@ -218,13 +276,18 @@ example is [`tests/fixtures/compute`](../tests/fixtures/compute/README.md).
 
 **Results come here once.** `attach ID --get PATTERN` fetches files of a run into
 `~/.local/state/oms/remote/files/`, in a directory for each run (and for each time Slurm ran it), and prints that
-directory. `oms machines`, `attach ID` and the agent say where they are, also without the machine. A transfer that breaks goes on where it stopped, a file gets its name only when it is whole, and
+directory. `oms machines`, `attach ID` and the agent say where they are, also without the machine. A transfer that breaks goes on where it stopped, a file gets its name only when it is whole and on disk, and
 where Git is available at both ends its checksum must be that of the file there, including
 files larger than 200 MiB. A size-only transfer stays labelled as such. A file that came is not sent again and never
 replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
-directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
-the files that match come by themselves once a run has ended: when `on` or `attach` follows it, and also when an open Pi
-or the agent looks and finds it ended. What did not come then is tried again for a day, each time after a longer pause.
+directory (`.json`) names machine, size, time and checksum of each file, and under `provenance` the commit, dataset,
+command, job, times and exit code of the run, also once its record is gone. With `[projects.NAME.results]` the log and
+the files that match come by themselves once a run has ended: when `on` or `attach` follows it, when an open Pi
+or the agent looks and finds it ended, and else by [the timer](#when-nobody-looks). What did not come then is tried again within 30 days of that end: after five minutes, then after twice as long each
+time, until the machine has answered nine tries, 21 hours in all. `attach ID` begins them anew. A machine that does not
+answer uses up no try. It is left alone for one minute, then for longer each time up to 15 (and up to a fifth more, so
+that not everyone comes back at once), and for an hour after it refused the login; then one connection asks again, whatever
+the number of runs with results there.
 Files that were there before the run got its copy do not come. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
 nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. Each repository has a 10 GiB automatic collection allowance. Explicit
 `--get` still works when it is used up. Required files come first, followed by JSON, CSV and
@@ -303,7 +366,97 @@ resuming. If they cannot be reconciled, leave submission blocked.
 
 **A broken connection is not a failure.** A command goes on there without the connection, and
 `on` and `attach` take up the output where it stopped. If nobody can tell how something stands, OMS says
-that. It never starts it again, here or on another machine.
+that. It never starts it again, here or on another machine. On Linux a timer keeps looking after you left.
+
+### When nobody looks
+
+On Linux with a systemd user manager, `oms on`, `oms attach` and an open Pi start a timer for
+as long as something that you started or attached still runs elsewhere or has results to bring.
+It is the one that [schedules](architecture.md#schedules) use. It asks each machine for all of
+its runs at once, every two minutes, and then fetches their results one after the other.
+It only looks and fetches: it starts, releases, cancels and ends nothing, and asks no model. A
+job that stayed on hold waits for an open Pi or `oms attach ID`. While a client follows a
+command, the timer leaves it to that client. When nothing is left the timer stops by itself.
+
+```bash
+oms schedule                              # `remote`: each run, when it is asked for next, or why not; `timer`: its unit
+systemctl --user list-timers 'oms-v2-*'   # the same from systemd
+```
+
+To end it:
+
+- for a run: `oms attach ID --forget`. That drops its record and gives up results that did
+  not come. What runs there goes on.
+- for a machine: `enabled = false`. Enabling it again follows its runs again.
+- for now: `systemctl --user stop UNIT.timer`, with the unit that `oms schedule` names. The next
+  `on`, `attach` or open Pi starts it again while something waits.
+
+Nobody asks for a run once the machine's `host`, `root` or `setup` or the project's result
+rules are others than when you started or attached it, until you restore them or attach it
+again. Other edits, also to `until`, change nothing about it. A run is given up when its machine answers
+for seven days after its last news without knowing it, or does not answer 700 times in a row,
+about eight days. Its state stays as it was last seen, and `attach` follows it again. Runs of an OMS without
+this timer are followed once you attach them.
+
+The timer ends at a reboot, and at logout unless you linger. The next `on`, `attach` or Pi starts it again;
+`oms schedule startup` does so at login, or at boot if you linger; at boot only a key that works
+without your login's agent is of use. It logs in with the key agent of when it was started, and
+never asks: a key that wants a password, a touch or a confirmation needs an agent that holds
+it. Without systemd `on` and `attach` say that no timer runs; then an open Pi or `attach`
+brings the results.
+
+If the machine there loses power, a run on it is lost: OMS says so and starts nothing again. Slurm itself may run
+a job again. Before a command starts, or `sbatch` gets a job, OMS has the copy and the files of the run written to
+the disk there and waits up to 15 seconds for it; after that it says so and goes on. What your command writes is
+not covered: a file from about the last half minute before the loss can be there with nothing in it, and it is
+fetched like that, also as a `required` result. Look at the results of a lost run before you use them, or let the
+command `sync` what must survive.
+
+### Reserve what a run needs
+
+Where no Slurm shares out a machine, a run that says what it needs has it for itself until it ends:
+
+```bash
+oms on lab --require gpus=1 -- python train.py          # all that is left of one GPU
+oms on lab --require vram_mb=20000 --require cpus=4 -- python train.py   # shares a GPU
+oms reserve --require vram_mb=20000 -- python train.py  # the same on this computer
+oms reserve --require gpus=1 -- bash                    # keep one for yourself until you leave that shell
+```
+
+`oms reserve` becomes the command: its exit code, signals, input and output are the command's own. It works in
+Pi's `bash`, also with `background: true`. It sees the reservations of `oms on` on that machine and the other way
+round. A command within a reservation cannot reserve again: ask for all of it at once.
+
+- `gpus=N`, `gpu=KIND` and `vram_mb=N` (each implies one GPU) choose the cards with most memory left and set
+  `CUDA_VISIBLE_DEVICES` to their UUIDs. With `vram_mb` a card is shared when that much is left on each. Without
+  it the run gets all that is left of a card that no other reservation is on; programs outside OMS may be there.
+- `cpus=N` and `ram_mb=N` are counted against what the login may use. They limit nothing.
+- What other reservations hold, a run waits for, first come first served and at most a day, and says for whom. One
+  that waits for a GPU does not hold up work without one. For anything else nobody knows an end: too much, used
+  by programs outside OMS, or not readable. That is refused at once with the reason and exit code 78.
+- The run's own processes keep the reservation, so it ends with the last of them, however that ends, and also outlives
+  OMS and its connection. A daemon that the command leaves behind keeps it too. OMS never ends a program for it.
+- `CUDA_VISIBLE_DEVICES` of your login files or `setup` limits the choice when it has whole UUIDs, or numbers
+  where there is one card or `CUDA_DEVICE_ORDER=PCI_BUS_ID`; otherwise the run is refused.
+
+What to know about it:
+
+- Only runs that say what they need are kept apart. Others count by the memory they use already, and
+  one that starts a moment later can take what was free. A run that uses more than it said is not stopped.
+- The checks of `file`, `dir` and the like come before the wait. Time spent waiting is not running time, and
+  how long it was is not known afterwards.
+- For a benchmark put it in front: `oms reserve --require gpus=1 -- oms bench NAME --metric M -- COMMAND`. The other way
+  round its wait would count as the run's time, so OMS refuses that. A script that reserves in its middle is not seen.
+- Reserved GPUs are not tried through CUDA: a broken CUDA installation shows as the program's own error. A card
+  that is divided (MIG), a machine without `nvidia-smi` or `flock`, and a login node (there use `--submit`) are refused.
+- `sudo` closes the lock and drops the environment, and a container gets neither, so the program sees all GPUs unless
+  it is told. After `sudo` alone the reservation ends at once; here the shell keeps it:
+  `-- 'sudo env CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES PROGRAM; exit $?'`. For Docker:
+  `-- 'docker run --gpus "\"device=$CUDA_VISIBLE_DEVICES\"" IMAGE'`.
+- It needs `flock` on the file system of the home there. Runs of different users, or with different homes,
+  do not see each other's reservations, only the memory in use.
+- Many that wait look one after the other, each about every ten seconds. Where `nvidia-smi` is slow, a new run may be
+  refused after a minute because others are looking.
 
 ## Slurm
 
@@ -413,9 +566,11 @@ also those that OMS did not submit, by machine and number: the same number on tw
 jobs. OMS only reads them. It never cancels, holds, releases, requeues or submits a job it did not
 submit, and never takes one over. A job of OMS shows its OMS id, but only while Slurm shows it
 in the directory it was submitted from and not submitted before OMS began it: Slurm gives a number
-again once its job is gone. `attach --stop` cancels nothing else, and nothing after the job ended. Only the queue names a job's log
-file, and only for a few minutes after its end; a cluster without accounting shows no ended jobs and
-says so.
+again once its job is gone. `attach --stop` cancels nothing else, and nothing after the job ended. That Slurm
+took the cancel stays in the record as `stopping`, as the job can go on for a while; a login of
+[`oms web --control`](web.md#letting-it-act) stops one in the same way. Only the queue names a
+job's log file, and only for a few minutes after its end; a cluster without accounting shows no
+ended jobs and says so.
 
 All machines are asked at once, each for at most 20 seconds (15 for the agent): the rest is shown
 while one is slow, with what it said last. An unreachable machine says nothing about its jobs.
@@ -433,7 +588,7 @@ A job must fit one node of a permitted partition that is up, with its GPUs, proc
 memory together, the most that the partition gives of a node, and the time limit. Where all such nodes are
 down, drained or reserved, the answer is `unknown`. OMS does not add up nodes or overlapping partitions or treat
 different models on one node as the same GPU. On a machine without Slurm, what is in use now does
-not count, as nothing queues there, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
+not count, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
 then exclusions. Within a tier it prefers enough free now, then a machine
 whose data was checked, then one where it is only registered, then GPU preference,
 a requested build cache marker, free GPUs (or processors) and finally machine name.
@@ -515,7 +670,8 @@ zero. Do not sum these ranges.
 `phase_sum_secs` instead adds the five measured phases of one run, combining
 controller milliseconds before rounding down. `history.phase_sum` ranges over
 such sums only. Missing any phase (including a collection receipt), multiple
-tasks or overflow leaves the sum unknown. The sum misses intervening waits,
+tasks or overflow leaves the sum unknown. So does a run that reserved something: how long
+it waited there is unknown, and so is its queue phase. The sum misses intervening waits,
 earlier Slurm attempts and any separate validation step.
 
 `through_collection_ms` is a separate **wall interval**, not another phase.
@@ -543,13 +699,15 @@ as CLI JSON. The comparison reuses the existing records, not an extra SSH call.
 
 The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
 of this project there with how long it took; without Slurm also the room in `root` and `scratch` and the commands of
-OMS that run there now, whose GPU use may only begin. OMS estimates no waiting or running time.
+OMS that run there now, whose GPU use may only begin; GPU memory that they reserved is
+counted, processors and memory are not. OMS estimates no waiting or running time.
 
 `--gpu-type` accepts a single kind or up to eight comma-separated alternatives in
 preference order. OMS tests each kind independently on the same reading. It never
 adds together the available cards of two alternatives to satisfy the requested count.
-On idle workstation cards, `--vram-gb` compares the requested size against free
-memory after subtracting current use such as the display server.
+With `--vram-gb` a card without Slurm counts as available when that much of it can still be
+[reserved](#reserve-what-a-run-needs), also beside a program that uses the rest. Without it only a
+free card counts, though a reservation without `vram_mb` would also start on what is left of a used one.
 
 A missing reading, incomplete job array, or unverified allocation on a
 configured account cannot establish eligibility. The free count is conservative

@@ -3882,6 +3882,207 @@ Worktree status, object IDs and a second HEAD read protect the clean comparison.
 Ambiguous edits still pay for a snapshot. A later guard also uses that fallback
 when a staged deletion appears alongside an untracked file of the same name.
 
+## The web server and what it costs without it (2026-12-29)
+
+`oms web` built with the feature at 918f1a748, release, one workstation (20 cores, load 1 to
+3), a private synthetic store, no model and no other machine. Data:
+`docs/evidence/web-server.jsonl`, made by `scripts/web-bench.py`.
+
+| | 30 projects, 1,000 runs | 100 projects, 3,000 runs | goal at 30 |
+|---|---:|---:|---:|
+| overview from a snapshot older than 2 s, n = 12, p50 / p95 | 37 / 54 ms | 82 / 90 ms | 200 ms |
+| overview again at once, n = 100, p95 | 0.2 ms | 0.7 ms | 50 ms |
+| memory (RSS) after 600 requests | 19 MiB | 28 MiB | 50 MiB |
+| CPU without a page, 60 s | 0.0% of a core | 0.0% | 1% |
+| CPU with five open pages, 60 s | 0.4% | 0.9% | |
+| programs started while nothing changes, with none or five pages | 0 | 0 | 0 |
+| a changed record until five pages are told, n = 10 x 5, p95 | 0.8 s | 0.8 s | 1 s |
+| a page of 64 KiB out of a 100 MiB log, first or last, n = 100, p95 | 1.4 ms | 1.2 ms | |
+| 50 runs at work of which 25 change a second, five pages on that log, 60 s: CPU | 4.4% | 8.8% | |
+| the same: memory / overview p95 once a second | 22 MiB / 52 ms | 34 MiB / 95 ms | 50 MiB / 200 ms |
+
+Telling the pages took 8.8 s before for a run that had ended already, first in every store and
+then only in one of more than 2,000 runs, where each ended one was looked at every 10 s. Now
+the 2,000 that changed last are always looked at every second. The table has the best case:
+the run that changed last. An ended run that is not among those 2,000 can still take ten
+seconds the first time. The runs at work are records that the measuring program rewrites, not
+agents. While runs change and a page is open, each new overview asks tmux once for the
+sessions, about once a second. The page loads 44 KB of script (gzip, goal 300 KB); there is no
+other request to the network.
+
+For 70 minutes about 20 synthetic runs changed all the time and six pages came and went
+(`docs/evidence/web-soak.jsonl`, 918f1a748, 30 projects): 9,626 requests without an error, 8,694
+runs made, 524,994 events, 490 connections closed and opened again. Memory was 21.9 MiB after a
+minute and at the end, open files 21 to 23, threads at most 5, p95 of a minute at most 56 ms,
+the slowest answer 82 ms, CPU 4.4% of a core. tmux was asked 3,938 times.
+
+Without the feature the same source at 1517466bc was compared with `main` at 2d94178a6, three
+rounds of 15 in turns (`docs/evidence/web-cli.jsonl`). `--version`, `machines` and `projects`
+over 0 to 10,000 runs differ by -5% to +6% at the median of the rounds, in both directions,
+and single rounds by more: no regression above the noise, and no proof of the goal of 5%. Peak
+memory of `--version`, `machines`, `projects` and `agents` in an empty home is 5.3 to 8.5 MiB,
+and 5.7 to 9.2 MiB on `main` (median of 3 each).
+
+Again at 869423843 against `main` at 932245838, each command of one build right beside the same of
+the other, in random order on one core, an empty home, n = 200 to 400 pairs: `--version` takes 0.62
+instead of 0.61 ms, `machines` 1.53 instead of 1.50, `projects` 0.87 instead of 0.84 and `agents`
+0.88 instead of 0.85. The median pair differs by 0.02 to 0.04 ms, 2.5 to 4%: slower, and within
+the goal of 5%. The last build, 19cebe795, was 0.03 to 0.06 ms faster than the same `main` in the same
+comparison: the sign changes from build to build, so no difference is shown. The binary grows from
+15,034,568 to 15,819,368 bytes; the web adds 1.8 MB more where it is asked for.
+
+The server at b625545d0, with conversations and all other pages, beside the long run below: an
+overview from an old snapshot p50 / p95 32 / 42 ms (n = 12), 20 MiB, 0.0% CPU without a page
+and 0.2% with five, a change told after 0.8 s (n = 50). At 0a995de78, on a busier computer: 43 / 55 ms,
+20 MiB, 0.0% and 0.5%, 0.8 s, and with 50 runs at work and five pages 3.5% CPU and 23 MiB.
+
+In headless Chromium 67 checks at the six sizes from 1920 x 1080 to 360 x 800, light and dark,
+found nothing wrong: every view, live output, a restart of the server, hostile text, and runs of
+fake providers. The same 67 checks passed in Firefox and in WebKit (Playwright 1.60,
+headless Linux builds, so not Safari itself). Not measured: a phone, and Tailscale Serve in between:
+Serve refused the web's Unix socket without root ("Serving a path or Unix socket requires root").
+
+### Three projects with real sessions and workers
+
+One workstation, a private home, three disposable repositories, three Pi sessions with a local
+Qwen4 as main model and workers, no model outside the computer
+(`docs/evidence/web-live.jsonl`, the sessions at 1517466bc, the browser at 918f1a748). Each Pi
+got the same words: start two agents, one to read and one to write. Each reported the codeword
+of its own project, and none that of another. Then six workers ran at once. From the page one
+was cancelled, one patch applied and one rejected; only the project of the applied one
+changed. After 30 changes of project, closing the page and coming back, the other five workers
+had ended and the Pi sessions were there. A new run was on an open page after 0.3 to 0.4 s (n
+= 6). This shows that the parts work together and says nothing about how well a model chooses
+to delegate: it was told to.
+
+### A long run with real sessions
+
+For 75 minutes three Pi sessions with the local Qwen4 worked in three projects while a program asked
+for every page and followed two event streams (`docs/evidence/web-long-run.jsonl`, b625545d0). All 98
+messages from the page ran once. The program counted 97 answers as right; it read one too early.
+63,921 requests had no error, p50 0.8 ms, p95 7.3 ms, 50 ms at most. The server was started anew after
+15 minutes. Of the new one the memory was 14.9 MiB after 5 minutes, 18.6 MiB after 15 and 18.5 MiB from
+then to the end; it had 18 files open, 15 at the end, and no process was left behind.
+
+Two Slurm jobs of eleven minutes on a real cluster (CPU, one after the other) ended with success. While
+the first ran, the main did two other tasks and did not ask about the job once. It got one notice at the
+end with the files fetched, and said nothing by itself until it was asked. The second went on after
+its Pi was closed. After a restart of the server the old login was refused and the sessions were
+there; after a SIGKILL of a core all three projects answered. One trial of each.
+
+Once more with 0a995de78 (`docs/evidence/web-chat-live.jsonl`, the last lines): the main sent a job of
+eleven minutes away, had two other tasks done after 14 s and did not ask about the job. When it ended the
+main was told once and named the right checksum of the result by itself. Here it had put `oms attach ID` in
+the background, as the answer to the submission says; without that nobody tells it.
+
+### Browsers without a login at the same time
+
+The server ends the oldest connection without a login when there are too many. The limit was 12, and one
+browser takes 6 at once, or up to 11 through a proxy that speaks HTTP/2 as Tailscale Serve does (a stand-in
+made for this). With two browsers behind it 1 of 144 openings stayed at "Loading" for ever, and with four
+direct ones 6 of 201. With the limit of 48 since 0a995de78 none did: 489 openings by four direct ones, and 123,
+233 and 402 by one, two and four behind the proxy. The real Serve was not tried.
+
+### Talking to Pi from the page
+
+Three Pi sessions in terminals of a private home, the local Qwen4, headless Chromium
+(`docs/evidence/web-chat-live.jsonl`, build 0a995de78). All 28 checks passed. Words from the page and
+words typed in the terminal went to the same session, and each saw the other's. Three orders that
+were sent at the same time stayed in their own projects. The answer was on the page while it was
+written, first after 0.3 s. Pi went on while the browser was closed, and a second browser of a
+phone's size had all of it. The same message id sent five more times gave one run. Stop ended the
+turn and its command, not Pi. Twenty seconds of looking at three conversations asked the model
+nothing: a counter of the model server says so. New words are on the page after one to two
+seconds, not within the one second that was the goal. One trial each.
+
+The browser check of the repository (`scripts/web-check.mjs`: conversations, questions, messages
+whose fate is unknown, a lost server, long texts, all states at six sizes, light and dark) passes in
+Chromium, Firefox and WebKit (Playwright's headless Linux builds). It is against a Pi made up for
+the test; the runs above are against the real one.
+
+### Remote runs that nobody waits for
+
+A cluster login node over real SSH, the real systemd user timer, no Slurm job, the client
+killed after 20 to 25 s each time (`docs/evidence/remote-unattended.jsonl`). A command of 326
+s went on, and the timer brought its 1.06 GB in five files, each with the checksum of the
+original, and then ended. In a second run the SSH connection of the timer's fetch was killed
+at 103 and at 403 of 700 MB: the same look connected again and went on, and the file has the
+checksum of the original. A file that was damaged here afterwards was named and not
+overwritten; once moved away by hand it came again, alone, in 6 s. A command stopped from the
+page was gone there 1.3 s later. A Slurm job and a requeue follow below.
+
+On the same computer a rootless `tailscaled` runs with a socket of its own and no system
+daemon. With both named in `[network.tailscale]`, `oms machines --discover` listed the 8
+devices that the daemon's own CLI knows, and a path without a socket was named instead of
+asking another (`docs/evidence/remote-tailscale-user.jsonl`). Twenty pings to each of the three devices that were on began over a
+relay (median 66 to 69 ms) and changed to a direct path (median 1 to 2 ms), with none lost. OMS has no
+part in that choice; no command of OMS was timed over a relay.
+
+### A real Slurm cluster, CPU only
+
+One small job at a time on a CPU partition, with limits of its own in a private configuration
+(`max_gpus = 0`, `max_jobs = 1`, `max_hours = 1`), build `918f1a748`. One trial each, so this shows
+that a path works and gives no rate ([records](evidence/remote-slurm-live.jsonl)).
+
+- Nobody waited: the timer fetched four files with equal checksums and ended itself.
+- The same request id sent twice, and an answer of `sbatch` that was lost on the way, each led to
+  one job.
+- Refused before any work: a time over the limit, a partition that is not allowed, a dataset version
+  that is not registered, and on the node a missing program and a missing GPU (exit 78).
+- A cancelled job was CANCELLED, and the second cancel was refused. Of a failed array only the failed
+  index ran again. A requeue in the middle was followed as the same run to its end.
+- A job sent without OMS was listed, its stop was refused, and it ended by itself.
+
+No GPU job was sent.
+
+### Power loss on either side
+
+Two virtual machines, one with OMS and one with sshd and Slurm 23.11 on one node, `kill -9` of the
+virtual machine as the loss ([records](evidence/remote-power-loss.jsonl)). The disk there was ext4 that
+commits every 5 s. Before is `918f1a748`, after is `60b4b2443`; each try had a new copy.
+
+| Loss | Before | After |
+| --- | --- | --- |
+| there, 1 to 5 s after a command began | 9 of 9 "running" for ever, `attach` never ended, `--stop` refused | 7 of 7 lost, and so at 0.3 and 10 s |
+| there, 1 to 5 s after `sbatch` took a job. Slurm ran it again by itself after 5 s; before that it kept it on hold until it was let go by hand | 3 of 4 COMPLETED with exit 0 **without their work**; Slurm never ran the fourth | 5 of 5 did it, one of them after 0.3 s |
+| there, then `attach --stop` of a job whose files were empty | 2 of 2 refused | no such files; 4 of 4 cancelled |
+| there, then the next commit of the project | 11 of 15 refused; three more, in a repository that the new build had set up, ran | 22 of 22 ran |
+| here, once the command began there | 4 of 5 followed by nobody | 5 of 5 fetched with nobody there |
+
+A file that was not yet on the disk is there after a loss with nothing in it, and a batch script of
+nothing ends well. An earlier series had one more such job, and two copies that stayed whole. The
+next commit fails because of the project's Git repository there: a ref to an empty object refuses
+every push. The new build also mended one that a loss had damaged under the old build.
+
+To write the copy to the disk first adds this to each start, by the medians of 7: 0.12 s with 8
+files and 0.16 s with 3000, and 2.0 s and 2.6 s while another program there wrote as fast as it could.
+
+Checked once more with the new build, one trial each, all with equal checksums and nothing run
+twice by OMS: a restart here during a run and a Slurm job, two losses here during a transfer of
+400 MB, a restart there during two runs (both lost), and a loss there 50 s into a Slurm job, which
+Slurm ran again.
+
+The repair of a repository of which only one object was emptied, and what is done with a run whose files
+were emptied by an older build, came later. `89b98302d` has them: 9 of 9 more losses and restarts went as
+in the column "after". No loss there left such a run or repository, so only the tests with the real script
+show these two.
+
+Not covered: what the command itself writes. A run that had ended 12 s and 32 s before a loss was
+lost, and its small result files came empty in a collection that is called complete. In a virtual
+machine the host keeps what the disk was told, so nothing here shows how a real disk with a cache
+of its own behaves, and NFS and Lustre were not tried. After a loss `sacct` can show a job as
+RUNNING for ever; OMS counts it and refuses new jobs until its record is forgotten or an
+administrator repairs the accounting.
+
+### A reserved GPU beside a model server
+
+An RTX PRO 6000 with 97,887 MiB of which vLLM held 49,516 without a reservation
+(`docs/evidence/remote-reserve-gpu.jsonl`). Of three CUDA programs that asked for 18,000 MB
+each two ran together and the third waited, and began 1.3 s after they had ended. All three
+products equal the CPU's. 60,000 MB was refused with vLLM's PID. After `SIGKILL` of a holder
+the next command had the memory in 0.2 s. vLLM's memory did not change; its speed was not
+measured. One computer: no GPU machine over SSH was tried.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),

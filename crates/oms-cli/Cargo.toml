@@ -12,10 +12,18 @@ description = "oms command line and stdio server"
 name = "oms"
 path = "src/main.rs"
 
+[features]
+# `oms web`: OMS in a browser.
+web = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:serde", "rustix/net", "tokio/net"]
+
 [dependencies]
 clap.workspace = true
+http-body-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 oms-core.workspace = true
 rustix.workspace = true
+serde = { workspace = true, optional = true }
 serde_json.workspace = true
 tokio.workspace = true
 

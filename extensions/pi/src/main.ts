@@ -81,21 +81,22 @@ function covered(ctx: ExtensionContext): string {
 	return names.length ? `a model of ${names.slice(0, 5).join(", ")}` : "another model";
 }
 
-/** Stops every request Pi announces to an extension. Asking for the policy starts the core. */
-export function guard(pi: ExtensionAPI, core: Pick<Core, "policy" | "problem">): void {
+/**
+ * Stops every request Pi announces to an extension. Asking for the policy starts the core.
+ * Returns why a request would be stopped now, for whoever wants to know before sending.
+ */
+export function guard(pi: ExtensionAPI, core: Pick<Core, "policy" | "problem">): (ctx: ExtensionContext) => Promise<string | undefined> {
 	const stopped = async (ctx: ExtensionContext): Promise<Main | undefined> => {
 		const main = inspect(ctx);
 		if (!main || main.billing === "verified_subscription" || main.billing === "local") return undefined;
 		return allowed(main, await core.policy()) ? undefined : main;
 	};
-	const explain = (ctx: ExtensionContext, main: Main) =>
-		ctx.ui.notify(
-			core.problem
-				? `OMS did not send this: ${describe(main)}. It cannot read whether you allow that: ${core.problem}`
-				: `OMS did not send this: ${describe(main)}. OMS is set to subscriptions only. Pick ${covered(ctx)} with /model, ` +
-						`or add "${main.provider}" to allow_main_providers under [billing] in ~/.config/oms/config.toml.`,
-			"error",
-		);
+	const why = (ctx: ExtensionContext, main: Main) =>
+		core.problem
+			? `OMS did not send this: ${describe(main)}. It cannot read whether you allow that: ${core.problem}`
+			: `OMS did not send this: ${describe(main)}. OMS is set to subscriptions only. Pick ${covered(ctx)} with /model, ` +
+				`or add "${main.provider}" to allow_main_providers under [billing] in ~/.config/oms/config.toml.`;
+	const explain = (ctx: ExtensionContext, main: Main) => ctx.ui.notify(why(ctx, main), "error");
 
 	pi.on("input", async (event, ctx) => {
 		const main = await stopped(ctx);
@@ -121,4 +122,8 @@ export function guard(pi: ExtensionAPI, core: Pick<Core, "policy" | "problem">):
 		const main = await stopped(ctx);
 		if (main) ctx.ui.notify(`OMS will not send to ${describe(main)}.`, "warning");
 	});
+	return async (ctx) => {
+		const main = await stopped(ctx);
+		return main && why(ctx, main);
+	};
 }

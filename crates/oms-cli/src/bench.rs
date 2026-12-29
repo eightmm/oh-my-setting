@@ -319,6 +319,11 @@ async fn here(
     json: bool,
 ) -> Result<(Record, Tail)> {
     let line = remote::line(&args.command);
+    if line.trim_start().starts_with("oms reserve ") {
+        return Err(Failure::invalid(
+            "put oms reserve before oms bench, or its wait counts as the run's time",
+        ));
+    }
     let (head, changed, tree) = bench::identify(cwd, store).await?;
     let (started_at, clock) = (oms_core::now(), std::time::Instant::now());
     let mut child = tokio::process::Command::new("sh");

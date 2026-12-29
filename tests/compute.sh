@@ -41,6 +41,38 @@ while IFS=$'\t' read -r card kind expected; do
     if OMS_TEST_CARD="$card" check_gpu "gpu=$kind" 2>/dev/null; then got=yes; else got=no; fi
     [ "$got" = "$expected" ] || fail "$card as $kind: expected $expected, got $got"
 done <"$here/../gpu-kinds.tsv"
+# So must the choice of a GPU without Slurm, which goes by the name in `nvidia-smi`.
+choose() ( # ARGUMENTS OF judge; its facts on standard input, words apart by ~
+    unset CUDA_VISIBLE_DEVICES
+    . "$here/../../../crates/oms-core/src/remote/reserve.sh"
+    tr '~' '\037' | judge "$@" | tr '\037' '~'
+)
+while IFS=$'\t' read -r card kind expected; do
+    kind=$(printf '%s' "$kind" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9')
+    case $(printf 'gpus~works~\ngpu~G1, %s, 100, 0, 0, 1, 100\n' "$card" | choose 1-1 1 all "$kind") in
+    'take G1') got=yes ;; *) got=no ;;
+    esac
+    [ "$got" = "$expected" ] || fail "judge: $card as $kind: expected $expected, got $got"
+done <"$here/../gpu-kinds.tsv"
+# What is left of a card, and whether it is free: a program on it, display memory only,
+# memory without a program (a container hides it), divided, unreadable, an old answer.
+judged=$(choose <<'FACTS' | sed -n 's/^left~//p' | tr '\n' ' '
+gpus~works~
+gpu~G1, A, 40960, 1000, 7, 550.1, 39000
+gpu~G2, A, 40960, 1024, 0, 550.1, 39900
+gpu~G3, A, 40960, 1025, 0, 550.1, 39899
+gpu~G4, A, 40960, 1000, 0, 550.1, 39900
+gpu~G5, A, [N/A], [N/A], 0, 550.1, [N/A]
+gpu~G6, A, 40960, 0, 0, 550.1
+programs~read
+program~G1, 5, 900
+divided~G4
+FACTS
+)
+[ "$judged" = 'G1~39000~0 G2~39900~1 G3~39899~ G4~~ G5~~ G6~~1 ' ] || fail "judge: $judged"
+# Without a list of programs nobody can tell what is free.
+judged=$(echo 'gpu~G1, A, 40960, 0, 0, 550.1, 40000' | choose | sed -n 's/^left~//p')
+[ "$judged" = 'G1~40000~' ] || fail "judge without programs: $judged"
 ! check_gpu gpus=2 2>/dev/null || fail "accepted too few devices"
 ! check_gpu vram_mb=1024 2>/dev/null || fail "accepted too little memory"
 cp libs/libcuda.so.1 libs/libcudart.so.456

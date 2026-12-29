@@ -4,14 +4,15 @@ use super::{State, load};
 use crate::{
     billing,
     config::Paths,
-    process, scrub,
+    process, remote, scrub,
     store::Store,
     types::{Failure, Result},
 };
 use serde::Serialize;
 use std::{
     path::PathBuf,
-    process::{Command, Stdio},
+    process::{Command, Output, Stdio},
+    time::Duration,
 };
 
 /// Starts `oms schedule tick` apart from this process, where no timer does:
@@ -47,7 +48,7 @@ pub struct Timer {
     pub armed: bool,
     pub startup: bool,
     pub survival: &'static str,
-    /// Why agent work waits for an open Pi, when it does.
+    /// Why agent work and remote runs wait for an open Pi, when they do.
     pub note: Option<String>,
 }
 
@@ -78,7 +79,7 @@ pub fn armed(store: &Store) -> bool {
 pub fn timer(store: &Store) -> Timer {
     let (unit, armed) = (unit(store), armed(store));
     let note = (!armed)
-        .then(|| "no systemd user timer runs; agent schedules fire only while a Pi is open".into());
+        .then(|| "no systemd user timer runs; agent schedules fire and remote runs are looked at only while a Pi is open".into());
     let startup = service(store).is_ok_and(|(file, link, contents)| {
         std::fs::read_link(link)
             .as_ref()
@@ -95,7 +96,7 @@ pub fn timer(store: &Store) -> Timer {
 }
 
 /// An observation of lifetimes, never evidence that any particular job survived.
-const SURVIVAL: &str = "Pi foreground and background commands depend on Pi. Closing the terminal can end both. Reattach a running tmux session with tmux attach. Detached schedule workers can outlive Pi while logged in. None survives a workstation reboot. User startup can rearm pending schedules at login or at boot with linger. SSH work may continue remotely after a disconnect. Slurm owns accepted jobs even across local reboots. Check oms attach ID before any resubmission.";
+const SURVIVAL: &str = "Pi foreground and background commands depend on Pi. Closing the terminal can end both. Reattach a running tmux session with tmux attach. Detached schedule workers can outlive Pi while logged in. None survives a workstation reboot. User startup can rearm pending schedules and remote runs at login or at boot with linger. SSH work may continue remotely after a disconnect. Slurm owns accepted jobs even across local reboots. Check oms attach ID before any resubmission.";
 
 /// The user manager reads this once when starting its default target. Never
 /// persist the invoking environment or restore a session's paid approval.
@@ -191,9 +192,8 @@ pub fn restore(store: &Store, identity: &str) -> Result<()> {
             "this user manager selected a different OMS state directory",
         ));
     }
-    if load(store)?
-        .iter()
-        .any(|s| s.state == State::Active && s.agent())
+    load(store)?;
+    if work(store)
         && let Some(reason) = arm(store)
     {
         return Err(Failure::invalid(reason));
@@ -212,7 +212,7 @@ fn program() -> Option<PathBuf> {
 }
 
 /// Makes sure the timer that runs `oms schedule tick` runs, while agent work is
-/// scheduled. It is no installed unit: systemd forgets it at a reboot, and at logout
+/// scheduled or a remote run is followed. It is no installed unit: systemd forgets it at a reboot, and at logout
 /// unless the user lingers; the next core arms it again. Blocks for a moment.
 /// Returns why it could not.
 pub fn arm(store: &Store) -> Option<String> {
@@ -245,7 +245,11 @@ pub fn arm(store: &Store) -> Option<String> {
             .output()
     };
     let mut out = start();
-    if !out.as_ref().is_ok_and(|o| o.status.success()) {
+    if let Some(why) = refusal(&out) {
+        // The tick that stopped the timer may just be ending, and has the name until then.
+        if why.contains("already loaded") {
+            std::thread::sleep(Duration::from_secs(1));
+        }
         // What an earlier one left behind holds the name.
         systemctl(&[
             "reset-failed",
@@ -254,6 +258,11 @@ pub fn arm(store: &Store) -> Option<String> {
         ]);
         out = start();
     }
+    // Another process may have armed it at the same time.
+    refusal(&out).filter(|_| !armed(store))
+}
+
+fn refusal(out: &std::io::Result<Output>) -> Option<String> {
     match out {
         Ok(o) if o.status.success() => None,
         Ok(o) => {
@@ -268,20 +277,27 @@ fn agent_work(store: &Store) -> bool {
     load(store).is_ok_and(|all| all.iter().any(|s| s.state == State::Active && s.agent()))
 }
 
-/// Stops the timer once no agent work is scheduled, under the book's lock, so that
-/// none is added meanwhile; a core arms it again for work added after.
+/// What needs somebody while no Pi is open.
+fn work(store: &Store) -> bool {
+    agent_work(store) || remote::next(store).is_some()
+}
+
+/// Stops the timer once there is no such work, under the book's lock, so that none is added
+/// meanwhile; a core arms it again for work added after.
 pub fn settled(store: &Store) {
     let Ok(_held) = store.hold("schedules/lock", "the schedules are busy") else {
         return;
     };
-    if !agent_work(store) && armed(store) {
+    if !work(store) && armed(store) {
         systemctl(&["stop", &format!("{}.timer", unit(store))]);
     }
 }
 
-/// Arms the timer while agent work is scheduled.
-pub fn rearm(store: &Store) {
-    if agent_work(store) {
-        arm(store);
-    }
+/// Arms the timer while there is such work. Says why it could not.
+pub fn rearm(store: &Store) -> Option<String> {
+    // Not between the look and the stop of a tick that ends, which would stop it for this too.
+    let held = store.hold("schedules/lock", "the schedules are busy");
+    let idle = !work(store) || armed(store);
+    drop(held);
+    if idle { None } else { arm(store) }
 }

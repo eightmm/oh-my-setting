@@ -1,0 +1,129 @@
+// Building and updating the page. Every string from the server passes `clean` here, and
+// becomes a text node or a plain attribute: there is no innerHTML in this folder.
+
+const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[ -/]*[0-~]/g;
+// What `scrub::visible` in the core drops, shown here instead: it could hide words or turn them round.
+const UNSEEN = /[\0-\x08\x0b-\x1f\x7f-\x9f\u00ad\u034f\u061c\u115f\u1160\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2069\u3164\ufeff\uffa0\ufff9-\ufffb]|[\u{e0000}-\u{e007f}\u{e0100}-\u{e01ef}]/gu;
+
+export function clean(text) {
+  return String(text)
+    .replace(ANSI, "")
+    .replace(/\r\n?/g, "\n")
+    .replace(UNSEEN, (c) => `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
+}
+
+const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown"];
+
+/// h("a.row", {href}, "text", node, null): null and false are left out.
+export function h(what, attrs, ...children) {
+  const [tag, ...classes] = what.split(".");
+  const node = document.createElement(tag || "div");
+  if (classes.length) node.className = classes.join(" ");
+  for (const [name, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (ON.includes(name)) node[name] = value;
+    else if (name === "class") node.className = `${node.className} ${value}`.trim();
+    else if (name === "value") node.value = value;
+    else node.setAttribute(name, value === true ? "" : clean(value));
+  }
+  put(node, children);
+  return node;
+}
+
+function put(node, children) {
+  for (const child of children) {
+    if (Array.isArray(child)) put(node, child);
+    else if (child instanceof Node) node.append(child);
+    else if (child !== null && child !== undefined && child !== false) node.append(clean(child));
+  }
+}
+
+const key = (node) => node.dataset?.key;
+const alike = (a, b) => a.nodeName === b.nodeName && key(a) === key(b);
+
+/// Makes `have` look like `want` with as few changes as it can, so that focus, selection,
+/// typed text and opened details survive a refresh. What is in a `data-slot` is left alone.
+export function morph(have, want) {
+  if (have.nodeType === Node.TEXT_NODE) {
+    if (have.data !== want.data) have.data = want.data;
+    return;
+  }
+  for (const { name } of [...have.attributes])
+    if (!want.hasAttribute(name) && name !== "open") have.removeAttribute(name);
+  for (const { name, value } of want.attributes)
+    if (have.getAttribute(name) !== value && name !== "open") have.setAttribute(name, value);
+  for (const name of ON) have[name] = want[name];
+  if ("slot" in have.dataset) return;
+  const kept = new Map();
+  for (const child of have.children) if (key(child)) kept.set(key(child), child);
+  let at = have.firstChild;
+  for (const next of [...want.childNodes]) {
+    const same = key(next) ? kept.get(key(next)) : at;
+    if (!same || !alike(same, next)) {
+      have.insertBefore(next, at);
+      continue;
+    }
+    if (same === at) at = at.nextSibling;
+    else have.insertBefore(same, at);
+    morph(same, next);
+  }
+  while (at) {
+    const rest = at.nextSibling;
+    at.remove();
+    at = rest;
+  }
+}
+
+// Ages are by the server's clock: this device's may differ.
+let ahead = 0;
+export const clock = (server) => { ahead = server - Date.now() / 1000; };
+export const now = () => Date.now() / 1000 + ahead;
+
+export const known = (value) => (value === null || value === undefined || value === "" ? "unknown" : value);
+export const count = (n) => (typeof n === "number" ? n.toLocaleString("en-US") : "unknown");
+export const some = (n, one, many = `${one}s`) => `${count(n)} ${n === 1 ? one : many}`;
+
+export function short(n) {
+  if (typeof n !== "number") return "unknown";
+  if (n < 10_000) return count(n);
+  if (n < 999_500) return `${Math.round(n / 1000)}k`;
+  return `${(n / 1e6).toFixed(n < 99_500_000 ? 1 : 0)}M`;
+}
+
+export function span(secs) {
+  if (typeof secs !== "number") return "unknown";
+  const s = Math.max(0, Math.round(secs));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
+  if (s < 86_400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+  return `${Math.floor(s / 86_400)}d ${Math.floor((s % 86_400) / 3600)}h`;
+}
+
+/// One unit is enough for an age.
+export function age(at) {
+  if (typeof at !== "number") return "unknown";
+  const s = Math.round(now() - at);
+  const size = Math.abs(s);
+  const text = size < 60 ? `${size}s` : size < 3600 ? `${Math.floor(size / 60)}m`
+    : size < 172_800 ? `${Math.floor(size / 3600)}h` : `${Math.floor(size / 86_400)}d`;
+  return s < 0 ? `in ${text}` : `${text} ago`;
+}
+
+/// As much of the directories above as tells projects of one name apart, and null without any.
+export function apart(p, all) {
+  const above = (o, n) => String(o.root ?? "").split("/").slice(0, -1).slice(-n).join("/");
+  const twins = all.filter((o) => o.name === p.name && o !== p);
+  if (!p.root || !twins.length) return null;
+  let n = 1;
+  while (n < 6 && twins.some((o) => above(o, n) === above(p, n))) n++;
+  return above(p, n);
+}
+
+export function stamp(at) {
+  if (typeof at !== "number") return "unknown";
+  const d = new Date(at * 1000);
+  const two = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+}
+
+export const when = (at) => h("time", { title: typeof at === "number" ? stamp(at) : null }, age(at));

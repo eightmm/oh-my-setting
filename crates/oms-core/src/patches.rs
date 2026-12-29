@@ -10,9 +10,13 @@ use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
+
+mod reader;
+pub(crate) use reader::Reader;
+pub use reader::Withheld;
 
 /// Enough to read; the file itself is not cut.
 const MAX_TEXT: u64 = 512 * 1024;
@@ -24,12 +28,18 @@ const OPEN_SECS: i64 = 24 * 3600;
 pub struct Patch {
     /// Counted over the whole patch, in its order; the first ones of very many.
     pub files: Vec<Changed>,
+    /// How many files it has after those.
+    #[serde(skip)]
+    pub more: usize,
     /// Not redacted: it has to show what would be applied.
     pub text: String,
     /// Bytes at the end that are not in `text`.
     pub cut: u64,
     /// Binds a selection in the Hub to the original worker output.
     pub tree: Option<String>,
+    /// What `text` holds only the names of. None for a reader who gets it whole.
+    #[serde(skip)]
+    pub withheld: Withheld,
 }
 
 fn prefix(patch: &Path, limit: u64) -> Result<(String, u64)> {
@@ -48,24 +58,22 @@ fn prefix(patch: &Path, limit: u64) -> Result<(String, u64)> {
     Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
 }
 
-async fn read(patch: &Path) -> Result<Patch> {
-    let (text, cut) = prefix(patch, MAX_TEXT)?;
-    let mut files = workspace::counts(patch).await?;
-    files.truncate(MAX_FILES);
-    Ok(Patch {
-        files,
-        text,
-        cut,
-        tree: None,
-    })
-}
-
 /// The paths in `M<TAB>path` and `R100<TAB>old<TAB>new`.
 pub(crate) fn paths(changed: &[String]) -> BTreeSet<String> {
     let names = changed.iter().flat_map(|row| row.split('\t').skip(1));
     names
         .map(|n| workspace::unquote(n).to_string_lossy().into_owned())
         .collect()
+}
+
+/// The files that a run moved, from and to.
+pub(crate) fn moved(changed: &[String]) -> Vec<(PathBuf, PathBuf)> {
+    let pair = |row: &String| {
+        let mut names = row.strip_prefix('R')?.split('\t').skip(1);
+        let mut next = || Some(workspace::unquote(names.next()?));
+        Some((next()?, next()?))
+    };
+    changed.iter().filter_map(pair).collect()
 }
 
 /// The first `most` of `items`, then how many more there are.
@@ -178,16 +186,48 @@ impl Api {
 }
 
 impl Manager {
+    /// Whole, for who decides on it in Pi.
     pub async fn patch(&self, id: &str) -> Result<Patch> {
+        let (patch, tree) = self.patch_file(id)?;
+        let (text, cut) = prefix(&patch, MAX_TEXT)?;
+        let mut files = workspace::counts(&patch).await?;
+        let more = files.len().saturating_sub(MAX_FILES);
+        files.truncate(MAX_FILES);
+        Ok(Patch {
+            files,
+            more,
+            text,
+            cut,
+            tree,
+            withheld: Withheld::default(),
+        })
+    }
+
+    /// With more of its text, but without that of files whose names often hold keys: for the
+    /// browser, where also who may only look sees it.
+    pub fn patch_to_show(&self, id: &str, limit: usize) -> Result<Patch> {
+        let (patch, tree) = self.patch_file(id)?;
+        let mut file = std::fs::File::open(patch)?;
+        let mut seen = Reader::new(limit);
+        let mut piece = vec![0; 64 * 1024];
+        loop {
+            match file.read(&mut piece)? {
+                0 => return Ok(seen.done(tree)),
+                n => seen.push(&piece[..n]),
+            }
+        }
+    }
+
+    /// Where the patch of a run is, and what it makes of the files.
+    fn patch_file(&self, id: &str) -> Result<(PathBuf, Option<String>)> {
         let run = self.get(id)?;
         if run.patch.is_none() {
             return Err(crate::types::Failure::invalid(format!(
                 "run {id} has no patch"
             )));
         }
-        let mut patch = read(&self.store.patch(id)).await?;
-        patch.tree = run.patch_identity.map(|identity| identity.tree);
-        Ok(patch)
+        let tree = run.patch_identity.map(|identity| identity.tree);
+        Ok((self.store.patch(id), tree))
     }
 
     /// A main often puts a patch in with Git itself. After a turn, notes which of the

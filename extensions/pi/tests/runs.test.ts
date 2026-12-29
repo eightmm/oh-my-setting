@@ -1929,7 +1929,7 @@ run("discovery, read-only LSP and project-neutral OMS calls skip both undo and H
 			await end(toolName);
 		}
 		assert.equal(touched.mock.callCount(), 0);
-		assert.equal(existsSync(join(r.home, ".local/state/oms")), false);
+		assert.equal(existsSync(join(r.home, ".local/state/oms/runs")), false);
 		for (const tool of ["bash", "oms_changes", "lsp_rename", "edit", "unknown"]) await end(tool);
 		assert.equal(touched.mock.callCount(), 5);
 	} finally { touched.mock.restore(); }
@@ -1957,7 +1957,7 @@ run("one turn is undone by itself, found by its request, and brought back", asyn
 	writeFileSync(path, numbers.join("\n"));
 	const edit = (from: string, to: string) => () => writeFileSync(path, readFileSync(path, "utf8").replace(`\n${from}\n`, `\n${to}\n`));
 	await turn(r, "just a question", [["read", { path: "a.txt" }, () => {}], ["lsp_goto_definition", { path: "a.txt" }, () => {}]]);
-	assert.equal(existsSync(join(r.home, ".local/state/oms")), false, "no core was started");
+	assert.equal(existsSync(join(r.home, ".local/state/oms/runs")), false, "no core was started");
 
 	await turn(r, "make it faster", [["edit", { path: "a.txt" }, edit("5", "five")], ["bash", { command: "x" }, () => writeFileSync(join(r.repo, "lock"), "x\n")]]);
 	edit("15", "by hand")();

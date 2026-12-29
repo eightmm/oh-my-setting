@@ -61,15 +61,15 @@ smi() {
 graphics() {
 	local rows code one kind enough=$((SECONDS + 15))
 	smi --format=csv,noheader,nounits \
-		--query-gpu=uuid,name,memory.total,memory.used,utilization.gpu,driver_version
+		--query-gpu=uuid,name,memory.total,memory.used,utilization.gpu,driver_version,memory.free
 	case $code:$rows in
 	0:?*)
 		fact gpus works ''
 		while IFS= read -r one; do fact gpu "$one"; done < <(printf '%s' "$rows" | head -n 64)
-		smi --query-compute-apps=gpu_uuid --format=csv,noheader
+		smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader,nounits
 		if [ $code = 0 ]; then
 			fact programs read
-			while IFS= read -r one; do fact program "$one"; done < <(printf '%s' "$rows" | sort -u | head -n 64)
+			while IFS= read -r one; do fact program "$one"; done < <(printf '%s' "$rows" | sort -u | head -n 1024)
 		fi
 		# An old driver does not know the word, so it is asked apart.
 		smi --query-gpu=uuid,mig.mode.current --format=csv,noheader

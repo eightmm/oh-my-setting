@@ -57,7 +57,7 @@ OMS defaults to subscription logins and eligible local models. It blocks metered
 
 ### From your other devices
 
-[Reconnect over SSH with tmux](docs/usage.md#from-your-other-devices). A background shell in Pi stops when Pi quits. For longer computations, [run a remote command](docs/machines.md#running-something-there) or [submit a Slurm job](docs/machines.md#slurm).
+[Reconnect over SSH with tmux](docs/usage.md#from-your-other-devices), or [look on from a browser](docs/web.md), which may also write to your Pi sessions, stop runs, decide on patches and look at machines if you allow it. A background shell in Pi stops when Pi quits. For longer computations, [run a remote command](docs/machines.md#running-something-there) or [submit a Slurm job](docs/machines.md#slurm).
 
 ### Optional Pi packages
 

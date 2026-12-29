@@ -579,7 +579,7 @@ impl Manager {
             let text = format!("run {id} has no patch; it is {:?}", run.status);
             return Err(Failure::invalid(text.to_lowercase()));
         };
-        let step = history
+        let mut step = history
             .patched(
                 run.root.as_deref(),
                 history::label(&run.task),
@@ -594,6 +594,7 @@ impl Manager {
                 "the worker patch no longer matches its recorded change",
             ));
         }
+        step.moved = crate::patches::moved(&run.changed_files);
         Ok(step)
     }
 

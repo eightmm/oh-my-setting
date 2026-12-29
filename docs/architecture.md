@@ -14,7 +14,7 @@ you ── oms run / agents / … ───────────────�
 | Part | Owns |
 |---|---|
 | `crates/oms-core` | providers, billing guard, routing, processes, worktrees, run records |
-| `crates/oms-cli` | the `oms` command, including the `serve` endpoint |
+| `crates/oms-cli` | the `oms` command, including the `serve` endpoint and, with the Cargo feature `web`, the server of [`oms web`](web.md), which acts only for a login that was given for it |
 | `extensions/pi` | the `oms_` tools, `background` for `bash`, `/oms`, the HUD, the Agent Hub. No policy |
 
 Pi keeps the conversation, the model loop, its own logins, themes and sessions.
@@ -953,7 +953,7 @@ word goes with it: `low` at a tenth left, `used up` at none.
 Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
 header scrolls away with it. So the pane is tmux's own. `oms pane` copies
 frames from a private socket to its terminal and reports its size; it reads no
-state and no credential, and it ends with Pi. `place` in `pane.ts` decides from the
+state and no credential, and it ends with Pi. Pi has a second socket, for the web: see [In a browser](web.md#the-socket-of-a-pi-session). `place` in `pane.ts` decides from the
 size of the whole window whether it stands beside Pi or above it. Above, it is as high as
 its content: four rows at least, 16 and 40% of the window at most, and Pi keeps 40 lines.
 It grows at once and shrinks only after its content has needed fewer rows for ten
@@ -1278,6 +1278,60 @@ with `about: "projects"` gives the model anonymous counts and activity ages for 
 projects. Names, paths, run IDs and sessions stay in the Hub. Enter in the tab lists that project's runs (`agent.list` with `cwd`). The HUD
 asks once a minute, as it reads Git.
 
+### Which project a run belongs to
+
+The view above goes by paths and by the last week. `oms projects list` and its other verbs
+go by `projects.json` (`projects/registry.rs`), where a project keeps one random id. The
+view of the week, the RPC and the Hub neither read nor write that file.
+
+Projects are found in what OMS keeps anyway: run records, goals, change lists and open
+sessions. No directory is searched, OMS's own copies are left out, and so is a directory
+below the temporary one that is gone. The file is written when something new was found, and
+for a later use at most once an hour.
+
+Whose a run is, is noted when it is first seen, for as long as its record is kept. So it stays
+with its project when a worktree or one of OMS's copies is removed, and when another
+repository gets that directory. A run is not noted while its disk does not answer, nor while
+another repository is where its project was. Such a run, and a goal, session or change list,
+goes by its path:
+
+1. A place that a project left counts for it until it left, also inside another repository
+   or where another clone is now.
+2. Else a directory that is there belongs to its main worktree. Worktrees of a repository
+   whose Git directory is kept elsewhere, as of a submodule, join it.
+3. One that is gone belongs to the longest known root or linked worktree above it.
+
+A remote job goes by the key of its Git directory in the same way, and then by that
+directory's path. Until that repository is seen here its project has no root. What changed
+hands before OMS looked cannot be told: a run in a repository inside another one that was
+moved away before the first look belongs to the outer one.
+
+**Relink** (`oms projects relink WHICH DIR`) is how a project moves. OMS does not guess it,
+except that it follows a link left at the old place, unless that leads to another known
+project. A relink is refused while the same Git directory (by inode and creation time) is still at
+the old place: a copy is a project of its own. If another repository is there by now, runs
+noted before stay, and one that was never seen goes to that repository if it is younger than
+its creation and than the last look at which the project was still there. Where DIR already
+is a project, for example since a run after the move, the two are not merged: that one is
+kept whole but not listed, and is back when the first one is relinked elsewhere. Its runs then
+go along only if both were the same Git directory. A mistaken relink can be put right as long
+as nothing ran at the wrong place, or that place has a project of its own. After a move by copy
+and delete, as to another disk, that cannot be told from a relink to a copy, so it is not
+refused; relink back undoes it. Notes, change history, benchmarks, schedules,
+`[projects.NAME]` settings and the copies on machines do not follow a move, and an old patch
+is still bound to its checkout.
+
+Whether a directory is there is asked each time. `gone` means that its disk is mounted and
+the directory is not on it; a disk that is not mounted or refuses is `unreachable`, and one
+that gives no answer within two seconds is `unknown`. The directories above it are tried from
+the top, so only what is below the one that hangs is left out. All looks of one command
+together take at most 30 seconds, and it says how many directories it could not look at.
+
+Old records are pruned, so a project may have been used in runs that nobody can see any
+more. The `keep_runs` last written of a kind stay. If as many were written since the last look,
+or known ones are gone, the time of the oldest of them is kept, and `--unused` lists only
+projects that were certainly not used after it.
+
 ## GitHub
 
 `github.rs` asks one question through your own `gh`, which keeps the login to itself:
@@ -1411,7 +1465,43 @@ output and exit code to files; `on` follows those files.
 `slurm.rs` reads the programs' own fields with a separator no name contains, and counts a line
 it cannot read as unknown. Jobs are known by machine and number. What a look finds is kept in
 the run's record, so every display shows the last known state and its age. All sessions share one
-look per machine (`cache.rs`).
+look per machine (`cache.rs`). A fetch of results that finds no answer there counts as a failed look, so all of them
+keep to one pause. The manifest beside the results counts in `tries` how often the machine answered a fetch that
+nobody asked for; its file time is when the last one was made. Its `provenance` repeats what the run's record says of
+checkout, job, commit, dataset, command, intent, times and exit code, as the record may be pruned; nothing decides by it. With no Pi open `oms schedule tick` looks
+(`remote/recover.rs`, [Schedules](#schedules)), by the same `tend` as an open Pi: one look for all runs of a machine, then
+their results one after the other. In a tick it finds at most the number of an unclear submission, and releases, cancels
+and submits nothing. Where the state directory cannot be written, as on a full disk, a tick asks nobody, as it would ask again 30 seconds later. A look that got an answer without news of a run does not move `seen_at`. A fetched file is synced to disk before its rename, and
+its directory before the manifest says that it is here.
+
+### Reservations
+
+[What a run reserves](machines.md#reserve-what-a-run-needs) is decided by one script,
+`remote/reserve.sh`, on the machine itself: `oms on` sends it and `oms reserve` starts it with `bash`. There is no
+daemon, and neither the core nor a run's record takes part. Each reservation is one file,
+`~/.local/state/oms-reserved/BOOT_ID/NANOSECONDS-PID`, named in the order of arrival:
+
+```
+waits|holds RUN COUNT MB|all KIND|- CPUS RAM_MB GPUS
+```
+
+`GPUS` are UUIDs, `none` where none was asked for, or, while the run waits for one, `-` and the UUIDs that its
+`CUDA_VISIBLE_DEVICES` leaves it.
+
+- **The lock belongs to the command.** Its shell locks the file and then becomes the command, so all that it
+  starts inherits the lock, and the kernel gives it back with the last of them. A line counts only while the
+  file is locked or a living process has `OMS_RESERVED=NAME` in its environment; Python, for example, closes
+  inherited files but passes the environment on. So no clock and no other process ends a reservation.
+- `lock` beside the files is held only while one start looks, decides and writes, never while it waits. A start
+  under it removes what nothing holds; a look for `oms machines` or `oms jobs` changes nothing.
+- A program on a GPU is of the reservation that it or its nearest parent shows. What a run was promised and
+  does not use yet is taken off the free memory that the driver reports.
+- One that waits for a GPU keeps back the cards it could use from later ones, but no processors or memory. One
+  that has its GPUs and lacks only those keeps back all it asked for. One that could not start even without the
+  others, as a program outside OMS came, keeps its turn and nothing else (`0 all - 0 0 none`).
+- The place does not follow `XDG_STATE_HOME`: a login file may set that for a command and not for a look. The
+  boot ID keeps machines that share a home apart, and after a restart nothing of before counts. A start removes the directory of another boot in which nothing was
+  reserved for a year.
 
 ## State
 
@@ -1436,10 +1526,20 @@ results are still to come only when 1,000 are kept). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless
 rejected. `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` what a start
-there keeps meanwhile and the files fetched from there, which nothing prunes, `machines/` how the last
-connection to each went, `bench/` one file per project with the last 1000 measured numbers
+ there keeps meanwhile and the files fetched from there, which nothing prunes, and for each run `ID.follow` (`remote/recover.rs`),
+ which names the `host` and `root` it was started for and a digest of the `setup` and result rules, rewritten when the user
+ attaches it under others and dropped with its record or once the run is settled. Without it no tick asks for the run, nor
+ while a client that follows a command holds its lock; `machines/` how the last
+ connection to each went, `web/` the logins of [`oms web`](web.md) and the log of what they did, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.
+
+`projects.json` holds the projects with the id, name, pin and places of each
+([Projects](#which-project-a-run-belongs-to)): at most 1,000, each with up to 32 linked
+worktrees and 8 former places. A new one then takes the place of one whose directory and
+records are gone and that has neither pin nor name. Beside them is the project of each run
+whose record is kept. A file that cannot be read, or of a later schema, is refused and left as
+it is.
 
 `memory/entries.jsonl` holds the notes the user asked to keep ([Memory](#memory)),
 `schedules/` the work asked for later ([Schedules](#schedules)).
@@ -1599,8 +1699,8 @@ and that the code, the config and the user's words win.
 
 On Linux `oms schedule startup` installs a user-owned systemd oneshot and
 a link under `default.target.wants`. The next user manager start rearms
-the existing transient timer only for active agent work in that same
-state directory. It runs at login, or at boot when linger is already on.
+the existing transient timer only for active agent work and followed remote
+runs in that same state directory. It runs at login, or at boot when linger is already on.
 Check with `loginctl show-user "$USER" -p Linger`. OMS never changes linger.
 Install with the stable OMS executable in the intended XDG environment.
 The unit contains no environment or approvals. The normal tick still checks
@@ -1725,7 +1825,9 @@ Who looks:
 
 - The core of each open Pi, every 30 seconds or at the next due time. It fires reminders and
   records how earlier fires went, but starts no agent work: its runs would end with Pi.
-- `oms schedule tick` starts the agent work. While some is scheduled, the core arms a
+- `oms schedule tick` starts the agent work and looks at [remote runs](machines.md#when-nobody-looks) that are due, neither
+  waiting for the other. A round of looks begins once the last one is over, so a long transfer from one machine holds up
+  the looks at the others. While there is any of both, the core, `oms on` and `oms attach` arm a
   transient systemd user timer, `oms-v2-schedule-<hash of the state directory>`, with
   `--collect`, which runs the tick 30 seconds after the last one ended. Nothing is installed:
   systemd forgets it at a reboot, and at logout unless the user lingers; the next core arms it
@@ -1736,15 +1838,16 @@ Who looks:
   own environment or the proxy settings for direct handovers. One tick owns dispatch.
   It keeps waiting through a wake-up even if a worker's terminal status is already
   visible: the event log can still be retrying a write. After its workers finish it
-  checks the book again and stops the timer once no agent work is scheduled. With nothing due it ends before it reads a
-  config, a login or GitHub; it stops the timer under the book's lock. Whether the timer runs
+  checks the book again and stops the timer once no agent work is scheduled and no remote run is followed. With nothing
+  due it ends before it reads a login or GitHub, and reads no more of the settings than the machines; it stops the timer
+  under the book's lock, which whoever arms it takes to see whether it runs. Whether the timer runs
   is asked of `systemctl --user is-active` each time, and an open Pi's core arms it again
-  while agent work is scheduled, after a logout, a stop by hand or a tick that stopped it as
+  while there is such work, after a logout, a stop by hand or a tick that stopped it as
   work came. The program it runs is the installed one, also after an update replaced it.
 - Without systemd (macOS, WSL without it) the core starts the tick itself only once an
   event is ready or work is due, in a process group of its own, so that the run goes on
   after Pi quits. Agent schedules then fire only while
-  some Pi is open, as `list` says.
+  some Pi is open, as `list` says. No tick is started for remote runs there: an open Pi looks at those of its project.
 
 A fire is told to the session that set it as "Reminder set earlier in this session:" with its
 words quoted, line by line, as data; a run's or check's note comes quoted the same way. It
@@ -1766,7 +1869,7 @@ that has not begun, such as one waiting for a reset, also when the process that 
 ended; a run at work goes on. If the cancel of that run cannot be saved, or its record cannot
 be read, the schedule is cancelled all the same, and the reply is an error that names the run:
 it may still start until it is cancelled by its run ID. `oms schedule`
-prints them as JSON; `oms schedule cancel ID` ends one.
+prints them as JSON, with the remote runs that are followed under `remote`; `oms schedule cancel ID` ends one.
 
 Not yet: shell commands as actions, and "GPU free", "machine back" and benchmark-regression
 triggers, which need readings OMS does not keep.
@@ -1808,7 +1911,8 @@ with its directory and session, to `/reload` there.
 The extension tells once when its core is of another commit (it goes on) or protocol (only
 running work finishes).
 `gh` login is only whether `gh auth token` succeeds, its output going to `/dev/null`; from
-`tailscale status` only `BackendState` is kept. The pins in `doctor.rs` and in
+`tailscale status` `doctor` tells only `BackendState` and the id of this device. It asks
+the daemon that `oms machines` asks, through `tailscale.rs`. The pins in `doctor.rs` and in
 `install.sh` are kept equal by a test. `/oms doctor` adds a note when `bash`, `read`,
 `edit` or `write` comes from another extension; another `bash` turns off background
 commands and short output.

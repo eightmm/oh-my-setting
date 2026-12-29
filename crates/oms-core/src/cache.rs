@@ -35,8 +35,23 @@ impl<T> Reading<T> {
         if self.failures == 0 {
             return 0;
         }
-        let wait = FIRST_RETRY << self.failures.saturating_sub(1).min(6);
-        wait.min(LAST_RETRY) - (now - self.tried_at)
+        self.wait() - (now - self.tried_at)
+    }
+    fn wait(&self) -> i64 {
+        (FIRST_RETRY << self.failures.saturating_sub(1).min(6)).min(LAST_RETRY)
+    }
+    /// Seconds that a reader nobody waits for leaves a failed source alone: up to a fifth
+    /// longer than others do, so that not everyone comes back at the same moment.
+    pub(crate) fn rest(&self) -> i64 {
+        if self.failures == 0 {
+            return 0;
+        }
+        let spread = self.tried_at.rem_euclid(self.wait() / 5 + 1);
+        ((self.pause(millis()) + spread).max(0) + 999) / 1000
+    }
+    /// How many attempts in a row gave nothing.
+    pub(crate) fn failures(&self) -> u32 {
+        self.failures
     }
     /// How long ago the attempt that gave `value` began.
     pub fn tried_ago(&self) -> Duration {
@@ -166,5 +181,35 @@ fn prune(dir: PathBuf) {
         for (_, path) in &files[..files.len() - MOST_FILES / 2] {
             let _ = std::fs::remove_file(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn who_is_not_waited_for_rests_up_to_a_fifth_longer() {
+        let mut kept = Reading::<()> {
+            observed_at: 0,
+            value: None,
+            error: None,
+            failures: 0,
+            tried_at: millis(),
+        };
+        assert_eq!(kept.rest(), 0);
+        let mut spread = std::collections::BTreeSet::new();
+        for (failures, wait) in [(1, 60), (2, 120), (5, 900), (40, 900)] {
+            kept.failures = failures;
+            for earlier in 0..20 {
+                kept.tried_at = millis() - earlier * 997;
+                let left = kept.rest() + earlier;
+                assert!((wait - 1..=wait * 6 / 5 + 1).contains(&left), "{left}");
+                spread.insert(left - wait);
+            }
+            kept.tried_at = millis() - wait * 1200 - 1000;
+            assert_eq!(kept.rest(), 0);
+        }
+        assert!(spread.len() > 10, "{spread:?}");
     }
 }

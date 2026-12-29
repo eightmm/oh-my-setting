@@ -3,14 +3,20 @@
 use super::{Goal, State};
 use crate::{
     runs::Manager,
+    store::Store,
     types::{Failure, Result},
 };
-use std::time::Duration;
+use std::{
+    path::PathBuf,
+    time::{Duration, UNIX_EPOCH},
+};
 
 /// A goal file nobody touched for this long belongs to a session that is gone.
 const STALE: Duration = Duration::from_secs(30 * 86400);
 /// An active goal touched within this long is one a new session should hear of.
 const RECENT: Duration = Duration::from_secs(86400);
+/// What is larger is no goal of ours.
+const LARGEST: u64 = 1024 * 1024;
 
 pub(super) fn goal_file(manager: &Manager, session: &str) -> std::path::PathBuf {
     manager
@@ -33,6 +39,35 @@ pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(|e| Failure::invalid(format!("the goal of this session cannot be read: {e}")))
+}
+
+/// The goals of every session that are kept, and when each was last written: the newest
+/// first. One that cannot be read is left out.
+pub fn all(store: &Store) -> Vec<(Goal, i64)> {
+    const MOST: usize = 200;
+    let Ok(dir) = std::fs::read_dir(store.cache()) else {
+        return Vec::new();
+    };
+    let dir = dir.filter_map(|e| e.ok()).filter(|e| {
+        // While one is saved its next version lies beside it, with an extension.
+        e.path().extension().is_none() && e.file_name().to_string_lossy().starts_with("goal-")
+    });
+    let mut files: Vec<_> = dir
+        .filter_map(|e| {
+            let meta = e
+                .metadata()
+                .ok()
+                .filter(|m| m.is_file() && m.len() <= LARGEST)?;
+            let at = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+            Some((at.as_secs() as i64, e.path()))
+        })
+        .collect();
+    files.sort_by(|a, b| b.cmp(a));
+    let read = |(at, path): (i64, PathBuf)| {
+        let goal = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+        Some((goal, at))
+    };
+    files.into_iter().take(MOST).filter_map(read).collect()
 }
 
 /// Admission needs both the limit and its owner from one read. A handoff
@@ -60,7 +95,7 @@ pub fn elsewhere(manager: &Manager, session: &str, cwd: &str) -> bool {
         crate::store::age(&entry).is_some_and(|a| a < RECENT)
             && entry
                 .metadata()
-                .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+                .is_ok_and(|m| m.is_file() && m.len() <= LARGEST)
             && std::fs::read_to_string(entry.path())
                 .ok()
                 .and_then(|text| serde_json::from_str::<Goal>(&text).ok())

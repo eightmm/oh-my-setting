@@ -9,6 +9,8 @@ It calls no model. Use `oms/<topic>` branches and open PRs to `main`.
 |---|---|
 | `crates/oms-core/src` | parsers, routing, billing, processes, worktrees |
 | `crates/oms-cli/tests/it` | the real binary with fake CLIs (`tests/fake/provider.sh`) |
+| `crates/oms-cli/tests/it/web.rs` | the same for `oms web`, only with `--features web`: the usual build has neither the command nor its dependencies |
+| `tests/web.mjs` | what the page of `oms web` holds, with a stub for the browser |
 | `extensions/pi/tests` | the extension (its longest file is cut in two, since files run side by side: `extension.test.ts` and `runs.test.ts`) with the real binary, the Hub, and real Pi driven by a local model |
 | `tests/install.sh` | install, reinstall, uninstall in a private HOME |
 | `tests/compute.sh` | the [compute fixture](../tests/fixtures/compute/README.md): references, cache and refusal without a GPU; its CUDA kernels too where there is a GPU with `nvcc` in PATH, else it says SKIP |
@@ -58,7 +60,8 @@ applies the request under lock. `goal/evidence.rs` ties a run to the goal;
 
 For scheduled work, `schedule/clock.rs` computes times, `dispatch.rs` claims
 work and `timer.rs` starts detached ticks. For remote work, `remote/transport.rs`
-handles SSH, `accounting.rs` matches Slurm jobs and `records.rs` persists them.
+handles SSH, `accounting.rs` matches Slurm jobs, `records.rs` persists them and
+`recover.rs` says which are followed while no Pi is open.
 
 **Add a provider:** one file in `provider/` with `command`, `events` and `probe`,
 one variant in `provider::Kind`, a captured stream, and a branch in the fake.

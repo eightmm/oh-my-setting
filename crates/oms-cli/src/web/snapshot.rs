@@ -1,0 +1,236 @@
+//! All projects at one moment, which several pages show parts of. One thread works it out,
+//! since that asks file systems that may hang: then it hangs alone, and readers get what it
+//! found before.
+use super::http::Refusal;
+use crate::session;
+use hyper::StatusCode;
+use oms_core::{
+    projects::{
+        Session,
+        registry::{self, Registry, Row, Waiting},
+    },
+    store::Store,
+    types::{Failure, RunRecord},
+};
+use std::{
+    collections::BTreeSet,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout_at},
+};
+
+/// How long one is good for if nothing is known to have changed.
+const FRESH: Duration = Duration::from_secs(2);
+const WAIT: Duration = Duration::from_secs(3);
+/// Projects are looked for this often: in all records, for what is new, moved or renamed.
+const DISCOVER: Duration = Duration::from_secs(60);
+/// And this long after the last time, if something runs in none that is known.
+const SOON: Duration = Duration::from_secs(3);
+
+/// The last look for projects.
+struct Look {
+    began: Instant,
+    at: i64,
+    /// Where something ran before this look that it found no project for.
+    outside: BTreeSet<String>,
+}
+
+/// The directories of sessions, and of runs since then, that are in no project of the list.
+fn outside(store: &Store, registry: &Registry, all: &[Session], since: i64) -> BTreeSet<String> {
+    let runs = store.recent(since).into_iter();
+    let runs = runs.filter(|r| registry.of(r).is_none());
+    let of = |s: &&Session| registry.owner(Path::new(&s.directory), s.used_at).is_none();
+    let sessions = all.iter().filter(of).map(|s| s.directory.clone());
+    runs.map(|r| r.cwd).chain(sessions).collect()
+}
+
+pub struct Snapshot {
+    pub at: i64,
+    pub registry: Registry,
+    pub rows: Vec<Row>,
+    pub inbox: Vec<Waiting>,
+    pub inbox_total: usize,
+    /// When it was ready: one that took long is as good as another then.
+    done: Instant,
+    /// Of what is known to have changed before it began.
+    generation: u64,
+}
+
+impl Snapshot {
+    /// The id of the project of a run. May ask its disk, so not on the loop.
+    pub fn of(&self, run: &RunRecord) -> Option<String> {
+        self.registry.of(run).map(|e| e.id.clone())
+    }
+
+    fn good(&self, generation: u64) -> bool {
+        self.generation >= generation && self.done.elapsed() < FRESH
+    }
+}
+
+#[derive(Default)]
+struct State {
+    last: Option<Arc<Snapshot>>,
+    /// When and why the last failed try gave nothing.
+    error: Option<(Instant, Failure)>,
+    /// Since when the one that is worked out now is.
+    since: Option<Instant>,
+    /// The generation that somebody waited for in vain: pages show what was before it.
+    owed: Option<u64>,
+}
+
+pub struct Board {
+    state: Arc<watch::Sender<State>>,
+    ask: SyncSender<()>,
+    generation: Arc<AtomicU64>,
+}
+
+impl Board {
+    /// `generation` counts the changes that somebody saw. `late` is called when one is ready
+    /// that somebody had to go without.
+    pub fn start(
+        store: Store,
+        generation: Arc<AtomicU64>,
+        late: impl Fn() + Send + 'static,
+    ) -> Self {
+        let state = Arc::new(watch::Sender::default());
+        // One more waits at most: it serves all who ask while it does.
+        let (ask, asked) = sync_channel(1);
+        let _ = ask.try_send(());
+        let (to, count) = (state.clone(), generation.clone());
+        std::thread::spawn(move || work(&store, &asked, &count, &to, late));
+        Self {
+            state,
+            ask,
+            generation,
+        }
+    }
+
+    /// Something was changed here: the next one is to show it.
+    pub fn changed(&self) {
+        self.generation.fetch_add(1, SeqCst);
+    }
+
+    /// The last one, however old.
+    pub fn last(&self) -> Option<Arc<Snapshot>> {
+        self.state.borrow().last.clone()
+    }
+
+    /// One that shows every change known now; after 3 s the last one there is.
+    pub async fn get(&self) -> Result<Arc<Snapshot>, Refusal> {
+        let asked = Instant::now();
+        let wanted = self.generation.load(SeqCst);
+        let mut states = self.state.subscribe();
+        // Whoever comes while one hangs has not to wait as well.
+        let since = states.borrow_and_update().since;
+        let until = since.unwrap_or_else(Instant::now) + WAIT;
+        let good = |state: &State| state.last.clone().filter(|s| s.good(wanted));
+        if let Some(found) = good(&states.borrow()) {
+            return Ok(found);
+        }
+        loop {
+            let _ = self.ask.try_send(());
+            if !matches!(timeout_at(until, states.changed()).await, Ok(Ok(()))) {
+                break;
+            }
+            let state = states.borrow_and_update();
+            // The next try may have begun before this one saw how the last one ended.
+            if let Some((_, e)) = state.error.as_ref().filter(|(at, _)| *at >= asked) {
+                // Whatever it is, what was asked for is not wrong because of it.
+                return Err(Refusal {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    ..e.clone().into()
+                });
+            }
+            if let Some(found) = good(&state) {
+                return Ok(found);
+            }
+        }
+        let mut last = None;
+        self.state.send_if_modified(|s| {
+            last = s.last.clone();
+            if last.as_ref().is_none_or(|l| l.generation < wanted) {
+                s.owed = s.owed.max(Some(wanted));
+            }
+            false
+        });
+        last.ok_or_else(|| {
+            Refusal::busy("the projects are not read yet; a file system may not answer")
+        })
+    }
+}
+
+fn work(
+    store: &Store,
+    asked: &Receiver<()>,
+    generation: &AtomicU64,
+    to: &watch::Sender<State>,
+    late: impl Fn(),
+) {
+    let mut last = None;
+    while asked.recv().is_ok() {
+        let now = generation.load(SeqCst);
+        // Asked for while the last one was worked out, which will do.
+        if to.borrow().last.as_ref().is_some_and(|s| s.good(now)) {
+            continue;
+        }
+        let began = Instant::now();
+        to.send_modify(|s| s.since = Some(began));
+        let read = read(store, &mut last, began, now);
+        let mut owed = None;
+        to.send_modify(|s| {
+            s.since = None;
+            match read {
+                Ok(new) => {
+                    owed = s.owed.take_if(|g| *g <= new.generation);
+                    s.last = Some(Arc::new(new));
+                }
+                Err(e) => s.error = Some((Instant::now(), e)),
+            }
+        });
+        if owed.is_some() {
+            late();
+        }
+    }
+}
+
+fn read(
+    store: &Store,
+    last: &mut Option<Look>,
+    began: Instant,
+    generation: u64,
+) -> Result<Snapshot, Failure> {
+    let at = oms_core::now();
+    let sessions = session::sessions();
+    let mut registry = registry::load(store)?;
+    let due = last.as_ref().is_none_or(|l| {
+        let since = l.began.elapsed();
+        let new = || !outside(store, &registry, &sessions, l.at).is_subset(&l.outside);
+        since >= DISCOVER || (since >= SOON && new())
+    });
+    if due {
+        let before = outside(store, &registry, &sessions, at - 60);
+        registry = registry::discover(store, &sessions, at)?;
+        // What began meanwhile may not have been seen.
+        let outside = &outside(store, &registry, &sessions, at - 60) & &before;
+        *last = Some(Look { began, at, outside });
+    }
+    let rows = registry::board(store, &registry, "", sessions, at);
+    let (inbox, inbox_total) = registry::inbox(store, &registry, at);
+    Ok(Snapshot {
+        at,
+        registry,
+        rows,
+        inbox,
+        inbox_total,
+        done: Instant::now(),
+        generation,
+    })
+}

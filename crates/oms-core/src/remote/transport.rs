@@ -1,6 +1,6 @@
 //! SSH framing, connection outcomes and the wire protocol shared by remote commands.
 
-use super::{Link, MOST_TEXT, Progress, fresh, sh};
+use super::{Link, MOST_TEXT, Progress, fresh, recover::moved, sh};
 use crate::{
     config::{Config, Machine, Paths},
     machines::{self, State},
@@ -160,8 +160,12 @@ impl<'a> Link<'a> {
         machines::device(self.store, self.name, self.machine.tailscale.as_ref()?)
     }
 
-    /// Whether the machine is still the device that this ran on, as far as is known.
+    /// Whether the machine is still the place that this ran on, as far as is known.
     pub(crate) fn holds(&self, record: &super::Record) -> bool {
+        self.same_device(record) && moved(self, record).is_none()
+    }
+
+    pub(super) fn same_device(&self, record: &super::Record) -> bool {
         let Some(then) = record.device.as_ref() else {
             return true;
         };
@@ -172,12 +176,22 @@ impl<'a> Link<'a> {
         self.device().as_ref().unwrap_or(wanted) == then
     }
 
-    /// Refuses what is about a run on the device that had this machine's name before.
+    /// Refuses what is about a run on the device that had this machine's name before, or
+    /// about one that lives where the name led then. One that has ended loses nothing by
+    /// being asked for elsewhere.
     pub(super) fn held(&self, record: &super::Record) -> Result<()> {
-        if self.holds(record) {
-            return Ok(());
-        }
         let (id, name) = (&record.id, self.name);
+        if self.same_device(record) {
+            let Some((host, root)) = moved(self, record).filter(|_| record.live()) else {
+                return Ok(());
+            };
+            return Err(Failure::invalid(format!(
+                "{id} was started on {host} (root {root}), and {name} means {} (root {}) now; \
+                 restore that until it has ended, or `oms attach {id} --forget` drops its record",
+                self.machine.host(name),
+                self.machine.root
+            )));
+        }
         let then = record.device.as_deref().unwrap_or_default();
         if self.machine.tailscale.is_none() {
             return Err(Failure::invalid(format!(
@@ -221,11 +235,9 @@ impl<'a> Link<'a> {
         // Each connection sends all of it; its comments are only for whoever reads the file.
         let code = |line: &&str| !line.trim_start_matches('\t').starts_with("# ");
         if vars.contains(&("DO", "look")) {
-            text.extend(
-                super::facts::HARDWARE_PROBE
-                    .split_inclusive('\n')
-                    .filter(code),
-            );
+            for part in [super::facts::HARDWARE_PROBE, super::facts::RESERVE] {
+                text.extend(part.split_inclusive('\n').filter(code));
+            }
         }
         text.extend(SCRIPT.split_inclusive('\n').filter(code));
         // Any login shell reads the one word of this. The script itself comes as input: on
@@ -512,4 +524,16 @@ pub(super) fn settled(contact: Contact, heard: Option<Word>) -> Result<Progress>
         (Contact::Said, _) => trouble("no clear answer".into()),
         (Contact::Refused(_, why) | Contact::Broke(why, _), _) => trouble(why),
     }
+}
+
+/// The answer to whether `id` was ended. A connection that broke does not say that it was not.
+pub(super) fn ended(id: &str, contact: Contact, heard: Option<Word>) -> Result<Progress> {
+    let broke = matches!(contact, Contact::Broke(..));
+    settled(contact, heard).map_err(|e| match broke {
+        true => Failure::new(
+            FailureKind::Interrupted,
+            format!("{}; {id} may have been stopped all the same", e.message),
+        ),
+        false => e,
+    })
 }

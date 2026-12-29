@@ -44,6 +44,8 @@ users() {
 	phys=$(cd "$1" 2>/dev/null && pwd -P) || phys=$1
 	for one in "$base"/*/runs/*/tree; do
 		[ -e "$one" ] || continue
+		# Emptied by a power loss, which ended the command too.
+		[ -s "$one" ] || ! (run=${one%/tree} && [ ! -s "$run/slurm" ] && anew) || continue
 		line=
 		{ IFS= read -r line || [ -n "$line" ]; } 2>/dev/null <"$one" || line=$1
 		case $line in "$1" | "$1"/* | "$phys" | "$phys"/*) printf '%s\n' "$one" ;; esac
@@ -77,6 +79,12 @@ slurmed() {
 	jobs_asked=1
 	jobs_now=$(quiet squeue --me -h -t all -o '%i %T %V %r %Z') && jobs_known=1
 	return 0
+}
+# Without this number nothing there stops the job or keeps its copy.
+numbered() {
+	printf '%s' "$1" >"$run/slurm"
+	keep
+	say job "$1"
 }
 # After a submission whose answer never came: the job, if Slurm shows exactly one that can
 # only be it. That one is on hold, as OMS submits them, in the copy OMS made for this run,
@@ -115,8 +123,7 @@ taken() {
 		if [ "${mine:-$job}" = "$job" ]; then mine=$job; else mine=several; fi
 	done < <(printf '%s\n' "$jobs_now")
 	if [ -n "$mine" ] && [ "$mine" != several ] && [ -z "$IN" ]; then
-		printf '%s' "$mine" >"$run/slurm"
-		say job "$mine"
+		numbered "$mine"
 	elif [ -n "$maybe" ]; then
 		say lost many
 	elif abroad; then
@@ -171,6 +178,23 @@ next_tree() {
 	done
 }
 
+# An object or a ref that a power loss emptied would refuse every push from now on. In the
+# place of one none is ever empty, and one on its way there has another name.
+empties() {
+	emptied=$(find "$repo"/{HEAD,objects,refs} -type f -size 0 ! -name 'tmp_*' ! -name '*.lock' -print -delete 2>/dev/null)
+}
+# The workstation is asked to push the commit, and to come again.
+need() {
+	# Git before 2.36 does not know core.fsync, and lets it be.
+	words=$(git init -q --bare "$repo" 2>&1 && git -C "$repo" config receive.shallowUpdate true 2>&1 &&
+		git -C "$repo" config core.fsync all 2>&1) ||
+		no "cannot make $repo: $words"
+	# A commit that is left may lack one of them. Without its name the push brings all again.
+	[ -z "$emptied" ] || git -C "$repo" for-each-ref --format='delete %(refname)' refs/oms |
+		git -C "$repo" update-ref --stdin 2>/dev/null
+	say need "$repo"
+	exit 0
+}
 prepare() {
 	if [ -n "$IN" ]; then
 		tree=$(place "$IN")
@@ -194,23 +218,36 @@ prepare() {
 			[ $? != 1 ] || no "another start is still preparing its copy"
 		}
 	fi
-	if ! git -C "$repo" cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
-		words=$(git init -q --bare "$repo" 2>&1 && git -C "$repo" config receive.shallowUpdate true 2>&1) ||
-			no "cannot make $repo: $words"
-		say need "$repo"
-		exit 0
-	fi
+	git -C "$repo" cat-file -e "$COMMIT^{commit}" 2>/dev/null || {
+		empties
+		need
+	}
 	next_tree
 	[ -e "$tree" ] || room "$repo"
 	# -f: whoever deleted a copy by hand did not tell Git.
 	[ -e "$tree" ] || words=$(GIT_LFS_SKIP_SMUDGE=1 git -C "$repo" worktree add -f -q --detach "$tree" "$COMMIT" 2>&1) ||
 		{
 			unmade "$repo"
+			empties
+			[ -z "$emptied" ] || need
 			no "cannot make a working copy in $home/trees: $(printf '%s' "$words" | tail -n 3 | tr '\n' ' ')"
 		}
 	# As Slurm names the directory of a job, which passes through no link.
 	tree=$(cd "$tree" && pwd -P) || no "cannot enter $tree"
 	rev=$COMMIT changed=0
+}
+
+# On disk, and not only in memory: a power loss would leave these files with nothing
+# in them, and a script of nothing ends well. The whole file system at once takes
+# less than file by file. A disk that needs longer is left behind, as it may never
+# answer. `sync` before coreutils 8.24 knows no -f.
+keep() {
+	# Shorter than `lost` waits for a command to begin.
+	read -r -t 15 _ < <(
+		exec 2>/dev/null
+		sync -f "$run" || sync
+		echo
+	) || say note "the disk there takes long to write: a power loss there now could leave empty files"
 }
 
 # Into the directory where it runs, with all that is known about it written down.
@@ -254,6 +291,7 @@ unreached="the login files of this machine ended the shell before the command; \
 start() {
 	command -v setsid >/dev/null && [ -r "/proc/$$/stat" ] || no "only Linux with setsid can run commands"
 	enter
+	keep
 	# Its own session, so it outlives this connection. It begins only if it can be found again.
 	setsid bash -c 'why=$1
 		read -r line <"/proc/$$/stat"
@@ -296,8 +334,13 @@ end() { kill "-$1" $(members) 2>/dev/null; }
 # Nothing of it is alive and it left no exit code. On another login node of the
 # same cluster nobody can tell.
 elsewhere() { [ "$(cat "$run/host" 2>/dev/null)" != "$me" ]; }
-# The same machine, started anew.
-anew() { elsewhere && [ "$(cut -d' ' -f1 "$run/host" 2>/dev/null)" = "${me%% *}" ]; }
+# The same machine, started anew. What it had written just before a power loss is empty.
+anew() {
+	elsewhere || return
+	[ "$(cut -d' ' -f1 "$run/host" 2>/dev/null)" != "${me%% *}" ] || return 0
+	[ -e "$run/host" ] && [ ! -s "$run/host" ] &&
+		[ "$(stat -c %Y "$run/host")" -lt "$(sed -n 's/^btime //p' /proc/stat)" ]
+}
 lost() {
 	if elsewhere; then
 		anew || return 1
@@ -553,6 +596,17 @@ found() {
 		exit 0
 	}
 	tree=$(cat "$run/tree" 2>/dev/null) || no "it is only just starting"
+	[ -z "$tree" ] || return 0
+	case $DO in follow | stop) ! anew || {
+		say lost
+		exit 0
+	} ;;
+	# `trying` is on disk before Slurm is asked.
+	submitted) [ -s "$run/trying" ] || [ -s "$run/slurm" ] || ! anew || {
+		refuse "it was never submitted"
+		exit 0
+	} ;; esac
+	no "what OMS wrote about it there is empty, as after a power loss"
 }
 
 # How a run that used a copy stands: its exit code, or job (Slurm has it no more),
@@ -579,7 +633,7 @@ how() {
 		fi
 	elif [ -s "$run/refused" ]; then
 		echo refused
-	elif [ ! -e "$run/pid" ]; then
+	elif [ ! -e "$run/pid" ] && { [ -e "$run/trying" ] || ! anew; }; then
 		echo -
 	elif elsewhere && ! anew; then
 		echo elsewhere
@@ -737,6 +791,7 @@ submit)
 	enter
 	finish
 	echo $$ >"$run/trying" && [ -s "$run/trying" ] || no "cannot write to $run"
+	keep
 	report
 	[ ! -e "$run/refused" ] || no "this run was given up before it was submitted"
 	answer=$(timeout 60 bash -l "$run/job" 2>"$run/out")
@@ -774,8 +829,7 @@ submit)
 		esac
 		;;
 	*)
-		printf '%s' "$id" >"$run/slurm"
-		say job "$id"
+		numbered "$id"
 		;;
 	esac
 	;;
@@ -801,6 +855,8 @@ control)
 	[ "$(cat "$run/slurm" 2>/dev/null)" = "$JOB" ] || no "that is not the job of this run"
 	words=$(quiet $HOW "$JOB")
 	code=$?
+	# Without a last word: nobody knows whether Slurm did it.
+	[ $code != 124 ] || { echo "Slurm did not answer within a minute" >&2; exit 1; }
 	[ $code = 0 ] || no "$words"
 	say end 0
 	;;
@@ -811,7 +867,7 @@ state)
 		if [ -e "$run/exit" ]; then
 			[ ! -e "$run/stopped" ] || say run "${one##*/}" stopped
 			say run "${one##*/}" "$(cat "$run/exit")" $(times)
-		elif [ -e "$run/pid" ]; then
+		elif [ -e "$run/pid" ] || anew; then
 			began=$SECONDS
 			if lost; then
 				say run "${one##*/}" "$(cat "$run/exit" 2>/dev/null || echo lost)" $(times)
@@ -1125,7 +1181,7 @@ look)
 	room_of data "$DATA"
 	room_of scratch "$SCRATCH"
 	datasets
-	graphics
+	{ graphics; reservations; } | judge
 	[ -z "$SLURM" ] || nodes
 	say end 0
 	;;

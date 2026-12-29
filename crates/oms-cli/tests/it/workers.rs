@@ -2041,11 +2041,11 @@ fn a_review_page_never_offers_an_unreadable_tail_as_complete() {
 fn redaction_cannot_merge_entries_of_a_review_inventory() {
     let rig = Rig::new();
     let mut c = rig.serve();
-    // Only a marker in a filename. A multiline redaction would consume
-    // the next inventory row as if it were part of a private key.
+    // Only a marker in a filename. The next inventory row could be a line of
+    // that private key, and redaction takes it out.
     let marker = rig.repo.join("-----BEGIN PRIVATE KEY-----");
     fs::write(&marker, "").unwrap();
-    fs::write(rig.repo.join("z.txt"), "").unwrap();
+    fs::write(rig.repo.join("z"), "").unwrap();
     let review = json!({"action":"review","provider":"codex"});
     let failed = c.finish("check separators", review.clone());
     assert_eq!(failed["status"], "failed");
@@ -2062,7 +2062,7 @@ fn redaction_cannot_merge_entries_of_a_review_inventory() {
     let files = rig.json(&["result", clean["id"].as_str().unwrap(), "--files", "1"]);
     assert_eq!(
         files["text"],
-        "untracked\tpassword=[redacted]\nuntracked\tz.txt\n"
+        "untracked\tpassword=[redacted]\nuntracked\tz\n"
     );
     assert_eq!(rig.model_calls().len(), 1);
 }

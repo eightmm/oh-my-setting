@@ -5,7 +5,8 @@
 //! comes the same way, by itself, once somebody follows a run to its end.
 
 use super::{
-    Contact, Event, Link, Progress, Record, TRIES, Word, again, load, look, machines, settled, word,
+    Contact, Dataset, Event, Link, Progress, Record, TRIES, Word, again, load, look, machines,
+    transport::settled, word,
 };
 use crate::{
     config::Config,
@@ -13,6 +14,7 @@ use crate::{
     scrub,
     store::{Store, plain_id, private_dir, stamp, write_atomic},
     types::{Failure, FailureKind, Result},
+    workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -39,6 +41,11 @@ const MOST_KEPT: u64 = 10 << 30;
 const TURN: Duration = Duration::from_secs(10);
 /// Files that a message names.
 const NAMED: usize = 5;
+/// Seconds after a run was seen to end in which its results are tried by themselves.
+const OWED: i64 = 30 * 86_400;
+/// Tries that the machine answered: with the waits between them, 21 hours.
+const TRIED: u32 = 9;
+const CHANGED: &str = "the file here is not the one that was fetched";
 const NOT_OURS: &str =
     "the file here is not the one that was fetched; move it away to fetch it again";
 
@@ -92,13 +99,63 @@ impl Row {
     fn intact(&self, to: &Path) -> bool {
         let file = self.name.as_ref().map(|name| to.join(name));
         file.and_then(|f| f.symlink_metadata().ok())
-            .is_some_and(|m| {
-                m.is_file()
-                    && self.local_stamp == Some(stamp(&m))
-                    && Some(m.len()) == self.size
-                    && (Some(m.mtime()), m.mtime_nsec()) == (self.modified_at, 0)
-            })
+            .is_some_and(|m| self.holds(&m))
     }
+
+    /// The same of a file that is open, so that nothing can take its place meanwhile.
+    pub fn holds(&self, m: &fs::Metadata) -> bool {
+        m.is_file()
+            && self.local_stamp == Some(stamp(m))
+            && Some(m.len()) == self.size
+            && (Some(m.mtime()), m.mtime_nsec()) == (self.modified_at, 0)
+    }
+
+    /// Whether it is what the run printed: that has a name of OMS, or is a log of its job.
+    pub fn printed(&self, record: &Record) -> bool {
+        let rows = record.slurm.iter().flat_map(|s| &s.rows);
+        let mut logs = rows.flat_map(|r| [&r.output, &r.errors]).flatten();
+        self.name == Some(format!("oms/{}.out", record.id))
+            // The directory there may have another name for Slurm.
+            || logs.any(|log| Path::new(log).ends_with(&self.from))
+    }
+
+    /// Why nobody gets to read it, however it is here.
+    fn withheld(&self, record: &Record) -> Option<String> {
+        if workspace::is_private(&self.from) {
+            let why = "its name is one that often holds keys, so OMS does not hand it out here";
+            return Some(why.into());
+        }
+        match (self.level, &self.name) {
+            (Level::RemoteOnly, _) => Some(format!(
+                "it is only on {}, being large; `oms attach {} --get {}` fetches it",
+                record.machine,
+                record.id,
+                super::sh(&self.from)
+            )),
+            (Level::Failed, _) | (_, None) => {
+                let why = self.why.as_deref().unwrap_or("nobody knows why");
+                Some(format!("it did not come: {}", scrub::redact(why)))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// What `run.json` says and the manifest does not. That record may be pruned, the files are
+/// not. Nothing decides by it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Provenance {
+    pub checkout: Option<String>,
+    pub job: Option<String>,
+    pub commit: Option<String>,
+    pub dataset: Option<Dataset>,
+    pub command: String,
+    pub intent: Option<String>,
+    /// Both by that machine's clock.
+    pub began_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub exit_code: Option<i32>,
 }
 
 /// What came of a run, kept beside the directory.
@@ -129,6 +186,12 @@ pub struct Manifest {
     /// A later repair can update collection_ms but must not move this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_ms: Option<i64>,
+    /// Tries by themselves in a row that the machine answered; none in a manifest of an
+    /// earlier version, which gave up after a day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
     pub files: Vec<Row>,
 }
 
@@ -140,6 +203,39 @@ pub struct Fetched {
 }
 
 impl Manifest {
+    fn of(record: &Record) -> Self {
+        Self {
+            schema: 2,
+            run: record.id.clone(),
+            tree: record.tree.clone(),
+            project: record.place.clone(),
+            required: record.required.clone(),
+            attempt: record.attempt(),
+            machine: record.machine.clone(),
+            directory: record.directory.clone(),
+            later_runs: Vec::new(),
+            collected: Collected::None,
+            collection_ms: None,
+            completed_ms: None,
+            tries: Some(0),
+            provenance: Some(Provenance {
+                checkout: record.checkout_place.clone(),
+                job: record.slurm.as_ref().and_then(|s| s.job.clone()),
+                commit: record.commit.clone(),
+                dataset: record.dataset.clone(),
+                command: record.command.clone(),
+                intent: record.intent.clone(),
+                began_at: record.began_at,
+                ended_at: record.ended_at,
+                exit_code: match record.progress {
+                    Progress::Ended(code) => Some(code),
+                    _ => None,
+                },
+            }),
+            files: Vec::new(),
+        }
+    }
+
     /// Legacy manifests had no project ID, tree or required results. They
     /// can accompany a legacy run but never satisfy new required outputs.
     fn belongs_to(&self, record: &Record) -> bool {
@@ -220,6 +316,8 @@ struct Heard {
 }
 
 struct Files {
+    /// The lock of this run's fetches.
+    turn: File,
     to: PathBuf,
     aside: PathBuf,
     manifest: Manifest,
@@ -249,7 +347,8 @@ fn local(run: &str, from: &str) -> Option<String> {
     name.to_str().filter(|n| !n.is_empty()).map(String::from)
 }
 
-/// Gives a file that is whole the time it had there, and its name.
+/// Gives a file that is whole the time it had there, and its name once all of it is on
+/// disk: a power loss leaves no damaged file under that name.
 fn put(part: &Path, to: &Path, time: i64) -> io::Result<()> {
     let away = Duration::from_secs(time.unsigned_abs());
     let time = match time {
@@ -259,6 +358,7 @@ fn put(part: &Path, to: &Path, time: i64) -> io::Result<()> {
     let time = time.ok_or(io::ErrorKind::InvalidInput)?;
     let file = File::options().write(true).open(part)?;
     file.set_times(FileTimes::new().set_modified(time))?;
+    file.sync_all()?;
     let parent = to.parent().ok_or(io::ErrorKind::InvalidInput)?;
     private_dir(parent).map_err(|e| io::Error::other(e.message))?;
     fs::rename(part, to)
@@ -292,23 +392,9 @@ async fn hashes(files: &[&Path]) -> Result<Vec<String>> {
 }
 
 impl Files {
-    async fn open(store: &Store, record: &Record, provisional: bool) -> Result<Self> {
-        let (to, attempt) = directory(store, record);
-        let mut manifest = Manifest {
-            schema: 2,
-            run: record.id.clone(),
-            tree: record.tree.clone(),
-            project: record.place.clone(),
-            required: record.required.clone(),
-            attempt,
-            machine: record.machine.clone(),
-            directory: record.directory.clone(),
-            later_runs: Vec::new(),
-            collected: Collected::None,
-            collection_ms: None,
-            completed_ms: None,
-            files: Vec::new(),
-        };
+    async fn open(store: &Store, record: &Record, provisional: bool, turn: File) -> Result<Self> {
+        let to = directory(store, record).0;
+        let mut manifest = Manifest::of(record);
         let aside = to.with_extension("part");
         let mut old = manifest_at(&to);
         if let Some(old) = &mut old {
@@ -319,9 +405,12 @@ impl Files {
             }
             old.restore(&to).await?;
         }
-        manifest.collected = old.as_ref().map_or(Collected::None, |m| m.collected);
-        manifest.collection_ms = old.as_ref().and_then(|m| m.collection_ms);
-        manifest.completed_ms = old.as_ref().and_then(|m| m.completed_ms);
+        if let Some(old) = &old {
+            manifest.collected = old.collected;
+            manifest.collection_ms = old.collection_ms;
+            manifest.completed_ms = old.completed_ms;
+            manifest.tries = old.tries;
+        }
         let rows = old.into_iter().flat_map(|m| m.files);
         let rows: BTreeMap<_, _> = rows.map(|r| (r.from.clone(), r)).collect();
         let (mut parts, mut serial) = (BTreeMap::new(), 0);
@@ -342,6 +431,7 @@ impl Files {
         let whole = whole.filter_map(|r| Some((r.name.clone()?, r.from.clone())));
         Ok(Self {
             names: half.chain(whole).collect(),
+            turn,
             to,
             aside,
             manifest,
@@ -625,12 +715,34 @@ impl Files {
         // First what they are: a row without a file is fetched again, and a file without
         // a row would be taken for the user's.
         self.save()?;
-        for (from, part, name) in good {
-            match put(&part.file, &self.to.join(&name), part.time) {
-                Ok(()) => {
-                    let meta = self.to.join(name).symlink_metadata()?;
+        // It goes on when nobody waits for it any more, so it keeps the turn itself.
+        let (turn, to) = (self.turn.try_clone()?, self.to.clone());
+        let placed = crate::blocking(move || {
+            let _turn = turn;
+            // The directory of all runs, where this one's was made.
+            let top = to.parent().unwrap_or(&to);
+            let mut dirs = BTreeSet::new();
+            let mut placed = Vec::new();
+            for (from, part, name) in good {
+                let path = to.join(name);
+                let done = put(&part.file, &path, part.time);
+                let done = done.and_then(|()| path.symlink_metadata());
+                let above = path.ancestors().skip(1).take_while(|d| d.starts_with(top));
+                dirs.extend(above.map(PathBuf::from));
+                placed.push((from, done.map(|meta| stamp(&meta))));
+            }
+            // The names too, before the manifest counts on them.
+            for dir in dirs {
+                let _ = File::open(dir).and_then(|d| d.sync_all());
+            }
+            Ok(placed)
+        })
+        .await?;
+        for (from, done) in placed {
+            match done {
+                Ok(mark) => {
                     if let Some(row) = self.rows.get_mut(&from) {
-                        row.local_stamp = Some(stamp(&meta));
+                        row.local_stamp = Some(mark);
                     }
                     self.got.insert(from);
                 }
@@ -695,6 +807,48 @@ fn manifest_at(to: &Path) -> Option<Manifest> {
     serde_json::from_slice(&text).ok()
 }
 
+/// What came of a run's last attempt: where it is, how much of its named results is here,
+/// and for each file why [`open`] would not give it, if it would not.
+pub fn manifest(
+    store: &Store,
+    record: &Record,
+) -> Option<(PathBuf, Manifest, Vec<Option<String>>)> {
+    let to = directory(store, record).0;
+    let mut manifest = manifest_at(&to).filter(|m| m.belongs_to(record))?;
+    manifest.collected = gathered(record, &to, Some(&manifest)).unwrap_or_default();
+    let changed = |r: &Row| (!r.intact(&to)).then(|| CHANGED.to_string());
+    let why = manifest.files.iter();
+    let why = why.map(|r| r.withheld(record).or_else(|| changed(r)));
+    let why = why.collect();
+    Some((to, manifest, why))
+}
+
+/// One file of it, by its path there, if it is still as it came. No link is followed.
+pub fn open(store: &Store, record: &Record, from: &str) -> Result<(File, Row)> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let to = directory(store, record).0;
+    let manifest = manifest_at(&to).filter(|m| m.belongs_to(record));
+    let mut rows = manifest.into_iter().flat_map(|m| m.files);
+    let row = rows.find(|r| r.from == from);
+    let row =
+        row.ok_or_else(|| Failure::invalid(format!("this run has no fetched file `{from}`")))?;
+    if let Some(why) = row.withheld(record) {
+        return Err(Failure::invalid(why));
+    }
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let reach = || {
+        let mut fd = open(&to, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+        for part in Path::new(row.name.as_ref()?) {
+            fd = openat(&fd, part, flags, Mode::empty()).ok()?;
+        }
+        let file = File::from(fd);
+        row.holds(&file.metadata().ok()?).then_some(file)
+    };
+    let file = reach().ok_or_else(|| Failure::invalid(CHANGED))?;
+    Ok((file, row))
+}
+
 /// Historical evidence for this exact attempt, not proof the files remain here.
 pub(crate) fn collection(store: &Store, record: &Record) -> Option<Manifest> {
     if record.results.is_empty() {
@@ -705,41 +859,75 @@ pub(crate) fn collection(store: &Store, record: &Record) -> Option<Manifest> {
 }
 
 /// In how many seconds the named results of a run that has ended may be tried again by
-/// themselves, 0 for now; None when they are here or are given up after a day. Each try
-/// waits as long as all before it took together.
+/// themselves, 0 for now; None when they are here or are given up. Each try that the
+/// machine answered doubles the wait. One that it did not says nothing about the run: then
+/// the machine itself is left alone for a while.
 pub(super) fn retry_in(store: &Store, record: &Record) -> Option<i64> {
     let now = crate::now();
-    if record.live() || record.results.is_empty() || record.seen_at < now - 86_400 {
+    if record.live() || record.results.is_empty() || record.seen_at < now - OWED {
         return None;
     }
     // They came once, and whoever removed them since did not want them back.
     if store.remote().join(format!("{}.read", record.id)).exists() {
         return None;
     }
-    let known = directory(store, record).0.with_extension("json");
+    let to = directory(store, record).0;
+    let manifest = manifest_at(&to);
+    let tries = match &manifest {
+        // Nothing of this run may take its place.
+        Some(m) if !m.belongs_to(record) => return None,
+        Some(m) if m.tries.is_none() && record.seen_at < now - 86_400 => return None,
+        Some(m) => m.tries.unwrap_or(0),
+        None => 0,
+    };
+    if tries >= TRIED {
+        return None;
+    }
+    let known = to.with_extension("json");
     let tried = known.metadata().and_then(|m| m.modified()).ok();
     let tried = tried.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
     let next = match tried.map(|at| at.as_secs() as i64) {
-        Some(at) => at + (at - record.seen_at).max(300),
+        Some(at) => at + (300 << tries.saturating_sub(1)),
         // Whoever followed a command to its end fetches them just now.
         None if record.slurm.is_none() => record.seen_at + 60,
         None => now,
     };
-    (collected(store, record)? != Collected::Complete).then_some((next - now).max(0))
+    let here = gathered(record, &to, manifest.as_ref())?;
+    (here != Collected::Complete).then_some((next - now).max(0))
 }
 
-pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
-    retry_in(store, record).filter(|&delay| delay > 0 || remaining(store, record) > 0)
+/// How often the machine has answered.
+pub(super) fn tries(store: &Store, record: &Record) -> u32 {
+    let known = manifest_at(&directory(store, record).0);
+    known.and_then(|m| m.tries).unwrap_or(0)
 }
 
-/// Share only the preflight of one project's plain SSH retries. named()
+/// A try that failed here counts like one that was answered, unless it was that too and
+/// so counts already: `before` is how many there were.
+pub(super) fn tried(store: &Store, record: &Record, before: u32) {
+    // While another fetch runs, that one counts.
+    let Ok(Some(_turn)) = store.lock(&format!("remote/files/{}.lock", record.id)) else {
+        return;
+    };
+    let to = directory(store, record).0;
+    let mut manifest = manifest_at(&to).unwrap_or_else(|| Manifest::of(record));
+    if !manifest.belongs_to(record) || manifest.tries.unwrap_or(0) != before {
+        return;
+    }
+    manifest.tries = Some(before + 1);
+    if manifest.collected == Collected::None {
+        manifest.collected = Collected::Partial;
+    }
+    // Where even that cannot be written, the run stays due.
+    if let Ok(text) = serde_json::to_vec_pretty(&manifest) {
+        let _ = write_atomic(&to.with_extension("json"), &text);
+    }
+}
+
+/// Which of these runs there is room for: the preflight of one project's plain SSH retries. named()
 /// rechecks under both locks. The sender counts its own partial bytes, so
 /// credit just those directories, never a different Slurm submission.
-pub(super) fn capacity(
-    store: &Store,
-    place: &str,
-    due: &[String],
-) -> impl Fn(&str) -> bool + use<> {
+pub(super) fn capacity(store: &Store, place: &str, due: &[String]) -> BTreeSet<String> {
     let root = home(store);
     let mut own: BTreeMap<_, u64> = due.iter().map(|id| (root.join(id), 0)).collect();
     let used = inventory(store, Some(place), None, |path, size| {
@@ -748,13 +936,14 @@ pub(super) fn capacity(
         }
     })
     .bytes;
-    move |id| {
+    let room = |id: &&String| {
         used < MOST_KEPT
             || (used != u64::MAX
                 && own
                     .get(&root.join(id))
                     .is_some_and(|n| used.saturating_sub(*n) < MOST_KEPT))
-    }
+    };
+    due.iter().filter(room).cloned().collect()
 }
 
 /// One fetch of a run at a time. A display's look may have begun one just now.
@@ -855,7 +1044,7 @@ fn inventory(
     all
 }
 
-fn remaining(store: &Store, record: &Record) -> u64 {
+pub(super) fn remaining(store: &Store, record: &Record) -> u64 {
     MOST_KEPT.saturating_sub(
         inventory(
             store,
@@ -938,47 +1127,52 @@ fn required_ok(record: &Record, to: &Path, m: &Manifest) -> bool {
 /// How much of the named results of a run's last attempt has come; none when its
 /// project named none as it began, or when it never ran.
 pub(super) fn collected(store: &Store, record: &Record) -> Option<Collected> {
-    let state = || {
-        let to = directory(store, record).0;
-        let m = manifest_at(&to)?;
-        if !m.belongs_to(record) || !required_ok(record, &to, &m) {
-            return Some(Collected::Partial);
-        }
-        Some(m.collected)
-    };
+    let to = directory(store, record).0;
+    gathered(record, &to, manifest_at(&to).as_ref())
+}
+
+fn gathered(record: &Record, to: &Path, manifest: Option<&Manifest>) -> Option<Collected> {
     let named = !record.results.is_empty() && record.progress != Progress::Never;
-    named.then(|| state().unwrap_or_default())
+    named.then(|| match manifest {
+        None => Collected::None,
+        Some(m) if !m.belongs_to(record) || !required_ok(record, to, m) => Collected::Partial,
+        Some(m) => m.collected,
+    })
 }
 
 /// Fetches the log and the named results of a run that has ended. True when none of
 /// them is missing here any more: until then its output does not count as read, and
-/// its copy waits. That it fails changes nothing about the run. `sure` is whether the
-/// record is of the job's last run.
+/// its copy waits. That it fails changes nothing about the run: whoever waits is told,
+/// and gets the error. `sure` is whether the record is of the job's last run.
 pub(super) async fn collect(
     link: &Link<'_>,
     record: &Record,
     sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
-) -> bool {
+) -> Result<bool> {
     // What a run may still write is not its result.
     if record.live() {
-        return false;
+        return Ok(false);
     }
     match collected(link.store, record) {
-        None => return true,
+        None => return Ok(true),
         Some(Collected::Complete) => {
             brought(link.store, record)
                 .into_iter()
                 .for_each(|text| on(Event::Note(text)));
-            return true;
+            return Ok(true);
         }
         _ => {}
     }
     let id = &record.id;
-    let (whole, mut text) = named(link, record, sure, on)
-        .await
-        .unwrap_or_else(|e| (false, format!("results not fetched yet: {}", e.message)));
-    if !whole {
+    let (whole, mut text) = match named(link, record, sure, on).await {
+        Ok((whole, text)) => (Ok(whole), text),
+        Err(e) => {
+            let text = format!("results not fetched yet: {}", e.message);
+            (Err(e), text)
+        }
+    };
+    if !matches!(whole, Ok(true)) {
         text += &format!(
             "; `oms attach {id}` tries again, `oms attach {id} --forget` gives them up, \
              and until then their copy there is kept"
@@ -998,6 +1192,25 @@ pub fn results(store: &Store, record: &Record) -> Option<(PathBuf, bool)> {
         || manifest.files.iter().any(stay)
         || !required_ok(record, &to, &manifest);
     Some((to, some))
+}
+
+/// What is said of named results that are not all here; None when nothing is missing. When
+/// they come is not told: that needs a timer or an open Pi.
+pub(crate) fn pending(store: &Store, record: &Record) -> Option<String> {
+    let read = store.remote().join(format!("{}.read", record.id));
+    if record.live()
+        || matches!(collected(store, record), None | Some(Collected::Complete))
+        || read.exists()
+    {
+        return None;
+    }
+    Some(match retry_in(store, record) {
+        Some(_) => "results not all here yet".into(),
+        None => format!(
+            "results did not all come; `oms attach {}` tries again or says why",
+            record.id
+        ),
+    })
 }
 
 /// Where all of it is that came before, as when nobody was there to be told.
@@ -1038,7 +1251,7 @@ async fn named(
     sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<(bool, String)> {
-    let _turn = turn(link.store, &record.id, TURN * 60).await?;
+    let mine = turn(link.store, &record.id, TURN * 60).await?;
     if collected(link.store, record) == Some(Collected::Complete) {
         return Ok((true, brought(link.store, record).unwrap_or_default()));
     }
@@ -1074,7 +1287,7 @@ async fn named(
     // before recording an attempt as well as before each new SSH connection.
     link.check_collection()?;
     let by_itself = Some([&*most, &*logs, strict]);
-    let files = bring(link, record, !sure, &record.results, by_itself, on).await?;
+    let files = bring(link, record, !sure, &record.results, by_itself, mine, on).await?;
     let missed = &files.heard.missed;
     let now = |from: &String| files.heard.named.contains(from) && !missed.contains_key(from);
     let stay = files.rows.values();
@@ -1140,7 +1353,7 @@ async fn get(
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
     machines::same_device(store, &name, link.machine).await?;
     link.held(&record)?;
-    let _turn = turn(store, id, TURN).await?;
+    let mine = turn(store, id, TURN).await?;
     // Slurm may have started the job again: then these are files of another attempt.
     let sure = if record.live() {
         let reading = look(&link, true, 0).await?;
@@ -1155,7 +1368,7 @@ async fn get(
             "it may still write these files, so each call fetches them anew".into(),
         ));
     }
-    let files = bring(&link, &record, provisional, paths, None, on).await?;
+    let files = bring(&link, &record, provisional, paths, None, mine, on).await?;
     Ok(Fetched {
         missing: files.missing(),
         directory: files.to,
@@ -1238,10 +1451,11 @@ async fn bring(
     provisional: bool,
     paths: &[String],
     by_itself: Option<[&str; 3]>,
+    turn: File,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Files> {
     let began_collecting = Instant::now();
-    let mut files = Files::open(link.store, record, provisional).await?;
+    let mut files = Files::open(link.store, record, provisional, turn).await?;
     // Both by the clock there, in whole seconds: one of the same second may have been later.
     let slurm = record.slurm.iter().flat_map(|s| &s.rows);
     let began = slurm.filter_map(|r| r.submitted_at).min();
@@ -1252,10 +1466,17 @@ async fn bring(
         let before = super::records(link.store).into_iter().filter(before);
         files.over = before.map(|r| r.id).collect();
     }
-    if by_itself.is_some() {
+    // The user follows this one himself: its tries begin anew.
+    let anew = by_itself.is_some() && link.collection.is_none();
+    if anew {
+        files.manifest.tries = Some(0);
+    }
+    // A machine that does not answer moves no other time than that of the first try.
+    if anew || by_itself.is_some() && files.manifest.collected == Collected::None {
         files.manifest.collected = Collected::Partial;
         files.save()?;
     }
+    let mut counted = by_itself.is_none();
     let home = home(link.store);
     let [bytes, logs, strict] = by_itself.unwrap_or_default();
     let required = record.required.join("\n");
@@ -1282,9 +1503,17 @@ async fn bring(
         ];
         let mut ended = None;
         let shared = Mutex::new(&mut files);
-        let mut said = |line: &str| match word(line) {
-            end @ (Word::End(_) | Word::No(_) | Word::Never) => ended = Some(end),
-            other => shared.lock().unwrap().hear(other),
+        let mut said = |line: &str| {
+            let mut files = shared.lock().unwrap();
+            if !std::mem::replace(&mut counted, true) {
+                files.manifest.collected = Collected::Partial;
+                files.manifest.tries = Some(files.manifest.tries.unwrap_or(0) + 1);
+                files.heard.trouble = files.save().err();
+            }
+            match word(line) {
+                end @ (Word::End(_) | Word::No(_) | Word::Never) => ended = Some(end),
+                other => files.hear(other),
+            }
         };
         let mut bytes = |more: &[u8]| shared.lock().unwrap().take(more);
         let contact = link.contact(&vars, paths, &mut said, &mut bytes).await?;

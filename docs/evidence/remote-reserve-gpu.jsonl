@@ -1,0 +1,5 @@
+{"series":"reserve","build":"1517466bc","card":"RTX PRO 6000 Blackwell Max-Q, 97887 MiB","beside":"vLLM with 49516 MiB, no reservation","program":"torch 2.14.0+cu132, 3000 x 3000 matrix product, 6382 MiB peak","n":1,"asked_mb":18000,"start_s":0.0,"end_s":10.5,"equals_cpu":true,"exit":0}
+{"series":"reserve","build":"1517466bc","n":2,"asked_mb":18000,"start_s":0.2,"end_s":10.6,"equals_cpu":true,"exit":0}
+{"series":"reserve","build":"1517466bc","n":3,"asked_mb":18000,"start_s":11.9,"end_s":22.3,"equals_cpu":true,"exit":0,"waited_for":"another reservation"}
+{"series":"reserve","build":"1517466bc","asked_mb":60000,"exit":78,"named":"the program that holds no reservation"}
+{"series":"reserve","build":"1517466bc","after":"SIGKILL of a holder","asked_mb":44000,"exit":0,"seconds":0.24,"vllm_mib_after":49516}

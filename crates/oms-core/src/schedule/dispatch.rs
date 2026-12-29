@@ -13,7 +13,13 @@ use crate::{
     store::Store,
     types::{Failure, Result, RunRecord, RunRequest, RunStatus},
 };
-use std::{collections::HashMap, fs, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    fs,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::oneshot;
 
 /// How a run looks to a pass.
@@ -388,7 +394,7 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
     }
     let mut read = HashMap::new();
     let mut away = Vec::new();
-    let mut strict = std::collections::BTreeMap::new();
+    let mut strict = Vec::new();
     for s in &all {
         if let (State::Active, When::Ci { commit, .. }) = (s.state, &s.when)
             && let Some(state) = checks(&store, &s.cwd, commit).await
@@ -400,7 +406,7 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
                 When::AfterRun { run } if run.starts_with('m') => away.push(run.clone()),
                 When::AfterOutcome { run, on } if run.starts_with('m') => {
                     away.push(run.clone());
-                    *strict.entry(run.clone()).or_insert(false) |= *on == RunOn::ArtifactsVerified;
+                    strict.push((run, *on));
                 }
                 _ => {}
             }
@@ -419,11 +425,20 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
         },
         super::watch::observe(manager, &all),
     );
+    // Until the results of one that succeeded are here, no answer of Slurm makes it due.
+    let waits = |(run, on): &(&String, RunOn)| {
+        *on == RunOn::ArtifactsVerified
+            && going(&store, run).is_ok_and(|g| {
+                g.is_some_and(|g| g.status == RunStatus::Succeeded && !g.artifacts_verified)
+            })
+    };
+    strict.retain(|one| !waits(one));
+    let strict: BTreeSet<_> = strict.into_iter().map(|(run, _)| run.clone()).collect();
     // Read anew: the settings may have changed during the look.
     let confirmed = if !strict.is_empty()
         && let Ok(cfg) = manager.recovery_config()
     {
-        remote::confirmed(manager, &cfg, strict, patience).await
+        remote::confirmed(&store, &cfg, strict, false, patience).await
     } else {
         HashMap::new()
     };
@@ -474,8 +489,9 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
 
 /// The detached look: starts the agent work that is due, and stays while that runs
 /// so that its outcome is recorded, looking again meanwhile. One at a time runs;
-/// with nothing to do it ends at once and, once no agent work is scheduled, stops
-/// its timer.
+/// with nothing to do it ends at once and, once no agent work is scheduled and no
+/// remote run is followed, stops its timer. Beside that it looks at the remote runs that
+/// are due and brings what they owe: neither holds up the other.
 pub async fn tick(manager: Arc<Manager>) -> Result<()> {
     let wake = manager.store.schedules().join("wake");
     let Some(turn) = manager.store.lock("schedules/tick.lock")? else {
@@ -485,11 +501,26 @@ pub async fn tick(manager: Arc<Manager>) -> Result<()> {
         return Ok(());
     };
     let mut waits = tokio::task::JoinSet::new();
+    let mut round = None::<(Instant, tokio::task::AbortHandle)>;
     loop {
         let _ = fs::remove_file(&wake);
         // A terminal status can precede the last durable write. Only retire
         // waiters before a pass, so it reconciles every completion we consume.
         while waits.try_join_next().is_some() {}
+        // Before the pass, and at most one a pass: a try that ends at once may leave its run due.
+        let idle = |(at, last): &(Instant, tokio::task::AbortHandle)| {
+            last.is_finished() && at.elapsed().as_secs() >= PASS
+        };
+        if round.as_ref().is_none_or(idle) {
+            let store = manager.store.clone();
+            let next = blocking(move || Ok(remote::next(&store))).await;
+            if next == Ok(Some(0))
+                && let Ok(cfg) = manager.machine_config()
+            {
+                let looks = remote::recover(manager.store.clone(), cfg);
+                round = Some((Instant::now(), waits.spawn(looks)));
+            }
+        }
         for id in pass(&manager, true).await?.0 {
             let manager = manager.clone();
             waits.spawn(async move {

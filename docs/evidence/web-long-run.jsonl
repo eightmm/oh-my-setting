@@ -1,0 +1,16 @@
+{"build": "b625545d0", "what": "setup", "minutes": 75, "projects": 3, "main": "Pi in a terminal, local Qwen4", "jobs": "two of 11 minutes, Slurm, CPU, one at a time", "browsers": "two event streams and all pages of the API, asked all the time"}
+{"build": "b625545d0", "what": "sample", "t": 0, "web": {"rss": 17.1, "fd": 21, "thr": 6, "cpu": 0.0}, "cores": 3, "pis": 3, "zombies": 0}
+{"build": "b625545d0", "what": "sample", "t": 600, "web": {"rss": 19.5, "fd": 18, "thr": 8, "cpu": 4.8}, "cores": 3, "pis": 3, "zombies": 0}
+{"build": "b625545d0", "what": "sample", "t": 1201, "web": {"rss": 14.9, "fd": 18, "thr": 7, "cpu": 2.3}, "cores": 2, "pis": 2, "zombies": 0}
+{"build": "b625545d0", "what": "sample", "t": 1801, "web": {"rss": 18.6, "fd": 18, "thr": 7, "cpu": 9.8}, "cores": 2, "pis": 2, "zombies": 0}
+{"build": "b625545d0", "what": "sample", "t": 2402, "web": {"rss": 18.5, "fd": 18, "thr": 7, "cpu": 16.4}, "cores": 2, "pis": 2, "zombies": 0}
+{"build": "b625545d0", "what": "sample", "t": 3002, "web": {"rss": 18.5, "fd": 18, "thr": 7, "cpu": 23.9}, "cores": 2, "pis": 2, "zombies": 0}
+{"build": "b625545d0", "what": "sample", "t": 3603, "web": {"rss": 18.5, "fd": 18, "thr": 7, "cpu": 28.8}, "cores": 2, "pis": 2, "zombies": 0}
+{"build": "b625545d0", "what": "sample", "t": 4203, "web": {"rss": 18.5, "fd": 18, "thr": 7, "cpu": 34.6}, "cores": 2, "pis": 2, "zombies": 0}
+{"build": "b625545d0", "what": "tasks", "sent": 98, "finished": 98, "once": 98, "right": 97, "note": "the one not counted as right was read too early by the test: the answer came, then another one"}
+{"build": "b625545d0", "what": "first job", "ended": "succeeded", "after_s": 805, "answers_of_the_main_while_waiting": 0}
+{"build": "b625545d0", "what": "notice of its end", "notices": 1, "files_fetched": true, "answers_by_itself": 0}
+{"build": "b625545d0", "what": "web restarted", "old_login": 401}
+{"build": "b625545d0", "what": "a core was killed with SIGKILL", "answered_after": "all three projects, asked next"}
+{"build": "b625545d0", "what": "second job, whose Pi was closed", "ended": "succeeded", "after_s": 801}
+{"build": "b625545d0", "what": "end", "web": {"rss": 18.5, "fd": 15, "thr": 7, "cpu": 37.9}, "stream_events": [968, 922], "requests": {"200": {"n": 63921, "p50": 0.8, "p95": 7.3, "max": 50.4}}, "errors": 0}

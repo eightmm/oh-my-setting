@@ -6,7 +6,7 @@ use oms_core::{
     projects,
     provider::{Auth, Billing, State, Status},
     quota::Overage,
-    rpc,
+    remote, rpc,
     runs::Manager,
     schedule, scrub,
     store::{PAGE, PART, Store},
@@ -41,8 +41,11 @@ mod doctor;
 mod narrow;
 mod on;
 mod pane;
+mod registry;
 mod session;
 mod storage;
+#[cfg(feature = "web")]
+mod web;
 
 #[derive(Parser)]
 #[command(
@@ -202,7 +205,8 @@ enum Command {
         #[arg(long, requires = "submit", value_name = "INDEX")]
         optional_step: Vec<u32>,
         /// Check on the execution node first. Repeat for program, file, dir, dataset,
-        /// gpu, gpus, vram_mb, scratch_mb or results_mb.
+        /// scratch_mb or results_mb. Without --submit gpus=N, gpu=KIND, vram_mb=N, cpus=N and
+        /// ram_mb=N are reserved for the command instead; with it the first three are checked.
         #[arg(long, value_name = "KEY=VALUE")]
         require: Vec<String>,
         /// A preceding OMS run. Same cluster: afterok, afternotok or aftercorr.
@@ -224,6 +228,20 @@ enum Command {
         #[arg(long, value_name = "SET@VERSION")]
         data: Option<String>,
         /// One argument is a line for the shell there; several are a program's own.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Run a command here with GPUs, processors or memory that no other run of OMS gets
+    /// meanwhile.
+    ///
+    /// It waits for runs that hold them and is refused where anything else does. Ends
+    /// with the command's own exit code.
+    Reserve {
+        /// gpus=N (all that is left of a card), gpu=KIND, vram_mb=N (shares a card), cpus=N
+        /// or ram_mb=N; also program, file, dir, scratch_mb and results_mb, which are checked.
+        #[arg(long, value_name = "KEY=VALUE", required = true)]
+        require: Vec<String>,
+        /// One argument is a line for the shell; several are a program's own.
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -319,11 +337,17 @@ enum Command {
     },
     /// What goes on in each project: runs, patches and goals that wait, sessions and
     /// changes. Read from files here, without Git or SSH; counts, states and run ids only.
+    /// `list` has every project with its id, not only those of the last week.
     Projects {
+        #[command(subcommand)]
+        what: Option<registry::Verb>,
         /// Group this checkout with another for one report. Repeat up to seven times.
         #[arg(long, value_name = "DIR")]
         with: Vec<PathBuf>,
     },
+    /// Show projects, runs, patches and machines in your browser; without --control it only reads.
+    #[cfg(feature = "web")]
+    Web(web::Web),
     /// Open a provider's own CLI as one of your accounts, for example to log in.
     Cli {
         #[command(flatten)]
@@ -352,7 +376,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Later {
-    /// Rearm pending schedules when the systemd user manager starts.
+    /// Rearm pending schedules and looks at remote runs when the systemd user manager starts.
     Startup {
         /// Remove only the OMS startup unit. Leave current schedules alone.
         #[arg(long)]
@@ -362,7 +386,7 @@ enum Later {
     Restore { identity: String },
     /// End one; its id is in `oms schedule`.
     Cancel { id: String },
-    /// Fire what is due; the schedules' timer runs this.
+    /// Fire what is due and look at remote runs; the timer runs this.
     #[command(hide = true)]
     Tick,
 }
@@ -465,6 +489,9 @@ fn main() -> ExitCode {
             account,
             args,
         }) => return fail(&session::account(&account, &open, &args)),
+        Some(Command::Reserve { require, command }) => {
+            return fail(&session::reserve(&require, &command));
+        }
         Some(command) => command,
         None => return fail(&session::pi(&cli.open)),
     };
@@ -606,6 +633,65 @@ async fn interruptible(work: impl Future<Output = Result<ExitCode>>) -> Result<E
     }
 }
 
+/// How long systemd gets to answer, and how often a command looks whether it has left
+/// something for the timer.
+const LEFT: Duration = Duration::from_secs(5);
+
+/// `work`, and the timer for what then still runs elsewhere or has results to bring.
+async fn followed(work: impl Future<Output = Result<ExitCode>>) -> Result<ExitCode> {
+    // Early too, as a command may be killed later. It goes on meanwhile.
+    let asking = std::cell::Cell::new(false);
+    let early = async {
+        tokio::time::sleep(LEFT).await;
+        while waits().await.is_none() {
+            tokio::time::sleep(LEFT).await;
+        }
+        asking.set(true);
+        rearm().await;
+        asking.set(false);
+        std::future::pending::<()>().await
+    };
+    let done = tokio::select! {
+        done = work => done,
+        () = early => unreachable!("it never ends"),
+    };
+    if let Some(id) = waits().await {
+        let silent = "systemd did not answer yet";
+        let why = match asking.get() {
+            // That request goes on without this process.
+            true => Some(silent.into()),
+            false => {
+                let armed = tokio::time::timeout(LEFT, rearm()).await;
+                armed.unwrap_or_else(|_| Some(silent.into()))
+            }
+        };
+        if let Some(why) = why {
+            eprintln!(
+                "[no timer follows what runs there ({why}); an open Pi or `oms attach {id}` does]"
+            );
+        }
+    }
+    done
+}
+
+/// The first remote run that somebody has to look at later.
+async fn waits() -> Option<String> {
+    let first = tokio::task::spawn_blocking(|| {
+        let store = Store::open(&Paths::from_env().ok()?.state).ok()?;
+        let mut all = remote::followed(&store).into_iter();
+        Some(all.find(|f| f.next_secs.is_some())?.id)
+    });
+    first.await.ok()?
+}
+
+async fn rearm() -> Option<String> {
+    let arm = tokio::task::spawn_blocking(|| {
+        let store = Store::open(&Paths::from_env().ok()?.state).ok()?;
+        schedule::rearm(&store)
+    });
+    arm.await.ok()?
+}
+
 async fn run(command: Command, json: bool) -> Result<ExitCode> {
     let show = |value: serde_json::Value| say!("{value:#}");
     match command {
@@ -629,7 +715,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 )
             );
         }
-        Command::Cli { .. } => unreachable!("handled in main"),
+        Command::Cli { .. } | Command::Reserve { .. } => unreachable!("handled in main"),
         Command::Ci {
             follow,
             issue,
@@ -681,7 +767,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Jobs(args) => return interruptible(clusters::run(args, json)).await,
         Command::Sessions => sessions(json),
         Command::Schedule { what } => return later(what).await,
-        Command::Projects { with } => return projects(json, &with).await,
+        Command::Projects { what, with } => return projects(json, what, &with).await,
+        #[cfg(feature = "web")]
+        Command::Web(web) => return web::run(web, json).await,
         Command::Status {
             usage: true,
             request,
@@ -689,9 +777,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             days,
         } => return usage(json, by, days, request),
         // Dropped, it closes the connection. What runs there goes on.
-        Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } => {
-            return interruptible(on::run(command, json)).await;
+        Command::On { .. } | Command::Attach { .. } => {
+            return followed(interruptible(on::run(command, json))).await;
         }
+        Command::Machines { .. } => return interruptible(on::run(command, json)).await,
         Command::Status { .. } | Command::Doctor { .. } => {
             let deep = match command {
                 Command::Doctor { deep } => Some(deep),
@@ -702,7 +791,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             let paths = Paths::from_env()?;
             let (providers, tools) = tokio::join!(providers(&manager, deep), async {
                 match deep {
-                    Some(deep) => doctor::tools(&paths, deep).await,
+                    Some(deep) => doctor::tools(&paths, &manager.cfg.network.tailscale, deep).await,
                     None => Vec::new(),
                 }
             });
@@ -1545,10 +1634,17 @@ async fn later(what: Option<Later>) -> Result<ExitCode> {
         }
         Some(Later::Restore { identity }) => schedule::restore(&store, &identity)?,
         Some(Later::Tick) => {
-            // With nothing due it ends here, before any config or login is read.
+            // With nothing due it ends here, before any login is read, and of the settings
+            // no more than the machines while a remote run is followed.
             if schedule::quiet(&schedule::load(&store)?, now) {
-                schedule::settled(&store);
-                return Ok(ExitCode::SUCCESS);
+                match remote::next(&store) {
+                    Some(0) => {}
+                    Some(_) => return Ok(ExitCode::SUCCESS),
+                    None => {
+                        schedule::settled(&store);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                }
             }
             let (tx, mut rx) = tokio::sync::mpsc::channel(256);
             tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -1575,7 +1671,11 @@ async fn later(what: Option<Later>) -> Result<ExitCode> {
             let all = schedule::load(&store)?;
             say!(
                 "{:#}",
-                json!({"schedules": all, "timer": schedule::timer(&store)})
+                json!({
+                    "schedules": all,
+                    "remote": remote::followed(&store),
+                    "timer": schedule::timer(&store),
+                })
             );
         }
     }
@@ -1610,8 +1710,17 @@ fn usage(json: bool, by: Grouping, days: u16, request: Option<String>) -> Result
     Ok(ExitCode::SUCCESS)
 }
 
-async fn projects(json: bool, with: &[PathBuf]) -> Result<ExitCode> {
+async fn projects(json: bool, what: Option<registry::Verb>, with: &[PathBuf]) -> Result<ExitCode> {
     let store = oms_core::store::Store::open(&Paths::from_env()?.state)?;
+    if let Some(verb) = what {
+        if !with.is_empty() {
+            return Err(Failure::invalid(
+                "--with is for `oms projects` without a verb",
+            ));
+        }
+        registry::run(&store, verb, json)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let here = std::env::current_dir()
         .map(|d| d.display().to_string())
         .unwrap_or_default();

@@ -334,3 +334,29 @@ fn a_pinned_run_is_not_held_when_tailscale_is_removed() {
     let err = name_link.held(&pinned_run).unwrap_err();
     assert!(err.message.contains("try again when it answers"), "{err:?}");
 }
+
+#[test]
+fn each_answered_try_doubles_the_wait_for_results_until_the_ninth() {
+    let store = store("tries");
+    let mut run = job("m1", Progress::Ended(0));
+    run.results = vec!["out/*".into()];
+    run.seen_at = crate::now();
+    let waits = (0..=10).map(|n| {
+        std::fs::create_dir_all(store.remote().join("files")).unwrap();
+        // With nothing here yet, the first failure leaves the manifest behind.
+        match n {
+            0 => assert_eq!(fetch::tries(&store, &run), 0),
+            _ => fetch::tried(&store, &run, n - 1),
+        }
+        // Counted already.
+        fetch::tried(&store, &run, 77);
+        fetch::retry_in(&store, &run)
+    });
+    let waits: Vec<_> = waits.collect();
+    let want = [60, 300, 600, 1200, 2400, 4800, 9600, 19_200, 38_400];
+    for (got, want) in waits.iter().zip(want) {
+        let got = got.unwrap();
+        assert!((want - 2..=want).contains(&got), "{got}, not {want}");
+    }
+    assert_eq!(waits[9..], [None, None]);
+}

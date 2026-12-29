@@ -6,7 +6,7 @@ see the [README](../README.md#optional-pi-packages).
 | Package | Decision | Why |
 |---|---|---|
 | `@ian-pascoe/pi-lsp` 0.15.6 | optional install (`lsp`) | starts no server until set up; adds ten tools to each request; see the measured costs and [project installation](#language-servers-only-where-they-are-used) |
-| `pi-mobile` 0.4.0 | optional install (`mobile`) | Pi on the phone; off until `/remote`, which starts `tailscale serve` and stays on for later sessions; also brings `/dictate` and `/voice` (OpenAI), whose answers to dialogs come from a model, so approve [paid runs](providers.md#paid-runs) by tap or in the terminal; one-user machines only |
+| `pi-mobile` 0.4.0 | optional install (`mobile`) | Pi on the phone; off until `/remote`, which starts `tailscale serve` and stays on for later sessions; [`oms web`](web.md#talking-to-pi-in-pi-mobile) links to it; also brings `/dictate` and `/voice` (OpenAI), whose answers to dialogs come from a model, so approve [paid runs](providers.md#paid-runs) by tap or in the terminal; one-user machines only |
 | `pi-subagents` 0.91.0 | not offered | its steering, resume and questions work only for Pi's own child sessions, not for the CLIs OMS runs |
 | `@howaboua/pi-unicode-charts` 0.1.7 | optional install (`charts`) | Pi 1.10+ renders fenced `chart` blocks in the terminal; adds a short UI prompt and no tools. Saved Markdown stays text. |
 | `pi-mcp-adapter` 7.0.1 | deferred | ordinary loading can disable Pi's own MCP in settings; keep native MCP |

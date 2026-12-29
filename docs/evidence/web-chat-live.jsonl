@@ -1,0 +1,36 @@
+{"build": "0a995de78", "t": 3, "ok": true, "check": "two Pi sessions of terminals are listed (1.3 s)"}
+{"build": "0a995de78", "t": 10, "ok": true, "check": "gamma is known (7.4 s)"}
+{"build": "0a995de78", "t": 12, "ok": true, "check": "the page opened a session in gamma (0.5 s)"}
+{"build": "0a995de78", "t": 12, "ok": true, "check": "a second opening makes no second one"}
+{"build": "0a995de78", "t": 13, "ok": true, "check": "the page shows what was typed in the terminal (1.0 s)"}
+{"build": "0a995de78", "t": 13, "ok": true, "check": "and that Pi works (0.0 s)"}
+{"build": "0a995de78", "t": 14, "ok": true, "check": "the message is with Pi (0.3 s)"}
+{"build": "0a995de78", "t": 14, "ok": true, "check": "beta took its own order"}
+{"build": "0a995de78", "t": 14, "ok": true, "check": "gamma took its own order"}
+{"build": "0a995de78", "t": 15, "ok": true, "check": "beta answered its own codeword (1.1 s)"}
+{"build": "0a995de78", "t": 15, "ok": true, "check": "gamma answered its own codeword (0.0 s)"}
+{"build": "0a995de78", "t": 34, "ok": true, "check": "alpha did both, the terminal's and the page's (19.3 s)"}
+{"build": "0a995de78", "t": 34, "ok": true, "check": "the terminal shows it too"}
+{"build": "0a995de78", "t": 34, "ok": true, "check": "no order reached another project"}
+{"build": "0a995de78", "t": 37, "ok": true, "check": "the answer is seen while it is written 9 lengths, first after 0.3 s"}
+{"build": "0a995de78", "t": 40, "ok": true, "check": "Pi goes on without the browser"}
+{"build": "0a995de78", "t": 54, "ok": true, "check": "what was said before and meanwhile is there again, on a phone's size (0.0 s)"}
+{"build": "0a995de78", "t": 59, "ok": true, "check": "the same id five more times: no second run 200:begun,200:begun,200:begun,200:begun,503:busy"}
+{"build": "0a995de78", "note": "model requests by vLLM 14 assistant messages in the three files 5+3+2 prompt tokens 33245 from cache 21760"}
+{"build": "0a995de78", "t": 79, "ok": true, "check": "twenty seconds of looking ask no model 0"}
+{"build": "0a995de78", "t": 79, "ok": true, "check": "it works again (0.0 s)"}
+{"build": "0a995de78", "t": 82, "ok": true, "check": "Stop ends the turn, and Pi stays (0.0 s)"}
+{"build": "0a995de78", "t": 82, "ok": true, "check": "the stopped turn is said to be stopped, and it never said done"}
+{"build": "0a995de78", "t": 82, "ok": true, "check": "its command is gone"}
+{"build": "0a995de78", "t": 82, "ok": true, "check": "refused: \"/quit\""}
+{"build": "0a995de78", "t": 82, "ok": true, "check": "refused: \"!touch PWNED\""}
+{"build": "0a995de78", "t": 82, "ok": true, "check": "refused: \"x\u202ey\""}
+{"build": "0a995de78", "t": 83, "ok": true, "check": "three sessions are still there"}
+{"build": "0a995de78", "t": 83, "ok": true, "check": "no error in the page"}
+{"build": "0a995de78", "what": "a Slurm job of 11 minutes, CPU", "other_tasks_done_after_s": 14, "ended": "succeeded", "after_s": 696, "answers_while_waiting": 0, "notices_of_its_end": 1, "answers_after": 2, "named_the_right_checksum_by_itself": true}
+{"build": "3980d8b8a, limit 12", "what": "openings without a login", "browsers": 4, "n": 201, "stuck": 6}
+{"build": "0a995de78, limit 48", "what": "openings without a login", "browsers": 4, "n": 489, "stuck": 0}
+{"build": "89b98302d, limit 12", "what": "the same behind an HTTP/2 proxy", "browsers": 2, "n": 144, "stuck": 1, "connections_at_once": 22}
+{"build": "0a995de78, limit 48", "what": "the same behind an HTTP/2 proxy", "browsers": 1, "n": 123, "stuck": 0, "connections_at_once": 11}
+{"build": "0a995de78, limit 48", "what": "the same behind an HTTP/2 proxy", "browsers": 2, "n": 233, "stuck": 0, "connections_at_once": 22}
+{"build": "0a995de78, limit 48", "what": "the same behind an HTTP/2 proxy", "browsers": 4, "n": 402, "stuck": 0, "connections_at_once": 44}

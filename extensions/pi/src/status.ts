@@ -41,7 +41,7 @@ export function repository(g: GitState): string {
 	const upstream = g.ahead === null || g.behind === null ? "no upstream" : `${g.ahead} ahead, ${g.behind} behind upstream`;
 	const files = [
 		g.conflicts && `${g.conflicts} in conflict`,
-		(g.changed || g.added || g.deleted) && `${g.changed} changed (+${g.added} -${g.deleted})`,
+		(g.changed || g.added || g.deleted) && `${g.changed} changed${g.added === null ? "" : ` (+${g.added} -${g.deleted})`}`,
 		g.staged && `${g.staged} staged`,
 		g.untracked && `${g.untracked} untracked`,
 	].filter(Boolean);
@@ -75,7 +75,7 @@ export function hosted(reading: Reading<Hosted> | null): string[] {
 }
 
 const HOW_TO =
-	"Other computers (`oms on NAME -- COMMAND` runs current code and survives disconnects; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits to Slurm; both take `--request-id ID` for safe retries and `--data SET@VERSION` for $OMS_DATASET; runs share a directory, so name results by $OMS_RUN; reuse files in $OMS_SCRATCH if set; `oms machines` lists runs and results; `oms machines NAME` shows free resources, `--refresh` updates; `oms machines --discover` finds new devices on user request only; `oms jobs` lists Slurm jobs, `--gpus N` checks fit; `oms attach ID` waits for the end, so run it with background: true; oms_schedule after_run with remind outlives Pi; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--lower] [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` compares runs with their code and conditions, `--from ID` replaces COMMAND for a finished run; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
+	"Other computers (`oms on NAME -- COMMAND` runs current code and survives disconnects; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits to Slurm; both take `--request-id ID` for safe retries and `--data SET@VERSION` for $OMS_DATASET; without Slurm `--require gpus=1` or `--require vram_mb=N` keeps other runs off that GPU; runs share a directory, so name results by $OMS_RUN; reuse files in $OMS_SCRATCH if set; `oms machines` lists runs and results; `oms machines NAME` shows free resources, `--refresh` updates; `oms machines --discover` finds new devices on user request only; `oms jobs` lists Slurm jobs, `--gpus N` checks fit; `oms attach ID` waits for the end, so run it with background: true; oms_schedule after_run with remind outlives Pi; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--lower] [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` compares runs with their code and conditions, `--from ID` replaces COMMAND for a finished run; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
 
 /** The core's words on the other computers, with how to use them if `how`; nothing while none is registered. */
 export function elsewhere(text: string, how = false): string[] {

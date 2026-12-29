@@ -139,6 +139,11 @@ for the worker.
   already, is deleted. A `.git` at the top leads nowhere, so Git there stops
   instead. If a move or either step fails, the copy stays and is named instead.
 
+**The socket of your Pi.** Each open Pi session listens on [a private socket](web.md#the-socket-of-a-pi-session),
+and a program of yours that reaches it can write to that session as you. Workers of Codex, Claude
+and Pi do not reach it on Linux, and read-only Claude and Kiro are offered no shell. Whether
+agy in write mode does, or any worker on macOS, is unknown: nobody has tried.
+
 **Instructions during a run.** Claude takes headless input. Pi workers now use
 [`--mode rpc`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md)
 with steering. OMS keeps the same isolated tool list, disabled MCP and resource
@@ -1121,7 +1126,8 @@ adding OMS slots to requests that may already include those workers. A named ser
 waits up to 30 seconds, less with a shorter request timeout, then reports the
 limit. Missing or unfamiliar metrics are unknown, not proof of free memory;
 the worker limit still applies. This does not reserve a GPU, stop other work,
-start a server or infer available VRAM from a model's name.
+start a server or infer available VRAM from a model's name. A server that you start with
+[`oms reserve`](machines.md#reserve-what-a-run-needs) holds its GPU until it ends.
 
 agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
 exists, but Google ranks it beside Neon, not above it, both draw on the same
@@ -1231,7 +1237,8 @@ show each account's models from the core's one view (`models` of
 ## Settings
 
 OMS uses `oms` under the XDG config, state and data directories (by default
-`~/.config/oms`, `~/.local/state/oms` and `~/.local/share/oms`). The former
+`~/.config/oms`, `~/.local/state/oms` and `~/.local/share/oms`). [Reservations](architecture.md#reservations)
+are always in `~/.local/state/oms-reserved`, whatever those variables say. The former
 `oms-v2` paths remain in use on [upgrades](migration.md). Separate stores
 are an error, not a choice between histories. Use `OMS_BIN` to select a
 core in Pi.

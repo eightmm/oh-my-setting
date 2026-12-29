@@ -1,7 +1,7 @@
 //! What a machine has, read over one connection and kept. Hardware seldom changes and
 //! load always does, so each part has its own time after which it is only history.
 
-use super::{Link, settled, word};
+use super::{Link, transport::settled, word};
 use crate::{
     cache::{self, Reading},
     cluster::span,
@@ -43,10 +43,13 @@ pub enum GpuState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
     pub name: String,
-    /// No program computes on it and at most 1 GB of its memory is in use. None when
-    /// no program is listed and that is not so: in a container the list can come back
-    /// empty.
+    /// No program computes on it, no run of OMS reserved it and at most 1 GB of its
+    /// memory is in use. None when no program is listed and that is not so: in a
+    /// container the list can come back empty.
     pub free: Option<bool>,
+    /// Memory that a run may still reserve on it: free, and promised to no other run.
+    /// None where nobody can tell.
+    pub left_mb: Option<u64>,
     /// Split into instances (MIG): a program gets one of them and not the card.
     pub divided: bool,
     pub memory_mb: Option<u64>,
@@ -65,7 +68,12 @@ impl Card {
         };
         let memory = self.used_mb.map(|mb| format!(", {} used", gb(mb << 10)));
         let busy = self.busy_percent.map(|p| format!(", {p}% busy"));
-        state.to_owned() + &memory.unwrap_or_default() + &busy.unwrap_or_default()
+        let left = self.left_mb.filter(|_| self.free != Some(true));
+        let left = left.map(|mb| format!(", {} can be reserved", gb(mb << 10)));
+        [Some(state.into()), memory, left, busy]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
@@ -167,9 +175,7 @@ impl Facts {
     fn read(text: &str) -> Self {
         let mut f = Self::default();
         let mut ids = Vec::new();
-        // Of cards with a program on them, once that was asked for with success.
-        let mut busy: Option<Vec<&str>> = None;
-        let (mut divided, mut quotas, mut limits) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut quotas, mut limits) = (Vec::new(), Vec::new());
         for line in text.lines() {
             let parts: Vec<_> = line.split(SEPARATOR).collect();
             match parts[..] {
@@ -201,12 +207,13 @@ impl Facts {
                 }
                 ["gpu", row] => {
                     let parts: Vec<_> = row.split(',').map(str::trim).collect();
-                    if let [id, name, total, used, load, driver] = parts[..] {
+                    if let [id, name, total, used, load, driver, ..] = parts[..] {
                         f.driver = some(driver);
                         ids.push(id.to_string());
                         f.cards.push(Card {
                             name: some(name).unwrap_or_else(|| "unknown".into()),
                             free: None,
+                            left_mb: None,
                             divided: false,
                             memory_mb: whole(total),
                             used_mb: whole(used),
@@ -214,9 +221,22 @@ impl Facts {
                         });
                     }
                 }
-                ["programs", "read"] => busy = Some(Vec::new()),
-                ["program", id] => busy.get_or_insert_default().push(id.trim()),
-                ["divided", id] => divided.push(id.trim()),
+                // These come after all cards.
+                ["divided", id] => {
+                    if let Some(at) = ids.iter().position(|i| i == id) {
+                        f.cards[at].divided = true;
+                    }
+                }
+                ["left", id, mb, free] => {
+                    if let Some(at) = ids.iter().position(|i| i == id) {
+                        f.cards[at].left_mb = whole(mb);
+                        f.cards[at].free = match free {
+                            "1" => Some(true),
+                            "0" => Some(false),
+                            _ => None,
+                        };
+                    }
+                }
                 ["cuda", v] => f.driver_cuda = some(v),
                 ["tools", "read"] => f.tools = Some(BTreeMap::new()),
                 ["tool", name, version] => {
@@ -244,15 +264,6 @@ impl Facts {
                 }
                 _ => {}
             }
-        }
-        for (card, id) in f.cards.iter_mut().zip(&ids) {
-            card.divided = divided.contains(&id.as_str());
-            let idle = card.used_mb.is_some_and(|mb| mb <= 1024) && !card.divided;
-            card.free = busy.as_ref().and_then(|b| match b.contains(&id.as_str()) {
-                // Another part of a divided one may be free.
-                true => (!card.divided).then_some(false),
-                false => idle.then_some(true),
-            });
         }
         let quotas = quotas.into_iter().filter(|(_, period)| *period > 0);
         let quota = quotas.map(|(quota, period)| quota.div_ceil(period)).min();
@@ -525,6 +536,7 @@ pub fn kept(store: &Store, name: &str, machine: &Machine) -> Option<Reading<Fact
 }
 
 pub(super) const HARDWARE_PROBE: &str = include_str!("hardware.sh");
+pub(super) const RESERVE: &str = include_str!("reserve.sh");
 
 /// Use the same cgroup and GPU evidence as an SSH machine, without a
 /// connection, shell startup files or a GPU probe for CPU-only requests.
@@ -538,7 +550,7 @@ pub(crate) async fn local(store: &Store, gpu: bool, now: bool) -> Result<Reading
         |_, age| age < LOAD,
         async |_| {
             let probe = if gpu {
-                "hardware\ngraphics"
+                "hardware\n{ graphics; reservations; } | judge"
             } else {
                 "hardware"
             };
@@ -548,7 +560,7 @@ pub(crate) async fn local(store: &Store, gpu: bool, now: bool) -> Result<Reading
                 env: process::helper_env(&[]),
                 merged: false,
                 cwd: "/".into(),
-                stdin: format!("{HARDWARE_PROBE}\n{probe}\n").into_bytes(),
+                stdin: format!("{HARDWARE_PROBE}{RESERVE}{probe}\n").into_bytes(),
                 hold_stdin: false,
                 timeout: Duration::from_secs(18),
             })
@@ -643,10 +655,11 @@ mod tests {
         let text = "arch~x86_64\ncpu~\ncores~0\nthreads~8\ngpus~works~\n\
             gpu~G1, NVIDIA A100, 40960, 1024, 7, 550.1\ngpu~G2, NVIDIA A100, 40960, 0, [N/A], 550.1\n\
             gpu~G3, RTX 6000, [N/A], 0, 0, 550.1\ngpu~G4, RTX 6000, [N/A], 22528, 0, 550.1\n\
-            programs~read\nprogram~G1\ncuda~12.4\ntool~python3~3.12.1\n\
+            cuda~12.4\ntool~python3~3.12.1\n\
             set~a@1~readable~v1\nset~b@2~readable~\nset~c@3~missing~\nset~d@4~nameless~\n\
             room~data~missing~~\nroom~root~writable~2097152~20971520\n\
-            account~lab~~normal,long\nnew~1~2~3";
+            account~lab~~normal,long\nnew~1~2~3\n\
+            left~G1~39000~0\nleft~G2~40000~1\nleft~G3~~1\nleft~G4~~";
         let f = Facts::read(&text.replace('~', "\u{1f}"));
         assert_eq!(
             (f.cores, &f.cpu, f.memory_kb, f.load),
@@ -659,19 +672,25 @@ mod tests {
         assert_eq!((f.cards[1].busy_percent, f.cards[3].free), (None, None));
         let right: Vec<_> = f.sets.iter().map(Set::right).collect();
         assert_eq!(right, [Some(true), None, None, None]);
-        // One instance of a divided card is in use: the others may be free.
-        let split = "gpus~works~\ngpu~G1, NVIDIA A100, 40960, 4096, 7, 550.1\ndivided~G1\n\
-            programs~read\nprogram~G1";
+        let left: Vec<_> = f.cards.iter().map(|c| (c.free, c.left_mb)).collect();
         assert_eq!(
-            Facts::read(&split.replace('~', "\u{1f}")).cards[0].free,
-            None
+            left[..3],
+            [
+                (Some(false), Some(39_000)),
+                (Some(true), Some(40_000)),
+                (Some(true), None)
+            ]
         );
+        // The script did not come to what is left: nothing is free then.
+        let cut = "gpus~works~\ngpu~G1, NVIDIA A100, 40960, 0, 7, 550.1, 40000\ndivided~G1";
+        let card = &Facts::read(&cut.replace('~', "\u{1f}")).cards[0];
+        assert_eq!((card.free, card.left_mb, card.divided), (None, None, true));
         assert!(holds(24_564 << 10, 24) && !holds(24_564 << 10, 26));
         let now = f.lines(0, false).join("\n");
         for part in [
             "CPU unknown: unknown cores, 8 threads, load unknown",
             "memory unknown, available unknown",
-            "driver 550.1 (runs CUDA up to 12.4); NVIDIA A100: in use, 1.0 GB used, 7% busy | free, 0.0 GB used | RTX 6000: free, 0.0 GB used, 0% busy | use unknown, 22 GB used, 0% busy",
+            "driver 550.1 (runs CUDA up to 12.4); NVIDIA A100: in use, 1.0 GB used, 38 GB can be reserved, 7% busy | free, 0.0 GB used | RTX 6000: free, 0.0 GB used, 0% busy | use unknown, 22 GB used, 0% busy",
             "no CUDA toolkit found",
             "data is not there",
             "datasets: a@1 says it is version v1; b@2 is there, version not checked; c@3 cannot be read; d@4: its VERSION names none",

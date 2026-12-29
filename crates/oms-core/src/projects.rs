@@ -20,6 +20,9 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+pub mod registry;
+use registry::Registry;
+
 /// Runs older than this are not read: the view is of what goes on now.
 pub const WEEK: i64 = 7 * 86_400;
 /// Ended runs and changes count this long.
@@ -35,7 +38,7 @@ const KNOWN_MOST: usize = 1024;
 /// What of a `.git` file is read: its first line names the gitdir.
 const GITFILE: u64 = 4096;
 /// A paused goal nobody touched this long no longer waits for the user.
-const ABANDONED: Duration = Duration::from_secs(48 * 3600);
+const ABANDONED: i64 = 2 * DAY;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct Counts {
@@ -85,41 +88,46 @@ pub struct Attention {
     pub line: String,
 }
 
+/// What about a run may need the user: how urgent it is, its kind, and what to do.
+/// The view of each project and the inbox tell it the same way.
+fn matter(run: &RunRecord, recent: bool) -> Option<(u8, &'static str, &'static str)> {
+    Some(if waits(run) {
+        if run.verified.as_ref().is_some_and(|v| !v.passed) {
+            (1, "verification_failed", "inspect failed verification")
+        } else {
+            (1, "patch_review", "review patch")
+        }
+    } else if recent && failed(run.status) {
+        let kind = match (run.status, run.action) {
+            (RunStatus::TimedOut, _) => "timed_out",
+            (RunStatus::Interrupted, _) => "interrupted",
+            (_, Action::Job | Action::Remote) => "command_failed",
+            _ => "agent_failed",
+        };
+        if run.patch.is_some() {
+            (2, kind, "inspect partial patch")
+        } else {
+            (2, kind, "inspect failure")
+        }
+    } else if run.status == RunStatus::Waiting && run.resume_at.is_some() {
+        (3, "usage_reset", "check usage reset")
+    } else if run.status.is_live() {
+        if run.remote.is_some() {
+            (4, "live", "check remote job")
+        } else {
+            (4, "live", "view progress")
+        }
+    } else if recent && run.remote.as_ref().is_some_and(|r| !r.results.is_empty()) {
+        (5, "collected", "check collected files")
+    } else {
+        return None;
+    })
+}
+
 /// Decisions only. Never copy task text, paths, commands or worker output
 /// into another project's summary. Keep the most urgent rows as we scan.
 fn observe(g: &mut Gathered, run: &RunRecord, recent: bool, now: i64) {
-    let (priority, next) = if waits(run) {
-        (
-            1,
-            if run.verified.as_ref().is_some_and(|v| !v.passed) {
-                "inspect failed verification"
-            } else {
-                "review patch"
-            },
-        )
-    } else if recent && failed(run.status) {
-        (
-            2,
-            if run.patch.is_some() {
-                "inspect partial patch"
-            } else {
-                "inspect failure"
-            },
-        )
-    } else if run.status == RunStatus::Waiting && run.resume_at.is_some() {
-        (3, "check usage reset")
-    } else if run.status.is_live() {
-        (
-            4,
-            if run.remote.is_some() {
-                "check remote job"
-            } else {
-                "view progress"
-            },
-        )
-    } else if recent && run.remote.as_ref().is_some_and(|r| !r.results.is_empty()) {
-        (5, "check collected files")
-    } else {
+    let Some((priority, _, next)) = matter(run, recent) else {
         return;
     };
     let at = run.finished_at.unwrap_or(run.created_at);
@@ -183,20 +191,22 @@ pub fn place(cwd: &Path) -> Place {
     }
     let cwd = clean(cwd);
     static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let known = known.get_or_insert_with(HashMap::new);
-    if let Some((found, at)) = known.get(&cwd)
+    let lock = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((found, at)) = lock().get_or_insert_default().get(&cwd)
         && at.elapsed() < KEEP_FOR
     {
         return found.clone();
     }
+    // Not under the lock: a disk that does not answer would hold up every other look.
+    let found = find(&cwd);
+    let mut known = lock();
+    let known = known.get_or_insert_default();
     if known.len() >= KNOWN_MOST {
         known.retain(|_, (_, at)| at.elapsed() < KEEP_FOR);
         if known.len() >= KNOWN_MOST {
             known.clear();
         }
     }
-    let found = find(&cwd);
     known.insert(cwd, (found.clone(), Instant::now()));
     found
 }
@@ -291,12 +301,8 @@ fn home(run: &RunRecord) -> Place {
     }
 }
 
-/// What `remote::place` makes of a project, from its root and without asking Git:
-/// the key of its remote jobs and benchmark records.
-pub(crate) fn key(root: &Path) -> Option<String> {
-    if !root.is_absolute() {
-        return None;
-    }
+/// Git's directory of a project, from its root and without asking Git.
+fn common(root: &Path) -> Option<PathBuf> {
     let git = root.join(".git");
     let common = match fs::metadata(&git) {
         // A submodule's, for one, is elsewhere.
@@ -305,7 +311,16 @@ pub(crate) fn key(root: &Path) -> Option<String> {
         // A bare repository.
         Err(_) => root.to_path_buf(),
     };
-    let common = common.canonicalize().ok()?;
+    common.canonicalize().ok()
+}
+
+/// What `remote::place` makes of a project: the key of its remote jobs and benchmark
+/// records.
+pub(crate) fn key(root: &Path) -> Option<String> {
+    if !root.is_absolute() {
+        return None;
+    }
+    let common = common(root)?;
     let named = match common.file_name()?.to_str()? {
         ".git" => common.parent()?,
         _ => &common,
@@ -362,7 +377,7 @@ struct Gathered {
 /// Every project with something in the last week, or a session; those that wait
 /// for the user first, then the most recently active.
 pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> Vec<Project> {
-    gather(store, cwd, sessions, now, &BTreeSet::new())
+    gather(store, cwd, sessions, now, &BTreeSet::new(), None)
 }
 
 // Use the same filesystem identity for the selection and its evidence. A
@@ -402,7 +417,8 @@ pub async fn linked(
     let work = store.clone();
     let cwd = cwd.to_string();
     let mut all =
-        crate::blocking(move || Ok(gather(&work, &cwd, sessions, crate::now(), &roots))).await?;
+        crate::blocking(move || Ok(gather(&work, &cwd, sessions, crate::now(), &roots, None)))
+            .await?;
     for p in &mut all {
         match workspace::overview(Path::new(&p.root)).await {
             Ok(state) if state.name.is_some() => p.checkout = Some(state),
@@ -413,16 +429,21 @@ pub async fn linked(
     Ok(all)
 }
 
+/// With a registry, all that is of one of its projects comes together, also from before
+/// that project moved.
 fn gather(
     store: &Store,
     cwd: &str,
     sessions: Vec<Session>,
     now: i64,
     roots: &BTreeSet<PathBuf>,
+    registry: Option<&Registry>,
 ) -> Vec<Project> {
     let separate = !roots.is_empty();
-    let scope = |path: &Path| {
-        if separate && path.is_absolute() {
+    let scope = |path: &Path, at: i64| {
+        if let Some(registry) = registry {
+            registry.group(path, at)
+        } else if separate && path.is_absolute() {
             checkout(path, false)
         } else {
             place(path).0
@@ -435,11 +456,15 @@ fn gather(
     for mut run in store.recent(now - WEEK) {
         orphaned(&mut run);
         let (root, worktree) = match run.remote.as_deref() {
+            _ if let Some(registry) = registry => match registry.home(&run) {
+                Some(home) => home,
+                None => continue,
+            },
             Some(job) if separate => (
                 PathBuf::from(job.checkout_place.as_ref().unwrap_or(&job.place)),
                 None,
             ),
-            None if separate => (scope(Path::new(&run.cwd)), None),
+            None if separate => (scope(Path::new(&run.cwd), run.created_at), None),
             _ => home(&run),
         };
         let g = all.entry(root).or_default();
@@ -460,13 +485,13 @@ fn gather(
             ids.push(run.id.clone());
         }
     }
-    for (aim, fresh) in goals(store) {
-        let g = all.entry(scope(Path::new(&aim.cwd))).or_default();
+    for (aim, touched) in goals(store) {
+        let g = all.entry(scope(Path::new(&aim.cwd), touched)).or_default();
         match aim.state {
             State::Active => g.goals.active += 1,
             State::Paused => {
                 g.goals.paused += 1;
-                g.waiting += u32::from(fresh);
+                g.waiting += u32::from(now - touched < ABANDONED);
                 g.goals.until = match (g.goals.until, aim.until) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -476,18 +501,27 @@ fn gather(
         }
     }
     for session in sessions {
-        let g = all.entry(scope(Path::new(&session.directory))).or_default();
+        let g = all
+            .entry(scope(Path::new(&session.directory), session.used_at))
+            .or_default();
         g.active_at = g.active_at.max(session.used_at);
         g.sessions.push(session);
     }
     // Last, as sessions list projects too; a change alone lists none.
-    for changes in changes(store, |root| all.contains_key(&scope(root))) {
-        let Some(g) = all.get_mut(&scope(&changes.root)) else {
-            continue;
-        };
-        let at = changes.entries.iter().map(|e| e.at);
-        g.changed_at = at.clone().max().max(g.changed_at);
-        g.changes += at.filter(|at| *at >= now - DAY).count() as u32;
+    let shown = |root: &Path| registry.is_some() || all.contains_key(&scope(root, now));
+    for changes in changes(store, shown) {
+        let mut root = scope(&changes.root, now);
+        for at in changes.entries.iter().map(|e| e.at) {
+            // One list goes on when another project takes the place of one that moved.
+            if registry.is_some() {
+                root = scope(&changes.root, at);
+            }
+            let Some(g) = all.get_mut(&root) else {
+                continue;
+            };
+            g.changed_at = g.changed_at.max(Some(at));
+            g.changes += u32::from(at >= now - DAY);
+        }
     }
     // Scratch work whose folder is gone, such as that of `oms models --try`.
     let scratch = std::env::temp_dir();
@@ -495,11 +529,19 @@ fn gather(
     all.retain(|root, g| {
         let open = !g.ids.live.is_empty() || !g.sessions.is_empty() || g.counts.patches > 0;
         let open = open || g.goals.active + g.goals.paused > 0;
-        roots.contains(root) || open || !root.starts_with(&scratch) || root.exists()
+        roots.contains(root)
+            || registry.is_some()
+            || open
+            || !root.starts_with(&scratch)
+            || root.exists()
     });
     // A remote job joins its project here, by the key both have and not by a name that
     // another may have too.
-    let away: Vec<PathBuf> = all.keys().filter(|k| k.is_relative()).cloned().collect();
+    let away: Vec<PathBuf> = all
+        .keys()
+        .filter(|k| registry.is_none() && k.is_relative())
+        .cloned()
+        .collect();
     let here = all.keys().filter(|_| !away.is_empty());
     let here: Vec<_> = here.filter_map(|r| Some((key(r)?, r.clone()))).collect();
     for name in away {
@@ -515,7 +557,7 @@ fn gather(
         g.ids.failed.extend(away.ids.failed);
         g.active_at = g.active_at.max(away.active_at);
     }
-    let here = scope(Path::new(cwd));
+    let here = scope(Path::new(cwd), now);
     if separate {
         all.retain(|root, _| roots.contains(root));
     }
@@ -556,7 +598,8 @@ fn gather(
         )
     });
     for (i, p) in projects.iter_mut().enumerate() {
-        let bench_at = if i < BENCH_TOP {
+        let there = registry.is_none_or(|r| r.answers(Path::new(&p.root)));
+        let bench_at = if i < BENCH_TOP && there {
             bench::activity(store, Path::new(&p.root), now - WEEK, now)
         } else {
             None
@@ -644,9 +687,9 @@ fn merge(into: &mut Counts, from: &Counts) {
     into.patches += from.patches;
 }
 
-/// The goals that sessions keep, as far as they can be read, and whether each was
-/// touched within [`ABANDONED`].
-fn goals(store: &Store) -> Vec<(Aim, bool)> {
+/// The goals that sessions keep, as far as they can be read, and when each was last
+/// touched.
+fn goals(store: &Store) -> Vec<(Aim, i64)> {
     let Ok(all) = fs::read_dir(store.cache()) else {
         return Vec::new();
     };
@@ -655,17 +698,16 @@ fn goals(store: &Store) -> Vec<(Aim, bool)> {
     // While one is saved its next version lies beside it, with an extension.
     let mine = mine.filter(|e| e.path().extension().is_none());
     let read = |e: fs::DirEntry| {
-        let age = e
-            .metadata()
-            .ok()?
-            .modified()
-            .ok()?
-            .elapsed()
-            .unwrap_or_default();
+        let touched = seconds(e.metadata().ok()?.modified().ok()?);
         let aim = serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?;
-        Some((aim, age < ABANDONED))
+        Some((aim, touched))
     };
     mine.filter_map(read).collect()
+}
+
+fn seconds(time: SystemTime) -> i64 {
+    time.duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// Histories normally start with their root. Skip the rest after a 4 KiB
@@ -718,11 +760,7 @@ pub(crate) fn young(dir: &Path, id: &str, since: i64) -> bool {
         return true;
     }
     let modified = fs::metadata(dir.join("run.json")).and_then(|m| m.modified());
-    let secs = modified.map_or(Duration::ZERO, |m| {
-        m.duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or(Duration::ZERO)
-    });
-    secs.as_secs() as i64 >= since
+    modified.map_or(0, seconds) >= since
 }
 
 #[cfg(test)]
