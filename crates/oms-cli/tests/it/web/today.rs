@@ -110,7 +110,8 @@ fn a_press_asks_one_model_once_and_its_answer_is_checked_and_kept() {
     eventually("the model was asked", || {
         let said = web.read("/today");
         assert_eq!(said["state"], "working", "{said}");
-        !rig.model_calls().is_empty()
+        // It notes the call first, and then what it was told.
+        rig.read("task.pi").contains("The facts end here.")
     });
     let said = web.read("/today");
     assert_eq!(
