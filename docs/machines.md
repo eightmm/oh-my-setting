@@ -57,6 +57,20 @@ name does not become it. Commands to that machine are then refused until you wri
 the new id. Without Tailscale, or while it does not answer, all else works as before, and `ssh`
 and its host keys alone decide.
 
+**Adding devices to the inventory.** `oms machines --inventory` prints TOML for
+new devices of your own, including offline ones. It asks the daemon afresh and
+makes no SSH calls or configuration changes. Review the output and copy the
+entries you want into `~/.config/oms/config.toml`. Each is pinned by Tailscale ID,
+uses its Tailscale IPv4 address and has `enabled = false` and
+`network_policy = "tailscale_required"`. Run it again when new devices join.
+`--json` returns the same text as `toml`; an empty string means no suggestions.
+
+It omits this computer, tagged, shared or unidentified devices, ambiguous matches,
+and devices without a usable machine name, ID or Tailscale IPv4 address. It does
+not expand SSH aliases: compare `--discover` before adding a second name for a
+registered machine. `--ping NAME` checks the path, not SSH login or permission to
+run work. Leave phones and other non-compute devices disabled.
+
 **Which Tailscale is asked.** The one that `tailscale` in your `PATH` talks to by itself.
 For another program or daemon, such as one you run without root, name it:
 
@@ -66,7 +80,7 @@ binary = "~/.local/bin/tailscale"
 socket = "~/.local/run/tailscale/tailscaled.sock"   # given to each command as --socket=PATH
 ```
 
-`oms machines`, `--discover`, `--ping`, `tailscale_required` below and `oms doctor` all ask
+`oms machines`, `--discover`, `--inventory`, `--ping`, `tailscale_required` below and `oms doctor` all ask
 that one. When it does not answer they say so and name it; no other daemon is asked in its place,
 as the same name can be another device in another tailnet. A daemon of your own is asked only once
 `socket` names it; `oms doctor --deep` says so where the usual one is silent and yours listens at

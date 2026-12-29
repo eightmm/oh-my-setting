@@ -288,6 +288,10 @@ enum Command {
         /// also if it counts as offline: whether it answers, and directly or relayed.
         #[arg(long, value_name = "DEVICE", conflicts_with_all = ["name", "refresh", "discover"])]
         ping: Option<String>,
+        /// Only print TOML that would register your own unregistered Tailscale devices,
+        /// disabled. The configuration is not changed and no access is given.
+        #[arg(long, conflicts_with_all = ["name", "refresh", "discover", "ping"])]
+        inventory: bool,
     },
     /// The copies of projects that runs left on your machines, and who used them.
     ///
