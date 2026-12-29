@@ -483,7 +483,8 @@ What to know about it:
 
 ## Slurm
 
-OMS was tried with Slurm 21.08, 23.11 and 24.11; before 20.02 `squeue` lacks a field it needs.
+OMS was tried with Slurm 19.05, 23.11, 24.11 and 25.11. What a Slurm before 20.11 does not know, `--me` and separators of
+fields, OMS words another way for it; versions between 20.02 and 20.11 were not tried.
 
 A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its options
 (`#SBATCH` lines too), compares it with `[machines.NAME.submit]`, and then releases it. One

@@ -1929,6 +1929,52 @@ fn a_job_number_that_came_round_again_is_the_newest_submission() {
     assert_eq!(all["jobs"][0]["oms"], second.as_str(), "{all:#}");
 }
 
+/// Slurm 19.05 has no `--me`, HetJobID or separator of fields in its lists.
+#[test]
+fn an_old_slurm_says_the_same_as_a_new_one() {
+    let rig = rig();
+    cluster(&rig);
+    job(
+        &rig,
+        "far",
+        "7",
+        &["RUNNING", "None", "1", "1:00", "0:0", "/w", "other"],
+    );
+    let submit = |time: &str| {
+        let words = ["on", "lab", "--submit", "--again", "--", time, "job.sh"];
+        let text = out(&rig.cli(&words));
+        let id = text
+            .split("attach ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{text}"));
+        id.split('`').next().unwrap().to_string()
+    };
+    submit("--time=1:00:00");
+    let seen = || {
+        let facts = rig.json(&["machines", "lab", "--refresh"])["description"].take();
+        // The load and the free memory of this computer move meanwhile.
+        let facts = facts.as_array().unwrap().iter().map(Value::to_string);
+        let facts: Vec<_> = facts
+            .filter(|l| l.contains("Slurm") || l.contains("a100"))
+            .collect();
+        (
+            rig.json(&["jobs", "--machine", "lab"])["jobs"].take(),
+            facts,
+        )
+    };
+    let new = seen();
+    assert_eq!(new.0.as_array().unwrap().len(), 1, "{new:#?}");
+    assert!(new.1.concat().contains("GPUs free"), "{new:#?}");
+    rig.put("far/slurm/version", "slurm-wlm 19.05.5\n");
+    assert_eq!(seen(), new);
+    // What OMS submits there is found and followed to its end.
+    let id = submit("--time=2:00:00");
+    set(&rig, "103", 1, "COMPLETED");
+    let end = rig.cli(&["attach", &id]);
+    assert!(end.status.success(), "{end:?}");
+    assert_eq!(run(&rig, &id)["status"], "succeeded");
+}
+
 /// Sets one line of a job: 1 its state, 2 the reason, 5 the exit code.
 pub(crate) fn set(rig: &Rig, job: &str, line: usize, word: &str) {
     let file = rig.home.join("far/slurm").join(job);
