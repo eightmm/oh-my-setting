@@ -213,15 +213,15 @@ there the page links to it.
 
 ## Talking to Pi in pi-mobile
 
-Where a session of Pi is open in a project, its page and that of a patch to decide on link to
-pi-mobile, or say what is missing for that. The link opens the list of all sessions that it
-shares, not one of them. OMS reads the port and `publicUrl` in pi-mobile's settings and looks
+Where a session of Pi is open in a project and shares itself, the page of the project links to
+pi-mobile. A conversation in which Pi asks something says also what is missing for that. The link
+opens the list of all sessions that it shares, not one of them. OMS reads the port and `publicUrl` in pi-mobile's settings and looks
 whether something listens there. With `--tailscale` it also asks Tailscale for pi-mobile's
 address, once, when it starts.
 
 ## Where its files stand
 
-The page of a project also shows the branch and commit of its directory and how many files are
+"Details" at the top of the page of a project also shows the branch and commit of its directory and how many files are
 changed, as Git says without changing or fetching anything, not even its index. It is read when you open the
 page and once a minute, not at each change of a run. Of a directory that is gone, or holds another
 repository now, nothing is said.
@@ -289,12 +289,14 @@ here: not for one on another machine, nor for a patch that was not applied.
 
 ## Notices
 
-The inbox shows one project if you choose it, and the kind of a failure where OMS knows one.
-"Mark as seen" puts aside what only tells you something, in this browser and until it changes;
-the number beside the menu still counts it. What wants a decision stays where it is.
+The inbox begins with what wants a decision: a patch that nobody has decided on, also one whose
+check failed, a paused goal and a question of an agent. Only these are counted, beside "Inbox", at
+each project and on the overview. What only failed within a day, or lost its connection, is one
+group below, folded to its count if there is a decision. "Mark as seen" puts that aside, in this
+browser and until it changes. You can choose one project.
 
 The inbox has a setting for notices of your desktop's browser, which are off at first:
-decisions, failures too, or also every other end of a run. They come only while a page of OMS is
+decisions (as the inbox counts them), failures too, or also every other end of a run. They come only while a page of OMS is
 open, which can be hidden, and tell of what has changed since. Each is told once and says
 the project and what to do, never a task or a path, as it can be read on a locked screen.
 Nothing is sent to anybody for it. A phone's browser stops a hidden page: there use
@@ -312,13 +314,18 @@ patch that waits or a login that is needed: for those look into the inbox.
 - An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
 - Other machines are shown as OMS last saw them, with the time. The page of one has
   what OMS keeps of it, your limits for jobs there, and what OMS started there. Opening a page
-  connects to none and does not ask Tailscale: only "Look now" and stopping a run do. One with
-  `tailscale` set is therefore `unknown` where it would be available. Jobs there are as old as `seen_at` says.
-- **Machines** lists all configured machines. **Inventory only** means `enabled = false`:
-  OMS cannot start work there. It says nothing about whether the device is online. The
-  Tailscale column shows the saved advertisement and its age, marked stale after 30 seconds.
-  It is not a ping, SSH check or permission to run. Run `oms machines --discover` on the OMS
-  host to update that reading. **Reload list** rereads the configuration and saved results only.
+  connects to none and does not ask Tailscale: only "Look now" and stopping a run do. So the
+  page says when a machine last answered, and not that it is available. Jobs there are as old as `seen_at` says.
+- **Machines** says of each when it last answered, what it is good for and what of a cluster is
+  out of service. "Offline on Tailscale" is added where Tailscale said so after that answer. Those
+  with `enabled = false`, or whose `until` is over, are folded below: OMS starts no work there, which
+  says nothing about whether they are online. The page of a machine has the rest, also the saved
+  word of Tailscale and its age, marked stale after 30 seconds. It is not a ping, SSH check or
+  permission to run. Run `oms machines --discover` on the OMS host to update that reading.
+  **Reload list** rereads the configuration and saved results only.
+- **Jobs** lists what runs or is queued first. One that waits or failed says why, as Slurm or OMS put it.
+- **Usage** on a phone begins with runs, failures and tokens; "All numbers" shows the rest. Where some
+  runs reported no tokens the sum is "at least", and where none did "unknown".
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
   unchanged, and is applied with them. Of files whose names often hold keys, such as `.env`, only

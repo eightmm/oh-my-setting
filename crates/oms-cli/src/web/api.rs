@@ -383,7 +383,10 @@ async fn read(
                 item
             };
             let items: Vec<_> = now.inbox.iter().map(item).collect();
-            Ok(json!({"items": items, "total": now.inbox_total, "snapshot_at": now.at}))
+            Ok(json!({
+                "items": items, "total": now.inbox_total, "decisions": now.decisions,
+                "snapshot_at": now.at,
+            }))
         }
         _ => Err(Refusal::missing("there is nothing here")),
     }
@@ -516,7 +519,8 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
         "revision": oms_core::build().1,
         "read_only": !(server.control && known.control),
         "counts": counts,
-        "inbox_total": now.inbox_total,
+        // What the pages count as waiting: a run that only failed is not among it.
+        "inbox_total": now.decisions,
         "projects": rows,
         "live": now.live,
         "snapshot_at": now.at,
@@ -665,13 +669,12 @@ fn jobs(server: &Server, now: Option<&Snapshot>, on: Option<&str>) -> Value {
     let store = &server.manager.store;
     let row = |record: &remote::Record| {
         let run = store.load(&record.id).ok();
-        let row = machines::row(store, record, &[]);
         json!({
             "id": record.id,
             "machine": record.machine,
             "project_id": now.zip(run).and_then(|(n, run)| n.of(&run)),
-            "phase": row.phase,
-            "line": scrub::redact(&row.line),
+            "phase": machines::phase(record),
+            "why": machines::why(record).map(|w| scrub::redact(&w).into_owned()),
             "task": scrub::redact(&record.command),
             "job": record.slurm.as_ref().map(|s| &s.job),
             "started_at": record.started_at,

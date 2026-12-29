@@ -1255,6 +1255,28 @@ pub fn phase(record: &Record) -> Phase {
     }
 }
 
+/// Why a job waits, did not start or did not end well, as Slurm or OMS said it, and nothing
+/// of one that runs or went well.
+pub fn why(r: &Record) -> Option<String> {
+    let slurm = r.slurm.as_ref();
+    match (r.progress, slurm) {
+        (Progress::Never, _) => {
+            let why = r.why.as_ref().map(|why| format!(": {why}"));
+            Some(format!("never started{}", why.unwrap_or_default()))
+        }
+        (Progress::Running, Some(s)) if s.held => Some("on hold, not checked".into()),
+        (Progress::Running, _) => slurm?.rows.iter().find_map(|row| row.reason.clone()),
+        (Progress::Ended(0), _) => None,
+        (Progress::Ended(code), Some(s)) => Some(format!("{}, exit {code}", s.state)),
+        (Progress::Ended(code), None) => Some(format!("exit {code}")),
+        (Progress::Unknown, Some(s)) if !s.state.is_empty() => {
+            Some(format!("last heard: {}", s.state))
+        }
+        (Progress::Unknown, _) => Some("sent, not known whether it started".into()),
+        (Progress::Lost, _) => Some("ended, result unknown".into()),
+    }
+}
+
 /// A job or command in one line. `silent` is the state of its machine when that
 /// does not answer.
 fn work_line(
@@ -1265,10 +1287,7 @@ fn work_line(
 ) -> String {
     let slurm = r.slurm.as_ref();
     let mut state = match (r.progress, slurm) {
-        (Progress::Never, _) => {
-            let why = r.why.as_ref().map(|why| format!(": {why}"));
-            format!("never started{}", why.unwrap_or_default())
-        }
+        (Progress::Never, _) => why(r).unwrap_or_default(),
         (progress, Some(s)) => {
             let job = s.job.as_deref().unwrap_or("?");
             let said = match s.held {
@@ -1598,16 +1617,26 @@ mod tests {
             words(&running, &lab),
             "m1 on lab: job 101, RUNNING; seen now, the machine is offline now, which says nothing about the work; commit abc1234d and 2 uncommitted files, as unknown: job.sh"
         );
-        for (progress, state, want) in [
-            ("running", "PENDING", Phase::Queued),
-            ("running", "2 RUNNING, 1 PENDING", Phase::Running),
-            ("ended", "FAILED", Phase::Failed),
-            ("never", "", Phase::Failed),
-            ("unknown", "", Phase::Unknown),
-            ("lost", "", Phase::Unknown),
+        for (progress, state, want, reason) in [
+            ("running", "PENDING", Phase::Queued, None),
+            ("running", "2 RUNNING, 1 PENDING", Phase::Running, None),
+            ("ended", "FAILED", Phase::Failed, Some("FAILED, exit 3")),
+            ("never", "", Phase::Failed, Some("never started")),
+            (
+                "unknown",
+                "",
+                Phase::Unknown,
+                Some("sent, not known whether it started"),
+            ),
+            ("lost", "", Phase::Unknown, Some("ended, result unknown")),
         ] {
-            assert_eq!(phase(&record(progress, state)), want, "{progress} {state}");
+            let record = record(progress, state);
+            assert_eq!(phase(&record), want, "{progress} {state}");
+            assert_eq!(why(&record).as_deref(), reason, "{progress} {state}");
         }
+        let mut held = record("running", "PENDING");
+        held.slurm.as_mut().unwrap().held = true;
+        assert_eq!(why(&held).as_deref(), Some("on hold, not checked"));
         let lost = words(&record("lost", "gone"), &lab);
         assert!(
             lost.contains("job 101, gone, ended, result unknown; seen now; commit"),

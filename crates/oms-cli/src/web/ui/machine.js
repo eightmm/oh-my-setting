@@ -2,7 +2,7 @@
 import { count, h, known, some, when } from "./dom.js";
 import { refresh, use } from "./api.js";
 import { Actions, ask, button } from "./act.js";
-import { empty, facts, jobTable, networkNote, note, omsState, part, reads, section, tailscale, title, unheard } from "./parts.js";
+import { empty, facts, jobTable, networkNote, note, omsState, part, reads, section, stands, tailscale, title, unheard } from "./parts.js";
 
 /// Where nothing may be started nothing is looked at either.
 const CLOSED = { disabled: "This machine is registered, but the configuration blocks OMS connections.", expired: "Its use has ended, so OMS does not connect to it." };
@@ -26,7 +26,7 @@ export function machine(name, draw) {
       const r = use(path);
       if (unheard(r)) return [title("Machine ", h("code", null, name)), note("warn", "The configuration has no machine of this name."),
         h("a", { href: "#/machines" }, "Go to the machines")];
-      return [title(name, r.data && omsState(r.data.state)), part(r, (m) => {
+      return [title(name, r.data && (CLOSED[r.data.state] ? omsState(r.data.state) : stands(r.data))), part(r, (m) => {
         const may = reads() === false && !CLOSED[m.state];
         return [
           note("quiet", CLOSED[m.state] || (may ? "As OMS last saw it. This page connects to it only when you say so." : "As OMS last saw it. This page does not connect to it.")),

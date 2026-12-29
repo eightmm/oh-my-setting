@@ -346,7 +346,7 @@ class Tab {
             "goes over the edge": told(all("button, a, select, input, textarea, h1, h2, h3, p, dd, td, summary, .state").filter((e) => (at(e).right > wide + 1 || at(e).left < -1) && !scrolled(e))),
             "is cut": told(all("button:not(.row, .fold), nav.links a, .state, .tag, h1, h2").filter((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== "contents" && getComputedStyle(e).display !== "inline")),
             "is squeezed out": told([...document.querySelectorAll(".row .state, .row b")].filter((e) => e.offsetParent && e.textContent.trim() && at(e.parentElement).width * at(e).width < 400)),
-            "is too small to touch": wide < 1000 ? told(all("button, select, textarea, input:not([type=checkbox]), nav a, a.row, summary, .head a").filter((e) => at(e).height < 32 && !e.closest(".chunk"))) : "",
+            "is too small to touch": wide < 1000 ? told(all("button, select, textarea, input:not([type=checkbox]), nav a, a.row, summary, .head a").filter((e) => at(e).height < 40 && !e.closest(".chunk"))) : "",
             "holds a word of the program": (document.body.innerText.match(/\b(undefined|NaN|null|\[object [A-Z]\w+\])/g) || []).join(),
           };
         });
@@ -429,7 +429,7 @@ esac
     pis.push(asks);
     f.join(asks);
     await t.go("#/projects");
-    await t.until("the row of a project says that its Pi asks", async () => /qwen4[^]*Pi asks/.test(await t.text(`a.project[data-key="${asks.row.project_id}"]`)));
+    await t.until("the row of a project says that its Pi asks", async () => /Pi asks/.test(await t.text(`a.project[data-key="${asks.row.project_id}"]`)));
     await t.look("projects-asking");
     // Beside every page: what each Pi does, as the way to it.
     const side = async (id) => t.text(`.projs [data-key="${id}"]`);
@@ -443,6 +443,34 @@ esac
     }
     await t.go("#/");
     await t.look("overview-asking");
+    // What only failed is folded below the decisions, which alone are counted.
+    await t.go("#/inbox");
+    const counted = await t.text('nav.links [href="#/inbox"] .badge');
+    ok("the number at the inbox is that of the decisions", counted === "2" && (await t.page.locator(".wait:visible").count()) === 2, counted);
+    await t.page.click('.group > summary:has-text("1 failed")');
+    await t.look("inbox-failed");
+    await t.page.click('.group .wait');
+    await t.until("one that failed is opened", async () => (await t.page.locator(".one").count()) === 1);
+    await t.page.goBack();
+    await t.until("back from it the group is still open, and its row has the focus", async () => t.page.evaluate(() => Boolean(document.activeElement.closest(".group[open] .wait"))));
+    await t.go(`#/project/${project}`);
+    await t.page.click('.group > summary:has-text("Details")');
+    await t.until("the facts of a project are a press away", async () => /First seen/.test(await t.main()));
+    await t.look("project-details");
+    // Machines and jobs of every kind, which this OMS has none of.
+    const now = Math.floor(Date.now() / 1000);
+    const lab = (name, more) => ({ name, state: "unknown", last: { at: now - 900, state: "available" }, tailscale: { state: "online", os: "linux", at: now - 60, stale: true }, note: "Best for GPU work: 16 cards of 48 GB. A job takes one node and up to 8 of them. The rest of it is long and stands on its own page.", hardware: "24 cores", role: "slurm-login", off: [], looked_at: now - 900, ...more });
+    const job = (id, phase, more) => ({ id, phase, machine: "a-cluster", project_id: project, job: "153832", live: false, task: `--job-name=${id} run.sh`, why: null, started_at: now - 9000, seen_at: now - 60, ...more });
+    const never = "never started: sbatch: error: CPU-only jobs take memory from the partition default (DefMemPerCPU) for each CPU they get: ask for more CPUs (-c, -n) for more memory. Remove --mem, --mem-per-cpu and --mem-per-gpu and submit again.";
+    for (const [path, body] of [["machines", { local: { hardware: "8 cores, 32 GB memory", looked_at: now }, machines: [lab("a-cluster", { off: ["partition old is closed", "n4 is down (gpu, 2 GPUs)"], tailscale: { state: "offline", at: now - 60 } }), lab("shut", { state: "unreachable", last: { at: now - 60, state: "unreachable" } }), lab(LONG), lab("laptop", { state: "disabled", role: "development" })] }],
+      ["jobs", { jobs: [job("fold", "failed", { job: null, why: never }), job("done", "succeeded", { project_id: null }), job("wait", "queued", { live: true, why: "QOSMaxGRESPerUser" }), job("work", "running", { live: true }), job("lost", "unknown", { why: "ended, result unknown" })] }]]) {
+      await t.page.route(`**/api/v1/${path}`, (r) => r.fulfill({ json: body }));
+      await t.go(`#/${path}`);
+      await t.until(`${path} are listed`, async () => (await t.main()).includes("a-cluster"));
+      await t.look(`${path}-all`);
+    }
+    const listed = await t.main();
+    ok("a job that waits or failed says why", /Running and queued[^]*QOSMaxGRESPerUser[^]*Ended[^]*Never started: sbatch/.test(listed), listed);
     // A page on the way.
     await t.page.route("**/api/v1/usage*", async (r) => { await sleep(3000); await r.continue().catch(() => {}); });
     await t.page.evaluate(() => { location.hash = "#/usage"; });

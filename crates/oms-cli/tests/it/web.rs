@@ -1118,7 +1118,14 @@ fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
     let pause = json!({"op": "pause", "session": "s1", "reason": "wait"});
     client.call("goal.update", pause).unwrap();
     eventually("it waits", || web.read("/inbox")["total"] == 2);
-    let waits = web.read("/inbox")["items"][0].take();
+    // Of the two only the goal is to be decided, wherever that is counted; the other failed.
+    let (all, inbox) = (web.read("/overview"), web.read("/inbox"));
+    assert_eq!(
+        (&all["inbox_total"], &inbox["decisions"]),
+        (&json!(1), &json!(1))
+    );
+    assert_eq!(all["projects"][0]["waiting"], 1, "{all}");
+    let waits = inbox["items"][0].clone();
     assert_eq!(
         (&waits["kind"], &waits["project_id"], &waits["project"]),
         (&json!("goal_paused"), &json!(theirs), &json!("Second"))

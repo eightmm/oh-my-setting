@@ -117,6 +117,15 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 main { padding: 24px 32px calc(48px + var(--foot)); min-width: 0; max-width: 1480px; }
 section { margin-top: 28px; }
 .title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 10px; }
+.title:has(> h1) { min-height: 34px; }
+.title + section { margin-top: 16px; }
+.group { margin-top: 20px; }
+.group > summary { padding: 6px 0; }
+.group > summary > h2 { display: inline; }
+.group > summary .quiet { font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
+.group > :not(summary) { margin-top: 6px; }
+.title + .group { margin-top: -6px; }
+.narrow { display: none; }
 .title > .tile { order: -1; }
 .tag { background: var(--raise); border: 1px solid var(--line); border-radius: 6px; padding: 0 7px; font-size: 12px; line-height: 19px; white-space: nowrap; color: var(--tone, var(--dim)); font-weight: 400; }
 .note { padding: 3px 0; max-width: 90ch; overflow-wrap: anywhere; }
@@ -124,6 +133,8 @@ section { margin-top: 28px; }
 .failed { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 8px; }
 .tools:empty { display: none; }
+.tools > .tools { margin: 0; }
+.check { display: flex; align-items: center; gap: 8px; }
 input[type="search"] { width: 260px; }
 .choice { display: inline-flex; flex-wrap: wrap; gap: 2px; padding: 3px; border-radius: 10px; background: var(--press); }
 .choice button { border-color: transparent; background: none; min-height: 30px; padding: 3px 11px; border-radius: 8px; }
@@ -173,6 +184,8 @@ progress::-moz-progress-bar { background: var(--tone, var(--accent)); border-rad
 
 /* Rows: what it is, with less important facts below it, and how it stands at the right */
 .rows { background: var(--sheet); border-radius: 14px; overflow: hidden; }
+.note + :is(.rows, .facts), .rows + .note, .rows + .tools { margin-top: 10px; }
+.stands { color: var(--dim); }
 .row { display: flex; align-items: center; gap: 13px; padding: 11px 16px; color: inherit; text-decoration: none; background: none; }
 .row + .row { border-top: 1px solid var(--line); }
 a.row:hover, button.row:hover { background: var(--raise) !important; }
@@ -181,10 +194,12 @@ a.row:hover, button.row:hover { background: var(--raise) !important; }
 .row b { font-weight: 650; }
 .meta { display: flex; flex-wrap: wrap; gap: 0 14px; color: var(--dim); font-size: 13px; line-height: 19px; }
 .meta > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-.meta > .last, .meta > .off { flex: 0 1 100%; }
-.meta > .off { color: var(--warn); white-space: normal; }
+.meta > :is(.last, .off, .stands, .why) { flex: 0 1 100%; }
+.meta > :is(.off, .stands) { white-space: normal; }
+.meta > .off { color: var(--warn); }
+.meta > .why { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; white-space: normal; overflow-wrap: anywhere; }
 .meta > .what { flex: 0 1 100%; white-space: normal; }
-.beside .machine { align-items: start; }
+.machine { align-items: start !important; }
 .row .what code { font-size: 12.5px; }
 .row .side { all: unset; flex: none; display: flex; flex-direction: column; align-items: flex-end; font-size: 13px; line-height: 19px; }
 .row .tag { margin-left: 8px; }
@@ -195,6 +210,7 @@ a.row:hover, button.row:hover { background: var(--raise) !important; }
 .facts dt { color: var(--dim); font-size: 13px; }
 .facts dd { overflow-wrap: anywhere; min-width: 0; }
 .facts.wide { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px 24px; background: var(--sheet); border-radius: 14px; padding: 16px 18px; }
+.facts.wide > [data-key="Note"] { grid-column: 1 / -1; }
 .facts details { margin-top: 2px; }
 .facts pre { max-height: 280px; overflow: auto; margin-top: 4px; padding: 6px; background: var(--page); white-space: pre-wrap; overflow-wrap: anywhere; }
 .goal { background: var(--sheet); border-radius: 14px; padding: 14px 18px; }
@@ -357,7 +373,7 @@ p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding
 .write { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 8px; align-items: end; padding: 6px; background: var(--sheet); border: 1px solid var(--line); border-radius: 16px; }
 .write:focus-within { border-color: var(--accent); }
 .write textarea { border: 0; background: none; border-radius: 10px; }
-.write button { border-radius: 11px; min-height: 38px; }
+.write button { border-radius: 11px; min-height: 40px; }
 .write.sees { grid-template-columns: auto minmax(0, 1fr) auto; }
 .write:has(> .mic) { grid-template-columns: minmax(0, 1fr) auto auto; }
 .write.sees:has(> .mic) { grid-template-columns: auto minmax(0, 1fr) auto auto; }
@@ -367,7 +383,7 @@ p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding
 .voice { padding: 8px; border-top: 1px solid var(--line); font-size: 14px; overflow-wrap: anywhere; }
 .voice .tools { margin: 8px 0 0; gap: 6px; }
 .voice [role="status"] { max-height: 5em; overflow: auto; margin-top: 6px; }
-.write .add { position: relative; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 11px; color: var(--dim); font-size: 24px; line-height: 1; cursor: pointer; }
+.write .add { position: relative; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 11px; color: var(--dim); font-size: 24px; line-height: 1; cursor: pointer; }
 .write .add:hover { color: var(--accent); background: var(--page); }
 .write .add:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
 .write .add input { position: absolute; inset: 0; opacity: 0; cursor: pointer; font-size: 0; }
@@ -446,7 +462,10 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .links .badge { position: absolute; top: 5px; left: calc(50% + 7px); margin: 0; min-width: 18px; padding: 0 5px; border-radius: 9px; font-size: 11px; line-height: 17px; text-align: center; background: var(--warn); color: var(--sheet); }
   main { padding: 12px 16px calc(28px + var(--foot)); }
   button, select, input, textarea { min-height: 40px; }
-  .choice button { min-height: 36px; }
+  .choice button { min-height: 40px; }
+  .group > summary { padding: 9px 0; }
+  .check { min-height: 40px; }
+  .title:has(> h1) { min-height: 40px; }
   /* The name of the conversation takes the place of the page's own. */
   [data-page^="session "] .brand { display: none; }
   [data-page^="session "] .side { background: none; pointer-events: none; }
@@ -458,7 +477,9 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .talk { min-height: calc(100dvh - var(--bar) - var(--foot) - 40px); }
   .box { margin-bottom: -28px; padding-bottom: 10px; }
   .revise, .jump { min-height: 40px; }
-  .call summary { padding: 7px 0; }
+  .call summary { padding: 7px 0; min-height: 40px; }
+  .steps button { min-height: 40px; }
+  .added button, .write .added button { width: 40px; height: 40px; }
   .one { display: block; }
   aside { position: static; max-height: none; margin: 12px 0; padding: 0; overflow: visible; }
   .unfold { display: flex; justify-content: space-between; gap: 10px; width: 100%; align-items: center; }
@@ -484,10 +505,16 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .choice { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
   .choice button { flex: none; }
   .tools label:has(select) { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .tools label:has(select):has(+ .check) { flex: 1; flex-wrap: nowrap; }
   .tools select { flex: 1; min-width: 0; max-width: 100%; }
   .entries > .user, .mine { max-width: 90%; }
   .tabs a { flex: 1; text-align: center; padding: 12px 4px; }
   .facts.wide { grid-template-columns: 1fr 1fr; }
+  .narrow { display: block; margin-left: auto; }
+  .title:has(.narrow) > .quiet { display: none; }
+  .lean tr { grid-template-columns: 1fr 1fr 2fr 2fr; gap: 8px 10px; }
+  .lean td { font-size: 14px; }
+  .lean :is(.more, td .quiet) { display: none; }
   .compare { padding: 8px 10px; max-height: 45vh; }
   .compare .facts { grid-template-columns: 1fr 1fr; gap: 4px 12px; }
   .compare .facts > :first-child { grid-column: 1 / -1; display: flex; gap: 8px; }

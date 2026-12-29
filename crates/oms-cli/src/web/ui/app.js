@@ -304,7 +304,7 @@ function help() {
 }
 
 function step(by) {
-  const rows = [...document.querySelectorAll("#main :is(.row, .top, .session):is(a, button)")];
+  const rows = [...document.querySelectorAll("#main :is(.row, .top, .session):is(a, button)")].filter((row) => row.checkVisibility());
   if (!rows.length) return;
   const at = rows.indexOf(document.activeElement);
   const next = rows[at < 0 ? (by > 0 ? 0 : rows.length - 1) : Math.min(rows.length - 1, Math.max(0, at + by))];

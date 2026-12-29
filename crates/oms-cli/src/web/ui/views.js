@@ -4,11 +4,9 @@ import { get, refresh, use } from "./api.js";
 import { Opening, button } from "./act.js";
 import { experiments } from "./bench.js";
 import { changes, checkout, goals } from "./project.js";
-import { aside, putAside, seen, setting } from "./notices.js";
-import { choice, decides, empty, facts, flags, jobRow, jobTable, lastly, line, liveRow, mark, mobile, model, networkNote, note, omsState, openIn, opens, part, plan, projectRow, reads, runRow, section, sessionRow, state, summary, table, tailscale, taken, tile, title, to, unheard, unreached, waitingRow } from "./parts.js";
+import { aside, none, putAside, seen, setting } from "./notices.js";
+import { choice, decides, empty, facts, flags, fold, jobRow, jobTable, lastly, line, liveRow, mark, mobile, model, note, omsState, openIn, opens, part, plan, projectRow, reads, runRow, section, sessionRow, stands, state, summary, table, taken, tile, title, to, troubles, unheard, unreached, waitingRow } from "./parts.js";
 
-/// What was not put aside. What wants a decision always counts.
-const fresh = (items, before = seen()) => items.filter((i) => decides(i) || !before.has(aside(i)));
 const waitingList = (items) => h("div.rows", null, items.map((i) => waitingRow(i)));
 
 const whose = (item) => item.project_id ?? item.project;
@@ -20,8 +18,8 @@ function owners(items) {
   return all.map((p) => [p.id, label(p)]).sort(([, a], [, b]) => (a < b ? -1 : 1));
 }
 
-/// Search, filter and order of a list of projects, kept while the page is open.
-function projectList(draw) {
+/// Search, filter and order of a list of projects, kept while the page is open. `more` stands beside them.
+function projectList(draw, more) {
   let text = "";
   let only = "all";
   let by = "first";
@@ -47,7 +45,8 @@ function projectList(draw) {
         h("input", { type: "search", "aria-label": "Search projects", placeholder: "Search projects (/)", value: text, oninput: (e) => { text = e.target.value; draw(); } }),
         choice("Show", Object.entries(FILTERS).map(([name, [word, test]]) => [name, [word, " ", h("span.num", null, found.filter(test).length)]]), only, (v) => { only = v; draw(); }),
         h("label", null, "Order ", h("select", { onchange: (e) => { by = e.target.value; draw(); } },
-          h("option", { value: "first" }, "What needs you first"), h("option", { value: "used" }, "Last used"), h("option", { value: "name" }, "Name")))),
+          h("option", { value: "first" }, "What needs you first"), h("option", { value: "used" }, "Last used"), h("option", { value: "name" }, "Name"))),
+        more),
       shown.length ? h("div.rows", null, shown.map(projectRow))
         : projects.length ? empty("No project fits this search and filter.") : none,
     ];
@@ -56,14 +55,14 @@ function projectList(draw) {
 
 const NONE = () => empty("OMS knows no project yet. One appears here after the first run in it.");
 
-/// What waits or fails is shown first, and only so much of it: the inbox has all.
+/// What waits is shown first, and only so much of it: the inbox has all.
 const TOP = 4;
 /// Runs at work that the overview names.
 const AT_WORK = 6;
 
 /// How it all stands, in words.
 function standing(d) {
-  const wait = d.projects.reduce((sum, p) => sum + (p.waiting || 0), 0);
+  const wait = d.inbox_total;
   const c = d.counts;
   return [h("span", null, c.running ? `${count(c.running)} at work,` : "Nothing at work,"), " ",
     h("span", null, wait ? `${some(wait, "decision")} for you` : "nothing to decide")];
@@ -169,8 +168,8 @@ export function overview() {
           h("header", null, h("h1", { tabindex: "-1" }, standing(d)),
             h("p.quiet", null, h("span", null, `${count(c.done)} done and ${count(failed)} failed in 24 hours`), taken(d))),
           remaining(),
-          d.inbox_total > 0 && h("section.first", { "data-key": "first" }, h("div.title", null, h("h2", null, "Waits for you"), h("a", { href: "#/inbox" }, `All ${count(d.inbox_total)}`)),
-            part(use("/inbox"), (i) => (fresh(i.items).length ? waitingList(fresh(i.items).slice(0, TOP)) : empty("You have seen all of it.")))),
+          d.inbox_total > 0 && h("section.first", { "data-key": "first" }, h("div.title", null, h("h2", null, "Needs you"), h("a", { href: "#/inbox" }, `All ${count(d.inbox_total)}`)),
+            part(use("/inbox"), (i) => waitingList(i.items.filter(decides).slice(0, TOP)))),
           h("section.board", { "data-key": "board" }, h("div.title", null, h("h2", null, "Projects"), h("a", { href: "#/projects" }, `All ${count(d.projects.length)}`)), board(d.projects)),
           h("div.beside", { "data-key": "beside" },
             section("At work", null, work.length ? h("div.rows", null, work.slice(0, AT_WORK).map((w) => liveRow(w, name(w.project_id)))) : empty("No agent and no command runs."),
@@ -184,7 +183,7 @@ export function overview() {
               const on = m.machines.filter((x) => !CLOSED.includes(x.state));
               const off = m.machines.length - on.length;
               return m.machines.length ? section("Machines", h("a", { href: "#/machines" }, `All ${count(m.machines.length)}`),
-                h("div.rows", null, on.map(machineBrief)), off > 0 && empty(`${some(off, "machine")} not in use.`)) : null;
+                h("div.rows", null, on.map(machineRow)), off > 0 && empty(`${some(off, "machine")} not in use.`)) : null;
             })));
       });
     },
@@ -197,40 +196,40 @@ export function inbox(draw) {
     title: () => "Inbox",
     render() {
       const r = use("/inbox");
-      return [title("Inbox", taken(r.data)), setting(draw), part(r, (d) => {
-        if (!d.items.length) return empty("Nothing waits for you.");
+      const tools = (...more) => h("div.tools", { "data-key": "tools" }, more, !none() && setting(draw),
+        reads() && h("span.quiet", null, "This page only reads. To decide, open /oms in Pi."));
+      return [title("Inbox", taken(r.data)), part(r, (d) => {
+        if (!d.items.length) return [tools(), empty("Nothing needs you.")];
         const all = owners(d.items);
         const one = all.some(([id]) => id === only);
         const here = one ? d.items.filter((i) => whose(i) === only) : d.items;
-        const now = fresh(here);
-        const old = here.filter((i) => !now.includes(i));
-        const news = now.filter((i) => !decides(i));
+        const wanted = here.filter(decides);
+        const before = seen();
+        const [old, news] = [true, false].map((was) => here.filter((i) => !decides(i) && before.has(aside(i)) === was));
         const put = (keys) => { putAside(keys, d.items); draw(); };
         return [
-          reads() && h("p.note.quiet", null, "This page is read-only. Decide on a patch or answer a run in Pi: /oms opens the Agent Hub."),
-          h("div.tools", null,
-            all.length > 1 && h("label", null, "Project ", h("select", { onchange: (e) => { only = e.target.value; draw(); } },
-              h("option", { value: "", selected: !one }, "all"), all.map(([id, name]) => h("option", { value: id, selected: id === only }, name)))),
-            news.length > 0 && h("button", { type: "button", onclick: () => put(new Set([...seen(), ...news.map(aside)])) }, `Mark ${count(news.length)} as seen`)),
-          now.length ? waitingList(now) : empty("Nothing new here."),
-          old.length > 0 && section("Seen in this browser", h("button", { type: "button", onclick: () => put(new Set([...seen()].filter((k) => !old.some((i) => aside(i) === k)))) }, "Show as new"), waitingList(old)),
+          tools(all.length > 1 && h("label", null, "Project ", h("select", { onchange: (e) => { only = e.target.value; draw(); } },
+              h("option", { value: "", selected: !one }, "all"), all.map(([id, name]) => h("option", { value: id, selected: id === only }, name))))),
+          section("Needs you", null, wanted.length ? waitingList(wanted) : empty("Nothing to decide.")),
+          news.length > 0 && fold("inbox news", !wanted.length, troubles(news),
+            h("div.tools", null, h("button", { type: "button", onclick: () => put(new Set([...seen(), ...news.map(aside)])) }, `Mark ${count(news.length)} as seen`)), waitingList(news)),
+          old.length > 0 && fold("inbox seen", false, `${count(old.length)} seen in this browser`,
+            h("div.tools", null, h("button", { type: "button", onclick: () => put(new Set([...seen()].filter((k) => !old.some((i) => aside(i) === k)))) }, "Show as new")), waitingList(old)),
           d.total > d.items.length && empty(`The first ${count(d.items.length)} of ${count(d.total)}.`),
         ];
-      })];
+      }), none() && empty(none())];
     },
   };
 }
 
 export function projects(draw) {
-  const list = projectList(draw);
   let all = false;
+  const list = projectList(draw, h("label.check", null, h("input", { type: "checkbox", onchange: (e) => { all = e.target.checked; draw(); } }), " Archived too"));
   return {
     title: () => "Projects",
     render() {
       const r = use(all ? "/projects?all=1" : "/projects");
-      return [title("Projects", taken(r.data)),
-        h("label.check", null, h("input", { type: "checkbox", onchange: (e) => { all = e.target.checked; draw(); } }), " Show archived projects too"),
-        part(r, (d) => list(d.projects, NONE()))];
+      return [title("Projects", taken(r.data)), part(r, (d) => list(d.projects, NONE()))];
     },
   };
 }
@@ -348,11 +347,14 @@ export function project(id, draw) {
       return [title(name, r.data && flags(r.data.project), taken(r.data), tile(id, name)), part(r, ({ project: p }) => {
         const waits = use("/inbox");
         const cut = waits.data?.total > waits.data?.items.length;
-        const mine = waits.data?.items.filter((i) => i.project_id === id) || [];
+        const all = waits.data?.items.filter((i) => i.project_id === id) || [];
+        const mine = all.filter(decides);
+        const news = all.filter((i) => !decides(i));
+        const runs = use("/overview").data?.live?.filter((w) => w.project_id === id && w.action !== "remote") ?? [];
         const work = use("/jobs");
         const jobs = work.data?.jobs.filter((j) => j.project_id === id) || [];
         return [
-          facts([
+          fold(`about ${id}`, false, ["Details ", h("span.quiet", null, p.root)], facts([
             ["Directory", h("code", null, p.root || "unknown: known only from remote work")],
             ["Place", [WHERE[p.presence] || known(p.presence), p.replaced && ". Another repository is there now"]],
             ["Checkout", checkout(p)],
@@ -361,13 +363,15 @@ export function project(id, draw) {
               p.last_possible_use > (p.used_at ?? 0) && h("div.quiet", null, `maybe as late as ${age(p.last_possible_use)}`)]],
             ["First seen", typeof p.first_at === "number" ? stamp(p.first_at) : "unknown"],
             ["Summary", h("div.meta", null, summary(p).map((part) => h("span", null, part)))],
-          ], "wide"),
+          ], "wide")),
           p.waiting || mine.length ? section("Needs you", null, part(waits, () => (mine.length ? [
             h("div.rows", null, mine.map((i) => waitingRow(i, false))),
             reads() && h("p.note.quiet", null, "To decide, open the Agent Hub with /oms in Pi, in this project."),
             cut && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
           ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
           talks(p),
+          runs.length > 0 && section("At work", null, h("div.rows", null, runs.map((w) => liveRow(w, p.name)))),
+          news.length > 0 && fold(`news ${id}`, false, troubles(news), h("div.rows", null, news.map((i) => waitingRow(i, false)))),
           goals(id, p.root),
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
           bench.render(),
@@ -384,16 +388,11 @@ export function project(id, draw) {
 
 /// The nodes and partitions of a cluster that take no job, as of the last look.
 const ill = (m) => m.off?.length > 0 && h("span.off", null, m.off.join("; "), ", ", when(m.looked_at));
-/// On the main page: what it is good for, when it last answered and what is wrong with it.
-const machineBrief = (m) => line("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, {
-  lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, m.name),
-  meta: [ill(m), h("span.what", null, m.note || m.hardware)],
-  side: [!["available", "unknown"].includes(m.state) && omsState(m.state), typeof m.last?.at === "number" && h("span.age", null, "seen ", when(m.last.at))],
-});
+/// How it last stood, what it is good for and what is wrong with it. Its own page has the rest.
 const machineRow = (m) => line("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, {
-  lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: [h("b", null, m.name), m.tailscale?.os && h("span.quiet", null, ` ${m.tailscale.os}`)],
-  meta: [ill(m), m.tailscale && h("span.net", null, "Tailscale: ", tailscale(m.tailscale)), m.hardware, m.scheduler, m.role, m.note, m.last?.detail],
-  side: [omsState(m.state), typeof m.last?.at === "number" && h("span.age", null, "seen ", when(m.last.at))],
+  lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, m.name),
+  meta: CLOSED.includes(m.state) ? [m.tailscale?.os, m.role] : [stands(m), h("span.what", null, m.note || m.hardware || "OMS has not looked at it yet."), ill(m)],
+  side: m.state === "expired" && omsState(m.state),
 });
 
 export function machines() {
@@ -402,14 +401,14 @@ export function machines() {
     render() {
       const r = use("/machines");
       return [title("Machines", button("Reload list", () => refresh(r.path))), part(r, (d) => {
-        const net = d.machines.filter((m) => m.tailscale).length;
-        const off = d.machines.filter((m) => m.state === "disabled").length;
+        const closed = d.machines.filter((m) => CLOSED.includes(m.state));
+        const on = d.machines.filter((m) => !closed.includes(m));
         return [
-          h("p.note.quiet", null, `${count(d.machines.length)} registered`, net > 0 && `, ${count(net)} on Tailscale`, off > 0 && `, ${count(off)} inventory only (OMS does not connect to them)`, "."),
-          net > 0 ? networkNote() : note("quiet", "As OMS last saw them. This page connects to no machine, so a state can be older than it looks."),
-          d.local && facts([["This computer", known(d.local.hardware)], ["Looked at", d.local.looked_at ? [when(d.local.looked_at)] : "never"]], "wide"),
-          d.machines.length ? h("div.rows", null, d.machines.map(machineRow))
-            : empty("No machine is configured. Machines are added in the OMS configuration."),
+          h("p.note.quiet", null, "As OMS last heard of them. This page connects to no machine."),
+          on.length > 0 && h("div.rows", null, on.map(machineRow)),
+          !d.machines.length && empty("No machine is configured. Machines are added in the OMS configuration."),
+          closed.length > 0 && fold("machines closed", !on.length, `${some(closed.length, "machine")} that OMS does not connect to`, h("div.rows", null, closed.map(machineRow))),
+          d.local && section("This computer", d.local.looked_at && h("span.quiet", null, "as of ", when(d.local.looked_at)), h("p.note", null, known(d.local.hardware))),
         ];
       })];
     },
@@ -420,10 +419,15 @@ export function jobs() {
   return {
     title: () => "Jobs",
     render() {
-      return [title("Jobs on other machines"), part(use("/jobs"), (d) => [
-        h("p.note.quiet", null, "What OMS started there, as it last heard. This page asks no machine and no scheduler."),
-        d.jobs.length ? jobTable(d.jobs) : empty("OMS has started nothing on another machine."),
-      ])];
+      return [title("Jobs"), part(use("/jobs"), (d) => {
+        const [live, over] = [true, false].map((is) => d.jobs.filter((j) => Boolean(j.live) === is));
+        return [
+          h("p.note.quiet", null, "What OMS started on other machines, as it last heard. This page asks none of them."),
+          live.length > 0 && section("Running and queued", null, jobTable(live)),
+          over.length > 0 && section("Ended", null, jobTable(over)),
+          !d.jobs.length && empty("OMS has started nothing on another machine."),
+        ];
+      })];
     },
   };
 }
@@ -435,24 +439,28 @@ const share = (s) => (s.of ? `${count(s.yes)} of ${count(s.of)}` : "none");
 export function usage(draw) {
   let days = 7;
   let by = "provider";
+  let all = false; // on a phone, which else shows the first few numbers of each
+  /// What a run did not report is in no sum.
+  const amount = (g, n, open) => (g.unmeasured && g.unmeasured === g.runs ? "unknown" : [(open || g.unmeasured > 0) && "at least ", short(n)]);
   const group = (g) => ({
     key: g.key,
     cells: [known(g.key), count(g.runs), count(g.succeeded),
       [count(g.failed), Object.keys(g.failures).length ? h("div.quiet", null, Object.entries(g.failures).map(([k, n]) => `${k.replaceAll("_", " ")} ${n}`).join(", ")) : null],
       count(g.cancelled), g.median_secs === null ? "unknown" : span(g.median_secs),
-      [g.input_incomplete && "at least ", short(g.input_tokens)], [g.output_incomplete && "at least ", short(g.output_tokens)], short(g.cached_tokens),
+      amount(g, g.input_tokens, g.input_incomplete), amount(g, g.output_tokens, g.output_incomplete), short(g.cached_tokens),
       count(g.unmeasured), share(g.verified), share(g.adopted)],
   });
   const n = "num";
+  const more = "num more";
   return {
     title: () => "Usage",
     render() {
       return [title("Usage"),
         h("div.tools", null, choice("Period", DAYS, days, (v) => { days = v; draw(); }), choice("Grouped by", BY, by, (v) => { by = v; draw(); })),
         part(use(`/usage?days=${days}&by=${by}`), ({ summary: s }) => [
-          section("Runs that ended", h("span.quiet", null, `since ${stamp(s.since)}`),
-            s.groups.length ? table("Runs that ended", [[BY.find(([k]) => k === by)[1]], ["Runs", n], ["Succeeded", n], ["Failed", n], ["Cancelled", n], ["Median time", n],
-              ["Input tokens", n], ["Output tokens", n], ["Of input cached", n], ["Runs without a token count", n], ["Checks passed", n], ["Patches taken", n]], s.groups.map(group))
+          section("Runs that ended", [h("span.quiet", null, `since ${stamp(s.since).slice(0, 10)}`), s.groups.length > 0 && h("button.narrow", { type: "button", "aria-pressed": String(all), onclick: () => { all = !all; draw(); } }, all ? "Fewer numbers" : "All numbers")],
+            s.groups.length ? table("Runs that ended", [[BY.find(([k]) => k === by)[1]], ["Runs", n], ["Succeeded", more], ["Failed", n], ["Cancelled", more], ["Median time", more],
+              ["Input tokens", n], ["Output tokens", n], ["Of input cached", more], ["Runs without a token count", more], ["Checks passed", more], ["Patches taken", more]], s.groups.map(group), all)
               : empty("No run ended in this period.")),
           section("Plans", null, s.quota.length ? [h("div.plans", null, s.quota.map(plan)),
             h("p.note.quiet", null, "As each provider last reported it.")]

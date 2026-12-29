@@ -1,10 +1,9 @@
 // What waits, told by the browser while a page is open, also behind other windows. It comes
 // from the inbox that the page reads anyway; nothing is sent to anyone.
 import { clean, h } from "./dom.js";
-import { live, note, to } from "./parts.js";
+import { DECISIONS, live, note, to } from "./parts.js";
 
-const DECISIONS = ["patch_review", "goal_paused", "question"];
-const FAILURES = ["verification_failed", "agent_failed", "command_failed", "timed_out", "interrupted", "orphaned", "connection_lost", "usage_reset", "collection_partial"];
+const FAILURES = ["agent_failed", "command_failed", "timed_out", "interrupted", "orphaned", "connection_lost", "usage_reset", "collection_partial"];
 const LEVELS = {
   off: ["off", []],
   decisions: ["decisions", DECISIONS],
@@ -92,10 +91,10 @@ async function choose(field, draw) {
   draw();
 }
 
-/// The setting. A phone stops a hidden page soon and shows no notices of one.
+/// Why there is no setting. A phone stops a hidden page soon and shows no notices of one.
+export const none = () => (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches ? "Notices on this phone come from pi-mobile."
+  : !globalThis.Notification && "This browser shows no notices of a page.");
 export function setting(draw) {
-  if (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches) return note("quiet", "Notices on this phone come from pi-mobile.");
-  if (!globalThis.Notification) return note("quiet", "This browser shows no notices of a page.");
   const now = on() ? level() : "off";
   return h("div.tools", null,
     h("label", null, "Notices ", h("select", { onchange: (e) => choose(e.target, draw) },
