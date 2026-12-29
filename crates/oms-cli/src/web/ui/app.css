@@ -304,7 +304,7 @@ aside .facts dt { line-height: 18px; }
 .tick.done::after { content: ""; position: absolute; left: 3.5px; top: 0; width: 5px; height: 9px; border: solid var(--sheet); border-width: 0 2px 2px 0; transform: rotate(45deg); }
 .listing { background: var(--sheet); border-radius: 10px; }
 .listing > .bar { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 0 14px; color: var(--dim); font-size: 12px; line-height: 18px; user-select: none; }
-.listing button { min-height: 32px; padding: 0 10px; border: 0; background: none; color: var(--dim); font-size: 12px; }
+.listing button { padding: 0 10px; border: 0; background: none; color: var(--dim); font-size: 12px; }
 .listing button:hover { color: var(--ink); }
 .listing > pre { padding-top: 2px; }
 .t-note { color: var(--dim); font-style: italic; }
