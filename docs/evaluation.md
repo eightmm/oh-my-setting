@@ -529,7 +529,8 @@ requests are a small sample: the counts show the kind of fault, not its rate.
 commit, not uncommitted changes. It includes blanks and comments, separates external
 tests, `tests.rs` and literal `#[cfg(test)]` items, and ranks production files without
 those items. It is a heuristic for this tree, not a Rust parser: nested comments,
-conditional attributes or attributes inside literals can mislead it. Submodules are skipped.
+conditional attributes or attributes inside literals can mislead it. Submodules are skipped,
+and what is not ours (`vendored`) has a line of its own and is in no sum.
 At `12947db90d13` → `d00827bf819a`, tracked files rose from 308 to 363, total lines
 132,166 → 141,762, production 63,011 → 63,775 and tests/fixtures 53,834 → 55,420.
 These are two earlier revisions, not a reduction attributed to this patch.

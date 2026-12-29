@@ -26,6 +26,14 @@ const criterion = (c) => h("li", null,
   c.done && !c.verified && h("span.quiet", null, ` (${c.why})`),
   c.run && [" ", h("a", { href: to.run(c.run) }, h("code", null, c.run))]);
 
+/// A long text, of which a press shows what follows its beginning.
+const BEGIN = 240;
+function begun(text) {
+  if (!text || text.length < 2 * BEGIN) return text;
+  const at = text.lastIndexOf(" ", BEGIN) + 1 || BEGIN;
+  return h("details", null, h("summary", null, text.slice(0, at), "\u2026"), text.slice(at));
+}
+
 function goal(g, root) {
   const all = g.criteria.length;
   const n = (what) => count(g.criteria.filter((c) => c[what]).length);
@@ -43,7 +51,7 @@ function goal(g, root) {
       ["Goes on", g.until && [stamp(g.until), ` (${age(g.until)})`]],
       ["Ends at the latest", g.state === "active" && g.deadline && stamp(g.deadline)],
       ["Stops when", g.stop_when],
-      ["Progress", g.progress],
+      ["Progress", begun(g.progress)],
       ["Set", when(g.started_at)],
       ["Last change", when(g.touched_at)],
       ["Directory", g.directory !== root && h("code", null, known(g.directory))],

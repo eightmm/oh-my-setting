@@ -536,6 +536,8 @@ export function talk(id, draw) {
           row && !list.size && !error && note("quiet", "Nothing has been said yet.")),
         row && writing()), aside);
     },
+    /// At the end, where that is followed.
+    eye: () => (place.follow ? document.documentElement.scrollHeight : undefined),
     drawn(main) {
       const at = main.querySelector('[data-slot="talk"]');
       if (at && slot.parentNode !== at) at.replaceChildren(slot);

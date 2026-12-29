@@ -4,7 +4,7 @@
 //! guessed, and no two projects become one.
 use super::{
     ABANDONED, Counts, DAY, GITFILE, Place, Project, Session, ago, clean, common, failed, find,
-    gather, goals, key, matter, seconds, waits,
+    gather, goals, key, matter, seconds,
 };
 use crate::{
     config::{Config, Paths},
@@ -1219,7 +1219,7 @@ pub struct Row {
     pub last_possible_use: Option<i64>,
     /// Linked worktrees known.
     pub linked: usize,
-    /// Undecided patches of any age, and paused goals.
+    /// What wants a decision: undecided patches of any age, paused goals and open questions.
     pub waiting: u32,
     /// What went on within a week, if anything.
     pub now: Option<Project>,
@@ -1244,7 +1244,8 @@ pub fn board(
     let active = gather(store, cwd, sessions, now, &BTreeSet::new(), Some(registry));
     let mut active: HashMap<_, _> = active.into_iter().map(|p| (p.root.clone(), p)).collect();
     let mut waiting: HashMap<usize, u32> = HashMap::new();
-    for run in store.matching(waits).unwrap_or_default() {
+    let decides = |r: &RunRecord| wants(r, now).is_some_and(|(priority, ..)| priority == DECISION);
+    for run in store.matching(decides).unwrap_or_default() {
         if let Some(i) = registry.own_run(&run) {
             *waiting.entry(i).or_default() += 1;
         }
@@ -1308,18 +1309,16 @@ pub struct Waiting {
 }
 
 /// What waits for the user, in every project: the most urgent and then the newest first,
-/// with how many there are in all.
-pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usize) {
+/// with how many there are in all, and how many of those want a decision.
+pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usize, usize) {
     let line = |next: &str, at: i64| format!("{next} · {}", ago(now - at));
     let mut all = Vec::new();
     for run in store.matching(|_| true).unwrap_or_default() {
         let Some(run) = settled(store, run) else {
             continue;
         };
-        let recent = run.finished_at.is_some_and(|at| at >= now - DAY);
-        let urgent = matter(&run, recent).filter(|(priority, ..)| *priority <= 3);
-        let quiet = || asks(&run, recent).or_else(|| away(store, &run, recent));
-        let Some((priority, kind, next)) = urgent.or_else(quiet) else {
+        let quiet = || away(store, &run, recent(&run, now));
+        let Some((priority, kind, next)) = wants(&run, now).or_else(quiet) else {
             continue;
         };
         // Since when it is so, not how old the run is: the same as long as it stays so, and
@@ -1354,7 +1353,7 @@ pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usi
         let own = registry.owner_of_goal(&cwd, at);
         let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy();
         all.push((
-            1,
+            DECISION,
             Waiting {
                 project_id: own.map(|e| e.id.clone()),
                 project: own.map_or_else(|| name.into_owned(), Entry::shown),
@@ -1369,7 +1368,23 @@ pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usi
     }
     all.sort_by_key(|(priority, w)| (*priority, Reverse(w.at)));
     let total = all.len();
-    (all.into_iter().take(INBOX).map(|(_, w)| w).collect(), total)
+    let decisions = all.iter().filter(|(p, _)| *p == DECISION).count();
+    let shown = all.into_iter().take(INBOX).map(|(_, w)| w).collect();
+    (shown, total, decisions)
+}
+
+/// The priority of what waits for a yes or no. All after it only tells what happened.
+const DECISION: u8 = 1;
+
+fn recent(run: &RunRecord, now: i64) -> bool {
+    run.finished_at.is_some_and(|at| at >= now - DAY)
+}
+
+/// What a run wants of the user by its record alone, the priority first.
+fn wants(run: &RunRecord, now: i64) -> Option<(u8, &'static str, &'static str)> {
+    let recent = recent(run, now);
+    let urgent = matter(run, recent).filter(|(priority, ..)| *priority <= 3);
+    urgent.or_else(|| asks(run, recent))
 }
 
 /// The run with its owner looked at. One that is gone may have written its end since the record
@@ -1411,7 +1426,7 @@ fn asks(run: &RunRecord, recent: bool) -> Option<(u8, &'static str, &'static str
     }
     let question = run.notes.as_ref()?.question.as_ref()?;
     let open = question.needs_user && question.answered_by.is_none() && !run.decided();
-    (open && recent).then_some((1, "question", "answer it in Pi"))
+    (open && recent).then_some((DECISION, "question", "answer it in Pi"))
 }
 
 /// Since when the machine of a live job lets nobody in. When the job was last seen says nothing
@@ -1909,7 +1924,7 @@ mod tests {
         let goal = json!({"cwd": repo, "state": "paused", "until": null, "objective": "SECRET"});
         fs::write(store.cache().join("goal-1"), goal.to_string()).unwrap();
         let known = discover(&store, &[], now).unwrap();
-        let (all, total) = inbox(&store, &known, now);
+        let (all, total, decisions) = inbox(&store, &known, now);
         let seen: Vec<_> = all
             .iter()
             .map(|w| (w.kind, w.run.as_deref().unwrap_or("-")))
@@ -1933,7 +1948,7 @@ mod tests {
                 ("collection_partial", "r13"),
             ]
         );
-        assert_eq!(total, all.len());
+        assert_eq!((total, decisions), (all.len(), 4));
         let why = all.iter().find(|w| w.run.as_deref() == Some("r19"));
         assert_eq!(why.unwrap().why, Some(json!("quota_exhausted")));
         // As old as what they tell: the records were written just now.
@@ -1953,7 +1968,8 @@ mod tests {
         );
         assert!(!serde_json::to_string(&all).unwrap().contains("SECRET"));
         let rows = board(&store, &known, "/", Vec::new(), now);
-        assert_eq!((rows.len(), rows[0].waiting), (2, 3));
+        // The same four, by project: one meaning in the list and in the inbox.
+        assert_eq!((rows.len(), rows[0].waiting), (2, 4));
         assert!(!serde_json::to_string(&rows).unwrap().contains("SECRET"));
     }
 

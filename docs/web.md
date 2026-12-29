@@ -23,18 +23,23 @@ oms web stop                    # agents and commands go on
 One runs at a time. It reads the settings when it starts; after a change, or an update of
 OMS, start it again. To keep it when you close the terminal, run it inside tmux.
 
-## Plan limits on Overview
+## What Overview shows
 
-The first section shows the remaining percentage for each reported plan window, the reset in
-local time, and when OMS last read it. These are saved observations, not a guarantee that a
-request will run. A window that reset is unknown, not full. A reading without a reset expires
-after an hour. A login that reports no usable limits is named without a fabricated balance.
+First what waits for you, then how much is left in each plan: a card for each login, a line for
+each of its windows, with the time until it resets. A card says when it was read once that is
+over half an hour ago. These are saved observations, not a guarantee that a request will run. A
+window that reset is unknown, not full. A reading without a reset expires after an hour. A login
+that reports no usable limits is named without a fabricated balance.
 
 Opening the page does not contact providers. `oms status` on the host asks the installed CLIs;
 the page rereads saved data within a minute. The server uses the logins configured at startup.
 Overview uses the latest saved plan or a newer recorded reading. **Usage** shows the recorded
 changes over the selected period. The seven-day totals count ended worker runs, not the whole
 Pi conversation. Cache reads are included in input, not added to it.
+
+Under it stand the decisions, the projects, and what is at work: agents by their task, commands
+as a number for each project. A machine shows its free GPUs and what is out of service there,
+as of the last look; `oms machines NAME` looks again.
 
 ## Logging in
 
@@ -179,8 +184,8 @@ opens the login page to the internet.
 
 The overview shows each project that has a session of Pi open on this computer, a run at work or a
 decision for you, with the last thing that was said in it, its model and whether Pi works or asks; the
-others stand below it by name. Of a cluster it names the nodes that are down and the partitions that are closed, as
-OMS last saw them. The list at the side, on every page of a wide screen, says of each project whether its Pi works, is
+others stand below it by name. Right below its first line it names
+the nodes of a cluster that are down and the partitions that are closed, as OMS last saw them. The list at the side, on every page of a wide screen, says of each project whether its Pi works, is
 idle or asks. A conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
 newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
@@ -188,6 +193,17 @@ shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
 
 Commands, reads and other steps between two things that were said stand on one line, "Ran 3
 commands, read 2 files", which opens to all of them and says if one failed.
+
+What Pi and workers write is drawn as Markdown, as is a `.md` file under [Files](#fetched-files). Formulas
+stand between `$…$` or `\(…\)`, or `$$…$$`, `\[…\]`, `\begin{align}…\end{align}` or a ` ```math ` block
+for one on lines of its own; chemistry is `\ce{…}` or `H$_2$O`. A price or `$HOME` stays text. One that is
+too wide scrolls in its place, and a copy has its source. As it was written stays what cannot be
+drawn, what is longer than 4,000 characters, very deep or very large, and what defines commands of its own.
+A page draws about 300 large ones at once, those nearest to where you read. A link that Pi writes as
+`[words](address)` names the host that it leads to beside them; a worker's stays text. A picture
+elsewhere is a link too. [KaTeX](https://katex.org) draws the formulas. It comes from OMS itself, once
+a page has one; what it is and its licences are in `crates/oms-cli/src/web/ui/katex/`, and the
+server gives the licences at `/katex/LICENSES.txt`.
 
 OMS asks the Pi processes themselves. Of what they say it keeps only the first 300 bytes of the last
 thing said, in memory, for the overview. A conversation that is
@@ -250,15 +266,15 @@ programs you run may keep history. The web action log records neither input nor 
 
 ## Talking to Pi in pi-mobile
 
-Where a session of Pi is open in a project, its page and that of a patch to decide on link to
-pi-mobile, or say what is missing for that. The link opens the list of all sessions that it
-shares, not one of them. OMS reads the port and `publicUrl` in pi-mobile's settings and looks
+Where a session of Pi is open in a project and shares itself, the page of the project links to
+pi-mobile. A conversation in which Pi asks something says also what is missing for that. The link
+opens the list of all sessions that it shares, not one of them. OMS reads the port and `publicUrl` in pi-mobile's settings and looks
 whether something listens there. With `--tailscale` it also asks Tailscale for pi-mobile's
 address, once, when it starts.
 
 ## Where its files stand
 
-The page of a project also shows the branch and commit of its directory and how many files are
+"Details" at the top of the page of a project also shows the branch and commit of its directory and how many files are
 changed, as Git says without changing or fetching anything, not even its index. It is read when you open the
 page and once a minute, not at each change of a run. Of a directory that is gone, or holds another
 repository now, nothing is said.
@@ -340,12 +356,14 @@ here: not for one on another machine, nor for a patch that was not applied.
 
 ## Notices
 
-The inbox shows one project if you choose it, and the kind of a failure where OMS knows one.
-"Mark as seen" puts aside what only tells you something, in this browser and until it changes;
-the number beside the menu still counts it. What wants a decision stays where it is.
+The inbox begins with what wants a decision: a patch that nobody has decided on, also one whose
+check failed, a paused goal and a question of an agent. Only these are counted, beside "Inbox", at
+each project and on the overview. What only failed within a day, or lost its connection, is one
+group below, folded to its count if there is a decision. "Mark as seen" puts that aside, in this
+browser and until it changes. You can choose one project.
 
 The inbox has a setting for notices of your desktop's browser, which are off at first:
-decisions, failures too, or also every other end of a run. They come only while a page of OMS is
+decisions (as the inbox counts them), failures too, or also every other end of a run. They come only while a page of OMS is
 open, which can be hidden, and tell of what has changed since. Each is told once and says
 the project and what to do, never a task or a path, as it can be read on a locked screen.
 Nothing is sent to anybody for it. A phone's browser stops a hidden page: there use
@@ -363,13 +381,18 @@ patch that waits or a login that is needed: for those look into the inbox.
 - An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
 - Other machines are shown as OMS last saw them, with the time. The page of one has
   what OMS keeps of it, your limits for jobs there, and what OMS started there. Opening a page
-  connects to none and does not ask Tailscale: only "Look now" and stopping a run do. One with
-  `tailscale` set is therefore `unknown` where it would be available. Jobs there are as old as `seen_at` says.
-- **Machines** lists all configured machines. **Inventory only** means `enabled = false`:
-  OMS cannot start work there. It says nothing about whether the device is online. The
-  Tailscale column shows the saved advertisement and its age, marked stale after 30 seconds.
-  It is not a ping, SSH check or permission to run. Run `oms machines --discover` on the OMS
-  host to update that reading. **Reload list** rereads the configuration and saved results only.
+  connects to none and does not ask Tailscale: only "Look now" and stopping a run do. So the
+  page says when a machine last answered, and not that it is available. Jobs there are as old as `seen_at` says.
+- **Machines** says of each when it last answered, what it is good for and what of a cluster is
+  out of service. "Offline on Tailscale" is added where Tailscale said so after that answer. Those
+  with `enabled = false`, or whose `until` is over, are folded below: OMS starts no work there, which
+  says nothing about whether they are online. The page of a machine has the rest, also the saved
+  word of Tailscale and its age, marked stale after 30 seconds. It is not a ping, SSH check or
+  permission to run. Run `oms machines --discover` on the OMS host to update that reading.
+  **Reload list** rereads the configuration and saved results only.
+- **Jobs** lists first what has not ended, as far as OMS heard. One that waits or failed says why, as Slurm or OMS put it.
+- **Usage** on a phone begins with runs, failures and tokens; "All numbers" shows the rest. Where some
+  runs reported no tokens the sum is "at least", and where none did "unknown".
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
   unchanged, and is applied with them. Of files whose names often hold keys, such as `.env`, only

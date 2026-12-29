@@ -189,6 +189,20 @@ impl Facts {
         all
     }
 
+    /// The models of GPU on a cluster and how many of each a job could have at least: one card
+    /// may be in several partitions, so these are not added up.
+    pub fn gpus(&self) -> Vec<(&str, u64)> {
+        let mut all: Vec<(&str, u64)> = Vec::new();
+        for g in &self.nodes {
+            match all.iter_mut().find(|(kind, _)| *kind == g.kind) {
+                Some((_, free)) => *free = g.free.max(*free),
+                None => all.push((&g.kind, g.free)),
+            }
+        }
+        all.sort_by_key(|(_, free)| std::cmp::Reverse(*free));
+        all
+    }
+
     fn read(text: &str) -> Self {
         let mut f = Self::default();
         let mut ids = Vec::new();
@@ -737,6 +751,11 @@ mod tests {
             off: nodes.off,
             ..Facts::default()
         };
+        assert_eq!(
+            cluster.gpus(),
+            [("a100", 3)],
+            "one card in two partitions is one"
+        );
         let now = cluster.lines(3600, true).join("\n");
         for part in [
             "partition gpu: 2 of 4 CPUs idle then, 62 GB a node, limit 1-00:00:00",

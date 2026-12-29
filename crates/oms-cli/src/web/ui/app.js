@@ -3,6 +3,7 @@ import { clean, h, icon, morph, span } from "./dom.js";
 import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
+import { formulas } from "./math.js";
 import { change } from "./project.js";
 import { mark, note, sidebar, title } from "./parts.js";
 import * as box from "./box.js";
@@ -197,7 +198,9 @@ function draw(at) {
   begin();
   // The address says what is there: a view may not draw over another one.
   morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" ") }, frame()));
-  view.drawn?.(document.getElementById("main"));
+  const main = document.getElementById("main");
+  formulas(main, draw, view.eye?.());
+  view.drawn?.(main);
   // A project of the sidebar that was put away, or taken out again, is another node now.
   const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector("a");
   if (again) {
@@ -296,7 +299,7 @@ function help() {
 }
 
 function step(by) {
-  const rows = [...document.querySelectorAll("#main :is(.row, .top, .session):is(a, button)")];
+  const rows = [...document.querySelectorAll("#main :is(.row, .top, .session):is(a, button)")].filter((row) => row.checkVisibility());
   if (!rows.length) return;
   const at = rows.indexOf(document.activeElement);
   const next = rows[at < 0 ? (by > 0 ? 0 : rows.length - 1) : Math.min(rows.length - 1, Math.max(0, at + by))];
