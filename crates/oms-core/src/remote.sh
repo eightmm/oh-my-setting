@@ -200,7 +200,12 @@ prepare() {
 		}
 	fi
 	if ! git -C "$repo" cat-file -e "$COMMIT^{commit}" 2>/dev/null; then
-		words=$(git init -q --bare "$repo" 2>&1 && git -C "$repo" config receive.shallowUpdate true 2>&1) ||
+		# An object or a ref that a power loss emptied would refuse every push from now on.
+		# In its place none is ever empty, and one on its way there has another name.
+		find "$repo"/{HEAD,objects,refs} -type f -size 0 ! -name 'tmp_*' ! -name '*.lock' -delete 2>/dev/null
+		# Git before 2.36 does not know core.fsync, and lets it be.
+		words=$(git init -q --bare "$repo" 2>&1 && git -C "$repo" config receive.shallowUpdate true 2>&1 &&
+			git -C "$repo" config core.fsync all 2>&1) ||
 			no "cannot make $repo: $words"
 		say need "$repo"
 		exit 0

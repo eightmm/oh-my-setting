@@ -1939,6 +1939,7 @@ fn a_run_whose_files_a_power_loss_emptied_is_lost_and_not_running() {
         "{unsure:?}"
     );
     assert_eq!(run(&rig, &id)["status"], "running");
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
     // All of it was still in memory only, one file was, or just what the command wrote.
     for shape in ["all", "host", "pid", "no pid"] {
         for (name, text) in names.iter().zip(&kept) {
@@ -1950,7 +1951,6 @@ fn a_run_whose_files_a_power_loss_emptied_is_lost_and_not_running() {
             "no pid" => fs::remove_file(file("pid")).unwrap(),
             one => empty(one),
         }
-        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
         let at = fs::File::options().write(true).open(file("host"));
         at.unwrap().set_modified(old).unwrap();
         for words in [&["attach", &id][..], &["attach", &id, "--stop"]] {
@@ -1977,6 +1977,24 @@ fn a_run_whose_files_a_power_loss_emptied_is_lost_and_not_running() {
     let place = &run(&rig, &id)["remote"]["directory"];
     assert!(place.as_str().unwrap().contains("trees"));
     assert_eq!(rig.read("far/starts"), "x\n");
+    // Nor is it the end of the project there: what the push left empty comes again.
+    let repo = file("../../repo.git");
+    for from in ["HEAD", "objects", "refs"] {
+        let found = std::process::Command::new("find")
+            .args([from, "-type", "f"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(!found.stdout.is_empty(), "{found:?}");
+        for name in out(&found).lines() {
+            fs::remove_file(repo.join(name)).unwrap();
+            fs::File::create(repo.join(name)).unwrap();
+        }
+    }
+    rig.put("repo/a.txt", "other");
+    let next = rig.cli(&["on", "lab", "--", "cat a.txt"]);
+    assert_eq!(out(&next), "other", "{next:?}");
+    assert!(rig.git(&["-C", repo.to_str().unwrap(), "config", "core.fsync"]) == "all\n");
 }
 
 #[test]
