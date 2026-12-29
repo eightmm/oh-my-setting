@@ -5,7 +5,7 @@ import { clock } from "./dom.js";
 const BASE = "/api/v1";
 const WAIT = 20_000;
 /// An action that asks another machine is answered after 150 s at the latest.
-const LONG = 180_000;
+export const LONG = 180_000;
 /// A resource is asked for at most this often, however many events name it.
 export const APART = 1000;
 /// Kept for going back to a view; those on screen are always kept.
@@ -54,6 +54,8 @@ async function ask(path, init, wait = WAIT) {
 export const get = (path) => ask(path);
 export const post = (path, value, more, wait) =>
   ask(path, { method: "POST", headers: { "Content-Type": "application/json", ...more }, body: JSON.stringify(value) }, wait);
+/// Bytes as they are, which on a phone may take long.
+export const send = (path, blob) => ask(path, { method: "POST", headers: { "Content-Type": blob.type, "X-OMS-Act": "1" }, body: blob }, 70_000);
 /// Something done to a run. It is never sent again by itself, whatever came of it.
 export const act = (path, value) => post(path, value, { "X-OMS-Act": "1" }, LONG);
 

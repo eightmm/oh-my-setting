@@ -9,11 +9,14 @@ use oms_core::{
         Session,
         registry::{self, Registry, Row, Waiting},
     },
+    scrub,
     store::Store,
     types::{Failure, RunRecord},
 };
+use serde_json::{Value, json};
 use std::{
-    collections::BTreeSet,
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
         Arc,
@@ -34,6 +37,9 @@ const WAIT: Duration = Duration::from_secs(3);
 const DISCOVER: Duration = Duration::from_secs(60);
 /// And this long after the last time, if something runs in none that is known.
 const SOON: Duration = Duration::from_secs(3);
+/// Runs at work that are listed, and bytes of what each is about.
+const LIVE: usize = 50;
+const GIST: usize = 300;
 
 /// The last look for projects.
 struct Look {
@@ -52,12 +58,23 @@ fn outside(store: &Store, registry: &Registry, all: &[Session], since: i64) -> B
     runs.map(|r| r.cwd).chain(sessions).collect()
 }
 
+/// What a run is about, in one line: its name, or how its task begins.
+pub fn gist(run: &RunRecord) -> String {
+    let named = run.name.as_deref().unwrap_or(&run.task);
+    let line = named.lines().map(str::trim).find(|l| !l.is_empty());
+    scrub::head(line.unwrap_or_default(), GIST).into()
+}
+
 pub struct Snapshot {
     pub at: i64,
     pub registry: Registry,
     pub rows: Vec<Row>,
     pub inbox: Vec<Waiting>,
     pub inbox_total: usize,
+    /// What the runs that wait or are at work were asked for, by their id.
+    pub tasks: BTreeMap<String, String>,
+    /// The runs that are at work, the newest first.
+    pub live: Vec<Value>,
     /// When it was ready: one that took long is as good as another then.
     done: Instant,
     /// Of what is known to have changed before it began.
@@ -224,12 +241,32 @@ fn read(
     }
     let rows = registry::board(store, &registry, "", sessions, at);
     let (inbox, inbox_total) = registry::inbox(store, &registry, at);
+    let waiting = inbox
+        .iter()
+        .filter_map(|w| store.load(w.run.as_ref()?).ok());
+    let tasks = waiting.map(|run| (run.id.clone(), gist(&run))).collect();
+    let ids = rows.iter().filter_map(|r| Some((&r.id, r.now.as_ref()?)));
+    let ids = ids.flat_map(|(of, now)| now.ids.live.iter().map(move |id| (of, id)));
+    let mut live: Vec<_> = ids
+        .filter_map(|(of, id)| Some((of, store.load(id).ok()?)))
+        .collect();
+    live.sort_by_key(|(_, run)| Reverse(run.created_at));
+    let live = live.into_iter().take(LIVE).map(|(of, run)| {
+        json!({
+            "id": run.id, "project_id": of, "action": run.action, "status": run.status,
+            "task": gist(&run), "activity": run.activity, "provider": run.provider,
+            "model": run.model, "at": run.started_at.unwrap_or(run.created_at),
+        })
+    });
+    let live = live.collect();
     Ok(Snapshot {
         at,
         registry,
         rows,
         inbox,
         inbox_total,
+        tasks,
+        live,
         done: Instant::now(),
         generation,
     })

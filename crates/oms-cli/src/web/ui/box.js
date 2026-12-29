@@ -5,6 +5,7 @@ import { count, h } from "./dom.js";
 import { post } from "./api.js";
 import { button } from "./act.js";
 import { note, tell } from "./parts.js";
+import { MOST as PICTURES, added, give } from "./shown.js";
 
 /// The most that the server takes at once.
 const LONGEST = 16 * 1024;
@@ -14,7 +15,7 @@ const WAIT = 20_000;
 const MOST = 40;
 const OPEN = 32;
 
-// ---- What is kept: {draft, id, said, sent: [{id, text, when, boot, at, state, why, queued, doubt}]}
+// ---- What is kept: {draft, pictures, id, said, sent: [{id, text, pictures, when, boot, at, state, why, queued, doubt}]}
 
 const PLACE = "oms-box ";
 const kept = new Map();
@@ -28,10 +29,12 @@ for (const { sent } of kept.values()) for (const m of sent) {
   m.after = 0;
   if (m.state === "sending") Object.assign(m, { state: "unsure", doubt: true });
 }
+/// Pictures on their way to a box, also while its conversation is not on the page.
+const adding = new Map();
 /// Looks at what is known of messages, numbered as they begin.
 let looks = 0;
 
-const empty = (r) => !r.draft && !r.sent.length;
+const empty = (r) => !r.draft && !r.pictures?.length && !r.sent.length;
 function keep(key) {
   const r = kept.get(key);
   try {
@@ -127,7 +130,10 @@ export class Box {
     this.told = null; // of what it was said aloud last
     this.arrived = false;
     this.idle = false;
+    this.sees = undefined; // whether pictures can be given, null where Pi is too old for it
   }
+
+  get adding() { return adding.get(this.key) ?? 0; }
 
   get r() { return record(this.key); }
   get way() { return this.r.sent.find((m) => flying.has(m.id)); }
@@ -146,7 +152,7 @@ export class Box {
       if (this.composing) return;
     }
     const { r } = this;
-    if (this.way || !r.draft.trim() || bytes(r.draft) > LONGEST) return;
+    if (this.way || this.adding || !r.draft.trim() || bytes(r.draft) > LONGEST) return;
     r.sent = r.sent.filter((m) => !TOLD.includes(m.state));
     if (r.sent.length >= OPEN) {
       r.said = `Not sent: ${OPEN} messages above are not settled. Put one aside first.`;
@@ -154,9 +160,9 @@ export class Box {
       this.draw();
       return;
     }
-    const m = { id: r.id ?? random(), text: r.draft, at: Date.now(), ...(this.twice && { when, boot: this.boot }) };
+    const m = { id: r.id ?? random(), text: r.draft, ...(r.pictures?.length && { pictures: r.pictures }), at: Date.now(), ...(this.twice && { when, boot: this.boot }) };
     r.sent.push(m);
-    Object.assign(r, { draft: "", id: null, said: null });
+    Object.assign(r, { draft: "", pictures: [], id: null, said: null });
     this.goes();
     await this.send(m);
   }
@@ -173,7 +179,7 @@ export class Box {
     let got = null;
     let failed = null;
     try {
-      got = await post(this.path, { id: m.id, text: m.text, ...(this.twice && { when: m.when }), ...(first && { first }) }, { "X-OMS-Act": "1" }, WAIT);
+      got = await post(this.path, { id: m.id, text: m.text, ...(this.twice && { when: m.when }), ...(first && { first }), ...(m.pictures && { pictures: m.pictures.map((p) => p.id) }) }, { "X-OMS-Act": "1" }, WAIT);
     } catch (e) { failed = e; }
     flying.delete(m.id);
     m.after = looks;
@@ -200,16 +206,45 @@ export class Box {
       Object.assign(m, { state: "unsure", looked: true, why });
       return;
     }
-    this.back(m);
-    Object.assign(this.r, { id: fresh || this.r.draft !== m.text ? null : m.id, said: `Not sent: ${sentence(why)}.` });
+    const room = this.back(m);
+    const same = this.r.draft === m.text && (this.r.pictures?.length ?? 0) === (m.pictures?.length ?? 0);
+    Object.assign(this.r, { id: fresh || !same ? null : m.id, said: `Not sent: ${sentence(why)}.${room}` });
   }
 
-  /// Its text goes back into the box, as a new message.
+  /// Its text goes back into the box, as a new message. Gives a sentence on what found no room.
   back(m) {
     const { r } = this;
     this.aside(m);
     r.draft = r.draft.trim() ? join(m.text, r.draft) : m.text;
+    const pictures = [...(m.pictures ?? []), ...(r.pictures ?? [])];
+    r.pictures = pictures.slice(0, PICTURES);
     r.id = null;
+    return pictures.length > PICTURES ? ` ${pictures.length - PICTURES} of the pictures found no room: at most ${PICTURES} go with one message.` : "";
+  }
+
+  /// Takes pictures that were pasted, chosen or taken with the camera.
+  async add(files) {
+    const { r } = this;
+    const all = [...files].filter((f) => f.type.startsWith("image/"));
+    if (!all.length || this.way) return;
+    const say = (why) => { r.said = why; keep(this.key); this.draw(); };
+    if (!this.sees) return say(this.sees === null ? "This Pi takes no pictures yet: type /reload in its terminal." : "The model of this conversation sees no pictures.");
+    const room = PICTURES - (r.pictures?.length ?? 0) - this.adding;
+    const now = all.slice(0, Math.max(0, room));
+    r.said = now.length < all.length ? `At most ${PICTURES} pictures go with one message.` : null;
+    adding.set(this.key, this.adding + now.length);
+    this.draw();
+    // One after the other: a phone has little memory.
+    for (const f of now) {
+      try {
+        const { id, width, height } = await give(f);
+        r.pictures = [...(r.pictures ?? []), { id, width, height }];
+        r.id = null;
+      } catch (e) { r.said = `The picture was not added: ${sentence(e.message)}.`; }
+      adding.set(this.key, this.adding - 1);
+      if (kept.get(this.key) === r) keep(this.key);
+      this.draw();
+    }
   }
   aside(m) { this.r.sent = this.r.sent.filter((o) => o !== m); }
 
@@ -244,21 +279,36 @@ export class Box {
       const act = (go) => () => { go(); keep(this.key); this.draw(); };
       return h("div.mine", { "data-key": m.id },
         h("p.words", null, m.text),
+        added(m.pictures),
         note(tone, text),
         (offer || DONE.includes(m.state) || !this.twice) && m.state !== "sending" && h("div.tools", null,
           offer === "again" && button("Send again", () => this.send(m), off || this.way),
-          offer === "back" && button("Back into the box", act(() => this.back(m)), this.way),
+          offer === "back" && button("Back into the box", act(() => { r.said = this.back(m).trim() || null; }), this.way),
           button(offer ? "Put aside" : "Close", act(() => this.aside(m)))));
     });
   }
 
   /// Nothing can be sent while it is `off`. `when` is asked at the moment of sending.
-  render({ label, hint, name = "Send", off = false, when = () => "now" }) {
+  render({ label, hint, name = "Send", off = false, when = () => "now", sees }) {
     const { r, way } = this;
+    this.sees = sees;
+    const pictures = way && !way.doubt ? way.pictures : r.pictures;
     const text = this.text();
     const size = bytes(text);
     const long = size > LONGEST && `This is ${count(size)} bytes. At most ${count(LONGEST)} go at once.`;
-    return h("div.write", { "data-key": `box ${this.key}` },
+    const none = pictures?.length > 0 && !text.trim() && "Say what Pi should do with it.";
+    return h("div.write", { "data-key": `box ${this.key}`, class: sees ? "sees" : null },
+      added(pictures, !way && ((p, e) => {
+        r.pictures = r.pictures.filter((o) => o !== p);
+        r.id = null;
+        keep(this.key);
+        this.draw();
+        // The button is gone: by the keyboard one goes on in the box.
+        if (!e.detail) this.el.focus();
+      })),
+      sees && h("label.add", { title: "Add pictures" }, h("span", { "aria-hidden": "true" }, "+"),
+        h("input", { type: "file", accept: "image/*", multiple: true, "aria-label": "Add pictures", disabled: Boolean(way),
+          onchange: (e) => { const all = [...e.target.files]; e.target.value = ""; this.add(all); } })),
       h("textarea", { "aria-label": label, placeholder: hint, rows: rows(text), value: text, readonly: Boolean(way), spellcheck: "false", "aria-keyshortcuts": "Control+Enter Meta+Enter",
         oninput: (e) => {
           const { r } = this;
@@ -275,8 +325,8 @@ export class Box {
           e.preventDefault();
           if (!off) this.press(when());
         } }),
-      h("button.main", { type: "button", "aria-disabled": off || way || long || !text.trim() ? "true" : null, onclick: () => { if (!off) this.press(when()); } }, name),
-      h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : null));
+      h("button.main", { type: "button", "aria-disabled": off || way || this.adding || long || !text.trim() ? "true" : null, onclick: () => { if (!off) this.press(when()); } }, name),
+      h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding the picture\u2026") : none ? note("quiet", none) : null));
   }
 
   /// Brings the field in the page up to date: a redraw leaves alone what was typed in it.
@@ -286,6 +336,13 @@ export class Box {
       this.composing = false;
       el.addEventListener("compositionstart", () => { this.composing = true; });
       el.addEventListener("compositionend", () => { this.composing = false; });
+      // Words that come with a picture of themselves, as from a table, stay words.
+      if (this.twice) el.addEventListener("paste", (e) => {
+        const { files } = e.clipboardData;
+        if (!files.length || e.clipboardData.getData("text/plain")) return;
+        e.preventDefault();
+        this.add(files);
+      });
     }
     this.el = el;
     if (el && !this.composing && el.value !== this.text()) el.value = this.text();

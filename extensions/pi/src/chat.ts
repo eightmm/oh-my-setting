@@ -3,7 +3,7 @@
 // and says what it does. The web may then ask one thing. It is described in
 // docs/web.md; tests/fixtures/pi-chat.json has a sample of each line.
 import { randomBytes } from "node:crypto";
-import { chmodSync, createReadStream, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, createReadStream, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -27,6 +27,9 @@ const WROTE = 4 * KIB;
 const ARGS = KIB;
 /** A message of the user, and how many of them are kept, told and may wait. */
 const TEXT = 16 * KIB;
+const PICTURES = 6;
+/** Of a picture that a page gives, by the name under which `oms web` keeps it. */
+const PICTURE = /^[0-9a-f]{32}\.(png|jpeg|webp)$/;
 const KEPT = 64;
 const TOLD = 32;
 const WAITING = 8;
@@ -72,6 +75,7 @@ interface Sent {
 	id: string;
 	session: string;
 	text: string;
+	pictures: string[];
 	state: "handed" | "delivered" | "begun" | "returned" | "lost" | "unknown";
 	why: string | null;
 	/** Pi put it into its queue. */
@@ -332,6 +336,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			asks,
 			turn: self.turn,
 			model: model ? cut(`${model.provider}/${model.id}`, KIB).text : null,
+			pictures: sees(model),
 			sent: mine().slice(-TOLD).map(({ id, state, why, queued, entry }) => ({ id, state, why, queued, entry })),
 		};
 		const all = JSON.stringify([now, sessionManager.getLeafId()]);
@@ -357,14 +362,30 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	const isId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
 	const isText = (text: unknown): text is string => typeof text === "string" && text !== "" && Buffer.byteLength(text) <= TEXT;
 
+	/** Also not if the user told Pi to keep pictures from every model: it then sends the words alone. */
+	const sees = (model: ExtensionContext["model"]): boolean => Boolean(model?.input.includes("image")) && !pi.getSettings().images?.blockImages;
+	/** Pi adds a note to the words of a picture that it made smaller. */
+	const is = (m: Sent, text: string): boolean => m.text === text || Boolean(m.pictures?.length && text.startsWith(`${m.text}\n\n[Image`));
+	const arePictures = (all: unknown): all is string[] => Array.isArray(all) && all.length <= PICTURES && all.every((name) => typeof name === "string" && PICTURE.test(name));
+
+	/** One picture of an entry: a line with its size, then its bytes. */
+	function picture(ctx: ExtensionContext, { entry, n }: Record<string, unknown>): Buffer | object {
+		const at = typeof entry === "string" ? ctx.sessionManager.getEntry(entry) : undefined;
+		const content = at?.type === "message" && "content" in at.message ? at.message.content : at?.type === "custom_message" ? at.content : undefined;
+		const found = blocks(content, "image")[n as number];
+		if (typeof found?.data !== "string") return error("failed", "there is no such picture");
+		const bytes = Buffer.from(found.data, "base64");
+		return Buffer.concat([Buffer.from(line({ v: 1, size: bytes.length })), bytes]);
+	}
+
 	/** Gives Pi a message of the user, once for each id. No `await` in here: what is looked at first still holds when Pi gets it. */
 	function send(ctx: ExtensionContext, ask: Record<string, unknown>, barred: string | undefined, file: boolean | undefined) {
-		const { id, text, when } = ask;
-		if (!isId(id) || !isText(text) || (when !== "now" && when !== "after")) return error("failed", "not a message");
+		const { id, text, when, pictures = [] } = ask;
+		if (!isId(id) || !isText(text) || (when !== "now" && when !== "after") || !arePictures(pictures)) return error("failed", "not a message");
 		const say = (state: Sent["state"] | "refused", why: string | null = null) => ({ v: 1, state, why });
 		look(ctx);
 		const known = self.sent.find((m) => m.id === id);
-		if (known) return known.text === text ? say(known.state, known.why) : say("refused", "other words were sent with this id");
+		if (known) return known.text === text && `${known.pictures ?? []}` === `${pictures}` ? say(known.state, known.why) : say("refused", "other words were sent with this id");
 		if (stored(ctx, id)) return say("delivered");
 		// Another process got it first. It may have written it after this one had read the file.
 		// If it did not, it may still have it, unless this one began later. A clock can stand
@@ -384,13 +405,21 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			: barred ? barred
 			: waiting.length >= WAITING ? `${WAITING} messages wait already`
 			: waiting.some((m) => m.text === text) ? "the same words wait already"
+			: pictures.length && !sees(ctx.model) ? `${cut(ctx.model.id, 100).text} sees no pictures`
 			: undefined;
 		if (refused) return say("refused", refused);
-		const m: Sent = { id, session, text, state: "handed", why: null, queued: false, entry: null, at: performance.now() };
+		let images: { type: "image"; data: string; mimeType: string }[];
+		try {
+			const from = join(stateRoot(), "web", "pictures");
+			images = pictures.map((name) => ({ type: "image", data: readFileSync(join(from, name), "base64"), mimeType: `image/${name.split(".")[1]}` }));
+		} catch {
+			return say("refused", "a picture could not be read; add it again");
+		}
+		const m: Sent = { id, session, text, pictures, state: "handed", why: null, queued: false, entry: null, at: performance.now() };
 		if (self.sent.length >= KEPT) self.sent.splice(Math.max(0, self.sent.findIndex((old) => old.state !== "handed")), 1);
 		self.sent.push(m);
 		try {
-			pi.sendUserMessage(text, { deliverAs: when === "after" ? "followUp" : "steer" });
+			pi.sendUserMessage(images.length ? [{ type: "text", text }, ...images] : text, { deliverAs: when === "after" ? "followUp" : "steer" });
 		} catch (e) {
 			self.sent.splice(self.sent.indexOf(m), 1);
 			return say("refused", (e as Error).message.slice(0, KIB));
@@ -416,7 +445,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 
 	/** Nothing when the asker has left: what nobody waits for is not carried out. */
 	async function answer(ask: Record<string, unknown> | null, gone: () => boolean): Promise<object | undefined> {
-		if (ask?.v !== 1 || !["talk", "send", "stop", "tell"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
+		if (ask?.v !== 1 || !["talk", "send", "stop", "tell", "picture"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
 		// It can start the core and read a large file, so the rest is looked at after it.
 		let barred: string | undefined;
 		let file: boolean | undefined = false;
@@ -432,6 +461,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		}
 		if (ask.op === "send") return send(here, ask, barred, file);
 		if (ask.op === "tell") return tell(ask);
+		if (ask.op === "picture") return picture(here, ask);
 		return ask.op === "stop" ? stop(here, ask) : talk(here, ask);
 	}
 
@@ -470,7 +500,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			}
 			if (gone || !said) return void socket.destroy();
 			socket.setTimeout(IDLE_MS);
-			socket.end(line(said));
+			socket.end(Buffer.isBuffer(said) ? said : line(said));
 		};
 		socket.on("data", (chunk) => {
 			if (asked) return;
@@ -575,7 +605,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		// An extension loaded later held the message until Pi had left the session. Nothing can stop
 		// that run any more, so it is not begun: Pi waits nowhere for a prompt that an extension gave
 		// it. For one that was typed it does, and would read no other.
-		const m = event.messageType === "user" ? mine().find((m) => m.passed !== undefined && m.seen === undefined && m.text === event.prompt) : undefined;
+		const m = event.messageType === "user" ? mine().find((m) => m.passed !== undefined && m.seen === undefined && is(m, event.prompt)) : undefined;
 		if (m && (await over()) && m.state === "lost") await new Promise(() => {});
 		if (!here) return;
 		self.turn++;
@@ -599,7 +629,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		self.rev++;
 		if (message.role !== "user") return undefined;
 		const text = words(message.content);
-		const same = mine().filter((m) => m.passed !== undefined && m.seen === undefined && m.state !== "lost" && m.text === text);
+		const same = mine().filter((m) => m.passed !== undefined && m.seen === undefined && m.state !== "lost" && is(m, text));
 		const m = same.find((m) => m.state === "handed") ?? same[0];
 		if (!m) {
 			if (others > 0) others--;

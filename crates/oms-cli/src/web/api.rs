@@ -4,7 +4,7 @@ use super::{
     Server, act, bench, files,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
-    pi, project,
+    pi, project, shown,
     snapshot::Snapshot,
     tail::Subject,
     talk,
@@ -24,16 +24,19 @@ use oms_core::{
     remote::{self, facts::Facts},
     rpc, scrub,
     store::{PAGE, plain_id},
+    types::Mode,
     usage,
 };
 use serde_json::{Value, json};
-use std::{borrow::Cow, collections::BTreeMap, sync::Arc, time::Duration};
+use std::{borrow::Cow, collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
 const V1: &str = "/api/v1/";
 /// The most that a login is.
 const LOGIN: usize = 1024;
 const BODY_WAIT: Duration = Duration::from_secs(5);
+/// For a picture from a phone that is out of doors.
+pub const PICTURE_WAIT: Duration = Duration::from_secs(60);
 /// How long a request waits for one of the few places to read, and then for its files.
 const PLACE_WAIT: Duration = Duration::from_secs(3);
 const READ_WAIT: Duration = Duration::from_secs(15);
@@ -52,7 +55,7 @@ pub const PATCH_READ: usize = 8 * 1024 * 1024;
 /// What is sent and not read.
 pub fn posts(path: &str) -> bool {
     let path = path.strip_prefix(V1);
-    path.is_some_and(|p| matches!(p, "login" | "logout") || act::verb(p).is_some())
+    path.is_some_and(|p| matches!(p, "login" | "logout" | "pictures") || act::verb(p).is_some())
 }
 
 pub async fn route(
@@ -91,6 +94,9 @@ pub async fn route(
         reply.headers_mut().insert("clear-site-data", kept);
         return Ok(reply);
     }
+    if path == "pictures" {
+        return shown::take(server, door, &known, request).await;
+    }
     if let Some((verb, id)) = act::verb(path) {
         return act::act(server, door, known, verb, id, request).await;
     }
@@ -104,6 +110,9 @@ pub async fn route(
             let shown = what == "picture";
             return files::send(server, id, &query, request.headers(), empty, shown).await;
         }
+        ["shown", id] => return shown::send(server, id, &query, request.headers(), empty).await,
+        ["pictures", id] => return shown::pending(server, id, empty).await,
+        ["sessions", id, "picture"] => return talk::picture(server, id, &query, empty).await,
         ["projects", id, "benchmarks.csv"] => return bench::csv(server, id, &query).await,
         _ => {}
     }
@@ -262,10 +271,19 @@ async fn read(
                 let run = server.manager.get(id)?;
                 let text = server.manager.store.result(id)?;
                 let report = scrub::head(&text, REPORT);
+                let own = now.as_ref().and_then(|n| n.registry.of(&run));
+                let dir = Path::new(&run.cwd);
+                let root = own.and_then(|own| own.root.as_deref());
+                // What it wrote elsewhere is not what stands under that name here.
+                let applied = run.applied_at.is_some() && !run.partially_applied;
+                let here = run.remote.is_none() && (run.mode != Mode::Write || applied);
+                let root = root.filter(|_| here);
+                let files = root.map(|root| server.shown.named(report, dir, root));
                 Ok(json!({
                     "run": rpc::view(&run),
                     "project_id": now.and_then(|n| n.of(&run)),
                     "report": report,
+                    "files": files.unwrap_or_default(),
                     "report_cut": text.len() - report.len(),
                 }))
             })
@@ -341,7 +359,13 @@ async fn read(
         ["inbox"] => {
             query.only(&[])?;
             let now = server.board.get().await?;
-            Ok(json!({"items": now.inbox, "total": now.inbox_total, "snapshot_at": now.at}))
+            let item = |w| {
+                let mut item = json!(w);
+                item["task"] = json!(item["run"].as_str().and_then(|id| now.tasks.get(id)));
+                item
+            };
+            let items: Vec<_> = now.inbox.iter().map(item).collect();
+            Ok(json!({"items": items, "total": now.inbox_total, "snapshot_at": now.at}))
         }
         _ => Err(Refusal::missing("there is nothing here")),
     }
@@ -476,6 +500,7 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
         "counts": counts,
         "inbox_total": now.inbox_total,
         "projects": rows,
+        "live": now.live,
         "snapshot_at": now.at,
     }))
 }
@@ -593,6 +618,8 @@ fn jobs(server: &Server, now: Option<&Snapshot>, on: Option<&str>) -> Value {
             "project_id": now.zip(run).and_then(|(n, run)| n.of(&run)),
             "phase": row.phase,
             "line": scrub::redact(&row.line),
+            "task": scrub::redact(&record.command),
+            "job": record.slurm.as_ref().map(|s| &s.job),
             "started_at": record.started_at,
             "seen_at": record.seen_at,
             "live": record.live(),
@@ -605,19 +632,37 @@ fn jobs(server: &Server, now: Option<&Snapshot>, on: Option<&str>) -> Value {
 
 /// What a request brings, which must say that it is JSON.
 pub async fn body(request: Request<Incoming>, most: usize) -> Result<Bytes, Refusal> {
+    sent(request, most, "application/json", BODY_WAIT).await
+}
+
+/// The same for what is of a type that begins so.
+pub async fn sent(
+    request: Request<Incoming>,
+    most: usize,
+    of: &str,
+    wait: Duration,
+) -> Result<Bytes, Refusal> {
     let kind = request.headers().get(header::CONTENT_TYPE);
     let kind = kind.and_then(|k| k.to_str().ok()?.split(';').next());
-    // A form of another page cannot send this one.
-    if !kind.is_some_and(|k| k.trim().eq_ignore_ascii_case("application/json")) {
+    let kind = kind.unwrap_or_default().trim().to_ascii_lowercase();
+    // A form of another page cannot send either.
+    if !kind.starts_with(of) {
         return Err(Refusal::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "not_json",
-            "send application/json",
+            if of.ends_with('/') {
+                "no_picture"
+            } else {
+                "not_json"
+            },
+            format!(
+                "send {of}{}",
+                if of.ends_with('/') { "\u{2026}" } else { "" }
+            ),
         ));
     }
     let body = Limited::new(request.into_body(), most).collect();
-    let body = timeout(BODY_WAIT, body).await.map_err(|_| {
-        let late = "the request did not come in 5 s";
+    let body = timeout(wait, body).await.map_err(|_| {
+        let late = format!("the request did not come in {} s", wait.as_secs());
         Refusal::new(StatusCode::REQUEST_TIMEOUT, "timeout", late)
     })?;
     let body = body.map_err(|e| match e.is::<LengthLimitError>() {
@@ -642,8 +687,13 @@ async fn login(server: &Server, door: Door, request: Request<Incoming>) -> Resul
     let mut reply = told(StatusCode::OK, json!({}));
     cookie(&mut reply, &token, door, SESSION_SECS);
     // While OMS was off anybody here could have the port, and leave a page or a worker in the
-    // browser that would read along from now on.
-    let kept = HeaderValue::from_static("\"cache\", \"storage\"");
+    // browser that would read along from now on. Nobody else has the name in the tailnet, and
+    // Chromium holds the reply, cookie included, until the cache of all sites is looked
+    // through: on a phone that can take longer than anybody waits.
+    let kept = HeaderValue::from_static(match door {
+        Door::Local => "\"cache\", \"storage\"",
+        Door::Tailnet => "\"storage\"",
+    });
     reply.headers_mut().insert("clear-site-data", kept);
     Ok(reply)
 }

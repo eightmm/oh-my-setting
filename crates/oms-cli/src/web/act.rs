@@ -197,7 +197,8 @@ impl Verb {
             }
             Self::Send => {
                 let form = "{\"id\": 32 hex digits, \"text\": TEXT, \"when\": \"now\" or \"after\", \
-                            \"first\": {\"boot\": BOOT, \"age\": SECONDS}, or none}";
+                            \"first\": {\"boot\": BOOT, \"age\": SECONDS}, or none, \
+                            \"pictures\": 1 to 6 names, or none}";
                 let what: talk::Message = parse(body, form)?;
                 what.read()?.map(Act::Send).ok_or_else(|| expected(form))
             }
@@ -300,6 +301,17 @@ pub async fn act(
         .await
         .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "unknown", e.to_string()))?;
     done.map(|(status, body)| told(status, body))
+}
+
+/// The place of an action that is told here only of what it takes.
+pub fn begin(
+    server: &Server,
+    door: Door,
+    known: &Known,
+    headers: &HeaderMap,
+) -> Result<OwnedSemaphorePermit, Refusal> {
+    allowed(server, door, known, headers)?;
+    server.acts.begin()
 }
 
 /// Whether this request may act. That it comes from no other page is known only if it says

@@ -1,0 +1,368 @@
+//! Pictures and PDFs for a page: those of a project that a text names, and those that a
+//! conversation holds or is to get. A page says no path. It asks by the name that a file was given
+//! here when the text was shown, and a file outside the project is given none.
+use super::{
+    Server, act,
+    api::{self, Query, reading},
+    files, hex,
+    http::{self, Out, Refusal, Reply, told},
+    keep,
+    login::{Door, Known},
+    picture::{self, Kind},
+    random,
+};
+use hyper::{
+    HeaderMap, Request, Response, StatusCode,
+    body::Incoming,
+    header::{self, HeaderValue},
+};
+use oms_core::{types::Failure, workspace};
+use rustix::fs::{self as at, Mode, OFlags};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    fs::{self, File, Metadata},
+    io::Cursor,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, SystemTime},
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    time::timeout,
+};
+
+/// Files of one text that are looked for, and given.
+const LOOKED: usize = 100;
+const GIVEN: usize = 12;
+/// Files that have a name here at once; the oldest lose theirs.
+const NAMES: usize = 4096;
+/// Pictures and PDFs that are read at once, and how long one waits for its turn.
+const PLACES: usize = 4;
+const TURN: Duration = Duration::from_secs(15);
+const KINDS: [&str; 5] = [".pdf", ".png", ".jpg", ".jpeg", ".webp"];
+/// Bytes of a picture for a conversation: Pi makes a larger one smaller, and changes the words
+/// that it came with. And how many are kept for how long: one that was not
+/// delivered may be sent again.
+pub const PICTURE: usize = 3 * 1024 * 1024;
+const PICTURES: usize = 200;
+const DAYS: Duration = Duration::from_secs(7 * 24 * 3600);
+
+pub struct Shown {
+    names: Mutex<Names>,
+    /// For those that are read at once. A page asks for all of its pictures together, and each
+    /// waits for its turn.
+    places: Arc<Semaphore>,
+    /// Pictures for conversations.
+    dir: PathBuf,
+}
+
+#[derive(Default)]
+struct Names {
+    by: HashMap<String, Place>,
+    of: HashMap<Place, String>,
+    old: VecDeque<String>,
+}
+
+/// A project, and a file by its place in it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Place {
+    root: PathBuf,
+    path: PathBuf,
+}
+
+/// What in a text may be the name of such a file, once each. With a quote or a bracket around it
+/// a name can have spaces.
+fn names(text: &str) -> Vec<&str> {
+    let small = text.to_ascii_lowercase();
+    let mut all = Vec::new();
+    for (at, _) in small.match_indices('.') {
+        let Some(kind) = KINDS.iter().find(|k| small[at..].starts_with(**k)) else {
+            continue;
+        };
+        let end = at + kind.len();
+        let mut next = text[end..].chars();
+        let after = next.next();
+        let more = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '/');
+        if after.is_some_and(more) || (after == Some('.') && next.next().is_some_and(more)) {
+            continue;
+        }
+        let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..end];
+        let open = match after {
+            Some(')') => Some('('),
+            Some(c @ ('`' | '"' | '\'')) => Some(c),
+            _ => None,
+        };
+        let quoted = open.and_then(|c| line.rfind(c).map(|n| &line[n + 1..]));
+        let ends = |c: char| c.is_whitespace() || "`\"'()[]<>|=,;:*".contains(c);
+        let word = line.rfind(ends).map_or(line, |n| {
+            &line[n + line[n..].chars().next().map_or(1, char::len_utf8)..]
+        });
+        for name in quoted.into_iter().chain([word]) {
+            if name.len() > kind.len() && !all.contains(&name) {
+                all.push(name);
+            }
+        }
+        if all.len() >= LOOKED {
+            break;
+        }
+    }
+    all
+}
+
+/// Where a file of the project is below its root, wherever links lead, if it may hold no secret.
+fn inside(root: &Path, path: &Path) -> Option<PathBuf> {
+    let path = path.canonicalize().ok()?;
+    let path = path.strip_prefix(root).ok()?;
+    (!workspace::is_private(path.to_str()?)).then(|| path.into())
+}
+
+/// Opens it there. By then something else may stand at that place: no link is followed, and
+/// nothing but a regular file is opened.
+fn open(place: &Place) -> Option<(File, Metadata)> {
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let mut fd = at::open(&place.root, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    for part in &place.path {
+        fd = at::openat(&fd, part, flags, Mode::empty()).ok()?;
+    }
+    let file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    meta.is_file().then_some((file, meta))
+}
+
+fn kind(file: &mut File) -> std::io::Result<Option<Kind>> {
+    let size = file.metadata()?.len();
+    picture::kind(file, size)
+}
+
+impl Shown {
+    pub fn new(dir: &Path) -> Self {
+        let shown = Self {
+            names: Mutex::default(),
+            places: Arc::new(Semaphore::new(PLACES)),
+            dir: dir.join("pictures"),
+        };
+        shown.clear();
+        shown
+    }
+
+    pub async fn turn(&self) -> Result<OwnedSemaphorePermit, Refusal> {
+        let place = timeout(TURN, self.places.clone().acquire_owned()).await;
+        place.map_or_else(
+            |_| Err(Refusal::busy("too many pictures are read already")),
+            |p| p.map_err(http::no_place),
+        )
+    }
+
+    fn name(&self, place: Place) -> Option<String> {
+        let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(name) = names.of.get(&place) {
+            return Some(name.clone());
+        }
+        let name = hex(&random::<16>().ok()?);
+        if names.old.len() >= NAMES
+            && let Some(old) = names.old.pop_front()
+            && let Some(place) = names.by.remove(&old)
+        {
+            names.of.remove(&place);
+        }
+        names.old.push_back(name.clone());
+        names.of.insert(place.clone(), name.clone());
+        names.by.insert(name.clone(), place);
+        Some(name)
+    }
+
+    /// The pictures and PDFs of the project at `root` that a text from `dir` names. It reads the
+    /// beginning of each, so not on the loop.
+    pub fn named(&self, text: &str, dir: &Path, root: &Path) -> Vec<Value> {
+        let Ok(root) = root.canonicalize() else {
+            return Vec::new();
+        };
+        let mut all: Vec<(Place, Value)> = Vec::new();
+        for name in names(text) {
+            let found = [dir, &root].iter().find_map(|d| {
+                let path = inside(&root, &d.join(name))?;
+                let root = root.clone();
+                let place = Place { root, path };
+                open(&place).map(|opened| (place, opened))
+            });
+            let Some((place, (mut file, meta))) = found else {
+                continue;
+            };
+            if all.iter().any(|(had, _)| *had == place) {
+                continue;
+            }
+            let Ok(Some(kind)) = kind(&mut file) else {
+                continue;
+            };
+            let Some(id) = self.name(place.clone()) else {
+                break;
+            };
+            let name = place.path.file_name().unwrap_or_default();
+            let mut said = json!({
+                "id": id,
+                "name": name.to_string_lossy(),
+                "size": meta.len(),
+                "kind": kind.word(),
+                // A browser keeps the picture of an address, and this may be made anew.
+                "at": meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000,
+            });
+            if let Kind::Picture { width, height, .. } = kind {
+                (said["width"], said["height"]) = (width.into(), height.into());
+            }
+            all.push((place, said));
+            if all.len() == GIVEN {
+                break;
+            }
+        }
+        all.into_iter().map(|(_, said)| said).collect()
+    }
+
+    /// Keeps a picture for a conversation, and gives its name there.
+    fn keep(&self, bytes: &[u8]) -> Result<Value, Refusal> {
+        let kind = picture::kind(&mut Cursor::new(bytes), bytes.len() as u64);
+        let Some(Kind::Picture {
+            mime,
+            width,
+            height,
+        }) = kind.map_err(Failure::from)?
+        else {
+            let why = "this is no PNG, JPEG or WebP picture that can be shown";
+            return Err(Refusal::bad(why));
+        };
+        let mut dir = fs::DirBuilder::new();
+        let made = dir.recursive(true).mode(0o700).create(&self.dir);
+        made.map_err(Failure::from)?;
+        self.clear();
+        let id = hex(&random::<16>().map_err(Refusal::from)?);
+        let id = format!("{id}.{}", mime.trim_start_matches("image/"));
+        keep(&self.dir.join(&id), bytes).map_err(Refusal::from)?;
+        Ok(json!({"id": id, "width": width, "height": height}))
+    }
+
+    fn read(&self, id: &str) -> Option<Vec<u8>> {
+        plain(id).then(|| fs::read(self.dir.join(id)).ok())?
+    }
+
+    /// Whether this picture for a conversation is still here.
+    pub fn holds(&self, id: &str) -> bool {
+        self.dir.join(id).is_file()
+    }
+
+    /// Lets go of those that nobody sends any more.
+    fn clear(&self) {
+        let all = fs::read_dir(&self.dir).into_iter().flatten().flatten();
+        let made = |e: &fs::DirEntry| e.metadata().and_then(|m| m.modified()).ok();
+        let mut all: Vec<_> = all.filter_map(|e| Some((made(&e)?, e.path()))).collect();
+        all.sort();
+        let over = all.len().saturating_sub(PICTURES - 1);
+        let now = SystemTime::now();
+        let old = |at: SystemTime| now.duration_since(at).is_ok_and(|d| d > DAYS);
+        for (n, (at, path)) in all.into_iter().enumerate() {
+            if n < over || old(at) {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Whether it can be the name of a picture for a conversation.
+pub fn plain(id: &str) -> bool {
+    let known = |kind: &str| matches!(kind, "png" | "jpeg" | "webp");
+    id.split_once('.').is_some_and(|(name, kind)| {
+        let digit = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+        name.len() == 32 && name.bytes().all(digit) && known(kind)
+    })
+}
+
+/// The bytes of a file that was given a name here.
+pub async fn send(
+    server: &Arc<Server>,
+    id: &str,
+    query: &Query<'_>,
+    headers: &HeaderMap,
+    empty: bool,
+) -> Result<Reply, Refusal> {
+    query.only(&["at"])?;
+    let place = {
+        let names = server.shown.names.lock().unwrap_or_else(|e| e.into_inner());
+        names.by.get(id).cloned()
+    };
+    let gone = || Refusal::missing("this file is not known here any more; load the page again");
+    let place = place.ok_or_else(gone)?;
+    let turn = server.shown.turn().await?;
+    let body = reading(server, move |_| {
+        let (mut file, meta) = open(&place).ok_or_else(gone)?;
+        let kind = kind(&mut file).map_err(Failure::from)?;
+        let mime = kind.ok_or_else(gone)?.mime();
+        let was = (meta.len(), meta.mtime(), meta.mtime_nsec());
+        Ok(files::Body {
+            size: meta.len(),
+            file,
+            tag: None,
+            mime,
+            name: place.path.to_string_lossy().into(),
+            holds: Box::new(move |m| (m.len(), m.mtime(), m.mtime_nsec()) == was),
+        })
+    });
+    files::reply(turn, body.await?, headers, empty)
+}
+
+/// A picture for a conversation, as the page that sent it shows it.
+pub async fn pending(server: &Arc<Server>, id: &str, empty: bool) -> Result<Reply, Refusal> {
+    let id = id.to_string();
+    let bytes = reading(server, move |server| Ok(server.shown.read(&id))).await?;
+    whole(bytes, empty).ok_or_else(|| Refusal::missing("this picture is no longer here"))
+}
+
+/// The bytes of a picture as an answer, if they are one.
+pub fn whole(bytes: Option<Vec<u8>>, empty: bool) -> Option<Reply> {
+    let bytes = bytes?;
+    let kind = picture::kind(&mut Cursor::new(&bytes), bytes.len() as u64);
+    let kind = kind
+        .ok()
+        .flatten()
+        .filter(|k| matches!(k, Kind::Picture { .. }))?;
+    let bytes = if empty { Vec::new() } else { bytes };
+    let mut reply = Response::new(Out::Text(bytes.into()));
+    let mime = HeaderValue::from_static(kind.mime());
+    reply.headers_mut().insert(header::CONTENT_TYPE, mime);
+    Some(reply)
+}
+
+/// Takes a picture that a page is to give to a conversation.
+pub async fn take(
+    server: &Arc<Server>,
+    door: Door,
+    known: &Known,
+    request: Request<Incoming>,
+) -> Result<Reply, Refusal> {
+    let _place = act::begin(server, door, known, request.headers())?;
+    let bytes = api::sent(request, PICTURE, "image/", api::PICTURE_WAIT).await?;
+    let kept = reading(server, move |server| server.shown.keep(&bytes)).await?;
+    Ok(told(StatusCode::OK, kept))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names;
+
+    #[test]
+    fn names_are_found_in_words_quotes_and_links() {
+        let text = "Saved `my plots/a b.png`, see [it](out/c.PDF) and path: d.jpg.\n\
+                    not e.png.bak, f.pngx, https://x/y or .png; \"g.webp\" \u{b05d}h.jpeg\u{b97c}";
+        assert_eq!(
+            names(text),
+            [
+                "my plots/a b.png",
+                "b.png",
+                "out/c.PDF",
+                "d.jpg",
+                "g.webp",
+                "\u{b05d}h.jpeg"
+            ]
+        );
+    }
+}

@@ -38,6 +38,27 @@ function put(node, children) {
   }
 }
 
+const ICONS = {
+  home: "M4 11l8-7 8 7v9h-5v-6H9v6H4z",
+  inbox: "M4 13l3-8h10l3 8v6H4zM4 13h5l1 3h4l1-3h5",
+  projects: "M3 6h6l2 2h10v11H3z",
+  machines: "M4 4h16v7H4zM4 13h16v7H4zM7.5 7.5h.01M7.5 16.5h.01",
+  jobs: "M4 6h16M4 12h9M4 18h7M16 11l5 3.5-5 3.5z",
+  usage: "M5 20V11M12 20V4M19 20v-6",
+  more: "M5 12h.01M12 12h.01M19 12h.01",
+};
+/// A drawing of our own beside a word that says the same.
+export function icon(name) {
+  const make = (tag, attrs) => {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    return node;
+  };
+  const svg = make("svg", { class: "icon", viewBox: "0 0 24 24", "aria-hidden": "true" });
+  svg.append(make("path", { d: ICONS[name] }));
+  return svg;
+}
+
 const key = (node) => node.dataset?.key;
 const alike = (a, b) => a.nodeName === b.nodeName && key(a) === key(b);
 

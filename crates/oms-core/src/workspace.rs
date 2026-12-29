@@ -431,7 +431,7 @@ pub(crate) fn private(name: &str) -> bool {
 }
 
 /// Names that hold secrets more often than code or logs.
-pub(crate) fn is_private(name: &str) -> bool {
+pub fn is_private(name: &str) -> bool {
     let lower = name.to_lowercase();
     let mut dirs = lower.split('/').rev().skip(1);
     if dirs.any(|dir| [".ssh", ".gnupg", ".kube"].contains(&dir))

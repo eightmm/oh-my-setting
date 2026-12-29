@@ -197,7 +197,7 @@ function overSocket(pi, dir) {
   chmodSync(dir, 0o700);
   const at = join(dir, `${pi.row.pid}.sock`);
   const { id, name, pid, boot, directory, terminal, model } = pi.row;
-  const greeting = () => ({ v: 1, pid, boot, session: id, name, cwd: directory, pane: terminal && null, rev: pi.rev, state: pi.row.state, why: pi.row.why, asks: pi.row.asks, turn: pi.row.turn, model, sent: pi.sent.slice(-32).map(({ text, ...s }) => s) });
+  const greeting = () => ({ v: 1, pid, boot, session: id, name, cwd: directory, pane: terminal && null, rev: pi.rev, state: pi.row.state, why: pi.row.why, asks: pi.row.asks, turn: pi.row.turn, model, pictures: pi.row.pictures, sent: pi.sent.slice(-32).map(({ text, ...s }) => s) });
   const server = net.createServer((socket) => {
     socket.on("error", () => {});
     if (pi.silent) return;
@@ -207,6 +207,7 @@ function overSocket(pi, dir) {
       read += more;
       if (!read.includes("\n")) return;
       const ask = JSON.parse(read.split("\n", 1)[0]);
+      if (ask.op === "picture") { socket.write(`${JSON.stringify({ v: 1, size: pi.picture.length })}\n`); return socket.end(pi.picture); }
       const said = ask.op === "talk" ? { ...greeting(), ...pi.talk(ask), sent: greeting().sent } : ask.op === "send" ? pi.send(ask) : ask.op === "stop" ? pi.stop(ask) : pi.tell(ask);
       if (said) socket.end(`${JSON.stringify({ v: 1, ...said })}\n`);
       else socket.destroy();
@@ -389,7 +390,7 @@ const PARTS = {
     pis.push(pi, other, mute);
     pis.others = [{ terminal: "old", project_id: null }];
     pis.forEach(f.join);
-    await t.until("the sessions", async () => (await t.page.locator(".row.session").count()) === 2);
+    await t.until("the sessions", async () => (await t.page.locator("a.session").count()) === 2);
     const views = { overview: "#/", inbox: "#/inbox", projects: "#/projects", machines: "#/machines", jobs: "#/jobs", usage: "#/usage",
       project: `#/project/${project}`, "project-long": `#/project/${all.find((p) => p.id !== project).id}`, report: `#/run/${ids.asked}/report`, activity: `#/run/${ids.asked}/activity`, output: `#/run/${ids.asked}/output`,
       changes: `#/run/${ids.patch}/changes`, "check-failed": `#/run/${ids.unchecked}`, failed: `#/run/${ids.failed}`, live: `#/run/${ids.live}`, "long-task": `#/run/${ids.long}`, nowhere: "#/nowhere" };
@@ -405,14 +406,14 @@ const PARTS = {
       await t.go(`#/project/${project}`);
       const word = run.verified?.passed === false && run.status === "succeeded" ? "check failed" : WORDS[run.status];
       const row = await t.text(`a.run[data-key="${run.id}"]`);
-      ok(`the row of ${run.id} says ${word}`, row.startsWith(word), row);
+      ok(`the row of ${run.id} says ${word}`, row.includes(word), row);
       await t.go(`#/run/${run.id}`);
       const top = await t.text(".one > header .title");
       ok(`its page says ${word}`, top.includes(word) && (word !== "check failed" || !top.includes("succeeded")), top);
     }
     await t.go("#/");
-    const rows = await t.page.locator(".row.session").allInnerTexts();
-    ok("the sessions with their states", rows.length === 2 && rows.some((r) => /^idle\s+fix the greeting\s+shop/.test(r)) && rows.some((r) => /^working\s+no name/.test(r)), rows);
+    const rows = await t.page.locator("a.session").allInnerTexts();
+    ok("the sessions with their states", rows.length === 2 && rows.some((r) => /^fix the greeting\s[^]*idle/.test(r)) && rows.some((r) => /working/.test(r)), rows);
     ok("those that cannot be shown", /PID 4343\) does not answer/.test(await t.main()), await t.main());
     // The server learns of these from tmux, which it does not have here.
     if (!opt.socket) ok("and those without the extension", /old is not reachable from here/.test(await t.main()), await t.main());
@@ -443,7 +444,7 @@ const PARTS = {
       await t.look(`empty-${name}`);
     }
     await t.go("#/");
-    ok("an empty OMS says so", /OMS knows no project yet/.test(await t.main()) && /No Pi session can be shown/.test(await t.main()), await t.main());
+    ok("an empty OMS says so", /OMS knows no project yet/.test(await t.main()) && /No Pi session is open/.test(await t.main()), await t.main());
     return [home, f];
   },
 
@@ -455,13 +456,14 @@ const PARTS = {
     const { page } = t;
     ok("what comes from Pi is text", await page.evaluate(() => !document.querySelector(".talk b b, .talk script, .talk .words b") && [...document.querySelectorAll(".entries a")].every((a) => /^https?:/.test(a.getAttribute("href")) && a.rel.includes("noopener") && a.textContent === a.getAttribute("href"))), await t.main());
     ok("an address can be opened", (await page.locator('.entries a[href="https://example.invalid/a?b=1"]').count()) === 1);
-    const states = (await page.locator(".call summary").allInnerTexts()).join();
-    ok("a call that failed says so", /failed\s*bash/.test(states), states);
+    const states = (await page.locator(".steps button").allInnerTexts()).join();
+    ok("steps are one line, which says that one failed", /Ran \d+ commands[^]*failed/.test(states) && (await page.locator(".call:visible").count()) < 3, states);
 
     for (let i = 0; i < 40; i++) pi.say("assistant", `Line ${i} of a long talk.\n\nWith two parts.`);
     await t.says("Line 39 of");
     ok("the end is followed", (await t.gap()) < 5, await t.gap());
     // Somebody reads above, with something opened.
+    await page.locator(".steps button").first().click();
     await page.locator(".call summary").first().click();
     await page.mouse.move(600, 400);
     await t.leaves("it can be left");
@@ -519,6 +521,7 @@ const PARTS = {
     await page.reload();
     await t.until("and a reload after it", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
     t.quiet = true;
+    await page.click(".menu > summary");
     await page.click("text=Log out");
     await t.until("logged out", async () => (await t.text()).includes("Login code"));
     ok("a logout leaves no text", await page.evaluate(() => sessionStorage.length === 0));
@@ -535,7 +538,7 @@ const PARTS = {
     for (let i = 0; i < 760; i++) pi.say(i % 3 ? "assistant" : "user", `Entry ${i}: ${"some words of it ".repeat(i % 7)}`, i % 3 === 1 ? { calls: [{ id: `t${i}`, name: "bash", args: "command: ls" }] } : {});
     await t.says("Entry 759");
     const top = (k) => page.evaluate((k) => document.querySelector(`.entries [data-key="${k}"]`).getBoundingClientRect().top, k);
-    const held = () => page.locator(".entries > li").count();
+    const held = () => page.locator('.entries > li[data-key]:not([data-key*=" "])').count();
     for (let i = 0; (await held()) < 500 && i < 12; i++) {
       await page.evaluate(() => scrollTo(0, 0));
       await sleep(80);
@@ -793,6 +796,96 @@ const PARTS = {
   },
 
   /// Syllables that are composed, the keyboard alone, and a finger.
+  /// Pictures and PDFs: what a text names, what a conversation holds, and what the user adds.
+  async pictures(browser) {
+    opt.socket = true; // the server looks for the files, which no stand-in for it does
+    const { home, f, t, pi, one } = await talking(browser);
+    const { page } = t;
+    const chart = await page.screenshot({ clip: { x: 0, y: 0, width: 600, height: 400 } });
+    writeFileSync(join(one, "chart one.png"), chart);
+    writeFileSync(join(one, "paper.pdf"), opt.browser === "chromium" ? await page.pdf() : "%PDF-1.4\n%%EOF\n");
+    pi.picture = chart;
+    pi.say("assistant", "I made `chart one.png` and [the paper](paper.pdf).");
+    pi.say("user", "Like this one?", { images: 1 });
+    await t.says("Like this one?");
+    const seen = () => page.evaluate(async () => { const all = [...document.querySelectorAll(".pictures img")]; for (const i of all) i.scrollIntoView(); await Promise.all(all.map((i) => i.decode().catch(() => {}))); return all.map((i) => i.naturalWidth); });
+    ok("a picture that a text names is seen, and one that the conversation holds", (await seen()).join() === "600,600", await seen());
+    const opened = async (what) => {
+      const [tab] = await Promise.all([t.context.waitForEvent("page"), page.click(what)]);
+      const href = await page.locator(what).evaluate((e) => (e.closest("a") ?? e).href);
+      await tab.close();
+      const got = await page.evaluate(async (u) => { const r = await fetch(u); return [r.status, r.headers.get("content-type"), r.headers.get("content-disposition").split(";")[0]]; }, href);
+      return got.join();
+    };
+    ok("a click opens the picture", (await opened('.pictures a[href*="/shown/"]')) === "200,image/png,inline");
+    ok("and the PDF", (await opened('.named a:has-text("paper.pdf")')) === "200,application/pdf,inline");
+    // The same file made anew is another picture.
+    writeFileSync(join(one, "chart one.png"), await page.screenshot({ clip: { x: 0, y: 0, width: 200, height: 100 } }));
+    pi.say("assistant", "Again: `chart one.png`.");
+    await t.says("Again:");
+    ok("a picture that was made anew is seen as it is now", (await seen()).join() === "600,600,200", await seen());
+    // A picture as the clipboard of a browser has it.
+    const paste = (width, height, words) => page.evaluate(async ([w, h, words]) => {
+      const c = Object.assign(document.createElement("canvas"), { width: w, height: h });
+      const pen = c.getContext("2d");
+      pen.fillStyle = "#08637a"; pen.fillRect(0, 0, w, h); pen.fillStyle = "#fff"; pen.fillRect(w / 4, h / 4, w / 2, h / 2);
+      const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+      const data = new DataTransfer();
+      data.items.add(new File([blob], "image.png", { type: "image/png" }));
+      if (words) data.setData("text/plain", words);
+      const box = document.querySelector(".write textarea");
+      box.focus();
+      return box.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    }, [width, height, words]);
+    const added = page.locator(".write .added img");
+    await paste(3000, 1500);
+    await t.until("a picture that is pasted is added", async () => (await added.count()) === 1);
+    await added.first().evaluate((i) => i.decode());
+    ok("and made as small as a model looks at", (await added.first().evaluate((i) => `${i.naturalWidth} ${i.naturalHeight}`)) === "2000 1000");
+    ok("words that come with a picture of them stay words", await paste(10, 10, "a table"));
+    // A photo that says where it was taken.
+    const photo = Buffer.from(await page.evaluate(() => new Promise((r) => { const c = Object.assign(document.createElement("canvas"), { width: 80, height: 60 }); c.getContext("2d").fillRect(0, 0, 9, 9); c.toBlob(async (b) => r([...new Uint8Array(await b.arrayBuffer())]), "image/jpeg"); })));
+    const place = Buffer.from("Exif\0\0MM\0*\0\0\0\x08\0\0GPS here");
+    const marked = Buffer.concat([photo.subarray(0, 2), Buffer.from([0xff, 0xe1, 0, place.length + 2]), place, photo.subarray(2)]);
+    await page.setInputFiles(".write input[type=file]", { name: "photo.jpg", mimeType: "image/jpeg", buffer: marked });
+    await t.until("and one that is chosen", async () => (await added.count()) === 2);
+    await page.reload();
+    await t.until("they survive a reload", async () => (await added.count()) === 2);
+    ok("nothing is sent without words", (await page.locator('.write button:text-is("Send")').getAttribute("aria-disabled")) === "true");
+    await t.look("pictures");
+    await page.focus('.write button[aria-label="Take picture 1 away"]');
+    await page.keyboard.press("Enter");
+    ok("by the keyboard one goes on in the box", await page.evaluate(() => document.activeElement.tagName) === "TEXTAREA");
+    await t.until("one can be taken away", async () => (await added.count()) === 1);
+    await page.fill(".write textarea", "What is on it?");
+    await page.click('.write button:text-is("Send")');
+    await t.says("Pi has it.");
+    const [sent] = pi.got;
+    ok("it goes with the words, once", pi.got.length === 1 && sent.text === "What is on it?" && sent.pictures?.length === 1, JSON.stringify(pi.got));
+    const kept = readFileSync(join(home.state, "web/pictures", sent.pictures[0]));
+    ok("without the place where it was taken", kept[0] === 0xff && !kept.includes("GPS") && !kept.includes("Exif"));
+    ok("the box is empty again", (await added.count()) === 0);
+    // One that is on its way holds up what is written meanwhile, also from another page.
+    await page.route("**/api/v1/pictures", async (r) => { await sleep(1500); await r.continue(); });
+    await paste(20, 20);
+    await t.go("#/inbox");
+    await t.go("#/session/s-open");
+    await page.fill(".write textarea", "With it");
+    ok("nothing goes without its picture", (await page.locator('.write button:text-is("Send")').getAttribute("aria-disabled")) === "true" && /Adding the picture/.test(await t.main()), await t.main());
+    await t.until("then it is there", async () => (await added.count()) === 1);
+    await page.unroute("**/api/v1/pictures");
+    for (let n = 2; n <= 6; n++) { await paste(20, 20); await t.until(`${n} pictures`, async () => (await added.count()) === n); }
+    pi.now("lost", "Pi went on");
+    await t.says("Not delivered");
+    await page.click('button:text-is("Back into the box")');
+    await t.says("1 of the pictures found no room");
+    pi.put({ pictures: false });
+    await t.until("no picture for a model that sees none", async () => (await page.locator(".write input[type=file]").count()) === 0);
+    await paste(20, 20);
+    await t.says("sees no pictures");
+    return [home, f];
+  },
+
   async typing(browser) {
     const { home, f, t, pi } = await talking(browser);
     const { page } = t;
@@ -831,7 +924,7 @@ const PARTS = {
     // The keyboard alone.
     const had = pi.got.length;
     await t.go("#/");
-    await page.waitForSelector(".row.session");
+    await page.waitForSelector("a.session");
     await page.evaluate(() => document.activeElement.blur());
     const on = () => page.evaluate(() => document.activeElement.getAttribute("href") ?? document.activeElement.tagName);
     for (let i = 0; i < 20 && (await on()) !== "#/session/s-open"; i++) await page.keyboard.press("j");
@@ -880,7 +973,7 @@ const PARTS = {
     // Only the way to it is gone for a moment, with something else in focus.
     const lost = async () => (await t.main()).includes("No connection for");
     await t.go("#/");
-    await page.waitForSelector(".row.session");
+    await page.waitForSelector("a.session");
     const row = await page.locator(".row.session").first().elementHandle();
     await row.focus();
     f.cut(true);

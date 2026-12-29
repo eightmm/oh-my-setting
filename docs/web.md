@@ -43,6 +43,9 @@ through which you logged in. If you did open it, log in with a new code and then
 
 A logout also removes from the browser what you wrote and did not send.
 
+A login at `127.0.0.1` also empties the cache of the browser, of every site. A full one can hold the
+login for a while. A login through Tailscale does not: nobody else can serve there.
+
 ## Letting it act
 
 `oms web --control` starts a server that can act, and the code it prints is for a login that
@@ -90,6 +93,13 @@ A patch goes only where OMS knows the repository that it was made in: not into a
 same path, also after you moved the original. A project that is new to OMS takes a few
 seconds until then, and a new name or place a minute or two.
 
+A message can bring up to 6 pictures: paste them into the box, or choose or take them with "+". The
+browser draws each anew, at most 2,000 pixels a side, so the place where a phone took it does not go
+along. Pi gives them to the model of the conversation; if that sees no pictures, or the Pi is older
+than this, the message is refused and not sent without them. They are kept in `web/pictures/` for a
+week, the last 200, as one that did not arrive may be sent again; older ones go when `oms web`
+starts or the next one comes.
+
 The page asks before each of these but a message and the end of a turn, once, and sends it once. The buttons are on the page of the
 run, or of the machine, those for a patch above the patch itself. Before the question for a patch
 it looks at what would change, and says what speaks against it, such as a check that failed. If no answer comes it
@@ -105,7 +115,7 @@ It starts and retries no agent: ask for that in a conversation. An action goes o
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
 15 seconds for one, but not for another machine.
 
-Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
+Every action but the adding of a picture leaves two lines in `web/actions.jsonl` of the state directory, one before and one
 after: when, which login (by a name that opens nothing), what, for which run, machine, project or
 conversation, and what came of it, `unknown` where it may have been done. Of a message it has the id and the length,
 never the text. A look at what a patch would do is not among them, though it counts for the limits. Where
@@ -144,13 +154,18 @@ opens the login page to the internet.
 
 ## Conversations
 
-The overview lists the sessions of Pi that are open on this computer: what each does, its model,
-its project and its terminal. One can be opened and read: what was said, which tools ran and the
+The overview shows each project that has a session of Pi open on this computer, a run at work or a
+decision for you, with the last thing that was said in it; the others stand below it by name. A
+conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
 newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
 shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
 
-OMS asks the Pi processes themselves and keeps nothing of what they say. A conversation that is
+Commands, reads and other steps between two things that were said stand on one line, "Ran 3
+commands, read 2 files", which opens to all of them and says if one failed.
+
+OMS asks the Pi processes themselves. Of what they say it keeps only the first 300 bytes of the last
+thing said, in memory, for the overview. A conversation that is
 open in no Pi now can therefore not be read here: open it in a terminal first. A Pi that does not
 answer within 0.3 seconds, such as one that was stopped, is named by its process number. Sessions
 of `oms` that no Pi answers for are listed apart: type `/reload` there if the extension is from
@@ -226,7 +241,15 @@ and a download breaks off if it changes meanwhile.
 
 A PNG, JPEG or WebP of up to 8 MiB and 40 million pixels is shown as a picture, whatever its name:
 OMS goes by its first bytes. It is the file as it is, so what can be read in it is not left out.
-Anything else, also an SVG or a GIF, is never shown as one.
+Anything else, also an SVG or a GIF, is never shown as one. A PDF is opened by the browser itself, in
+a tab of its own.
+
+The same goes for the files of a project on this computer that a conversation or a report names, such
+as `plots/loss.png`: up to 12 of a text are shown below it, and a click opens one. The page gets a
+name for each that OMS made up, and never says a path. A file outside the project, also one that a
+link in it leads to, one whose name often holds keys, and one that is not what its bytes should say
+gets none, nor does any where OMS knows no project. A report of a run names files only if they are
+here: not for one on another machine, nor for a patch that was not applied.
 
 ## Notices
 
@@ -271,14 +294,14 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
 16 logins are kept, here and through Tailscale together: one more ends the oldest. 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
 and 8 agents or conversations that are followed at once; more get "busy". Of connections without a login
 the oldest ends when a 49th comes, here and through Tailscale each. 4 actions are under way at
-once and 30 begin within a minute, and 4 downloads run at once, pictures included. A report is cut after 256 KiB, and
+once and 30 begin within a minute, and 4 downloads run at once; pictures wait for their turn. A picture that is sent has up to 3 MiB. A report is cut after 256 KiB, and
 of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 `oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
 the logins, the code, where the server runs, and the log of actions. Besides these it writes by
 itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
-something new, with `--tailscale` at its start what Tailscale said (`cache/tailnet.json` and its lock), and nothing of a conversation; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
+something new, with `--tailscale` at its start what Tailscale said (`cache/tailnet.json` and its lock), and nothing of a conversation but the pictures that you add to one; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
 of its repository and the list of changes. To log out every browser, stop it and delete
 `web/logins.json`.
 
@@ -301,6 +324,10 @@ tests of both sides read it.
 | `send` | gives the user's message to Pi, `now` (after the current step) or `after` (the turn) |
 | `stop` | ends the turn with this number in this process and no other |
 | `tell` | gives a running worker of this session an instruction, once, as Pi's own tool does |
+| `picture` | the picture with this number of an entry: a line with its size, then its bytes |
+
+`send` may name pictures, which Pi reads from `web/pictures/`. The greeting says in `pictures`
+whether the model sees any; a Pi without that field takes none.
 
 A message has an id that the page makes. Pi keeps it with the message in the conversation, so the
 same id is not delivered twice, also after Pi or the web was started again. If another Pi process
