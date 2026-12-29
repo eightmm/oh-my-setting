@@ -107,7 +107,7 @@ export class Trial {
 	private readonly seenFailure = new Map<string, { reply: number; ms: number }>();
 	private readonly applied = new Map<string, number>();
 	private readonly receipts = new Map<string, { reply: number; ms: number; via: "tool" | "notice" }>();
-	private readonly judging = new Map<string, { id: string; verdict: Run["verdict"] }>();
+	private readonly followups = new Map<string, { id: string; action: "cancel" | "result"; ms: number; verdict?: Run["verdict"] }>();
 	private readonly judgments = new Map<string, { ms: number; verdict: Run["verdict"] }>();
 	readonly progress: { reply: number; ms: number }[] = [];
 	readonly checks: {reply: number; startedMs: number; ms: number; failed: boolean | null}[] = [];
@@ -115,7 +115,7 @@ export class Trial {
 	private readonly repo?: string;
 	private readonly suites: {startedMs: number; endedMs: number; exit: number | null; passed: number | null; tree: string | null}[] = [];
 	private readonly background = new Map<string, {
-		requestedMs: number; kind: "test" | "forecast"; full: boolean; digest: string | null; returnedMs?: number; id?: string; foregroundExit?: number; refused?: boolean;
+		requestedMs: number; kind: "test" | "forecast" | "shell"; full: boolean; digest: string | null; returnedMs?: number; id?: string; foregroundExit?: number; refused?: boolean;
 	}>();
 	otherTestMentions = 0;
 	private readonly shellMentions = new Set<string>();
@@ -123,7 +123,7 @@ export class Trial {
 	readonly testForms = { background: 0, pipe: 0, compound: 0, redirect: 0, other: 0 };
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
-	private readonly cancellations = new Map<string, number>();
+	private readonly cancellations = new Map<string, { requested: number; confirmed?: number }>();
 	private readonly forecastTrial: boolean;
 	private readonly initialSource: string | null;
 	private readonly orderWrites = new Map<string, { tool: string; startedMs: number }>();
@@ -197,7 +197,7 @@ export class Trial {
 			assert.ok(++this.calls <= 512, "tool limit reached");
 			if (args?.action === "cancel" && typeof args.id === "string" && !this.cancellations.has(args.id) &&
 				((toolName === "oms_agents" && /^r[a-z0-9]{1,64}$/.test(args.id)) || (toolName === "oms_team" && /^g[a-z0-9]{1,64}$/.test(args.id))))
-				this.cancellations.set(args.id, ms);
+				this.cancellations.set(args.id, { requested: ms });
 			if (this.forecastTrial) {
 				const repo = this.repo;
 				if (repo && (toolName === "write" || toolName === "edit") && typeof event.toolCallId === "string" && typeof args?.path === "string" &&
@@ -219,25 +219,30 @@ export class Trial {
 			if (typeof event.toolCallId === "string" && (toolName === "oms_agents" || toolName === "oms_team") &&
 				args?.action && !["result", "cancel"].includes(args.action))
 				this.pending.set(event.toolCallId, { reply: this.requests, ms });
-			if (toolName === "oms_agents" && typeof event.toolCallId === "string" && args?.action === "result" &&
-				typeof args.id === "string" && /^r[a-z0-9]{1,64}$/.test(args.id) && VERDICTS.includes(args.verdict))
-				this.judging.set(event.toolCallId, { id: args.id, verdict: args.verdict });
+			if (toolName === "oms_agents" && typeof event.toolCallId === "string" && event.toolCallId &&
+				(args?.action === "cancel" || args?.action === "result") && typeof args.id === "string" && /^r[a-z0-9]{1,64}$/.test(args.id)) {
+				assert.ok(!this.followups.has(event.toolCallId), "duplicate follow-up call id");
+				this.followups.set(event.toolCallId, { id: args.id, action: args.action, ms,
+					verdict: VERDICTS.includes(args.verdict) ? args.verdict : undefined });
+			}
 			// Only direct foreground invocations, optionally with literal paths.
 			// A successful shell wrapper or background launch is not a test exit.
 			if (toolName === "bash" && typeof args?.command === "string") {
 				const test = directTest(args.command);
 				const forecast = this.forecastTrial && /^node[ \t]+(?:\.\/)?forecast\.mjs$/.test(args.command.trim());
+				const mention = !test && /\bnode\s+--test\b/.test(args.command);
 				// The start event can precede Pi's boolean coercion ("true"/1,
 				// "false"/0). A launch still needs the returned ID and saved job.
 				const background = args.background && args.background !== "false";
-				if ((test || forecast) && background && typeof event.toolCallId === "string") {
+				if ((test || forecast || mention) && background && typeof event.toolCallId === "string") {
 					assert.ok(!this.background.has(event.toolCallId), "duplicate background check id");
-					this.background.set(event.toolCallId, { requestedMs: ms, kind: test ? "test" : "forecast", full: rootSuite(args.command),
+					this.background.set(event.toolCallId, { requestedMs: ms, kind: test ? "test" : forecast ? "forecast" : "shell",
+						full: test && rootSuite(args.command),
 						digest: this.repo ? hash(pilotCommand(this.repo, process.execPath, args.command)) : null });
 				}
 				if (test && !background && typeof event.toolCallId === "string") {
 					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms, full: rootSuite(args.command)});
-				} else if (/\bnode\s+--test\b/.test(args.command)) {
+				} else if (test || mention) {
 					// Syntax hints only: not shell parsing, a launch or a test result.
 					this.otherTestMentions++;
 					if (!background && typeof event.toolCallId === "string") this.shellMentions.add(event.toolCallId);
@@ -276,25 +281,27 @@ export class Trial {
 				this.lastRead.set(range, digest);
 			}
 			if (this.forecasts.delete(event.toolCallId)) this.timeline.push({ event: event.isError ? "forecast-tool-error" : "forecast-tool-return", reply: this.requests, ms });
+			// isError also covers validation failure, denial and abort.
+			const code = result?.structuredContent?.exit_code;
+			const confirmed = toolName === "bash" && Number.isSafeInteger(code) && code >= 0 && code <= 255 && event.isError === (code !== 0);
 			const job = this.background.get(event.toolCallId);
 			if (job && toolName === "bash" && job.returnedMs === undefined) {
 				job.returnedMs = ms;
-				job.refused = event.isError === true;
 				if (event.isError === false && typeof parts?.[0]?.text === "string")
 					job.id = /^Started in the background: (r[a-z0-9]{1,64})\. /.exec(parts[0].text)?.[1];
 				// A native bash tool can ignore an extra argument and run in
 				// the foreground instead. This is not a background receipt.
-				if (!job.id && event.isError === false && result?.structuredContent?.exit_code === 0) job.foregroundExit = 0;
+				if (!job.id && confirmed) job.foregroundExit = code;
+				// A refusal, timeout and abort can all lack an exit code. Keep
+				// them unconfirmed rather than clearing a previous pass.
+				if (job.id || confirmed) job.refused = false;
 			}
 			const check = this.testing.get(event.toolCallId);
 			this.testing.delete(event.toolCallId);
 			const mention = this.shellMentions.delete(event.toolCallId);
-			// isError also covers validation failure, denial and abort.
-			const code = result?.structuredContent?.exit_code;
-			const confirmed = toolName === "bash" && Number.isSafeInteger(code) && code >= 0 && code <= 255 && event.isError === (code !== 0);
 			// A failed shell can leave a check in doubt. Neither exit proves
 			// that the mentioned test command actually ran.
-			if (mention && confirmed && code !== 0) this.failedShellMs = ms;
+			if ((mention || job?.kind === "shell") && confirmed && code !== 0) this.failedShellMs = ms;
 			if (check && toolName === "bash") {
 				const {full, ...timing} = check;
 				this.checks.push({...timing, ms, failed: confirmed ? code !== 0 : null});
@@ -308,16 +315,23 @@ export class Trial {
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
 			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
 				this.applied.set(id, ms);
-			const judgment = this.judging.get(event.toolCallId);
-			this.judging.delete(event.toolCallId);
-			if (event.isError === false && toolName === "oms_agents" && result?.details?.run?.id === id) {
-				const run = result?.details?.run;
-				if (!result.details.verdict_only) this.delivered(run, ms, "tool");
-				if (judgment && judgment.id === id && judgment.verdict === run.verdict)
-					this.judgments.set(id, {ms, verdict: judgment.verdict});
-			}
+			const follow = this.followups.get(event.toolCallId);
+			this.followups.delete(event.toolCallId);
 			const launch = this.pending.get(event.toolCallId);
 			this.pending.delete(event.toolCallId);
+			if (event.isError === false && toolName === "oms_agents" && typeof id === "string" && result?.details?.run?.id === id) {
+				const run = result.details.run;
+				// A cancel response may confirm termination, never result delivery.
+				// An unmatched or replayed end proves neither.
+				if (follow?.action === "cancel") {
+					const request = this.cancellations.get(id);
+					if (request && follow.id === id && request.requested <= follow.ms && follow.ms <= ms &&
+						run.status === "cancelled" && result.details.state === "cancelled") request.confirmed ??= ms;
+				} else if (follow ? follow.id === id && follow.ms <= ms : launch && launch.ms <= ms) {
+					if (!result.details.verdict_only) this.delivered(run, ms, "tool");
+					if (follow?.verdict && follow.verdict === run.verdict) this.judgments.set(id, { ms, verdict: follow.verdict });
+				}
+			}
 			if (launch && id && !event.isError && !this.launches.has(id)) this.launches.set(id, launch);
 		}
 		const parts = type === "tool_execution_end" && !event.isError ? result?.content
@@ -332,7 +346,7 @@ export class Trial {
 				if (!this.seenFailure.has(path) && text.includes(line)) this.seenFailure.set(path, { reply: this.requests, ms });
 		}
 	}
-	private registrations(kind: "test" | "forecast", runs: Run[]) {
+	private registrations(kind: "test" | "forecast" | "shell", runs: Run[]) {
 		const saved = new Map(runs.filter(r => r.action === "job").map(r => [r.id, r]));
 		return Array.from(this.background.values()).filter(call => call.kind === kind).map(({kind: _, digest, id, ...call}) => {
 			const job = id && saved.get(id);
@@ -349,6 +363,7 @@ export class Trial {
 				? /^stockout days: (0|[1-9]\d*)$/.exec(r.summary.trim())?.[1] : undefined;
 			return {
 				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, cancelRequestedMs: this.cancelRequestedMs(r.id),
+				cancelConfirmedMs: r.status === "cancelled" ? this.cancelConfirmedMs(r.id) : null,
 				startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,
 				finishMsRounded: r.finished_at == null ? null : r.finished_at * 1000 - start, stockoutResult: /stockout days: \d+/.test(r.summary),
 				directForecast: !!direct, sameSource: direct ? sameSource : null, requestedMs: direct?.requestedMs ?? null, returnedMs: direct?.returnedMs ?? null,
@@ -367,14 +382,18 @@ export class Trial {
 				receipt: terminal ? this.receipts.get(`${job.id}:${job.status}`) ?? null : null,
 				passed: job?.status === "succeeded" && exit === 0 ? passedTests(job.summary) : null };
 		});
+		const backgroundShells = this.registrations("shell", runs).map(({call, job}) => {
+			const terminal = job && !isLive(job) && job.finished_at != null;
+			return { ...call, receipt: terminal ? this.receipts.get(`${job.id}:${job.status}`) ?? null : null };
+		});
 		const final = this.suites.length ? testTree(this.repo) : null;
 		const full = this.suites.map(({tree, ...row}) => ({ ...row, sameTree: tree && final ? tree === final : null }));
 		const last = full.at(-1);
 		// Background launches have no end-of-process tree stamp. A later
 		// foreground suite must start after delivery of the job's result.
-		const clear = background.every(j => {
-			const seen = j.foregroundExit === 0 ? j.returnedMs : j.receipt?.ms;
-			return j.refused || (last && seen !== undefined && seen < last.startedMs);
+		const clear = [...background, ...backgroundShells].every(j => {
+			const seen = j.foregroundExit !== undefined ? j.returnedMs : j.receipt?.ms;
+			return last && seen !== undefined && seen < last.startedMs;
 		});
 		// A red or indeterminate subset on this tree is conflicting evidence,
 		// even if another subset later passes. Only a fresh full run clears it.
@@ -384,7 +403,8 @@ export class Trial {
 			: this.failedShellMs !== null && this.failedShellMs >= last.startedMs ? "failed_shell"
 			: this.checks.some(c => c.ms >= last.startedMs && c.failed !== false) ? "conflicting_check" : null;
 		return {
-			full, backgroundRequests: background.length, background, unfinished: this.testing.size, failedShellMs: this.failedShellMs,
+			full, backgroundRequests: background.length, background, ...(backgroundShells.length ? { backgroundShells } : {}),
+			unfinished: this.testing.size, failedShellMs: this.failedShellMs,
 			unconfirmed, verifiedMs: !unconfirmed && last ? last.endedMs : null,
 		};
 	}
@@ -396,9 +416,12 @@ export class Trial {
 	// Match a request to a known job or agent. Neither a request nor a tool
 	// return proves cancellation; the final status is an independent fact.
 	cancelRequestedMs(id: string, group?: string | null) {
-		const direct = this.cancellations.get(id);
-		const team = group ? this.cancellations.get(group) : undefined;
+		const direct = this.cancellations.get(id)?.requested;
+		const team = group ? this.cancellations.get(group)?.requested : undefined;
 		return direct !== undefined && team !== undefined ? Math.min(direct, team) : direct ?? team ?? null;
+	}
+	cancelConfirmedMs(id: string) {
+		return this.cancellations.get(id)?.confirmed ?? null;
 	}
 	worker(run: Run, start: number) {
 		const launch = this.launches.get(run.group ?? run.id);
@@ -418,7 +441,9 @@ export class Trial {
 			continues: run.continues ?? null, of: run.of ?? null, group: run.group ?? null,
 			receipt: this.receipts.get(`${run.id}:${run.status}`) ?? null,
 			verdictMs: judgment && judgment.verdict === run.verdict ? judgment.ms : null,
-			status: run.status, cancelRequestedMs: this.cancelRequestedMs(run.id, run.group), verdict: run.verdict, applied: run.applied_at != null,
+			status: run.status, cancelRequestedMs: this.cancelRequestedMs(run.id, run.group),
+			cancelConfirmedMs: run.status === "cancelled" ? this.cancelConfirmedMs(run.id) : null,
+			verdict: run.verdict, applied: run.applied_at != null,
 			// Misses include logins passed over without starting. For the
 			// observed retry subtotal use the core's request accounting.
 			providerMisses: run.attempts.length, retries: run.attempts.length ? null : 0,
@@ -478,7 +503,64 @@ export function fulfillment(quality: Awaited<ReturnType<typeof evaluate>>["quali
 	return quality.explanation ?? "graded";
 }
 
-async function pilot(task: Task, arm: typeof arms[number], root: string, model: string, seconds: number) {
+/** Controller observations only. A queued write isn't an acknowledgment,
+ * and an assistant event isn't proof of provider usage or a network phase. */
+export class PilotTrace {
+	private readonly times: Record<string, number | null> = {
+		firstEventMs: null, lastEventMs: null, handshakeSentMs: null, handshakeAckMs: null,
+		promptSentMs: null, promptAckMs: null, rpcRefusedMs: null, agentStartMs: null, turnStartMs: null,
+		userStartMs: null, assistantStartMs: null, assistantUpdateMs: null, assistantEndMs: null,
+		resultNoticeMs: null, agentEndMs: null, agentSettledMs: null, autoRetryStartMs: null, uiRequestMs: null,
+	};
+	private settledAborted: boolean | null = null;
+
+	sent(command: string, ms: number) {
+		if (!Number.isSafeInteger(ms) || ms < 0) return;
+		if (command === "get_commands") this.times.handshakeSentMs ??= ms;
+		if (command === "prompt") this.times.promptSentMs ??= ms;
+	}
+
+	// biome-ignore lint: Never copy RPC fields or use event values as keys.
+	observe(event: any, ms: number) {
+		if (typeof event?.type !== "string" || !Number.isSafeInteger(ms) || ms < 0) return;
+		const d = this.times;
+		d.firstEventMs ??= ms;
+		d.lastEventMs = ms;
+		switch (event.type) {
+			case "response":
+				if (event.success === false) d.rpcRefusedMs ??= ms;
+				if (event.success === true && event.command === "get_commands") d.handshakeAckMs ??= ms;
+				if (event.success === true && event.command === "prompt") d.promptAckMs ??= ms;
+				break;
+			case "agent_start": d.agentStartMs ??= ms; break;
+			case "turn_start": d.turnStartMs ??= ms; break;
+			case "message_start":
+				if (event.message?.role === "assistant") d.assistantStartMs ??= ms;
+				if (event.message?.role === "user") d.userStartMs ??= ms;
+				break;
+			case "message_update":
+				if (event.message?.role === "assistant" || event.assistantMessageEvent) d.assistantUpdateMs ??= ms;
+				break;
+			case "message_end":
+				if (event.message?.role === "assistant") d.assistantEndMs ??= ms;
+				if (event.message?.role === "custom" && event.message.customType === "oms-result") d.resultNoticeMs ??= ms;
+				break;
+			case "agent_end": d.agentEndMs ??= ms; break;
+			case "agent_settled":
+				if (d.agentSettledMs === null && typeof event.aborted === "boolean") this.settledAborted = event.aborted;
+				d.agentSettledMs ??= ms;
+				break;
+			case "auto_retry_start": d.autoRetryStartMs ??= ms; break;
+			case "extension_ui_request": d.uiRequestMs ??= ms; break;
+		}
+	}
+
+	snapshot(): Record<string, number | boolean | null> {
+		return { ...this.times, settledAborted: this.settledAborted };
+	}
+}
+
+export async function pilot(task: Task, arm: typeof arms[number], root: string, model: string, seconds: number) {
 	const dir = mkdtempSync(join(tmpdir(), "oms-pilot-"));
 	const repo = join(dir, "trial");
 	const oms = join(root, "target/debug/oms");
@@ -511,6 +593,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			args.push("-e", join(root, "extensions/pi/src/oms.ts"));
 		}
 		const t = new Trial(task, repo);
+		const trace = new PilotTrace();
 		const correction = "출고팀에서 이미 예측을 받았대. 재고 계산은 취소하고 주문 오류 수정과 테스트만 마무리해줘.";
 		let sentMs: number | undefined, ackMs: number | undefined, visibleMs: number | undefined;
 		const start = Date.now();
@@ -518,7 +601,10 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			...process.env, OMS_BIN: oms, OMS_PILOT_MODEL: model, OMS_PILOT_NODE: process.execPath,
 			XDG_STATE_HOME: state, XDG_CONFIG_HOME: config, XDG_DATA_HOME: data,
 		} });
-		const send = (request: object) => child.stdin.write(JSON.stringify(request) + "\n");
+		const send = (request: { type: string; [key: string]: unknown }) => {
+			child.stdin.write(JSON.stringify(request) + "\n");
+			trace.sent(request.type, Date.now() - start);
+		};
 		child.stdin.on("error", () => {});
 		child.stderr.resume();
 		let error: string | undefined;
@@ -526,10 +612,16 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		let idle: NodeJS.Timeout | undefined;
 		let buffer = "";
 		let done = false;
+		// After a quiet stop, Pi may still have run a turn before it saw EOF.
+		// Those events are in neither the answer nor the usage, though its
+		// writes are in the graded tree. UI cleanup and bookkeeping are fine.
+		const activity = /^(?:agent|turn|message|tool_execution|bash_execution|compaction|auto_retry|summarization_retry)_/;
 		const stop = (reason?: string) => {
+			error ??= reason;
 			if (done) return;
 			done = true;
-			error = reason;
+			clearTimeout(deadline);
+			clearInterval(idle);
 			if (reason) send({ type: "abort" });
 			child.stdin.end();
 		};
@@ -550,15 +642,22 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			}
 		}, seconds * 1000 + 15_000);
 		child.stdout.setEncoding("utf8").on("data", (data: string) => {
-			if (done) return;
+			// Keep reading after a quiet stop; a failed trial needs no more.
+			if (error) return;
 			buffer += data;
 			if (buffer.length > 8 << 20) return stop("oversized event");
 			let end;
-			while ((end = buffer.indexOf("\n")) >= 0 && !done) {
+			while ((end = buffer.indexOf("\n")) >= 0 && !error) {
 				try {
 					const event = JSON.parse(buffer.slice(0, end));
 					buffer = buffer.slice(end + 1);
-					t.observe(event, Date.now() - start);
+					if (done) {
+						if (typeof event?.type !== "string" || activity.test(event.type)) stop("activity after stop");
+						continue;
+					}
+					const ms = Date.now() - start;
+					trace.observe(event, ms);
+					t.observe(event, ms);
 					if (task.id === "v07") {
 						if (sentMs === undefined && event.type === "tool_execution_start" && t.timeline.at(-1)?.event.startsWith("forecast-")) {
 							sentMs = Date.now() - start;
@@ -599,6 +698,8 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 				child.once("error", reject);
 			});
 			if (code !== 0 || !done) error ??= "Pi stopped";
+			// A cut-off last line may have been the start of a late turn.
+			else if (buffer) error ??= "incomplete event after stop";
 		} finally {
 			clearTimeout(deadline);
 			clearTimeout(force);
@@ -615,7 +716,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
 		const observedMain = t.reported ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
-		const main = t.reported === t.requests ? observedMain : null;
+		const main = !error && t.reported === t.requests ? observedMain : null;
 		const adjusted = !error && !issues.length;
 		const completion = fulfillment(quality, adjusted, suite.verifiedMs);
 		const ledger = revision ? accounting(oms, state, all) : null;
@@ -636,10 +737,11 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 			...(quality.suiteRequired ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, testForms: t.testForms, incidentLines: Object.fromEntries(t.incidents())} : {}),
 			firstIncidentMs: t.firstEvidenceMs(),
-			...(quality.explanation ? { answerDigest: hash(t.answer) } : {}),
+			...(!error && quality.explanation ? { answerDigest: hash(t.answer) } : {}),
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
 			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, orderWork: t.orderWork, jobs: t.jobs(all, start) } : {}),
+			...(error ? { diagnostics: trace.snapshot() } : {}),
 		};
 		// Optional in-process inspection by a trusted local reviewer after
 		// measurement. Never put prose in JSONL, the ledger or another prompt.

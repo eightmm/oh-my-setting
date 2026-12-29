@@ -1,0 +1,7 @@
+group,arm,n,suite_required,suite_confirmed,strict,adjusted,hidden,passed,workers,delivered,applied,verified,accepted,main_input,worker_input,input,output,cache_read,wall_ms,graded_ms
+natural,native,10,8,2,6,9,10,2,0,0,0,0,0,301853,0,301853,26361,240763,776699,799774
+natural,baseline,10,8,1,5,8,10,1,6,6,6,0,0,927118,802490,1729608,63911,1463881,928527,969589
+natural,candidate,10,8,0,6,8,10,1,9,9,9,0,0,972681,1033637,2006318,66220,1700308,876514,910554
+settlement,native,3,3,2,2,2,3,0,0,0,0,0,0,154225,0,154225,17136,121740,426363,448802
+settlement,baseline,3,3,1,2,2,3,0,6,6,6,0,0,694423,802490,1496913,54053,1273549,580850,621092
+settlement,candidate,3,3,0,2,2,3,0,6,6,6,0,0,617086,822209,1439295,47689,1230260,475801,509002
