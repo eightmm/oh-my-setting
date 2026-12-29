@@ -314,8 +314,10 @@ export function talk(id, draw) {
     stopping = { turn, tone: "quiet", text: "Asking Pi to stop\u2026" };
     draw();
     try {
-      const { result } = await act(`${path}/stop`, { turn });
-      stopping = result === "ended" ? { turn, tone: "quiet", text: "That turn had ended already." } : { turn, tone: "quiet", text: "Pi was asked to stop." };
+      const { result, why } = await act(`${path}/stop`, { turn });
+      stopping = result === "asked" ? { turn, tone: "quiet", text: "Pi was asked to stop." }
+        : result === "ended" ? { turn, tone: "quiet", text: "That turn had ended already." }
+        : { turn, tone: "warn", text: `It was not stopped: ${why ?? "another conversation is open there now"}.` };
     } catch (e) {
       stopping = { turn, tone: "warn", text: e.told && e.status !== 504 ? `It was not stopped: ${e.message}.` : "No answer came. Pi may have been asked to stop." };
     }
@@ -409,7 +411,8 @@ export function talk(id, draw) {
       else held();
     },
     event(name, e) {
-      if (name === "talk" ? e.id === id : name === "sessions" && error) look();
+      // A Pi that came or went may have had this conversation open too.
+      if (name === "talk" ? e.id === id : name === "sessions") look();
     },
     reset() { look(); },
     close() {

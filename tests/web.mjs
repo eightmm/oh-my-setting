@@ -1096,6 +1096,10 @@ test("a login that only reads, and a conversation that is open twice, cannot wri
   button(twice.draw(), "Send").onclick();
   await new Promise((r) => setTimeout(r, 5));
   assert.deepEqual(sent, []);
+  twice.state.session = { ...twice.state.session, twice: false };
+  const looked = twice.looks.length;
+  twice.view.event("sessions", {});
+  await until("it looks when a Pi goes", () => twice.looks.length > looked && !/Open in two/.test(twice.text()));
   twice.view.close();
 });
 
@@ -1114,7 +1118,19 @@ test("messages that are not settled do not grow without an end", async () => {
 });
 
 test("a turn is stopped by its number, and a message waits for its end if the user says so", async () => {
-  const { text, draw, type, press, view, state, look } = await talking({ now: { session: chat.session.session }, post: (_, path) => (path.endsWith("/stop") ? chat.stopped : chat.sent) });
+  let stopped = null;
+  const { text, draw, type, press, view, state, look } = await talking({ now: { session: chat.session.session }, post: (_, path) => (path.endsWith("/stop") ? stopped : chat.sent) });
+  for (const [answered, words] of [[{ status: 409, result: "refused", why: "this conversation is open in two Pi processes" }, "It was not stopped: this conversation is open in two Pi processes."],
+    [{ status: 409, result: "elsewhere", was: null }, "It was not stopped: another conversation is open there now."]]) {
+    stopped = answered;
+    button(draw(), "Stop").onclick();
+    await until(words, () => text().includes(words));
+    state.session = { ...state.session, turn: state.session.turn + 1 }; // which may be stopped again
+    await look();
+  }
+  [stopped, sent] = [chat.stopped, []];
+  state.session = chat.session.session;
+  await look();
   button(draw(), "Stop").onclick();
   await until("it is told", () => text().includes("Pi was asked to stop."));
   assert.deepEqual([sent[0].path, sent[0].turn], [`/sessions/${ID}/stop`, chat.stop.turn]);

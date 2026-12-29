@@ -111,7 +111,7 @@ export const jobTable = (jobs) => h("div.rows", null, jobs.map((j) => h("a.row.j
   h("span.seen.num", null, "seen ", when(j.seen_at)))));
 
 /// An open conversation of Pi, with the name of its project where the page does not say it.
-export const sessionRow = (s, where) => h("a.row.session", { class: where ? "" : "alone", href: to.session(s.id), "data-key": s.id },
+export const sessionRow = (s, where) => h("a.row.session", { class: where ? "" : "alone", href: to.session(s.id), "data-key": `${s.id} ${s.pid}` },
   state(s.state), h("span.name", null, h("b", null, s.name || "no name")), where && h("span.where", null, where),
   h("span.who", null, known(s.model)), h("span.root", { title: s.directory }, h("bdi", null, s.terminal ? `terminal ${s.terminal}` : s.directory)));
 /// Whether Pi can be started in the directory of a project.
