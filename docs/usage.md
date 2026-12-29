@@ -231,6 +231,86 @@ which files it read. Use `oms projects --with ../api` for a one-time view of
 both checkouts. A link does not transfer a patch or grant permission to apply
 one in a different worktree.
 
+## Limit compute use
+
+On a Linux host with cgroup v2 and a regular systemd user session (`XDG_RUNTIME_DIR`
+set to `/run/user/UID`), you can opt in to compute limits. This needs the standard
+systemd hierarchy, delegated controllers and transient scopes supporting
+`OOMPolicy=continue` (tested on systemd 255).
+
+```bash
+oms limit [--threads N] -- PROGRAM [ARG ...]
+oms limit -- cargo test
+oms limit -- pi                                  # plain Pi, foreground or background
+oms limit -- oms run --action review "Check the retry logic"
+```
+
+`oms limit` starts one program in the current project, directly and before any shell
+or CLI startup. Its arguments are not parsed by a shell again. Wrap the program
+itself, not tmux. Start new persistent sessions from outside a limited scope;
+use `[resources]` instead of `oms limit -- oms` for them. Without a `[resources]`
+table, the CPU pool is 80% of the available
+logical CPUs, rounded down (at least 1). The thread count is 4, or the pool size if
+smaller; `--threads N` sets another count within the pool.
+
+The thread count is passed in `CARGO_BUILD_JOBS`, `OMP_NUM_THREADS`, `OMP_THREAD_LIMIT`,
+`MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, `RAYON_NUM_THREADS` and `OPENBLAS_NUM_THREADS`.
+A lower positive count already set in one of them is kept. These variables are hints
+to programs, not enforced limits.
+
+To set your own limits, add this to `~/.config/oms/config.toml`:
+
+```toml
+[resources]
+cpus = 16                # required: CPU total for your user, across projects
+project_cpus = 8         # optional: at most 8 across all sessions of one project
+threads = 4              # optional: default 4 or the smaller CPU limit
+memory_high_mib = 24576  # per project: throttle and reclaim above this
+memory_max_mib = 40960   # per project: hard limit
+tasks_max = 1024         # per project: processes and threads
+```
+
+Memory and task limits apply to **each project's sessions combined**, not to each
+session. Reaching the memory maximum can get processes killed (OOM); it does not
+cap swap. CPU limits are CPU time, not reserved cores or a bound on load average.
+Projects have equal scheduling weights, **not guaranteed equal shares**. A project
+with many busy processes can consume more. Set `project_cpus` to cap it, or omit
+that key to let a single busy project use the whole pool. `--threads` cannot
+exceed an explicit `threads` setting or the project CPU budget. Separate repositories
+count as separate projects even with the same name; linked Git worktrees count as one.
+
+The table also limits `oms` (Pi) and `oms cli ACCOUNT` sessions automatically, when
+they actually start. A session that is already open, one you attach to and the tmux
+server are not changed. A limited program's descendants inherit its limits, including
+the OMS core it launches. The starting directory determines the group; changing
+folders does not move a process. Commands started independently, such as `oms run`
+or `oms serve` outside these sessions, need `oms limit` to join the pool. Separate
+systemd services and timers (including scheduled agent runs) do not inherit it.
+`oms reserve` is separate: it can count other projects' reservations against the
+smaller capacity visible in a limited process, so it may wait even with idle CPUs.
+
+OMS runs limited programs in transient user systemd units, created with
+`/usr/bin/busctl`, and verifies the limits in the kernel. If the settings are invalid,
+unsupported or conflicting, the new session does not start. Fix invalid user config
+before opening a new session; existing Pi sessions can still be reattached. To
+inspect the limits in use:
+
+```bash
+systemd-cgtop
+systemctl --user status omscompute.slice
+```
+
+A command's scope goes away when its last process exits. Empty slices keep their
+limits until the user manager exits, so concurrent launches cannot lose their
+shared budget as another session closes. To change slice limits, **first close
+all limited sessions and jobs**. Check `systemctl --user show omscompute.slice
+-p TasksCurrent` and only when empty and no new work is starting, run
+`systemctl --user stop omscompute.slice`. Stopping a busy slice kills its work.
+Remove `[resources]` to turn off automatic grouping for future sessions.
+
+This is not a security boundary. It does not limit GPUs or control remote
+machines, and OMS runs no daemon for it.
+
 ## Costs
 
 Ask Pi for usage after a task, then use its request ID (not a worker ID):

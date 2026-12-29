@@ -1694,3 +1694,34 @@ fn secrets_stay_out_of_every_record_of_a_job() {
         }
     }
 }
+
+/// Only refusals: nothing here gets as far as starting a program or a unit.
+#[test]
+fn limit_refuses_what_it_cannot_launch() {
+    let rig = Rig::new();
+    // No such program, should a refusal ever be lost.
+    let program = "/nonexistent/oms-limit-test";
+    let refused = |args: &[&str], says: &str| {
+        let out = rig.cli(args);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}: {out:?}");
+        assert!(out.stdout.is_empty(), "{args:?}: {out:?}");
+        assert!(error.contains(says), "{args:?}: {error}");
+    };
+    refused(&["limit"], "PROGRAM");
+    refused(&["limit", "--"], "PROGRAM");
+    refused(&["limit", "--threads", "2"], "PROGRAM");
+    refused(&["limit", "--", ""], "needs a program");
+    refused(&["limit", program], "unexpected argument");
+    for threads in ["0", "65536", "-1", "two", ""] {
+        let threads = format!("--threads={threads}");
+        refused(&["limit", &threads, "--", program], "--threads");
+    }
+    refused(&["limit", "--json", "--", program], "has no --json");
+    refused(&["--json", "limit", "--", program], "has no --json");
+    refused(&["--view", "limit", "--", program], "open a session");
+    rig.config("[resources]\ncpus = 4\nthreads = 2\n");
+    refused(&["limit", "--threads=3", "--", program], "exceeds");
+    rig.config("[resources]\ncpus = 0\n");
+    refused(&["limit", "--", program], "resources.cpus");
+}

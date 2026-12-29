@@ -51,6 +51,8 @@ oms result ID --recheck "cargo test"
 
 `--recheck` tests the patch against your current files in a fresh copy. It does not apply the change to your checkout. See [more CLI examples](docs/usage.md#on-the-command-line).
 
+On Linux, you can [limit how much CPU and memory a project uses](docs/usage.md#limit-compute-use).
+
 ## Where work runs and what it costs
 
 OMS defaults to subscription logins and eligible local models. It blocks metered or unknown billing by default. A worker's `local-only` restriction **does not** move Pi's main model, web tools or remote commands onto your computer. See [routing and costs](docs/usage.md#costs) before using multiple accounts or enabling paid runs.
