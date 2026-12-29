@@ -76,6 +76,8 @@ pub async fn route(
     let Some(path) = uri.path().strip_prefix(V1) else {
         return http::file(&method, uri.path());
     };
+    // The one that is both read and sent.
+    let today = path == "today" && method == Method::POST;
     if posts(uri.path()) {
         if method != Method::POST {
             return Err(Refusal::method("this is only sent"));
@@ -83,7 +85,7 @@ pub async fn route(
         if path == "login" {
             return login(server, door, request).await;
         }
-    } else {
+    } else if !today {
         http::reads(&method)?;
     }
     let Some((session, known)) = session else {
@@ -105,7 +107,7 @@ pub async fn route(
     if path == "pictures" {
         return shown::take(server, door, &known, request).await;
     }
-    if let Some((verb, id)) = act::verb(path) {
+    if let Some((verb, id)) = act::verb(path).or(today.then_some((act::Verb::Today, ""))) {
         return act::act(server, door, known, verb, id, request).await;
     }
     let query = Query::new(uri.query().unwrap_or_default())?;
@@ -351,7 +353,10 @@ async fn read(
         }
         ["runs", id, "files"] => files::list(server, id, &query).await,
         ["runs", id, "preview"] => files::preview(server, id, &query).await,
-        ["sessions"] => talk::list(server, &query).await,
+        ["sessions"] => {
+            query.only(&[])?;
+            talk::list(server).await
+        }
         ["sessions", id] => talk::show(server, id, &query).await,
         ["machines"] => {
             query.only(&[])?;
@@ -388,6 +393,10 @@ async fn read(
                 }
             })
             .await
+        }
+        ["today"] => {
+            query.only(&[])?;
+            Ok(server.today.view())
         }
         ["inbox"] => {
             query.only(&[])?;
@@ -594,7 +603,12 @@ async fn gpu(server: &Arc<Server>) -> Result<Value, Refusal> {
     let kept = timeout(GPU_WAIT, read).await;
     let kept = kept.map_err(|_| Refusal::busy("the GPUs did not answer in 18 s"))??;
     let found = kept.value.unwrap_or_default();
-    let card = |c: &facts::Card| json!({"name": c.name, "usage": c.usage()});
+    let card = |c: &facts::Card| {
+        json!({
+            "name": c.name, "usage": c.usage(), "busy_percent": c.busy_percent,
+            "used_mb": c.used_mb, "memory_mb": c.memory_mb,
+        })
+    };
     Ok(json!({
         "state": found.gpu,
         "why": kept.error.map(|e| e.message).or(found.gpu_detail),
@@ -668,6 +682,8 @@ fn machine_row(
         "gpus": kept.as_ref().and_then(|k| k.value.as_ref()).map(|f| {
             f.gpus().iter().map(|(kind, free)| json!({"kind": kind, "free": free})).collect::<Vec<_>>()
         }),
+        "room": kept.as_ref().and_then(|k| Some(k.value.as_ref()?.room(m.scheduler.is_some()))),
+        "nodes_error": kept.as_ref().and_then(|k| k.value.as_ref()?.nodes_error.as_ref()),
         "note": m.notes,
     });
     if let Some(wanted) = &m.tailscale {
@@ -682,7 +698,7 @@ fn inventory() -> Result<Config, Refusal> {
         .map_err(act::refused)
 }
 
-fn machines(server: &Server) -> Result<Value, Refusal> {
+pub(super) fn machines(server: &Server) -> Result<Value, Refusal> {
     let cfg = inventory()?;
     let heard = machines::Heard::saved(&server.manager.store, &cfg);
     let all: Vec<_> = cfg

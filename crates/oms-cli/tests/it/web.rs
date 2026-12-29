@@ -20,6 +20,8 @@ use std::{
 mod archive;
 mod console;
 mod talk;
+#[cfg(target_os = "linux")]
+mod today;
 
 const STATE: &str = ".local/state/oms";
 const WAIT: Duration = Duration::from_secs(30);
@@ -1600,6 +1602,7 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
         "/overview",
         "/inbox",
         "/usage",
+        "/today",
         "/runs/r999/events",
         "/runs/r999/output",
         &format!("/projects/{project}/benchmarks"),
@@ -1625,7 +1628,8 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
 #[test]
 fn the_home_page_reads_saved_limits_without_calling_a_provider() {
     let rig = Rig::new();
-    rig.config("[accounts.work]\nprovider = \"claude\"\n");
+    // What the user allows to be paid is part of what a reading is kept for.
+    rig.config("[billing]\nallow_credit_overage = true\n[accounts.work]\nprovider = \"claude\"\n");
     rig.json(&["status", "--json"]);
     let web = Web::known(&rig);
     let path = "/usage?days=7&by=provider&plans=1";
@@ -2266,7 +2270,10 @@ fn the_gpus_of_this_computer_are_read_once_for_all_pages() {
                 (&json!("works"), &Value::Null)
             );
             let usage = "in use, 40 GB used, 7.8 GB can be reserved, 87% busy";
-            assert_eq!(got["cards"], json!([{"name": "RTX 6000", "usage": usage}]));
+            assert_eq!(
+                got["cards"],
+                json!([{"name": "RTX 6000", "usage": usage, "busy_percent": 87, "used_mb": 40960, "memory_mb": 49152}])
+            );
             assert!(got["looked_at"].is_i64() && !got.to_string().contains("secret"));
         }
     });

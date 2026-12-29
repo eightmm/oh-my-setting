@@ -8,6 +8,7 @@ import { choice, command, facts, mark, note, phone, project, reads, state, tell,
 import { Box } from "./box.js";
 import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
+import { bring } from "./today.js";
 
 const PAGE = 50;
 /// Pages that are asked for by themselves until one has something that was said.
@@ -368,6 +369,7 @@ export function talk(id, draw) {
         last = got;
         if (box.boot !== row.boot || row.twice) { box.closeVoice(); side.close(); }
         box.boot = row.boot;
+        box.of(row.project_id);
         coming.push({ got, from, newest });
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
         if (stopping && row.turn !== stopping.turn || row.state !== "working") stopping = null;
@@ -546,6 +548,7 @@ export function talk(id, draw) {
         : silent() ? note("warn", "No answer now: ", error.message, ". It is asked again every few seconds.")
         : (error.kind !== "network" || !row) && note("bad", row ? "Could not refresh: " : "Could not load this: ", error.message, "."),
       !gone() && !silent() && (error.kind !== "network" || !row) && button("Try again", () => look()));
+      const left = gone() && box.r.draft.trim() && box.r.project;
       // The parts below stay the same ones whatever comes and goes, or the box would lose the focus.
       const allowed = reads() === false && use("/overview").data?.terminal === true && !gone() && !row?.twice;
       const aside = side.render(row?.project_id ?? null, allowed, id);
@@ -558,6 +561,7 @@ export function talk(id, draw) {
         h("div.mines", { "data-key": "mine" }, (row || gone()) && box.messages({ idle: row?.state === "idle", off: gone() || row.twice })),
         h("div", { "data-key": "failed" }, failed || (!row && h("p.note.quiet", { role: "status" }, "Loading\u2026")),
           !row && gone() && box.text() && [note("quiet", "What you had written here:"), h("p.words", null, box.text())],
+          left && h("div.tools", null, button("Take your words to the project", () => bring(id, left))),
           row && !list.size && !error && note("quiet", "Nothing has been said yet.")),
         row && writing()), aside);
     },

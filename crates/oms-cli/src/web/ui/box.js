@@ -16,7 +16,7 @@ const WAIT = 20_000;
 const MOST = 40;
 const OPEN = 32;
 
-// ---- What is kept: {draft, pictures, id, said, sent: [{id, text, pictures, when, boot, at, state, why, queued, doubt}]}
+// ---- What is kept: {draft, put, project, pictures, id, said, sent: [{id, text, pictures, when, boot, at, state, why, queued, doubt}]}
 
 const PLACE = "oms-box ";
 const kept = new Map();
@@ -67,12 +67,26 @@ export function drop() {
 }
 
 let ready = null; // the box to write in next
-/// Puts words into a box, after what stands there. The user sends them.
-export function write(key, words) {
+/// Puts words into a box, after what stands there. The user sends them. Those that were only proposed,
+/// for a `project`, make room for the next proposal as long as nobody changed them.
+export function write(key, words, project) {
   const r = record(key);
-  if (!r.draft.endsWith(words)) Object.assign(r, { draft: join(r.draft, words), id: null });
+  const before = r.draft;
+  const rest = project && r.put && before.endsWith(r.put) ? before.slice(0, -r.put.length).trimEnd() : before;
+  r.draft = (project ? rest.includes(words) : rest.endsWith(words)) ? rest : join(rest, words);
+  if (r.draft !== before) r.id = null;
+  r.put = project && r.draft !== rest ? words : null;
+  if (project) r.project = project;
   keep(key);
   ready = key;
+}
+/// Takes what stands in one box to another.
+export function move(from, to, project) {
+  const r = record(from);
+  const { draft, put } = r;
+  Object.assign(r, { draft: "", id: null, said: null });
+  keep(from);
+  write(to, draft, put === draft ? project : null);
 }
 const join = (a, b) => (a.trim() ? `${a}\n\n${b}` : b);
 
@@ -113,13 +127,6 @@ const random = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => 
 /// Only OMS itself can say that nothing was sent: before that it answers 503, and 504 after it.
 const surely = (e) => e.told && (e.status === 503 || (e.status >= 400 && e.status < 500));
 
-/// How many lines the text takes, about: letters of Korean, Chinese and Japanese are wider.
-function rows(text) {
-  const wide = innerWidth < 700 ? 34 : 88;
-  const lines = text.split("\n").map((l) => Math.max(1, Math.ceil([...l.slice(0, 1000)].reduce((n, c) => n + (c > "\u1100" ? 1.8 : 1), 0) / wide)));
-  return Math.min(5, lines.reduce((a, b) => a + b, 0));
-}
-
 export class Box {
   /// `twice` is for a session: it takes `when`, and with `first` finds out whether another Pi may
   /// have had the message. `look` is called when it is worth asking what is known now, and `goes`
@@ -128,6 +135,8 @@ export class Box {
     Object.assign(this, { key, path, draw, twice, look, goes, boot: null });
     if (twice) this.voice = new Voice(draw, (words) => this.dictated(words), LONGEST);
     this.el = null; // the text field in the page
+    this.rows = 1;
+    this.fitted = null; // the text and the room that `rows` is of
     this.composing = false;
     this.told = null; // of what it was said aloud last
     this.arrived = false;
@@ -153,6 +162,14 @@ export class Box {
       return;
     }
     Object.assign(r, { draft: text, id: null });
+    keep(this.key);
+  }
+
+  /// The project of its conversation, which nobody can ask for once that is closed.
+  of(project) {
+    const { r } = this;
+    if (!project || r.project === project) return;
+    r.project = project;
     keep(this.key);
   }
 
@@ -346,7 +363,7 @@ export class Box {
       sees && h("label.add", { title: "Add pictures" }, h("span", { "aria-hidden": "true" }, "+"),
         h("input", { type: "file", accept: "image/*", multiple: true, "aria-label": "Add pictures", disabled: Boolean(way),
           onchange: (e) => { const all = [...e.target.files]; e.target.value = ""; this.add(all); } })),
-      h("textarea", { "aria-label": label, placeholder: hint, rows: rows(text), value: text, readonly: Boolean(way), spellcheck: "false", "aria-keyshortcuts": "Control+Enter Meta+Enter",
+      h("textarea", { "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way), spellcheck: "false", "aria-keyshortcuts": "Control+Enter Meta+Enter",
         oninput: (e) => {
           const { r } = this;
           r.draft = e.target.value;
@@ -366,6 +383,23 @@ export class Box {
       h("button.main", { type: "button", "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null, onclick: () => { if (!off) this.press(when()); } }, name),
       voice && !waits && voice.panel(),
       h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding the picture\u2026") : none ? note("quiet", none) : null));
+  }
+
+  /// As many lines as the text takes, up to half of what is seen of the page.
+  fit() {
+    const { el } = this;
+    const seen = globalThis.visualViewport?.height ?? innerHeight;
+    const now = [el.clientWidth, seen, el.value].join(" ");
+    if (now === this.fitted) return;
+    this.fitted = now;
+    const y = scrollY;
+    el.rows = 1;
+    const style = getComputedStyle(el);
+    const [line, above, below] = [style.lineHeight, style.paddingTop, style.paddingBottom].map(parseFloat);
+    const lines = (high) => (high - above - below) / line;
+    el.rows = this.rows = Math.max(1, Math.min(Math.round(lines(el.scrollHeight)), Math.floor(lines(seen / 2))));
+    // The page was shorter for a moment.
+    if (scrollY !== y) scrollTo(0, y);
   }
 
   /// Brings the field in the page up to date: a redraw leaves alone what was typed in it.
@@ -391,11 +425,13 @@ export class Box {
     }
     this.el = el;
     if (el && !this.composing && el.value !== this.text()) el.value = this.text();
+    if (el) this.fit();
     if (el && ready === this.key) {
       ready = null;
       el.focus();
       el.setSelectionRange(el.value.length, el.value.length);
-      el.scrollTop = el.scrollHeight;
+      // What was proposed is read before it is sent, and what one begins oneself is written on.
+      el.scrollTop = this.r.put && this.r.put === this.r.draft ? 0 : el.scrollHeight;
     }
     this.aloud();
   }

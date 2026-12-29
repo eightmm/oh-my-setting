@@ -985,8 +985,7 @@ fn owners<'a>(
 
 /// Every conversation that is open, the processes that do not say theirs, and the sessions of
 /// OMS that nobody hears of here.
-pub async fn list(server: &Arc<Server>, query: &Query<'_>) -> Result<Value, Refusal> {
-    query.only(&[])?;
+pub async fn list(server: &Arc<Server>) -> Result<Value, Refusal> {
     let (mut open, mut silent) = (Vec::new(), Vec::new());
     for met in server.talk.look(Keep::All).await? {
         match met {
