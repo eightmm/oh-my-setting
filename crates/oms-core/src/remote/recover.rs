@@ -489,7 +489,8 @@ fn due(
     // It may have answered something else since.
     let error = look.error.filter(|_| met * 1000 <= look.tried_at);
     let wait = wait.max(accounting::resting(&link)).max(0);
-    Ok((wait, error.or(refused)))
+    let held = || record.on_hold_again().filter(|_| record.live());
+    Ok((wait, error.or(refused).or_else(held)))
 }
 
 fn unheard(name: &str, again: &str) -> String {

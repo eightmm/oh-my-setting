@@ -1929,6 +1929,74 @@ fn a_job_number_that_came_round_again_is_the_newest_submission() {
     assert_eq!(all["jobs"][0]["oms"], second.as_str(), "{all:#}");
 }
 
+/// A power loss there can make Slurm forget a job and give its number to the next one.
+#[test]
+fn a_number_that_slurm_gave_again_brings_no_result_to_the_run_before() {
+    let rig = rig();
+    cluster(&rig);
+    let kept = |id: &str| run(&rig, id)["remote"].take();
+    let forgotten = |job: &str| fs::remove_file(rig.home.join("far/slurm").join(job)).unwrap();
+    let ends = |id: &str| {
+        ended_ago(&rig, id, 100);
+        pause_over(&rig);
+        tick(&rig);
+        kept(id)
+    };
+    // The next submission of OMS has it, from a copy of its own.
+    let (old, job, _) = on_hold(&rig, &rig.repo, &["a.sh"]);
+    forgotten(&job);
+    let next = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "b.sh"]);
+    assert!(out(&next).contains(&format!("as job {job}")), "{next:?}");
+    set(&rig, &job, 1, "COMPLETED");
+    let lost = ends(&old);
+    assert_eq!(lost["progress"]["state"], "lost", "{lost}");
+    let why = |job: &str, next: &str| format!("Slurm gave its number {job} to {next}");
+    assert_eq!(lost["why"], why(&job, &id(&next)));
+    assert_eq!(ends(&id(&next))["progress"]["code"], 0);
+    // Or in the same directory, where nothing else tells the two apart.
+    let words = ["on", "lab", "--submit", "--in", "~", "--", "--time=1:00:00"];
+    let old = id(&rig.cli(&[&words[..], &["a.sh"]].concat()));
+    let job = kept(&old)["slurm"]["job"].take();
+    forgotten(job.as_str().unwrap());
+    let (next, job, _) = on_hold(&rig, &rig.repo, &["--in", "~", "b.sh"]);
+    let later = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() + 1;
+    set(&rig, &job, 8, &later.to_string());
+    let stop = rig.cli(&["attach", &old, "--stop"]);
+    assert!(err(&stop).contains(&why(&job, &next)), "{stop:?}");
+    assert!(!rig.read("far/slurm/calls").contains("scancel"));
+    assert_eq!(ends(&next)["slurm"]["held"], false);
+    set(&rig, &job, 1, "COMPLETED");
+    assert_eq!(ends(&next)["progress"]["code"], 0);
+    // Nor does the old one take that end when the user asks for it.
+    rig.cli(&["attach", &old]);
+    assert_eq!(kept(&old)["progress"]["state"], "lost");
+    assert_eq!(kept(&old)["why"], why(&job, &next));
+    // Or a job that the user submitted by hand, somewhere else.
+    let (old, job, _) = on_hold(&rig, &rig.repo, &["c.sh"]);
+    set(&rig, &job, 6, "/by/hand");
+    set(&rig, &job, 1, "COMPLETED");
+    let kept = ends(&old);
+    assert_eq!(kept["progress"]["state"], "running", "{kept}");
+    assert_eq!(kept["slurm"]["state"], "no longer known to Slurm");
+
+    // One that leaves its copy with --chdir is known by what the first look showed: OMS does
+    // not let it go, and still follows it once the user has.
+    let words = ["on", "lab", "--submit", "--", "--chdir=/elsewhere"];
+    let sent = rig.cli(&[&words[..], &["--time=1:00:00", "d.sh"]].concat());
+    assert!(
+        err(&sent).contains("cannot confirm that held job"),
+        "{sent:?}"
+    );
+    let away = id(&sent);
+    let job = run(&rig, &away)["remote"]["slurm"]["job"].take();
+    let job = job.as_str().unwrap();
+    set(&rig, job, 1, "RUNNING");
+    set(&rig, job, 2, "None");
+    assert_eq!(ends(&away)["slurm"]["state"], "RUNNING");
+    set(&rig, job, 1, "COMPLETED");
+    assert_eq!(ends(&away)["progress"]["code"], 0);
+}
+
 /// Slurm 19.05 has no `--me`, HetJobID or separator of fields in its lists.
 #[test]
 fn an_old_slurm_says_the_same_as_a_new_one() {
@@ -1949,6 +2017,9 @@ fn an_old_slurm_says_the_same_as_a_new_one() {
             .unwrap_or_else(|| panic!("{text}"));
         id.split('`').next().unwrap().to_string()
     };
+    // Its partition may be a hidden one.
+    rig.put("far/slurm/102.hidden", "");
+    rig.put("far/slurm/103.hidden", "");
     submit("--time=1:00:00");
     let seen = || {
         let facts = rig.json(&["machines", "lab", "--refresh"])["description"].take();
@@ -3145,7 +3216,26 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         "{said}"
     );
     assert_eq!((calls("release 104"), calls("scancel 104")), (0, 0));
+    // Looks a moment apart are one.
+    let unsure = || kept()["remote"]["slurm"]["unsure"].take();
+    assert_eq!(unsure(), 1);
+    for n in ["e.sh", "f.sh"] {
+        let more = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", n]);
+        assert!(err(&more).contains("stays on hold: job 103 is"), "{more:?}");
+        rig.cli(&["attach", &self::id(&more), "--stop"]);
+    }
+    assert_eq!(
+        (unsure(), &kept()["remote"]["progress"]["state"]),
+        (json!(1), &json!("running"))
+    );
+    // The clock there goes on by a minute at each look.
+    tool(
+        &rig,
+        "date",
+        "#!/bin/sh\necho x >>~/minutes\necho $(($(/bin/date \"$@\") + 60 * $(wc -l <~/minutes)))\n",
+    );
     let lost = rig.cli(&["attach", id, "--every", "1"]);
+    fs::remove_file(rig.home.join("far/bin/date")).unwrap();
     assert!(!lost.status.success(), "{lost:?}");
     assert_eq!(kept()["remote"]["progress"]["state"], "lost");
     let why = kept()["remote"]["why"].take();
@@ -4375,6 +4465,8 @@ fn nobody_asks_for_a_run_under_other_settings_until_they_are_restored() {
 fn a_tick_lets_a_job_go_that_oms_left_on_hold_and_cancels_none() {
     let rig = rig();
     cluster(&rig);
+    // Its partition is hidden, which keeps nobody from finding its number.
+    rig.put("far/slurm/101.hidden", "");
     rig.put("far/slurm/fail.squeue", "no answer\n");
     let words = [
         "on",
@@ -4502,6 +4594,45 @@ fn on_hold(rig: &Rig, from: &Path, words: &[&str]) -> (String, String, String) {
 }
 
 #[test]
+fn a_client_killed_before_it_lets_its_job_go_leaves_a_timer_that_does() {
+    let rig = rig();
+    cluster(&rig);
+    fs::create_dir(rig.home.join("far/real")).unwrap();
+    for (name, first) in [
+        ("sbatch", "[ ! -e ~/../timer.active ] || : >~/armed"),
+        // The client is killed while this waits, as nobody has let the job go then.
+        (
+            "squeue",
+            "[ ! -e ~/pause ] || { : >~/paused; n=200; while [ -e ~/pause ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done; }",
+        ),
+    ] {
+        let real = rig.home.join("far/real").join(name);
+        fs::rename(rig.home.join("far/modules").join(name), real).unwrap();
+        let text = format!("#!/bin/sh\n{first}\nexec ~/real/{name} \"$@\"\n");
+        tool(&rig, name, &text);
+    }
+    rig.put("far/pause", "");
+    let mut on = rig.command();
+    on.args(["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    let mut on = on.spawn().unwrap();
+    eventually("it checks the job", || rig.home.join("far/paused").exists());
+    on.kill().unwrap();
+    on.wait().unwrap();
+    fs::remove_file(rig.home.join("far/pause")).unwrap();
+    // Slurm had the job only once there was a timer.
+    assert!(rig.home.join("far/armed").exists());
+    assert_eq!(timer(&rig), (1, true));
+    let held = rig.json(&["machines"])["running"][0].take();
+    assert_eq!(held["slurm"]["held"], true, "{held}");
+    ended_ago(&rig, held["id"].as_str().unwrap(), 100);
+    pause_over(&rig);
+    tick(&rig);
+    let calls = rig.read("far/slurm/calls");
+    assert_eq!(calls.matches("release 101").count(), 1, "{calls}");
+    assert!(timer(&rig).1);
+}
+
+#[test]
 fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
     let rig = rig();
     cluster(&rig);
@@ -4548,6 +4679,7 @@ fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
             false,
         ),
         ("by an operator", "on hold: somebody else holds job", false),
+        ("free before", "on hold: job ", false),
         ("old mark", "on hold; `oms attach", false),
     ]
     .into_iter()
@@ -4574,6 +4706,12 @@ fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
             "another time" => set(&rig, &job, 8, "1700000000"),
             "another place" => set(&rig, &job, 6, "/another"),
             "by an operator" => set(&rig, &job, 2, "JobHeldAdmin"),
+            // Its wait counted from some time after it was submitted, so it was free then.
+            "free before" => {
+                let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+                set(&rig, &job, 8, &(now - 10).to_string());
+                rig.put(&format!("{file}.accrued"), &(now - 5).to_string());
+            }
             "old mark" => {
                 let mut old: Value = serde_json::from_str(&kept[0].1).unwrap();
                 old.as_object_mut().unwrap().remove("cwd").unwrap();
@@ -4603,6 +4741,11 @@ fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
         turn.unlock().unwrap();
         set(&rig, "101", 3, "0");
         kept.iter().for_each(|(name, text)| rig.put(name, text));
+        // Some clusters count the wait of every job from when it was submitted, or from the
+        // `--begin` that is still to come.
+        let at: i64 = kept[1].1.lines().nth(7).unwrap().parse().unwrap();
+        let since = if n % 2 == 0 { at } else { at + 86_400 };
+        rig.put(&format!("{file}.accrued"), &since.to_string());
         round();
         assert_eq!((calls(&release), calls(&cancel)), (1, 0), "{what}");
         assert!(!held(&id), "{what}");
@@ -4618,10 +4761,21 @@ fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
     round();
     fs::remove_file(&project).unwrap();
     set(&rig, &job, 2, "JobHeldUser");
+    ended_ago(&rig, &id, 100);
     round();
     assert_eq!((held(&id), calls(&format!("release {job}"))), (false, 0));
     // `attach` says who can let it go, which the user cannot where an operator holds it.
     let hint = format!("`scontrol release {job}` on lab lets it go");
+    // So does the schedule, and one that finds no room for that.
+    let (next, why) = followed(&rig, &id).unwrap();
+    assert!(next.is_some() && why.contains(&hint), "{why}");
+    let hours = "max_hours = 4";
+    rig.config(&config.replacen(hours, &format!("{hours}\nmax_jobs = 2"), 1));
+    let full = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "full.sh"]);
+    let full = err(&full);
+    let why = format!("max_jobs = 2; job {job} is on hold: `oms attach {id}`");
+    assert!(full.contains(&why), "{full}");
+    rig.config(&config);
     for (reason, last, his) in [
         ("JobHeldAdmin", "(JobHeldAdmin)", false),
         ("JobHeldUser", &*hint, true),
@@ -4775,34 +4929,53 @@ fn a_release_that_was_tried_is_repeated_only_for_the_user() {
 }
 
 #[test]
-fn a_slow_check_of_a_job_on_hold_keeps_no_news_of_others_back() {
+fn a_slow_slurm_keeps_back_neither_a_job_on_hold_nor_the_news_of_others() {
     let rig = rig();
     cluster(&rig);
     fs::create_dir(rig.home.join("far/real")).unwrap();
-    let real = rig.home.join("far/real/squeue");
-    fs::rename(rig.home.join("far/modules/squeue"), real).unwrap();
     // The first answers at once, each one after that not for a while.
-    tool(
-        &rig,
-        "squeue",
-        "#!/bin/sh\n[ ! -e ~/slow ] || { mv ~/slow ~/slower; exec ~/real/squeue \"$@\"; }\nn=600; while [ -e ~/slower ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done\nexec ~/real/squeue \"$@\"\n",
-    );
+    for name in ["squeue", "scontrol"] {
+        let real = rig.home.join("far/real").join(name);
+        fs::rename(rig.home.join("far/modules").join(name), real).unwrap();
+        let wait = "n=600; while [ -e $slow.er ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done";
+        let first = "[ ! -e $slow ] || { mv $slow $slow.er; exec ~/real/${0##*/} \"$@\"; }";
+        let first = if name == "squeue" { first } else { "" };
+        let text = format!(
+            "#!/bin/sh\nslow=~/slow.${{0##*/}}\n{first}\n{wait}\nexec ~/real/${{0##*/}} \"$@\"\n"
+        );
+        tool(&rig, name, &text);
+    }
     let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
     let submit =
         |name: &str| id(&rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", name]));
-    let other = submit("a.sh");
-    let (held, job, _) = on_hold(&rig, &rig.repo, &["b.sh"]);
+    let held = |id: &str| run(&rig, id)["remote"]["slurm"]["held"] == true;
+    let (first, second) = (submit("a.sh"), submit("b.sh"));
+    // The look that the tick makes for all is also the check of the job on hold.
+    let (one, job, _) = on_hold(&rig, &rig.repo, &["c.sh"]);
     set(&rig, "101", 1, "COMPLETED");
     // A look counts only when it is later than what the record last learned.
-    ended_ago(&rig, &other, 100);
-    rig.put("far/slow", "");
+    ended_ago(&rig, &first, 100);
+    rig.put("far/slow.squeue", "");
+    pause_over(&rig);
+    let before = calls("squeue");
+    tick(&rig);
+    assert!(rig.home.join("far/slow.squeue.er").exists());
+    assert_eq!(run(&rig, &first)["status"], "succeeded");
+    assert_eq!((calls("squeue") - before, held(&one)), (1, false));
+    assert_eq!(calls(&format!("release {job}")), 1);
+    fs::remove_file(rig.home.join("far/slow.squeue.er")).unwrap();
+
+    // Its release takes long: what the others came to is known by then.
+    let (two, job, _) = on_hold(&rig, &rig.repo, &["d.sh"]);
+    set(&rig, "102", 1, "COMPLETED");
+    ended_ago(&rig, &second, 100);
+    rig.put("far/slow.scontrol.er", "");
     pause_over(&rig);
     tick(&rig);
-    assert!(rig.home.join("far/slower").exists());
-    assert_eq!(run(&rig, &other)["status"], "succeeded");
-    assert_eq!(run(&rig, &held)["remote"]["slurm"]["held"], true);
-    // Its machine did answer: no pause for that, and it is tried again with the next look.
-    let (next, why) = followed(&rig, &held).unwrap();
+    assert_eq!(run(&rig, &second)["status"], "succeeded");
+    assert!(held(&two));
+    // Its machine did answer: no pause for that, and it is looked at again with the others.
+    let (next, why) = followed(&rig, &two).unwrap();
     assert_eq!(why, "its check took more than 20 s");
     assert!((1..=120).contains(&next.unwrap()), "{next:?}");
     let cache = fs::read_dir(rig.home.join(".local/state/oms/cache")).unwrap();
@@ -4814,10 +4987,14 @@ fn a_slow_check_of_a_job_on_hold_keeps_no_news_of_others_back() {
         (&look["failures"], &look["error"]),
         (&json!(0), &Value::Null)
     );
-    fs::remove_file(rig.home.join("far/slower")).unwrap();
+    // The script there went on, and the next look finds the job free.
+    fs::remove_file(rig.home.join("far/slow.scontrol.er")).unwrap();
+    let file = format!("far/slurm/{job}");
+    eventually("it is let go", || rig.read(&file).contains("Priority"));
+    ended_ago(&rig, &two, 100);
     pause_over(&rig);
     tick(&rig);
-    assert_eq!(run(&rig, &held)["remote"]["slurm"]["held"], false);
+    assert!(!held(&two));
     let release = format!("release {job}");
     assert_eq!((calls(&release), calls("scancel")), (1, 0));
 }
