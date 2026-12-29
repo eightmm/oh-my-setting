@@ -551,6 +551,9 @@ fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
     let got = ask(&web, "POST", "/api/v1/login", &login, &body);
     assert_eq!(got.status, 200, "{}", got.body);
     assert!(got.head.contains("; secure"), "{}", got.head);
+    // Chromium would hold the reply until the whole cache of the phone is looked through.
+    let clear = "clear-site-data: \"storage\"\r\n";
+    assert!(got.head.contains(clear), "{}", got.head);
     // The session is for this way in only.
     web.cookie = cookie(&got);
     assert_eq!(ask(&web, "GET", overview, ours, "").status, 200);

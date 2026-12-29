@@ -5,7 +5,7 @@ import { clock } from "./dom.js";
 const BASE = "/api/v1";
 const WAIT = 20_000;
 /// An action that asks another machine is answered after 150 s at the latest.
-const LONG = 180_000;
+export const LONG = 180_000;
 /// A resource is asked for at most this often, however many events name it.
 export const APART = 1000;
 /// Kept for going back to a view; those on screen are always kept.

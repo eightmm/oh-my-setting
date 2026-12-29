@@ -1,6 +1,6 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
 import { apart, clean, h, morph, span } from "./dom.js";
-import { begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
+import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
 import { change } from "./project.js";
@@ -86,7 +86,8 @@ async function login(code) {
   draw();
   try {
     const [chosen, level, put] = [theme(), notices.level(), notices.seen()];
-    await post("/login", { code: code.trim() });
+    // The browser may empty its cache before it hands over the answer. Given up, the code is used and no login there.
+    await post("/login", { code: code.trim() }, {}, LONG);
     // The login clears what the browser kept.
     setTheme(chosen);
     notices.keep(level);

@@ -43,6 +43,9 @@ through which you logged in. If you did open it, log in with a new code and then
 
 A logout also removes from the browser what you wrote and did not send.
 
+A login at `127.0.0.1` also empties the cache of the browser, of every site. A full one can hold the
+login for a while. A login through Tailscale does not: nobody else can serve there.
+
 ## Letting it act
 
 `oms web --control` starts a server that can act, and the code it prints is for a login that
