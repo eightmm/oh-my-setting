@@ -4171,6 +4171,23 @@ times include the start and end of Pi. This is one session and one model with th
 whether later work goes as well from the shorter summary was not measured. Without a bound on
 the new text the model wrote whole sections again and took 251 and 260 s.
 
+### Workers in real use (2026-12-18 to 12-29)
+
+Read from the run records of one installation; no model was asked for this. In twelve days the
+mains of six real projects started 207 agent runs, over half of them in OMS's own repository.
+205 succeeded and two hit their time limit (120 and 300 s). None fell back to another provider.
+
+| | |
+|---|---|
+| Runs that may write | 106, of which 105 gave a patch |
+| Verdict noted by the main | 71 of the 106: 16 accepted, 50 in part, 3 rejected, 2 superseded |
+| Patch put in by OMS itself | 32; others were taken over by hand or not noted |
+| Median and 90th percentile of the time | Claude 71 and 153 s (115 runs), Antigravity 240 and 447 s (68), Codex 241 and 453 s (17), local Qwen4 5 and 76 s (7) |
+| Input read from the provider's cache | 85%, 89%, 96%, none known |
+
+So workers are used without being asked for and their patches mostly serve, if seldom as they
+are. What the main would have spent without them cannot be read from these records.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),
