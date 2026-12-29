@@ -554,7 +554,8 @@ For a held job on this cluster or an explicit `attach --stop`, a saved number or
 accounting row alone does not authorize release or cancellation. OMS checks the live
 queue for the job, a submit time and a working directory within the recorded remote
 worktree. Conflicting rows or a working directory outside it (including `--chdir`)
-can prevent control. The queue lookup and the action are not atomic.
+can prevent control. A job that left its copy with `--chdir` is followed if OMS saw it right after it submitted
+it; if not, nobody can tell it from another job of that number, and it ends as `lost`. The queue lookup and the action are not atomic.
 
 These limits stop mistakes. They are no wall: whoever may run commands as you can run
 `sbatch` as well. `on` without `--submit` refuses commands that name `sbatch`, `srun` or
@@ -566,7 +567,8 @@ takes a connection of its own to settle. A job `squeue`
 has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
 failed, and while the accounting is out of reach it stays open. One that only the accounting still
 shows as waiting or running, as after the loss of its node, does neither: after three such looks in a row
-it ends as `lost`, and a result that comes later still counts. Until then a new job stays on hold beside
+it ends as `lost`, and a result that comes later still counts. Only looks at least a minute apart count there. If
+Slurm gave its number to a later job that OMS submitted, it is `lost` at once, and that job's result is not taken for its own. Until then a new job stays on hold beside
 it, and `attach` or the timer looks again and releases that one. Of a failed job `attach` shows the end of its
 log and of its error file, when `--error` gave it one. For an array, OMS
 remembers observed task indices across restarts, even when the display retains only

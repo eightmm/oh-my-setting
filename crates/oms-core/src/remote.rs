@@ -367,8 +367,8 @@ impl Record {
     /// Whether a job that Slurm shows under this record's number is the one it
     /// submitted: numbers come round again, and a cluster set up anew starts over. It
     /// was not submitted before this record began (5 minutes for clocks that differ),
-    /// and it is in the directory Slurm named for it before. Not by a later submit
-    /// time: Slurm gives a requeued job a new one.
+    /// and it is in the directory Slurm named for it before, or else in the one it was
+    /// submitted from. Not by a later submit time: Slurm gives a requeued job a new one.
     pub fn owns(&self, job: &Job) -> bool {
         let Some(slurm) = &self.slurm else {
             return false;
@@ -377,8 +377,27 @@ impl Record {
             .submitted_at
             .is_some_and(|at| at < self.started_at - 300);
         let rows = &slurm.rows;
-        let elsewhere = !rows.is_empty() && !rows.iter().any(|r| r.directory == job.directory);
-        slurm.job.as_deref() == Some(&*job.id) && !older && !elsewhere
+        let there = match &rows[..] {
+            [] => self.directory.is_none() || job.directory.is_empty() || self.contains(job),
+            rows => rows.iter().any(|r| r.directory == job.directory),
+        };
+        slurm.job.as_deref() == Some(&*job.id) && !older && there
+    }
+    /// Whether a job is in the directory that this run was given there.
+    fn contains(&self, job: &Job) -> bool {
+        let root = self.directory.as_deref().filter(|s| !s.is_empty());
+        root.is_some_and(|root| Path::new(&job.directory).starts_with(root))
+    }
+    /// Why a job of this record waits on hold although OMS let it go, and what ends that.
+    fn on_hold_again(&self) -> Option<String> {
+        let slurm = self.slurm.as_ref().filter(|s| !s.held)?;
+        let yours = |r: &Job| r.reason.as_deref() == Some("JobHeldUser");
+        let row = slurm.rows.iter().find(|r| yours(r))?;
+        Some(format!(
+            "it was let go before, so you hold it, or Slurm since a restart: \
+             `scontrol release {}` on {} lets it go",
+            row.id, self.machine
+        ))
     }
 }
 
@@ -915,7 +934,10 @@ pub async fn start(
     save(store, &record)?;
     let limits = machine.submit.as_ref().filter(|_| asked.submit);
     let done = match (done, limits) {
-        (Ok(()), Some(limits)) => vet(&link, &mut record, limits, Some(asked.cwd)).await,
+        (Ok(()), Some(limits)) => {
+            let cwd = Some(asked.cwd);
+            vet(&link, &mut record, limits, cwd, true).await
+        }
         (Ok(()), None) => {
             finish(&link, cfg, &record, true, true, on).await;
             Ok(())
@@ -1213,13 +1235,8 @@ async fn outlast(
             let reason = slurm.rows.iter().find_map(|r| r.reason.clone());
             let reason = reason.map_or(String::new(), |r| format!(" ({r})"));
             on(Event::Note(format!("{}{reason}", slurm.state)));
-            let yours = |r: &Job| r.reason.as_deref() == Some("JobHeldUser");
-            if !slurm.held && slurm.rows.iter().any(yours) {
-                let (job, name) = (slurm.job.unwrap_or_default(), link.name);
-                on(Event::Note(format!(
-                    "it was let go before, so you hold it, or Slurm since a restart: \
-                     `scontrol release {job}` on {name} lets it go"
-                )));
+            if let Some(why) = record.on_hold_again() {
+                on(Event::Note(why));
             }
             told = slurm.state;
         }

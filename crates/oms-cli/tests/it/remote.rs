@@ -1929,6 +1929,74 @@ fn a_job_number_that_came_round_again_is_the_newest_submission() {
     assert_eq!(all["jobs"][0]["oms"], second.as_str(), "{all:#}");
 }
 
+/// A power loss there can make Slurm forget a job and give its number to the next one.
+#[test]
+fn a_number_that_slurm_gave_again_brings_no_result_to_the_run_before() {
+    let rig = rig();
+    cluster(&rig);
+    let kept = |id: &str| run(&rig, id)["remote"].take();
+    let forgotten = |job: &str| fs::remove_file(rig.home.join("far/slurm").join(job)).unwrap();
+    let ends = |id: &str| {
+        ended_ago(&rig, id, 100);
+        pause_over(&rig);
+        tick(&rig);
+        kept(id)
+    };
+    // The next submission of OMS has it, from a copy of its own.
+    let (old, job, _) = on_hold(&rig, &rig.repo, &["a.sh"]);
+    forgotten(&job);
+    let next = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "b.sh"]);
+    assert!(out(&next).contains(&format!("as job {job}")), "{next:?}");
+    set(&rig, &job, 1, "COMPLETED");
+    let lost = ends(&old);
+    assert_eq!(lost["progress"]["state"], "lost", "{lost}");
+    let why = |job: &str, next: &str| format!("Slurm gave its number {job} to {next}");
+    assert_eq!(lost["why"], why(&job, &id(&next)));
+    assert_eq!(ends(&id(&next))["progress"]["code"], 0);
+    // Or in the same directory, where nothing else tells the two apart.
+    let words = ["on", "lab", "--submit", "--in", "~", "--", "--time=1:00:00"];
+    let old = id(&rig.cli(&[&words[..], &["a.sh"]].concat()));
+    let job = kept(&old)["slurm"]["job"].take();
+    forgotten(job.as_str().unwrap());
+    let (next, job, _) = on_hold(&rig, &rig.repo, &["--in", "~", "b.sh"]);
+    let later = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() + 1;
+    set(&rig, &job, 8, &later.to_string());
+    let stop = rig.cli(&["attach", &old, "--stop"]);
+    assert!(err(&stop).contains(&why(&job, &next)), "{stop:?}");
+    assert!(!rig.read("far/slurm/calls").contains("scancel"));
+    assert_eq!(ends(&next)["slurm"]["held"], false);
+    set(&rig, &job, 1, "COMPLETED");
+    assert_eq!(ends(&next)["progress"]["code"], 0);
+    // Nor does the old one take that end when the user asks for it.
+    rig.cli(&["attach", &old]);
+    assert_eq!(kept(&old)["progress"]["state"], "lost");
+    assert_eq!(kept(&old)["why"], why(&job, &next));
+    // Or a job that the user submitted by hand, somewhere else.
+    let (old, job, _) = on_hold(&rig, &rig.repo, &["c.sh"]);
+    set(&rig, &job, 6, "/by/hand");
+    set(&rig, &job, 1, "COMPLETED");
+    let kept = ends(&old);
+    assert_eq!(kept["progress"]["state"], "running", "{kept}");
+    assert_eq!(kept["slurm"]["state"], "no longer known to Slurm");
+
+    // One that leaves its copy with --chdir is known by what the first look showed: OMS does
+    // not let it go, and still follows it once the user has.
+    let words = ["on", "lab", "--submit", "--", "--chdir=/elsewhere"];
+    let sent = rig.cli(&[&words[..], &["--time=1:00:00", "d.sh"]].concat());
+    assert!(
+        err(&sent).contains("cannot confirm that held job"),
+        "{sent:?}"
+    );
+    let away = id(&sent);
+    let job = run(&rig, &away)["remote"]["slurm"]["job"].take();
+    let job = job.as_str().unwrap();
+    set(&rig, job, 1, "RUNNING");
+    set(&rig, job, 2, "None");
+    assert_eq!(ends(&away)["slurm"]["state"], "RUNNING");
+    set(&rig, job, 1, "COMPLETED");
+    assert_eq!(ends(&away)["progress"]["code"], 0);
+}
+
 /// Slurm 19.05 has no `--me`, HetJobID or separator of fields in its lists.
 #[test]
 fn an_old_slurm_says_the_same_as_a_new_one() {

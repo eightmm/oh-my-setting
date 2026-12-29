@@ -84,7 +84,7 @@ pub(super) async fn settle(
         Some(turn) => turn,
         None => turn(link.store, link.name).await?,
     };
-    vet(link, record, limits, cwd).await
+    vet(link, record, limits, cwd, false).await
 }
 
 /// Settles the submission among these runs that waits longest for it, one a look, where a
@@ -177,7 +177,7 @@ pub(super) async fn let_go(link: &Link<'_>, ids: &[String]) {
         return;
     };
     // Another submission waits for its turn meanwhile.
-    let done = vet(link, &mut record, limits, Some(&cwd));
+    let done = vet(link, &mut record, limits, Some(&cwd), false);
     let done = tokio::time::timeout(BRIEF, done).await.unwrap_or_else(|_| {
         let why = format!("its check took more than {} s", BRIEF.as_secs());
         Err(Failure::new(FailureKind::Timeout, why))
@@ -369,7 +369,8 @@ pub(crate) async fn confirmed(
         set.spawn(async move {
             let mut confirmed = Vec::new();
             let link = Link::new(&store, &name, &machine);
-            records.retain(|r| link.holds(r));
+            let all = super::records(&store);
+            records.retain(|r| link.holds(r) && successor(&link, &all, r).is_none());
             if records.is_empty() || !asked && resting(&link) > 0 {
                 return confirmed;
             }
@@ -445,12 +446,14 @@ pub(super) fn submits(command: &str) -> bool {
 }
 
 /// Lets a job go that keeps to the user's limits, and cancels one that does not. It
-/// was submitted on hold: only Slurm knows what all its options add up to.
+/// was submitted on hold: only Slurm knows what all its options add up to. `sent` is whether
+/// that was just now, so that the job of its number is surely this one.
 pub(super) async fn vet(
     link: &Link<'_>,
     record: &mut Record,
     limits: &Submit,
     cwd: Option<&Path>,
+    sent: bool,
 ) -> Result<()> {
     let seen = look(link, true, 0).await?;
     let Some(seen) = seen.value.filter(|_| seen.error.is_none()) else {
@@ -464,6 +467,9 @@ pub(super) async fn vet(
     };
     // With what that look found out about this one.
     *record = load(link.store, &record.id)?;
+    if !record.live() {
+        return Ok(());
+    }
     let slurm = record.slurm.get_or_insert_default();
     let stopping = slurm.stopping;
     let job = slurm.job.clone().unwrap_or_default();
@@ -477,6 +483,13 @@ pub(super) async fn vet(
             ),
         ));
     }
+    if sent && slurm.rows.is_empty() {
+        // `--chdir` took it out of its copy. From now on it is known by where it is.
+        slurm.rows = rows.iter().copied().take(MOST_ROWS).cloned().collect();
+        learn(record, &seen);
+        save(link.store, record)?;
+    }
+    let slurm = record.slurm.get_or_insert_default();
     let tasks = rows.iter().map(|r| r.tasks()).fold(0, u64::saturating_add);
     slurm.covers(rows.iter().copied(), tasks);
     // Somebody let it go, or the answer to that was lost: it may run, and is left alone.
@@ -654,16 +667,10 @@ impl Found {
     /// A recorded number alone may now belong to someone else's job. Require
     /// live queue evidence, and refuse conflicting rows of the same array.
     fn confirms(&self, record: &Record, job: &str) -> bool {
-        let Some(root) = record.directory.as_deref().filter(|s| !s.is_empty()) else {
-            return false;
-        };
         let queue = self.jobs.get(..self.queued).unwrap_or_default();
         let mut live = false;
         for row in queue.iter().filter(|row| row.id == job) {
-            if !record.owns(row)
-                || row.submitted_at.is_none()
-                || !Path::new(&row.directory).starts_with(root)
-            {
+            if !record.owns(row) || row.submitted_at.is_none() || !record.contains(row) {
                 return false;
             }
             live |= row.live();
@@ -816,9 +823,20 @@ pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading
         // A record can reopen while the answer is in flight. Within the same
         // second, only the caller that actually queried it knows it was live.
         let asked = reading.tried_at / 1000;
+        let all = records(link.store);
         for mut record in
             live().filter(|r| r.seen_at < asked || (r.seen_at == asked && queried.contains(&r.id)))
         {
+            if let Some(next) = successor(link, &all, &record) {
+                record.progress = Progress::Lost;
+                record.seen_at = reading.observed_at;
+                record.because(&next);
+                if let Some(slurm) = &mut record.slurm {
+                    slurm.held = false;
+                }
+                save(link.store, &record)?;
+                continue;
+            }
             // Accounting that does not answer has not seen a job that left the queue.
             let known =
                 record.slurm.is_none() || !found.blind || found.jobs.iter().any(|j| record.owns(j));
@@ -831,6 +849,21 @@ pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading
         }
     }
     Ok(reading)
+}
+
+/// Which later run has the job number of this one, if any does. Slurm gives a number again
+/// only once it has no such job any more, and one submission to a machine comes after another.
+fn successor(link: &Link<'_>, all: &[Record], record: &Record) -> Option<String> {
+    let number = |r: &Record| r.slurm.as_ref()?.job.clone();
+    let when = |r: &Record| (r.started_at, r.started_ms);
+    let job = number(record)?;
+    let next = all.iter().find(|r| {
+        r.machine == record.machine
+            && when(r) > when(record)
+            && number(r).as_ref() == Some(&job)
+            && link.holds(r)
+    })?;
+    Some(format!("Slurm gave its number {job} to {}", next.id))
 }
 
 /// Takes over what a look found; false when it says nothing about this one.
@@ -1011,6 +1044,9 @@ pub(super) async fn again(
     let Some(job) = job.filter(|_| !record.live()) else {
         return Ok(true);
     };
+    if successor(link, &records(link.store), record).is_some() {
+        return Ok(true);
+    }
     let asked = ask(link, "", "", &job, "1").await.ok().filter(|f| !f.blind);
     let Some(Found { jobs, clock, .. }) = asked else {
         on(Event::Note(format!(
@@ -1091,6 +1127,9 @@ pub(super) async fn mine(link: &Link<'_>, record: &Record, job: &str) -> Result<
             ),
         ));
     };
+    if let Some(next) = successor(link, &records(link.store), record) {
+        return no(next);
+    }
     match found.jobs.iter().find(|j| j.id == job && !record.owns(j)) {
         Some(other) => no(format!(
             "job {job} on {} was submitted at {}, and {} began at {}: it is another job",
