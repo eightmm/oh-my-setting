@@ -11,7 +11,7 @@ use std::{
 /// each belongs to. Anthropic is left out on purpose: its terms keep plan logins
 /// inside its own client. So is `openai`: a sign-in at api.openai.com can be billed
 /// per token to an API organization, and nothing tells which.
-const PLANS: &[(&str, &str)] = &[
+pub const PLANS: &[(&str, &str)] = &[
     ("openai-codex", "chatgpt.com"),
     ("google-ai-ultra", "generativelanguage.googleapis.com"),
     ("github-copilot", "githubcopilot.com"),

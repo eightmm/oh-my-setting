@@ -9,6 +9,7 @@ import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { type Core, lasting, stateRoot } from "./core.ts";
 import { inTmux } from "./pane.ts";
+import { PLANS } from "./main.ts";
 
 const KIB = 1024;
 /** What a socket path may take: macOS has room for 103 bytes. */
@@ -231,6 +232,27 @@ export interface ChatHost {
 	busy(): boolean;
 }
 
+/** Only native account sign-ins which this Pi actually offers. Not a billing decision. */
+function signins(registry: ExtensionContext["modelRegistry"]): string[] {
+	return Object.keys(PLANS).filter((id) => {
+		try {
+			return !registry.getRegisteredProviderConfig(id) && !registry.getRegisteredNativeProvider(id)
+				&& typeof registry.getProvider(id)?.auth.oauth?.login === "function";
+		} catch { return false; }
+	});
+}
+
+/** Local registry metadata only. This does not test the login. */
+function auth(ctx: ExtensionContext, model: ExtensionContext["model"]): "oauth" | "configured" | "missing" | null {
+	if (!model) return null;
+	try {
+		const has: unknown = ctx.modelRegistry.hasConfiguredAuth(model);
+		if (has !== true) return has === false ? "missing" : null;
+		const oauth: unknown = ctx.modelRegistry.isUsingOAuth(model);
+		return oauth === true ? "oauth" : oauth === false ? "configured" : null;
+	} catch { return null; }
+}
+
 /**
  * Whether the file of a conversation holds the message; undefined if nobody can say, also where
  * it is only noted. It is read in pieces, since it can be large and Pi goes on meanwhile, and only
@@ -366,6 +388,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			turn: self.turn,
 			model: model ? cut(`${model.provider}/${model.id}`, KIB).text : null,
 			pictures: sees(model),
+			auth: auth(ctx, model),
 			sent: mine().slice(-TOLD).map(({ id, state, why, queued, entry }) => ({ id, state, why, queued, entry })),
 		};
 		const all = JSON.stringify([now, sessionManager.getLeafId()]);
@@ -380,6 +403,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		const said = live && words((live as { content?: unknown }).content);
 		return {
 			...greeting(ctx),
+			signins: signins(ctx.modelRegistry),
 			...page(ctx.sessionManager, { before: at("before"), after: at("after"), limit }),
 			live: said ? cut(said, SAID, true) : null,
 			tools: [...tools].slice(-GIVEN).map(([id, call]) => ({ id, name: call.name, args: args(call.args) })),
@@ -430,8 +454,8 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		const waiting = mine().filter((m) => m.state === "handed");
 		const refused =
 			state === "busy" ? why
-			: !ctx.model ? "no model is chosen; use /model in the terminal"
-			: !ctx.modelRegistry.hasConfiguredAuth(ctx.model) ? `${cut(ctx.model.provider, 100).text} has no login; use /login in the terminal`
+			: !ctx.model ? "no model is chosen; use /login if needed, then /model in Pi's host terminal"
+			: !ctx.modelRegistry.hasConfiguredAuth(ctx.model) ? `${cut(ctx.model.provider, 100).text} has no login; use /login in Pi's own terminal on its host, not here`
 			: barred ? barred
 			: waiting.length >= WAITING ? `${WAITING} messages wait already`
 			: waiting.some((m) => m.text === text) ? "the same words wait already"

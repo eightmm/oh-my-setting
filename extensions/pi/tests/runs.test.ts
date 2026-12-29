@@ -1009,7 +1009,7 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	assert.match(body(compared), /prepare 453ms \(n=1\), transfer 2s \(n=1\)/);
 	assert.match(body(compared), /queue 29s \(n=1\), execute 9s \(n=1\)/);
 	const jobs = JSON.parse(execFileSync(binary, ["jobs", "--cpus", "1", "--json"], { cwd: r.repo, encoding: "utf8" }));
-	assert.deepEqual(jobs.machines[0].timing, timing);
+	assert.deepEqual(jobs.machines.find((m: { name: string }) => m.name === "lab")?.timing, timing);
 	assert.equal(timing.phase_sum_secs, null, "no result receipt to include");
 	assert.deepEqual(timing.history.phase_sum, { samples: 0, range_secs: null });
 	assert.match(body(compared), /phase sum unknown \(n=0\)/);
@@ -1054,7 +1054,7 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	assert.match(body(collected), /request to collection 60s \(n=1\)/);
 	assert.equal(connections(), reads, "observing the receipt adds no SSH");
 	const cli = JSON.parse(execFileSync(binary, ["jobs", "--cpus", "1", "--json"], { cwd: r.repo, encoding: "utf8" }));
-	assert.deepEqual(cli.machines[0].timing, observed);
+	assert.deepEqual(cli.machines.find((m: { name: string }) => m.name === "lab")?.timing, observed);
 	assert.deepEqual([r.messages.length, r.calls().length], sent);
 });
 
