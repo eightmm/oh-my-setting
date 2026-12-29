@@ -5,16 +5,25 @@ import { clean, h } from "./dom.js";
 import { finder, formula } from "./math.js";
 
 const ADDRESS = /https?:\/\/[\x21\x23-\x3b\x3d\x3f-\x7e]*[A-Za-z0-9\/]/y;
-/// [words](address), where the address may hold a pair of brackets.
-const LINK = /\[((?:\\.|[^\[\]\\\n])+)\]\((https?:\/\/(?:[^\s()<>"]|\([^\s()<>"]*\))+)\)/y;
+/// [words](address "title"), where words and address may hold a pair of brackets.
+const LINK = /\[((?:\\.|[^\[\]\\\n]|\[[^\[\]\\\n]*\])+)\]\((https?:\/\/(?:[^\s()<>"]|\([^\s()<>"]*\))+)(?: +"[^"\n]*")?\)/y;
+const BREAK = /<br ?\/?>\n?/iy;
 const CODE = /`[^`\n]+`|```(?:[^`\n]|``?(?!`))+```|``(?:[^`\n]|`(?!`))+``/y;
 const ticks = (text) => /^`+/.exec(text)[0].length;
 /// Where something can begin that is not a plain word.
-const NEXT = /[`\\$*[]|~~|https?:\/\//g;
+const NEXT = /[`\\$*[<]|~~|https?:\/\//g;
 const ESCAPED = /[$*`~_#]/;
 const MARKS = { "*": (all) => h("em", null, all), "**": (all) => h("strong", null, all), "***": (all) => h("strong", null, h("em", null, all)), "~~": (all) => h("del", null, all) };
 const at = (pattern, text, i) => { pattern.lastIndex = i; return pattern.exec(text); };
 const NAME = /[A-Za-z0-9]/;
+/// Marks that wait at once: a list of *.py, *.js opens many and ends none.
+const OPEN = 50;
+/// The end of a word, as in API**s**. 2**3 is none.
+const WITHIN = /\*\*\w+\*\*(?!\w)/y;
+/// What touches a formula stays on its line, as far as it is no long word, nor the formula a long one.
+const SHORT = 60;
+const LEFT = /(?<![\w(])[\w(]{1,12}$/;
+const RIGHT = /[\w\uac00-\ud7a3-]{0,12}(?![\w\uac00-\ud7a3-])[.,;:!?)\]\u2026]{0,3}/y;
 
 const address = (href, ...body) => h("a", { href, target: "_blank", rel: "noopener noreferrer" }, body);
 function link([all, words, href]) {
@@ -54,8 +63,15 @@ function inline(text, links) {
         // It has lines of its own.
         words = words.replace(/\n$/, "");
         if (text[i] === "\n") i++;
+        put(formula(found));
+      } else if (found.tex.length > SHORT) put(formula(found));
+      else {
+        const left = LEFT.exec(words.slice(-13))?.[0] ?? "";
+        const right = at(RIGHT, text, i)?.[0] ?? "";
+        words = words.slice(0, words.length - left.length);
+        i += right.length;
+        put(left || right ? h("span.near", null, left, formula(found), right) : formula(found));
       }
-      put(formula(found));
     } else if (c === "\\") {
       const sign = text[i + 1] ?? "";
       words += ESCAPED.test(sign) ? sign : c + sign;
@@ -64,7 +80,11 @@ function inline(text, links) {
       const n = ticks(found[0]);
       put(h("code", null, n > 1 ? found[0].slice(n, -n).trim() : found[0].slice(n, -n)));
       i += found[0].length;
+    } else if (c === "<" && (found = at(BREAK, text, i))) {
+      put(h("br"));
+      i += found[0].length;
     } else if (c === "[" && links && (found = at(LINK, text, i))) {
+      if (text[i - 1] === "!") words = words.slice(0, -1); // a picture elsewhere is not fetched
       put(link(found));
       i += found[0].length;
     } else if (c === "h" && (found = at(ADDRESS, text, i))) {
@@ -78,12 +98,12 @@ function inline(text, links) {
       // `**bold *and both***` ends one after the other.
       if (n === 3 && open.at(-1)?.mark[0] === c && !open.some((o) => o.mark === mark)) mark = open.at(-1).mark;
       const [before, after] = [text[i - 1] ?? " ", text[i + mark.length] ?? " "];
-      const was = open.findIndex((o) => o.mark === mark);
+      const was = open.findLastIndex((o) => o.mark === mark);
       i += mark.length;
       if (was >= 0 && /\S/.test(before) && (mark !== "*" || !NAME.test(after))) {
         while (open.length > was + 1) end(false);
         end(true);
-      } else if (was < 0 && Object.hasOwn(MARKS, mark) && /\S/.test(after) && !NAME.test(before)) {
+      } else if (open.length < OPEN && Object.hasOwn(MARKS, mark) && /\S/.test(after) && (!NAME.test(before) || (mark === "**" && (!NAME.test(after) || at(WITHIN, text, i - 2))))) {
         put();
         open.push({ mark, nodes });
         nodes = [];
@@ -108,12 +128,13 @@ const QUOTE = /^\s{0,3}>\s?/;
 const RULE = /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const ROW = /^\s*\|/;
 /// What stands below the head of a table, and only there.
-const BELOW = /^[\s|:-]*-[\s|:-]*$/;
-const headed = (lines, i) => ROW.test(lines[i]) && lines[i + 1]?.includes("|") && BELOW.test(lines[i + 1]);
-const ITEM = /^(\s*)(?:[-*+]|(\d{1,4})[.)])\s+(.*)$/;
+const BELOW = /^[\s|:-]+$/;
+const headed = (line, below = "") => line.includes("|") && ["|", "-"].every((sign) => below.includes(sign)) && BELOW.test(below);
+/// `2026. 12. 29.` is a date and no list.
+const ITEM = /^(\s*)(?:[-*+]|(\d{1,4})[.)](?!\s+\d{1,4}[.)](?:\s|$)))\s+(.*)$/;
 const TASK = /^\[([ xX])\]\s+/;
 /// A formula of more lines, from the start of one.
-const SHOWN = /^\s*(\$\$(?!\$)|\\\[)(.*)$/;
+const SHOWN = /^\s*(\$\$(?!\$)|\\\[|\\begin\{(?:align|alignat|equation|gather)\*?\})(.*)$/;
 const indent = (line) => /^\s*/.exec(line)[0].length;
 
 /// The cells of a row. A | in code or in a formula ends none.
@@ -172,7 +193,7 @@ function blocks(lines, links, deep) {
   /// The last line of the formula that begins in line `i`, or `i` if none does.
   const shown = (i) => {
     const [, mark, rest] = SHOWN.exec(lines[i]) ?? [];
-    const close = mark === "\\[" ? "\\]" : mark;
+    const close = mark === "\\[" ? "\\]" : mark?.replace("begin", "end");
     if (!mark || rest.includes(close) || i < until[mark]) return i;
     let to = i + 1;
     // Signs with a line of their own may have empty lines between them.
@@ -222,10 +243,11 @@ function blocks(lines, links, deep) {
     } else if (RULE.test(line)) {
       flush();
       put(h("hr"));
-    } else if (headed(lines, i)) {
+    } else if (headed(line, lines[i + 1])) {
       flush();
+      const row = ROW.test(line) ? ROW : /\|/;
       const body = [line, lines[++i]];
-      while (i + 1 < lines.length && ROW.test(lines[i + 1])) body.push(lines[++i]);
+      while (i + 1 < lines.length && row.test(lines[i + 1])) body.push(lines[++i]);
       put(table(body, links));
     } else if (sign) {
       flush();

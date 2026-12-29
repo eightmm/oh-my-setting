@@ -188,12 +188,14 @@ Commands, reads and other steps between two things that were said stand on one l
 commands, read 2 files", which opens to all of them and says if one failed.
 
 What Pi and workers write is drawn as Markdown, as is a `.md` file under [Files](#fetched-files). Formulas
-stand between `$…$` or `\(…\)`, or `$$…$$`, `\[…\]` or a ` ```math ` block for one on lines of its own;
-chemistry is `\ce{…}`. A price or `$HOME` stays text. One that is too wide scrolls in its place, a copy has its source,
-and what cannot be drawn, is longer than 4,000 characters or nests very deep is shown as it was
-written. A link that Pi writes as `[words](address)` names the host that it leads to beside them; a
-worker's stays text. [KaTeX](https://katex.org) draws the formulas. It comes from OMS itself,
-once a page has one; what it is and its licences are in `crates/oms-cli/src/web/ui/katex/`, and the
+stand between `$…$` or `\(…\)`, or `$$…$$`, `\[…\]`, `\begin{align}…\end{align}` or a ` ```math ` block
+for one on lines of its own; chemistry is `\ce{…}` or `H$_2$O`. A price or `$HOME` stays text. One that is
+too wide scrolls in its place, and a copy has its source. As it was written stays what cannot be
+drawn, what is longer than 4,000 characters, very deep or very large, and what defines commands of its own.
+A page draws about 300 large ones at once, those nearest to where you read. A link that Pi writes as
+`[words](address)` names the host that it leads to beside them; a worker's stays text. A picture
+elsewhere is a link too. [KaTeX](https://katex.org) draws the formulas. It comes from OMS itself, once
+a page has one; what it is and its licences are in `crates/oms-cli/src/web/ui/katex/`, and the
 server gives the licences at `/katex/LICENSES.txt`.
 
 OMS asks the Pi processes themselves. Of what they say it keeps only the first 300 bytes of the last

@@ -254,9 +254,10 @@ aside .facts dt { line-height: 18px; }
 .host { color: var(--dim); font-size: .85em; }
 .host::before { content: "("; }
 .host::after { content: ")"; }
-.wide { overflow-x: auto; background: var(--sheet); border-radius: 12px; }
+.wide { --under: var(--sheet); overflow-x: auto; background-color: var(--sheet); border-radius: 12px; }
 .wide table { width: max-content; min-width: 100%; }
-.wide th, .wide td { padding: 7px 14px; font-size: 14px; line-height: 22px; word-break: keep-all; max-width: 32ch; overflow-wrap: break-word; }
+.wide th, .wide td { padding: 7px 14px; font-size: 14px; line-height: 22px; word-break: keep-all; max-width: min(32ch, 45vw); overflow-wrap: break-word; }
+.wide :is(th, td):has(.math) { max-width: 32ch; }
 .wide thead th { color: var(--ink); font-weight: 650; background: var(--raise); }
 .wide .right { text-align: right; font-variant-numeric: tabular-nums; }
 .wide .middle { text-align: center; }
@@ -283,13 +284,25 @@ aside .facts dt { line-height: 18px; }
 .t-word { color: var(--accent); }
 .t-gone { color: var(--bad); }
 
-/* A formula is in a box as wide as its text at most, and scrolls there. */
+/* A formula is in a box as wide as its text at most, and scrolls there. Its signs may stand 2px
+   out of that, which are no reason for a scrollbar. */
 .math { display: inline-flex; max-width: 100%; white-space: normal; word-break: normal; overflow-wrap: normal; }
-.math > .katex { overflow: auto hidden; padding: 2px 0; margin: -2px 0; font-size: 1.12em; font-family: KaTeX_Main, Pretendard, system-ui, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
-/* The shade at an edge is there as long as more of it is behind that edge: it stays while its cover scrolls. */
-.math.display { --shade: light-dark(rgb(18 34 43 / .11), rgb(0 0 0 / .55)); display: block; overflow: auto hidden; margin: 8px 0; padding: 6px 0;
-  background: linear-gradient(90deg, var(--page) 40%, transparent) left / 40px 100% no-repeat local, linear-gradient(270deg, var(--page) 40%, transparent) right / 40px 100% no-repeat local,
-    linear-gradient(90deg, var(--shade), transparent) left / 12px 100% no-repeat scroll, linear-gradient(270deg, var(--shade), transparent) right / 12px 100% no-repeat scroll; }
+.math > .katex { overflow: auto hidden; padding: 4px 2px; margin: -4px -2px; font-size: 1.12em; font-family: KaTeX_Main, Pretendard, system-ui, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
+.math.display { display: block; overflow: auto hidden; margin: 8px -2px; padding: 6px 2px; }
+/* A browser may break a line at every box, also before what belongs to the formula. */
+.near { display: inline-flex; align-items: last baseline; max-width: 100%; }
+.near > .math { min-width: 0; }
+/* The source is words like any other. */
+:is(.near, .math:not(.display)):has(code) { display: inline; }
+/* The shade at an edge is there as long as more is behind that edge: it stays while its cover scrolls. */
+.math.display, .wide { --shade: light-dark(rgb(18 34 43 / .11), rgb(0 0 0 / .55));
+  background-image: linear-gradient(90deg, var(--under, var(--page)) 40%, transparent), linear-gradient(270deg, var(--under, var(--page)) 40%, transparent),
+    linear-gradient(90deg, var(--shade), transparent), linear-gradient(270deg, var(--shade), transparent);
+  background-position: left, right, left, right; background-size: 40px 100%, 40px 100%, 12px 100%, 12px 100%; background-repeat: no-repeat; background-attachment: local, local, scroll, scroll; }
+/* The number of a formula stands beside it, not on it. */
+.katex-display > .katex > .katex-html:has(> .katex-tag) { display: flex; align-items: baseline; width: max-content; min-width: 100%; }
+.katex-html:has(> .katex-tag)::before { content: ""; flex: 1; }
+.math > .katex-display > .katex > .katex-html > .katex-tag { position: static; flex: 1; padding-left: 1em; text-align: right; }
 .math > .katex-display { margin: 0; }
 .math > .katex-display > .katex { font-size: 1.15em; }
 .math > code { white-space: pre-wrap; }
