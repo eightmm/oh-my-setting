@@ -820,22 +820,18 @@ async fn frozen(repo: &Path, index: &Path) -> Result<Base> {
 
 async fn commit_tree(repo: &Path, tree: &str, parent: &str, date: &str) -> Result<String> {
     let date = format!("@{date} +0000");
-    let env: Vec<_> = [
-        ("NAME", "oms-v2"),
-        ("EMAIL", "oms-v2@localhost"),
-        ("DATE", &date),
-    ]
-    .iter()
-    .flat_map(|(what, value)| {
-        ["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_{what}"), Path::new(*value)))
-    })
-    .collect();
+    let env: Vec<_> = [("NAME", "oms"), ("EMAIL", "oms@localhost"), ("DATE", &date)]
+        .iter()
+        .flat_map(|(what, value)| {
+            ["AUTHOR", "COMMITTER"].map(|who| (format!("GIT_{who}_{what}"), Path::new(*value)))
+        })
+        .collect();
     let env: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), *v)).collect();
     let mut args = vec!["-c", "commit.gpgSign=false", "commit-tree", tree];
     if !parent.is_empty() {
         args.extend(["-p", parent]);
     }
-    args.extend(["-m", "oms-v2 snapshot"]);
+    args.extend(["-m", "oms snapshot"]);
     let made = git(repo, &args, &env).await?;
     Ok(made.trim().into())
 }

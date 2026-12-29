@@ -5,7 +5,7 @@ use crate::types::{Happened, RunStatus};
 use RunStatus::*;
 
 fn store(name: &str) -> Store {
-    let root = std::env::temp_dir().join(format!("oms-v2-remote-{name}-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("oms-remote-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     Store::open(&root).unwrap()
 }

@@ -196,7 +196,7 @@ run("after a push the model hears once how to wait for the checks", async (r) =>
 	assert.match((await result("gh pr create --fill", said("https://github.com/someone/thing/pull/5"))).content[1].text, /oms ci/);
 	assert.equal((await result("gh pr ready 5", said('✓ Pull request someone/thing#5 is marked as "ready for review"'))).content.length, 2);
 	assert.equal(await result("gh pr view 5", said("https://github.com/someone/thing/pull/5")), undefined);
-	for (const other of ["git status", "git stash push", "git push && oms ci", "git push && oms-v2 ci", "git push --dry-run"]) assert.equal(await result(other, pushed), undefined, other);
+	for (const other of ["git status", "git stash push", "git push && oms ci", "git push --dry-run"]) assert.equal(await result(other, pushed), undefined, other);
 	assert.equal(await result("git push", { ...pushed, isError: true }), undefined);
 	for (const text of ["Everything up-to-date", "To https://github.com/someone/thing.git\n - [deleted]         old", "To https://github.com/someone/else.git\n   1a2b3c4..5d6e7f8  x -> x"]) {
 		assert.equal(await result("git push", said(text)), undefined, text);
@@ -323,7 +323,7 @@ run("half a character in a command is an answer, not silence", async (r) => {
 });
 
 test("a core that is slow to answer holds up neither the start nor the end", async () => {
-	const dir = mkdtempSync(join(tmpdir(), "oms-v2-slow-"));
+	const dir = mkdtempSync(join(tmpdir(), "oms-slow-"));
 	const slow = join(dir, "core");
 	writeFileSync(slow, `#!/bin/sh\nwhile [ ! -e ${dir}/go ]; do sleep 0.05; done\nexec ${binary} "$@"\n`, { mode: 0o755 });
 	for (const answers of [true, false]) {

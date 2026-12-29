@@ -84,7 +84,7 @@ export function finish(r: Rig, jobs: Record<string, string>, state = "COMPLETED"
 }
 
 export function rig(options: { bin?: string } = {}): Rig {
-	const home = realpathSync(mkdtempSync(join(tmpdir(), "oms-v2-pi-")));
+	const home = realpathSync(mkdtempSync(join(tmpdir(), "oms-pi-")));
 	const repo = join(home, "repo");
 	mkdirSync(join(home, "bin"));
 	mkdirSync(repo);

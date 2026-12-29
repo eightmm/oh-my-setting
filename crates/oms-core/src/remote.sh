@@ -11,7 +11,7 @@ no() {
 	exit 0
 }
 place() { case $1 in "~" | "~/"*) printf '%s' "$HOME${1#\~}" ;; *) printf '%s' "$1" ;; esac }
-base=$(place "$ROOT")/.oms-v2
+base=$(place "$ROOT")/.oms
 home=$base/$PROJECT
 run=$home/runs/$ID
 me="${HOSTNAME:-$(hostname)} $(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"

@@ -7,7 +7,7 @@ import { Type } from "typebox";
 import { changes } from "./changes.ts";
 import { chat } from "./chat.ts";
 import { type Approval, Consent, denied, type SessionGuard } from "./consent.ts";
-import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
+import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, replaced } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Revision, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
@@ -67,9 +67,9 @@ function heightIn(args: string): HudHeight | undefined {
 	return rows >= 2 && rows <= 60 ? rows : undefined;
 }
 
-const KEPT = Symbol.for("oms-v2.kept");
+const KEPT: unique symbol = lasting("kept") as never;
 /** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
-const CHOSEN = Symbol.for("oms-v2.chosen");
+const CHOSEN: unique symbol = lasting("chosen") as never;
 const shelf = globalThis as {
 	[KEPT]?: Kept;
 	[CHOSEN]?: { deferred?: Deferred[]; limited?: boolean; footer?: boolean; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };

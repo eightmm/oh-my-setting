@@ -35,7 +35,7 @@ fn names_that_hold_secrets_are_known_also_quoted_or_in_a_key_directory() {
 
 #[tokio::test]
 async fn an_edit_of_a_private_file_is_not_sent_and_still_tells_runs_apart() {
-    let tmp = std::env::temp_dir().join(format!("oms-v2-send-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oms-send-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let repo = tmp.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -111,7 +111,7 @@ fn sh(dir: &Path, script: &str) -> String {
 
 #[tokio::test]
 async fn a_worker_copy_has_dirty_files_and_returns_an_applicable_patch() {
-    let tmp = std::env::temp_dir().join(format!("oms-v2-ws-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oms-ws-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let repo = tmp.join("repo");
     std::fs::create_dir_all(repo.join("sub")).unwrap();
@@ -209,7 +209,7 @@ fn entries(repo: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn copies_come_and_go_only_between_the_changes_of_other_worktrees() {
-    let tmp = std::env::temp_dir().join(format!("oms-v2-entry-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oms-entry-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let repo = tmp.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -271,7 +271,7 @@ async fn copies_come_and_go_only_between_the_changes_of_other_worktrees() {
 
 #[tokio::test]
 async fn copies_get_their_files_at_once_and_a_failure_in_the_words_of_git() {
-    let tmp = std::env::temp_dir().join(format!("oms-v2-files-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oms-files-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let repo = tmp.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -309,7 +309,7 @@ async fn copies_get_their_files_at_once_and_a_failure_in_the_words_of_git() {
 
 #[tokio::test]
 async fn a_turn_is_compared_with_the_files_before_it() {
-    let tmp = std::env::temp_dir().join(format!("oms-v2-turn-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oms-turn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
     let (repo, index) = (tmp.join("repo"), tmp.join("index"));
@@ -389,7 +389,7 @@ async fn a_turn_is_compared_with_the_files_before_it() {
 
 #[tokio::test]
 async fn an_overview_counts_without_touching_the_repository() {
-    let tmp = std::env::temp_dir().join(format!("oms-v2-over-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oms-over-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let repo = tmp.join("app");
     std::fs::create_dir_all(repo.join("sub")).unwrap();
@@ -456,7 +456,7 @@ async fn an_overview_counts_without_touching_the_repository() {
 
 #[tokio::test]
 async fn large_nested_and_oddly_named_untracked_files() {
-    let tmp = std::env::temp_dir().join(format!("oms-v2-big-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oms-big-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let repo = tmp.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -490,7 +490,7 @@ async fn large_nested_and_oddly_named_untracked_files() {
 
 #[tokio::test]
 async fn what_a_patch_cannot_carry_is_named() {
-    let tmp = std::env::temp_dir().join(format!("oms-v2-lost-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oms-lost-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let repo = tmp.join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -579,7 +579,7 @@ async fn what_a_patch_cannot_carry_is_named() {
 
 #[tokio::test]
 async fn new_python_cache_files_are_shelved_not_adopted_or_lost() {
-    let tmp = std::env::temp_dir().join(format!("oms-v2-pyc-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oms-pyc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let repo = tmp.join("repo");
     std::fs::create_dir_all(repo.join("pkg/__pycache__")).unwrap();
@@ -626,7 +626,7 @@ async fn new_python_cache_files_are_shelved_not_adopted_or_lost() {
 
 #[tokio::test]
 async fn a_conflict_whose_file_became_something_else_is_no_trouble() {
-    let tmp = std::env::temp_dir().join(format!("oms-v2-conflict-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("oms-conflict-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let repo = tmp.join("repo");
     std::fs::create_dir_all(&repo).unwrap();

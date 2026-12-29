@@ -78,19 +78,30 @@ export interface CoreOptions {
 	revision?: string;
 }
 
-export function findCore(): string {
-	if (process.env.OMS_BIN) return process.env.OMS_BIN;
-	const installed = ["oms", "oms-v2"].map((name) => join(homedir(), ".local", "bin", name));
-	return installed.find((path) => existsSync(path)) ?? "oms";
+/**
+ * Where something outlasts /reload. What an extension of the former name left there is taken
+ * over, so that the first /reload after the update loses no core, pane or choice.
+ */
+export function lasting(name: string): symbol {
+	const all = globalThis as { [key: symbol]: unknown };
+	const [key, former] = [Symbol.for(`oms.${name}`), Symbol.for(`oms-v2.${name}`)];
+	if (former in all) {
+		all[key] ??= all[former];
+		delete all[former];
+	}
+	return key;
 }
 
-/** The core's state folder; an earlier install's `oms-v2` while there is no `oms`. */
+export function findCore(): string {
+	if (process.env.OMS_BIN) return process.env.OMS_BIN;
+	const installed = join(homedir(), ".local", "bin", "oms");
+	return existsSync(installed) ? installed : "oms";
+}
+
+/** The core's state folder. */
 export function stateRoot(): string {
 	const xdg = process.env.XDG_STATE_HOME;
-	const state = xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".local/state");
-	const root = join(state, "oms");
-	const legacy = join(state, "oms-v2");
-	return !existsSync(root) && existsSync(legacy) ? legacy : root;
+	return join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".local/state"), "oms");
 }
 
 /** A fresh presence check without starting the core just to ask. */

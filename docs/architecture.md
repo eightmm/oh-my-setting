@@ -997,7 +997,7 @@ the session runs `select-pane -l` for a pane that has it. tmux 3.4 keeps a hook 
 pane in its session, so a hook per pane would replace that of a Pi in another window. The
 pane that closes last removes the hook, if it is still OMS's. With mouse mode most
 terminals select text with Shift held while dragging.
-Automatic panes open only in the OMS tmux server (`-L oms-v2`), never in yours. There the pane
+Automatic panes open only in the OMS tmux server (`-L oms`), never in yours. There the pane
 stands apart from Pi: a heavy border line in the theme's border colour (tmux 3.2 and later;
 earlier ones keep a thin line) and the background of a pending tool (tmux 3.1 and later).
 Both are options of that window and pane only, set again after /reload. A title on the
@@ -1833,7 +1833,7 @@ Who looks:
 - `oms schedule tick` starts the agent work and looks at [remote runs](machines.md#when-nobody-looks) that are due, neither
   waiting for the other. A round of looks begins once the last one is over, so a long transfer from one machine holds up
   the looks at the others. While there is any of both, the core, `oms on` and `oms attach` arm a
-  transient systemd user timer, `oms-v2-schedule-<hash of the state directory>`, with
+  transient systemd user timer, `oms-schedule-<hash of the state directory>`, with
   `--collect`, which runs the tick 30 seconds after the last one ended. Nothing is installed:
   systemd forgets it at a reboot, and at logout unless the user lingers; the next core arms it
   again, and what fell due meanwhile fires once, late. OMS passes `systemd-run` the worker

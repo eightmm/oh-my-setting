@@ -21,34 +21,19 @@ pub struct Paths {
 impl Paths {
     pub fn from_env() -> Result<Self> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let base = |var: &str, fallback: &str, entry: &str| -> Result<PathBuf> {
+        let base = |var: &str, fallback: &str| -> Result<PathBuf> {
             // XDG requires absolute paths; a relative value is ignored.
             let root = std::env::var_os(var)
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .or_else(|| home.as_ref().map(|h| h.join(fallback)))
                 .ok_or_else(|| Failure::invalid(format!("set HOME or {var}")))?;
-            let new = root.join("oms");
-            let old = root.join("oms-v2");
-            // A pre-existing config directory may contain unrelated files.
-            let current = new.join(entry);
-            let legacy = old.join(entry);
-            if !legacy.try_exists()? {
-                return Ok(new);
-            }
-            if current.try_exists()? && current.canonicalize()? != legacy.canonicalize()? {
-                return Err(Failure::invalid(format!(
-                    "both {} and {} exist; resolve the conflict before using OMS",
-                    current.display(),
-                    legacy.display()
-                )));
-            }
-            Ok(old)
+            Ok(root.join("oms"))
         };
         Ok(Self {
-            config: base("XDG_CONFIG_HOME", ".config", "config.toml")?,
-            state: base("XDG_STATE_HOME", ".local/state", "")?,
-            data: base("XDG_DATA_HOME", ".local/share", "pi")?,
+            config: base("XDG_CONFIG_HOME", ".config")?,
+            state: base("XDG_STATE_HOME", ".local/state")?,
+            data: base("XDG_DATA_HOME", ".local/share")?,
         })
     }
     pub fn config_file(&self) -> PathBuf {
@@ -286,7 +271,7 @@ pub struct Machine {
     pub host: Option<String>,
     pub role: Role,
     pub scheduler: Option<Scheduler>,
-    /// OMS keeps its copies of projects in `.oms-v2` below this directory.
+    /// OMS keeps its copies of projects in `.oms` below this directory.
     pub root: String,
     /// Named to commands as `$OMS_DATA` and `$OMS_SCRATCH`.
     pub data: Option<String>,
@@ -1159,29 +1144,26 @@ impl Project {
     pub fn load(cwd: &Path) -> Result<Self> {
         let mut all = Self::default();
         for dir in cwd.ancestors() {
-            // Both names apply: adding an empty new file must not lift a deny.
-            for name in [".oms.toml", ".oms-v2.toml"] {
-                let file = dir.join(name);
-                let wrong = |e: String| Failure::invalid(format!("{}: {e}", file.display()));
-                match Self::read(&file) {
-                    Ok(text) => {
-                        let found: Self =
-                            toml::from_str(&text).map_err(|e| wrong(toml_error(&text, &e)))?;
-                        for name in &found.deny_providers {
-                            let pi = name.strip_prefix("pi/").is_some_and(|p| !p.is_empty());
-                            if !pi && Kind::parse(name).is_none() {
-                                let known = Kind::ALL.map(Kind::id).join(", ");
-                                return Err(wrong(format!(
-                                    "unknown provider `{name}`; use one of {known} or `pi/<provider>`"
-                                )));
-                            }
+            let file = dir.join(".oms.toml");
+            let wrong = |e: String| Failure::invalid(format!("{}: {e}", file.display()));
+            match Self::read(&file) {
+                Ok(text) => {
+                    let found: Self =
+                        toml::from_str(&text).map_err(|e| wrong(toml_error(&text, &e)))?;
+                    for name in &found.deny_providers {
+                        let pi = name.strip_prefix("pi/").is_some_and(|p| !p.is_empty());
+                        if !pi && Kind::parse(name).is_none() {
+                            let known = Kind::ALL.map(Kind::id).join(", ");
+                            return Err(wrong(format!(
+                                "unknown provider `{name}`; use one of {known} or `pi/<provider>`"
+                            )));
                         }
-                        all.deny_providers.extend(found.deny_providers);
-                        all.deny_machines.extend(found.deny_machines);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(wrong(e.to_string())),
+                    all.deny_providers.extend(found.deny_providers);
+                    all.deny_machines.extend(found.deny_machines);
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(wrong(e.to_string())),
             }
             if dir.join(".git").exists() {
                 break;
@@ -1293,7 +1275,7 @@ mod tests {
 
     #[test]
     fn an_account_that_cannot_work_is_refused_without_repeating_a_key() {
-        let state = std::env::temp_dir().join(format!("oms-v2-accounts-{}", std::process::id()));
+        let state = std::env::temp_dir().join(format!("oms-accounts-{}", std::process::id()));
         let load = |text: &str| toml::from_str::<Config>(text).unwrap().checked(&state);
         for n in [0, 2, 3, 1024, 1025] {
             assert_eq!(

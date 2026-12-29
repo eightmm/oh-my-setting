@@ -50,7 +50,7 @@ impl Desk {
         }
         let tmux = Tmux {
             tmp: rig.home.display().to_string(),
-            server: "oms-v2",
+            server: "oms",
         };
         Some(Self { tmux, rig })
     }
@@ -257,7 +257,7 @@ fn no_second_pi_starts_unseen() {
     let old = rig.home.join("schön");
     fs::create_dir(&old).unwrap();
     let made = Command::new("tmux")
-        .args(["-L", "oms-v2", "new-session", "-ds", "schön", "cat"])
+        .args(["-L", "oms", "new-session", "-ds", "schön", "cat"])
         .env("TMUX_TMPDIR", &desk.tmux.tmp)
         .env_remove("TMUX")
         .current_dir(&old)
@@ -353,7 +353,7 @@ fn no_second_pi_starts_unseen() {
         std::os::unix::fs::MetadataExt::ino(&at)
     );
     let made = Command::new("tmux")
-        .args(["-L", "oms-v2", "new-session", "-ds", "deep", "cat", ";"])
+        .args(["-L", "oms", "new-session", "-ds", "deep", "cat", ";"])
         .args(["set-option", "-t", "=deep:", "@oms-place", &place, ";"])
         .args(["set-option", "-Ft", "=deep:", "@oms-pane", "#{pane_id}"])
         .env("TMUX_TMPDIR", &desk.tmux.tmp)

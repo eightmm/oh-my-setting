@@ -42,16 +42,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const REVISION: &str = env!("OMS_REVISION");
 pub const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("OMS_REVISION"), ")");
 /// Version and revision as they stand in the file, where `oms doctor` reads them
-/// without running a binary it found. Keep the binary marker for older readers.
+/// without running a binary it found.
 pub static BUILD: &str = concat!(
-    "\0oms-v2 build ",
+    "\0oms build ",
     env!("CARGO_PKG_VERSION"),
     " ",
     env!("OMS_REVISION"),
     "\0"
 );
 /// The part of `BUILD` before the version.
-pub const BUILD_MARK: &str = "\0oms-v2 build ";
+pub const BUILD_MARK: &str = "\0oms build ";
 
 /// Version and revision of this build, read from `BUILD`, which keeps it in the file.
 pub fn build() -> (&'static str, &'static str) {

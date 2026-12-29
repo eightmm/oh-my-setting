@@ -675,7 +675,7 @@ mod tests {
 
     /// A file of these bytes, gone when `read` returns.
     fn with<T>(name: &str, bytes: &[u8], read: impl FnOnce(&Path) -> T) -> T {
-        let path = std::env::temp_dir().join(format!("oms-v2-job-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("oms-job-{name}-{}", std::process::id()));
         use std::io::Write;
         std::fs::File::create_new(&path)
             .unwrap()

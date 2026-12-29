@@ -391,7 +391,7 @@ fn a_broken_connection_is_taken_up_again_and_nothing_runs_twice() {
     fs::rename(&away, &far).unwrap();
     rig.put("far/go", "");
     // It ended while nobody followed, by a clock that is far ahead of this one.
-    let there = rig.home.join(format!("far/.oms-v2/{place}/runs/{id}"));
+    let there = rig.home.join(format!("far/.oms/{place}/runs/{id}"));
     eventually("it ends there", || there.join("exit").exists());
     for (name, at) in [("began", 2_000_000_000), ("exit", 2_000_000_005)] {
         let file = fs::File::options().write(true).open(there.join(name));
@@ -487,7 +487,7 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
         .spawn()
         .unwrap();
     let place = record["place"].as_str().unwrap();
-    let run = format!("far/.oms-v2/{place}/runs/{id}");
+    let run = format!("far/.oms/{place}/runs/{id}");
     fs::remove_file(rig.home.join(&run).join("exit")).unwrap();
     fs::remove_file(rig.home.join(&run).join("stopped")).unwrap();
     rig.put(&format!("{run}/pid"), &format!("{} 1\n", other.id()));
@@ -1648,7 +1648,7 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
     ];
     assert_eq!(rooms, want.map(|(a, b)| (Some(a), Some(b))));
     // Looking made nothing, and still says what is free where the root would be.
-    assert!(!rig.home.join("far/.oms-v2").exists());
+    assert!(!rig.home.join("far/.oms").exists());
     assert!(facts["rooms"][0]["free_kb"].as_u64().is_some(), "{bad}");
     assert!(
         bad["description"].to_string().contains("not there yet"),
@@ -1763,14 +1763,14 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
         "{all:?}"
     );
     assert_eq!(connections(&rig), before + 3);
-    assert!(!rig.home.join("far-login/.oms-v2").exists());
+    assert!(!rig.home.join("far-login/.oms").exists());
 
     // A root that is there, and one that a file stands in the way of.
     let root = |rig: &Rig| rig.json(&["machines", "lab", "--refresh"])["facts"]["rooms"][0].clone();
-    fs::create_dir(rig.home.join("far/.oms-v2")).unwrap();
+    fs::create_dir(rig.home.join("far/.oms")).unwrap();
     assert_eq!(root(&rig)["state"], "writable");
-    fs::remove_dir(rig.home.join("far/.oms-v2")).unwrap();
-    rig.put("far/.oms-v2", "");
+    fs::remove_dir(rig.home.join("far/.oms")).unwrap();
+    rig.put("far/.oms", "");
     assert_eq!(root(&rig)["state"], "uncreatable");
 }
 
@@ -2052,10 +2052,7 @@ fn a_run_whose_files_a_power_loss_emptied_is_lost_and_not_running() {
     let mark = format!(".local/state/oms/remote/{id}.follow");
     let saved = [&record, &mark].map(|name| (name, rig.read(name)));
     let running = || saved.iter().for_each(|(name, text)| rig.put(name, text));
-    let there = format!(
-        "far/.oms-v2/{}/runs/{id}",
-        live()["place"].as_str().unwrap()
-    );
+    let there = format!("far/.oms/{}/runs/{id}", live()["place"].as_str().unwrap());
     // The command itself ends; nothing may be read from what it leaves.
     rig.put("far/go", "");
     let file = |name: &str| rig.home.join(&there).join(name);
@@ -2326,7 +2323,7 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
     let lost = text.split("`oms attach ").nth(1).unwrap();
     let lost = lost.split('`').next().unwrap();
     // The controller may only be late: looks count once it had five minutes.
-    let runs = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+    let runs = fs::read_dir(rig.home.join("far/.oms")).unwrap();
     let trying = runs.map(|p| p.unwrap().path().join("runs").join(lost).join("trying"));
     let trying = trying.filter(|p| p.exists()).last().unwrap();
     let age = |secs| {
@@ -3697,7 +3694,7 @@ fn a_machine_name_that_means_another_place_settles_no_run() {
     let text = "started on lab.invalid (root ~), and lab means new (root ~) now";
     refused(command, &[], text);
     assert_eq!(state(command), "starting");
-    assert!(!rig.home.join("far-new/.oms-v2").exists());
+    assert!(!rig.home.join("far-new/.oms").exists());
     rig.config(&plain);
     rig.put("far/go", "");
     assert!(rig.cli(&["attach", command]).status.success());
@@ -4488,7 +4485,7 @@ fn on_hold(rig: &Rig, from: &Path, words: &[&str]) -> (String, String, String) {
     assert!(err(&sent).contains("nobody could check it"), "{sent:?}");
     let run = run(rig, &id(&sent))["remote"].take();
     let word = |of: &Value| of.as_str().unwrap().to_string();
-    let there = format!("far/.oms-v2/{}/runs/{}", word(&run["place"]), id(&sent));
+    let there = format!("far/.oms/{}/runs/{}", word(&run["place"]), id(&sent));
     (id(&sent), word(&run["slurm"]["job"]), there)
 }
 
@@ -4906,7 +4903,7 @@ fn what_a_machine_answers_without_is_given_up_after_a_week() {
     assert!(followed(&rig, &live).unwrap().0.unwrap() > 0);
     // What is there of it is gone, or another login node answers.
     let gone = |id: &str| {
-        let mut all = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+        let mut all = fs::read_dir(rig.home.join("far/.oms")).unwrap();
         let dir =
             all.find_map(|d| Some(d.ok()?.path().join("runs").join(id)).filter(|d| d.exists()));
         fs::remove_dir_all(dir.unwrap()).unwrap();
@@ -5681,7 +5678,7 @@ fn a_look_brings_the_results_of_a_job_that_nobody_followed() {
     results(&rig, &["out/*.json"]);
     fs::create_dir_all(rig.repo.join("exp")).unwrap();
     fs::create_dir_all(rig.home.join("far/disk")).unwrap();
-    symlink(rig.home.join("far/disk"), rig.home.join("far/.oms-v2")).unwrap();
+    symlink(rig.home.join("far/disk"), rig.home.join("far/.oms")).unwrap();
     // The answer of sbatch is lost: only its directory tells which job it is.
     let late = ["--", "--late", "--time=1:00:00", "job.sh"];
     let sent = rig.cli(&[&["on", "lab", "--submit"], &late[..]].concat());
@@ -5830,6 +5827,8 @@ fn only_copies_that_hold_nothing_of_value_go_and_only_when_asked() {
         .unwrap();
     fs::create_dir_all(place.join("mine")).unwrap();
     fs::write(place.join("mine/notes"), "mine").unwrap();
+    // Something else may have a folder of its own beside the projects.
+    rig.put("far/.oms/hooks/tree/keep", "theirs");
 
     let seen = copies(&rig, &["storage", "--size"]);
     assert_eq!(seen.len(), 6, "{seen:?}");
@@ -5922,6 +5921,7 @@ fn only_copies_that_hold_nothing_of_value_go_and_only_when_asked() {
     assert_eq!((&copy["differs"], &copy["ignored"]), (&json!(0), &json!(1)));
     assert_eq!(copy["keep"], "only ignored files (caches or results)");
     assert!(copy["size_kb"].as_u64().is_some(), "{copy}");
+    assert_eq!(rig.read("far/.oms/hooks/tree/keep"), "theirs");
 }
 
 #[test]
@@ -6046,14 +6046,14 @@ fn a_full_disk_stops_a_start_before_it_leaves_anything_half_made() {
     let rig = rig();
     assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
     let trees = || {
-        let all = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+        let all = fs::read_dir(rig.home.join("far/.oms")).unwrap();
         let all = all.flat_map(|p| fs::read_dir(p.unwrap().path().join("trees")).unwrap());
         let mut names: Vec<_> = all.map(|t| t.unwrap().file_name()).collect();
         names.sort();
         names
     };
     let uses = || {
-        let all = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+        let all = fs::read_dir(rig.home.join("far/.oms")).unwrap();
         let all = all.flat_map(|p| fs::read_dir(p.unwrap().path().join("runs")).unwrap());
         all.filter(|r| r.as_ref().unwrap().path().join("tree").exists())
             .count()
@@ -6131,7 +6131,7 @@ fn no_run_takes_a_copy_while_anything_of_an_earlier_one_there_may_matter() {
     rig.put("far/go", "");
     let (unread, dir) = (record["id"].as_str().unwrap(), record["directory"].clone());
     let exit = format!(
-        "far/.oms-v2/{}/runs/{unread}/exit",
+        "far/.oms/{}/runs/{unread}/exit",
         record["place"].as_str().unwrap()
     );
     eventually("it ends there", || rig.home.join(&exit).exists());

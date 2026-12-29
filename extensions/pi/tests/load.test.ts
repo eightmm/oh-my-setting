@@ -46,9 +46,9 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 				]
 			: `turn ${turn}`,
 	);
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
 	const paid = '[accounts.codex-api]\nprovider = "codex"\nkey_env = "HOME_KEY"\nmetered = true\n';
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), paid);
+	writeFileSync(join(r.home, ".config/oms/config.toml"), paid);
 	process.env.HOME_KEY = "x";
 	const session = start(r.repo, "--model", "local/local");
 	try {
@@ -82,8 +82,8 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 test("the reply requesting a worker counts before admission, once even for parallel calls", async () => {
 	for (const [limit, team] of [[100, false], [200, false], [100, true]] as const) {
 		const r = rig();
-		mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-		writeFileSync(join(r.home, ".config/oms-v2/config.toml"), `[limits.request]\ntokens = ${limit}\nworkers = 2\n`);
+		mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+		writeFileSync(join(r.home, ".config/oms/config.toml"), `[limits.request]\ntokens = ${limit}\nworkers = 2\n`);
 		const calls: Call[] = team ? [["oms_team", { action: "independent", accounts: ["codex", "claude"], task: "check" }]] : [
 			["read", { path: "a.txt" }],
 			["oms_agents", { action: "ask", task: "one", provider: "codex" }],
@@ -113,8 +113,8 @@ test("the reply requesting a worker counts before admission, once even for paral
 
 test("parallel workers cannot pass an unconfirmed early usage write", async () => {
 	const r = rig();
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\nseconds = 60\n");
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "[limits.request]\nseconds = 60\n");
 	mkdirSync(join(r.home, ".local/state/oms/usage/runs.jsonl"), { recursive: true });
 	const { requests, close } = await model(r.home, n => n === 1 ? [
 		["oms_agents", { action: "ask", task: "one", provider: "codex" }],
@@ -136,8 +136,8 @@ test("parallel workers cannot pass an unconfirmed early usage write", async () =
 
 test("repairing the ledger does not reopen the current request after a missing read receipt", async () => {
 	const r = rig();
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\ntokens = 200\n");
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "[limits.request]\ntokens = 200\n");
 	const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
 	mkdirSync(ledger, { recursive: true });
 	const { requests, close } = await model(r.home, n => {
@@ -205,8 +205,8 @@ test("without bash the first worker, steering and queued follow-up are charged t
 
 test("path counts never solicit workers; a changed budget reaches the next necessary reply only once", async () => {
 	const r = rig();
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\nworkers = 1\n");
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "[limits.request]\nworkers = 1\n");
 	for (const path of ["b.txt", "c.txt"]) writeFileSync(join(r.repo, path), "independent issue");
 	const read = (path: string): Call => ["read", { path }];
 	const { requests, close } = await model(r.home, (turn) => {
@@ -675,8 +675,8 @@ test("in the real Pi a goal the model starts goes on by itself until a command v
 
 test("an unrecorded turn still closes the budget after a handoff to another model", async () => {
 	const r = rig();
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\ntokens = 200\n");
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "[limits.request]\ntokens = 200\n");
 	const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
 	mkdirSync(ledger, { recursive: true });
 	const { requests, close } = await model(r.home, n => {
@@ -946,8 +946,8 @@ function delayedCore(home: string) {
 test("a read before the handshake counts against the next worker's budget", async () => {
 	const r = rig();
 	const release = delayedCore(r.home);
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\ntokens = 200\n");
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "[limits.request]\ntokens = 200\n");
 	const { requests, close } = await model(r.home, turn => turn === 1 ? [["read", { path: "a.txt" }]] : turn === 2 ?
 		[["oms_agents", { action: "ask", provider: "codex", task: "check" }]] : "done", undefined,
 		{ prompt_tokens: 90, completion_tokens: 10, total_tokens: 100 });
@@ -970,8 +970,8 @@ test("a read before the handshake counts against the next worker's budget", asyn
 test("a late handshake cannot drop the root or skip the first worker's budget", async () => {
 	const r = rig();
 	const release = delayedCore(r.home);
-	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\ntokens = 100\n");
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "[limits.request]\ntokens = 100\n");
 	const { requests, close } = await model(r.home, turn => turn === 1 ?
 		[["oms_agents", { action: "ask", provider: "codex", task: "check" }]] : "done", undefined,
 		{ prompt_tokens: 90, completion_tokens: 10, total_tokens: 100 });
@@ -1814,8 +1814,8 @@ test("a model no plan covers gets no request, whatever starts it", async () => {
 		assert.deepEqual(seen(), ["free"]);
 		await session.stop();
 
-		mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
-		writeFileSync(join(r.home, ".config/oms-v2/config.toml"), '[billing]\nallow_main_providers = ["paid"]\n');
+		mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+		writeFileSync(join(r.home, ".config/oms/config.toml"), '[billing]\nallow_main_providers = ["paid"]\n');
 		session = start(r.repo, "--model", "paid/paid");
 		session.send({ id: "1", type: "prompt", message: "hello" });
 		await session.until(/paid answer/);

@@ -58,7 +58,7 @@ fn unit(store: &Store) -> String {
     for byte in store.schedules().as_os_str().as_encoded_bytes() {
         hash = (hash ^ u32::from(*byte)).wrapping_mul(0x0100_0193);
     }
-    format!("oms-v2-schedule-{hash:08x}")
+    format!("oms-schedule-{hash:08x}")
 }
 
 fn systemctl(args: &[&str]) -> bool {
