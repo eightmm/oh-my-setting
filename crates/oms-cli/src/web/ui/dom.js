@@ -45,6 +45,7 @@ const ICONS = {
   machines: "M4 4h16v7H4zM4 13h16v7H4zM7.5 7.5h.01M7.5 16.5h.01",
   jobs: "M4 6h16M4 12h9M4 18h7M16 11l5 3.5-5 3.5z",
   usage: "M5 20V11M12 20V4M19 20v-6",
+  down: "M7 10l5 5 5-5",
   more: "M5 12h.01M12 12h.01M19 12h.01",
   mic: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",
 };

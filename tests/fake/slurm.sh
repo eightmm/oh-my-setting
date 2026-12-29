@@ -112,10 +112,10 @@ scontrol)
 	printf 'PartitionName=%s AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL\n' gpu cpu ;;
 sinfo)
 	[ ! -f slow.sinfo ] || sleep "$(cat slow.sinfo)"
-	printf '%s\037' gpu up mixed 2/2/0/4 64000 1000 gpu:a100:4 'gpu:a100:1(IDX:0)' 1-00:00:00
+	printf '%s\037' gpu up mixed 2/2/0/4 64000 1000 gpu:a100:4 'gpu:a100:1(IDX:0)' 1-00:00:00 n1
 	echo
-	printf '%s\037' gpu up 'down*' 0/0/4/4 64000 0 gpu:a100:4 'gpu:a100:0(IDX:N/A)' 1-00:00:00
+	printf '%s\037' gpu up 'down*' 0/0/4/4 64000 0 gpu:a100:4 'gpu:a100:0(IDX:N/A)' 1-00:00:00 n2
 	echo
-	printf '%s\037' cpu up idle 0/16/0/16 128000 0 '(null)' gpu:0 7-00:00:00
+	printf '%s\037' cpu up idle 0/16/0/16 128000 0 '(null)' gpu:0 7-00:00:00 n3
 	echo ;;
 esac

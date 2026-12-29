@@ -477,7 +477,7 @@ nodes() {
 	rows=$(quiet bash -c 'timeout -k 1 8 bash -c "sinfo --noheader -N -O \"\$1\"" oms "$1" || exit
 		printf "\035\n"
 		timeout -k 1 8 scontrol show partition -o 2>/dev/null
-		exit 0' oms "$(fields Partition Available StateLong CPUsState Memory AllocMem Gres GresUsed Time)")
+		exit 0' oms "$(fields Partition Available StateLong CPUsState Memory AllocMem Gres GresUsed Time NodeHost)")
 	code=$?
 	case $rows in *$'\035'*) code=0 ;; esac
 	say sinfo $code

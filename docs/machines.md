@@ -127,7 +127,8 @@ between replies. A relayed pong still proves reachability, not permission to run
 
 **What a machine has.** `oms machines lab` connects and shows system, processors, memory, GPUs, the
 driver and the newest CUDA it runs, the CUDA toolkit (`nvcc`), programs, the room in `root`, `data` and
-`scratch` and, with Slurm, the partitions, their free processors and GPUs and your accounts. Behind a login node
+`scratch` and, with Slurm, the partitions, their free processors and GPUs, the nodes that are down, drained or
+silent and the partitions that are closed, and your accounts. Behind a login node
 its own hardware is named as that and not as the cluster's. What could not be read is
 `unknown`, never 0; a GPU counts as free when no program computes on it, no run of OMS has
 [reserved it](#reserve-what-a-run-needs) and at most 1 GB of its memory is in use. Of one that is

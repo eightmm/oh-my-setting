@@ -3203,6 +3203,8 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
             .contains("gpu: 3 of 8 a100 GPUs free on 2 nodes, at most 3 on one, limit 1-00:00:00"),
         "{look:?}"
     );
+    let off = "out of service: n2 is down (gpu, 4 GPUs)";
+    assert!(out(&look).contains(off), "{look:?}");
 }
 
 /// A program there that comes before the real one.
