@@ -40,9 +40,10 @@ const WAITS: Waits = Waits {
     idle: Duration::from_secs(30),
     write: Duration::from_secs(10),
 };
-/// Connections with a login, and at each door those that have shown none.
+/// Connections with a login, and at each door those that have shown none. A browser that opens
+/// the page takes 6 at once, and does not ask again for a file that was cut off.
 const KNOWN: usize = 64;
-const STRANGERS: usize = 12;
+const STRANGERS: usize = 48;
 
 /// The page, which is in the binary. It holds nothing of the user's.
 const FILES: &[(&str, &str, &[u8])] = &[

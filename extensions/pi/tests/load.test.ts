@@ -1313,8 +1313,8 @@ test("a real Pi that is stopped, slow, busy or gone on tells the web so and deli
 		await send(path, 5, "long work");
 		await until("the request", () => requests.length === 4);
 		await send(path, 6, "one more thing");
-		const { turn } = await look(path);
-		assert.deepEqual([await ask(path, { op: "stop", turn: turn - 1 }), await ask(path, { op: "stop", turn })], [{ v: 1, result: "ended" }, { v: 1, result: "asked" }]);
+		const { turn, boot } = await look(path);
+		assert.deepEqual([await ask(path, { op: "stop", turn: turn - 1, boot }), await ask(path, { op: "stop", turn, boot })], [{ v: 1, result: "ended" }, { v: 1, result: "asked" }]);
 		await until("the end", () => settled() === 3);
 		hold.resolve();
 		assert.equal((await ask(path, { op: "talk" })).entries.at(-1).error, "stopped");
@@ -1443,7 +1443,7 @@ test("while Pi stops its turn it takes no message that nobody would answer", asy
 		const path = await listening(state, session);
 		await send(path, 1, "work");
 		await until("the tool", async () => (await ask(path, { op: "talk" })).tools.length === 1);
-		const { turn } = await look(path);
+		const { turn, boot } = await look(path);
 		assert.equal((await ask(path, { op: "stop", turn })).result, "asked");
 		const stopping = { v: 1, state: "refused", why: "Pi is stopping its turn" };
 		assert.deepEqual([await send(path, 2, "do this instead"), await send(path, 3, "and then that", { when: "after" })], [stopping, stopping]);
