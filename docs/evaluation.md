@@ -535,6 +535,34 @@ At `12947db90d13` → `d00827bf819a`, tracked files rose from 308 to 363, total 
 132,166 → 141,762, production 63,011 → 63,775 and tests/fixtures 53,834 → 55,420.
 These are two earlier revisions, not a reduction attributed to this patch.
 
+The counter now includes the embedded browser sources as `web_ui` in production.
+Files containing a NUL byte still count as files, not lines. On `1dd762fe42c2` that
+moves 4,812 lines from `other` and drops 80 apparent lines inside two PNGs. The two
+older counts above are unchanged. On that base and the `284a4e6fd20f` console build,
+respectively, the same counter reports 81,368 → 82,758 production lines, including
+4,812 → 5,143 in the browser, and 72,569 → 73,847 tests and fixtures. This is growth,
+not a size optimization. Reproduce with `python3 -I scripts/size.py REV --json`.
+
+### Project console checks (2026-12-29)
+
+On the console build, a private home, the real web service and a new tmux shell on
+Linux showed a 3 CPU pool, a 2 CPU project cap, zero swap allowance and a 128-task
+cap in cgroup v2. The shell saw thread hints of 1. Archive was refused while the
+shell was open. Separately, with a 2 CPU pool and a 1 CPU project cap, a single busy
+loop in A kept a second `oms limit --wait 1` in A from starting. B started after
+269 ms and, after the loop ended, A started after 282 ms. These are single
+observations, not latency targets or evidence of reduced production load.
+
+`node scripts/web-check.mjs --playwright DIR --oms target/debug/oms --socket`
+checks a private server with synthetic Pi sockets. On `284a4e6fd20f`, the old
+selector missed two links on the project card because it counted only standalone
+rows. The revised check compares the three conversation links and their process
+identities. With only that test change the same binary passed 4,418 assertions
+across nine groups. The local runner pointed Playwright at the available Chromium
+executable. No live model, microphone, remote job or production login was used.
+
+### Peer inventory and CPU placement (2026-12-28)
+
 A live `oms machines --ping NAME --json` pass at `a505337b6` returned five pongs
 from five individually selected Linux peers. Of three advertised online, two were
 direct (1 and 2 ms) and one relayed (71 ms). Of two advertised offline, one was direct

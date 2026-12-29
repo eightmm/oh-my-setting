@@ -16,6 +16,8 @@ pub const CODE_SECS: i64 = 600;
 /// Wrong codes after which the right one is worth nothing either.
 const TRIES: u32 = 10;
 pub const SESSION_SECS: i64 = 30 * 86_400;
+/// Terminal rights last at most 8 hours and never survive a server restart.
+pub const TERMINAL_SECS: i64 = 8 * 3600;
 const MOST_SESSIONS: usize = 16;
 
 /// Where a request came in. A session of one is worth nothing at the other.
@@ -44,6 +46,9 @@ struct Code {
     /// Whoever logs in with it may act.
     #[serde(default)]
     control: bool,
+    /// Whoever logs in with it may also open a real shell, for up to [`TERMINAL_SECS`].
+    #[serde(default)]
+    terminal: bool,
 }
 
 /// The token itself is kept, not a digest: OMS has no cryptographic one, and the file is
@@ -55,6 +60,10 @@ struct Session {
     until: i64,
     #[serde(default)]
     control: bool,
+    #[serde(default)]
+    terminal: bool,
+    #[serde(default)]
+    terminal_until: Option<i64>,
     /// What the log of actions calls it. It is no part of the token.
     #[serde(default)]
     name: String,
@@ -63,6 +72,7 @@ struct Session {
 /// What a login may do, and its name in the log of actions.
 pub struct Known {
     pub control: bool,
+    pub terminal: bool,
     pub name: String,
 }
 
@@ -74,7 +84,7 @@ fn turn(dir: &Path) -> Result<fs::File> {
 }
 
 /// A new code, which ends the one before.
-pub fn new_code(dir: &Path, local: bool, control: bool) -> Result<String> {
+pub fn new_code(dir: &Path, local: bool, control: bool, terminal: bool) -> Result<String> {
     // 32 letters, so that each byte gives one without a bias.
     let bytes = random::<LENGTH>()?;
     let code: String = bytes
@@ -90,6 +100,7 @@ pub fn new_code(dir: &Path, local: bool, control: bool) -> Result<String> {
             tries: 0,
             local,
             control,
+            terminal: control && terminal,
         },
     )?;
     Ok(code)
@@ -127,12 +138,17 @@ pub struct Logins {
 
 impl Logins {
     /// With the sessions from before a restart, but for those of the loopback port: while OMS
-    /// was off any account here could have that, and was sent their cookies.
+    /// was off any account here could have that, and was sent their cookies. Terminal rights
+    /// never carry across a restart.
     pub fn open(dir: &Path) -> Self {
         let kept = fs::read(dir.join("logins.json")).ok();
         let kept = kept.and_then(|text| serde_json::from_slice(&text).ok());
         let mut kept: Vec<Session> = kept.unwrap_or_default();
         kept.retain(|s| s.door == Door::Tailnet);
+        for s in &mut kept {
+            s.terminal = false;
+            s.terminal_until = None;
+        }
         Self {
             dir: dir.into(),
             sessions: Mutex::new(kept),
@@ -166,12 +182,21 @@ impl Logins {
         sessions.retain(|s| s.until > now);
         let extra = (sessions.len() + 1).saturating_sub(MOST_SESSIONS);
         sessions.drain(..extra);
+        let until = now + SESSION_SECS;
+        let terminal = code.control && code.terminal;
+        let terminal_until = terminal.then_some((now + TERMINAL_SECS).min(until));
         sessions.push(Session {
             token: token.clone(),
             door,
-            until: now + SESSION_SECS,
+            until,
             control: code.control,
-            name: hex(&random::<4>()?),
+            terminal,
+            terminal_until,
+            name: if terminal {
+                hex(&random::<16>()?)
+            } else {
+                hex(&random::<4>()?)
+            },
         });
         self.write(&sessions)?;
         Ok(Some(token))
@@ -179,9 +204,27 @@ impl Logins {
 
     pub fn knows(&self, token: &str, door: Door, now: i64) -> Option<Known> {
         let fits = |s: &&Session| s.door == door && s.until > now && same(&s.token, token);
-        self.sessions().iter().find(fits).map(|s| Known {
-            control: s.control && acts(door),
-            name: s.name.clone(),
+        self.sessions().iter().find(fits).map(|s| {
+            let control = s.control && acts(door);
+            let terminal =
+                control && s.terminal && s.terminal_until.is_some_and(|until| until > now);
+            Known {
+                control,
+                terminal,
+                name: s.name.clone(),
+            }
+        })
+    }
+
+    /// Recheck after reading the body and waiting for the project disk.
+    pub fn terminal(&self, name: &str) -> bool {
+        let now = oms_core::now();
+        self.sessions().iter().any(|s| {
+            s.name == name
+                && s.control
+                && s.terminal
+                && s.until > now
+                && s.terminal_until.is_some_and(|end| end > now)
         })
     }
 
@@ -196,5 +239,115 @@ impl Logins {
             &self.dir.join("logins.json"),
             serde_json::json!(sessions).to_string().as_bytes(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> Self {
+            let name = format!("oms-web-login-{}", hex(&random::<8>().unwrap()));
+            let path = std::env::temp_dir().join(name);
+            fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn terminal_grant_requires_control_expires_at_eight_hours_and_strips_on_restart() {
+        let dir = TempDir::new();
+        let logins = Logins::open(&dir.0);
+        let now = oms_core::now();
+
+        // Terminal without control is never granted, even if requested or written to disk.
+        let code = new_code(&dir.0, false, false, true).unwrap();
+        let token = logins.claim(&code, Door::Tailnet, now).unwrap().unwrap();
+        let known = logins.knows(&token, Door::Tailnet, now).unwrap();
+        assert!(!known.control && !known.terminal);
+
+        // Even a crafted code file with control:false, terminal:true cannot escalate.
+        keep(
+            &dir.0.join("code"),
+            serde_json::json!({
+                "code": "AAAAAAAAAA",
+                "until": now + CODE_SECS,
+                "tries": 0,
+                "local": false,
+                "control": false,
+                "terminal": true,
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let token = logins
+            .claim("AAAAAAAAAA", Door::Tailnet, now)
+            .unwrap()
+            .unwrap();
+        let known = logins.knows(&token, Door::Tailnet, now).unwrap();
+        assert!(!known.control && !known.terminal);
+
+        // Control-only code does not grant terminal.
+        let code = new_code(&dir.0, false, true, false).unwrap();
+        let token = logins.claim(&code, Door::Tailnet, now).unwrap().unwrap();
+        let known = logins.knows(&token, Door::Tailnet, now).unwrap();
+        assert!(known.control && !known.terminal);
+
+        // Control + terminal grants terminal for at most TERMINAL_SECS (8 hours).
+        let code = new_code(&dir.0, false, true, true).unwrap();
+        let term_token = logins.claim(&code, Door::Tailnet, now).unwrap().unwrap();
+        let at_start = logins.knows(&term_token, Door::Tailnet, now).unwrap();
+        assert!(at_start.control && at_start.terminal);
+        let before_end = logins
+            .knows(&term_token, Door::Tailnet, now + TERMINAL_SECS - 1)
+            .unwrap();
+        assert!(before_end.control && before_end.terminal);
+        // At 8 hours, terminal expires while control remains valid.
+        let at_end = logins
+            .knows(&term_token, Door::Tailnet, now + TERMINAL_SECS)
+            .unwrap();
+        assert!(at_end.control && !at_end.terminal);
+        let before_session_end = logins
+            .knows(&term_token, Door::Tailnet, now + SESSION_SECS - 1)
+            .unwrap();
+        assert!(before_session_end.control && !before_session_end.terminal);
+        assert!(
+            logins
+                .knows(&term_token, Door::Tailnet, now + SESSION_SECS)
+                .is_none()
+        );
+
+        // Restarting (re-opening Logins) strips terminal rights while keeping Tailnet control.
+        let reopened = Logins::open(&dir.0);
+        let after_restart = reopened.knows(&term_token, Door::Tailnet, now).unwrap();
+        assert!(after_restart.control && !after_restart.terminal);
+
+        // Old persisted logins without terminal fields deserialize cleanly as terminal = false.
+        keep(
+            &dir.0.join("logins.json"),
+            serde_json::json!([{
+                "token": "oldtoken",
+                "door": "tailnet",
+                "until": now + SESSION_SECS,
+                "control": true,
+                "name": "legacy"
+            }])
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let legacy = Logins::open(&dir.0);
+        let known = legacy.knows("oldtoken", Door::Tailnet, now).unwrap();
+        assert!(known.control && !known.terminal);
     }
 }

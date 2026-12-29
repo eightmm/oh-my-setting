@@ -9,7 +9,7 @@ import re
 import subprocess
 from pathlib import Path
 
-PRODUCT = ("core_rust", "cli_rust", "src_shell", "pi_ts")
+PRODUCT = ("core_rust", "cli_rust", "src_shell", "pi_ts", "web_ui")
 # Of others: counted, but in no sum.
 VENDORED = "crates/oms-cli/src/web/ui/katex/"
 CATEGORIES = PRODUCT + ("rust_tests", "external_tests", "docs", "evidence",
@@ -68,6 +68,8 @@ def category(path):
         if name == "tests.rs" or "tests" in parts[3:-1]:
             return "rust_tests"
         return {"oms-core": "core_rust", "oms-cli": "cli_rust"}.get(crate, "other")
+    if path.startswith("crates/oms-cli/src/web/ui/") and name.endswith((".js", ".css", ".html", ".webmanifest")):
+        return "web_ui"
     if crate and name.endswith(".sh"):
         return "src_shell"
     if path.startswith("extensions/pi/src/") and name.endswith(".ts"):
@@ -101,7 +103,8 @@ def audit(repo, revision):
         size = int(batch[offset:newline].split()[2])
         blob = batch[newline + 1:newline + 1 + size]
         offset = newline + size + 2
-        kind, lines = category(path), len(blob.splitlines())
+        # Keep binary assets in the file count, not arbitrary newlines in their contents.
+        kind, lines = category(path), 0 if b"\0" in blob else len(blob.splitlines())
         if kind in ("core_rust", "cli_rust"):
             tests = inline_test_lines(blob)
             totals["rust_tests"] += tests

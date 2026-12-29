@@ -1,11 +1,11 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
-import { apart, clean, h, icon, known, morph, some, span } from "./dom.js";
+import { clean, h, icon, morph, span } from "./dom.js";
 import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
 import { formulas } from "./math.js";
 import { change } from "./project.js";
-import { mark, note, openIn, state, tile, title, to } from "./parts.js";
+import { mark, note, sidebar, title } from "./parts.js";
 import * as box from "./box.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
@@ -155,18 +155,6 @@ function setTheme(name) {
 /// The project that the page is about, also where it shows a conversation of it.
 const inside = () => (["project", "change"].includes(here[0]) ? here[1] : view.project?.());
 
-/// What the Pi of a project does, as the way into its conversation, and how many runs are at work.
-function doing(p) {
-  const all = openIn(p);
-  const of = ["asking", "working", "busy", "idle"].map((name) => all.filter((s) => s.state === name)).find((some) => some.length) ?? all;
-  const runs = p.now?.counts.running;
-  if (!all.length && !runs) return null;
-  return h("p", null,
-    all.length > 0 && h("a", { href: of.length === 1 ? to.session(of[0].id) : to.project(p.id), "aria-label": `${p.name}: Pi, ${known(of[0].state)}` },
-      of[0].state === "asking" ? mark("diamond", "asks you") : state(of[0].state), of.length > 1 && ` ${of.length}`),
-    runs > 0 && h("span.quiet", null, all.length ? some(runs, "run") : mark("half", some(runs, "run"))));
-}
-
 function frame() {
   const over = use("/overview").data;
   const on = `#/${here.slice(0, 1).join("")}`;
@@ -177,11 +165,7 @@ function frame() {
       h("nav.links", { "aria-label": "Main" }, LINKS.map(([href, text]) =>
         h("a", { href, "aria-current": href === on || href === `${on}s` ? "page" : null }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
           text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null))),
-      h("nav.projs", { "aria-label": "Projects" }, over?.projects.map((p) => h("div", { "data-key": p.id, class: p.id === inside() ? "here" : null },
-        h("a", { href: to.project(p.id), title: p.root, "aria-current": p.id !== inside() ? null : here[0] === "session" ? "true" : "page" },
-          tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, over.projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))),
-          p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting) : null),
-        doing(p)))),
+      sidebar(over?.projects, inside(), here[0] === "session"),
       h("details.menu", null, h("summary", { "aria-label": "Settings" }, icon("more"), h("span", null, "Settings")),
         h("div.tail", null,
           h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
@@ -210,12 +194,20 @@ function draw(at) {
   }
   if (!view) return;
   const focus = document.activeElement;
+  const listed = focus?.closest?.(".projs div[data-key]")?.dataset.key;
   begin();
   // The address says what is there: a view may not draw over another one.
   morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" ") }, frame()));
   const main = document.getElementById("main");
   formulas(main, draw, view.eye?.());
   view.drawn?.(main);
+  // A project of the sidebar that was put away, or taken out again, is another node now.
+  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector("a");
+  if (again) {
+    const fold = again.closest("details");
+    if (fold) fold.open = true;
+    again.focus({ preventScroll: true });
+  }
   if (focus !== document.activeElement && document.activeElement === document.body)
     // What had it may be gone, such as the button of what was done. A view may also have given it to a field.
     (focus?.isConnected ? focus : document.querySelector("#main h1"))?.focus({ preventScroll: true });
