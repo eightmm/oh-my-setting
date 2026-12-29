@@ -398,6 +398,13 @@ move() (
     out=$(refute scripts/rename.sh --clean 2>&1)
     grep -q "tmux -L oms-v2" <<<"$out"
     tmux -L oms kill-server
+    # The link stays while Tailscale leads through it.
+    mkdir "$HOME/fake"
+    printf '#!/bin/sh\necho "|-- / proxy unix:%s-v2/web/serve.sock"\n' "$state/oms" >"$HOME/fake/tailscale"
+    chmod +x "$HOME/fake/tailscale"
+    until out=$(refute env PATH="$HOME/fake:$PATH" scripts/rename.sh --clean 2>&1) && grep -q "^  sudo tailscale serve .*$state/oms/web/serve.sock" <<<"$out"; do sleep 0.1; done
+    [ -L "$state/oms-v2" ]
+    rm -r "$HOME/fake"
     until scripts/rename.sh --clean >/dev/null 2>&1; do sleep 0.1; done
     [ "$1" = former ] || [ "$(cat "$state/oms/runs/r1/run.json")" = "{\"log\":\"$state/oms/runs/r1/log\"}" ]
     refute grep -r oms-v2 "$HOME/.pi/agent/settings.json" "$state" "$cfg"
