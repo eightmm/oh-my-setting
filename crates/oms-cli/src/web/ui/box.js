@@ -66,7 +66,7 @@ let ready = null; // the box to write in next
 /// Puts words into a box, after what stands there. The user sends them.
 export function write(key, words) {
   const r = record(key);
-  if (!r.draft.endsWith(words)) r.draft = join(r.draft, words);
+  if (!r.draft.endsWith(words)) Object.assign(r, { draft: join(r.draft, words), id: null });
   keep(key);
   ready = key;
 }
@@ -201,7 +201,7 @@ export class Box {
       return;
     }
     this.back(m);
-    Object.assign(this.r, { id: fresh ? null : m.id, said: `Not sent: ${sentence(why)}.` });
+    Object.assign(this.r, { id: fresh || this.r.draft !== m.text ? null : m.id, said: `Not sent: ${sentence(why)}.` });
   }
 
   /// Its text goes back into the box, as a new message.
@@ -263,7 +263,9 @@ export class Box {
         oninput: (e) => {
           const { r } = this;
           r.draft = e.target.value;
-          if (!r.draft) r.said = r.id = null;
+          // Other words are another message.
+          r.id = null;
+          if (!r.draft) r.said = null;
           keep(this.key);
           this.draw();
         },

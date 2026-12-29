@@ -810,8 +810,10 @@ fn nothing_that_hides_or_runs_something_gets_to_pi() {
     let stop = format!("sessions/{S1}/stop");
     for wrong in [
         json!({}),
-        json!({"turn": "3"}),
-        json!({"turn": 3, "all": true}),
+        json!({"turn": 3}),
+        json!({"turn": "3", "boot": "a1b2c3d4"}),
+        json!({"turn": 3, "boot": "../x"}),
+        json!({"turn": 3, "boot": "a1b2c3d4", "all": true}),
     ] {
         assert_eq!(post(&web, &stop, &wrong).status, 400, "{wrong}");
     }
@@ -902,7 +904,7 @@ fn whether_a_message_got_there_is_said_only_when_it_is_known() {
     }
     let mute = pi(9, None);
     let began = Instant::now();
-    let got = post(&web, "sessions/s9/stop", &json!({"turn": 3})).refused();
+    let got = post(&web, "sessions/s9/stop", &sample()["http"]["stop"]).refused();
     let why = "Pi (PID 9) got it and did not answer";
     assert_eq!(got, (504, "timeout".into(), why.into()));
     assert!((3..9).contains(&began.elapsed().as_secs()));
@@ -970,6 +972,16 @@ fn whether_a_message_got_there_is_said_only_when_it_is_known() {
     for word in ["run the tests", "hunter2", "model", "does not know"] {
         assert!(!log.contains(word), "{log}");
     }
+
+    // Sent again, and a Pi that sleeps may have the first try: nothing goes to another one.
+    let _asleep = Pi::raw(&rig, 40, |_| Ok(()));
+    let awake = pi(41, Some(&answer("send")));
+    let again = post(&web, "sessions/s41/send", &http["again"]);
+    let why = "a Pi process (PID 40) does not answer and may have it";
+    let unknown = json!({"result": "unknown", "why": why});
+    assert_eq!(said(&again), (200, unknown));
+    assert!(awake.heard().is_empty());
+    assert_eq!(send("s41").status, 200);
 }
 
 #[cfg(target_os = "linux")]

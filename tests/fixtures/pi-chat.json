@@ -115,7 +115,8 @@
       "v": 1,
       "op": "stop",
       "session": "0199aa00-0000-7000-8000-000000000001",
-      "turn": 3
+      "turn": 3,
+      "boot": "a1b2c3d4"
     },
     "tell": {
       "v": 1,
@@ -446,7 +447,8 @@
       }
     },
     "stop": {
-      "turn": 3
+      "turn": 3,
+      "boot": "a1b2c3d4"
     },
     "stopped": {
       "result": "asked"

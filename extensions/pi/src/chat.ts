@@ -364,7 +364,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		const say = (state: Sent["state"] | "refused", why: string | null = null) => ({ v: 1, state, why });
 		look(ctx);
 		const known = self.sent.find((m) => m.id === id);
-		if (known) return say(known.state, known.why);
+		if (known) return known.text === text ? say(known.state, known.why) : say("refused", "other words were sent with this id");
 		if (stored(ctx, id)) return say("delivered");
 		// Another process got it first. It may have written it after this one had read the file.
 		// If it did not, it may still have it, unless this one began later. A clock can stand
@@ -399,8 +399,8 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	}
 
 	/** Ends the run the asker saw, not one that began since. */
-	function stop(ctx: ExtensionContext, turn: unknown) {
-		const same = turn === self.turn && running && !ctx.isIdle();
+	function stop(ctx: ExtensionContext, { turn, boot }: Record<string, unknown>) {
+		const same = boot === self.boot && turn === self.turn && running && !ctx.isIdle();
 		if (same) ctx.abort();
 		return { v: 1, result: same ? "asked" : "ended" };
 	}
@@ -432,7 +432,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		}
 		if (ask.op === "send") return send(here, ask, barred, file);
 		if (ask.op === "tell") return tell(ask);
-		return ask.op === "stop" ? stop(here, ask.turn) : talk(here, ask);
+		return ask.op === "stop" ? stop(here, ask) : talk(here, ask);
 	}
 
 	// Half of a surrogate pair is no JSON for the web.

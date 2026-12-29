@@ -268,14 +268,17 @@ test("a message is given to Pi once and its state follows what Pi does with it",
 		await emit("message_start", { message: { role: "assistant", content: [] } });
 		assert.equal((await state(1)).state, "begun");
 		assert.equal((await ask(path, first)).state, "begun");
+		assert.deepEqual(await ask(path, { ...first, text: "other words" }), { v: 1, state: "refused", why: "other words were sent with this id" });
 		assert.equal((await ask(path, { op: "talk" })).entries.at(-1).web, id(1));
 		// Known from the conversation too, as after a restart; and stopped by its number only.
 		assert.equal((await ask(path, { ...samples.request.again })).state, "delivered");
 		let aborts = 0;
 		ctx.abort = () => aborts++;
-		const { turn } = await look(path);
-		assert.deepEqual([await ask(path, { op: "stop", turn: turn - 1 }), aborts], [{ v: 1, result: "ended" }, 0]);
-		assert.deepEqual([await ask(path, { op: "stop", turn }), aborts], [samples.answer.stop, 1]);
+		const { turn, boot } = await look(path);
+		for (const other of [{ turn: turn - 1, boot }, { turn, boot: "00000000" }, { turn }]) {
+			assert.deepEqual([await ask(path, { op: "stop", ...other }), aborts], [{ v: 1, result: "ended" }, 0]);
+		}
+		assert.deepEqual([await ask(path, { op: "stop", turn, boot }), aborts], [samples.answer.stop, 1]);
 		assert.equal(given.length, 1);
 
 		// Queued, then the words come from the terminal: the id is that of the message, once.

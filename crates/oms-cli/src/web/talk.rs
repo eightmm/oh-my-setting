@@ -250,6 +250,23 @@ struct First {
     age: u64,
 }
 
+/// The turn that a page showed, and the process that counts it: another one that began since
+/// goes on.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Turn {
+    pub turn: u64,
+    boot: String,
+}
+
+impl Turn {
+    pub fn checked(self) -> Result<Self, Refusal> {
+        let ours = digits(&self.boot, 8);
+        ours.then_some(self)
+            .ok_or_else(|| Refusal::bad("`boot` is not one of a Pi process"))
+    }
+}
+
 /// What a page tells the worker of a run.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -608,8 +625,9 @@ impl Talk {
         Ok(ids.map(of).collect())
     }
 
-    /// The Pi processes that have this conversation open now, at least one.
-    async fn find(&self, id: &str) -> Result<Vec<(Greeting, UnixStream)>, Refusal> {
+    /// The Pi processes that have this conversation open now, at least one, and those that
+    /// did not answer.
+    async fn find(&self, id: &str) -> Result<(Vec<(Greeting, UnixStream)>, String), Refusal> {
         known(id)?;
         let (mut open, mut silent) = (Vec::new(), Vec::new());
         for met in self.look(Some(id)).await? {
@@ -619,16 +637,14 @@ impl Talk {
                 Met::Silent(pid) => silent.push(pid.to_string()),
             }
         }
+        let silent = silent.join(", ");
         match (open.is_empty(), silent.is_empty()) {
-            (false, _) => Ok(open),
+            (false, _) => Ok((open, silent)),
             (_, true) => Err(closed()),
             // It may be the one.
-            _ => {
-                let who = silent.join(", ");
-                Err(unheard(&format!(
-                    "a Pi process (PID {who}) does not answer, and no other has this conversation open"
-                )))
-            }
+            _ => Err(unheard(&format!(
+                "a Pi process (PID {silent}) does not answer, and no other has this conversation open"
+            ))),
         }
     }
 
@@ -701,7 +717,12 @@ async fn once<T: DeserializeOwned>(
     within: Duration,
     said: impl FnOnce(T) -> (StatusCode, Value),
 ) -> Done {
-    let mut open = server.talk.find(session).await?;
+    let (mut open, silent) = server.talk.find(session).await?;
+    // Asleep, it can still have what is sent again here, and go on with it.
+    if request.get("first").is_some() && !silent.is_empty() {
+        let why = format!("a Pi process (PID {silent}) does not answer and may have it");
+        return Ok((StatusCode::OK, json!({"result": "unknown", "why": why})));
+    }
     if open.len() > 1 {
         let mut pids: Vec<_> = open.iter().map(|(met, _)| met.pid).collect();
         pids.sort();
@@ -772,9 +793,12 @@ pub async fn send(server: &Server, session: &str, message: &Message) -> Done {
     .await
 }
 
-/// Ends the turn with this number, if Pi is still at it.
-pub async fn stop(server: &Server, session: &str, turn: u64) -> Done {
-    let request = json!({"v": 1, "op": "stop", "session": session, "turn": turn});
+/// Ends this turn, if Pi is still at it.
+pub async fn stop(server: &Server, session: &str, what: &Turn) -> Done {
+    let mut request = json!(what);
+    request["v"] = json!(1);
+    request["op"] = json!("stop");
+    request["session"] = json!(session);
     let said = |s: Stopped| (StatusCode::OK, json!({"result": s.result}));
     once(server, session, &request, TALK, said).await
 }
@@ -876,7 +900,7 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
         }
         request[name] = entry.into();
     }
-    let mut open = server.talk.find(id).await?;
+    let (mut open, _) = server.talk.find(id).await?;
     let twice = open.len() > 1;
     let (met, mut io) = open.swap_remove(0);
     let pid = met.pid;

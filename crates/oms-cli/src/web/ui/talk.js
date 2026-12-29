@@ -310,11 +310,11 @@ export function talk(id, draw) {
   }
 
   async function stop() {
-    const { turn } = row;
+    const { turn, boot } = row;
     stopping = { turn, tone: "quiet", text: "Asking Pi to stop\u2026" };
     draw();
     try {
-      const { result, why } = await act(`${path}/stop`, { turn });
+      const { result, why } = await act(`${path}/stop`, { turn, boot });
       stopping = result === "asked" ? { turn, tone: "quiet", text: "Pi was asked to stop." }
         : result === "ended" ? { turn, tone: "quiet", text: "That turn had ended already." }
         : { turn, tone: "warn", text: `It was not stopped: ${why ?? "another conversation is open there now"}.` };

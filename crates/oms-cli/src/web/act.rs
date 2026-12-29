@@ -122,20 +122,13 @@ enum Act {
     Look,
     Tell(talk::Instruction),
     Send(talk::Message),
-    Halt(Turn),
+    Halt(talk::Turn),
     Open,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Nothing {}
-
-/// As the page showed it: another one that began since goes on.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Turn {
-    turn: u64,
-}
 
 /// Of the verdicts there are, those that a user gives.
 #[derive(Deserialize)]
@@ -208,7 +201,10 @@ impl Verb {
                 let what: talk::Message = parse(body, form)?;
                 what.read()?.map(Act::Send).ok_or_else(|| expected(form))
             }
-            Self::Halt => parse(body, "{\"turn\": NUMBER}").map(Act::Halt),
+            Self::Halt => {
+                let what: talk::Turn = parse(body, "{\"turn\": NUMBER, \"boot\": BOOT}")?;
+                what.checked().map(Act::Halt)
+            }
         }
     }
 }
@@ -454,7 +450,7 @@ async fn run(server: &Server, id: &str, act: &Act) -> Done {
         Act::Look => look(server, id).await,
         Act::Tell(what) => talk::tell(server, id, what).await,
         Act::Send(what) => talk::send(server, id, what).await,
-        Act::Halt(what) => talk::stop(server, id, what.turn).await,
+        Act::Halt(what) => talk::stop(server, id, what).await,
         Act::Open => open(server, id).await,
     }
 }

@@ -966,6 +966,17 @@ test("what Pi or OMS refused stays in the box and goes with the same id", async 
   assert.deepEqual([...new Set(sent.map((s) => s.id))].length, 1);
   assert.ok(sent.every((s) => !s.first), "nothing arrived, so there is no first try");
   view.close();
+  // Other words are another message.
+  sent = [];
+  const next = await talking({ post: () => ({ status: 409, ...chat.refused }) });
+  next.type("run it");
+  next.press();
+  await until("it is refused", () => next.text().includes("Not sent"));
+  next.type("run it all");
+  next.press();
+  await until("it was tried again", () => sent.length === 2);
+  assert.notEqual(sent[0].id, sent[1].id);
+  next.view.close();
 });
 
 test("a message without an answer is looked for, and sent again only by the user, as the same one", async () => {
@@ -1133,7 +1144,7 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   await look();
   button(draw(), "Stop").onclick();
   await until("it is told", () => text().includes("Pi was asked to stop."));
-  assert.deepEqual([sent[0].path, sent[0].turn], [`/sessions/${ID}/stop`, chat.stop.turn]);
+  assert.deepEqual([sent[0].path, sent[0].turn, sent[0].boot], [`/sessions/${ID}/stop`, chat.stop.turn, chat.stop.boot]);
   button(draw(), "When it is done").onclick();
   type("then commit");
   press();
