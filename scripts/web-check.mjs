@@ -1001,6 +1001,13 @@ esac
       });
       ok(`with a keyboard at ${width} what was said can be read beside the field`, place.box - place.top >= 66 && place.end <= place.foot, JSON.stringify(place));
     }
+    // Send /help from there: its list is what the reader asked for.
+    await box.fill("/help"); await page.click('.write button:text-is("Send")');
+    await t.until("the commands are listed above the keyboard", () => page.locator('.tools[data-key="commands"]').isVisible());
+    // As low without one, such as a window beside others.
+    await page.evaluate(() => document.activeElement.blur());
+    ok("a low window without a keyboard keeps its ways and what stands above the field", await page.locator(".links").isVisible() && await page.locator('.tools[data-key="standing"]').isVisible());
+    await page.click('.tools[data-key="standing"] button:text-is("/help")');
     await page.setViewportSize({ width: 1440, height: 900 });
     if (opt.browser === "chromium") {
       const cdp = await t.context.newCDPSession(page);
