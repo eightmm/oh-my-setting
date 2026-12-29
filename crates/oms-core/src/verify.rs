@@ -60,9 +60,7 @@ const RUNNERS: [&str; 19] = [
 /// Text of a command or a worker shown to the model: secrets hidden, control characters
 /// and new lines made visible as spaces, length bounded.
 fn clean(text: &str, most: usize) -> String {
-    // Unseen characters go first, or a key split by one would pass the redaction.
-    let text = scrub::redact(&scrub::visible(text, false)).into_owned();
-    scrub::head(&text, most).to_string()
+    scrub::head(&scrub::foreign(text, false), most).to_string()
 }
 
 /// What a failed job's cause is read from: the job, the jobs of the same command in

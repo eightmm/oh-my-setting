@@ -11,13 +11,14 @@ use oms_core::{
     config::{Config, Paths, Tailscale},
     machines, process, remote,
     runs::Manager,
+    store::write_atomic,
     types::{Failure, FailureKind, ProcessId, Result},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     net::Ipv4Addr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -35,6 +36,7 @@ mod api;
 mod bench;
 mod console;
 mod files;
+mod front;
 mod http;
 mod login;
 mod pi;
@@ -70,14 +72,13 @@ pub struct Web {
     /// Also open it in the browser of this computer.
     #[arg(long)]
     open: bool,
-    /// Also listen where Tailscale Serve can pass on what your other devices ask. It
-    /// prints the command for that and never runs it. PORT is that of the address there; it is
-    /// 443 unless another one is named.
+    /// Also let your other devices in, through Tailscale Serve, for as long as the server runs.
+    /// It takes no port that serves something else. PORT is that of the address there; without
+    /// one the first free one is taken.
     #[arg(long, value_name = "PORT", num_args = 0..=1, require_equals = true,
-        default_missing_value = "443",
         value_parser = PossibleValuesParser::new(["443", "8443", "10000"])
             .map(|p| p.parse::<u16>().expect("one of these")))]
-    tailscale: Option<u16>,
+    tailscale: Option<Option<u16>>,
     /// Logins given for it may also write to your Pi sessions, which is as good as a shell of
     /// yours, stop runs, judge results, apply patches and look at machines. Without it the page
     /// only reads.
@@ -109,7 +110,7 @@ enum Verb {
 }
 
 /// The server that runs, for the other commands: `<state>/web/server.json`.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Record {
     #[serde(flatten)]
     process: ProcessId,
@@ -126,6 +127,9 @@ struct Record {
     /// Whether logins that were given for it may act.
     #[serde(default)]
     control: bool,
+    /// The client of Tailscale that serves for this server alone.
+    #[serde(default)]
+    front: Option<ProcessId>,
     /// Whether logins that were given for it may open a real shell.
     #[serde(default)]
     terminal: bool,
@@ -246,24 +250,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Replaces a file of this user alone; a reader sees the old or the new one.
-fn keep(path: &Path, bytes: &[u8]) -> Result<()> {
-    let new = path.with_extension(format!("new-{}", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    let written = options
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&new)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|()| fs::rename(&new, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&new);
-    }
-    Ok(written?)
-}
-
 async fn serve(web: Web, json: bool) -> Result<ExitCode> {
     if web.control && web.tailscale.is_none() && !login::acts(Door::Local) {
         return Err(Failure::invalid(
@@ -292,13 +278,18 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         );
     }
     let asked = cfg.network.tailscale;
-    let (tailscale, pi) = match web.tailscale {
-        Some(_) => (
-            Some(own_name(&manager, &asked).await?),
-            pi::served(&asked).await,
-        ),
-        None => (None, None),
-    };
+    let clean = leftover(&dir);
+    let (mut tailscale, mut pi, mut way) = (None, None, None);
+    if let Some(port) = web.tailscale {
+        tailscale = Some(own_name(&manager, &asked).await?);
+        let status = front::status(&asked).await;
+        pi = status.as_ref().and_then(pi::served);
+        // Where that is unknown it is not touched.
+        way = match status.as_ref().map(front::taken) {
+            Some(taken) => Some(front::choose(&taken, port, &dir)?),
+            None => None,
+        };
+    }
     let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, web.port)).await;
     let tcp = tcp.map_err(|e| match e.kind() {
         ErrorKind::AddrInUse => Failure::invalid(format!(
@@ -308,24 +299,36 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         _ => Failure::from(e),
     })?;
     let unix = tailscale.is_some().then(|| socket(&dir)).transpose()?;
+    // Elsewhere nobody tells whose a connection to 127.0.0.1 is.
+    let front = match way {
+        Some(front::Way::Free(port)) if cfg!(target_os = "linux") => {
+            Some(front::Front::new(&asked, port)?)
+        }
+        _ => None,
+    };
+    let forwarded = front.as_ref().map(|f| f.listener()).transpose()?;
     let terminal = web.control && web.terminal;
-    let record = Record {
+    let mut record = Record {
         process: process::identify(std::process::id() as i32)
             .ok_or_else(|| Failure::invalid("this process cannot be told from others"))?,
         port: tcp.local_addr()?.port(),
         since: oms_core::now(),
         revision: oms_core::build().1.into(),
         tailscale: tailscale.clone(),
-        tailnet_port: web.tailscale.unwrap_or(https()),
+        tailnet_port: match way {
+            Some(front::Way::Stands(port) | front::Way::Free(port)) => port,
+            None => web.tailscale.flatten().unwrap_or(https()),
+        },
         client: client(&asked),
         control: web.control,
+        front: None,
         terminal,
     };
     let generation = Arc::default();
     let tail = Arc::new(tail::Tail::new(Arc::clone(&generation))?);
     let pages = tail.clone();
     let server = Arc::new(Server {
-        logins: Logins::open(&dir),
+        logins: Logins::open(&dir, clean),
         port: record.port,
         tailscale,
         tailnet_port: record.tailnet_port,
@@ -344,26 +347,77 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         gpu: Arc::new(Semaphore::new(1)),
         manager,
     });
+    let off = record.off();
     let work = async {
         // Other accounts can read what the browser is started with. Only on Linux the code
         // in it is of no use to them.
         let told = web.open && cfg!(target_os = "linux");
         let code = login::new_code(&dir, told, web.control, terminal)?;
-        keep(
-            &dir.join("server.json"),
-            json!(record).to_string().as_bytes(),
-        )?;
-        announce(&record, &code, told, web.control, terminal, json);
+        let write = |record: &Record| {
+            let text = json!(record).to_string();
+            write_atomic(&dir.join("server.json"), text.as_bytes())
+        };
+        let mut client = None;
+        let mut why = None;
+        if web.tailscale.is_some() && way.is_none() {
+            why = Some("`serve status --json` gave no answer that OMS can read".into());
+        }
+        if let Some(front) = &front {
+            let mut running = front.start();
+            record.front = front.client();
+            write(&record)?;
+            match &mut running {
+                Ok(c) => why = front.ready(c).await.err(),
+                Err(e) => why = Some(e.message.clone()),
+            }
+            client = running.ok().filter(|_| why.is_none());
+            // One that does not serve is not waited for.
+            record.front = client.as_ref().and_then(|_| front.client());
+        }
+        write(&record)?;
+        let served = client.is_some() || matches!(way, Some(front::Way::Stands(_)));
+        announce(
+            &record,
+            &code,
+            told,
+            web.control,
+            terminal,
+            Some(served),
+            json,
+        );
         if record.tailscale.is_some() && !json {
-            explain(&dir, &record, server.pi.as_ref());
+            match client.is_some() {
+                true => say!("\nTailscale leads your devices to it for as long as it runs."),
+                false if served => {
+                    let port = record.tailnet_port;
+                    say!(
+                        "\nTailscale leads port {port} to it already.\n{}",
+                        record.off()
+                    );
+                }
+                false => explain(&dir, &record, why.as_deref()),
+            }
         }
         if web.open {
             let url = record.url();
             open(&if told { login_at(&url, &code) } else { url });
         }
+        let changed = || {
+            let front = front.as_ref().and_then(front::Front::client);
+            write(&Record {
+                front,
+                ..record.clone()
+            })
+        };
+        let kept = async {
+            if let (Some(front), Some(client)) = (&front, client) {
+                front.keep(client, changed).await;
+            }
+        };
         tokio::join!(
             server.tail.work(server.clone()),
-            http::serve(server.clone(), tcp, unix)
+            http::serve(server.clone(), tcp, unix, forwarded),
+            kept,
         );
         Ok(())
     };
@@ -374,13 +428,36 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         ended = work => ended.map(|()| ExitCode::FAILURE),
     };
     server.acts.stop().await;
+    let stays = stays(&dir);
+    if let Some(front) = front {
+        front.end().await;
+    }
     for name in ["server.json", "code", "serve.sock"] {
         let _ = fs::remove_file(dir.join(name));
     }
-    if record.tailscale.is_some() {
-        eprintln!("oms web: {}", record.off());
+    if stays {
+        eprintln!("oms web: {off}");
     }
     ended
+}
+
+/// Whether Tailscale goes on leading to the server that `server.json` names once that is over.
+fn stays(dir: &Path) -> bool {
+    let record = fs::read(dir.join("server.json")).ok();
+    let record = record.and_then(|text| serde_json::from_slice::<Record>(&text).ok());
+    record.is_some_and(|r| r.tailscale.is_some() && r.front.is_none())
+}
+
+/// Ends the client of a server that was killed. False where Tailscale led to a port that another
+/// account could have had since: a login may have been shown to it.
+fn leftover(dir: &Path) -> bool {
+    let record = fs::read(dir.join("server.json")).ok();
+    let record = record.and_then(|text| serde_json::from_slice::<Record>(&text).ok());
+    let front = record.and_then(|r| r.front);
+    if let Some(client) = &front {
+        front::end(client);
+    }
+    front.is_none()
 }
 
 /// Held for as long as the server lives, also one that is killed.
@@ -435,7 +512,15 @@ fn login_at(url: &str, code: &str) -> String {
     format!("{url}#login={code}")
 }
 
-fn announce(record: &Record, code: &str, local: bool, control: bool, terminal: bool, json: bool) {
+fn announce(
+    record: &Record,
+    code: &str,
+    local: bool,
+    control: bool,
+    terminal: bool,
+    served: Option<bool>,
+    json: bool,
+) {
     let here = login_at(&record.url(), code);
     // A code whose address a browser got as an argument is not for other devices.
     let there = record.tailnet().filter(|_| !local);
@@ -443,8 +528,9 @@ fn announce(record: &Record, code: &str, local: bool, control: bool, terminal: b
     if json {
         say!(
             "{}",
-            json!({"pid": record.process.pid, "url": here, "tailnet_url": there, "code": code,
-                "control": control, "terminal": terminal})
+            json!({"pid": record.process.pid, "url": here, "tailnet_url": there,
+                "tailnet_served": served, "code": code, "control": control,
+                "terminal": terminal})
         );
         return;
     }
@@ -469,20 +555,19 @@ fn announce(record: &Record, code: &str, local: bool, control: bool, terminal: b
     }
 }
 
-/// Serve belongs to the user: OMS names the commands and runs neither.
-fn explain(dir: &Path, record: &Record, pi: Option<&pi::Served>) {
+/// Where the client does not serve: the way that needs root, which OMS names and never takes.
+fn explain(dir: &Path, record: &Record, why: Option<&str>) {
+    if let Some(why) = why {
+        say!("\nTailscale does not lead to it yet:\n  {why}");
+    }
     let to = remote::sh(&format!("unix:{}", dir.join("serve.sock").display()));
     let (client, port) = (&record.client, record.tailnet_port);
     say!(
-        "\nTailscale passes your devices on to it after you run this once, with sudo, also where \
-         your tailscaled runs as you: it takes a socket only from root.\n  \
-         {client} serve --bg --https={port} {to}\nIt takes the place of what port {port} serves \
-         now, which `{client} serve status` shows."
+        "\nRun one of these once with sudo. The first lets your user serve, and OMS does the rest \
+         at its next start; the second leads your devices here for good. Tailscale takes a socket \
+         only from root, also where it runs as you.\n  \
+         {client} set --operator=$USER\n  {client} serve --bg --https={port} {to}"
     );
-    if pi.is_some_and(|p| p.https == port) {
-        let free = if port == 8443 { 10000 } else { 8443 };
-        say!("pi-mobile is there now. Use --tailscale={free}, or its phones must be paired again.");
-    }
     say!("{}", record.off());
 }
 
@@ -558,7 +643,7 @@ fn link(control: bool, terminal: bool, json: bool) -> Result<ExitCode> {
         ));
     }
     let code = login::new_code(&dir, false, control, terminal)?;
-    announce(&record, &code, false, control, terminal, json);
+    announce(&record, &code, false, control, terminal, None, json);
     Ok(ExitCode::SUCCESS)
 }
 
@@ -577,7 +662,7 @@ async fn stop() -> Result<ExitCode> {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     say!("The web has ended. Agents and commands go on.");
-    if record.tailscale.is_some() {
+    if record.tailscale.is_some() && record.front.is_none() {
         say!("{}", record.off());
     }
     Ok(ExitCode::SUCCESS)

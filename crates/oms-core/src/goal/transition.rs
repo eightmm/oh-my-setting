@@ -34,15 +34,7 @@ pub(super) fn exact(what: &str, value: &str) -> Result<String> {
             "{what} must be given exactly as it runs, without spaces around it or secrets in it"
         )));
     }
-    let unseen = |c: char| {
-        matches!(
-            c,
-            '\n' | '\r' | '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{feff}'
-        ) || ('\u{200b}'..='\u{200f}').contains(&c)
-            || ('\u{202a}'..='\u{202e}').contains(&c)
-            || ('\u{2060}'..='\u{2069}').contains(&c)
-    };
-    if value.chars().any(unseen) {
+    if value.chars().any(|c| c != '\t' && scrub::unseen(c)) {
         return Err(Failure::invalid(format!(
             "{what} must be one line, without invisible or direction characters"
         )));

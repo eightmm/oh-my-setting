@@ -3989,6 +3989,15 @@ fake providers. The same 67 checks passed in Firefox and in WebKit (Playwright 1
 headless Linux builds, so not Safari itself). Not measured: a phone, and Tailscale Serve in between:
 Serve refused the web's Unix socket without root ("Serving a path or Unix socket requires root").
 
+Without root the client of the user serves instead ([evidence](evidence/web-serve.jsonl)). On a shared
+server with a `tailscaled` of the user's own, `oms web --tailscale` had port 443 in its settings
+while it ran and nothing after `oms web stop`. Another computer of the tailnet got the page, no data
+without a login, and 421 by any other name; that went over a second mapping without TLS, as the first
+request over TLS would have put the name of that server into the public list of certificates. On this
+computer, where Tailscale runs as root and no operator is set, the client was refused, no setting
+changed, and OMS said so. What happens when OMS or the client is killed was tried with a stand-in for
+Tailscale only.
+
 ### Three projects with real sessions and workers
 
 One workstation, a private home, three disposable repositories, three Pi sessions with a local

@@ -236,7 +236,12 @@ impl From<Refusal> for Reply {
 }
 
 /// Accepts until the server stops.
-pub async fn serve(server: Arc<Server>, tcp: TcpListener, unix: Option<UnixListener>) {
+pub async fn serve(
+    server: Arc<Server>,
+    tcp: TcpListener,
+    unix: Option<UnixListener>,
+    forwarded: Option<TcpListener>,
+) {
     let known = Arc::new(Semaphore::new(KNOWN));
     let gate = |door| {
         Arc::new(Gate {
@@ -249,8 +254,14 @@ pub async fn serve(server: Arc<Server>, tcp: TcpListener, unix: Option<UnixListe
     loop {
         let accepted = tokio::select! {
             got = tcp.accept() => got.and_then(|(io, peer)| {
-                if ours(&io, peer)? {
+                if ours(&io, peer, false)? {
                     admit(io, &local, &server);
+                }
+                Ok(())
+            }),
+            got = passed(forwarded.as_ref()) => got.and_then(|(io, peer)| {
+                if ours(&io, peer, true)? {
+                    admit(io, &tailnet, &server);
                 }
                 Ok(())
             }),
@@ -278,16 +289,25 @@ async fn accept(unix: Option<&UnixListener>) -> io::Result<tokio::net::UnixStrea
     }
 }
 
-/// Whether the other end of a loopback connection is a process of this user. Anyone with
-/// an account here can connect; elsewhere than on Linux nobody tells who did.
+async fn passed(tcp: Option<&TcpListener>) -> io::Result<(tokio::net::TcpStream, SocketAddr)> {
+    match tcp {
+        Some(tcp) => tcp.accept().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Whether the other end of a loopback connection is a process of this user, or of root where
+/// a daemon may be. Anyone with an account here can connect; elsewhere than on Linux nobody
+/// tells who did.
 #[cfg(target_os = "linux")]
-fn ours(io: &tokio::net::TcpStream, peer: SocketAddr) -> io::Result<bool> {
+fn ours(io: &tokio::net::TcpStream, peer: SocketAddr, daemon: bool) -> io::Result<bool> {
     let me = rustix::process::getuid().as_raw();
-    Ok(owner(peer, io.local_addr()?)? == Some(me))
+    let who = owner(peer, io.local_addr()?)?;
+    Ok(who == Some(me) || (daemon && who == Some(0)))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn ours(_: &tokio::net::TcpStream, _: SocketAddr) -> io::Result<bool> {
+fn ours(_: &tokio::net::TcpStream, _: SocketAddr, _: bool) -> io::Result<bool> {
     Ok(true)
 }
 

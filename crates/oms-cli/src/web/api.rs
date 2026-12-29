@@ -517,13 +517,7 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
     let mut all = projects::Counts::default();
     let mut sessions = 0;
     for project in rows.iter().filter_map(|r| r.now.as_ref()) {
-        let c = &project.counts;
-        all.running += c.running;
-        all.waiting += c.waiting;
-        all.failed += c.failed;
-        all.commands_failed += c.commands_failed;
-        all.done += c.done;
-        all.patches += c.patches;
+        all.add(&project.counts);
         sessions += project.sessions.len();
     }
     let mut counts = json!(all);

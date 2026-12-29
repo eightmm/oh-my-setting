@@ -79,7 +79,9 @@ run("ten actionable completions reach a busy turn together", async (r) => {
 run("what ends during a turn the user stops goes along with their next prompt", async (r) => {
 	await r.emit("agent_start");
 	const id = await start(r, "echo done");
-	await until("its end", () => r.status.at(-1) === undefined);
+	// The status line can still be that of before it began.
+	const end = (id: string) => until("its end", () => !["queued", "running"].includes(JSON.parse(readFileSync(join(r.home, ".local/state/oms/runs", id, "run.json"), "utf8")).status));
+	await end(id);
 	await quiet();
 	await r.emit("turn_end", { message: { role: "assistant", stopReason: "aborted" } });
 	await r.emit("agent_settled", { aborted: true });
@@ -89,8 +91,7 @@ run("what ends during a turn the user stops goes along with their next prompt", 
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
 	// After a turn that failed by itself it wakes the model.
 	await r.emit("agent_start");
-	await start(r, "echo again");
-	await until("its end", () => r.status.at(-1) === undefined);
+	await end(await start(r, "echo again"));
 	await quiet();
 	await r.emit("agent_settled", { aborted: false });
 	await until("the message", () => r.messages.length === 2);
@@ -98,7 +99,7 @@ run("what ends during a turn the user stops goes along with their next prompt", 
 	// One that has only just ended when the user stops is held too.
 	await r.emit("agent_start");
 	const last = await start(r, "echo last");
-	await until("its end", () => r.status.at(-1) === undefined);
+	await end(last);
 	await r.emit("agent_settled", { aborted: true });
 	await until("its notice", () => r.notes.some((note) => note.startsWith(`You stopped the turn: ${last} succeeded.`)));
 	assert.equal(r.messages.length, 2);

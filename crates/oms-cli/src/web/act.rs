@@ -804,11 +804,7 @@ fn placed(
     })?;
     // The project may have been listed only after a clone took its place: then its Git
     // directory was made after the run.
-    let ident = own.ident.as_deref();
-    let earlier = ident.is_some_and(|ident| {
-        let born = ident.split(':').nth(2).and_then(|n| n.parse::<i64>().ok());
-        born.is_none_or(|nanos| nanos / 1_000_000_000 <= run.created_at)
-    });
+    let earlier = own.ident.is_some() && own.born().is_none_or(|at| at <= run.created_at);
     // It can be here and yet not at the path of the run, which another one has by now.
     let here = known.presence(own) == (Presence::Here, false);
     let owner = known.owner(Path::new(root), oms_core::now());

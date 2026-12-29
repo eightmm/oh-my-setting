@@ -1,7 +1,7 @@
 //! Who may read, and who may act: a browser that was given a code of this user's terminal,
 //! by the cookie it got for it. Being on this computer or in the same network is no login.
-use super::{hex, keep, random};
-use oms_core::types::Result;
+use super::{hex, random};
+use oms_core::{store::write_atomic, types::Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -107,7 +107,7 @@ pub fn new_code(dir: &Path, local: bool, control: bool, terminal: bool) -> Resul
 }
 
 fn save(dir: &Path, code: &Code) -> Result<()> {
-    keep(
+    write_atomic(
         &dir.join("code"),
         serde_json::json!(code).to_string().as_bytes(),
     )
@@ -140,11 +140,12 @@ impl Logins {
     /// With the sessions from before a restart, but for those of the loopback port: while OMS
     /// was off any account here could have that, and was sent their cookies. Terminal rights
     /// never carry across a restart.
-    pub fn open(dir: &Path) -> Self {
+    /// `clean`: nobody else can have been where the last server was reached from Tailscale.
+    pub fn open(dir: &Path, clean: bool) -> Self {
         let kept = fs::read(dir.join("logins.json")).ok();
         let kept = kept.and_then(|text| serde_json::from_slice(&text).ok());
         let mut kept: Vec<Session> = kept.unwrap_or_default();
-        kept.retain(|s| s.door == Door::Tailnet);
+        kept.retain(|s| clean && s.door == Door::Tailnet);
         for s in &mut kept {
             s.terminal = false;
             s.terminal_until = None;
@@ -235,7 +236,7 @@ impl Logins {
     }
 
     fn write(&self, sessions: &[Session]) -> Result<()> {
-        keep(
+        write_atomic(
             &self.dir.join("logins.json"),
             serde_json::json!(sessions).to_string().as_bytes(),
         )
@@ -266,7 +267,7 @@ mod tests {
     #[test]
     fn terminal_grant_requires_control_expires_at_eight_hours_and_strips_on_restart() {
         let dir = TempDir::new();
-        let logins = Logins::open(&dir.0);
+        let logins = Logins::open(&dir.0, true);
         let now = oms_core::now();
 
         // Terminal without control is never granted, even if requested or written to disk.
@@ -276,7 +277,7 @@ mod tests {
         assert!(!known.control && !known.terminal);
 
         // Even a crafted code file with control:false, terminal:true cannot escalate.
-        keep(
+        write_atomic(
             &dir.0.join("code"),
             serde_json::json!({
                 "code": "AAAAAAAAAA",
@@ -328,12 +329,12 @@ mod tests {
         );
 
         // Restarting (re-opening Logins) strips terminal rights while keeping Tailnet control.
-        let reopened = Logins::open(&dir.0);
+        let reopened = Logins::open(&dir.0, true);
         let after_restart = reopened.knows(&term_token, Door::Tailnet, now).unwrap();
         assert!(after_restart.control && !after_restart.terminal);
 
         // Old persisted logins without terminal fields deserialize cleanly as terminal = false.
-        keep(
+        write_atomic(
             &dir.0.join("logins.json"),
             serde_json::json!([{
                 "token": "oldtoken",
@@ -346,7 +347,7 @@ mod tests {
             .as_bytes(),
         )
         .unwrap();
-        let legacy = Logins::open(&dir.0);
+        let legacy = Logins::open(&dir.0, true);
         let known = legacy.knows("oldtoken", Door::Tailnet, now).unwrap();
         assert!(known.control && !known.terminal);
     }

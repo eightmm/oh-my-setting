@@ -1981,7 +1981,9 @@ pub(crate) fn set(rig: &Rig, job: &str, line: usize, word: &str) {
     let text = fs::read_to_string(&file).unwrap();
     let mut lines: Vec<_> = text.lines().collect();
     lines[line - 1] = word;
-    fs::write(file, lines.join("\n") + "\n").unwrap();
+    let new = file.with_extension("new");
+    fs::write(&new, lines.join("\n") + "\n").unwrap();
+    fs::rename(new, file).unwrap();
 }
 
 /// Notes each `sync` in the log of the fake Slurm, and which file of the run has nothing in it.
@@ -3157,7 +3159,10 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let mut wait = rig.command();
     let wait = wait.args(["attach", next.split('`').next().unwrap(), "--every", "1"]);
     let mut wait = wait.spawn().unwrap();
-    eventually("it is released", || calls("release 104") == 1);
+    // The call is noted before it has done its work on the file that is set next.
+    let reason = || rig.read("far/slurm/104").lines().nth(1).map(String::from);
+    eventually("it is released", || reason().as_deref() == Some("Priority"));
+    assert_eq!(calls("release 104"), 1);
     set(&rig, "104", 1, "COMPLETED");
     assert!(wait.wait().unwrap().success());
     let submissions = || calls("sbatch");
@@ -3973,7 +3978,7 @@ fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
     read(&mut core, &news);
     assert_eq!(
         news["fire"]["note"],
-        "CANCELLED, and OMS knows of no stop by its user"
+        "CANCELLED, and OMS knows of no stop by its user\nIt ran for 5 s."
     );
     // Also when the connection broke before Slurm could say that it took the user's own.
     for cut in [false, true] {
@@ -4102,7 +4107,11 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     ended_ago(&rig, &id, 601);
     let mut late = rig.serve();
     let news = told(&rig, &mut late, "s1").unwrap();
-    assert_eq!(news["fire"]["note"], Value::Null, "{news}");
+    let note = news["fire"]["note"].as_str().unwrap();
+    assert!(
+        note.starts_with("It ran for ") && note.ends_with(" s."),
+        "{note}"
+    );
     // That core has gone over to another session.
     assert!(told(&rig, &mut late, "s2").is_none());
     ended_ago(&rig, &id, -601);
@@ -4126,7 +4135,7 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     assert_eq!((&schedule["id"], &fire["run"]), (&json!(id), &json!(id)));
     assert_eq!(fire["status"], "succeeded");
     let note = fire["note"].as_str().unwrap();
-    assert!(note.starts_with("results: in "), "{note}");
+    assert!(note.contains("\nresults: in "), "{note}");
     assert!(told(&rig, &mut second, "s1").is_none(), "once");
     // Pi died before it kept that, so the next one is told.
     drop(second);
@@ -8815,6 +8824,7 @@ fn remote_request_keys_reconcile_a_lost_submission_once_and_still_check_the_hold
         rig.git(&["rev-parse", "HEAD^{tree}"]).trim()
     );
     assert!(receipt["state"].is_string());
+    assert_eq!(receipt["told"], true, "{receipt}");
     let mut changed = words;
     changed[8] = "b.sh";
     assert!(err(&rig.cli(&changed)).contains("different work"));

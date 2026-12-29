@@ -6,7 +6,6 @@ use super::{
     api::{self, Query, reading},
     files, hex,
     http::{self, Out, Refusal, Reply, told},
-    keep,
     login::{Door, Known},
     picture::{self, Kind},
     random,
@@ -16,7 +15,7 @@ use hyper::{
     body::Incoming,
     header::{self, HeaderValue},
 };
-use oms_core::{types::Failure, workspace};
+use oms_core::{store::write_atomic, types::Failure, workspace};
 use rustix::fs::{self as at, Mode, OFlags};
 use serde_json::{Value, json};
 use std::{
@@ -238,7 +237,7 @@ impl Shown {
         self.clear();
         let id = hex(&random::<16>().map_err(Refusal::from)?);
         let id = format!("{id}.{}", mime.trim_start_matches("image/"));
-        keep(&self.dir.join(&id), bytes).map_err(Refusal::from)?;
+        write_atomic(&self.dir.join(&id), bytes).map_err(Refusal::from)?;
         Ok(json!({"id": id, "width": width, "height": height}))
     }
 

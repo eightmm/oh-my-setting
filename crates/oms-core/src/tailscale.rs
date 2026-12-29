@@ -31,8 +31,8 @@ impl Tailscale {
         (*self == Self::default() && listens(&own).is_ok()).then_some(own)
     }
 
-    /// Runs one command of it: the exit code and both outputs.
-    pub async fn ask(&self, args: &[&str], limit: Duration) -> Result<(i32, String, String)> {
+    /// How it is called, where its daemon answers: the program and its arguments.
+    pub fn call(&self, args: &[&str]) -> Result<(PathBuf, Vec<OsString>)> {
         let mut words = Vec::new();
         if let Some(socket) = &self.socket {
             listens(socket).map_err(|e| self.blame(e.into()))?;
@@ -41,9 +41,15 @@ impl Tailscale {
             words.push(word);
         }
         words.extend(args.iter().map(OsString::from));
+        Ok((self.binary.clone().unwrap_or("tailscale".into()), words))
+    }
+
+    /// Runs one command of it: the exit code and both outputs.
+    pub async fn ask(&self, args: &[&str], limit: Duration) -> Result<(i32, String, String)> {
+        let (program, args) = self.call(args)?;
         process::capture(Spec {
-            program: self.binary.clone().unwrap_or("tailscale".into()),
-            args: words,
+            program,
+            args,
             env: process::helper_env(&[]),
             merged: false,
             cwd: "/".into(),

@@ -1058,7 +1058,12 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let refused = c.call("goal.update", padded).unwrap_err();
     assert!(message(refused).contains("exactly as it runs"));
     // Shown as one line, it hides nothing: no second line, no reordered or unseen text.
-    for hidden in ["true\nrm -rf x", "true \u{202e}x", "true\u{200b}"] {
+    for hidden in [
+        "true\nrm -rf x",
+        "true \u{202e}x",
+        "true\u{200b}",
+        "true\u{3164}",
+    ] {
         let mut sly = start.clone();
         sly["criteria"][1]["command"] = json!(hidden);
         let refused = c.call("goal.update", sly).unwrap_err();

@@ -201,7 +201,7 @@ async fn read(
             return Ok(seen);
         }
         Some(_) => {
-            let said = scrub::visible(&scrub::redact(queue.trim()), false);
+            let said = scrub::foreign(queue.trim(), false);
             let why = format!("squeue: {}", scrub::tail(&said, 300));
             return trouble(FailureKind::CommandFailed, why);
         }

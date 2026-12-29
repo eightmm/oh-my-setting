@@ -112,8 +112,8 @@ fn skills(repo: &Path, home: Option<&Path>) -> Vec<(String, String, String)> {
                     let more = lines.take_while(|l| l.starts_with(' '));
                     text = more.map(str::trim).collect::<Vec<_>>().join(" ");
                 }
-                let text = scrub::visible(text.trim_matches(['"', '\'']), false);
-                Some(scrub::redact(&text).chars().take(400).collect::<String>())
+                let text = scrub::foreign(text.trim_matches(['"', '\'']), false);
+                Some(text.chars().take(400).collect::<String>())
             };
             // Of a path with other characters the CLI would make other rules.
             let plain = |c: char| c.is_alphanumeric() || "/._-".contains(c);

@@ -506,14 +506,7 @@ impl History {
             self.expire(&mut entries).await?;
         }
         entries.reverse();
-        let names = entries.iter().flat_map(|e| [&e.before, &e.after]);
-        let names: String = names.map(|tree| format!("{tree}\n")).collect();
-        let args = ["cat-file", "--batch-check"];
-        let found = git_with(&self.root, &args, &[], names.into_bytes()).await?;
-        let found: Vec<bool> = found.lines().map(|l| !l.ends_with(" missing")).collect();
-        for (entry, trees) in entries.iter_mut().zip(found.chunks(2)) {
-            entry.gone = trees.contains(&false);
-        }
+        crate::past::look_up(&self.root, &mut entries.iter_mut().collect::<Vec<_>>()).await?;
         Ok(List {
             root: Some(self.root.display().to_string()),
             entries,

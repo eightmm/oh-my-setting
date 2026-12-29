@@ -166,6 +166,8 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 serde_json::json!({
                     "id": id, "machine": machine, "job": slurm.job, "state": slurm.state,
                     "commit": record.commit, "tree": record.tree,
+                    // Whether this session hears of the end by itself, so that nobody waits for it.
+                    "told": remote::tells(&store, id),
                 })
             );
         } else if record.progress == Progress::Never {

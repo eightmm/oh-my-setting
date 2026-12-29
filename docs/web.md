@@ -62,7 +62,8 @@ through which you logged in. If you did open it, log in with a new code and then
 A logout also removes from the browser what you wrote and did not send.
 
 A login at `127.0.0.1` also empties the cache of the browser, of every site. A full one can hold the
-login for a while. A login through Tailscale does not: nobody else can serve there.
+login for a while. A login through Tailscale does not, unless `oms web` was killed: nobody else
+can serve there.
 
 ## Letting it act
 
@@ -156,21 +157,31 @@ as `actions.old.jsonl`.
 oms web --tailscale
 ```
 
-This needs Tailscale with MagicDNS and HTTPS certificates. OMS prints two commands, for the
-Tailscale that [your settings](machines.md) name, and runs neither:
+This needs Tailscale with MagicDNS and HTTPS certificates. On Linux OMS starts `tailscale serve`
+for it, of the Tailscale that [your settings](machines.md) name, and ends it with the server: no
+`sudo`, and no setting stays behind. Your user must be allowed to serve: it is where your
+tailscaled runs as you, or after `sudo tailscale set --operator=$USER` once. Otherwise OMS shows
+what the client says, and the page is reached on this computer only.
 
-- `tailscale serve --bg --https=443 unix:…/web/serve.sock` lets the devices of your Tailscale
-  network reach the login. It takes the place of what port 443 serves now, which
-  `tailscale serve status` shows. Tailscale takes a socket only from root, so put `sudo` before
-  both, also where your tailscaled runs as you.
-- `tailscale serve --https=443 off` ends it. Stopping `oms web` does not: until you run
-  this, Tailscale goes on answering there with an error.
+OMS takes no port that serves something else. It uses the first free one of 443, 8443 and 10000;
+`oms web --tailscale=8443` names one. The address ends in the port, unless that is 443.
 
-If port 443 is in use, by [pi-mobile](extensions.md) for example, take another one with
-`oms web --tailscale=8443` or `=10000`; the address then ends in it. A phone is paired with
-pi-mobile at one address, port included: once pi-mobile has to move, each must be paired again.
-Browsers send the cookie of one port to the others of the same name, so pi-mobile's server, a
-program of your own, gets that of OMS too. Its page cannot act with it.
+The other way stays when OMS is off, and it needs root once, as Tailscale takes a socket only from
+root. OMS prints this command where its client may not serve, and on macOS:
+
+- `sudo tailscale serve --bg --https=443 unix:…/web/serve.sock` leads there. `oms web --tailscale`
+  finds it, by whichever port, and starts nothing.
+- `sudo tailscale serve --https=443 off` ends it. Until then Tailscale answers there with an error
+  while OMS is off.
+
+It is also the stronger one on a computer that others use. The client leads to a port of 127.0.0.1.
+OMS and the client both hold that port, so no other program can take it while one of them lives, and
+only your processes and root get an answer there. After an `oms web` that was killed the phone must
+log in again.
+
+A phone is paired with [pi-mobile](extensions.md) at one address, port included: OMS leaves that
+one alone. Browsers send the cookie of one port to the others of the same name, so pi-mobile's
+server, a program of your own, gets that of OMS too. Its page cannot act with it.
 
 Then open the printed `https://` address on the phone, or the address without the code and
 type the code. For another device, `oms web link` prints a new one. A login on the phone is

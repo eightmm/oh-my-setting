@@ -4,11 +4,11 @@
 //! guessed, and no two projects become one.
 use super::{
     ABANDONED, Counts, DAY, GITFILE, Place, Project, Session, ago, clean, common, failed, find,
-    gather, goals, key, matter, seconds,
+    gather, key, matter, seconds,
 };
 use crate::{
     config::{Config, Paths},
-    goal::State,
+    goal::{self, State},
     machines, remote,
     runs::{lock, orphaned},
     scrub,
@@ -88,6 +88,11 @@ pub struct Entry {
 }
 
 impl Entry {
+    /// When its Git directory was made, if that is known.
+    pub fn born(&self) -> Option<i64> {
+        disk::born(self.ident.as_ref()?)
+    }
+
     /// The name to show.
     pub fn shown(&self) -> String {
         let root = self.root.as_deref().and_then(Path::file_name);
@@ -648,7 +653,7 @@ fn evidence(store: &Store, sessions: &[Session], now: i64) -> Result<(Vec<Seen>,
         used: at,
     };
     all.extend(
-        goals(store)
+        goal::all(store)
             .iter()
             .map(|(aim, at)| label(Path::new(&aim.cwd), *at, false)),
     );
@@ -1227,7 +1232,7 @@ pub struct Row {
 
 /// Where a goal waits for the user to go on, and since when it was left alone.
 fn paused(store: &Store, now: i64) -> impl Iterator<Item = (PathBuf, i64)> {
-    let all = goals(store).into_iter();
+    let all = goal::all(store).into_iter();
     all.filter(move |(aim, at)| aim.state == State::Paused && now - at < ABANDONED)
         .map(|(aim, at)| (aim.cwd.into(), at))
 }
@@ -1921,7 +1926,9 @@ mod tests {
         let shut =
             json!({"at": now - 5, "state": "unreachable", "detail": "SECRET", "since": now - 7});
         fs::write(store.machines().join("shut"), shut.to_string()).unwrap();
-        let goal = json!({"cwd": repo, "state": "paused", "until": null, "objective": "SECRET"});
+        let goal = json!({"cwd": repo, "state": "paused", "until": null, "objective": "SECRET",
+            "id": "g", "ci": false, "items": [], "turns": 0, "max_turns": 9, "tokens": 0,
+            "idle": 0, "same": 0, "check_secs": 1, "checks": [], "started_at": 1});
         fs::write(store.cache().join("goal-1"), goal.to_string()).unwrap();
         let known = discover(&store, &[], now).unwrap();
         let (all, total, decisions) = inbox(&store, &known, now);

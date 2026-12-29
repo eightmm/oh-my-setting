@@ -89,8 +89,7 @@ pub async fn feedback(here: &Here, pull: &Pull, store: Option<&Store>) -> Result
 }
 
 fn clean(value: &str, multiline: bool) -> String {
-    let visible = scrub::visible(value, multiline);
-    scrub::head(&scrub::redact(&visible), COMMENT).to_string()
+    scrub::head(&scrub::foreign(value, multiline), COMMENT).to_string()
 }
 
 async fn read(here: &Here, pull: &Pull, store: Option<&Store>) -> Result<Discussion> {
