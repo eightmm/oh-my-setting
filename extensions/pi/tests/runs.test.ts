@@ -1386,7 +1386,7 @@ run("the model writes only what changed in a summary, and Pi the whole one where
 	// What the user asked in the turn that is cut stands there, also where the model does not write it.
 	const last = async (says: string, before: string) => (await compact(says, {}, before)).result.compaction.summary.split("\n\n<")[0].split("## Current Request\n").slice(1);
 	assert.deepEqual(await last("@@ 7-8\n- [x] both", text), ["[User]: 지금 요청"]);
-	assert.deepEqual(await last("@@ 1\n## Goal", `${text}\n## Current Request\n- 옛 요청\n- half of it`), ["[User]: 지금 요청"]);
+	assert.deepEqual(await last("@@ 1\n## Goal", `${text}\n## Current Request\n- 옛 요청\n- half of it`), ["- 옛 요청\n- half of it\n[User]: 지금 요청"], "which is no reason to drop the one before");
 	assert.deepEqual(await last("@@ 1\n## Goal", `${text}\n## Current Request\n[User]: 지금 요청\n- half of it`), ["[User]: 지금 요청\n- half of it"]);
 	// One failure that passes is asked again.
 	r.notes.length = 0;

@@ -593,7 +593,7 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 run("a long report is paged and a verdict is recorded", async (r) => {
 	const huge = await r.tool("oms_agents", { action: "ask", task: "FAKE=huge" });
 	const { details } = huge;
-	assert.match(body(huge), new RegExp(`bytes omitted; read the full result …\\][^]*\\n\\[end \\w{8}\\]\\nThe report is cut in the middle; the rest: oms_agents result with id ${details.run.id}, offset \\d+\\.$`));
+	assert.match(body(huge), new RegExp(`bytes omitted; read the full result …\\][^]*\\n\\[end \\w{8}\\]\\nThe report is cut in the middle; the rest: oms_agents result with id ${details.run.id}, offset 4000\\.$`), "it goes on with the very next character");
 	await assert.rejects(r.tool("oms_agents", { action: "result" }), /result needs id/);
 	await assert.rejects(r.tool("oms_agents", { action: "ask" }), /ask needs task/);
 	const paged = await r.tool("oms_agents", { action: "result", id: details.run.id });

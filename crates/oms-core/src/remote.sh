@@ -26,11 +26,15 @@ claim() {
 # A copy may take another run when every run that used it has ended and its output
 # was read on the workstation (DONE), and no file differs from the commit or is new.
 # What Git ignores, such as build caches, stays for the next run, as in any checkout, and so
-# do the logs that Slurm puts there itself.
+# do the logs that Slurm named after those jobs: no other job writes to one.
 free() {
-	local words
-	[ ! -L "$1" ] && [ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] && ! busy "$1" &&
-		words=$(changes "$1" -- . ':(exclude,glob)**/slurm-[0-9]*.out' 2>&1) && [ -z "$words" ]
+	local words one job logs=()
+	[ ! -L "$1" ] && [ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] && ! busy "$1" || return 1
+	while IFS= read -r one; do
+		job=$(cat "${one%/tree}/slurm" 2>/dev/null)
+		case $job in '' | *[!0-9]*) ;; *) logs+=(":(exclude,glob)**/slurm-$job.out" ":(exclude,glob)**/slurm-${job}_[0-9]*.out") ;; esac
+	done < <(users "$1")
+	words=$(changes "$1" -- . "${logs[@]}" 2>&1) && [ -z "$words" ]
 }
 # What differs from the commit, also where the user's settings would hide new files.
 # A minute at most.

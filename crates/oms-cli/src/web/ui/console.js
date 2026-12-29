@@ -115,11 +115,12 @@ export class Console {
     if (this.run?.id !== id) {
       this.run?.view.close();
       this.left = this.run?.id;
-      const here = () => { if (this.covers) this.close(true); this.draw(); };
+      const here = () => { if (this.covers) this.close(true); this.expanded = false; this.draw(); };
       this.run = id ? { id, view: runView(id, tab, this.draw, here) } : null;
     } else this.run?.view.tab(tab);
     clearTimeout(this.timer);
     this.draw();
+    this.run?.view.placed();
     this.schedule();
   }
 

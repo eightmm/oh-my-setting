@@ -7347,7 +7347,16 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
         used_by(&all, &second)["path"]
     );
     fs::remove_file(log.join("slurm-101.out")).unwrap();
+    // One with a name that the next job may use as well is a result, and keeps the copy.
     set(&rig, "102", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &second]).status.success());
+    fs::write(log.join("slurm-0.out"), "of its first task\n").unwrap();
+    let third = submit();
+    let all = seen(&["storage"]);
+    assert_ne!(used_by(&all, &first)["path"], used_by(&all, &third)["path"]);
+    fs::remove_file(log.join("slurm-0.out")).unwrap();
+    set(&rig, "103", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &third]).status.success());
     assert!(rig.cli(&["attach", &second]).status.success());
     // Requeued, it waits again: its copy stays.
     set(&rig, "101", 1, "PENDING");

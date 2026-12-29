@@ -796,7 +796,13 @@ esac
     await t.until("the run is read beside the conversation", async () => page.url().endsWith("/s-open") && (await t.text(".console")).includes("Open as a page"));
     ok("the focus goes along to the run", await page.evaluate(() => document.activeElement.matches(".console h1")));
     await t.look("agent-in-panel");
-    // On a phone the panel is over the conversation: words for Pi lead back to its box.
+    // Where the panel fills the window it makes room for the box when words for Pi are put there.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.locator(".console .expand").click();
+    await page.locator('.console button:text-is("Follow up in Pi")').click();
+    await t.until("a follow-up from the wide panel is seen", async () => await draft.isVisible() && (await draft.inputValue()).includes("Follow up on run rfailed"), 1000);
+    await draft.fill("Do not send");
+    // A phone has no room beside it: the panel closes.
     await page.setViewportSize({ width: 360, height: 720 });
     await page.locator('.console button:text-is("Follow up in Pi")').click();
     await t.until("a follow-up is seen in the box at once", async () => !await page.locator(".console").count() && await draft.isVisible() && /Do not send[^]*Follow up on run rfailed/.test(await draft.inputValue()), 1000);

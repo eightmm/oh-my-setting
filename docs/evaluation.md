@@ -4231,6 +4231,18 @@ for all of the time.
 So workers are used without being asked for. How often a patch serves as it is cannot be said:
 most sessions note no verdict. What the main would have spent without them cannot be read from these records.
 
+### Shell commands of Claude's write workers (2026-12-30)
+
+Of 49 kept write runs of Claude, about 34 told of a command that its CLI had refused, often one
+with a shell variable, and many left a test or build unrun for that. With the installed CLI
+2.1.358 the same commands were given to one small model under the old settings and the new ones,
+in a throwaway repository. Old: the loop with a variable was refused, and a command could read a
+made-up secret beside the copy and test that Codex's login was readable. New: the loop, a pipe
+and a unit test ran; the logins of Codex (two accounts), Pi, Claude, `gh` and OMS were hidden;
+the network was refused, as were writes beside the copy and in the home directory. Without
+`bwrap` and `socat` the CLI did not start. Files that are no login stay readable, as before.
+This says nothing yet of how much less work has to be done again.
+
 ### Four clusters and a request in plain words (2026-12-29)
 
 With the installed build f581f7348, on four real Slurm clusters, each of another version

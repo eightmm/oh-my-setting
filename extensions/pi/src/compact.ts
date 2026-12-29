@@ -106,14 +106,14 @@ function edit(lines: string[], answer: string): string {
 	return [...out, ...lines.slice(done)].join("\n").trim();
 }
 
-/** With what the user asked in the turn that is cut here, where the answer left that out: nothing else of the context has it. */
+/** With what the user said last in the turn that is cut here, where the answer left that out: nothing else of the context has it.
+ * What stands there stays, as "go on" is no new request. */
 function asked(summary: string, before: string, turn: SessionBeforeCompactEvent["preparation"]["turnPrefixMessages"]): string {
 	const words = serializeConversation(convertToLlm(turn.filter((m) => m.role === "user"))).slice(0, REQUEST);
 	const last = (text: string) => /^## Current Request[^]*?(?=\n## |$(?![^]))/m.exec(text)?.[0].trim();
 	const now = last(summary);
 	if (!words || (now && (now !== last(before) || now.includes(words)))) return summary;
-	const fresh = `## Current Request\n${words}`;
-	return now ? summary.replace(now, () => fresh) : `${summary}\n\n${fresh}`;
+	return now ? summary.replace(now, () => `${now}\n${words}`) : `${summary}\n\n## Current Request\n${words}`;
 }
 
 export async function update(event: SessionBeforeCompactEvent, ctx: ExtensionContext, thinking: string): Promise<SessionBeforeCompactResult | undefined> {

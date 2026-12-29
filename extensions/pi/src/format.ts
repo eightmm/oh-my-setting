@@ -253,7 +253,7 @@ export const HANDED = "Go on with this work. An earlier session handed it over w
 /** What the core writes into a command's summary that is not all the command printed. */
 const PART = /left out|…$|were not read|incomplete command log|could not be read/m;
 /** What it writes where it cut the middle out of a worker's report. */
-const CUT = /\[… \d+ bytes omitted; read the full result …\]/;
+const CUT = /\n\[… \d+ bytes omitted; read the full result …\]/;
 
 /** What the main model sees of a finished run. The full report stays in the core. */
 export function report(run: Run): string {
