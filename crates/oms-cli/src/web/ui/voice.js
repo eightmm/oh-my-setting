@@ -127,7 +127,7 @@ export class Voice {
           this.rec ? [h("span", { role: "status" }, this.stopping ? "Finishing…" : "Listening · tap mic to stop"), button("Cancel", this.hide)]
             : h("span.quiet", null, AUDIO)),
         this.rec && (this.words || this.interim) && h("p.transcript", null, this.words, " ", h("span.quiet", null, this.interim)),
-        this.notice && note("warn", this.notice),
+        this.notice && note("warn", this.notice, " ", button("Dismiss", this.hide)),
       ] : [note("quiet", "Voice input is not available here. Use HTTPS or localhost and a supported browser, or use your keyboard's dictation."), button("Close", this.hide)]);
   }
 }

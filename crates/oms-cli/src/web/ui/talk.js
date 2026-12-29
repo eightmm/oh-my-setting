@@ -4,7 +4,7 @@ import { act, get, use } from "./api.js";
 import { button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
-import { choice, facts, mark, note, phone, project, reads, state, tell, tile, to } from "./parts.js";
+import { choice, command, facts, mark, note, phone, project, reads, state, tell, tile, to } from "./parts.js";
 import { Box } from "./box.js";
 import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
@@ -338,10 +338,11 @@ export function talk(id, draw) {
   let held = null;
   const box = new Box(id, `${path}/send`, draw, { twice: true, look: () => look(), goes: () => newest() });
   const side = new Console(draw);
+  let inPanel = false;
   let help = false;
   const panel = (tab) => { help = false; box.closeVoice(); side.show(tab); };
   const commands = new Map([
-    ["/terminal", () => panel("terminal")], ["/resources", () => panel("resources")],
+    ["/agents", () => panel("agents")], ["/terminal", () => panel("terminal")], ["/resources", () => panel("resources")],
     ["/status", () => { location.hash = "#/"; }],
     ...["usage", "jobs", "machines", "projects"].map((name) => [`/${name}`, () => { location.hash = `#/${name}`; }]),
   ]);
@@ -497,9 +498,15 @@ export function talk(id, draw) {
   function head() {
     const p = project(row?.project_id);
     const name = row?.name || p?.name || "Conversation";
+    // Overview is capped: presence, never a purported total. No history reads until opened.
+    const active = row?.project_id && use("/overview").data?.live?.some((r) => r.project_id === row.project_id && r.session === id && !command(r));
+    const showing = side.open && side.tab === "agents";
     return h("div.top", { "data-key": "top" },
       h("div.title", null, tile(row?.project_id, p?.name), h("h1", { tabindex: "-1", title: name }, name),
         row && h("button.down", { type: "button", popovertarget: "about", "aria-label": "About this conversation" }, icon("down"))),
+      row && h("button.agents", { type: "button", "aria-expanded": String(showing),
+        onclick: () => { if (showing) { side.close(); draw(); } else panel("agents"); } },
+        icon("agents"), "Agents", active && h("span.signal", { "aria-label": "Agents active", role: "img" })),
       row && h("div.about", { id: "about", popover: "auto" }, facts([
         ["Project", row.project_id ? h("a", { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h("code", null, row.directory)],
         ["Model", known(row.model).split("/").at(-1)],
@@ -515,6 +522,12 @@ export function talk(id, draw) {
     title: () => row?.name || project(row?.project_id)?.name || "Pi",
     project: () => row?.project_id,
     up: () => (row?.project_id ? to.project(row.project_id) : "#/"),
+    dismiss() {
+      if (!side.open) return false;
+      side.close();
+      draw();
+      return true;
+    },
     watches: () => `session=${encodeURIComponent(id)}`,
     render() {
       // The place of the reader is taken now and set right once all of it is drawn.
@@ -531,7 +544,7 @@ export function talk(id, draw) {
       !gone() && !silent() && (error.kind !== "network" || !row) && button("Try again", () => look()));
       // The parts below stay the same ones whatever comes and goes, or the box would lose the focus.
       const allowed = reads() === false && use("/overview").data?.terminal === true && !gone() && !row?.twice;
-      const aside = side.render(row?.project_id ?? null, allowed);
+      const aside = side.render(row?.project_id ?? null, allowed, id);
       return h("div", { class: side.open ? "with-console" : null, "data-key": `desk ${id}` },
         h("div.talk", { "data-key": `talk ${id}` },
         head(),
@@ -550,6 +563,10 @@ export function talk(id, draw) {
       const at = main.querySelector('[data-slot="talk"]');
       if (at && slot.parentNode !== at) at.replaceChildren(slot);
       if (row) box.drawn(main);
+      if (inPanel !== side.open) {
+        inPanel = side.open;
+        main.querySelector(inPanel ? '.console-head [aria-pressed="true"]' : '.top .agents')?.focus?.({ preventScroll: true });
+      }
       if (place.follow) place.end();
       else held();
     },

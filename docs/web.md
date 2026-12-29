@@ -196,8 +196,14 @@ opens the login page to the internet.
 The overview shows each project that has a session of Pi open on this computer, a run at work or a
 decision for you, with the last thing that was said in it, its model and whether Pi works or asks; the
 others stand below it by name. Right below its first line it names
-the nodes of a cluster that are down and the partitions that are closed, as OMS last saw them. The list at the side, on every page of a wide screen, says of each project whether its Pi works, is
-idle or asks. A conversation can be opened and read: what was said, which tools ran and the
+the nodes of a cluster that are down and the partitions that are closed, as OMS last saw them.
+
+Switch conversations under their projects in the sidebar, or tap **Projects and sessions**
+at the top left on a phone. The current session is highlighted. Open a folded list for idle
+sessions or the project itself for all of them. If two Pi processes have the same conversation
+open, their process numbers distinguish them in the list, but neither link chooses a process.
+
+A conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
 newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
 shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
@@ -239,10 +245,17 @@ and links to pi-mobile for plain choices, yes or no, or a line of text. The pane
 
 ## Commands and the side panel
 
-Use **/help** in a conversation. `/terminal` and `/resources` open the panel beside the chat
+Use **/help** in a conversation. `/agents`, `/terminal` and `/resources` open the panel beside the chat
 (on a phone, over it). `/status`, `/projects`, `/usage`, `/machines` and `/jobs` open web views.
 Use Send or Ctrl+Enter. These exact commands stay in the browser. Other `/` and `!` lines are
 not sent to Pi or a shell. The chat draft and the terminal input are separate.
+
+**Agents** opens the subagents of this conversation in this project. A dot means at least
+one appeared in the latest activity snapshot; without a dot there may still be more. The
+panel shows 50 runs per page, grouped by team within the page. Select a run to see its
+report, progress or changes. **Earlier agents** goes back; **Latest agents** returns to the
+newest page. This works for read-only logins too. It lists OMS runs with a matching session
+ID, not commands, unlabelled runs or work started inside another app's own terminal.
 
 **Resources** shows the host load, available memory, swap and pressure. On Linux with an
 existing [project scope](usage.md#limit-compute-use) it also shows kernel counters and

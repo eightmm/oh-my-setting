@@ -2265,6 +2265,32 @@ test("a panel asks nothing while hidden or closed, and close forgets the termina
   assert.deepEqual([sent.length, view.draft, view.pane, page()], [before, "", null, null]);
 });
 
+test("Agents uses just the visible session page, including on a read-only login", async (t) => {
+  forget();
+  const { view, all } = panel(t);
+  const path = "/projects/p1/runs?session=s-1";
+  const run = { session: "s-1", action: "delegate", group: "g1", provider: "sample", task: "Review", status: "running" };
+  answer = (url) => url === path ? { runs: [
+    { ...run, id: "r1" }, { ...run, id: "r2", status: "succeeded", verified: { passed: false } },
+    { ...run, id: "r3", session: "s-10", task: "Another session" }, { ...run, id: "r4", action: "remote", task: "A command" },
+  ], next: "1.r2" } : { runs: [{ ...run, id: "r5", status: "cancelled" }], next: null };
+  const draw = () => { begin(); const node = view.render("p1", false, "s-1"); settle(); return node; };
+  assert.equal(draw(), null);
+  assert.deepEqual(asked, []);
+  view.show("agents");
+  await until("the two agents", () => draw().find("worker").length === 2);
+  const page = draw();
+  assert.deepEqual(page.find("worker").map((a) => a.href), ["#/run/r1", "#/run/r2"]);
+  assert.match(page.textContent, /Team · 2 agents.*running.*check failed/);
+  assert.doesNotMatch(page.textContent, /Another session|A command/);
+  all(page, "button").find((b) => b.textContent === "Earlier agents").onclick();
+  await until("earlier page", () => draw().textContent.includes("cancelled"));
+  view.close();
+  assert.equal(draw(), null);
+  assert.deepEqual(asked, [path, `${path}&before=1.r2`]);
+  assert.deepEqual(sent, []);
+});
+
 test("without permission or a project no terminal is offered, and unknown resources say so", async (t) => {
   const denied = panel(t, "p1", false);
   denied.page();
@@ -2335,4 +2361,135 @@ test("a project is archived and restored only after a question, and not while it
   refreshShown();
   await until("nothing is offered", () => !/Project list/.test(draw().textContent));
   view.close();
+});
+
+test("the sidebar nests session links with exact current state, status dots, and no nested controls", async () => {
+  const { sidebar } = await import(new URL("parts.js", ui));
+  const { morph } = await import(new URL("dom.js", ui));
+  const projects = [
+    { id: "p1", name: "alpha", root: "/work/alpha", now: { counts: { running: 1 } } },
+    { id: "p2", name: "beta", root: "/work/beta" },
+    { id: "p3", name: "gamma", root: "/work/gamma" },
+    { id: "p4", name: "delta", root: "/work/delta" },
+  ];
+  const sessions = [
+    { id: "s-ask", pid: 10, project_id: "p1", name: "Review PR", state: "asking", directory: "/work/alpha", last: { at: 50 } },
+    { id: "s-idle", pid: 11, project_id: "p1", name: "Scratch", state: "idle", directory: "/work/alpha", last: { at: 40 } },
+    { id: "s-work", pid: 20, project_id: "p2", name: "Build", state: "working", directory: "/work/beta", last: { at: 30 } },
+    { id: "s-b1", pid: 21, project_id: "p2", name: "Old 1", state: "idle", directory: "/work/beta", last: { at: 20 } },
+    { id: "s-b2", pid: 22, project_id: "p2", name: "Old 2", state: "idle", directory: "/work/beta", last: { at: 10 } },
+    { id: "s-g1", pid: 30, project_id: "p3", name: "Solo", state: "idle", directory: "/work/gamma" },
+    { id: "s-d1", pid: 40, project_id: "p4", name: "Dormant 1", state: "idle", directory: "/work/delta", last: { at: 2 } },
+    { id: "s-d2", pid: 41, project_id: "p4", name: "Dormant 2", state: "idle", directory: "/work/delta", last: { at: 1 } },
+  ];
+  forget();
+  asked = [];
+  answer = (path) => (path === "/sessions" ? { sessions, silent: [], others: [] } : { projects });
+  const keyed = (node) => {
+    if (node["data-key"]) node.dataset.key = node["data-key"];
+    if (node.data !== undefined) node.nodeType = Node.TEXT_NODE;
+    node.childNodes.forEach(keyed);
+    return node;
+  };
+  const draw = (...args) => { begin(); const nav = keyed(sidebar(projects, ...args)); settle(); return nav; };
+  await until("sessions loaded", () => draw("p1", true, "s-idle").find("proj-session").length > 0);
+  assert.deepEqual([...new Set(asked)].sort(), ["/overview", "/sessions"]);
+
+  const nav = draw("p1", true, "s-idle");
+  const row = (id) => nav.childNodes.find((n) => n["data-key"] === id);
+
+  // Project link stays clickable and never contains nested links or summaries.
+  const p1Link = row("p1").childNodes[0];
+  assert.deepEqual([p1Link.nodeName, p1Link.href, p1Link["aria-current"]], ["a", "#/project/p1", "true"]);
+  assert.equal(every_node(p1Link, (n) => n !== p1Link && ["a", "button", "summary", "details"].includes(n.nodeName)).length, 0);
+  assert.equal(row("p1").find("proj-runs").length, 1);
+
+  // Exact current session gets aria-current="page", siblings do not; dots use existing shape/tone tokens.
+  const p1Sessions = row("p1").find("proj-session");
+  assert.deepEqual(p1Sessions.map((a) => [a.href, a["aria-current"], a["data-state"]]), [
+    ["#/session/s-ask", undefined, "asking"],
+    ["#/session/s-idle", "page", "idle"],
+  ]);
+  assert.match(p1Sessions[0].find("proj-session-dot")[0].className, /\bshape\b.*\bdiamond\b.*\bwarn\b/);
+  assert.match(p1Sessions[1].find("proj-session-dot")[0].className, /\bshape\b.*\bring\b.*\bstill\b/);
+
+  // Non-active project with active session: active visible directly, 2+ idle folded in proj-sessions-more.
+  assert.deepEqual(row("p2").childNodes.find((n) => n.nodeName === "ul").find("proj-session").map((a) => a.href), ["#/session/s-work"]);
+  const p2More = row("p2").find("proj-sessions-more")[0];
+  assert.equal(p2More.open, undefined);
+  assert.equal(p2More.childNodes[0].textContent, "More sessions (2)");
+
+  // Non-active project with 1 idle session renders directly without a 1-item disclosure.
+  assert.equal(row("p3").find("proj-sessions-fold").length, 0);
+  assert.deepEqual(row("p3").find("proj-session").map((a) => a.href), ["#/session/s-g1"]);
+
+  // Non-active project with 2+ idle sessions folds by default and remembers toggle across morph/redraw.
+  const p4Fold = row("p4").find("proj-sessions-fold")[0];
+  assert.equal(p4Fold.open, undefined);
+  assert.equal(p4Fold["data-key"], "sessions-fold:p4");
+  assert.equal(p4Fold.childNodes[0].textContent, "2 idle sessions");
+  p4Fold.childNodes[0].onclick({ currentTarget: p4Fold.childNodes[0] });
+  p4Fold.open = true;
+  morph(nav, draw("p1", true, "s-idle"));
+  assert.equal(row("p4").find("proj-sessions-fold")[0], p4Fold);
+  assert.equal(p4Fold.open, true);
+  // Fresh render (as after navigating away and back) also recalls the unfolded state.
+  assert.equal(draw("p2", false).childNodes.find((n) => n["data-key"] === "p4").find("proj-sessions-fold")[0].open, "");
+
+  // Legacy 3-arg call never guesses a current session.
+  const legacy = draw("p1", true);
+  assert.equal(legacy.find("proj-session").filter((a) => a["aria-current"] === "page").length, 0);
+});
+
+test("sidebar session titles avoid raw ids/paths, sanitize text, keep duplicate-ID PIDs distinct, and bound DOM", async () => {
+  const { sidebar } = await import(new URL("parts.js", ui));
+  const projects = [
+    { id: "p1", name: "shop", root: "/work/shop" },
+    { id: "p2", name: "many", root: "/work/many" },
+  ];
+  const uuid = "0199aa00-0000-7000-8000-000000000099";
+  const many = Array.from({ length: 20 }, (_, i) => ({
+    id: `m-${i}`, pid: 500 + i, project_id: "p2", name: `Task ${i}`, state: "idle", last: { at: 100 - i },
+  }));
+  const sessions = [
+    { id: uuid, pid: 101, project_id: "p1", name: null, terminal: "shop", directory: "/secret/work/shop", state: "busy", last: { text: "Check **deploy** [docs](https://a.example) now", at: 90 } },
+    { id: "s-term", pid: 102, project_id: "p1", name: "   ", terminal: "auth-pane", directory: "/secret/work/shop", state: "idle", last: null },
+    { id: "s-plain", pid: 103, project_id: "p1", name: null, terminal: "shop", directory: "/secret/work/shop", state: "weird_state", last: null },
+    { id: "s-dirty", pid: 104, project_id: "p1", name: "\x1b[31mhi\x1b[0m\u202e", state: "working", last: { at: 80 } },
+    { id: "dup", pid: 201, project_id: "p1", name: "Shared", state: "working", last: { at: 70 } },
+    { id: "dup", pid: 202, project_id: "p1", name: "Shared", state: "working", last: { at: 60 } },
+    ...many,
+  ];
+  forget();
+  answer = (path) => (path === "/sessions" ? { sessions, silent: [], others: [] } : { projects });
+  const draw = (...args) => { begin(); const nav = sidebar(projects, ...args); settle(); return nav; };
+  await until("sessions loaded", () => draw("p1").find("proj-session").length > 0);
+
+  const nav = draw("p1", false);
+  const p1 = nav.childNodes.find((n) => n["data-key"] === "p1");
+  const p1Links = p1.find("proj-session");
+  const byHref = (id) => p1Links.filter((a) => a.href === `#/session/${id}`);
+
+  // Readable fallbacks with no raw IDs or directory paths, and cleaned text.
+  assert.equal(byHref(uuid)[0].find("proj-session-title")[0].textContent, "Check deploy docs now");
+  assert.doesNotMatch(byHref(uuid)[0].textContent, new RegExp(`${uuid}|/secret/work`));
+  assert.equal(byHref("s-term")[0].find("proj-session-title")[0].textContent, "auth-pane");
+  assert.equal(byHref("s-plain")[0].find("proj-session-title")[0].textContent, "Conversation");
+  assert.equal(byHref("s-dirty")[0].find("proj-session-title")[0].textContent, "hi<U+202E>");
+
+  // Duplicate same ID with different PIDs: not merged, no fabricated PID route, distinct data-keys and PID meta.
+  const dups = byHref("dup");
+  assert.equal(dups.length, 2);
+  assert.deepEqual(dups.map((a) => a.href), ["#/session/dup", "#/session/dup"]);
+  assert.deepEqual(dups.map((a) => a.parentNode["data-key"]), ["session:dup:201", "session:dup:202"]);
+  assert.deepEqual(dups.map((a) => a.find("proj-session-meta")[0].textContent), ["PID 201", "PID 202"]);
+
+  // Bounded DOM on project with 20 idle sessions while preserving exact currentSessionId in direct list.
+  const navMany = draw("p2", true, "m-18");
+  const p2 = navMany.childNodes.find((n) => n["data-key"] === "p2");
+  assert.equal(p2.find("proj-session").length, 12);
+  const directLinks = p2.childNodes.find((n) => n.nodeName === "ul").find("proj-session");
+  assert.ok(directLinks.some((a) => a.href === "#/session/m-18" && a["aria-current"] === "page"));
+  const cap = p2.find("proj-sessions-all")[0];
+  assert.deepEqual([cap.href, cap.textContent], ["#/project/p2", "8 more on project page"]);
 });

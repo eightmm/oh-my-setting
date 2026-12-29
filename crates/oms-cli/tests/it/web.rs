@@ -1266,6 +1266,111 @@ fn a_run_is_shown_with_its_project_events_output_and_a_patch_without_keys() {
 }
 
 #[test]
+fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_made() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    let other = rig.home.join("other");
+    rig.git(&["clone", "-q", ".", other.to_str().unwrap()]);
+    let of = |session: Option<&str>, mut run: RunRecord| {
+        run.session = session.map(Into::into);
+        save(&store, &run);
+    };
+    let s1 = Some("s-1.a_b");
+    // Waiting for its turn, and one that ended before any provider was asked.
+    let mut queued = at_work(&rig, "r10");
+    queued.status = RunStatus::Queued;
+    queued.created_at -= 5;
+    of(s1, queued);
+    let mut failed = record(&rig, "r20", 20, RunStatus::Failed);
+    failed.error = Some(oms_core::types::Failure::invalid("SECRET-error"));
+    of(s1, failed);
+    let mut done = record(&rig, "r60", 60, RunStatus::Succeeded);
+    done.task = "the gist\nSECRET-instructions".into();
+    done.summary = "SECRET-report".into();
+    done.evidence = vec!["SECRET-evidence".into()];
+    done.patch = Some("SECRET-patch".into());
+    done.verified = serde_json::from_value(json!({
+        "command": "SECRET-command", "passed": true, "exit_code": 0, "tail": "SECRET-tail",
+    }))
+    .unwrap();
+    of(s1, done);
+    // All newer than the oldest of them: none of these may take a place on a page.
+    let mut job = record(&rig, "r1", 1, RunStatus::Succeeded);
+    job.action = Action::Job;
+    of(s1, job);
+    let mut there = remote_job(&rig, "m1", 2);
+    there.status = RunStatus::Succeeded;
+    // By this it is a job of this project.
+    let git = rig.repo.join(".git").display().to_string();
+    there.remote.as_mut().unwrap().repository = Some(git);
+    of(s1, there);
+    of(
+        Some("s-1.a_b2"),
+        record(&rig, "r7", 7, RunStatus::Succeeded),
+    );
+    of(Some("S-1.a_b"), record(&rig, "r8", 8, RunStatus::Succeeded));
+    of(None, record(&rig, "r9", 9, RunStatus::Succeeded));
+    let mut away = record(&rig, "r11", 11, RunStatus::Succeeded);
+    away.cwd = other.display().to_string();
+    of(s1, away);
+
+    let web = Web::known(&rig);
+    let project = project(&web, &rig);
+    let path = format!("/projects/{project}/runs");
+    let ids = |page: &Value| -> Vec<String> {
+        let runs = page["runs"].as_array().unwrap().iter();
+        runs.map(|r| r["id"].as_str().unwrap().into()).collect()
+    };
+    let all = web.read(&format!("{path}?session=s-1.a_b"));
+    assert_eq!(ids(&all), ["r10", "r20", "r60"], "{all}");
+    assert_eq!(all["next"], Value::Null);
+    let (mut seen, mut before) = (Vec::new(), String::new());
+    for _ in 0..3 {
+        let page = web.read(&format!("{path}?session=s-1.a_b&limit=1{before}"));
+        seen.extend(ids(&page));
+        before = format!("&before={}", page["next"].as_str().unwrap_or_default());
+    }
+    assert_eq!(seen, ["r10", "r20", "r60"]);
+    assert_eq!(before, "&before=");
+
+    assert!(!all.to_string().contains("SECRET"), "{all}");
+    let (queued, done) = (&all["runs"][0], &all["runs"][2]);
+    assert_eq!(
+        (&queued["status"], &queued["provider"]),
+        (&json!("queued"), &Value::Null)
+    );
+    assert_eq!(all["runs"][1]["status"], "failed");
+    assert_eq!(
+        (&done["task"], &done["verified"]["passed"], &done["session"]),
+        (&json!("the gist"), &json!(true), &json!("s-1.a_b"))
+    );
+    assert_eq!(done.as_object().unwrap().len(), 13, "{done}");
+
+    // Without it the list is as ever: commands too, and all of a record.
+    let every = web.read(&path);
+    assert_eq!(
+        ids(&every),
+        ["r1", "m1", "r7", "r8", "r9", "r10", "r20", "r60"]
+    );
+    assert_eq!(every["runs"][7]["summary"], "SECRET-report");
+
+    let live = web.read("/overview")["live"].take();
+    assert_eq!(
+        (&live[0]["id"], &live[0]["session"]),
+        (&json!("r10"), &json!("s-1.a_b")),
+        "{live}"
+    );
+    for bad in ["", "a%20b", "..%2Fx", &"a".repeat(1000)] {
+        let got = web.get(&format!("/api/v1{path}?session={bad}"));
+        assert_eq!(
+            (got.status, got.kind()),
+            (400, "invalid_request".into()),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
 fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
     let rig = Rig::new();
     let store = store(&rig);
