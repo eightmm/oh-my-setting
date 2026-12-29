@@ -294,11 +294,11 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
                 continue;
             }
             let name = file.strip_prefix(&ui).unwrap().to_str().unwrap();
-            let kind = match name.rsplit_once('.').unwrap().1 {
+            let kind = match name.rsplit('.').next().unwrap() {
                 "html" => "text/html; charset=utf-8",
                 "css" => "text/css; charset=utf-8",
-                "js" => "text/javascript; charset=utf-8",
-                "txt" => "text/plain; charset=utf-8",
+                "js" | "mjs" => "text/javascript; charset=utf-8",
+                "txt" | "xterm/LICENSE" => "text/plain; charset=utf-8",
                 "webmanifest" => "application/manifest+json",
                 "png" => "image/png",
                 "woff2" => "font/woff2",
