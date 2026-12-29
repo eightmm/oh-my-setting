@@ -73,7 +73,8 @@ async function open(work: (r: {
 		isIdle: () => true,
 		hasPendingMessages: () => false,
 		modelRegistry: { hasConfiguredAuth: () => true },
-		sessionManager: { ...entries, getSessionId: () => SESSION, getSessionName: () => "a talk" },
+		sessionManager: { ...entries, getSessionId: () => SESSION, getSessionName: () => "a talk", getSessionFile: () => undefined },
+		ui: { getEditorText: () => "" },
 	};
 	const emit = async (event: string, data = {}) => {
 		let answer: Any;
@@ -282,6 +283,7 @@ test("a message is given to Pi once and its state follows what Pi does with it",
 		assert.deepEqual(given[1], ["later", { deliverAs: "followUp" }]);
 		await emit("input", { source: "extension", text: "later", streamingBehavior: "followUp" });
 		assert.equal((await state(3)).queued, true);
+		ctx.ui.getEditorText = () => "later\n\nand a draft";
 		await emit("agent_settled");
 		assert.equal((await state(3)).state, "returned");
 		assert.equal((await ask(path, { ...first, id: id(3), text: "later" })).state, "returned");
@@ -308,22 +310,26 @@ test("time decides about a message only when nothing else can", async (t) => {
 		const send = (n: number, more = {}) => ask(path, { op: "send", id: id(n), text: `word ${n}`, when: "now", ...more });
 		const states = async () => Object.fromEntries((await look(path)).sent.map((m: Any) => [Number.parseInt(m.id, 16), m.state]));
 		for (const n of [11, 12, 13]) await send(n);
+		await send(14, { text: " word\t14\n" });
 		await emit("input", { source: "extension", text: "word 11", streamingBehavior: "steer" });
+		await emit("input", { source: "extension", text: " word\t14\n", streamingBehavior: "steer" });
 		await emit("input", { source: "extension", text: "word 12" });
 		ctx.hasPendingMessages = () => true;
 		await states();
 		ahead = 9000;
-		assert.deepEqual(await states(), { 11: "handed", 12: "handed", 13: "handed" });
+		assert.deepEqual(await states(), { 11: "handed", 12: "handed", 13: "handed", 14: "handed" });
 		ctx.hasPendingMessages = () => false;
 		assert.equal((await states())[11], "handed", "one look can fall between two steps of Pi");
 		ahead = 10_500;
-		assert.deepEqual(await states(), { 11: "returned", 12: "unknown", 13: "handed" });
+		ctx.ui.getEditorText = () => "word    14";
+		assert.deepEqual(await states(), { 11: "unknown", 12: "unknown", 13: "handed", 14: "returned" }, "only what is in the input line was returned");
 		ctx.isIdle = () => false;
 		await emit("before_agent_start");
+		ahead = 59_000;
+		assert.equal((await states())[13], "handed");
 		ahead = 61_000;
-		assert.equal((await states())[13], "handed", "Pi works, so it may still come to it");
+		assert.equal((await states())[13], "unknown", "nor does it keep its place while Pi works for long");
 		ctx.isIdle = () => true;
-		assert.equal((await states())[13], "unknown");
 		// It came after all.
 		await emit("input", { source: "extension", text: "word 13" });
 		await taken(emit, ctx, "word 13", "late");
@@ -335,6 +341,19 @@ test("time decides about a message only when nothing else can", async (t) => {
 		assert.equal((await send(21, first("x"))).state, "unknown");
 		assert.equal((await send(21, first(100_000))).state, "handed");
 		assert.equal((await send(22, first(5, (await look(path)).boot))).state, "handed");
+		// The file knows more than this process: the other one can write while this one lives.
+		const file = join(path, "../talk.jsonl");
+		ctx.sessionManager.getSessionFile = () => file;
+		assert.equal((await send(24, first(100_000))).state, "handed", "no file yet");
+		const wrote = `"omsId":"${id(25)}"`;
+		for (const before of [0, 2 ** 20 - 20, 2 ** 20, 3 * 2 ** 20 - 1]) {
+			writeFileSync(file, `${"x".repeat(before)}${wrote}}\n`);
+			assert.deepEqual(await send(25, first(100_000)), { v: 1, state: "delivered", why: "another Pi process has written it" }, `${before}`);
+		}
+		assert.equal((await send(26, first(5))).state, "unknown");
+		ctx.sessionManager.getSessionFile = () => join(path, "..");
+		assert.deepEqual(await send(27, first(100_000)), { v: 1, state: "unknown", why: "another Pi process may have it" }, "it cannot be read");
+		assert.equal((await send(28)).state, "handed", "a first try reads nothing");
 		// The clock of the process stood still while the computer slept.
 		t.mock.method(performance, "now", () => 1);
 		t.mock.method(Date, "now", () => performance.timeOrigin + 60_000);
@@ -358,6 +377,7 @@ test("what Pi cannot take is refused with the reason, and a session that was lef
 		};
 		await refused(() => (host.busy = () => true), () => (host.busy = () => false), /^a handoff is under way$/);
 		await refused(() => (ctx.isIdle = () => false), () => (ctx.isIdle = () => true), /^Pi compacts or summarises$/);
+		await refused(() => (ctx.signal = AbortSignal.abort()), () => (ctx.signal = undefined), /^Pi is stopping its turn$/);
 		await refused(() => (ctx.model = undefined), () => (ctx.model = model), new RegExp(`^${samples.answer.refused.why}$`));
 		await refused(() => (ctx.modelRegistry.hasConfiguredAuth = () => false), () => (ctx.modelRegistry.hasConfiguredAuth = () => true), /^vllm has no login; use \/login in the terminal$/);
 		await refused(() => (host.barred = async () => "OMS did not send this"), () => (host.barred = async () => undefined), /^OMS did not send this$/);
@@ -398,6 +418,79 @@ test("a run that goes on in a session Pi has left still sends no id, and no hand
 		await emit("context", { messages });
 		await emit("agent_settled");
 		assert.deepEqual(messages, [{ role: "user", content: "hello" }]);
+	});
+});
+
+test("a message is lost only if it cannot be in the conversation", async () => {
+	/** What becomes of `mine` when Pi leaves the session. */
+	const left = async (work: (r: { ctx: Any; emit: Any }) => Promise<void>) => {
+		let was: Any;
+		await open(async ({ path, ctx, host, emit }) => {
+			await ask(path, { op: "send", id: id(1), text: "mine", when: "after" });
+			await work({ ctx, emit });
+			ctx.hasPendingMessages = () => true;
+			await emit("session_shutdown", { reason: "new" });
+			host.session = () => "next";
+			await emit("session_start", { reason: "new" });
+			({ was } = await ask(path, { op: "send", session: SESSION, id: id(1), text: "mine", when: "after" }));
+		});
+		return was.state;
+	};
+	const input = (text: string, source = "extension") => ({ source, text, streamingBehavior: "followUp" });
+	assert.equal(await left(async ({ emit }) => emit("input", input("mine"))), "lost");
+	assert.equal(await left(async () => {}), "unknown", "an extension before OMS took or changed it");
+	assert.equal(await left(async ({ ctx, emit }) => {
+		await emit("input", input("typed", "interactive"));
+		await emit("input", input("mine"));
+		await taken(emit, ctx, "typed", "e8");
+	}), "lost", "what the user typed is not mine");
+	assert.equal(await left(async ({ ctx, emit }) => {
+		await emit("input", input("mine"));
+		await taken(emit, ctx, "mine, but changed", "e8");
+	}), "unknown", "one after OMS changed it");
+});
+
+test("a message whose id another extension dropped is in the conversation all the same", async () => {
+	await open(async ({ path, ctx, emit }) => {
+		const state = async (n: number) => (await look(path)).sent.find((m: Any) => m.id === id(n));
+		const give = async (n: number) => {
+			await ask(path, { op: "send", id: id(n), text: `do ${n}`, when: "now" });
+			await emit("input", { source: "extension", text: `do ${n}` });
+			await emit("message_end", { message: { role: "user", content: `do ${n}`, timestamp: 1 } });
+		};
+		await give(1);
+		ctx.sessionManager.add("n1", { type: "custom", customType: "of another extension" });
+		ctx.sessionManager.add("n2", said({ role: "user", content: "do 1" }));
+		assert.deepEqual([(await state(1)).state, (await state(1)).entry], ["delivered", "n2"]);
+		// Not stored, and the next message is another one.
+		await give(2);
+		ctx.sessionManager.add("n3", said({ role: "assistant", content: [] }));
+		ctx.sessionManager.add("n4", said({ role: "user", content: "typed" }));
+		await emit("agent_settled");
+		assert.equal((await state(2)).state, "lost");
+	});
+	// The first entry of all, and then the same words from the terminal.
+	await open(async ({ path, ctx, emit }) => {
+		await ask(path, { op: "send", id: id(1), text: "hello", when: "now" });
+		await emit("input", { source: "extension", text: "hello" });
+		assert.equal((await taken(emit, ctx, "hello", "e1")).omsId, id(1));
+		assert.equal((await taken(emit, ctx, "hello", "e2")).omsId, undefined);
+	}, session([]));
+});
+
+test("a run in a session that Pi has left is held back only for a message from the web", async () => {
+	await open(async ({ path, host, emit }) => {
+		await ask(path, { op: "send", id: id(1), text: "from the web", when: "now" });
+		await emit("input", { source: "extension", text: "from the web" });
+		host.session = () => undefined as unknown as string;
+		await emit("session_shutdown", { reason: "new" });
+		const begins = (prompt: string) => Promise.race([
+			emit("before_agent_start", { messageType: "user", prompt }).then(() => true),
+			new Promise((r) => setTimeout(r, 50, false)),
+		]);
+		assert.equal(await begins("from the web"), false);
+		// The terminal waits for this one, and would read no other.
+		assert.equal(await begins("typed"), true);
 	});
 });
 
