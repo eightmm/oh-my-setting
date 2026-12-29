@@ -2873,6 +2873,47 @@ fn a_cancel_that_slurm_took_is_known_also_when_nobody_waited_for_it() {
     assert_eq!(cancels(), cancelled);
 }
 
+#[test]
+fn the_checkout_of_a_project_is_read_and_left_alone() {
+    let rig = Rig::new();
+    save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
+    rig.git(&["switch", "-qc", "topic"]);
+    rig.put("repo/new.txt", "new\n");
+    rig.put("repo/staged.txt", "one\ntwo\n");
+    rig.git(&["add", "staged.txt"]);
+    let web = Web::known(&rig);
+    let id = project(&web, &rig);
+    // Its time is no longer that of the index, so a plain `git status` would write that.
+    let kept = fs::File::options()
+        .append(true)
+        .open(rig.repo.join("a.txt"));
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(9);
+    kept.unwrap().set_modified(old).unwrap();
+    let before = files(&rig.repo, &[]);
+    let path = format!("/projects/{id}/checkout");
+    let seen = web.read(&path)["checkout"].take();
+    for (name, is) in [
+        ("branch", json!("topic")),
+        ("ahead", Value::Null),
+        ("changed", json!(1)),
+        ("staged", json!(1)),
+        ("untracked", json!(1)),
+        ("added", json!(2)),
+    ] {
+        assert_eq!(seen[name], is, "{name}: {seen}");
+    }
+    assert!(files(&rig.repo, &[]) == before);
+    // Another repository at its place is not it.
+    fs::rename(&rig.repo, rig.home.join("away")).unwrap();
+    assert_eq!(web.read(&path)["checkout"], Value::Null);
+    fs::create_dir(&rig.repo).unwrap();
+    rig.git(&["init", "-q"]);
+    eventually("it is seen as another", || {
+        web.read(&format!("/projects/{id}"))["project"]["replaced"] == true
+    });
+    assert_eq!(web.read(&path)["checkout"], Value::Null);
+}
+
 /// Asks for a look at a machine and gives what it says, without the clock.
 #[cfg(target_os = "linux")]
 fn looked(web: &Web, name: &str) -> Got {

@@ -142,6 +142,7 @@ function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [],
     }
     if (path.startsWith("/runs/")) return { run: all.find((r) => `/runs/${r.id}` === path) };
     if (path === "/inbox") return inbox;
+    if (path.endsWith("/checkout")) return { checkout: { name: "repo", branch: "topic", commit: "1a2b3c4d", ahead: 2, behind: 0, changed: 3, staged: 1, untracked: 0, conflicts: 0, added: 5, deleted: 1 } };
     if (path.endsWith("/goals")) return { goals, total: goals.length };
     if (path === "/jobs") return { jobs: [] };
     return { project: { id: "p1", name: "one", presence: "here", linked: 0, waiting } };
@@ -214,6 +215,11 @@ test("a project says when the inbox does not list all that waits there", async (
   const items = [{ kind: "patch_review", project_id: "p1", run: "r1", next: "review patch", at: 1 }];
   const { draw } = listed([made(1)], { items, total: 5 }, 5);
   await until("the rest", () => draw().textContent.includes("5 decisions in all"));
+});
+
+test("the checkout of a project that is here is shown", async () => {
+  const { draw } = listed([made(1)], undefined, 0, [], []);
+  await until("the branch", () => /Checkouttopic at 1a2b3c4d, 2 ahead of and 0 behind its upstream as last fetched3 changed, 1 of them staged \(\+5 \u22121\)/.test(draw().textContent));
 });
 
 test("a goal tells what is verified from what is only said", async () => {

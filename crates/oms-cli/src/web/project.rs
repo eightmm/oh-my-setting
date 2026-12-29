@@ -1,16 +1,18 @@
 //! What the page of a project shows besides its runs. Nothing here changes anything.
 use super::{
     Server,
+    act::refused,
     api::{Query, reading},
     http::Refusal,
 };
 use oms_core::{
     goal::{self, Goal},
-    projects::registry::Entry,
-    scrub,
+    projects::registry::{Entry, Presence},
+    scrub, workspace,
 };
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc};
+use tokio::runtime::Handle;
 
 /// Of one project; the older ones have long ended.
 const GOALS: usize = 20;
@@ -34,6 +36,23 @@ pub async fn goals(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<
         });
         let shown: Vec<_> = all.iter().take(GOALS).map(aim).collect();
         Ok(json!({"goals": shown, "total": all.len()}))
+    })
+    .await
+}
+
+/// The branch and state of its directory, as Git tells without writing even its index; null
+/// where the directory is not there, or holds another repository now.
+pub async fn checkout(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<Value, Refusal> {
+    query.only(&[])?;
+    let project = project(server, id).await?;
+    let now = server.board.get().await?;
+    reading(server, move |_| {
+        let ours = now.registry.presence(&project) == (Presence::Here, false);
+        let Some(root) = project.root.filter(|root| ours && root.is_dir()) else {
+            return Ok(json!({"checkout": null}));
+        };
+        let seen = Handle::current().block_on(workspace::overview(&root));
+        Ok(json!({"checkout": seen.map_err(refused)?}))
     })
     .await
 }

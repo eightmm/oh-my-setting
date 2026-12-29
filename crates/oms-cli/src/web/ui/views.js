@@ -2,7 +2,7 @@
 import { age, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { experiments } from "./bench.js";
-import { goals } from "./project.js";
+import { checkout, goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
 import { choice, decides, empty, facts, flags, jobTable, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
 
@@ -214,6 +214,7 @@ export function project(id, draw) {
           facts([
             ["Directory", h("code", null, p.root || "unknown: known only from remote work")],
             ["Place", [WHERE[p.presence] || known(p.presence), p.replaced && ". Another repository is there now"]],
+            ["Checkout", checkout(p)],
             ["Linked worktrees", count(p.linked)],
             ["Last used", [p.used_at ? when(p.used_at) : "unknown",
               p.last_possible_use > (p.used_at ?? 0) && h("div.quiet", null, `maybe as late as ${age(p.last_possible_use)}`)]],

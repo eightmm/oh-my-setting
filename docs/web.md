@@ -126,6 +126,13 @@ shares, not one of them. OMS reads the port and `publicUrl` in pi-mobile's setti
 whether something listens there. With `--tailscale` it also asks Tailscale for pi-mobile's
 address, once, when it starts.
 
+## Where its files stand
+
+The page of a project also shows the branch and commit of its directory and how many files are
+changed, as Git says without changing anything, not even its index. It is read when you open the
+page and once a minute, not at each change of a run. Of a directory that is gone, or holds another
+repository now, nothing is said.
+
 ## Goals
 
 The page of a project shows the goals set in it that OMS still has, the last 20: what is to be

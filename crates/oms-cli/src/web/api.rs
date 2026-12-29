@@ -234,6 +234,7 @@ async fn read(
             query.only(&["before", "limit"])?;
             runs(server, id, query).await
         }
+        ["projects", id, "checkout"] => project::checkout(server, id, &query).await,
         ["projects", id, "goals"] => project::goals(server, id, &query).await,
         ["projects", id, "benchmarks"] => bench::list(server, id, &query).await,
         ["projects", id, "compare"] => bench::compare(server, id, &query).await,
