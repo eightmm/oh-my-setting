@@ -22,7 +22,7 @@ oms web stop                    # agents and commands go on
 ```
 
 One runs at a time. It reads the settings when it starts; after a change, or an update of
-OMS, start it again. To keep it when you close the terminal, run it inside tmux.
+OMS, start it again. Only a question of [Today](#today) reads them anew. To keep it when you close the terminal, run it inside tmux.
 
 ## What Overview shows
 
@@ -38,32 +38,41 @@ Overview uses the latest saved plan or a newer recorded reading. **Usage** shows
 changes over the selected period. The seven-day totals count ended worker runs, not the whole
 Pi conversation. Cache reads are included in input, not added to it.
 
-Under it stand the decisions, the projects, and what is at work: agents by their task, commands
-as a number for each project. A machine shows its free GPUs and what is out of service there,
-as of the last look; `oms machines NAME` looks again.
+Under it stand the decisions, Today, the picture of what runs where, and the projects. The first
+line also counts the conversations in which Pi asks you something or works. A machine shows its
+free GPUs and what is out of service there, as of the last look; `oms machines NAME` looks again.
 
-"What runs where" joins each project with what it does by lines to the place where that runs: a
-login, this computer, a machine or a cluster. It is made of the records that the page has anyway.
-Work that stopped and machines that are down or out of service stand out in it.
+"What runs where" is made of the records that the page has anyway. Each project is a card with
+what it does. A line leads from each to its place: Pi, the login of an agent or the commands of
+this computer, or another machine. A solid line runs, a dashed one waits in a queue, a dotted one
+failed. Pointing at one side shows its lines. On a phone there are no lines: each row names its
+place, and only the places where something is wrong stand above. A job that failed stays for a day, until the project sends the next one there, or until you
+mark it as seen in the inbox of this browser. Projects where something failed or waits for you
+come first, the others and the places go by their names. At most 8 projects and 8 places are drawn,
+and the others counted. Machines that are down or out of service are drawn before others, also
+when nothing runs.
 
 ## Today
 
 A press on "Today" asks one model once what to do next, over all projects. It proposes up to five
 things in order: first what waits for a decision, then what is broken, then the next step of a
-goal. An item leads to its project with the proposed words. You check and send them: OMS sends
-and starts nothing, and without a press asks nobody. Every login sees the last answer; to ask
+goal. An item opens the Pi conversation of its project with the proposed words in the box: of
+several the one that asks you something, else one that is idle. Another item of that project takes
+the place of words that you did not change. Where no Pi is open they wait on the page of the
+project: open Pi with them, copy them, or put them aside. You check and send them: OMS sends and
+starts nothing, and without a press asks nobody. Every login sees the last answer; to ask
 needs one that may [act](#letting-it-act).
 
 What the model gets is up to 24 KiB of short facts and no conversation: goals that are active or
 paused with what is still open, results and questions that wait, failures of the last day by what
-they were for, what is at work, the state of an open Pi with the first 300 bytes of what was last
-said there, and the machines that are out of service. That is of up to 40 projects that were used
+they were for, what is at work, whether an open Pi works, is idle or asks something, with the title
+of that question, and the machines that are out of service. That is of up to 40 projects that were used
 within 14 days or have something waiting, and that are at their place. Each gets the same share.
 Keys that OMS recognizes are left out.
 
 OMS chooses the model as for a `fast` read-only [`ask`](providers.md) that names none: one of your
 subscriptions, which it uses a little of, or a model of your own. It never pays for it, whatever
-the settings allow. **The facts of a project go to no provider that its
+the settings allow, and goes by them as they are at the press. **The facts of a project go to no provider that its
 [`.oms.toml`](providers.md#settings) denies**, there or in a folder where one of the facts comes
 from. Such a project is left out and named, as is one whose file cannot be read. A run that was
 `local-only` is told without its words, unless `[routing] preference` in your settings is
@@ -251,7 +260,7 @@ a page has one; what it is and its licences are in `crates/oms-cli/src/web/ui/ka
 server gives the licences at `/katex/LICENSES.txt`.
 
 OMS asks the Pi processes themselves. Of what they say it keeps only the first 300 bytes of the last
-thing said, in memory, for the overview and, when you press for it, for [Today](#today). A conversation that is
+thing said, in memory, for the overview. A conversation that is
 open in no Pi now can therefore not be read here: open it in a terminal first. A Pi that does not
 answer within 0.3 seconds, such as one that was stopped, is named by its process number. Sessions
 of `oms` that no Pi answers for are listed apart: type `/reload` there if the extension is from

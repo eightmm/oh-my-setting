@@ -1,9 +1,9 @@
 // "Today": what to do next, as one model proposes it from short facts of all projects. It is asked only
 // when somebody presses for it, and what it proposes is only words, which the user checks and sends.
-import { h, known, when } from "./dom.js";
+import { h, known, some, when } from "./dom.js";
 import { last, refresh, use } from "./api.js";
 import { Actions, button } from "./act.js";
-import { Box, write } from "./box.js";
+import { Box, move, write } from "./box.js";
 import { mark, note, openIn, opens, part, reads, section, tell, tile, to } from "./parts.js";
 
 const PATH = "/today";
@@ -12,9 +12,20 @@ const AGAIN = 5000;
 const MOST = 5;
 const NAMED = 5;
 
-const listener = (id) => openIn({ id }).find((s) => !s.twice);
+/// The conversations of a project that can be written to: first one that asks, then one that waits for
+/// words, and of those the one used last.
+const ORDER = ["asking", "idle"];
+const listeners = (id) => {
+  const rank = (s) => (ORDER.includes(s.state) ? ORDER.indexOf(s.state) : ORDER.length);
+  return openIn({ id }).filter((s) => !s.twice).sort((a, b) => rank(a) - rank(b) || (b.last?.at ?? 0) - (a.last?.at ?? 0));
+};
 /// Words for a project in which no Pi is open are kept as the draft of a box of their own.
-const box = (id) => new Box(`project ${id}`, null, () => {});
+const spare = (id) => `project ${id}`;
+/// Takes there what stands in the box of a conversation that was closed.
+export function bring(session, id) {
+  move(session, spare(id), id);
+  location.hash = to.project(id);
+}
 
 function names(all) {
   return all.slice(0, NAMED).join(", ") + (all.length > NAMED ? ` and ${all.length - NAMED} more` : "");
@@ -24,6 +35,7 @@ export class Today {
   constructor(draw) {
     this.actions = new Actions("today", draw, "");
     this.timer = 0;
+    this.waits = false; // for an answer that is still to be told
     this.before = null; // what was known when it was asked for, until that is read again
   }
 
@@ -40,6 +52,9 @@ export class Today {
     return h("section.today", { "data-key": "today" }, h("div.title", null, h("h2", null, "Today")), part(t, (d) => {
       const items = (d.items ?? []).slice(0, MOST);
       const works = d.state === "working" || (this.before !== null && this.before === d);
+      const news = this.waits && !works;
+      this.waits = works;
+      if (news) tell(d.state === "failed" ? "No new suggestions." : items.length ? `${some(items.length, "suggestion")}.` : "Nothing to do was found.");
       if (works) this.timer ||= setTimeout(() => { this.timer = 0; refresh(PATH); }, AGAIN);
       const failed = d.state === "failed" && !works;
       const busy = this.actions.busy;
@@ -48,7 +63,8 @@ export class Today {
         d.state === "ready" && !works && !items.length && h("p.note", null, "Nothing to do was found."),
         items.length > 0 && h("ol.rows", null, items.map((i, n) => this.item(i, n, may))),
         h("div.tools", null,
-          works ? h("span", { role: "status" }, mark("half", "Reading your projects")) : may && button(items.length || d.state === "ready" || failed ? "Suggest again" : "Suggest what to do", () => this.ask(), busy),
+          may && button(items.length || ["ready", "failed"].includes(d.state) ? "Suggest again" : "Suggest what to do", () => this.ask(), busy || works),
+          works && h("span", { role: "status" }, mark("half", "Reading your projects")),
           h("p.quiet", null, items.length || (d.state === "ready" && !works) ? ["From ", when(d.at), d.model && `, by ${d.model}`, "."] : works ? "This can take a minute." : !failed && "One model reads a few facts of each project, once.",
             d.left_out?.length > 0 && ` Not read, by their own rules: ${names(d.left_out)}.`)),
         this.actions.told({}, "today"),
@@ -58,11 +74,12 @@ export class Today {
 
   /// One proposal, as the way to where its words can be sent.
   item({ project_id: id, name, what, why, words }, n, may) {
-    const there = may && listener(id);
+    const all = may ? listeners(id) : [];
+    const [there] = all;
     return h("li", { "data-key": `${n} ${id}` },
-      h("a.row", { href: there ? to.session(there.id) : to.project(id), onclick: () => write(there ? there.id : `project ${id}`, words) },
+      h("a.row", { href: there ? to.session(there.id) : to.project(id), onclick: () => write(there ? there.id : spare(id), words, id) },
         h("span.turn.num", { "aria-hidden": "true" }, n + 1), tile(id, name),
-        h("span.body", null, h("b", null, what), h("span.why", null, h("span.name", null, known(name)), " ", why))));
+        h("span.body", null, h("b", null, what), h("span.why", null, h("span.name", null, known(name), all.length > 1 && `, in ${there.name || "a conversation without a name"}`), " ", why))));
   }
 
   close() {
@@ -73,12 +90,12 @@ export class Today {
 
 /// On the page of a project: the words that wait for a Pi there. `opening` can open one for them.
 export function offer(p, opening, draw) {
-  const held = box(p.id);
+  const held = new Box(spare(p.id), null, () => {});
   const words = held.text();
   if (!words) return null;
   const drop = () => { held.r.draft = ""; write(held.key, ""); };
-  const go = (s) => { drop(); write(s.id, words); location.hash = to.session(s.id); };
-  const there = listener(p.id);
+  const go = (s) => { move(held.key, s.id, p.id); location.hash = to.session(s.id); };
+  const [there] = listeners(p.id);
   const copy = async () => {
     let said = "Copied.";
     try { await navigator.clipboard.writeText(words); } catch { said = "Not copied. Mark the words and copy them."; }

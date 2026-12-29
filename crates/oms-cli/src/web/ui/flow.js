@@ -11,10 +11,13 @@ const DAY = 86_400;
 /// More of one kind than this, for one project, in one state and at one place, are one row.
 const ALONE = { conversation: 3, agent: 3, command: 1, job: 1 };
 const RANK = ["bad", "warn", "live", "still"];
+/// The places from top to bottom, whatever runs there, so that each is found where it was.
+const PLACES = ["pi", "commands", "login", "machine"];
 const DOWN = ["unreachable", "offline", "login_required", ...CLOSED];
+const out = (m) => !CLOSED.includes(m.state) && (m.off?.length > 0 || DOWN.includes(m.state));
 
 /// One entry for each thing that goes on: whose it is, where it runs and how it stands.
-function works({ live, sessions, jobs, seen, at }) {
+function works({ live, sessions, jobs, machines, seen, at }) {
   const all = [];
   for (const s of sessions) if (s.state !== "idle")
     all.push({ kind: "conversation", id: `${s.id} ${s.pid}`, project: s.project_id, directory: s.directory, place: "pi", state: s.state, text: s.name || "Conversation", more: model(s), href: to.session(s.id) });
@@ -34,7 +37,9 @@ function works({ live, sessions, jobs, seen, at }) {
   const stopped = (j) => ["failed", "unknown"].includes(j.phase) && newest.get(`${j.project_id} ${j.machine}`) === j && at - j.seen_at < DAY && !seen.has(j.id);
   for (const j of jobs) if (j.live || stopped(j))
     all.push({ kind: "job", id: j.id, project: j.project_id, place: `machine ${j.machine}`, state: j.phase === "unknown" ? "lost" : j.phase, at: j.live ? j.started_at : j.seen_at, text: jobName(j), more: first(j.why), href: to.run(j.id) });
-  for (const w of all) w.tone = w.state === "lost" ? "warn" : tone(w.state);
+  const down = new Set(machines.filter((m) => DOWN.includes(m.state)).map((m) => `machine ${m.name}`));
+  // What runs where nobody can look may run no more.
+  for (const w of all) w.tone = w.state === "lost" || (tone(w.state) === "live" && down.has(w.place)) ? "warn" : tone(w.state);
   return all;
 }
 
@@ -58,34 +63,38 @@ function place(key, machines) {
   return { key, name, href: to.machine(name), here: false, down: DOWN.includes(m?.state) ? m.state : null, partly: m?.off?.length > 0 };
 }
 
-/// Who works, where, and what joins them: {projects, places, rows, hidden}. `projects` are in the order
-/// that the server gives them, and `seen` are the runs that somebody has put aside.
+/// Who works, where, and what joins them: {projects, places, rows, hidden}. What stopped or asks comes first,
+/// and else all goes by its name: what ends moves nothing else. `seen` are the runs that somebody has put aside.
 export function gather({ projects = [], live = [], sessions = [], jobs = [], machines = [], seen = new Set(), at = 0 }) {
-  const by = Map.groupBy(works({ live, sessions, jobs, seen, at }), (w) => w.project ?? w.directory ?? "");
-  const order = new Map(projects.map((p, i) => [p.id, i]));
-  const all = [...by].sort(([a], [b]) => (order.get(a) ?? order.size) - (order.get(b) ?? order.size)).map(([key, mine]) => {
+  const by = Map.groupBy(works({ live, sessions, jobs, machines, seen, at }), (w) => w.project ?? w.directory ?? "");
+  const worst = (p) => Math.min(RANK.indexOf(p.rows[0].tone), RANK.indexOf("live"));
+  const all = [...by].map(([key, mine]) => {
     const p = projects.find((p) => p.id === key);
     const made = rows(mine);
     const shown = made.length > ROWS ? made.slice(0, ROWS - 1) : made;
     return { key, name: p?.name ?? (mine[0].project ? "Unlisted project" : key.split("/").at(-1) || "No known project"), href: mine[0].project ? to.project(key) : shown[0].href,
       rows: shown, more: made.slice(shown.length).reduce((n, r) => n + r.n, 0) };
-  });
+  }).sort((a, b) => worst(a) - worst(b) || a.name.localeCompare(b.name) || (a.key < b.key ? -1 : 1));
   const shown = all.slice(0, MOST);
+  const left = all.slice(MOST);
+  const of = (tone) => left.flatMap((p) => by.get(p.key)).filter((w) => w.tone === tone).length;
   const lines = shown.flatMap((p) => p.rows);
-  // Those of this computer stand together, each near to what leads to it.
-  const middle = (key) => { const at = lines.flatMap((r, i) => (r.place === key ? [i] : [])); return at.reduce((a, b) => a + b, 0) / at.length; };
-  const used = [...new Set(lines.map((r) => r.place))].sort((a, b) => middle(a) - middle(b)).map((key) => place(key, machines));
-  const idle = machines.filter((m) => m.off?.length && !CLOSED.includes(m.state)).map((m) => `machine ${m.name}`).filter((key) => !used.some((p) => p.key === key));
-  let places = lines.length ? [...used.filter((p) => p.here), ...used.filter((p) => !p.here), ...idle.map((key) => place(key, machines))] : [];
+  const rank = (key) => PLACES.indexOf(key.split(" ", 1)[0]);
+  let places = [...new Set([...lines.map((r) => r.place), ...machines.filter(out).map((m) => `machine ${m.name}`)])]
+    .sort((a, b) => rank(a) - rank(b) || a.localeCompare(b)).map((key) => place(key, machines));
+  for (const r of lines) r.on = places.find((p) => p.key === r.place);
   if (places.length > MOST) {
-    const rest = places.slice(MOST - 1);
-    places = [...places.slice(0, MOST - 1), { key: "rest", name: `${rest.length} more`, href: "#/machines", here: rest[0].here, partly: rest.some((p) => p.partly || p.down) }];
-    for (const r of lines) if (rest.some((p) => p.key === r.place)) r.place = "rest";
+    // Where something is wrong is not only counted.
+    const ill = (p) => p.down || p.partly || lines.some((r) => r.on === p && ["bad", "warn"].includes(r.tone));
+    const kept = [...places.filter(ill), ...places.filter((p) => !ill(p))].slice(0, MOST - 1);
+    const rest = places.filter((p) => !kept.includes(p));
+    const here = rest.every((p) => p.here);
+    const more = { key: "rest", name: `${rest.length} more`, href: here ? "#/usage" : "#/machines", here, partly: rest.some((p) => p.partly || p.down) };
+    places = [true, false].flatMap((side) => [...places.filter((p) => kept.includes(p)), more].filter((p) => p.here === side));
+    for (const r of lines) if (rest.includes(r.on)) r.place = "rest";
   }
   for (const p of places) p.n = lines.filter((r) => r.place === p.key && r.tone !== "bad" && r.state !== "lost").reduce((n, r) => n + r.n, 0);
-  // What runs where nobody can look may run no more.
-  for (const r of lines) if (r.tone === "live" && places.find((p) => p.key === r.place).down) r.tone = "warn";
-  return { projects: shown, places, rows: lines, hidden: all.length - shown.length };
+  return { projects: shown, places, rows: lines, hidden: { projects: left.length, bad: of("bad"), warn: of("warn") } };
 }
 
 // ---- The drawing. Heights are the same here and in app.css, so nothing has to be measured: the lines
@@ -135,23 +144,25 @@ export class Flow {
     this.el = null;
   }
 
-  render(data) {
+  /// `whole` tells whether all that it is made of could be read.
+  render(data, whole) {
     const all = gather(data);
-    if (!all.rows.length) return h("p.note.quiet", null, "Nothing runs now.");
-    const { height, lines } = wires(all);
     // What was pointed at may have ended.
     const lit = [...all.rows.map((r) => r.id), ...all.projects.map((p) => p.key), ...all.places.map((p) => p.key)].includes(this.lit) ? this.lit : null;
     const own = (r) => r.project ?? r.directory ?? "";
     const on = (r) => (lit !== null && [r.id, r.place, own(r)].includes(lit) ? "on" : "");
-    const named = (key) => all.places.find((p) => p.key === key);
     const row = (r) => line("a.row.work", { class: `${r.tone} ${on(r)}`, href: r.href, "data-key": r.id, "data-lit": r.id }, {
-      text: r.text, meta: [said(r.state), r.at && h("span.age", null, r.tone === "bad" || r.state === "lost" ? when(r.at) : age(r.at).replace(" ago", "")), r.more && h("span.last", null, r.more),
-        h("span.unseen", null, ` on ${named(r.place).name}${named(r.place).here ? ", this computer" : ""}`)] });
+      text: r.text, meta: [said(r.state), r.at && h("span.age", null, r.tone === "bad" || r.state === "lost" ? when(r.at) : age(r.at).replace(" ago", "")),
+        // Where the lines have no room this stands for them.
+        h("span.spot", null, " on ", r.on.key === "commands" ? "this computer" : [r.on.name, r.on.here && h("span.unseen", null, ", this computer")]), r.more && h("span.last", null, r.more)] });
     const spot = (p, i) => h("div", { "data-key": p.key }, h("div", null,
       i === all.places.findIndex((o) => o.here === p.here) && h("span.whose", null, p.here ? "This computer" : "Other machines"),
       h("a.place", { title: p.name, class: `${p.down || p.partly ? "ill" : ""} ${lit === p.key || all.rows.some((r) => r.place === p.key && on(r)) ? "on" : ""}`, href: p.href, "data-lit": p.key },
         h("b", null, p.name), p.n > 1 && h("span.num.quiet", { "aria-label": `${p.n} at work` }, p.n),
         p.down ? said(p.down) : p.partly && mark("bang", "partly down"))));
+    if (!all.rows.length) return [whole && h("p.note.quiet", null, "Nothing runs now."), all.places.length > 0 && h("div.to.only", { role: "group", "aria-label": "Machines out of service" }, all.places.map(spot))];
+    const { height, lines } = wires(all);
+    const { projects: more, bad, warn } = all.hidden;
     return [h("div.flow", { class: lit === null ? "" : "lit" },
       h("div.from", null, all.projects.map((p) => h("article", { "data-key": p.key },
         h("a.top", { href: p.href, "data-lit": p.key }, tile(p.key, p.name), h("b", null, p.name)), p.rows.map(row),
@@ -161,17 +172,18 @@ export class Flow {
         svg("a", { class: `${r.tone} ${on(r)}`, href: r.href, tabindex: "-1", "data-key": r.id, "data-lit": r.id },
           svg("path", { class: "reach", d }), svg("path", { class: "wire", d, "stroke-width": width }), ...(r.tone === "live" ? [svg("path", { class: "pulse", d, "stroke-width": width })] : []))))),
       h("div.to", { role: "group", "aria-label": "Places" }, all.places.map(spot))),
-    all.hidden > 0 && h("p.note.quiet", null, h("a", { href: "#/projects" }, `and ${some(all.hidden, "more project")}`))];
+    more > 0 && h("p.note.quiet", null, h("a", { href: "#/projects" }, `and ${some(more, "more project")}${bad ? `, ${bad} failed` : ""}${warn ? `, ${warn} to look at` : ""}`))];
   }
 
-  /// Follows the pointer and the focus over the picture.
+  /// Follows the mouse and the keyboard over the picture. A finger could not take the light away again.
   drawn(main) {
     const el = main.querySelector(".flow");
     if (!el || el === this.el) return;
     this.el = el;
     const light = (key) => { if (key !== this.lit) { this.lit = key; this.draw(); } };
     const at = (e) => light(e.target.closest("[data-lit]")?.dataset.lit ?? null);
-    for (const name of ["pointerover", "focusin"]) el.addEventListener(name, at);
+    el.addEventListener("pointerover", (e) => { if (e.pointerType === "mouse") at(e); });
+    el.addEventListener("focusin", (e) => { if (e.target.matches(":focus-visible")) at(e); });
     for (const name of ["pointerleave", "focusout"]) el.addEventListener(name, () => light(null));
   }
 }

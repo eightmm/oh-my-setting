@@ -1501,7 +1501,8 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
 #[test]
 fn the_home_page_reads_saved_limits_without_calling_a_provider() {
     let rig = Rig::new();
-    rig.config("[accounts.work]\nprovider = \"claude\"\n");
+    // What the user allows to be paid is part of what a reading is kept for.
+    rig.config("[billing]\nallow_credit_overage = true\n[accounts.work]\nprovider = \"claude\"\n");
     rig.json(&["status", "--json"]);
     let web = Web::known(&rig);
     let path = "/usage?days=7&by=provider&plans=1";

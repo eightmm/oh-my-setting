@@ -532,7 +532,7 @@ esac
     let live = [run("tests", id(one)), run("review", id(one), { provider: "codex" }), run("docs", id(one), { provider: "agy" }), run("make1", id(third), command), run("make2", id(third), command), run("left", id(third), { provider: "a-second-account-of-agy", status: "orphaned" })];
     let jobs = [job("fold", "running"), job("wait1", "queued", { why: "waits: QOSMaxGRESPerUser" }), job("wait2", "queued"), job("sweep", "running", { machine: "far-away", project_id: id(third) }), job("train", "failed", { live: false, project_id: id(one), why: "exit 1: out of memory" })];
     const item = (project_id, name, what) => ({ project_id, name, what, why: "It waits since this morning, and two other things wait for it.", words: `${what}. Look first at what is there.` });
-    const items = [item(id(two), LONG, "Answer the question"), item(id(one), "shop", "Find out why the training ran out of memory, and send it again"), item(id(third), "notes", "Tidy the rest")];
+    const items = [item(id(two), LONG, "Answer the question"), item(id(one), "shop", "Find out why the training ran out of memory, and send it again"), { ...item(id(third), "notes", "Tidy the rest"), words: `Tidy the rest. ${"Look first at what is there. ".repeat(30)}Then go on.` }];
     const none = { state: "none", run: null, asked_at: null, at: null, model: null, items: [], message: null, left_out: [] };
     const good = { ...none, state: "ready", run: "r1", asked_at: now - 400, at: now - 380, model: "claude/sonnet", items };
     let today = none;
@@ -550,10 +550,21 @@ esac
     await page.route("**/api/v1/jobs", (r) => r.fulfill({ json: { jobs } }));
     await page.route("**/api/v1/machines", (r) => r.fulfill({ json: { local: null, machines: [lab("a-cluster", { off: ["n4 is down (gpu, 2 GPUs)"] }), lab("far-away", { state: "unreachable" }), lab("spare", { off: ["partition old is closed"] })] } }));
     const sizes = [...SIZES, [320, 700]];
-    /// Every line begins at its row and ends at its place, at each size.
+    /// Every line begins at its row and ends at its place, at each size that has room for lines. On a phone
+    /// each row names its place instead, and of the places those are there where something is wrong.
     const joined = async (what) => {
       for (const [width, height] of sizes) {
         await page.setViewportSize({ width, height });
+        if (width <= 700) {
+          const bad = await page.evaluate(() => {
+            const whole = (e) => e.checkVisibility() && e.clientHeight > 9 && e.getBoundingClientRect().right <= e.closest(".row").getBoundingClientRect().right;
+            return [...[...document.querySelectorAll(".flow .work")].filter((r) => !whole(r.querySelector(".spot")) || (r.matches(".bad") && r.querySelector(".last") && !whole(r.querySelector(".last")))).map((r) => r.textContent),
+              ...[...document.querySelectorAll(".place")].filter((p) => p.checkVisibility() !== p.matches(".ill")).map((p) => p.textContent),
+              document.querySelector(".wires").checkVisibility() && "lines"].filter(Boolean);
+          });
+          ok(`${what} at ${width}: each row says where, and only what is down stands above`, !bad.length, bad);
+          continue;
+        }
         const off = await page.evaluate(() => {
           const at = (e) => e.getBoundingClientRect();
           const [rows, wires] = [[...document.querySelectorAll(".flow .work")], [...document.querySelectorAll(".wires a")]];
@@ -597,8 +608,11 @@ esac
     const lit = () => page.evaluate(() => [...document.querySelectorAll(".flow.lit .work.on")].map((e) => e.dataset.key));
     await page.hover('.place:has-text("a-cluster")');
     await t.until("what leads to a place stands out", async () => (await lit()).length === 3);
+    ok("and nothing else fades but lines", await page.evaluate(() => [...document.querySelectorAll(".flow :is(.row, .place)")].every((e) => getComputedStyle(e).opacity === "1")));
     await page.focus('.work[data-key="tests"]');
-    await t.until("and what has the focus", async () => (await lit()).join() === "tests");
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+    await t.until("and what the keyboard is at", async () => (await lit()).join() === "tests");
     // A line that is there stays the same one while the page is drawn again.
     await page.evaluate(() => { window.kept = document.querySelector('.wires [data-key="tests"] .wire'); });
     live = live.filter((w) => w.id !== "left");
@@ -613,14 +627,35 @@ esac
     await t.until("a line leads to its page", async () => /#\/run\/sweep$/.test(page.url()) && /keeps no record/.test(await t.main()));
     t.quiet = false;
 
+    // Back from there its row has the focus, and without a keyboard nothing stands out for that.
+    await page.mouse.move(2, 2);
+    await page.goBack();
+    await t.until("the row has the focus again", async () => page.evaluate(() => document.activeElement.dataset.key === "sweep"));
+    ok("and nothing is lit", !(await page.locator(".flow.lit").count()));
+
     // The words of a proposal wait in the box of its Pi, for the user to send.
-    await t.go("#/");
+    ok("the first line counts what Pi asks and does", /1 question for you,\s*\d+ at work/.test(await t.text(".home h1")), await t.text(".home h1"));
     await page.click('.today .row:has-text("Tidy the rest")');
     const box = page.locator(".write textarea");
-    await t.until("its conversation opens with the words", async () => /#\/session\/s-works$/.test(page.url()) && (await box.inputValue()) === "Tidy the rest. Look first at what is there.");
+    await t.until("its conversation opens with the words", async () => /#\/session\/s-works$/.test(page.url()) && (await box.inputValue()) === items[2].words);
+    for (const [width, height] of sizes) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await t.until(`they are read from their beginning at ${width}, in up to half of the page`, () => box.evaluate((e) => e.scrollTop === 0 && e.clientHeight <= innerHeight / 2 && (e.clientHeight > innerHeight / 2 - 40 || e.scrollHeight <= e.clientHeight + 1)));
+    }
+    await t.look("main-words", null, sizes);
+    // That Pi is closed before they are sent.
+    pis.splice(2, 1);
+    t.quiet = true; // 404
+    await page.reload();
+    await t.until("the words outlive its conversation", async () => (await t.main()).includes("not open in any Pi") && (await t.main()).includes("Then go on."));
+    await t.look("main-left", null, sizes);
+    t.quiet = false;
+    await page.click('button:text-is("Take your words to the project")');
+    await t.until("and wait in its project", async () => (await t.text(".offer")).includes("Then go on."));
     pis.splice(0, 1);
     await t.go("#/");
-    await t.until("one Pi is gone", async () => (await page.locator('.today .row[href*="/project/"]').count()) === 1);
+    await t.until("another Pi is gone", async () => (await page.locator('.today .row[href*="/project/"]').count()) === 2);
     await page.click('.today .row:has-text("training")');
     await t.until("without a Pi they are on the page of the project", async () => (await t.text(".offer")).includes("send it again. Look first"));
     await t.look("main-offer", null, sizes);
@@ -643,7 +678,7 @@ esac
     pis.length = 0;
     await page.reload();
     await t.says("Nothing runs now.");
-    ok("and no picture", !(await page.locator(".flow").count()));
+    ok("and no picture, but the machines that are down", !(await page.locator(".flow").count()) && (await page.locator(".to.only .place.ill").count()) === 4);
     await t.look("main-quiet", null, sizes);
     t.quiet = true;
     await t.login(home.code());

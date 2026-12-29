@@ -262,8 +262,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
     if web.terminal && !cfg!(target_os = "linux") {
         return Err(Failure::invalid("web terminals need Linux and tmux"));
     }
-    // What it asks a model for a press is never paid for, whatever the settings allow.
-    let manager = Manager::unpaid(None)?;
+    let manager = Manager::open(None)?;
     let dir = place()?;
     fs::DirBuilder::new()
         .recursive(true)

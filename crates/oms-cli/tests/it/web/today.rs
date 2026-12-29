@@ -123,15 +123,15 @@ fn a_press_asks_one_model_once_and_its_answer_is_checked_and_kept() {
         "파서를 끝낸다 | 1 open: it builds",
         "ask r1: (kept on",
         "- lab: unreachable",
-        "- Pi is asking, it asks: Run it? | Pi said last: I run them.",
+        "- Pi is asking, it asks: Run it?\\n",
         &id,
     ] {
         assert!(asked.contains(has), "{has}: {asked}");
     }
-    assert!(
-        !asked.contains("INWARD") && !asked.contains("BARRED"),
-        "{asked}"
-    );
+    // The last of these is what Pi said in its conversation.
+    for hidden in ["INWARD", "BARRED", "I run them"] {
+        assert!(!asked.contains(hidden), "{hidden}: {asked}");
+    }
     rig.put("open", "");
     let said = ended(&web);
     assert_eq!(said["state"], "ready", "{said}");
@@ -185,12 +185,12 @@ fn a_press_asks_one_model_once_and_its_answer_is_checked_and_kept() {
     assert_eq!(lines[1], (json!("today"), json!("ended"), json!("started")));
     let kept = rig.home.join(STATE).join("web/today.json");
     assert_eq!(
-        fs::metadata(kept).unwrap().permissions().mode() & 0o777,
+        fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
         0o600
     );
 
     drop(web);
-    let web = Web::known(&rig);
+    let mut web = Web::known(&rig);
     let again = web.read("/today");
     for name in ["items", "at", "run", "model", "left_out"] {
         assert_eq!(again[name], said[name], "{name}");
@@ -199,6 +199,60 @@ fn a_press_asks_one_model_once_and_its_answer_is_checked_and_kept() {
         (&again["state"], rig.model_calls().len()),
         (&json!("ready"), 2)
     );
+
+    // Of a file that is not of this server no more is taken than an answer has, or nothing.
+    let mut file: Value = serde_json::from_str(&fs::read_to_string(&kept).unwrap()).unwrap();
+    for (words, state, items) in [(10, "ready", 5), (300_000, "none", 0)] {
+        drop(web);
+        file["items"] = json!(vec![item_of(&id, words); 50]);
+        fs::write(&kept, file.to_string()).unwrap();
+        web = Web::known(&rig);
+        let said = web.read("/today");
+        assert_eq!(said["state"], state);
+        assert_eq!(said["items"].as_array().unwrap().len(), items);
+    }
+}
+
+fn item_of(project: &str, words: usize) -> Value {
+    json!({"project_id": project, "name": "repo", "what": "w", "why": "y", "words": "x".repeat(words)})
+}
+
+#[test]
+fn each_press_goes_by_the_settings_of_now_and_asks_again_after_failures() {
+    let rig = Rig::new();
+    let config = "order = [\"pi\"]\n[providers.pi]\nfast = [\"luna\"]\n";
+    rig.config(config);
+    let mut client = rig.serve();
+    goal(&mut client, "s1", &rig.repo, "FAKE=crash finish");
+    let web = Web::acting(&rig);
+    eventually("the goal is seen", || {
+        web.read("/projects")["projects"][0]["now"]["goals"]["active"] == 1
+    });
+    let asks = || {
+        assert_eq!(press(&web).json()["result"], "started");
+        let said = ended(&web);
+        assert_eq!(said["state"], "failed", "{said}");
+        (said, rig.model_calls().len())
+    };
+    rig.put("repo/.oms.toml", "deny_providers = [\"pi\"]\n");
+    let (said, calls) = asks();
+    assert_eq!((&said["left_out"], calls), (&json!(["repo"]), 0));
+    fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
+
+    // Who was left out is of the last question, also where that ends before it is known.
+    rig.config("order = 7\n");
+    let (said, calls) = asks();
+    assert_eq!((&said["left_out"], calls), (&json!([]), 0), "{said}");
+    rig.config(config);
+    // The same question, that nobody repeats but the user.
+    for n in 1..=3 {
+        let (said, calls) = asks();
+        assert_eq!(calls, n, "{said}");
+    }
+    rig.config(&format!("{config}[routing]\npreference = \"local-only\"\n"));
+    let (said, calls) = asks();
+    let why = said["message"].as_str().unwrap();
+    assert!(why.contains("local-only") && calls == 3, "{said}");
 }
 
 #[test]

@@ -64,10 +64,12 @@ const TOP = 4;
 
 /// How it all stands, in words.
 function standing(d) {
-  const wait = d.inbox_total;
-  const c = d.counts;
-  return [h("span", null, wait ? `${some(wait, "decision")} for you,` : "Nothing to decide,"), " ",
-    h("span", null, c.running ? `${count(c.running)} at work` : "nothing at work")];
+  const talks = (state) => use("/sessions").data?.sessions.filter((s) => s.state === state).length ?? 0;
+  const [wait, asks, works] = [d.inbox_total, talks("asking"), d.counts.running + talks("working")];
+  // What Pi asks is not in the inbox, so it is not in that number.
+  return [wait > 0 && h("span", null, some(wait, "decision"), asks > 0 ? " and" : " for you,"), wait > 0 && " ",
+    asks > 0 && h("span", null, some(asks, "question"), " for you,"), !wait && !asks && h("span", null, "Nothing to decide,"), " ",
+    h("span", null, works ? `${count(works)} at work` : "nothing at work")];
 }
 
 /// A project that has something to say: its conversations, and what is going on in it.
@@ -175,7 +177,8 @@ function picture(flow, d) {
   const all = ["/sessions", "/jobs", "/machines"].map(use);
   if (all.some((r) => !r.data && !r.error)) return part({}, null);
   const [talks, work, clusters] = all.map((r) => r.data);
-  return [part(all[1], () => null), flow.render({ ...d, sessions: talks?.sessions, jobs: work?.jobs, machines: clusters?.machines, at: now(), seen: new Set([...seen()].map((k) => k.split(" ")[1])) })];
+  return [all.map((r) => part(r, () => null)),
+    flow.render({ ...d, sessions: talks?.sessions, jobs: work?.jobs, machines: clusters?.machines, at: now(), seen: new Set([...seen()].map((k) => k.split(" ")[1])) }, all.every((r) => r.data))];
 }
 
 export function overview(draw) {
