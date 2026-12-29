@@ -155,8 +155,8 @@ A patch goes only where OMS knows the repository that it was made in: not into a
 same path, also after you moved the original. A project that is new to OMS takes a few
 seconds until then, and a new name or place a minute or two.
 
-**Voice input** in a writable Pi conversation is optional. Choose Korean (the default) or English
-below the box, then tap the microphone: it listens at once. Your browser may send audio to its
+**Voice input** in a writable Pi conversation is optional. The arrow beside the microphone opens
+voice settings: Korean (default) or English. Tap the microphone itself to listen at once. Your browser may send audio to its
 speech recognition service; do not tap if that is unsuitable for the conversation. OMS does not
 capture or store audio. Tap the microphone again to finish (automatic after one minute), review
 the draft, then press **Send** yourself. **Cancel**, hiding the tab or leaving the conversation discards
@@ -241,6 +241,10 @@ decision for you, with the last thing that was said in it, its model and whether
 others stand below it by name. Right below its first line it names
 the nodes of a cluster that are down and the partitions that are closed, as OMS last saw them.
 
+On a desktop, use the button next to **OMS** to collapse the sidebar to icons or reopen it.
+Drag its edge to resize it or double-click to reset. With the divider focused, the arrow keys,
+Home and End change its width. Escape cancels a drag. This browser remembers the width and fold.
+
 Switch conversations under their projects in the sidebar, or tap **Projects and sessions**
 at the top left on a phone. The current session is highlighted. Open a folded list for idle
 sessions or the project itself for all of them. If two Pi processes have the same conversation
@@ -288,7 +292,7 @@ and links to pi-mobile for plain choices, yes or no, or a line of text. The pane
 
 ## Commands and the side panel
 
-Use **/help** in a conversation. `/agents`, `/terminal` and `/resources` open the panel beside the chat
+Use **More commands** (the three dots beside the terminal icon) or **/help** in a conversation. `/agents`, `/terminal` and `/resources` open the panel beside the chat
 (on a phone, over it). `/status`, `/projects`, `/usage`, `/machines` and `/jobs` open web views.
 Use Send or Ctrl+Enter. These exact commands stay in the browser. Other `/` and `!` lines are
 not sent to Pi or a shell. The chat draft and the terminal input are separate.
@@ -340,9 +344,20 @@ is at launch, not continuous billing supervision. CLI settings can change during
 A shell can itself start other programs. Never enter passwords, keys or login codes here.
 Redaction cannot recognize every secret or recover what is off screen.
 
-The panel shows a periodically refreshed text screen, not a full terminal emulator. Send one
-line (up to 4,000 bytes) or a special key at a time. After an uncertain result, read the screen
-before trying again. Closing the panel leaves the work running. Reopen the same program in
+Type directly in the terminal. Enter, arrows, Tab, Escape and Ctrl+C go to the program, not
+Pi. Paste one line at a time without control characters (4,096 bytes per batch). **Expand**
+fills the window; **Restore** returns to the side. On phones it fills the screen from the start.
+Resizing also resizes the host PTY (20–300 columns, 4–100 rows). Bash starts without user
+startup files. The screen is a refreshed tmux viewport, not a byte stream: there is no host
+scrollback or mouse forwarding. A redacted frame can lose colour and cursor position.
+After an uncertain delivery, read the screen before typing again; keys are never replayed.
+
+The web binary embeds [xterm.js 6.0.0](https://github.com/xtermjs/xterm.js) (MIT) for keyboard,
+IME and rendering, loaded only once a terminal opens. `python3 scripts/vendor-xterm.py FILE`
+reproduces it from the pinned npm archive, using CSSOM instead of inline styles for the strict
+content security policy. The browser does not fetch scripts or fonts from a CDN.
+
+Closing the panel leaves the work running. Reopen the same program in
 the same project and login to resume it. Each uses a separate tmux server, never one of your
 existing sessions. Use `exit` or the CLI's quit command **before logging out**. The host can
 still attach with the command shown in the panel; later logins cannot reclaim it from the web.

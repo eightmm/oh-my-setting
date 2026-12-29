@@ -104,28 +104,35 @@ export class Voice {
 
   /// One tap listens, the next one stops. Recognition starts within the tap itself, as browsers ask.
   /// Taken away while a message goes, it would take the focus of the button beside it along.
+  /// The arrow beside it opens what is set before a tap: the language, and where the audio goes.
   trigger(off) {
-    return h("button.mic", { type: "button", class: this.rec ? "listening" : null, title: this.rec ? "Stop voice input" : "Voice input",
-      "aria-label": "Voice input", "aria-pressed": String(!!this.rec), "aria-disabled": off || this.stopping ? "true" : null,
-      "aria-description": recognition() ? (this.rec ? "Tap again to finish dictating." : AUDIO) : null,
-      onclick: () => {
-        if (off) return;
-        if (this.rec) this.stop();
-        else if (recognition()) this.start();
-        else { this.open = !this.open; this.draw(); }
-      } }, icon("mic"));
+    const can = recognition();
+    return h("div.mics", { "data-key": "mics" },
+      h("button.mic", { type: "button", class: this.rec ? "listening" : null, title: this.rec ? "Stop voice input" : can ? `Voice input. ${AUDIO}` : "Voice input",
+        "aria-label": "Voice input", "aria-pressed": String(!!this.rec), "aria-disabled": off || this.stopping ? "true" : null,
+        "aria-description": can ? (this.rec ? "Tap again to finish dictating." : AUDIO) : null,
+        onclick: () => {
+          if (off) return;
+          if (this.rec) this.stop();
+          else if (can) this.start();
+          else { this.open = !this.open; this.draw(); }
+        } }, icon("mic")),
+      can && [
+        h("button.mic-more", { type: "button", popovertarget: "voice-settings", title: "Voice settings", "aria-label": "Voice settings" }, icon("down")),
+        h("div.voice-settings", { id: "voice-settings", popover: "auto", role: "dialog", "aria-label": "Voice settings" },
+          h("select", { "aria-label": "Voice language", disabled: !!this.rec, onchange: (e) => { this.lang = e.target.value; } },
+            languages.map(([value, label]) => h("option", { value, selected: value === this.lang }, label))),
+          h("p.quiet", null, AUDIO)),
+      ]);
   }
 
-  /// With recognition it is always there: the language and where the audio goes are known before a tap.
+  /// Only while there is something to tell: what is heard, what went wrong, or why nothing can be.
   panel() {
     const can = recognition();
-    if (!can && !this.open) return null;
+    if (can ? !this.rec && !this.notice : !this.open) return null;
     return h("div.voice", { "data-key": "voice", role: "region", "aria-label": "Dictation" },
       can ? [
-        h("div.tools", null, h("select", { "aria-label": "Voice language", disabled: !!this.rec, onchange: (e) => { this.lang = e.target.value; } },
-          languages.map(([value, label]) => h("option", { value, selected: value === this.lang }, label))),
-          this.rec ? [h("span", { role: "status" }, this.stopping ? "Finishing…" : "Listening · tap mic to stop"), button("Cancel", this.hide)]
-            : h("span.quiet", null, AUDIO)),
+        this.rec && h("div.tools", null, h("span", { role: "status" }, this.stopping ? "Finishing…" : "Listening…"), button("Cancel", this.hide)),
         this.rec && (this.words || this.interim) && h("p.transcript", null, this.words, " ", h("span.quiet", null, this.interim)),
         this.notice && note("warn", this.notice, " ", button("Dismiss", this.hide)),
       ] : [note("quiet", "Voice input is not available here. Use HTTPS or localhost and a supported browser, or use your keyboard's dictation."), button("Close", this.hide)]);
