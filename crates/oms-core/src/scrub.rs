@@ -7,19 +7,34 @@ use std::{
 
 pub(crate) const MARK: &str = "[redacted]";
 
+const KNOWN: &str = concat!(
+    r"(?:(?:sk|rk|pk)[-_](?:live_|test_|ant-|proj-)?[A-Za-z0-9_-]{16,}",
+    r"|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}",
+    r"|glpat-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36,}|hf_[A-Za-z0-9]{30,}",
+    r"|xox[abprs]-[A-Za-z0-9-]{10,}|A[KS]IA[0-9A-Z]{16}\b|AIza[0-9A-Za-z_-]{35}",
+    r"|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
+    r"|ya29\.[A-Za-z0-9_-]{20,})",
+);
+
 static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
+    let key = concat!(
         // Without an END line the key ends where its alphabet does.
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
-        r"(?:[\s\\\w+/=,:-]*?-----END [A-Z ]*PRIVATE KEY-----|[\s\\\w+/=,:-]*)",
-        r"|\b(?:sk|rk|pk)[-_](?:live_|test_|ant-|proj-)?[A-Za-z0-9_-]{16,}",
-        r"|\bgh[pousr]_[A-Za-z0-9_]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}",
-        r"|\bglpat-[A-Za-z0-9_-]{20,}|\bnpm_[A-Za-z0-9]{36,}|\bhf_[A-Za-z0-9]{30,}",
-        r"|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bA[KS]IA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{35}",
-        r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}",
-        r"|\bya29\.[A-Za-z0-9_-]{20,}",
-    ))
-    .expect("static pattern")
+        r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
+        r"(?:[\s\\\w+/=,:-]*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----",
+        r"|[\s\\\w+/=,:-]*)",
+    );
+    Regex::new(&format!(r"{key}|\b{KNOWN}")).expect("static pattern")
+});
+
+/// In JSON the letter of an escape stands right before a token. Apart from TOKENS, which
+/// would search ten times as long with it.
+static ESCAPED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"(\\[bfnrt]){KNOWN}")).expect("static pattern"));
+
+/// The end of a key whose beginning is not in the text.
+static REST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[A-Za-z0-9+/=]{60,}[\s\\\w+/=,:-]*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----")
+        .expect("static pattern")
 });
 
 // Keeps the name so a reader still sees which setting was present. The value
@@ -27,8 +42,10 @@ static TOKENS: LazyLock<Regex> = LazyLock::new(|| {
 static ASSIGNED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r#"(?i)((?:api[-_]?key|secret(?:[-_]?access)?(?:[-_]?key)?|token|password|passwd)"#,
-        r#"["']?\s*[:=]\s*["']?)([A-Za-z0-9+/_.~-]{6,}=*)"#,
-        r#"|(authorization:\s*(?:bearer|basic)\s+)(\S+)|(://[^\s/:@]+:)([^\s/@]+)(?:@)"#,
+        // Quotes have backslashes where JSON is a string in JSON.
+        r#"\\*["']?\s*[:=]\s*\\*["']?)([A-Za-z0-9+/_.~!@#%^*-][A-Za-z0-9+/_.~!@#%^&*?$-]{5,}=*)"#,
+        r#"|(authorization\\*["']?\s*:\s*\\*["']?(?:bearer|basic)\s+)([^\s"'\\]+)"#,
+        r#"|(://[^\s/:@]+:)([^\s/"']+)(?:@)"#,
     ))
     .expect("static pattern")
 });
@@ -53,7 +70,13 @@ pub fn hide(keys: impl Iterator<Item = String>) {
 
 pub fn redact(text: &str) -> Cow<'_, str> {
     if CONTROL.is_match(text) {
-        return Cow::Owned(secrets(&plain(text)).into_owned());
+        let mut clean = secrets(&plain(text)).into_owned();
+        // Without what stood between them a token can have joined the word before it.
+        let apart = CONTROL.replace_all(text, "$1\0");
+        for token in TOKENS.find_iter(&apart) {
+            clean = clean.replace(token.as_str(), MARK);
+        }
+        return Cow::Owned(clean);
     }
     secrets(text)
 }
@@ -61,25 +84,56 @@ pub fn redact(text: &str) -> Cow<'_, str> {
 /// Redacts text that arrives line by line, where a private key spans calls.
 #[derive(Debug, Default)]
 pub struct Lines {
-    in_key: bool,
+    /// What stood around the BEGIN of a key, as around each of its lines: a `+`, a number, quotes.
+    key: Option<(String, String)>,
 }
 
 impl Lines {
     /// The line as it may be kept and shown; None inside a key.
     pub fn redact(&mut self, text: &str) -> Option<String> {
-        if self.in_key {
-            let end = text.contains("-----END ");
-            let body = |b: u8| b.is_ascii_alphanumeric() || b"+/=:,- ".contains(&b);
-            self.in_key = !end && text.trim().bytes().all(body);
-            if end || self.in_key {
-                return None;
+        (!self.inside(&plain(text))).then(|| redact(text).into_owned())
+    }
+
+    fn inside(&mut self, line: &str) -> bool {
+        let line = line.trim_end_matches(['\r', '\n']);
+        let end = line.contains("-----END ");
+        if let Some((before, after)) = &self.key {
+            let part = past(line, before);
+            let part = part.strip_suffix(after.as_str()).unwrap_or(part);
+            let body = |b: u8| b.is_ascii_alphanumeric() || b"+/=:,- \t".contains(&b);
+            if !end && part.trim().bytes().all(body) {
+                return true;
+            }
+            self.key = None;
+            if end {
+                return true;
             }
         }
-        self.in_key = text.contains("-----BEGIN ")
-            && text.contains("PRIVATE KEY-----")
-            && !text.contains("-----END ");
-        Some(redact(text).into_owned())
+        let begin = line.split_once("-----BEGIN ").filter(|_| !end);
+        self.key = begin.and_then(|(before, rest)| {
+            let (_, after) = rest.split_once("PRIVATE KEY")?;
+            let after = after.strip_prefix(" BLOCK").unwrap_or(after);
+            Some((before.into(), after.strip_prefix("-----")?.into()))
+        });
+        false
     }
+}
+
+/// `line` after `before`, in which a number may be another one.
+fn past<'a>(line: &'a str, before: &str) -> &'a str {
+    let digit = |c: char| c.is_ascii_digit();
+    let (mut rest, mut want) = (line, before);
+    while let Some(c) = want.chars().next() {
+        if digit(c) && rest.starts_with(digit) {
+            rest = rest.trim_start_matches(digit);
+            want = want.trim_start_matches(digit);
+        } else if let Some(after) = rest.strip_prefix(c) {
+            (rest, want) = (after, &want[c.len_utf8()..]);
+        } else {
+            return line;
+        }
+    }
+    rest
 }
 
 /// Without terminal control but with its secrets: to match against, never to keep or show.
@@ -105,7 +159,25 @@ fn secrets(text: &str) -> Cow<'_, str> {
 }
 
 fn patterns(text: &str) -> Cow<'_, str> {
-    let first = TOKENS.replace_all(text, MARK);
+    let mut first = Cow::Borrowed(text);
+    if text.contains("PRIVATE KEY") {
+        // Line by line, as its lines can have something before and after them.
+        let mut lines = Lines::default();
+        let kept = text.split_inclusive('\n').filter(|l| !lines.inside(l));
+        let whole = |l: &str| {
+            let words = l.trim_end_matches('\n');
+            TOKENS.replace_all(words, MARK).into_owned() + &l[words.len()..]
+        };
+        let kept = kept.map(whole).collect::<String>();
+        first = REST.replace_all(&kept, MARK).into_owned().into();
+    }
+    if first.contains('\\') {
+        let clean = ESCAPED.replace_all(&first, format!("${{1}}{MARK}"));
+        first = clean.into_owned().into();
+    }
+    if let Cow::Owned(clean) = TOKENS.replace_all(&first, MARK) {
+        first = clean.into();
+    }
     let second = ASSIGNED.replace_all(&first, |c: &Captures<'_>| {
         if let Some(name) = c.get(1) {
             // A value needs a digit; plain identifiers are not credentials, and
@@ -254,7 +326,10 @@ mod tests {
         let end = begin.replace("BEGIN", "END");
         let whole = format!("a\n{begin}\nMIIabc+/=\n{end}\nrest");
         assert_eq!(redact(&whole), format!("a\n{MARK}\nrest"));
-        assert_eq!(redact(&format!("a\n{begin}\nMIIabc")), format!("a\n{MARK}"));
+        assert_eq!(
+            redact(&format!("a\n{begin}\nMIIabc")),
+            format!("a\n{MARK}\n")
+        );
         // One that lies across the cut of a command is known before the cut.
         let set = format!(
             "{} && API_KEY=abcdefgh1234567890",
@@ -267,6 +342,93 @@ mod tests {
             redact(&prose),
             format!("the `{MARK}` line matters.\n- [high] a.rs:1 bug")
         );
+    }
+
+    #[test]
+    fn a_private_key_is_known_whatever_stands_around_its_lines() {
+        let body = "MIIEpAIBAAKCAQEA7".repeat(4);
+        for (kind, more) in [("RSA PRIVATE KEY", ""), ("PGP PRIVATE KEY", " BLOCK")] {
+            let key = [
+                format!("-----BEGIN {kind}{more}-----"),
+                body.clone(),
+                body[3..].to_string(),
+                "Q9abcd==".into(),
+                format!("-----END {kind}{more}-----"),
+            ];
+            for (before, after) in [
+                ("", ""),
+                ("+", ""),
+                ("| ", ""),
+                ("> ", ""),
+                ("12: ", ""),
+                ("12\u{2192}", ""),
+                ("\"", "\\n\" +"),
+                ("  '", "',"),
+                ("key.pem:7:", ""),
+                ("\t* ", " |"),
+            ] {
+                let lines = key.iter().enumerate();
+                // Their numbers go on.
+                let lines = lines.map(|(i, l)| {
+                    let before = before
+                        .replace("12", &(9 + i).to_string())
+                        .replace('7', &(98 + i).to_string());
+                    format!("{before}{l}{after}\n")
+                });
+                let text = format!("start\n{}rest (1)\n", lines.clone().collect::<String>());
+                let clean = redact(&text);
+                assert!(
+                    !clean.contains("AIBA") && !clean.contains("Q9ab"),
+                    "{clean}"
+                );
+                assert!(clean.starts_with("start\n") && clean.ends_with("rest (1)\n"));
+                // The same as it arrives.
+                let mut known = Lines::default();
+                let clean: String = lines.filter_map(|l| known.redact(&l)).collect();
+                assert!(
+                    !clean.contains("AIBA") && !clean.contains("Q9ab"),
+                    "{clean}"
+                );
+                assert_eq!(known.redact("rest (1)").as_deref(), Some("rest (1)"));
+            }
+        }
+        let end = format!(
+            "{body}\nQ9abcd==\n-----END RSA {} KEY-----\nrest",
+            "PRIVATE"
+        );
+        assert_eq!(redact(&end), format!("{MARK}\nrest"));
+    }
+
+    #[test]
+    fn secrets_are_known_in_json_and_beside_other_signs() {
+        let gh = format!("ghp_{}", "Z9".repeat(14));
+        let long = "abcdEFGH1234".repeat(2);
+        for (text, want) in [
+            (
+                format!(r#"{{"out":"a\n{gh}\tb"}}"#),
+                format!(r#"{{"out":"a\n{MARK}\tb"}}"#),
+            ),
+            (
+                format!(r#""{{\"api_key\": \"{long}\"}}""#),
+                format!(r#""{{\"api_key\": \"{MARK}\"}}""#),
+            ),
+            (
+                format!(r#"{{"Authorization": "Bearer {long}", "a": 1}}"#),
+                format!(r#"{{"Authorization": "Bearer {MARK}", "a": 1}}"#),
+            ),
+            (format!("done\u{1b}[0m{gh} x"), format!("done{MARK} x")),
+            (
+                "password=Tr0ub4dor&3! x".into(),
+                format!("password={MARK} x"),
+            ),
+            ("password='p@ss#w0rd'".into(), format!("password='{MARK}'")),
+            (
+                "postgres://me:p@ss:w0rd@db/x".into(),
+                format!("postgres://me:{MARK}@db/x"),
+            ),
+        ] {
+            assert_eq!(redact(&text), want);
+        }
     }
 
     #[test]
