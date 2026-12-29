@@ -260,7 +260,7 @@ test("a project says when the inbox does not list all that waits there", async (
   const more = listed([made(1)], { items: [...items, { ...items[0], kind: "timed_out", why: "timeout", run: "r2" }], total: 230 }, 1);
   await until("the failures", () => more.draw().find("group").length === 2);
   assert.doesNotMatch(more.draw().textContent, /in all here/);
-  assert.match(more.draw().find("group")[1].textContent, /^At least 1 failedreview patch/);
+  assert.match(more.draw().find("group")[1].textContent, /^At least 1 failedreview patchtimed out/, "and its reason is not told twice");
 });
 
 test("the page of a project leads with what is to be decided, and does not repeat its name in the rows", async () => {

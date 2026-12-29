@@ -435,11 +435,12 @@ esac
     await t.page.route("**/api/v1/projects?all=1", async (r) => { await sleep(500); await r.continue(); });
     const chosen = () => t.page.evaluate(() => document.activeElement.matches(".check input:checked"));
     await t.page.focus(".check input");
+    await t.page.evaluate(() => { window.left = 0; document.activeElement.onblur = () => { window.left += 1; }; });
     await t.page.keyboard.press("Space");
     await t.says("Loading\u2026", "the archived ones are loaded");
     ok("the choice of them has the focus meanwhile", await chosen());
     await t.until("they are there", async () => (await t.page.locator("a.project").count()) > 1);
-    ok("and has it still", await chosen());
+    ok("and has it still, without a break", await chosen() && (await t.page.evaluate(() => window.left)) === 0);
     // Beside every page: what each Pi does, as the way to it.
     const side = async (id) => t.text(`.projs [data-key="${id}"]`);
     await t.until("the list at the side says that a Pi asks", async () => /asks you/.test(await side(asks.row.project_id)));
@@ -456,8 +457,9 @@ esac
     await t.go("#/inbox");
     const counted = await t.text('nav.links [href="#/inbox"] .badge');
     ok("the number at the inbox is that of the decisions", counted === "2" && (await t.page.locator(".wait:visible").count()) === 2, counted);
-    for (let i = 0; i < 4; i++) await t.page.keyboard.press("j");
-    ok("j stops at the last row that is not folded", await t.page.evaluate(() => document.activeElement === [...document.querySelectorAll(".wait")].filter((e) => e.checkVisibility()).at(-1)));
+    await t.page.evaluate(() => document.activeElement.blur());
+    await t.page.keyboard.press("k");
+    ok("k begins at the last row that is not folded", await t.page.evaluate(() => document.activeElement === [...document.querySelectorAll(".wait")].filter((e) => e.checkVisibility()).at(-1)));
     await t.page.click('.group > summary:has-text("1 failed")');
     await t.look("inbox-failed");
     await t.page.click('.group .wait');
