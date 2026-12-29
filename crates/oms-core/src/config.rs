@@ -954,9 +954,13 @@ pub fn dataset(name: &str) -> std::result::Result<(&str, &str), String> {
     })
 }
 
-fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {
+pub(crate) fn machine_name(id: &str) -> bool {
     let name = |c: char| c.is_ascii_lowercase() || c == '-' || c == '_';
-    if id == "local" || id.starts_with('-') || !is_word(id, name) {
+    id != "local" && !id.starts_with('-') && is_word(id, name)
+}
+
+fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {
+    if !machine_name(id) {
         return Err("use lower-case letters, digits, `-` and `_`, and not `local`".into());
     }
     // `ssh` would read a leading `-` as an option.
