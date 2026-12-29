@@ -1627,9 +1627,16 @@ run("the ends of runs elsewhere come once, together, to the session that started
 	r.ctx.sessionManager.getBranch = () => [{ ...told()[3]!.message, type: "custom_message" }];
 	await r.emit("agent_settled", { aborted: false });
 	await until("the stop is marked as told", () => marks().length === 2);
-	await r.tool("oms_handoff", { goal: "GOAL", next: "NEXT" });
+	r.ctx.isIdle = () => false;
 	finish(r, { [four]: "107" });
 	await r.emit("agent_settled", { aborted: false });
+	await new Promise((next) => setTimeout(next, 1100));
+	await r.tool("oms_handoff", { goal: "GOAL", next: "NEXT" });
+	// It has arrived by now, but a message here would end up in the session that is left.
+	r.ctx.isIdle = () => true;
+	await r.emit("agent_settled", { aborted: false });
+	await new Promise((next) => setTimeout(next, 600));
+	assert.equal(told().length, 4);
 	let brief = "";
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-3");
@@ -1756,6 +1763,28 @@ test("a failed delivery receipt is told in its own session, never in the one tha
 		here = false; // The second reply comes after /new.
 	}
 	assert.deepEqual(notes, ["Could not confirm delivery of s1. The schedule remains in the Agent Hub."]);
+});
+
+run("a core that a worker keeps alive tells an end again that no session kept", async (r) => {
+	onCluster(r);
+	r.ctx.mode = "rpc";
+	const told = () => r.messages.filter((m) => m.message.customType === "oms-schedule");
+	await r.tool("oms_agents", { action: "ask", task: "FAKE=gate x", background: true });
+	const one = submit(r, "session-1");
+	finish(r, { [one]: "101" });
+	// The core does not tell it a second time after a /reload, so what still waits here is shown before that.
+	r.ctx.isIdle = () => false;
+	await r.emit("agent_settled", { aborted: false });
+	await new Promise((next) => setTimeout(next, 1100));
+	assert.equal(told().length, 0);
+	r.ctx.isIdle = () => true;
+	await r.replace("reload", "session-1");
+	assert.deepEqual(told().map(({ options }) => options), [{ triggerTurn: false }]);
+	// Nothing on the branch says so, as after a crash.
+	await r.replace("new", "session-2");
+	await r.replace("resume", "session-1");
+	await until("it is told again", () => told().length === 2);
+	writeFileSync(join(r.home, "open"), "");
 });
 
 run("a handoff takes along the ends of more runs than the core answers at once", async (r) => {
