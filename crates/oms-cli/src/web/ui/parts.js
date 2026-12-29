@@ -114,6 +114,8 @@ export const jobTable = (jobs) => h("div.rows", null, jobs.map((j) => h("a.row.j
 export const sessionRow = (s, where) => h("a.row.session", { class: where ? "" : "alone", href: to.session(s.id), "data-key": s.id },
   state(s.state), h("span.name", null, h("b", null, s.name || "no name")), where && h("span.where", null, where),
   h("span.who", null, known(s.model)), h("span.root", { title: s.directory }, h("bdi", null, s.terminal ? `terminal ${s.terminal}` : s.directory)));
+/// Whether Pi can be started in the directory of a project.
+export const opens = (p) => p?.presence === "here" && !p.replaced;
 /// A session of OMS in tmux that does not answer to the web.
 export const unreached = (o) => h("p.note.quiet", { "data-key": o.terminal }, h("b", null, o.terminal), " is not reachable from here: type /reload in it, or open it with ", h("code", null, `oms --session ${o.terminal}`), ".");
 

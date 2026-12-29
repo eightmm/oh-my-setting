@@ -1,9 +1,10 @@
 // One run: what is known of it, and its report, activity, output and changes.
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
-import { get, use } from "./api.js";
+import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
-import { command, decision, empty, facts, live, mobile, note, outcome, part, project, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
-import { Actions, undecided } from "./act.js";
+import { command, decision, empty, facts, live, note, opens, outcome, part, project, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
+import { Actions, Opening, button, undecided } from "./act.js";
+import { Box, write } from "./box.js";
 import { markdown } from "./md.js";
 import { Output } from "./lines.js";
 import { diff } from "./diff.js";
@@ -40,6 +41,9 @@ function used(run) {
     h("div.quiet", null, `cache read ${cached ? short(u.cached_tokens) : "unknown"}, written ${short(u.cache_write_tokens)}`),
     typeof u.credits === "number" && h("div.quiet", null, `${count(u.credits)} credits`)];
 }
+
+/// The conversations that are open now. One of a run may be over, or have been a command line.
+const open = () => use("/sessions").data?.sessions;
 
 function about(run, project, name) {
   const agent = !command(run);
@@ -82,7 +86,7 @@ function about(run, project, name) {
     ["Copy kept in", run.kept && h("code", null, run.kept)],
     ["Told meanwhile", run.instructions?.length ? h("ul.plain", null, run.instructions.map((i) =>
       h("li", null, `${i.text} (${words(i.delivery)})`))) : null],
-    ["Session", run.session && h("code", null, run.session)],
+    ["Session", run.session && (open()?.some((s) => s.id === run.session) ? h("a", { href: to.session(run.session) }, h("code", null, run.session)) : h("code", null, run.session))],
     ["Run", h("code", null, run.id)],
   ]);
 }
@@ -166,11 +170,18 @@ class Activity {
   }
 }
 
+/// Providers whose workers take nothing while they run. Of an account with another name the core says it.
+const DEAF = ["codex", "agy", "kiro"];
+/// How a run ended that can be asked for once more.
+const FAILED = ["failed", "timed_out", "interrupted"];
+
 export function runView(id, asked, draw) {
   const path = `/runs/${encodeURIComponent(id)}`;
   const activity = new Activity(id, draw);
   const actions = new Actions(id, draw);
   const files = new Files(id, draw);
+  const opening = new Opening(id, draw);
+  const worker = new Box(`run ${id}`, `${path}/tell`, draw, { look: told });
   let output = null;
   let patch = null; // the patch in the page, what it was made from, and the files chosen in it
   let gone = false;
@@ -180,6 +191,47 @@ export function runView(id, asked, draw) {
   let watched = false;
 
   const tab = () => asked || (body.run.action === "remote" ? "files" : command(body.run) ? "output" : live(body.run) ? "activity" : "report");
+
+  /// Words about this run go to the conversation that started it, or else to one of its project.
+  const listener = () => open()?.find((s) => s.id === body.run.session)
+    ?? open()?.find((s) => s.project_id && s.project_id === body.project_id && !s.twice);
+  const asks = () => reads() === false && Boolean(listener() || (open() && opens(project(body.project_id))));
+  /// Puts them into its box. The user sends them.
+  function ask(words) {
+    const go = (s) => { write(s.id, words); location.hash = to.session(s.id); };
+    const there = listener();
+    if (there) go(there);
+    else opening.ask(project(body.project_id), go, h("p", null, "These words then stand in its box, for you to send: ", h("code", null, words)));
+  }
+
+  /// What Pi can be asked about a run that ended.
+  function later(run) {
+    if (live(run) || !asks()) return null;
+    const all = [
+      ["ask", "delegate"].includes(run.action) && button("Follow up in Pi", () => ask(`Follow up on run ${id}: `), opening.busy),
+      FAILED.includes(run.status) && run.action !== "remote" && button("Ask Pi to try again", () => ask(`Run ${id} failed (${words(run.error?.kind ?? run.status)}). Look at why and try it again.`), opening.busy),
+    ].filter(Boolean);
+    return [all.length > 0 && h("div.tools", null, all), opening.told({}, "open")];
+  }
+
+  /// What a running worker was told is on its record, under the id of the message.
+  const heard = (run) => (run.instructions ?? []).map((i) => ({ id: i.key, state: i.delivery }));
+  async function told() {
+    const n = worker.begin();
+    const got = await get(path).catch(() => null);
+    worker.learn(n, got && heard(got.run));
+    refresh(path);
+    draw();
+  }
+  /// A message in the conversation waits for the worker where Pi does: this one does not.
+  function instruct(run) {
+    const can = reads() === false && run.status === "running" && !command(run) && !DEAF.includes(run.provider) && open()?.some((s) => s.id === run.session);
+    worker.learn(0, heard(run));
+    return h("div", { "data-key": "worker" },
+      worker.messages({ off: !can }),
+      can ? worker.render({ label: "Instruction for the worker", hint: "Tell the worker something", name: "Tell it" })
+        : worker.text() && reads() === false && note("quiet", "Not sent to the worker: ", h("span.words", null, worker.text())));
+  }
 
   function changes(run) {
     if (!run.patch) return empty(live(run) && run.mode === "write" ? "No changes yet: they are collected when the run ends."
@@ -191,9 +243,9 @@ export function runView(id, asked, draw) {
     return [
       waits && note("warn", waits, reads() && [" Decide in Pi with /oms, or log in with a code from ", h("code", null, "oms web link --control"), "."]),
       reads() === false && actions.patch(run, patch, body.project_id),
-      undecided(run) && !run.of && h("p.note.quiet", null, "To have it changed, tell Pi: ", h("code", null, `revise ${id}: \u2026`)),
-      undecided(run) && !run.of && mobile(project(body.project_id)),
-      part(got, () => h("div", { "data-slot": "patch", class: mine ? "choosing" : "" })),
+      undecided(run) && !run.of && h("p.note.quiet", null, asks() ? "To have a part of it changed, press \u201cRevise\u201d there. You say how in the box of Pi."
+        : ["To have it changed, tell Pi: ", h("code", null, `revise ${id}: \u2026`)]),
+      part(got, () => h("div", { "data-slot": "patch", class: mine ? `choosing ${asks() ? "revising" : ""}` : "" })),
     ];
   }
 
@@ -224,7 +276,8 @@ export function runView(id, asked, draw) {
               run.error.resets_at ? ` Resets ${age(run.error.resets_at)}.` : ""),
             run.status === "orphaned" && note("warn", "The process that owned this run is gone. The next OMS that starts settles it; its worker may still run."),
             live(run) && run.activity && h("p.note", null, h("b", null, "Now: "), run.activity),
-            reads() === false && actions.head(run, now)),
+            reads() === false && actions.head(run, now),
+            later(run), instruct(run)),
           h("aside", { class: unfolded ? "unfolded" : "" },
             h("button.unfold", { type: "button", "aria-expanded": String(unfolded), onclick: () => { unfolded = !unfolded; draw(); } }, "Facts",
               h("span.quiet", null, [!command(run) && run.model, took(run) && ` ${took(run)}`])),
@@ -240,6 +293,7 @@ export function runView(id, asked, draw) {
     /// What keeps its own nodes is put in after the draw.
     drawn(main) {
       files.drawn(main);
+      worker.drawn(main);
       const place = main.querySelector('[data-slot="output"]');
       if (place) {
         if (!output) {
@@ -262,7 +316,7 @@ export function runView(id, asked, draw) {
           // What is still not shown of it changes as the user reads on.
           const mine = { ...got };
           const more = (offset) => get(`${path}/patch?offset=${offset}`);
-          patch = { got: mine, chosen, el: diff(mine, more, draw, chosen), unpick: () => { patch = null; draw(); } };
+          patch = { got: mine, chosen, el: diff(mine, more, draw, chosen, revise), unpick: () => { patch = null; draw(); } };
           draw(); // what can be done with it is known now
         }
         if (patch.el.parentNode !== slot) slot.replaceChildren(patch.el);
@@ -274,8 +328,15 @@ export function runView(id, asked, draw) {
       else output?.poke(name === "output" ? e.end : undefined);
     },
     reset() { output?.again(); },
-    close() { output?.close(); actions.close(); },
+    close() { output?.close(); actions.close(); opening.close(); },
   };
+
+  /// The place of the file and the numbers of its lines, no name: a worker chose that, and it would
+  /// become a word of the user.
+  function revise(file, span) {
+    const { tree } = patch.got;
+    ask(`Revise file ${file} of the patch of run ${id}${tree ? `, tree ${tree}` : ""}, @@ ${span} @@: `);
+  }
 
   function tools(place) {
     const o = output;

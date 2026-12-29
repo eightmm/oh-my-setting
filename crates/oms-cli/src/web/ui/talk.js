@@ -381,7 +381,7 @@ export function talk(id, draw) {
       came.forEach(take);
       if (last) current();
       const failed = error && h("div.failed", null, gone() ? note("warn", "This conversation is not open in any Pi now.", elsewhere())
-        : silent() ? note("warn", "Pi does not answer now. It is asked again every few seconds.")
+        : silent() ? note("warn", "No answer now: ", error.message, ". It is asked again every few seconds.")
         : (error.kind !== "network" || !row) && note("bad", row ? "Could not refresh: " : "Could not load this: ", error.message, "."),
       !gone() && !silent() && (error.kind !== "network" || !row) && button("Try again", () => look()));
       const name = title(row?.name || "Conversation without a name");

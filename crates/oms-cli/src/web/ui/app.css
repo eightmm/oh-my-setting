@@ -201,6 +201,9 @@ aside .facts dt { line-height: 18px; }
 .files .jump { flex: 1; min-width: 0; }
 .pick { display: none; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--line); }
 .choosing .pick { display: flex; }
+.revise { display: none; min-height: 0; padding: 0 9px; font: 12px/18px system-ui, sans-serif; border-width: 0 0 0 1px; border-radius: 0; }
+.revising .hunk { grid-template-columns: 88px minmax(0, 1fr) auto; }
+.revising .revise { display: block; }
 [data-slot="patch"] { margin-top: 8px; }
 .added { color: var(--good); }
 .deleted { color: var(--bad); }
@@ -298,6 +301,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   button, select, input, textarea { min-height: 36px; }
   .talk { min-height: calc(100dvh - var(--bar) - var(--foot) - 36px); }
   .box { margin-bottom: -24px; }
+  .revise { min-height: 36px; }
   .call summary { padding: 8px 0; }
   .session { grid-template-columns: 170px minmax(110px, 1fr) minmax(110px, 1fr) minmax(110px, 1fr); }
   .session .root { display: none; }
@@ -363,6 +367,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .file { scroll-margin-top: 44px; }
   .line { grid-template-columns: minmax(0, 1fr); padding: 0 6px; }
   .no { display: none; }
+  .revising .hunk { grid-template-columns: minmax(0, 1fr) auto; padding-right: 0; align-items: center; }
   .jump { min-height: 36px; padding: 6px 2px; }
   section > details > summary { padding: 8px 0; }
   .lines { padding: 6px; }

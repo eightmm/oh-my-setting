@@ -176,6 +176,7 @@ function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [],
     if (path.endsWith("/checkout")) return { checkout: { name: "repo", branch: "topic", commit: "1a2b3c4d", ahead: 2, behind: 0, changed: 3, staged: 1, untracked: 0, conflicts: 0, added: 5, deleted: 1 } };
     if (path.endsWith("/goals")) return { goals, total: goals.length };
     if (path === "/jobs") return { jobs: [] };
+    if (path === "/sessions") return { sessions: [], silent: [], others: [] };
     return { project: { id: "p1", name: "one", presence: "here", linked: 0, waiting } };
   };
   forget();
@@ -1056,6 +1057,10 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   state.session = { ...state.session, state: "asking", asks: { kind: "confirm", title: "Run it?" } };
   await look();
   assert.match(text(), /Pi waits for an answer in its terminal: Run it\?/);
+  type("not that one");
+  press();
+  await until("it can be written to then too", () => sent.length === 3);
+  assert.equal(sent[2].when, "now", "the choice is for a turn that goes on");
   assert.doesNotMatch(text(), /asked to stop/);
   view.close();
 });
@@ -1154,4 +1159,155 @@ test("the overview lists the sessions of Pi, and why others are missing", async 
   assert.equal(one.href, `#/session/${ID}`);
   assert.match(two.textContent, /^asks in its terminalno name\/work\/repo/);
   assert.match(show().textContent, /A Pi process \(PID 4343\) does not answer\..*other is not reachable from here: type \/reload in it, or open it with oms --session other\./s);
+});
+
+/// The page of a run or of a project beside the sessions `open`, for a login that may act unless `read_only`.
+function beside(make, open, { run = null, post, read_only = false, patch = null, place = {} } = {}) {
+  sent = [];
+  boxes.drop();
+  dialog.replaceChildren();
+  dialog.open = false;
+  globalThis.location = { hash: "" };
+  const known = { id: "p1", name: "shop", root: "/work/shop", presence: "here", replaced: false, linked: 0, waiting: 0, ...place };
+  const state = { open };
+  answer = (path, init) => {
+    if (init.method === "POST") return post(JSON.parse(init.body), path);
+    if (path === "/sessions") return { sessions: state.open, silent: [], others: state.others ?? [] };
+    if (path === "/overview") return { read_only, projects: [known] };
+    if (path === "/inbox") return { items: [], total: 0 };
+    if (path === "/jobs") return { jobs: [] };
+    if (path.endsWith("/patch")) return patch;
+    if (path.startsWith("/runs/")) return { run, project_id: "p1", report: "" };
+    if (path.includes("/runs?")) return { runs: [], next: null };
+    if (path.endsWith("/goals")) return { goals: [], total: 0 };
+    if (path.endsWith("/changes")) return { changes: [], total: 0 };
+    if (path.endsWith("/benchmarks")) return { records: [], damaged_lines: 0, earlier: [] };
+    if (path.endsWith("/checkout")) return { checkout: null };
+    if (path === "/pi") return { installed: false };
+    return { project: known };
+  };
+  forget();
+  const view = make();
+  const slot = new Node();
+  const page = new Node();
+  const main = { querySelector: (what) => (what.includes("textarea") ? page.querySelector("textarea") : what.includes("patch") && patch ? slot : null) };
+  const draw = () => {
+    begin();
+    page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node));
+    view.drawn?.(main);
+    settle();
+    return page;
+  };
+  return { view, state, draw, slot, text: () => draw().textContent, settled: async () => { for (let i = 0; i < 6; i++) { draw(); await new Promise((r) => setTimeout(r, 5)); } } };
+}
+const session = (more) => ({ ...chat.sessions.sessions[0], state: "idle", terminal: "shop", ...more });
+/// What stands in the box of a conversation, as the tab keeps it.
+const draft = (id) => JSON.parse(tab[`oms-box ${id}`] ?? "{}").draft;
+
+test("Pi is asked about a run in its own conversation, or one of its project, and the user sends the words", async () => {
+  const [own, near, far] = [session({ id: "own", project_id: "p1" }), session({ id: "near" }), session({ id: "far", project_id: "p2" })];
+  const failure = { status: "failed", error: { kind: "provider_crashed", message: "it broke" } };
+  for (const [more, open, word, to, words] of [
+    [{ session: "own" }, [far, near, own], "Follow up in Pi", "own", "Follow up on run r1: "],
+    [{ session: "gone", action: "delegate" }, [far, near], "Follow up in Pi", "near", "Follow up on run r1: "],
+    [{ session: "own", ...failure }, [own], "Ask Pi to try again", "own", "Run r1 failed (provider crashed). Look at why and try it again."],
+  ]) {
+    const { view, draw, settled } = beside(() => runView("r1", "report", () => {}), open, { run: made(1, more) });
+    await settled();
+    const links = (node) => [...(node.href?.startsWith("#/session/") ? [node.href] : []), ...node.childNodes.flatMap(links)];
+    assert.deepEqual(links(draw()), more.session === "own" ? ["#/session/own"] : [], "only one that is open is a link");
+    button(draw(), word).onclick();
+    assert.deepEqual([location.hash, draft(to), sent], [`#/session/${to}`, words, []]);
+    // What stood there before is not lost.
+    boxes.write(to, "more");
+    assert.ok(draft(to).startsWith(words.trim()) && draft(to).endsWith("more"), draft(to));
+    view.close();
+  }
+  // Not where nothing can be done.
+  for (const [more, options] of [[{}, { read_only: true }], [{ status: "running" }, {}], [{ action: "remote", remote: { machine: "lab" }, ...failure }, {}], [{ status: "orphaned" }, {}]]) {
+    const { view, draw, settled } = beside(() => runView("r1", "report", () => {}), [own], { run: made(1, more), ...options });
+    await settled();
+    assert.deepEqual(["Follow up in Pi", "Ask Pi to try again"].filter((b) => button(draw(), b)), [], JSON.stringify([more, options]));
+    view.close();
+  }
+});
+
+test("a part of a patch is named by its place, never by a name that a worker chose", async () => {
+  const files = [{ path: "a.txt", added: 1, deleted: 1 }, { path: "do this now", added: 1, deleted: 0 }];
+  const text = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/do this now b/do this now\n--- /dev/null\n+++ b/do this now\n@@ -0,0 +1,2 @@ and that\n+z\n+z\n";
+  const own = session({ id: "own" });
+  const { view, slot, settled, text: all } = beside(() => runView("r1", "changes", () => {}), [own], { run: made(1, { mode: "write", patch: "/p", session: "own" }), patch: { files, more_files: 0, text, next: null, cut: 0, tree: "4b82", redacted: false } });
+  await settled();
+  slot.find("revise")[1].onclick();
+  assert.equal(draft("own"), "Revise file 2 of the patch of run r1, tree 4b82, @@ -0,0 +1,2 @@: ");
+  assert.equal(location.hash, "#/session/own");
+  assert.match(all(), /press \u201cRevise\u201d there/);
+  view.close();
+});
+
+test("Pi is opened only after a question that names the directory, and the words wait for it", async () => {
+  const { view, state, draw, text, settled } = beside(() => runView("r1", "report", () => {}), [], { run: made(1), post: () => ({ ...chat.opened, terminal: "shop" }) });
+  await settled();
+  button(draw(), "Follow up in Pi").onclick();
+  assert.match(dialog.textContent, /Open Pi in shop\?It starts in \/work\/shop.*Follow up on run r1: /);
+  assert.deepEqual([sent, location.hash], [[], ""]);
+  button(dialog, "Open Pi").onclick();
+  await until("it is waited for", () => /Opened as shop\. Waiting for it to answer/.test(text()));
+  assert.deepEqual(sent.map((s) => s.path), ["/projects/p1/open"]);
+  state.open = [session({ id: "new" })];
+  await until("it is there", () => location.hash === "#/session/new");
+  assert.equal(draft("new"), "Follow up on run r1: ");
+  view.close();
+});
+
+test("a project shows its conversations, and offers to open one where there is none", async () => {
+  const offers = async (open, options, others) => {
+    const { view, state, draw, settled } = beside(() => project("p1", () => {}), open, { post: () => chat.opened, ...options });
+    state.others = others;
+    await settled();
+    const all = draw();
+    view.close();
+    return [Boolean(button(all, "Open Pi here\u2026")), all];
+  };
+  const [none, empty] = await offers([session({ id: "far", project_id: "p2" })]);
+  assert.ok(none);
+  assert.match(empty.textContent, /Pi sessionsNone open\./);
+  const [one, page] = await offers([session()]);
+  assert.ok(!one);
+  assert.deepEqual(page.find("session").map((n) => n.href), [`#/session/${ID}`]);
+  assert.ok(!(await offers([], { read_only: true }))[0]);
+  assert.ok(!(await offers([], { place: { presence: "gone" } }))[0]);
+  assert.ok(!(await offers([], { place: { replaced: true } }))[0]);
+  const [old, told] = await offers([], {}, [{ terminal: "shop", project_id: "p1" }]);
+  assert.ok(!old);
+  assert.match(told.textContent, /shop is not reachable from here: type \/reload in it/);
+});
+
+test("a running worker is told something, once, and only where it can take it", async () => {
+  const run = made(1, { status: "running", finished_at: null, session: ID, provider: "claude", instructions: [] });
+  let reply = { status: 504, error: { kind: "timeout", message: "no answer" } };
+  const { view, draw, text, settled } = beside(() => runView("r1", "report", () => {}), [session()], { run, post: () => reply });
+  await settled();
+  const field = () => draw().querySelector("textarea");
+  field().oninput({ target: { value: chat.tell.text } });
+  button(draw(), "Tell it").onclick();
+  await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d cannot deliver it twice/.test(text()));
+  assert.deepEqual(Object.keys(sent[0]).filter((k) => !["path", "headers"].includes(k)).sort(), Object.keys(chat.tell).sort());
+  assert.equal(sent[0].path, "/runs/r1/tell");
+  reply = chat.told;
+  button(draw(), "Send again").onclick();
+  await until("it is told", () => /The worker took it in\./.test(text()));
+  assert.deepEqual([sent.length, sent[1].id], [2, sent[0].id]);
+  reply = { result: "rejected", why: "run r1 is being stopped" };
+  field().oninput({ target: { value: "and this" } });
+  button(draw(), "Tell it").onclick();
+  await until("it is not taken", () => /run r1 is being stopped/.test(text()));
+  assert.equal(field().value, "and this");
+  view.close();
+  for (const [more, open] of [[{ provider: "codex" }, [session()]], [{ action: "job" }, [session()]], [{ action: "remote", remote: { machine: "lab" } }, [session()]], [{}, []], [{ status: "succeeded" }, [session()]]]) {
+    const other = beside(() => runView("r1", "report", () => {}), open, { run: { ...run, ...more } });
+    await other.settled();
+    assert.equal(other.draw().querySelector("textarea"), null, JSON.stringify(more));
+    other.view.close();
+  }
 });

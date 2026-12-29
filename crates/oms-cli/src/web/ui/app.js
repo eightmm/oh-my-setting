@@ -204,8 +204,8 @@ function draw(at) {
   // The address says what is there: a view may not draw over another one.
   morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" ") }, frame()));
   view.drawn?.(document.getElementById("main"));
-  if (focus !== document.activeElement)
-    // What had it may be gone, such as the button of what was done.
+  if (focus !== document.activeElement && document.activeElement === document.body)
+    // What had it may be gone, such as the button of what was done. A view may also have given it to a field.
     (focus?.isConnected ? focus : document.querySelector("#main h1"))?.focus({ preventScroll: true });
   const waits = use("/overview").data?.inbox_total;
   if (notices.on()) use("/inbox"); // for as long as it is asked for, events refresh it

@@ -1,7 +1,7 @@
 // What a login that may act can do, mostly to a run. Each action is asked for in a dialog, sent once,
 // and what came of it is said beside the buttons: whether it was done, the run itself shows.
 import { count, h, known, some } from "./dom.js";
-import { act, refresh } from "./api.js";
+import { act, get, refresh } from "./api.js";
 import { command, live, note, to } from "./parts.js";
 
 /// The server takes no more names at once.
@@ -173,6 +173,43 @@ export class Actions {
   close() {
     this.closed = true;
     box().close();
+  }
+}
+
+/// How often a Pi that was opened is looked for, a second apart.
+const LOOKS = 15;
+
+/// Opens Pi in a project where none is open. It answers a moment later, or asks something first.
+export class Opening extends Actions {
+  /// `then` gets the conversation; `more` says in the question what it is for.
+  ask(project, then, ...more) {
+    ask(`Open Pi in ${known(project.name)}?`, [
+      h("p", null, "It starts in ", h("code", null, project.root), ", in a terminal session that goes on without this page. By itself it asks no model anything."), ...more,
+    ], "Open Pi", () => this.go(project, then));
+  }
+
+  async go(project, then) {
+    this.path = `/projects/${encodeURIComponent(project.id)}`;
+    const how = (done) => (done.result === "already" ? "It was open already" : "Opened");
+    const done = await this.send("open", "Opening Pi", "Opening Pi\u2026", "open", {}, () => null);
+    if (!done?.terminal) return;
+    const [at, name] = ["open", done.terminal];
+    this.busy = { at, text: `${how(done)} as ${name}. Waiting for it to answer\u2026` };
+    this.draw();
+    let found = null;
+    for (let i = 0; i < LOOKS && !this.closed; i++) {
+      if (i) await new Promise((r) => setTimeout(r, 1000));
+      const all = await get("/sessions").catch(() => null);
+      found = all?.sessions.find((s) => s.terminal === name);
+      if (found) break;
+    }
+    this.busy = null;
+    // Whoever has gone to another page stays there.
+    if (this.closed) return;
+    refresh("/sessions");
+    if (found) then(found);
+    else this.said = { at, tone: "warn", text: [`${how(done)} as ${name}. It does not answer yet: Pi may be asking something. Look with `, h("code", null, `oms --session ${name}`), "."] };
+    this.draw();
   }
 }
 

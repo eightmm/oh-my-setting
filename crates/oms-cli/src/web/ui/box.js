@@ -279,6 +279,7 @@ export class Box {
       ready = null;
       el.focus();
       el.setSelectionRange(el.value.length, el.value.length);
+      el.scrollTop = el.scrollHeight;
     }
     this.aloud();
   }
