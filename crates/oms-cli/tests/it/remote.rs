@@ -4366,6 +4366,9 @@ fn nobody_asks_for_a_run_under_other_settings_until_they_are_restored() {
     assert!(followed(&rig, &live).is_some());
     assert!(rig.cli(&["attach", &live, "--forget"]).status.success());
     assert_eq!((tick(&rig), followed(&rig, &live)), (0, None));
+    // It goes on there all the same, until its own end.
+    rig.put("far/go", "");
+    eventually("nothing is left", || rig.quiet());
 }
 
 #[test]
@@ -5107,6 +5110,10 @@ fn a_command_says_when_no_timer_follows_what_it_leaves_and_waits_for_no_systemd(
     rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
     assert_eq!(on.wait().unwrap().code(), Some(130));
     assert!(began.elapsed().as_secs() < 3, "{:?}", began.elapsed());
+    // The command there goes on until the user stops it.
+    let id = rig.json(&["machines"])["running"][0]["id"].clone();
+    let stop = rig.cli(&["attach", id.as_str().unwrap(), "--stop"]);
+    assert_eq!(stop.status.code(), Some(143), "{stop:?}");
 }
 
 #[test]
