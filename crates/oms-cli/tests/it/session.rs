@@ -8,13 +8,13 @@ use std::{
 };
 
 /// Terminals of one user, stand-ins for the programs, and a tmux server of this test only.
-struct Desk {
-    tmux: Tmux,
-    rig: Rig,
+pub struct Desk {
+    pub tmux: Tmux,
+    pub rig: Rig,
 }
 
 impl Desk {
-    fn new() -> Option<Self> {
+    pub fn new() -> Option<Self> {
         // Without tmux everything opens directly, which tests/install.sh covers.
         let tmux = Command::new("tmux").arg("-V").output();
         if !tmux.is_ok_and(|o| o.status.success()) {
@@ -91,7 +91,7 @@ impl Desk {
         let format = "#{session_name} #{session_attached}";
         self.tmux.run(&["list-sessions", "-F", format])
     }
-    fn opened(&self) -> String {
+    pub fn opened(&self) -> String {
         self.rig.read("opened")
     }
 }
@@ -480,13 +480,13 @@ fn inside_our_own_tmux_it_goes_to_the_other_session() {
 }
 
 /// A tmux server of this test only, gone with it.
-struct Tmux {
+pub struct Tmux {
     tmp: String,
     server: &'static str,
 }
 
 impl Tmux {
-    fn run(&self, args: &[&str]) -> String {
+    pub fn run(&self, args: &[&str]) -> String {
         let out = Command::new("tmux")
             .args(["-u", "-L", self.server])
             .args(args)
