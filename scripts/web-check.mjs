@@ -537,6 +537,9 @@ esac
     const good = { ...none, state: "ready", run: "r1", asked_at: now - 400, at: now - 380, model: "claude/sonnet", items };
     let today = none;
     const asked = [];
+    // What the server itself says, before this script answers for it.
+    const first = await t.api("/today");
+    ok("the server has asked nobody, in the shape that is used here", first.state === "none" && Object.keys(none).every((k) => k in first), JSON.stringify(first));
     await page.route("**/api/v1/today", (r) => {
       if (r.request().method() !== "POST") return r.fulfill({ json: today });
       asked.push([r.request().headers()["x-oms-act"], r.request().postData()]);
@@ -547,6 +550,27 @@ esac
     await page.route("**/api/v1/jobs", (r) => r.fulfill({ json: { jobs } }));
     await page.route("**/api/v1/machines", (r) => r.fulfill({ json: { local: null, machines: [lab("a-cluster", { off: ["n4 is down (gpu, 2 GPUs)"] }), lab("far-away", { state: "unreachable" }), lab("spare", { off: ["partition old is closed"] })] } }));
     const sizes = [...SIZES, [320, 700]];
+    /// Every line begins at its row and ends at its place, at each size.
+    const joined = async (what) => {
+      for (const [width, height] of sizes) {
+        await page.setViewportSize({ width, height });
+        const off = await page.evaluate(() => {
+          const at = (e) => e.getBoundingClientRect();
+          const [rows, wires] = [[...document.querySelectorAll(".flow .work")], [...document.querySelectorAll(".wires a")]];
+          const places = [...document.querySelectorAll(".place")].map(at);
+          return !rows.length || rows.length !== wires.length ? ["a line is missing"] : wires.flatMap((a, i) => {
+            const wire = a.querySelector(".wire");
+            const m = wire.getScreenCTM();
+            const [from, to] = [0, wire.getTotalLength()].map((n) => { const p = wire.getPointAtLength(n); return [p.x * m.a + m.e, p.y * m.d + m.f]; });
+            const row = at(rows[i]);
+            return a.dataset.key === rows[i].dataset.key && Math.abs(from[0] - row.right) < 2 && Math.abs(from[1] - (row.top + row.bottom) / 2) < 2
+              && places.some((p) => Math.abs(to[0] - p.left) < 2 && to[1] > p.top && to[1] < p.bottom) ? [] : [`${a.dataset.key}: ${from} to ${to}`];
+          });
+        });
+        ok(`${what} at ${width}: each line joins its row and its place`, !off.length, off);
+      }
+      await page.setViewportSize({ width: 1440, height: 1600 });
+    };
     const card = () => t.text(".today");
     // The page is read anew, as after an event.
     const shows = async (state, words) => { today = state; await page.reload(); await t.until(`today says ${words}`, async () => words.test(await card())); };
@@ -566,25 +590,7 @@ esac
     ok("with the list from before", (await page.locator(".today .row").count()) === 3 && /From \dm ago/.test(await card()), await card());
     await t.look("main-failed", null, sizes);
 
-    // The picture: every line begins at its row and ends at its place, at each size.
-    for (const [width, height] of sizes) {
-      await page.setViewportSize({ width, height });
-      const off = await page.evaluate(() => {
-        const at = (e) => e.getBoundingClientRect();
-        const [rows, wires] = [[...document.querySelectorAll(".flow .work")], [...document.querySelectorAll(".wires a")]];
-        const places = [...document.querySelectorAll(".place")].map(at);
-        return rows.length !== wires.length ? ["a line is missing"] : wires.flatMap((a, i) => {
-          const wire = a.querySelector(".wire");
-          const m = wire.getScreenCTM();
-          const [from, to] = [0, wire.getTotalLength()].map((n) => { const p = wire.getPointAtLength(n); return [p.x * m.a + m.e, p.y * m.d + m.f]; });
-          const row = at(rows[i]);
-          return a.dataset.key === rows[i].dataset.key && Math.abs(from[0] - row.right) < 2 && Math.abs(from[1] - (row.top + row.bottom) / 2) < 2
-            && places.some((p) => Math.abs(to[0] - p.left) < 2 && to[1] > p.top && to[1] < p.bottom) ? [] : [`${a.dataset.key}: ${from} to ${to}`];
-        });
-      });
-      ok(`at ${width} each line joins its row and its place`, !off.length, off);
-    }
-    await page.setViewportSize({ width: 1440, height: 1600 });
+    await joined("the picture");
     const words = await t.text(".flow");
     ok("what stopped is said in words", /train\s+failed/.test(words) && /owner gone/.test(words) && /far-away\s+unreachable/.test(words) && /spare\s+partly down/.test(words), words);
     ok("two commands and two waiting jobs are one row each, and the rest of a project is a number", /2 commands/.test(words) && /2 jobs\s+queued/.test(words) && /and 2 more/.test(words), words);
@@ -622,10 +628,20 @@ esac
     await t.until("also after a reload", async () => (await page.locator(".offer").count()) === 1);
     ok("nothing was sent by itself", pis.every((p) => !p.got.length) && !pi.got.length && asked.length === 1);
 
+    // Few rows, and higher places than those: a long name with a state below it.
+    live = [run("asks", id(one), { provider: null })];
+    jobs = ["a-cluster", "far-away", LONG].map((machine, i) => job(`one${i}`, "running", { machine, project_id: id(one) }));
+    await page.unroute("**/api/v1/machines");
+    await page.route("**/api/v1/machines", (r) => r.fulfill({ json: { local: null, machines: [lab(LONG, { state: "login_required" }), lab(`b-${LONG}`, { off: ["n1 is down"] }), lab(`c-${LONG}`, { off: ["n1 is down"] }), lab(`d-${LONG}`, { off: ["n1 is down"] })] } }));
+    await t.go("#/");
+    await t.until("long names", async () => (await page.locator(".place").count()) === 8);
+    await joined("long names");
+    await t.look("main-long", null, sizes);
+
     // Nothing at work is one line. Who only reads is offered no question.
     [live, jobs] = [[], []];
     pis.length = 0;
-    await t.go("#/");
+    await page.reload();
     await t.says("Nothing runs now.");
     ok("and no picture", !(await page.locator(".flow").count()));
     await t.look("main-quiet", null, sizes);

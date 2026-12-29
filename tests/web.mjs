@@ -1570,6 +1570,7 @@ test("what runs where is grouped by project and place, what stopped first, and n
   assert.equal(far.places.length, 8);
   const few = gather({ projects: [{ id: "p1", name: "a" }, { id: "p2", name: "b" }, { id: "p3", name: "c" }], live: many.slice(0, 9).map((m, i) => run(m, `p${1 + (i % 3)}`, { provider: m })), at });
   assert.deepEqual([few.places.at(-1).name, few.rows.filter((r) => r.place === "rest").length], ["2 more", 2]);
+  assert.equal(gather({ projects, live: [run("r1", "p1", { action: "ask", provider: null })], at }).places[0].name, "unknown", "what nobody knows is no name");
   const both = gather({ projects, live: ["p1", "p1", "p2", "p2"].map((p, i) => run(`c${i}`, p, { action: "job", provider: null })), at });
   assert.equal(new Set(both.rows.map((r) => r.id)).size, 2, "two rows are never taken for one");
   assert.deepEqual(gather({ machines: [{ name: "far", off: ["n2 is down"] }] }).places, [], "nothing at work is no picture");

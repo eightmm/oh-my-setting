@@ -1,6 +1,6 @@
 // "What runs where" on the main page: each project with what it does, joined by a line to the
 // place where that runs. All of it is from records that the page reads anyway.
-import { age, h, some, when } from "./dom.js";
+import { age, h, known, some, when } from "./dom.js";
 import { CLOSED, first, jobName, line, mark, model, state, tile, to, tone } from "./parts.js";
 
 /// Projects on the one side and places on the other, and the rows of one project.
@@ -22,7 +22,7 @@ function works({ live, sessions, jobs, seen, at }) {
     // What runs on another machine is told by the jobs.
     if (w.action === "remote") continue;
     const agent = w.action !== "job";
-    all.push({ kind: agent ? "agent" : "command", id: w.id, project: w.project_id, place: agent ? `login ${w.provider}` : "commands", state: w.status, at: w.at,
+    all.push({ kind: agent ? "agent" : "command", id: w.id, project: w.project_id, place: agent ? `login ${known(w.provider)}` : "commands", state: w.status, at: w.at,
       text: agent ? first(w.task) || "no task text" : "1 command", more: agent && first(w.activity), href: to.run(w.id) });
   }
   // One that failed counts until the project sends the next one there, or somebody has seen it.
@@ -125,7 +125,8 @@ function svg(tag, attrs, ...children) {
   return node;
 }
 
-const WORDS = { asking: () => mark("diamond", "asks you"), lost: () => mark("query", "result unknown", "warn") };
+const WORDS = { asking: () => mark("diamond", "asks you"), lost: () => mark("query", "result unknown", "warn"), login_required: () => mark("bang", "needs login") };
+const said = (name) => (WORDS[name] ?? (() => state(name)))();
 
 export class Flow {
   constructor(draw) {
@@ -144,13 +145,13 @@ export class Flow {
     const on = (r) => (lit !== null && [r.id, r.place, own(r)].includes(lit) ? "on" : "");
     const named = (key) => all.places.find((p) => p.key === key);
     const row = (r) => line("a.row.work", { class: `${r.tone} ${on(r)}`, href: r.href, "data-key": r.id, "data-lit": r.id }, {
-      text: r.text, meta: [(WORDS[r.state] ?? (() => state(r.state)))(), r.at && h("span.age", null, r.tone === "bad" || r.state === "lost" ? when(r.at) : age(r.at).replace(" ago", "")), r.more && h("span.last", null, r.more),
+      text: r.text, meta: [said(r.state), r.at && h("span.age", null, r.tone === "bad" || r.state === "lost" ? when(r.at) : age(r.at).replace(" ago", "")), r.more && h("span.last", null, r.more),
         h("span.unseen", null, ` on ${named(r.place).name}${named(r.place).here ? ", this computer" : ""}`)] });
     const spot = (p, i) => h("div", { "data-key": p.key }, h("div", null,
       i === all.places.findIndex((o) => o.here === p.here) && h("span.whose", null, p.here ? "This computer" : "Other machines"),
-      h("a.place", { class: `${p.down || p.partly ? "ill" : ""} ${lit === p.key || all.rows.some((r) => r.place === p.key && on(r)) ? "on" : ""}`, href: p.href, "data-lit": p.key },
+      h("a.place", { title: p.name, class: `${p.down || p.partly ? "ill" : ""} ${lit === p.key || all.rows.some((r) => r.place === p.key && on(r)) ? "on" : ""}`, href: p.href, "data-lit": p.key },
         h("b", null, p.name), p.n > 1 && h("span.num.quiet", { "aria-label": `${p.n} at work` }, p.n),
-        p.down ? state(p.down) : p.partly && mark("bang", "partly down"))));
+        p.down ? said(p.down) : p.partly && mark("bang", "partly down"))));
     return [h("div.flow", { class: lit === null ? "" : "lit" },
       h("div.from", null, all.projects.map((p) => h("article", { "data-key": p.key },
         h("a.top", { href: p.href, "data-lit": p.key }, tile(p.key, p.name), h("b", null, p.name)), p.rows.map(row),
