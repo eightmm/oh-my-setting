@@ -1024,7 +1024,7 @@ operating cost. OMS may pick it unnamed through Pi when all of these hold:
   HUD, and OMS never starts or stops the server. The address OMS keeps and shows has
   no user name, password, query or fragment.
 - a run on it has succeeded before (`last_verified_at`) with the same endpoint,
-  model ID, Pi version, context window and effort settings. Name it once to
+  model ID, context window and effort settings; an update of Pi keeps it. Name it once to
   start or after a change. For loopback only, a `fast` read-only `ask` that
   itself sets `prefer-local` or `local-only` (`[routing] preference` alone does
   not count) can instead try a new model (task ≤4,096

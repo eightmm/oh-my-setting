@@ -92,8 +92,8 @@ impl Observations {
     }
 
     /// What runs showed of the model that this catalog entry stands for now.
-    fn of(&self, login: &str, model: &ModelInfo, version: Option<&str>) -> Option<Observed> {
-        let key = (login.into(), model.id.clone(), model.local_config(version));
+    fn of(&self, login: &str, model: &ModelInfo) -> Option<Observed> {
+        let key = (login.into(), model.id.clone(), model.local_config());
         let seen = self.models.get(&key)?.iter();
         let moved = |s: &Option<String>| s.as_ref().is_some_and(|s| catalog::moved_from(model, s));
         seen.filter(|(served, _)| !moved(served))
@@ -210,7 +210,7 @@ impl Manager {
             seen
         });
         for model in &mut status.models {
-            let found = seen.of(&status.id, model, status.version.as_deref());
+            let found = seen.of(&status.id, model);
             model.observed = found.unwrap_or_default();
             model.last_verified_at = found.map(|f| f.ran);
             model.health = crate::provider::pi::kept_health(&self.store, model);
@@ -580,7 +580,7 @@ impl Manager {
             .as_ref()
             .ok()
             .filter(|_| self.cfg.routing.history)
-            .and_then(|p| p.shadow_order(&statuses, &evidence, req.mode() == Mode::Write));
+            .and_then(|p| p.shadow_order(&evidence, req.mode() == Mode::Write));
         // Page only the explanation rows. All candidates still participate in
         // the same plan, even those past the existing discovery bound.
         let from = offset.unwrap_or(0).min(MAX);
@@ -638,7 +638,7 @@ impl Manager {
                 }
                 match choice {
                     Ok(c) => {
-                        let sample = evidence.get(&c.route_key(&statuses));
+                        let sample = evidence.get(&c.route_key());
                         row["evidence_28d"] = json!(sample);
                         if let (Some(order), Some(index)) = (&shadow, selected)
                             && let Some(pos) = order.iter().position(|&i| i == index)
@@ -694,7 +694,7 @@ impl Manager {
         let (mut plan, statuses, recent) = self.route_over(&req, size, true).await?;
         let costs = crate::blocking(move || Ok(crate::usage::costs(&recent))).await?;
         for choice in plan.choices.iter_mut().chain(plan.local_option.iter_mut()) {
-            let sample = costs.get(&choice.route_key(&statuses));
+            let sample = costs.get(&choice.route_key());
             choice
                 .reasons
                 .push(sample.cloned().unwrap_or_else(|| "28d: no samples".into()));

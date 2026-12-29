@@ -90,7 +90,7 @@ pub struct Snapshot {
     /// The runs that are at work, the newest first.
     pub live: Vec<Value>,
     /// When it was ready: one that took long is as good as another then.
-    done: Instant,
+    pub done: Instant,
     /// Of what is known to have changed before it began.
     generation: u64,
 }

@@ -310,7 +310,7 @@ fn what_a_run_waited_is_not_the_time_that_it_ran() {
         remote["began_at"].as_u64() >= Some(over.as_secs()),
         "{remote}"
     );
-    let all = rig.json(&["jobs", "--cpus", "1", "--local"]);
+    let all = rig.json(&["jobs", "--cpus", "1"]);
     let all = all["machines"].as_array().unwrap();
     let timing = &all.iter().find(|m| m["name"] == "lab").unwrap()["timing"];
     assert_eq!(
@@ -477,7 +477,7 @@ fn placement_and_reservations_go_by_the_same_memory() {
         assert!(!place.exists(), "a look reserves nothing");
     }
     let fits = |gb: &str| {
-        let all = rig.json(&["jobs", "--gpus", "1", "--vram-gb", gb, "--local"]);
+        let all = rig.json(&["jobs", "--gpus", "1", "--vram-gb", gb]);
         let all = all["machines"].as_array().unwrap().clone();
         let of = |name: &str| all.iter().find(|m| m["name"] == name).unwrap().clone();
         ["lab", "(local)"].map(of)

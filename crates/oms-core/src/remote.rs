@@ -724,7 +724,11 @@ pub async fn start(
             .ok_or_else(|| {
                 Failure::invalid(format!("request ID already used for different work ({id})"))
             })?;
-        let link = Link::new(store, asked.machine, machine);
+        // A repeated request is no new wish: it lets go of the job at most once, as a session does.
+        let link = Link {
+            by: By::Session,
+            ..Link::new(store, asked.machine, machine)
+        };
         link.held(&prior)?;
         on(Event::About(&prior));
         on(Event::Note(format!(

@@ -291,9 +291,7 @@ impl Manager {
                     }
                     _ => None,
                 };
-                let local_config = choice
-                    .model
-                    .local_config(status.and_then(|s| s.version.as_deref()));
+                let local_config = choice.model.local_config();
                 if at > 0 || waited || old || down.is_some() || strict {
                     let admitted = match down {
                         Some(e) => Err(e),
@@ -357,9 +355,9 @@ impl Manager {
                         self.store.clone(),
                         budget,
                         snapshot(),
-                        estimates.as_ref().and_then(|by_route| {
-                            by_route.get(&choice.route_key(&statuses)).copied()
-                        }),
+                        estimates
+                            .as_ref()
+                            .and_then(|by_route| by_route.get(&choice.route_key()).copied()),
                     )
                     .await
                 {

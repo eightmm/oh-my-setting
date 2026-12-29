@@ -966,6 +966,9 @@ pub async fn tell(server: &Server, run: &str, what: &Instruction) -> Done {
     .await
 }
 
+/// How long a snapshot serves to name the projects of the conversations.
+const AGAIN: Duration = Duration::from_secs(20);
+
 /// The project of each directory. May ask its disk, so not on the loop.
 fn owners<'a>(
     known: Option<&Registry>,
@@ -998,7 +1001,13 @@ pub async fn list(server: &Arc<Server>) -> Result<Value, Refusal> {
     let asks = asks.filter_map(|(said, io)| Some((said, io?)));
     let last = server.talk.last(asks.collect()).await;
     let terminals = server.talk.terminals().await;
-    let now = server.board.get().await.ok();
+    // Every page asks this every few seconds, and a new snapshot reads all records. Only a
+    // project that is new since then is missing in the last one.
+    let known = server.board.last();
+    let now = match known.filter(|n| n.done.elapsed() < AGAIN) {
+        Some(known) => Some(known),
+        None => server.board.get().await.ok(),
+    };
     reading(server, move |_| {
         let heard = |t: &Terminal| open.iter().any(|s| s.pane.as_ref() == Some(&t.pane));
         let others: Vec<_> = terminals.iter().filter(|t| t.pi && !heard(t)).collect();

@@ -180,8 +180,9 @@ impl ModelInfo {
     }
 
     /// Only observable configuration. This cannot detect a server silently
-    /// replacing the weights behind an otherwise identical catalog entry.
-    pub(crate) fn local_config(&self, version: Option<&str>) -> Option<String> {
+    /// replacing the weights behind an otherwise identical catalog entry. An update of the
+    /// CLI is no other model: what the model did before stays its evidence.
+    pub(crate) fn local_config(&self) -> Option<String> {
         let endpoint = self.endpoint.as_deref()?;
         let context = self
             .context_window
@@ -192,7 +193,6 @@ impl ModelInfo {
             &[
                 endpoint,
                 &self.id,
-                version.unwrap_or_default(),
                 &context,
                 &self.efforts.join(","),
                 self.default_effort.as_deref().unwrap_or_default(),

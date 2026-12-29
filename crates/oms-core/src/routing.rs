@@ -118,20 +118,15 @@ impl Choice {
                 &m.id,
                 m.alias_version.as_deref().unwrap_or_default(),
                 &format!("{:?}", m.billing.unwrap_or(s.billing)),
-                m.local_config(s.version.as_deref())
-                    .as_deref()
-                    .unwrap_or_default(),
+                m.local_config().as_deref().unwrap_or_default(),
                 self.effort.as_deref().unwrap_or_default(),
             ],
         )
     }
 
     /// Actual tie-breaking and dry-run costs must read the same evidence.
-    pub(crate) fn route_key(&self, statuses: &[Status]) -> crate::usage::RouteKey {
-        let local = self.model.endpoint.as_ref().and_then(|_| {
-            let status = statuses.iter().find(|s| s.id == self.provider)?;
-            self.model.local_config(status.version.as_deref())
-        });
+    pub(crate) fn route_key(&self) -> crate::usage::RouteKey {
+        let local = self.model.local_config();
         // The ledger names the release that served; an alias says it in its label.
         let id = &self.model.id;
         let release = self.model.alias_version.as_ref();
@@ -171,8 +166,7 @@ impl Choice {
         } else if self.model.alias_version != fresh.model.alias_version
             || self.model.quota_group != fresh.model.quota_group
             || self.effort != fresh.effort
-            || self.model.local_config(before.version.as_deref())
-                != fresh.model.local_config(after.version.as_deref())
+            || self.model.local_config() != fresh.model.local_config()
         {
             "version, limits or effort"
         } else {
@@ -215,7 +209,6 @@ impl Plan {
     /// Dispatch always uses the original order, even when this one differs.
     pub(crate) fn shadow_order(
         &self,
-        statuses: &[Status],
         data: &std::collections::HashMap<crate::usage::RouteKey, crate::usage::Evidence>,
         write: bool,
     ) -> Option<Vec<usize>> {
@@ -224,7 +217,7 @@ impl Plan {
         }
         let scores: Vec<_> = self.choices[..self.peers]
             .iter()
-            .map(|c| data.get(&c.route_key(statuses))?.shadow(write))
+            .map(|c| data.get(&c.route_key())?.shadow(write))
             .collect();
         if scores.iter().flatten().count() < 2 {
             return None;
@@ -493,7 +486,7 @@ pub(crate) fn plan(
         let data = crate::usage::evidence(recent, kind);
         // Never score a new route as a failure, or compare per-category evidence
         // with broader history. Keep a recent outage and author diversity ahead.
-        let sample = |c: &Choice| data.get(&c.route_key(statuses));
+        let sample = |c: &Choice| data.get(&c.route_key());
         let comparable = |c: &Choice| {
             let s = sample(c)?;
             if kind.is_some() && s.scope == crate::usage::Scope::ActionMode {
@@ -542,7 +535,7 @@ pub(crate) fn plan(
             .chunk_by_mut(|a, b| a.0 == b.0)
             .filter(|t| t.len() > 1)
         {
-            let score = |c: &Choice| scores.get(&c.route_key(statuses));
+            let score = |c: &Choice| scores.get(&c.route_key());
             for (_, _, c) in tied.iter_mut() {
                 let Some(s) = score(c) else { continue };
                 let Some(band) = s.routing_band() else {
@@ -2500,7 +2493,7 @@ mod tests {
         assert_eq!(ids(&over(&w, &recent)), ["claude", "codex"]);
         let (costs, evidence) = (usage::costs(&recent), usage::evidence(&recent, None));
         for (choice, yes) in first.choices.iter().zip([0, 8]) {
-            let key = choice.route_key(&s);
+            let key = choice.route_key();
             assert!(costs[&key].starts_with("28d: n=8"), "{}", costs[&key]);
             assert_eq!((evidence[&key].runs, evidence[&key].adopted.yes), (8, yes));
         }
@@ -2517,10 +2510,10 @@ mod tests {
         run.status = RunStatus::Succeeded;
         run.finished_at = Some(run.created_at);
         usage::ran(&store, &run, "claude");
-        assert!(usage::costs(&fresh()).contains_key(&choice.route_key(&s)));
+        assert!(usage::costs(&fresh()).contains_key(&choice.route_key()));
         // A requested large window and a base-only report do not establish
         // which variant served. Don't poison either outcome history.
-        let plain = choice.route_key(&s);
+        let plain = choice.route_key();
         let large = (plain.0.clone(), format!("{}[1m]", plain.1), None);
         run.model = Some(large.1.clone());
         for n in 0..8 {
