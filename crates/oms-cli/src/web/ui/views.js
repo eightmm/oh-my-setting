@@ -2,8 +2,9 @@
 import { age, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { experiments } from "./bench.js";
+import { changes, checkout, goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
-import { choice, decides, empty, facts, flags, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
+import { choice, decides, empty, facts, flags, jobTable, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
 
 const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "patches to decide", "patch to decide"],
   ["failed", "agents failed in 24 h", "agent failed in 24 h"], ["commands_failed", "commands failed in 24 h", "command failed in 24 h"],
@@ -204,7 +205,6 @@ export function project(id, draw) {
         h("a", { href: "#/projects" }, "Go to the projects")];
       if (r.data) name = String(known(r.data.project.name));
       return [title(name, r.data && flags(r.data.project), taken(r.data)), part(r, ({ project: p }) => {
-        const g = p.now?.goals;
         const waits = use("/inbox");
         const cut = waits.data?.total > waits.data?.items.length;
         const mine = waits.data?.items.filter((i) => i.project_id === id) || [];
@@ -214,11 +214,11 @@ export function project(id, draw) {
           facts([
             ["Directory", h("code", null, p.root || "unknown: known only from remote work")],
             ["Place", [WHERE[p.presence] || known(p.presence), p.replaced && ". Another repository is there now"]],
+            ["Checkout", checkout(p)],
             ["Linked worktrees", count(p.linked)],
             ["Last used", [p.used_at ? when(p.used_at) : "unknown",
               p.last_possible_use > (p.used_at ?? 0) && h("div.quiet", null, `maybe as late as ${age(p.last_possible_use)}`)]],
             ["First seen", typeof p.first_at === "number" ? stamp(p.first_at) : "unknown"],
-            ["Goals", !p.now ? "nothing within a week" : g.active + g.paused ? [`${g.active} active, ${g.paused} paused`, g.until && `, goes on ${age(g.until)}`] : "none"],
             ["Sessions", !p.now ? "nothing within a week" : p.now.sessions.length ? [h("ul.plain", null, p.now.sessions.map((s) =>
               h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at)))), mobile(p)] : "none open"],
             ["Summary", p.now?.summary || "nothing within a week"],
@@ -228,8 +228,10 @@ export function project(id, draw) {
             reads() && h("p.note.quiet", null, "To decide, open the Agent Hub with /oms in Pi, in this project."),
             cut && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
           ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
+          goals(id, p.root),
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
           bench.render(),
+          changes(id, p.root),
           section("Runs", null, list.render()),
         ];
       })];
@@ -241,7 +243,7 @@ export function project(id, draw) {
 
 const machineRow = (m) => ({
   key: m.name,
-  cells: [h("b", null, m.name), m.enabled === false ? state("disabled") : state(m.state),
+  cells: [h("a.go", { href: to.machine(m.name) }, m.name), state(m.state),
     typeof m.last?.at === "number" ? [when(m.last.at), m.last.detail && h("div.quiet", null, m.last.detail)] : "never",
     known(m.role), m.scheduler || "none", m.hardware ? m.hardware : "unknown", m.looked_at ? when(m.looked_at) : "never", m.note || ""],
 });
@@ -260,10 +262,6 @@ export function machines() {
     },
   };
 }
-
-const jobTable = (jobs) => h("div.rows", null, jobs.map((j) => h("a.row.job", { href: to.run(j.id), "data-key": j.id },
-  state(j.phase), h("span.name", null, j.machine), h("span.what", null, j.line), h("span.age.num", null, when(j.started_at)),
-  h("span.seen.num", null, "seen ", when(j.seen_at)))));
 
 export function jobs() {
   return {

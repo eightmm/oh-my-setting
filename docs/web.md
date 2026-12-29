@@ -53,7 +53,7 @@ Such a login can
 - cancel an agent or a command of this computer, one run at a time. That is a request: the
   run ends when its owner has stopped it. If the process that owned it is gone, its worker is
   told to stop and the run stays orphaned until Pi or the CLI next look.
-- stop a command or job of OMS on another machine, as `oms attach ID --stop` does. This alone
+- stop a command or job of OMS on another machine, as `oms attach ID --stop` does. This
   connects to that machine, with your SSH. For a job it asks Slurm to cancel, and the page says
   so until the job has ended. When the connection breaks, Slurm does not answer or 150 seconds
   have passed, the run may have been stopped all the same: look with `oms attach ID`.
@@ -65,14 +65,18 @@ Such a login can
   edits stay, and where one is in the same place nothing is changed. A run whose check failed
   can be applied too, and stays one whose check failed. Nothing is committed, pushed or merged.
   To take a patch out again, ask Pi.
+- look at another machine now, as `oms machines NAME` does: one connection with your SSH that
+  reads what the machine has and starts nothing. What it said within the last minute is not asked
+  for again. One that is switched off, or whose `until` is over, is refused, as is a second look
+  while one runs. After 120 seconds it is given up.
 
 A patch goes only where OMS knows the repository that it was made in: not into a clone at the
 same path, also after you moved the original. A project that is new to OMS takes a minute or two
 until then.
 
 The page asks before each of these, once, and sends it once. The buttons are on the page of the
-run, those for a patch above the patch itself. Before the question for a patch it looks at what
-would change, and says what speaks against it, such as a check that failed. If no answer comes it
+run, or of the machine, those for a patch above the patch itself. Before the question for a patch
+it looks at what would change, and says what speaks against it, such as a check that failed. If no answer comes it
 says so and does not try again: the action may have been carried out.
 
 It starts, retries and instructs nothing: that is done in Pi. An action goes on to its end when
@@ -80,7 +84,7 @@ the browser leaves, and what the run then shows is what happened. `oms web stop`
 15 seconds for one, but not for another machine.
 
 Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
-after: when, which login (by a name that opens nothing), what, for which run, and what came of
+after: when, which login (by a name that opens nothing), what, for which run or machine, and what came of
 it, `unknown` where it may have been done. A look at what a patch would do is not among them, though it counts for the limits. Where
 the first cannot be written nothing is done. At 1 MiB it begins anew and the one before is kept
 as `actions.old.jsonl`.
@@ -122,6 +126,27 @@ shares, not one of them. OMS reads the port and `publicUrl` in pi-mobile's setti
 whether something listens there. With `--tailscale` it also asks Tailscale for pi-mobile's
 address, once, when it starts.
 
+## Where its files stand
+
+The page of a project also shows the branch and commit of its directory and how many files are
+changed, as Git says without changing anything, not even its index. It is read when you open the
+page and once a minute, not at each change of a run. Of a directory that is gone, or holds another
+repository now, nothing is said.
+
+## Goals
+
+The page of a project shows the goals set in it that OMS still has, the last 20: what is to be
+reached, how many turns it took, what the last check said, and why one is paused. A criterion is
+"verified" only where a run has shown it; what the model only says is marked as such. That is as OMS
+last checked: the page checks nothing anew. To set, resume or end a goal, use Pi.
+
+## Changes
+
+"Changes" are those that turns of Pi and patches made in the files of the project and of its linked
+worktrees, the last 50. One can be opened and read like a patch, with keys that OMS recognizes
+left out. Reading writes nothing: what is kept beyond its time ends when Pi next lists it.
+Git keeps the text of a change for about two weeks. To take one back, ask Pi.
+
 ## Experiments
 
 The page of a project lists what [`oms bench`](machines.md#comparing-runs) measured in it: the
@@ -149,6 +174,10 @@ with a download that broke off. What the run printed, and files whose names ofte
 `.env`, cannot be downloaded. A file that has changed since it came is neither shown nor given out,
 and a download breaks off if it changes meanwhile.
 
+A PNG, JPEG or WebP of up to 8 MiB and 40 million pixels is shown as a picture, whatever its name:
+OMS goes by its first bytes. It is the file as it is, so what can be read in it is not left out.
+Anything else, also an SVG or a GIF, is never shown as one.
+
 ## Notices
 
 The inbox shows one project if you choose it, and the kind of a failure where OMS knows one.
@@ -168,12 +197,14 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
   there; an archived one is shown on request. A new one, or a new name, takes a minute or two to
   appear.
 - An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
-- Other machines are shown as OMS last saw them, with the time. The page connects to none,
-  unless you stop a run there, and does not ask Tailscale. One with `tailscale` set is therefore
-  `unknown` where it would be available. Jobs there are as old as `seen_at` says.
+- Other machines are shown as OMS last saw them, with the time. The page of one has
+  what OMS keeps of it, your limits for jobs there, and what OMS started there. Opening a page
+  connects to none and does not ask Tailscale: only "Look now" and stopping a run do. One with
+  `tailscale` set is therefore `unknown` where it would be available. Jobs there are as old as `seen_at` says.
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
-  unchanged, and is applied with them.
+  unchanged, and is applied with them. Of a long one "Show more" reads on. As long as something of
+  it is not shown, the question before you apply it says so. Up to 200 files can be chosen by name.
 - An open page is told of changes, about a second later. For a run that has ended and is not
   among the 2,000 that changed last it can take ten. Without a page the server reads nothing.
 
@@ -182,13 +213,14 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
 and 8 agents whose output is followed at once; more get "busy". Of connections without a login
 the oldest ends when a 13th comes, here and through Tailscale each. 4 actions are under way at
-once and 30 begin within a minute, and 4 downloads run at once. A report is cut after 256 KiB and a patch after 512 KiB;
-`oms result ID` and `oms result ID --patch` print all of it.
+once and 30 begin within a minute, and 4 downloads run at once, pictures included. A report is cut after 256 KiB, and
+of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
+`oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
 the logins, the code, where the server runs, and the log of actions. Besides these it writes by
 itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
-something new; an action also changes the run it is for, and one that applies a patch the files
+something new; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
 of its repository and the list of changes. To log out every browser, stop it and delete
 `web/sessions.json`.
 

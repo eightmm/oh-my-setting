@@ -4,7 +4,7 @@ use super::{
     Server, act, bench, files,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
-    pi,
+    pi, project,
     snapshot::Snapshot,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -14,9 +14,13 @@ use hyper::{
     header::{self, HeaderValue},
 };
 use oms_core::{
-    cache, machines,
+    cache::{self, Reading},
+    config::Config,
+    machines,
+    patches::Patch,
     projects::{self, registry},
-    remote, rpc, scrub,
+    remote::{self, facts::Facts},
+    rpc, scrub,
     store::{PAGE, plain_id},
     usage,
 };
@@ -44,6 +48,10 @@ const MOST_EVENTS: usize = 1000;
 const MOST_JOBS: usize = 100;
 /// Of a report; the rest is in the terminal.
 const REPORT: usize = 256 * 1024;
+/// Of a patch at once.
+const PATCH_PAGE: usize = 512 * 1024;
+/// And in all: every page is made from the whole of this.
+pub const PATCH_READ: u64 = 8 * 1024 * 1024;
 
 /// What is sent and not read.
 pub fn posts(path: &str) -> bool {
@@ -93,8 +101,9 @@ pub async fn route(
         ["stream"] => {
             return stream(server, door, session, query, request.headers(), empty).await;
         }
-        ["runs", id, "file"] => {
-            return files::send(server, id, &query, request.headers(), empty).await;
+        ["runs", id, what @ ("file" | "picture")] => {
+            let shown = what == "picture";
+            return files::send(server, id, &query, request.headers(), empty, shown).await;
         }
         ["projects", id, "benchmarks.csv"] => return bench::csv(server, id, &query).await,
         _ => {}
@@ -231,6 +240,12 @@ async fn read(
             query.only(&["before", "limit"])?;
             runs(server, id, query).await
         }
+        ["projects", id, "checkout"] => project::checkout(server, id, &query).await,
+        ["projects", id, "changes"] => project::changes(server, id, &query).await,
+        ["projects", id, "changes", change, "patch"] => {
+            project::change(server, id, change, &query).await
+        }
+        ["projects", id, "goals"] => project::goals(server, id, &query).await,
         ["projects", id, "benchmarks"] => bench::list(server, id, &query).await,
         ["projects", id, "compare"] => bench::compare(server, id, &query).await,
         ["runs", id] => {
@@ -273,22 +288,15 @@ async fn read(
             .await
         }
         ["runs", id, "patch"] => {
-            query.only(&[])?;
-            of_run(server, id, |server, id| {
+            query.only(&["offset"])?;
+            let offset = query.number("offset")?.unwrap_or(0);
+            of_run(server, id, move |server, id| {
                 if server.manager.get(id)?.patch.is_none() {
                     return Err(Refusal::missing(format!("run {id} has no patch")));
                 }
-                let patch = Handle::current().block_on(server.manager.patch(id))?;
-                // It is as the worker wrote it, and is applied so; here it is looked at.
-                let (text, redacted) = shown(&patch.text);
-                Ok(json!({
-                    "files": patch.files,
-                    "text": text,
-                    "cut": patch.cut,
-                    "redacted": redacted,
-                    // Names what is shown here to whoever applies it.
-                    "tree": patch.tree,
-                }))
+                let patch = server.manager.patch_up_to(id, PATCH_READ);
+                let patch = Handle::current().block_on(patch)?;
+                patch_page(patch, offset)
             })
             .await
         }
@@ -296,12 +304,18 @@ async fn read(
         ["runs", id, "preview"] => files::preview(server, id, &query).await,
         ["machines"] => {
             query.only(&[])?;
-            reading(server, |server| Ok(machines(server))).await
+            reading(server, machines).await
+        }
+        ["machines", name] => {
+            query.only(&[])?;
+            let now = server.board.get().await.ok();
+            let name = name.to_string();
+            reading(server, move |server| machine(server, &name, now.as_deref())).await
         }
         ["jobs"] => {
             query.only(&[])?;
             let now = server.board.get().await.ok();
-            reading(server, move |server| Ok(jobs(server, now.as_deref()))).await
+            reading(server, move |server| Ok(jobs(server, now.as_deref(), None))).await
         }
         ["usage"] => {
             query.only(&["days", "by"])?;
@@ -325,6 +339,34 @@ async fn read(
         }
         _ => Err(Refusal::missing("there is nothing here")),
     }
+}
+
+/// A patch from `offset` on, as somebody looks at it: `cut` counts what comes after this page,
+/// with what is not read here at all. Every page is taken from the whole of what is read, so no
+/// key is hidden in one page and half of it shown in the next.
+pub fn patch_page(patch: Patch, offset: usize) -> Result<Value, Refusal> {
+    let (all, redacted) = shown(&patch.text);
+    let begins = offset == 0 || all.as_bytes().get(offset - 1) == Some(&b'\n');
+    let rest = all.get(offset..).filter(|_| begins);
+    let rest = rest.ok_or_else(|| Refusal::bad("no page of it begins at this `offset`"))?;
+    // To the end of a line, however long that is.
+    let after = rest.as_bytes().get(PATCH_PAGE..).unwrap_or_default();
+    let end = after.iter().position(|b| *b == b'\n');
+    let end = end.map_or(rest.len(), |at| PATCH_PAGE + at + 1);
+    let left = rest.len() - end;
+    let mut said = json!({
+        "text": rest[..end],
+        "next": (left > 0).then_some(offset + end),
+        "cut": left as u64 + patch.cut,
+        "redacted": redacted,
+        // Names what is shown here to whoever applies it.
+        "tree": patch.tree,
+    });
+    if offset == 0 {
+        said["files"] = json!(patch.files);
+        said["more_files"] = json!(patch.more);
+    }
+    Ok(said)
 }
 
 /// A patch as somebody decides on it, and whether keys were left out. Its control characters
@@ -457,10 +499,11 @@ async fn runs(server: &Arc<Server>, id: &str, query: Query<'_>) -> Result<Value,
     .await
 }
 
-/// The machines as they were last seen. Nothing connects, and Tailscale is not asked:
-/// without its word a machine that worked is not said to be there.
-fn machines(server: &Server) -> Value {
-    let (cfg, store) = (&server.manager.cfg, &server.manager.store);
+/// The machines as the configuration has them now and as they were last seen. Nothing
+/// connects, and Tailscale is not asked: without its word a machine that worked is not said
+/// to be there.
+fn last_seen(server: &Server, cfg: &Config) -> Vec<(machines::View, Option<Reading<Facts>>)> {
+    let store = &server.manager.store;
     let mut quiet = cfg.clone();
     for machine in quiet.machines.values_mut() {
         machine.tailscale = None;
@@ -468,36 +511,64 @@ fn machines(server: &Server) -> Value {
     let started = BTreeSet::new();
     let all = machines::list(store, &quiet, None, &started, Path::new("/"));
     let all = Handle::current().block_on(all);
-    let row = |view: machines::View| {
+    let with = |mut view: machines::View| {
         // What is kept of it goes by its whole entry.
         let machine = cfg.machines.get(&view.name)?;
+        if machine.tailscale.is_some() && view.state == machines::State::Available {
+            view.state = machines::State::Unknown;
+        }
         let kept = remote::facts::kept(store, &view.name, machine);
-        let state = match (machine.tailscale.is_some(), view.state) {
-            (true, machines::State::Available) => machines::State::Unknown,
-            (_, state) => state,
-        };
-        Some(json!({
-            "name": view.name,
-            "enabled": machine.enabled,
-            "role": view.role,
-            "scheduler": view.scheduler,
-            "state": state,
-            "last": view.last,
-            "looked_at": kept.as_ref().map(|k| k.observed_at).filter(|at| *at > 0),
-            "hardware": kept.and_then(|k| k.value).map(|f| f.brief()),
-            "note": view.notes,
-        }))
+        Some((view, kept))
     };
-    // As the core last looked for work that was asked for here.
-    let local = ["local-gpu", "local-cpu"].iter().find_map(|key| {
-        let kept = cache::peek::<remote::facts::Facts>(store, key)?;
-        Some(json!({"hardware": kept.value?.brief(), "looked_at": kept.observed_at}))
-    });
-    json!({"machines": all.into_iter().filter_map(row).collect::<Vec<_>>(), "local": local})
+    all.into_iter().filter_map(with).collect()
 }
 
-/// What OMS started on other machines, as its own records last heard of it.
-fn jobs(server: &Server, now: Option<&Snapshot>) -> Value {
+fn machine_row((view, kept): &(machines::View, Option<Reading<Facts>>)) -> Value {
+    json!({
+        "name": view.name,
+        "role": view.role,
+        "scheduler": view.scheduler,
+        "state": view.state,
+        "last": view.last,
+        "looked_at": kept.as_ref().map(|k| k.observed_at).filter(|at| *at > 0),
+        "hardware": kept.as_ref().and_then(|k| Some(k.value.as_ref()?.brief())),
+        "note": view.notes,
+    })
+}
+
+fn machines(server: &Server) -> Result<Value, Refusal> {
+    let all = last_seen(server, &act::settings()?);
+    // As the core last looked for work that was asked for here.
+    let local = ["local-gpu", "local-cpu"].iter().find_map(|key| {
+        let kept = cache::peek::<Facts>(&server.manager.store, key)?;
+        Some(json!({"hardware": kept.value?.brief(), "looked_at": kept.observed_at}))
+    });
+    Ok(json!({"machines": all.iter().map(machine_row).collect::<Vec<_>>(), "local": local}))
+}
+
+/// One of them, with all that is kept of it and what OMS started there.
+fn machine(server: &Server, name: &str, now: Option<&Snapshot>) -> Result<Value, Refusal> {
+    let mut all = last_seen(server, &act::settings()?).into_iter();
+    let found = all.find(|(view, _)| view.name == name);
+    let found = found.ok_or_else(|| Refusal::missing(format!("unknown machine `{name}`")))?;
+    let mut said = machine_row(&found);
+    let (view, kept) = found;
+    let kept = kept.as_ref();
+    let facts = kept.and_then(|k| Some((k.value.as_ref()?, oms_core::now() - k.observed_at)));
+    let facts = facts.map(|(f, age)| f.lines(age.max(0), view.scheduler.is_some()));
+    said["facts"] = json!(facts.unwrap_or_default());
+    // Of the last look, where what is kept is from one before.
+    let failed = kept.and_then(|k| Some((k.error.as_ref()?, k.tried_at / 1000)));
+    said["failed"] = json!(failed.map(|(e, at)| json!({"at": at, "message": e.message})));
+    said["submit"] = json!(view.submit);
+    said["until"] = json!(view.until);
+    said["data"] = json!(view.data);
+    said["jobs"] = jobs(server, now, Some(name))["jobs"].take();
+    Ok(said)
+}
+
+/// What OMS started on other machines, or on one, as its own records last heard of it.
+fn jobs(server: &Server, now: Option<&Snapshot>, on: Option<&str>) -> Value {
     let store = &server.manager.store;
     let row = |record: &remote::Record| {
         let run = store.load(&record.id).ok();
@@ -514,7 +585,8 @@ fn jobs(server: &Server, now: Option<&Snapshot>) -> Value {
         })
     };
     let all = remote::records(store);
-    json!({"jobs": all.iter().take(MOST_JOBS).map(row).collect::<Vec<_>>()})
+    let all = all.iter().filter(|r| on.is_none_or(|on| r.machine == on));
+    json!({"jobs": all.take(MOST_JOBS).map(row).collect::<Vec<_>>()})
 }
 
 /// What a request brings, which must say that it is JSON.

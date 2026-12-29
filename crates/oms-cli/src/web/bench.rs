@@ -3,6 +3,7 @@ use super::{
     Server,
     api::{Query, reading},
     http::{Out, Refusal, Reply},
+    project::project,
 };
 use hyper::{
     Response,
@@ -17,12 +18,6 @@ use oms_core::{
 };
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
-
-async fn project(server: &Server, id: &str) -> Result<Entry, Refusal> {
-    let now = server.board.get().await?;
-    let found = now.registry.entries().find(|e| e.id == id).cloned();
-    found.ok_or_else(|| Refusal::missing(format!("unknown project `{id}`")))
-}
 
 fn records(store: &Store, project: &Entry) -> Result<(Vec<Record>, usize), Refusal> {
     let read = project.key.as_deref().map(|key| bench::read(store, key));

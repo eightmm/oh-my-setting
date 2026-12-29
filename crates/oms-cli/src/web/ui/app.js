@@ -2,6 +2,8 @@
 import { clean, h, morph, span } from "./dom.js";
 import { begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
+import { machine } from "./machine.js";
+import { change } from "./project.js";
 import { mark, note, title, to } from "./parts.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
@@ -26,7 +28,9 @@ let trouble = null; // why a login failed
 const parts = () => location.hash.replace(/^#\/?/, "").split("/").map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
 
 function make([name, id, tab]) {
+  if (name === "change" && tab) return change(id, tab, draw);
   if (name === "run" && id) return runView(id, tab, draw);
+  if (name === "machine" && id) return machine(id, draw);
   if (name === "project" && id) return project(id, draw);
   const simple = { "": overview, inbox, projects, machines, jobs, usage }[name];
   return simple ? simple(draw) : { title: () => "Not found", render: () => [title("There is no such page"), h("a", { href: "#/" }, "Go to the overview")] };
@@ -158,10 +162,10 @@ function frame() {
       h("div.head", null, h("a.brand", { href: "#/" }, "OMS"),
         h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, "asked for once a minute"))),
       h("nav.links", { "aria-label": "Main" }, LINKS.map(([href, text]) =>
-        h("a", { href, "aria-current": href === on || (on === "#/project" && href === "#/projects") ? "page" : null }, h("span", null, text),
+        h("a", { href, "aria-current": href === on || href === `${on}s` ? "page" : null }, h("span", null, text),
           text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null))),
       h("nav.projs", { "aria-label": "Projects" }, over?.projects.map((p) =>
-        h("a", { href: to.project(p.id), title: p.root, "data-key": p.id, "aria-current": here[0] === "project" && here[1] === p.id ? "page" : null },
+        h("a", { href: to.project(p.id), title: p.root, "data-key": p.id, "aria-current": ["project", "change"].includes(here[0]) && here[1] === p.id ? "page" : null },
           h("span", null, p.name ?? "unknown", apart(p, over.projects)), p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting)
             : p.now?.counts.running ? h("i.shape.half.live", { role: "img", "aria-label": "running" }) : null))),
       h("div.tail", null,
@@ -231,7 +235,7 @@ listenLive((name, e) => {
   else if (name === "run" || name === "gone") {
     if (name === "run") notices.heard(e);
     const about = [e.id, e.project_id].filter(Boolean).map(encodeURIComponent);
-    refreshShown((path) => SNAPSHOT.test(path) || path === "/jobs" || (!/\/(patch|benchmarks)$/.test(path) && path.split(/[/?]/).some((p) => about.includes(p))));
+    refreshShown((path) => SNAPSHOT.test(path) || path === "/jobs" || path.startsWith("/machines/") || (!/\/(patch|benchmarks|checkout|changes)$/.test(path) && path.split(/[/?]/).some((p) => about.includes(p))));
     view?.event?.(name, e);
   } else if (name === "output") view?.event?.(name, e);
   draw();

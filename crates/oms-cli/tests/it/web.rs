@@ -1180,6 +1180,11 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
         "/runs/r999/events",
         "/runs/r999/output",
         &format!("/projects/{project}/benchmarks"),
+        &format!("/projects/{project}/goals"),
+        &format!("/projects/{project}/checkout"),
+        &format!("/projects/{project}/changes"),
+        "/machines/lab",
+        "/machines/away",
         "/runs/m1/files",
     ] {
         web.read(path);
@@ -1192,6 +1197,92 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
     assert_eq!(after.len(), before.len());
     let asked = rig.read("asked");
     assert!(asked.lines().all(|l| l.starts_with("tmux ")), "{asked}");
+}
+
+#[test]
+fn the_goals_of_a_project_are_shown_as_they_are_kept() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let other = rig.home.join("other");
+    rig.git(&["clone", "-q", ".", other.to_str().unwrap()]);
+    let mut set = |session: &str, cwd: &Path, more: Value| {
+        let mut how = json!({
+            "op": "start", "session": session, "cwd": cwd, "objective": format!("goal {session}"),
+            "approved": true,
+        });
+        for (key, value) in more.as_object().unwrap() {
+            how[key] = value.clone();
+        }
+        client.call("goal.update", how).unwrap()
+    };
+    let criteria = json!([
+        {"text": "it builds", "command": "make"}, {"text": "it is fast"}, {"text": "it is small"},
+    ]);
+    set("s1", &rig.repo, json!({"criteria": criteria, "turns": 7}));
+    set("s2", &other, json!({"check": "make"}));
+    let pause = json!({"op": "pause", "session": "s1", "reason": "it needs a decision"});
+    client.call("goal.update", pause).unwrap();
+    // As the core leaves it after a check, and with a key where nobody looked for one.
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let cache = rig.home.join(STATE).join("cache");
+    let kept = cache.join(oms_core::cache::name("goal", &["s1"]));
+    let mut goal: Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+    for n in 0..2 {
+        goal["items"][n]["done"] = true.into();
+    }
+    goal["items"][0]["verified"] = true.into();
+    goal["items"][0]["run"] = "r7".into();
+    goal["progress"] = json!(format!("half with {key}"));
+    goal["checks"] = json!([
+        {"at": 5, "said": "old", "passed": true}, {"at": 9, "said": "exit 2", "passed": false},
+    ]);
+    fs::write(&kept, goal.to_string()).unwrap();
+    // Neither one that is being saved nor one that is no goal is in the way.
+    fs::write(kept.with_extension("tmp"), goal.to_string()).unwrap();
+    fs::write(cache.join("goal-0000000000000000"), "{").unwrap();
+
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let mut run = record(&rig, "r2", 5, RunStatus::Succeeded);
+    run.cwd = other.display().to_string();
+    save(&store, &run);
+    let web = Web::known(&rig);
+    let id = project(&web, &rig);
+    let got = web.read(&format!("/projects/{id}/goals"));
+    assert_eq!(got["total"], 1, "{got:#}");
+    let goal = &got["goals"][0];
+    for (name, is) in [
+        ("objective", json!("goal s1")),
+        ("state", json!("paused")),
+        ("reason", json!("it needs a decision")),
+        ("turns", json!(0)),
+        ("max_turns", json!(7)),
+        ("progress", json!("half with [redacted]")),
+        ("directory", json!(rig.repo)),
+        (
+            "last",
+            json!({"at": 9, "said": "exit 2", "passed": false, "run": null}),
+        ),
+    ] {
+        assert_eq!(goal[name], is, "{name}: {goal:#}");
+    }
+    let criteria = goal["criteria"].as_array().unwrap().iter();
+    let criteria: Vec<_> = criteria
+        .map(|c| (&c["done"], &c["verified"], &c["run"]))
+        .collect();
+    let (yes, no) = (&json!(true), &json!(false));
+    assert_eq!(
+        criteria,
+        [
+            (yes, yes, &json!("r7")),
+            (yes, no, &Value::Null),
+            (no, no, &Value::Null)
+        ]
+    );
+    let theirs = web.read("/runs/r2")["project_id"].take();
+    let theirs = web.read(&format!("/projects/{}/goals", theirs.as_str().unwrap()));
+    assert_eq!(theirs["goals"][0]["check"], "make", "{theirs:#}");
+    assert_eq!(web.get("/api/v1/projects/p00000000/goals").status, 404);
 }
 
 /// A command on another machine that went on when it was last looked at.
@@ -1616,7 +1707,8 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     edit(&rig, "sessions.json", before);
 
     let mut web = Web::with(&rig, &["--control"]);
-    let line = "Logins given for it may stop runs, judge results and apply patches.\n";
+    let line =
+        "Logins given for it may stop runs, judge results, apply patches and look at machines.\n";
     assert!(text(&rig.cli(&["web", "status"])).contains(line));
     web.cookie = old;
     assert_eq!(read_only(&web), true);
@@ -1639,7 +1731,9 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     assert_eq!(link(&mut web, &["web", "link", "--control"]), false);
     let more = text(&rig.cli(&["web", "link", "--control"]));
     assert!(
-        more.contains("This login may also stop runs, judge results and apply patches.\n"),
+        more.contains(
+            "This login may also stop runs, judge results, apply patches and look at machines.\n"
+        ),
         "{more}"
     );
     // What it was given for is worth nothing at a server that only reads.
@@ -2451,6 +2545,124 @@ fn a_file_that_moved_is_applied_with_its_old_name() {
     assert_eq!(web.read("/inbox")["total"], 0, "nothing is left to decide");
 }
 
+/// The text of a file as a patch that adds it has it.
+fn added(name: &str, lines: &[String]) -> String {
+    let n = lines.len();
+    let head = format!("diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n");
+    let text: String = lines.iter().map(|l| format!("+{l}\n")).collect();
+    format!("{head}+++ b/{name}\n@@ -0,0 +1,{n} @@\n{text}")
+}
+
+#[test]
+fn a_long_patch_is_read_to_its_end_and_no_page_shows_half_a_key() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let how = json!({"action": "delegate", "mode": "write", "provider": "claude"});
+    let run = client.finish("FAKE=edit", how);
+    let id = run["id"].as_str().unwrap();
+    let change = rig.home.join(STATE).join("runs").join(id);
+    let change = change.join("change.patch");
+    let page = 512 * 1024;
+    let line = "all is well here, and it goes on".to_string();
+    let filler = |bytes: usize| vec![line.clone(); bytes / (line.len() + 2)];
+    // A private key lies across the first border, the name of a password and the word itself
+    // across the second, and one line is longer than a page.
+    let secret = "PRIVATE KEY-----";
+    let body = "MIIEowIBAAKCAQEA0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL".to_string();
+    let mut lines = filler(page - 700);
+    lines.push(format!("-----BEGIN {secret}"));
+    lines.extend(vec![body.clone(); 40]);
+    lines.push(format!("-----END {secret}"));
+    let first = added("first", &lines);
+    let begins = first.find("-----BEGIN").unwrap();
+    assert!(begins < page && first.len() > page + 1000);
+    let mut lines = filler(page - 40);
+    lines.push("password:".into());
+    lines.push("Tr0ub4dor".into());
+    lines.push("x".repeat(page + 5000));
+    lines.push("the end".into());
+    let whole = first + &added("second", &lines) + &added("third", &filler(3000));
+    fs::write(&change, &whole).unwrap();
+
+    let web = Web::known(&rig);
+    let at = |offset: u64| web.read(&format!("/runs/{id}/patch?offset={offset}"));
+    let mut seen = String::new();
+    let (mut offset, mut pages) = (0, 0);
+    loop {
+        let got = at(offset);
+        let text = got["text"].as_str().unwrap();
+        assert!(
+            text.ends_with('\n') && !text.contains(&body[..20]),
+            "{offset}"
+        );
+        assert_eq!(
+            (&got["redacted"], &got["tree"]),
+            (&json!(true), &at(0)["tree"])
+        );
+        assert_eq!(got["files"].is_array(), offset == 0);
+        seen += text;
+        pages += 1;
+        let Some(next) = got["next"].as_u64() else {
+            assert_eq!(got["cut"], 0);
+            break;
+        };
+        assert_eq!(next, seen.len() as u64);
+        assert!(got["cut"].as_u64().unwrap() > 0);
+        offset = next;
+    }
+    assert!(pages >= 3, "{pages}");
+    assert!(seen.contains("+[redacted]") && seen.contains("+the end\n"));
+    // All else is there, once and in its order.
+    let kept = |text: &str| -> Vec<String> {
+        let lines = text
+            .lines()
+            .filter(|l| l.contains("well") || l.starts_with("diff"));
+        lines.map(Into::into).collect()
+    };
+    assert!(kept(&seen) == kept(&whole));
+    for wrong in ["7", "99999999", "-1", "x"] {
+        let got = web.get(&format!("/api/v1/runs/{id}/patch?offset={wrong}"));
+        assert_eq!((got.status, got.kind()), (400, "invalid_request".into()));
+    }
+
+    // Of a still longer one it says how much was never there to be read.
+    let huge = added("huge", &vec!["y".repeat(1022); 9 * 1024]);
+    fs::write(&change, &huge).unwrap();
+    let head = huge.find("+y").unwrap();
+    let last = head + (8 * 1024 * 1024 - head) / 1024 * 1024 - 1024;
+    let got = at(last as u64);
+    assert_eq!(got["text"].as_str().unwrap().len(), 1024);
+    let left = huge.len() - last - 1024;
+    assert_eq!((&got["next"], &got["cut"]), (&Value::Null, &json!(left)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_patch_of_very_many_files_is_applied_whole_or_two_hundred_at_a_time() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=many", json!({}));
+    let web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    let shown = web.read(&format!("/runs/{id}/patch"));
+    let names = shown["files"].as_array().unwrap().iter();
+    let names: Vec<_> = names.map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!((names.len(), &shown["more_files"]), (2000, &json!(100)));
+    let got = offer.send(&web, json!({"files": names[..201], "dry_run": true}));
+    assert_eq!((got.status, got.kind()), (400, "invalid_request".into()));
+    let got = offer.send(&web, json!({"files": names[..200]}));
+    assert_eq!(
+        (got.status, &got.json()["total"]),
+        (200, &json!(200)),
+        "{}",
+        got.body
+    );
+    assert_eq!(fs::read_dir(rig.repo.join("many")).unwrap().count(), 200);
+    // Without names it is all of them, also those that the page cannot name.
+    let got = offer.send(&web, json!({"dry_run": true}));
+    assert_eq!((got.status, &got.json()["total"]), (200, &json!(2100)));
+}
+
 /// A terminal would take all that follows such a character for its own.
 #[test]
 fn a_patch_hides_nothing_behind_control_characters() {
@@ -2781,6 +2993,388 @@ fn a_cancel_that_slurm_took_is_known_also_when_nobody_waited_for_it() {
     let cancelled = cancels();
     assert_eq!(stopped(&web, &id), (200, json!({"result": "ended"})));
     assert_eq!(cancels(), cancelled);
+}
+
+#[test]
+fn the_checkout_of_a_project_is_read_and_left_alone() {
+    let rig = Rig::new();
+    save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
+    rig.git(&["switch", "-qc", "topic"]);
+    rig.put("repo/new.txt", "new\n");
+    rig.put("repo/staged.txt", "one\ntwo\n");
+    rig.git(&["add", "staged.txt"]);
+    let web = Web::known(&rig);
+    let id = project(&web, &rig);
+    // Its time is no longer that of the index, so a plain `git status` would write that.
+    let kept = fs::File::options()
+        .append(true)
+        .open(rig.repo.join("a.txt"));
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(9);
+    kept.unwrap().set_modified(old).unwrap();
+    let before = files(&rig.repo, &[]);
+    let path = format!("/projects/{id}/checkout");
+    let seen = web.read(&path)["checkout"].take();
+    for (name, is) in [
+        ("branch", json!("topic")),
+        ("ahead", Value::Null),
+        ("changed", json!(1)),
+        ("staged", json!(1)),
+        ("untracked", json!(1)),
+        ("added", json!(2)),
+    ] {
+        assert_eq!(seen[name], is, "{name}: {seen}");
+    }
+    assert!(files(&rig.repo, &[]) == before);
+    // Another repository at its place is not it.
+    fs::rename(&rig.repo, rig.home.join("away")).unwrap();
+    assert_eq!(web.read(&path)["checkout"], Value::Null);
+    fs::create_dir(&rig.repo).unwrap();
+    rig.git(&["init", "-q"]);
+    eventually("it is seen as another", || {
+        web.read(&format!("/projects/{id}"))["project"]["replaced"] == true
+    });
+    assert_eq!(web.read(&path)["checkout"], Value::Null);
+}
+
+#[test]
+fn the_changes_of_a_project_are_shown_and_nothing_is_written_for_it() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let linked = rig.home.join("linked");
+    rig.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+    let mut turn = |label: &str, dir: &Path, change: &dyn Fn()| {
+        let since = client
+            .call("workspace.changes", json!({"cwd": dir}))
+            .unwrap();
+        change();
+        let turn = json!({"cwd": dir, "since": since["tree"], "label": label});
+        client.call("history.record", turn).unwrap()["entry"]["id"].take()
+    };
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let first = turn("first", &rig.repo, &|| {
+        rig.put("repo/z.txt", &format!("{key}\n"));
+        rig.put("repo/a.txt", "hello\nyou\n");
+        rig.put("repo/pic", "\0\u{1}");
+    });
+    let second = turn("second", &rig.repo, &|| rig.put("repo/a.txt", "bye\n"));
+    turn("there", &linked, &|| {
+        fs::write(linked.join("l"), "l\n").unwrap()
+    });
+    let other = rig.home.join("other");
+    rig.git(&["clone", "-q", ".", other.to_str().unwrap()]);
+    turn("other", &other, &|| {
+        fs::write(other.join("o"), "o\n").unwrap()
+    });
+    // Kept for a time that is over, and Git has cleaned up another.
+    let keep = json!({"cwd": rig.repo, "id": first, "release": false});
+    client.call("history.keep", keep).unwrap();
+    let kept = rig.home.join(STATE).join("history");
+    let lists = fs::read_dir(&kept).unwrap().flatten().map(|e| e.path());
+    let list = lists.filter(|p| p.extension().is_some_and(|x| x == "json"));
+    let list = list.map(|p| (serde_json::from_slice(&fs::read(&p).unwrap()).unwrap(), p));
+    let (mut saved, at) = list
+        .into_iter()
+        .find(|(v, _): &(Value, _)| v["root"] == json!(rig.repo))
+        .unwrap();
+    saved["entries"][0]["kept_until"] = 1.into();
+    let mut lost = saved["entries"][1].clone();
+    lost["id"] = "c1".into();
+    lost["at"] = 1.into();
+    lost["before"] = "0123456789".repeat(4).into();
+    saved["entries"].as_array_mut().unwrap().insert(0, lost);
+    fs::write(&at, saved.to_string()).unwrap();
+    drop(client);
+    let kept_runs = store(&rig);
+    save(&kept_runs, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let mut theirs = record(&rig, "r2", 5, RunStatus::Succeeded);
+    theirs.cwd = other.display().to_string();
+    save(&kept_runs, &theirs);
+
+    let web = Web::known(&rig);
+    let id = project(&web, &rig);
+    // A plain `git diff` would note in the index that this one is as it was.
+    let same = fs::File::options()
+        .append(true)
+        .open(rig.repo.join("a.txt"));
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(9);
+    same.unwrap().set_modified(old).unwrap();
+    let all = || {
+        (
+            files(&rig.repo, &[]),
+            files(&linked, &[]),
+            files(&kept, &[]),
+        )
+    };
+    let before = all();
+    let got = web.read(&format!("/projects/{id}/changes"));
+    let rows = got["changes"].as_array().unwrap();
+    let mut labels: Vec<_> = rows
+        .iter()
+        .map(|r| (r["label"].as_str().unwrap(), r["gone"].clone()))
+        .collect();
+    labels.sort_by_key(|(label, gone)| (*label, gone == true));
+    let (yes, no) = (json!(true), json!(false));
+    assert_eq!(
+        labels,
+        [
+            ("first", no.clone()),
+            ("second", no.clone()),
+            ("second", yes),
+            ("there", no)
+        ],
+        "{got:#}"
+    );
+    assert_eq!((&got["total"], &rows[3]["gone"]), (&json!(4), &json!(true)));
+    let row = |label: &str| rows.iter().find(|r| r["label"] == label).unwrap();
+    assert_eq!(row("there")["directory"], json!(linked));
+    let one = row("first");
+    assert_eq!(
+        (&one["kept_until"], &one["total"], &one["kind"]),
+        (&Value::Null, &json!(3), &json!("turn"))
+    );
+    let path = |row: &Value| {
+        format!(
+            "/projects/{id}/changes/{}/patch",
+            row["id"].as_str().unwrap()
+        )
+    };
+    let shown = web.read(&path(one));
+    let names = shown["files"].as_array().unwrap().iter();
+    let names: Vec<_> = names
+        .map(|f| (f["path"].as_str().unwrap(), &f["added"]))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("a.txt", &json!(1)),
+            ("pic", &Value::Null),
+            ("z.txt", &json!(1))
+        ]
+    );
+    let text = shown["text"].as_str().unwrap();
+    assert!(
+        text.contains(" hello\n+you\n") && text.contains("+[redacted]\n"),
+        "{text}"
+    );
+    assert_eq!(
+        (
+            &shown["redacted"],
+            &shown["next"],
+            &shown["change"]["label"]
+        ),
+        (&json!(true), &Value::Null, &json!("first"))
+    );
+    let there = web.read(&path(row("there")));
+    assert!(there["text"].as_str().unwrap().ends_with("+l\n"), "{there}");
+    let gone = web.get(&format!("/api/v1{}", path(&rows[3])));
+    let why = "Git has cleaned up the files of this change; it keeps them for about two weeks";
+    assert_eq!(gone.refused(), (409, "refused".into(), why.into()));
+    for name in ["x", "-", &format!("0-{}", second.as_str().unwrap())] {
+        let got = web.get(&format!("/api/v1/projects/{id}/changes/{name}/patch"));
+        assert_eq!(
+            (got.status, got.kind()),
+            (404, "not_found".into()),
+            "{name}"
+        );
+    }
+    assert!(all() == before);
+
+    // Neither listed nor shown as this project's.
+    let theirs = web.read("/runs/r2")["project_id"].take();
+    let theirs = format!("/projects/{}/changes", theirs.as_str().unwrap());
+    let listed = web.read(&theirs)["changes"].take();
+    assert_eq!(
+        (&listed[0]["label"], &listed[1]),
+        (&json!("other"), &Value::Null)
+    );
+    assert_eq!(web.get(&format!("/api/v1{}", path(&listed[0]))).status, 404);
+
+    // What is no longer there cannot be read.
+    fs::rename(&rig.repo, rig.home.join("away")).unwrap();
+    assert_eq!(
+        web.read(&format!("/projects/{id}/changes"))["changes"][0]["gone"],
+        true
+    );
+    let got = web.get(&format!("/api/v1{}", path(one)));
+    assert_eq!(
+        got.refused().2,
+        "the directory of this project is not there now"
+    );
+}
+
+/// Asks for a look at a machine and gives what it says, without the clock.
+#[cfg(target_os = "linux")]
+fn looked(web: &Web, name: &str) -> Got {
+    let path = format!("/api/v1/machines/{name}/look");
+    web.send("POST", &path, &web.ours(), "{}")
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_machine_is_looked_at_only_when_somebody_says_so() {
+    let rig = remote::rig();
+    let known = rig.read(".config/oms/config.toml");
+    let more = "[machines.off]\nhost = \"off.invalid\"\nenabled = false\n\
+                [machines.over]\nhost = \"over.invalid\"\nuntil = \"2020-01-01\"\n\
+                [machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n";
+    rig.config(&known.replace(
+        "host = \"lab.invalid\"",
+        "host = \"lab.invalid\"\nscheduler = \"slurm\"\ndata = \"/data\"\nrole = \"slurm-login\"",
+    ));
+    let mut web = Web::acting(&rig);
+    // The machines are those of now, and not of when the server started.
+    let now = rig.read(".config/oms/config.toml");
+    rig.config(&format!("{now}\n{more}"));
+    let calls = || rig.read("ssh-calls").lines().count();
+    let store = store(&rig);
+    save(&store, &remote_job(&rig, "m1", 60));
+    let mut elsewhere = remote_job(&rig, "m2", 50);
+    elsewhere.remote.as_mut().unwrap().machine = "off".into();
+    save(&store, &elsewhere);
+
+    let page = |web: &Web| web.read("/machines/lab");
+    let first = page(&web);
+    assert_eq!(
+        (&first["state"], &first["facts"], &first["looked_at"]),
+        (&json!("registered"), &json!([]), &Value::Null),
+        "{first:#}"
+    );
+    assert_eq!(
+        (&first["submit"]["max_gpus"], &first["data"]),
+        (&json!(2), &json!("/data"))
+    );
+    let jobs = first["jobs"].as_array().unwrap();
+    assert_eq!((jobs.len(), &jobs[0]["id"]), (1, &json!("m1")));
+    assert_eq!(web.read("/machines")["machines"][1]["state"], "disabled");
+    assert_eq!(web.read("/machines/over")["state"], "expired");
+    assert_eq!(web.get("/api/v1/machines/nowhere").status, 404);
+    assert_eq!(calls(), 0, "a page connects to nothing");
+
+    // Neither a name that a page made up nor a machine where no work may go.
+    for name in [
+        "nowhere",
+        "lab.invalid",
+        "-oProxyCommand=x",
+        "lab/x",
+        "%6cab",
+    ] {
+        let got = looked(&web, name);
+        assert_eq!(
+            (got.status, got.kind()),
+            (404, "not_found".into()),
+            "{name}"
+        );
+    }
+    assert!(!rig.home.join(ACTIONS).exists());
+    for (name, why) in [
+        (
+            "off",
+            "off: switched off in the configuration (enabled = false)",
+        ),
+        ("over", "over: its use ended on 2020-01-01"),
+    ] {
+        assert_eq!(
+            looked(&web, name).refused(),
+            (409, "refused".into(), why.into())
+        );
+    }
+    let mine = web.cookie.clone();
+    web.code = rig.json(&["web", "link"])["code"].as_str().unwrap().into();
+    web.log_in();
+    let got = looked(&web, "lab");
+    assert_eq!((got.status, got.kind()), (403, "read_only".into()));
+    web.cookie = mine;
+    assert_eq!(calls(), 0);
+
+    // It does not answer, which is no failure of the page, and is asked again at once.
+    let why = "ssh: connect to host lab.invalid port 22: No route to host";
+    rig.put("far.fail", &format!("{why}\n"));
+    let got = looked(&web, "lab");
+    assert_eq!(
+        (got.status, &got.json()["result"]),
+        (200, &json!("no_answer"))
+    );
+    assert_eq!(calls(), 1);
+    let away = page(&web);
+    assert_eq!(away["state"], "unreachable", "{away:#}");
+    assert!(away["failed"]["message"].as_str().unwrap().contains(why));
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
+    rig.put("far.slow", "2");
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| looked(&web, "lab"));
+        eventually("it is asked", || calls() == 2);
+        let second = looked(&web, "lab").refused();
+        let busy = "OMS looks at a machine already; wait for that";
+        assert_eq!(second, (503, "busy".into(), busy.into()));
+        let got = asked.join().unwrap();
+        assert_eq!((got.status, &got.json()["result"]), (200, &json!("looked")));
+    });
+    // Within a minute that is the answer.
+    assert_eq!(looked(&web, "lab").json()["result"], "looked");
+    assert_eq!(calls(), 2);
+    let now = page(&web);
+    assert_eq!(
+        (&now["state"], &now["failed"]),
+        (&json!("available"), &Value::Null)
+    );
+    let facts = now["facts"].as_array().unwrap();
+    let fact = |begins: &str| {
+        let all = facts.iter().map(|f| f.as_str().unwrap());
+        all.filter(|f| f.starts_with(begins)).count()
+    };
+    assert_eq!((fact("CPU "), fact("memory "), fact("has ")), (1, 1, 1));
+    assert!(now["looked_at"].is_i64(), "{now:#}");
+
+    let log = actions(&rig);
+    let lines: Vec<_> = log
+        .iter()
+        .map(|l| (l["machine"].as_str().unwrap(), l["result"].as_str()))
+        .collect();
+    let (begun, looked_at) = (("lab", None), ("lab", Some("looked")));
+    assert_eq!(
+        lines,
+        [
+            ("off", None),
+            ("off", Some("failed")),
+            ("over", None),
+            ("over", Some("failed")),
+            begun,
+            ("lab", Some("no_answer")),
+            begun,
+            begun,
+            ("lab", Some("failed")),
+            looked_at,
+            begun,
+            looked_at,
+        ]
+    );
+    assert!(log.iter().all(|l| l["act"] == "look" && l["run"].is_null()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_does_not_wait_for_a_look_at_a_machine() {
+    let rig = remote::rig();
+    let mut web = Web::acting(&rig);
+    rig.put("far.slow", "25");
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| looked(&web, "lab").refused());
+        eventually("it is asked", || !rig.read("ssh-calls").is_empty());
+        let since = Instant::now();
+        let stop = rig.cli(&["web", "stop"]);
+        assert!(stop.status.success(), "{}", text(&stop));
+        assert!(
+            since.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            since.elapsed()
+        );
+        let why = "the server stopped before lab answered";
+        assert_eq!(asked.join().unwrap(), (504, "timeout".into(), why.into()));
+    });
+    assert_eq!(web.child.wait().unwrap().code(), Some(0));
+    eventually("no ssh is left", || {
+        leftovers(|at| at.starts_with(&rig.home)).is_empty()
+    });
 }
 
 #[cfg(target_os = "linux")]
@@ -3351,6 +3945,84 @@ fn fetched_files_are_shown_and_handed_out_as_they_came() {
         local,
         (409, "refused".into(), "no command `r1` was started".into())
     );
+}
+
+#[test]
+fn a_picture_is_shown_as_what_its_bytes_are_and_nothing_else_is() {
+    let rig = remote::rig();
+    remote::results(&rig, &["out"]);
+    let png = |side: u32| {
+        let side = side.to_be_bytes();
+        let head = [b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR", &side[..], &side];
+        [&head.concat()[..], b"<script>x</script>"].concat()
+    };
+    fs::create_dir_all(rig.home.join("far/made")).unwrap();
+    for (name, bytes) in [
+        ("plot.txt", png(5)),
+        ("huge.png", png(9000)),
+        ("page.png", b"<script>x</script>".to_vec()),
+        ("plot.svg", b"<svg onload='x'/>".to_vec()),
+        (".env.png", png(5)),
+    ] {
+        fs::write(rig.home.join("far/made").join(name), bytes).unwrap();
+    }
+    let far = rig.cli(&[
+        "on",
+        "lab",
+        "--",
+        "mkdir out; cp ~/made/* ~/made/.env.png out; cat ~/made/plot.txt",
+    ]);
+    let web = Web::known(&rig);
+    let files = Results {
+        web: &web,
+        id: remote::id(&far),
+    };
+    let picture = |from: &str| web.get(&files.path("picture", from));
+    let shown = files.preview("out/plot.txt");
+    assert_eq!(
+        shown,
+        json!({"now": shown["now"], "picture": {"width": 5, "height": 5}})
+    );
+    let got = picture("out/plot.txt");
+    assert_eq!((got.status, &got.bytes), (200, &png(5)));
+    for header in [
+        "content-type: image/png\r\n",
+        "content-disposition: attachment;",
+        "x-content-type-options: nosniff\r\n",
+        "content-security-policy: default-src 'none'",
+    ] {
+        assert!(got.head.contains(header), "{header}: {}", got.head);
+    }
+    // To download it is still only bytes.
+    let file = files.file("out/plot.txt", "").head;
+    assert!(
+        file.contains("content-type: application/octet-stream\r\n"),
+        "{file}"
+    );
+
+    let huge = files.preview("out/huge.png");
+    assert_eq!(
+        (&huge["binary"], &huge["too_large"]),
+        (&json!(true), &json!(true))
+    );
+    assert_eq!(files.preview("out/plot.svg")["text"], "<svg onload='x'/>");
+    let other = "this is no picture that the page shows";
+    for from in ["out/huge.png", "out/page.png", "out/plot.svg"] {
+        assert_eq!(
+            picture(from).refused(),
+            (409, "refused".into(), other.into())
+        );
+    }
+    // What is not given out is no picture either, nor is what the run printed.
+    let all = files.list();
+    let all = all["files"].as_array().unwrap();
+    let log = all.iter().find(|r| r["printed"] == true).unwrap();
+    let log = log["from"].as_str().unwrap();
+    assert_eq!(files.preview(log)["binary"], true);
+    for from in [log, "out/.env.png", "../x"] {
+        let got = picture(from).refused();
+        assert!(got.0 == 409 && got.2 != other, "{from}: {got:?}");
+    }
 }
 
 /// A log has the name that the user gave it, and is one all the same.

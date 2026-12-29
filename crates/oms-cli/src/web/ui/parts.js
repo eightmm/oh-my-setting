@@ -4,6 +4,8 @@ import { refresh, use } from "./api.js";
 
 /// Addresses in the page. Only these build one, so an id can never be more than an id.
 export const to = {
+  change: (project, id) => `#/change/${encodeURIComponent(project)}/${encodeURIComponent(id)}`,
+  machine: (name) => `#/machine/${encodeURIComponent(name)}`,
   project: (id) => `#/project/${encodeURIComponent(id)}`,
   run: (id, tab) => `#/run/${encodeURIComponent(id)}${tab ? `/${tab}` : ""}`,
 };
@@ -18,6 +20,8 @@ const STATES = {
   available: ["available", "disc"], registered: ["never connected", "ring"], offline: ["offline", "dash"],
   unreachable: ["unreachable", "cross"], login_required: ["login required", "bang"], disabled: ["disabled", "dash"],
   expired: ["expired", "dash"], archived: ["not configured any more", "dash"],
+  // Goals.
+  active: ["active", "half"], paused: ["paused", "diamond"], met: ["met", "disc"], stopped: ["stopped", "dash"],
   // What waits.
   verification_failed: ["check failed", "cross"], patch_review: ["patch to review", "diamond"],
   agent_failed: ["agent failed", "cross"], command_failed: ["command failed", "cross"],
@@ -88,6 +92,11 @@ export const table = (label, heads, rows) =>
     h("thead", null, h("tr", null, heads.map(([head, cls]) => h("th", { class: cls, scope: "col" }, head)))),
     h("tbody", null, rows.map(({ key, cells }) => h("tr", { "data-key": key }, cells.map((cell, i) =>
       h(i ? "td" : "th", { class: heads[i][1], scope: i ? null : "row", "data-head": heads[i][0] }, h("div", null, cell)))))));
+
+/// What OMS started on other machines, as it last heard.
+export const jobTable = (jobs) => h("div.rows", null, jobs.map((j) => h("a.row.job", { href: to.run(j.id), "data-key": j.id },
+  state(j.phase), h("span.name", null, j.machine), h("span.what", null, j.line), h("span.age.num", null, when(j.started_at)),
+  h("span.seen.num", null, "seen ", when(j.seen_at)))));
 
 /// Where to talk to Pi itself, for a project in which it is open.
 export function mobile(project) {

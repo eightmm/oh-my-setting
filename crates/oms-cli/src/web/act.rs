@@ -1,6 +1,7 @@
 //! What a login that was given for it may do. Each action is a function of the core, runs off
 //! the loop to its end whether or not the browser is still there, and is kept in a log. The
-//! run's record is the truth about it, and not the reply.
+//! run's record is the truth about it, and not the reply. One is for no run: to look at a
+//! machine now.
 use super::{
     Server, api,
     http::{Refusal, Reply, told},
@@ -13,7 +14,7 @@ use hyper::{
 };
 use oms_core::{
     config::{Config, Paths},
-    history,
+    history, machines,
     projects::registry::{self, Presence},
     remote, scrub,
     store::Store,
@@ -45,6 +46,8 @@ const MINUTE: Duration = Duration::from_secs(60);
 const FILES: usize = 200;
 /// A machine whose file system hangs gives no answer and keeps the connection.
 const STOP: Duration = Duration::from_secs(150);
+/// Longer than another session of OMS may look at the same one first, and then we.
+const LOOK: Duration = Duration::from_secs(120);
 /// How long the end of the server waits for what is under way.
 const LAST: Duration = Duration::from_secs(15);
 /// From this size on the log begins anew, and the one before it is kept.
@@ -54,6 +57,8 @@ pub struct Acts {
     places: Arc<Semaphore>,
     recent: Mutex<VecDeque<Instant>>,
     stopping: watch::Sender<bool>,
+    /// One machine is looked at at a time.
+    look: Semaphore,
     /// `actions.jsonl`, written by one at a time.
     log: Mutex<PathBuf>,
 }
@@ -64,10 +69,14 @@ pub enum Verb {
     Stop,
     Verdict,
     Apply,
+    Look,
 }
 
-/// The action that a path below `/api/v1/` stands for, and the run it is for.
+/// The action that a path below `/api/v1/` stands for, and the run or machine it is for.
 pub fn verb(path: &str) -> Option<(Verb, &str)> {
+    if let Some(name) = path.strip_prefix("machines/") {
+        return Some((Verb::Look, name.strip_suffix("/look")?));
+    }
     let (id, verb) = path.strip_prefix("runs/")?.split_once('/')?;
     let verb = match verb {
         "cancel" => Verb::Cancel,
@@ -85,6 +94,7 @@ enum Act {
     Stop,
     Verdict(Verdict),
     Apply(Apply),
+    Look,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +142,7 @@ impl Verb {
         match self {
             Self::Cancel => parse(body, "{}").map(|Nothing {}| Act::Cancel),
             Self::Stop => parse(body, "{}").map(|Nothing {}| Act::Stop),
+            Self::Look => parse(body, "{}").map(|Nothing {}| Act::Look),
             Self::Verdict => {
                 let form = "{\"verdict\": \"accepted\" or \"rejected\"}";
                 let said: Judged = parse(body, form)?;
@@ -170,6 +181,7 @@ impl Act {
         match self {
             Self::Cancel => json!({"act": "cancel"}),
             Self::Stop => json!({"act": "stop"}),
+            Self::Look => json!({"act": "look"}),
             Self::Verdict(verdict) => json!({"act": "verdict", "verdict": verdict}),
             Self::Apply(apply) => {
                 let files = apply.files.as_ref().map(Vec::len);
@@ -192,12 +204,25 @@ pub async fn act(
 ) -> Result<Reply, Refusal> {
     allowed(server, door, &known, request.headers())?;
     let act = verb.read(&api::body(request, BODY).await?)?;
-    api::of_run(server, id, |_, _| Ok(Value::Null)).await?;
+    let of = if let Act::Look = act {
+        let name = id.to_string();
+        // Only the configuration names a machine, never a page.
+        let known = api::reading(server, move |_| {
+            Ok(settings()?.machines.contains_key(&name))
+        });
+        if !known.await? {
+            return Err(Refusal::missing(format!("unknown machine `{id}`")));
+        }
+        "machine"
+    } else {
+        api::of_run(server, id, |_, _| Ok(Value::Null)).await?;
+        "run"
+    };
     let place = server.acts.begin()?;
     let mut line = act.line();
     line["login"] = known.name.into();
     line["door"] = json!(door);
-    line["run"] = id.into();
+    line[of] = id.into();
     let (server, id) = (server.clone(), id.to_string());
     let work = tokio::task::spawn_blocking(move || {
         let run = || Handle::current().block_on(run(&server, &id, &act));
@@ -248,6 +273,7 @@ impl Acts {
             places: Arc::new(Semaphore::new(PLACES as usize)),
             recent: Mutex::default(),
             stopping: watch::Sender::default(),
+            look: Semaphore::new(1),
             log: Mutex::new(dir.join("actions.jsonl")),
         }
     }
@@ -351,6 +377,7 @@ async fn run(server: &Server, id: &str, act: &Act) -> Done {
         Act::Stop => stop(server, id).await,
         Act::Verdict(verdict) => judge(server, id, *verdict),
         Act::Apply(what) => apply(server, id, what).await,
+        Act::Look => look(server, id).await,
     }
 }
 
@@ -370,7 +397,50 @@ fn cancel(server: &Server, id: &str) -> Done {
     Ok((StatusCode::OK, body))
 }
 
-/// Ends a run on another machine, which is asked for it: nothing else here connects anywhere.
+/// The configuration as it is now: a machine can have been added or switched off since this
+/// server started.
+pub fn settings() -> Result<Config, Refusal> {
+    let cfg = Paths::from_env().and_then(|paths| Config::load(&paths));
+    cfg.map_err(refused)
+}
+
+/// What another machine answers, or why nobody waits for it any more.
+async fn answer<T>(
+    server: &Server,
+    name: &str,
+    most: Duration,
+    ask: impl Future<Output = T>,
+) -> Result<T, String> {
+    let mut stopping = server.acts.stopping.subscribe();
+    tokio::select! {
+        done = timeout(most, ask) => done.map_err(|_| {
+            format!("{name} did not answer within {} s", most.as_secs())
+        }),
+        _ = stopping.wait_for(|now| *now) => {
+            Err(format!("the server stopped before {name} answered"))
+        }
+    }
+}
+
+/// Reads anew what a machine has, over one connection, as `oms machines NAME` does: not
+/// again within a minute, and never where no work may go.
+async fn look(server: &Server, name: &str) -> Done {
+    let one = server.acts.look.try_acquire();
+    let _one = one.map_err(|_| Refusal::busy("OMS looks at a machine already; wait for that"))?;
+    let (store, cfg) = (&server.manager.store, settings()?);
+    let done = machines::detail(store, &cfg, name, Path::new("/"));
+    let done = answer(server, name, LOOK, done).await;
+    let late = |why| Refusal::new(StatusCode::GATEWAY_TIMEOUT, "timeout", why);
+    done.map_err(late)?.map_err(refused)?;
+    let kept = remote::facts::kept(store, name, machines::known(&cfg, name).map_err(refused)?);
+    let body = match kept.and_then(|k| k.error) {
+        Some(e) => json!({"result": "no_answer", "message": e.message}),
+        None => json!({"result": "looked"}),
+    };
+    Ok((StatusCode::OK, body))
+}
+
+/// Ends a run on another machine, which is asked for it: only this and a look connect anywhere.
 async fn stop(server: &Server, id: &str) -> Done {
     let store = &server.manager.store;
     let run = server.manager.get(id).map_err(refused)?;
@@ -382,18 +452,8 @@ async fn stop(server: &Server, id: &str) -> Done {
     if !record.live() {
         return Ok((StatusCode::OK, json!({"result": "ended"})));
     }
-    // As it is now: a machine can have been added since this server started.
-    let cfg = Paths::from_env().and_then(|paths| Config::load(&paths));
-    let cfg = cfg.map_err(refused)?;
-    let mut stopping = server.acts.stopping.subscribe();
-    let done = tokio::select! {
-        done = timeout(STOP, remote::stop(store, &cfg, id)) => done.map_err(|_| {
-            format!("{} did not answer within {} s", record.machine, STOP.as_secs())
-        }),
-        _ = stopping.wait_for(|now| *now) => {
-            Err(format!("the server stopped before {} answered", record.machine))
-        }
-    };
+    let cfg = settings()?;
+    let done = answer(server, &record.machine, STOP, remote::stop(store, &cfg, id)).await;
     let now = || remote::load(store, id).map_err(refused);
     let (record, late) = match done {
         Ok(Ok(record)) => (record, None),

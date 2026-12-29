@@ -9,15 +9,17 @@ class Node {
   dataset = {};
   style = {};
   isConnected = true;
-  append(...all) { this.childNodes.push(...all.map((n) => (n instanceof Node ? n : Object.assign(new Node(), { data: n })))); }
+  append(...all) { for (const n of all) this.appendChild(n instanceof Node ? n : Object.assign(new Node(), { data: n })); }
+  appendChild(n) { n.remove(); n.parentNode = this; this.childNodes.push(n); return n; }
   prepend(...all) { this.childNodes.unshift(...all); }
-  replaceChildren(...all) { this.childNodes = []; this.append(...all); }
-  remove() {}
+  replaceChildren(...all) { for (const n of this.childNodes) n.parentNode = null; this.childNodes = []; this.append(...all); }
+  remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter((n) => n !== this); this.parentNode = null; }
   showModal() { this.open = true; }
   close() { this.open = false; }
   setAttribute(name, value) { this[name] = value; }
   getBoundingClientRect() { return { top: 0 }; }
   get textContent() { return this.data ?? this.childNodes.map((n) => n.textContent).join(""); }
+  set textContent(text) { this.replaceChildren(text); }
   find(cls) { return this.className.split(" ").includes(cls) ? [this] : this.childNodes.flatMap((n) => n.find(cls)); }
 }
 const dialog = new Node();
@@ -34,7 +36,7 @@ Object.assign(globalThis, {
   Notification, matchMedia: (query) => ({ matches: query.includes("any-") ? !fingers : fingers }),
   localStorage: { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) },
   Node, innerHeight: 0, scrollY: 0, scrollTo() {}, requestAnimationFrame: setImmediate,
-  IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+  IntersectionObserver: class { constructor(seen) { this.seen = seen; } observe(target) { this.seen([{ target, isIntersecting: true }]); } unobserve() {} disconnect() {} },
   document: { getElementById: () => dialog, createElement: (nodeName) => Object.assign(new Node(), { nodeName }), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
 });
 
@@ -61,8 +63,11 @@ const until = async (what, done) => {
 const ui = new URL("../crates/oms-cli/src/web/ui/", import.meta.url);
 const { markdown } = await import(new URL("md.js", ui));
 const { Output } = await import(new URL("lines.js", ui));
+const { change } = await import(new URL("project.js", ui));
 const { inbox, project } = await import(new URL("views.js", ui));
+const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
+const { diff } = await import(new URL("diff.js", ui));
 const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
 
@@ -129,7 +134,7 @@ test("output goes on after a request that failed", async () => {
 });
 
 /// The page of a project that has `runs`, the newest first.
-function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = []) {
+function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [], goals = [], changes = []) {
   answer = (path) => {
     if (path.endsWith("/benchmarks")) return { records, damaged_lines: 0, earlier: [] };
     if (path.includes("/compare?")) return records.verdict;
@@ -141,6 +146,9 @@ function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [])
     }
     if (path.startsWith("/runs/")) return { run: all.find((r) => `/runs/${r.id}` === path) };
     if (path === "/inbox") return inbox;
+    if (path.endsWith("/changes")) return { changes, total: changes.length };
+    if (path.endsWith("/checkout")) return { checkout: { name: "repo", branch: "topic", commit: "1a2b3c4d", ahead: 2, behind: 0, changed: 3, staged: 1, untracked: 0, conflicts: 0, added: 5, deleted: 1 } };
+    if (path.endsWith("/goals")) return { goals, total: goals.length };
     if (path === "/jobs") return { jobs: [] };
     return { project: { id: "p1", name: "one", presence: "here", linked: 0, waiting } };
   };
@@ -214,6 +222,51 @@ test("a project says when the inbox does not list all that waits there", async (
   await until("the rest", () => draw().textContent.includes("5 decisions in all"));
 });
 
+test("the checkout of a project that is here is shown", async () => {
+  const { draw } = listed([made(1)], undefined, 0, [], []);
+  await until("the branch", () => /Checkouttopic at 1a2b3c4d, 2 ahead of and 0 behind its upstream as last fetched3 changed, 1 of them staged \(\+5 \u22121\)/.test(draw().textContent));
+});
+
+test("the changes of a project are listed, and one is read", async () => {
+  const row = (n, more) => ({ id: `k-c${n}`, at: n, label: `turn ${n}`, kind: "turn", of: null, files: ["a", "b", "c"], total: 5, left_out: [], kept_until: null, directory: "/linked", gone: false, ...more });
+  const all = [7, 6, 5, 4, 3, 2].map((n) => row(n));
+  all[0] = row(7, { kind: "apply", of: "r9", gone: true });
+  const { draw } = listed([made(1)], undefined, 0, [], [], all);
+  await until("the changes", () => /Changes/.test(draw().textContent));
+  assert.match(draw().textContent, /turn 7a patch put in of r9, .*5 files: a, b, c and 2 more, in \/linked\. Its text is gone/);
+  assert.match(draw().textContent, /1 beforeturn 2/);
+  const links = (node) => [...(node.href?.startsWith("#/change") ? [node.href] : []), ...node.childNodes.flatMap(links)];
+  assert.deepEqual(links(draw()), [6, 5, 4, 3, 2].map((n) => `#/change/p1/k-c${n}`));
+
+  answer = () => ({ change: row(6, { left_out: [".env"] }), files: [{ path: "a", added: 1, deleted: 0 }, { path: "b", added: 1, deleted: 0 }], more_files: 0, text: "diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\n", next: null, cut: 0, redacted: true, tree: "t" });
+  const view = change("p1", "k-c6", () => {});
+  const page = new Node();
+  const slot = new Node();
+  const show = () => { begin(); page.replaceChildren(...[view.render()].flat(9)); view.drawn({ querySelector: () => slot }); settle(); };
+  await until("the change", () => { show(); return slot.childNodes.length; });
+  assert.match(page.textContent, /turn 6.*To take it back, ask Pi\..*Not in it\.env.*Keys that OMS recognizes/);
+  assert.match(slot.textContent, /2 files.*\+x/s);
+  assert.equal(slot.find("pick").length, 0, "nothing is chosen here");
+});
+
+test("a goal tells what is verified from what is only said", async () => {
+  const goal = (id, state, more) => ({ id, state, objective: `goal ${id}`, reason: null, until: null, check: null, ci: false, criteria: [], last: null, turns: 3, max_turns: 20, deadline: null, directory: "/repo", started_at: 1, touched_at: 2, ...more });
+  const c = (text, done, verified, run = null) => ({ text, done, verified, run, why: "no matching completed check" });
+  const goals = [goal("g2", "met", { check: "make" }), goal("g1", "paused", { reason: "it needs you.", last: { at: 1, passed: false, said: "exit 2", run: "r9" },
+    criteria: [c("builds", true, true, "r7"), c("fast", true, false), c("small", false, false)] })];
+  const { draw } = listed([made(1)], undefined, 0, [], goals);
+  await until("the goals", () => draw().find("goal").length === 2);
+  const [waits, over] = draw().find("goal").map((n) => n.textContent);
+  assert.match(waits, /^paused goal g1Paused: it needs you\. Resume or end it in Pi with \/oms\./);
+  assert.match(waits, /Criteria2 of 3 done, 1 verified.*Turns3 of 20.*Last checknot passed.*exit 2r9/);
+  assert.match(waits, /verified builds r7said, not verified fast \(no matching completed check\)open small$/);
+  assert.match(over, /^met goal g2Met bymake/);
+  assert.match(draw().textContent, /1 goal that ended/);
+  const none = listed([made(1)]);
+  await until("the runs", () => none.draw().find("run").length);
+  assert.doesNotMatch(none.draw().textContent, /Goals/);
+});
+
 test("a job whose cancel Slurm took says so until it has ended", async () => {
   const slurm = { job: "101", state: "RUNNING", stopping: true };
   const page = new Node();
@@ -236,10 +289,11 @@ test("fetched files say how they came, and only what the core gives can be taken
   const plain = answer;
   let collected = "partial";
   const text = "begin<b>x</b>";
+  let kind = { binary: true };
   answer = (path) => {
     if (path.endsWith("/files")) return { directory: "/s", machine: "lab", collected, later_runs: ["m2"], files: [row(odd, "checksum"), row("out/s", "size", { provisional: true }),
       row("out/big", "remote_only", { withheld: "it is only on lab" }), row("out/bad", "failed", { withheld: "it did not come: no room" }), row("/x/m1.out", "checksum", { printed: true })] };
-    if (path.includes("/preview?")) return path.endsWith("out%2Fs") ? { binary: true } : { text, cut: true };
+    if (path.includes("/preview?")) return path.endsWith("out%2Fs") ? kind : { text, cut: true };
     return plain(path);
   };
   const page = new Node();
@@ -266,6 +320,14 @@ test("fetched files say how they came, and only what the core gives can be taken
   await until("its end", () => draw().textContent.includes("Only its end:"));
   button(at("out/s"), "Preview").onclick();
   await until("no text", () => draw().textContent.includes("This is no text."));
+  kind = { binary: true, too_large: true };
+  refreshShown();
+  await until("it is too large", () => draw().textContent.includes("too large to show here. Download it"));
+  kind = { picture: { width: 640, height: 480 } };
+  refreshShown();
+  await until("a picture", () => draw().find("picture").length);
+  assert.match(draw().textContent, /640 \u00d7 480 pixels/);
+  assert.match(draw().find("picture")[0].src, /^\/api\/v1\/runs\/r1\/picture\?from=out%2Fs#/);
   button(draw(), "Close").onclick();
   assert.doesNotMatch(draw().textContent, /no text/);
   collected = "complete";
@@ -388,7 +450,7 @@ function acting(run, post, { files = [{ path: "a.txt", added: 1, deleted: 1 }], 
     await until(word, () => button(draw(), word));
     button(draw(), word).onclick();
   };
-  return { draw, text, press, confirm: (word) => button(dialog, word).onclick() };
+  return { draw, slot, text, press, confirm: (word) => button(dialog, word).onclick() };
 }
 const buttons = (node) => (node.onclick ? [node.textContent] : node.childNodes.flatMap(buttons));
 const offered = (draw) => buttons(draw()).filter((b) => b.endsWith("\u2026"));
@@ -501,6 +563,90 @@ async function noticing(name, allowed = "granted") {
   await until("it is switched", () => drawn);
   assert.equal(target.value, allowed === "granted" ? name : "off");
 }
+test("a patch is read page by page, and an apply knows what was not shown", async () => {
+  const files = [{ path: "a", added: 3, deleted: 0 }, { path: "b", added: 1, deleted: 0 }, { path: "c", added: 1, deleted: 0 }];
+  const text = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1,3 @@\n+one\n+two\n";
+  const next = { 90: { text: "+diff --git a/x b/x\ndiff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n+bee\n", next: 190, cut: 60, tree: "t" }, 190: { text: "diff --git a/c b/c\n--- a/c\n+++ b/c\n@@ -1 +1 @@\n+sea\n", next: null, cut: 9, tree: "t" } };
+  const first = { files, more_files: 2, text, next: 90, cut: 160, tree: "t" };
+  let fail = true;
+  let heard = 0;
+  const got = { ...first };
+  const el = diff(got, async (offset) => { if (fail) throw new Error("no answer"); return next[offset]; }, () => { heard += 1; }, new Set());
+  const lines = () => el.find("file").map((f) => f.find("line").map((l) => `${l.childNodes[0]["data-now"] ?? ""}${l.textContent}`).slice(1).join("|"));
+  assert.deepEqual(lines(), ["1+one|2+two"]);
+  assert.match(el.textContent, /its last 160 bytes are not shown yet.*5 files.*b\+1 -0 not in the part shown.*and 2 files more\./s);
+  button(el, "Show more").onclick();
+  await until("it says so", () => /Could not load more: no answer\./.test(el.textContent));
+  assert.equal(got.cut, 160);
+  fail = false;
+  button(el, "Show more").onclick();
+  await until("the next page", () => got.cut === 60);
+  assert.doesNotMatch(el.textContent, /Could not load|b\+1 -0 not in/);
+  assert.deepEqual(lines(), ["1+one|2+two|3+diff --git a/x b/x", "1+bee"], "a line of the first file is no header");
+  button(el, "Show more").onclick();
+  await until("the last page", () => heard === 3);
+  assert.match(el.textContent, /its last 9 bytes are not shown here\. Read it whole.*The rest is not shown here\.$/s);
+  assert.equal(button(el, "Show more"), undefined);
+  assert.equal(el.find("file").length, 3);
+
+  // The question before an apply says it, until all was read.
+  const run = made(1, { mode: "write", patch: "/p" });
+  const { draw, slot, press } = acting(run, () => ({ result: "fits", total: 3, files, directory: "/r" }));
+  const plain = answer;
+  answer = (path, init) => (path.includes("/patch") ? (path.includes("offset") ? { ...next[190], cut: 0 } : { ...first, more_files: 0 }) : plain(path, init));
+  await press("Apply\u2026");
+  await until("the question", () => dialog.open);
+  assert.match(dialog.textContent, /160 bytes of the patch are not shown on this page yet\./);
+  dialog.open = false;
+  button(slot, "Show more").onclick();
+  await until("all of it", () => draw() && /That is all of it/.test(slot.textContent));
+  await press("Apply\u2026");
+  await until("the question again", () => dialog.open);
+  assert.doesNotMatch(dialog.textContent, /not shown/);
+});
+
+test("all that can be chosen is not all where the page cannot name every file", async () => {
+  const files = [{ path: "a", added: 1, deleted: 0 }, { path: "b", added: 1, deleted: 0 }];
+  const boxes = (node) => (node.nodeName === "input" ? [node] : node.childNodes.flatMap(boxes));
+  for (const [more_files, named] of [[2, ["a", "b"]], [0, undefined]]) {
+    const { draw, slot, press } = acting(made(1, { mode: "write", patch: "/p" }), () => ({ result: "fits", total: 2, files, directory: "/r" }));
+    const plain = answer;
+    answer = (path, init) => (path.endsWith("/patch") ? { files, more_files, text: "", next: null, cut: 0, tree: "t" } : plain(path, init));
+    await until("the boxes", () => draw() && boxes(slot).length === 2);
+    for (const box of boxes(slot)) box.onchange({ target: { checked: true } });
+    await press("Apply 2 chosen\u2026");
+    await until("it is sent", () => sent.length);
+    assert.deepEqual(sent[0].files, named, `${more_files} more`);
+  }
+});
+
+test("a machine is looked at only where that is allowed, and says what came of it", async () => {
+  const lab = { name: "lab", state: "available", last: { at: 5, detail: null }, looked_at: 5, facts: ["CPU x: 8 cores, load 1 then"], failed: null, role: "ssh", scheduler: null, submit: null, until: null, data: null, note: null, jobs: [] };
+  const open = (more, read_only = false) => {
+    sent = [];
+    answer = (path, init) => (init.method === "POST" ? { result: "no_answer", message: "no route" } : path === "/overview" ? { read_only, projects: [] } : { ...lab, ...more });
+    forget();
+    const view = machine("lab", () => {});
+    return { view, draw: () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; } };
+  };
+  for (const [more, read_only, all] of [[{}, false, ["Look now\u2026"]], [{}, true, []], [{ state: "disabled" }, false, []], [{ state: "expired" }, false, []], [{ state: "unreachable" }, false, ["Look now\u2026"]]]) {
+    const { draw } = open(more, read_only);
+    draw();
+    await until("the machine", () => /CPU x/.test(draw().textContent));
+    await new Promise((r) => setTimeout(r, 20));
+    assert.deepEqual(offered(draw), all, JSON.stringify([more, read_only]));
+  }
+  const { draw } = open({});
+  await until("the button", () => button(draw(), "Look now\u2026"));
+  button(draw(), "Look now\u2026").onclick();
+  assert.deepEqual(sent, []);
+  button(dialog, "Look now").onclick();
+  assert.match(draw().textContent, /Asking lab/);
+  assert.equal(button(draw(), "Look now\u2026"), undefined, "not twice");
+  await until("the answer", () => /It gave no answer: no route\./.test(draw().textContent));
+  assert.deepEqual(sent.map((s) => s.path), ["/machines/lab/look"]);
+});
+
 const waiting = (kind, run, at, more) => ({ kind, run, project: "repo", project_id: "p1", next: `see ${kind}`, at, ...more });
 const box = (items, total = items.length, at = 1000) => ({ items, total, snapshot_at: at });
 const told = (inbox) => {

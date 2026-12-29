@@ -132,6 +132,10 @@ a.row:hover, button.row:hover { background: var(--press) !important; }
 .facts.wide { grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); }
 .facts details { margin-top: 2px; }
 .facts pre { max-height: 280px; overflow: auto; margin-top: 4px; padding: 6px; background: var(--page); white-space: pre-wrap; overflow-wrap: anywhere; }
+.goal { border-top: 1px solid var(--line); padding: 8px 0; }
+.goal > .facts { margin: 6px 0; }
+.said li { overflow-wrap: anywhere; max-width: 110ch; }
+.changes li { border-top: 1px solid var(--line); padding: 6px 0; overflow-wrap: anywhere; }
 .plain { list-style: none; }
 .plain li + li { margin-top: 3px; }
 summary { cursor: pointer; }
@@ -149,6 +153,7 @@ th.num, td.num { text-align: right; }
 .came .num, .came .tools { white-space: nowrap; flex-wrap: nowrap; }
 .came .tools { margin: 0; }
 .came ~ section { scroll-margin: 44px 0 12px; }
+.picture { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); background: #fff; }
 .came ~ section .lines { max-height: 70vh; overflow: auto; }
 .bench details .facts { gap: 0; margin: 4px 0; }
 .bench .facts > div { padding: 3px 0; }
@@ -317,6 +322,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .line { grid-template-columns: minmax(0, 1fr); padding: 0 6px; }
   .no { display: none; }
   .jump { min-height: 36px; padding: 6px 2px; }
+  section > details > summary { padding: 8px 0; }
   .lines { padding: 6px; }
   .lines.code { padding: 0; }
 

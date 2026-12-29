@@ -410,6 +410,8 @@ async fn an_overview_counts_without_touching_the_repository() {
             git clone -q --bare . ../bare
             git worktree add -q --detach ../copy",
     );
+    // Only touched: Git would like to note that.
+    sh(&repo, "touch -t 200001010000 x");
     let index = std::fs::read(repo.join(".git/index")).unwrap();
     std::fs::create_dir_all(repo.join("sub")).unwrap();
     let seen = overview(&repo.join("sub")).await.unwrap();
