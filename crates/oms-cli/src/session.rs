@@ -177,7 +177,8 @@ fn become_kept(
             "--view would make this terminal read-only for every session; use it on one outside",
         );
     }
-    let here = Here::find(label);
+    let here = std::env::current_dir().ok();
+    let here = here.and_then(|cwd| Here::find(cwd, label));
     if here.is_none() && open.session.is_none() {
         return refuse("this directory does not exist any more; `oms --session NAME` needs none");
     }
@@ -212,12 +213,7 @@ fn become_kept(
         if !on_path(program.get_program()) {
             return Ok(failed(&mut program));
         }
-        let taken = |name: &str| sessions.iter().any(|s| s.info.name == name);
-        let mut more = (2..).map(|n| format!("{}+{n}", here.name));
-        let mut name = here.name.clone();
-        while taken(&name) {
-            name = more.next().expect("a free number exists");
-        }
+        let name = here.free(&sessions);
         match here.create(&name, args) {
             Ok(id) => return Ok(failed(&mut enter(&id, open))),
             Err(_) if list().iter().any(|s| s.info.name == name) => {}
@@ -225,6 +221,47 @@ fn become_kept(
         }
     }
     refuse("other terminals keep opening sessions of this name; try again")
+}
+
+/// More open sessions than a person has on purpose; a page opens no further one.
+#[cfg(feature = "web")]
+const OPENED: usize = 20;
+
+/// Opens Pi in a directory for nobody's terminal yet, unless it is open there: whether it
+/// was opened now, and the name of the session.
+#[cfg(feature = "web")]
+pub fn open_at(dir: &Path) -> Result<(bool, String)> {
+    let refuse = |text: &str| Err(Failure::invalid(text));
+    let paths = Paths::from_env()?;
+    if !Config::load(&paths).map_or(true, |cfg| cfg.tmux) || !has_tmux() {
+        return refuse("sessions need tmux, and `tmux = false` turns them off");
+    }
+    extension(&paths)?;
+    if !on_path(OsStr::new("pi")) {
+        return refuse("`pi` is not in the PATH that `oms web` was started with");
+    }
+    if !std::env::current_exe().is_ok_and(|me| me.is_file()) {
+        return refuse("OMS was updated; start `oms web` anew");
+    }
+    let Some(here) = Here::find(dir.into(), "") else {
+        return refuse("this directory does not exist any more");
+    };
+    let open = |sessions: &[Session]| here.pick(sessions, false).map(|s| s.info.name.clone());
+    let sessions = list();
+    if let Some(name) = open(&sessions) {
+        return Ok((false, name));
+    }
+    if sessions.len() >= OPENED {
+        return Err(Failure::invalid(format!(
+            "{OPENED} sessions are open already; close one, `oms sessions` lists them"
+        )));
+    }
+    let name = here.free(&sessions);
+    match here.create(&name, &["--inside"]) {
+        Ok(_) => Ok((true, name)),
+        // A terminal may have been first.
+        Err(e) => open(&list()).map(|name| (false, name)).ok_or(e),
+    }
 }
 
 /// A server of its own: options set here do not reach the user's sessions.
@@ -314,8 +351,7 @@ struct Here {
 }
 
 impl Here {
-    fn find(label: &str) -> Option<Self> {
-        let cwd = std::env::current_dir().ok()?;
+    fn find(cwd: std::path::PathBuf, label: &str) -> Option<Self> {
         let key = |dir: &Path| -> Option<String> {
             let at = std::fs::metadata(dir).ok()?;
             Some(format!("{}:{}:{label}", at.dev(), at.ino()))
@@ -357,6 +393,14 @@ impl Here {
             .map(|(_, s)| s)
     }
 
+    /// A name that no session has, this one's if possible.
+    fn free(&self, sessions: &[Session]) -> String {
+        let taken = |name: &String| sessions.iter().any(|s| s.info.name == *name);
+        let more = (2..).map(|n| format!("{}+{n}", self.name));
+        let mut names = std::iter::once(self.name.clone()).chain(more);
+        names.find(|n| !taken(n)).expect("a free number exists")
+    }
+
     /// Starts this binary with `args` in a new session and returns tmux's id of it.
     fn create(&self, name: &str, args: &[&str]) -> Result<String> {
         let wrong = |e: String| Failure::invalid(format!("cannot start a session: {e}"));
@@ -373,7 +417,7 @@ impl Here {
             // For keys such as Shift+Enter; older versions do not know these.
             .args(["set-option", "-gq", "extended-keys", "on", ";"])
             .args(["set-option", "-gq", "extended-keys-format", "csi-u", ";"])
-            // The directory is that of this process: `-c` would expand a `#` in it.
+            // The directory is that of tmux itself: `-c` would expand a `#` in it.
             .args(["new-session", "-dP", "-F", "#{session_id}", "-s", name]);
         // Some terminals do not tell it.
         if let Ok(size) = rustix::termios::tcgetwinsize(std::io::stdout())
@@ -388,7 +432,8 @@ impl Here {
         new.args([";", "set-option", "-t", &target, "@oms-dir"]);
         new.arg(OsStr::from_bytes(&directory));
         new.args([";", "set-option", "-Ft", &target, "@oms-pane", "#{pane_id}"]);
-        let out = new.output().map_err(|e| wrong(e.to_string()))?;
+        let out = new.current_dir(&self.cwd).output();
+        let out = out.map_err(|e| wrong(e.to_string()))?;
         let (id, said) = (text(&out.stdout), text(&out.stderr));
         // With an id the program runs, so it must be seen whatever went wrong after that.
         if id.is_empty() {

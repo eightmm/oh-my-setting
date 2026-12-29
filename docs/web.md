@@ -60,6 +60,11 @@ It can
 - write to a conversation that is open in Pi, now or after the turn, and end the turn. The page
   says what became of each message. The text goes to Pi as you wrote it: commands (`/…`, `!…`)
   are refused, as are control and invisible characters and more than 16 KiB.
+- open Pi in a project that OMS knows, in its folder, in a session as `oms` makes one there. If one
+  is open, it is named instead. No model is called. The session goes on when `oms web` ends and
+  has the environment that `oms web` was started with, so start that in a terminal or in tmux and
+  not as a service. If Pi asks something first, such as whether it may trust the folder, answer
+  in its terminal: `oms --session NAME`. For a second session of a folder there is `oms --new`.
 - instruct an agent at work that a conversation in Pi started, while that is open there.
 - cancel an agent or a command of this computer, one run at a time. That is a request: the
   run ends when its owner has stopped it. If the process that owned it is gone, its worker is
@@ -100,7 +105,7 @@ the browser leaves, and what the run then shows is what happened. `oms web stop`
 15 seconds for one, but not for another machine.
 
 Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
-after: when, which login (by a name that opens nothing), what, for which run, machine or
+after: when, which login (by a name that opens nothing), what, for which run, machine, project or
 conversation, and what came of it, `unknown` where it may have been done. Of a message it has the id and the length,
 never the text. A look at what a patch would do is not among them, though it counts for the limits. Where
 the first cannot be written nothing is done. At 1 MiB it begins anew and the one before is kept

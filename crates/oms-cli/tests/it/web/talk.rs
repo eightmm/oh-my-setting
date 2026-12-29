@@ -101,6 +101,12 @@ impl Pi {
                 return Ok(());
             }
             let asked: Value = serde_json::from_str(&line)?;
+            // The real one does nothing for an asker that has left.
+            io.set_nonblocking(true)?;
+            if io.read(&mut [0]).is_ok() {
+                return Ok(());
+            }
+            io.set_nonblocking(false)?;
             hears.lock().unwrap().push(asked.clone());
             match answer(&said, &asked) {
                 Some(text) => io.write_all(text.as_bytes()),
@@ -955,4 +961,142 @@ fn whether_a_message_got_there_is_said_only_when_it_is_known() {
     for word in ["run the tests", "hunter2", "model", "does not know"] {
         assert!(!log.contains(word), "{log}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pi_is_opened_once_in_a_project_and_outlives_the_server() {
+    let Some(mut desk) = crate::session::Desk::new() else {
+        return;
+    };
+    // The user's systemd is not needed for this.
+    desk.rig.env.retain(|(name, _)| name != "XDG_RUNTIME_DIR");
+    let rig = &desk.rig;
+    save(&store(rig), &record(rig, "r1", 5, RunStatus::Succeeded));
+    // The server runs in the other one. A tmux format would read this name.
+    let second = rig.home.join("#{pid}");
+    let run = |args: &[&str]| {
+        let mut git = std::process::Command::new("git");
+        let git = git.args(args).env("HOME", &rig.home);
+        assert!(git.status().unwrap().success());
+    };
+    run(&[
+        "clone",
+        "-q",
+        rig.repo.to_str().unwrap(),
+        second.to_str().unwrap(),
+    ]);
+    let mut there = record(rig, "r2", 5, RunStatus::Succeeded);
+    there.cwd = second.display().to_string();
+    save(&store(rig), &there);
+    let mut web = Web::acting(rig);
+    let all = web.read("/projects")["projects"].take();
+    let id = |root: &Path| {
+        let root = root.display().to_string();
+        let mut all = all.as_array().unwrap().iter();
+        all.find(|p| p["root"] == root).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (id, other) = (id(&rig.repo), id(&second));
+    // One that may only read, and another site.
+    let path = format!("/api/v1/projects/{id}/open");
+    let writes = web.cookie.clone();
+    web.code = rig.json(&["web", "link"])["code"].as_str().unwrap().into();
+    web.log_in();
+    let ours = web.ours();
+    let got = web.send("POST", &path, &ours, "{}").refused();
+    assert_eq!((got.0, &*got.1), (403, "read_only"));
+    web.cookie = writes;
+    let theirs = ours.replace("127.0.0.1", "localhost");
+    assert_eq!(web.send("POST", &path, &theirs, "{}").status, 403);
+
+    let open = |body: Value| post(&web, &format!("projects/{id}/open"), &body);
+    assert_eq!(open(json!({"directory": "/"})).status, 400);
+    let got = post(&web, "projects/x/open", &json!({}));
+    assert_eq!(got.refused().0, 404);
+
+    // Each refusal opens nothing.
+    let away = rig.home.join("away");
+    let refused = |why: &str| {
+        let got = open(json!({})).refused();
+        assert_eq!((got.0, &*got.1), (409, "refused"), "{}", got.2);
+        assert!(got.2.contains(why), "{}", got.2);
+        assert_eq!(desk.tmux.run(&["list-sessions"]), "", "{why}");
+    };
+    rig.put(".config/oms/config.toml", "tmux = false\n");
+    refused("`tmux = false`");
+    fs::remove_file(rig.home.join(".config/oms/config.toml")).unwrap();
+    for (path, why) in [
+        (rig.home.join("bin/pi"), "`pi` is not in the PATH"),
+        (rig.home.join(".local/share/oms/pi"), "not installed"),
+        (rig.repo.clone(), "not where OMS knows it"),
+    ] {
+        fs::rename(&path, &away).unwrap();
+        refused(why);
+        fs::rename(&away, &path).unwrap();
+    }
+    // Another repository at its path is another project.
+    fs::rename(&rig.repo, &away).unwrap();
+    fs::create_dir(&rig.repo).unwrap();
+    rig.git(&["init", "-q"]);
+    refused("not where OMS knows it");
+    fs::remove_dir_all(&rig.repo).unwrap();
+    fs::rename(&away, &rig.repo).unwrap();
+
+    // Two clicks at once.
+    let all = std::thread::scope(|s| {
+        let two = [0, 1].map(|_| s.spawn(|| said(&open(json!({})))));
+        two.map(|t| t.join().unwrap())
+    });
+    let opened = sample()["http"]["opened"].clone();
+    let already = json!({"result": "already", "terminal": "repo"});
+    assert!(all.contains(&(200, opened)), "{all:?}");
+    assert!(all.contains(&(200, already.clone())), "{all:?}");
+    let format = "#{session_name} #{pane_current_path}";
+    let shown = || desk.tmux.run(&["list-panes", "-a", "-F", format]);
+    let here = format!("repo {}\n", rig.repo.display());
+    eventually("Pi runs there", || {
+        desk.opened().lines().count() == 1 && shown() == here
+    });
+    assert!(desk.opened().contains(" pi "), "{}", desk.opened());
+    assert_eq!(said(&open(json!({}))), (200, already));
+    let got = said(&post(&web, &format!("projects/{other}/open"), &json!({})));
+    assert_eq!(
+        got,
+        (200, json!({"result": "opened", "terminal": "--pid-"}))
+    );
+    let format = "#{pane_current_path}";
+    let path = desk
+        .tmux
+        .run(&["list-panes", "-t", "=--pid-:", "-F", format]);
+    assert_eq!(path, format!("{}\n", second.display()));
+    desk.tmux.run(&["kill-session", "-t", "=--pid-:"]);
+    let log = rig.read(ACTIONS);
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(
+        (&last["act"], &last["project"]),
+        (&json!("open"), &json!(other))
+    );
+
+    drop(web);
+    assert_eq!(shown(), here);
+    let pid = desk.opened().split(' ').next().unwrap().to_string();
+    assert!(crate::rig::alive(&pid));
+    // A person has no more than these on purpose.
+    desk.tmux.run(&["rename-session", "-t", "repo", "s0"]);
+    desk.tmux
+        .run(&["set-option", "-t", "s0", "@oms-place", "0:0:"]);
+    for n in 1..20 {
+        desk.tmux
+            .run(&["new-session", "-d", "-s", &format!("s{n}"), "cat"]);
+    }
+    let web = Web::acting(rig);
+    let got = post(&web, &format!("projects/{id}/open"), &json!({})).refused();
+    assert!(
+        got.0 == 409 && got.2.starts_with("20 sessions are open"),
+        "{}",
+        got.2
+    );
 }

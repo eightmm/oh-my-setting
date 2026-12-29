@@ -1,13 +1,15 @@
 //! What a login that was given for it may do. Each action is a function of the core, runs off
 //! the loop to its end whether or not the browser is still there, and is kept in a log. The
 //! run's record is the truth about it, and not the reply. Some are for no run: to look at a
-//! machine now, and to write to a conversation in Pi, which is asked for it (see `talk`).
+//! machine now, to open Pi in a project, and to write to a conversation in Pi, which is asked
+//! for it (see `talk`).
 use super::{
     Server, api,
     http::{Refusal, Reply, told},
     login::{Door, Known, acts},
-    talk,
+    project, talk,
 };
+use crate::session;
 use hyper::{
     HeaderMap, Request, StatusCode,
     body::Incoming,
@@ -49,6 +51,8 @@ const FILES: usize = 200;
 const STOP: Duration = Duration::from_secs(150);
 /// Longer than another session of OMS may look at the same one first, and then we.
 const LOOK: Duration = Duration::from_secs(120);
+/// For tmux to begin a session.
+const OPEN: Duration = Duration::from_secs(10);
 /// How long the end of the server waits for what is under way.
 const LAST: Duration = Duration::from_secs(15);
 /// From this size on the log begins anew, and the one before it is kept.
@@ -60,6 +64,8 @@ pub struct Acts {
     stopping: watch::Sender<bool>,
     /// One machine is looked at at a time.
     look: Semaphore,
+    /// And one session begun.
+    open: Arc<Semaphore>,
     /// `actions.jsonl`, written by one at a time.
     log: Mutex<PathBuf>,
 }
@@ -75,13 +81,18 @@ pub enum Verb {
     /// To a conversation, and the end of its turn.
     Send,
     Halt,
+    Open,
 }
 
-/// The action that a path below `/api/v1/` stands for, and the run, machine or conversation
-/// it is for.
+/// The action that a path below `/api/v1/` stands for, and the run, machine, project or
+/// conversation it is for.
 pub fn verb(path: &str) -> Option<(Verb, &str)> {
     if let Some(name) = path.strip_prefix("machines/") {
         return Some((Verb::Look, name.strip_suffix("/look")?));
+    }
+    if let Some(rest) = path.strip_prefix("projects/") {
+        let (id, verb) = rest.split_once('/')?;
+        return (verb == "open").then_some((Verb::Open, id));
     }
     if let Some(rest) = path.strip_prefix("sessions/") {
         return match rest.split_once('/')? {
@@ -112,6 +123,7 @@ enum Act {
     Tell(talk::Instruction),
     Send(talk::Message),
     Halt(Turn),
+    Open,
 }
 
 #[derive(Deserialize)]
@@ -167,6 +179,7 @@ impl Verb {
             Self::Cancel => parse(body, "{}").map(|Nothing {}| Act::Cancel),
             Self::Stop => parse(body, "{}").map(|Nothing {}| Act::Stop),
             Self::Look => parse(body, "{}").map(|Nothing {}| Act::Look),
+            Self::Open => parse(body, "{}").map(|Nothing {}| Act::Open),
             Self::Verdict => {
                 let form = "{\"verdict\": \"accepted\" or \"rejected\"}";
                 let said: Judged = parse(body, form)?;
@@ -218,6 +231,7 @@ impl Act {
             Self::Cancel => json!({"act": "cancel"}),
             Self::Stop => json!({"act": "stop"}),
             Self::Look => json!({"act": "look"}),
+            Self::Open => json!({"act": "open"}),
             Self::Verdict(verdict) => json!({"act": "verdict", "verdict": verdict}),
             Self::Apply(apply) => {
                 let files = apply.files.as_ref().map(Vec::len);
@@ -259,6 +273,10 @@ pub async fn act(
         Act::Send(_) | Act::Halt(_) => {
             talk::known(id)?;
             "session"
+        }
+        Act::Open => {
+            project::project(server, id).await?;
+            "project"
         }
         _ => {
             api::of_run(server, id, |_, _| Ok(Value::Null)).await?;
@@ -321,6 +339,7 @@ impl Acts {
             recent: Mutex::default(),
             stopping: watch::Sender::default(),
             look: Semaphore::new(1),
+            open: Arc::new(Semaphore::new(1)),
             log: Mutex::new(dir.join("actions.jsonl")),
         }
     }
@@ -436,6 +455,7 @@ async fn run(server: &Server, id: &str, act: &Act) -> Done {
         Act::Tell(what) => talk::tell(server, id, what).await,
         Act::Send(what) => talk::send(server, id, what).await,
         Act::Halt(what) => talk::stop(server, id, what.turn).await,
+        Act::Open => open(server, id).await,
     }
 }
 
@@ -496,6 +516,39 @@ async fn look(server: &Server, name: &str) -> Done {
         None => json!({"result": "looked"}),
     };
     Ok((StatusCode::OK, body))
+}
+
+/// Opens Pi in a project, where OMS knows it to be, or says that it is open there.
+async fn open(server: &Server, id: &str) -> Done {
+    let known = registry::load(&server.manager.store).map_err(refused)?;
+    let project = known.entries().find(|e| e.id == id);
+    let project = project.ok_or_else(|| Refusal::missing(format!("unknown project `{id}`")))?;
+    // Another one may be at its path by now.
+    let here = known.presence(project) == (Presence::Here, false);
+    let root = project.root.clone().filter(|_| here).ok_or_else(|| {
+        let why = "this project is not where OMS knows it, so nothing was opened";
+        Refusal::new(StatusCode::CONFLICT, "refused", why)
+    })?;
+    // A tmux that hangs takes this one place, and no more of those for all actions.
+    let by = Instant::now() + OPEN;
+    let place = timeout(OPEN, server.acts.open.clone().acquire_owned()).await;
+    let place =
+        place.map_err(|_| Refusal::busy("another session is being opened; wait for that"))?;
+    let work = tokio::task::spawn_blocking(move || {
+        let _place = place;
+        session::open_at(&root)
+    });
+    let left = by.saturating_duration_since(Instant::now());
+    let late = |_| {
+        let why = "tmux does not answer; Pi may have been opened all the same";
+        Refusal::new(StatusCode::GATEWAY_TIMEOUT, "timeout", why)
+    };
+    let done = timeout(left, work).await.map_err(late)?;
+    let done = done
+        .map_err(|e| Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "unknown", e.to_string()))?;
+    let (new, name) = done.map_err(refused)?;
+    let result = if new { "opened" } else { "already" };
+    Ok((StatusCode::OK, json!({"result": result, "terminal": name})))
 }
 
 /// Ends a run on another machine, which is asked for it: only this and a look connect anywhere.
