@@ -650,12 +650,12 @@ const PARTS = {
     await t.until("it is in the conversation", async () => !(await page.locator(".mine").count()));
     const before = pi.got.length;
     await send("two", "drop");
-    await t.says("Not known whether it arrived. \u201cSend again\u201d cannot deliver it twice.");
+    await t.says("Not known whether it arrived. \u201cSend again\u201d sends the same one, not a second.");
     await shot("unsure");
     await sleep(2500);
     ok("it is not sent again by itself", pi.got.length === before + 1);
     await page.reload();
-    await t.says("\u201cSend again\u201d cannot deliver it twice.", "nor forgotten by a reload");
+    await t.says("\u201cSend again\u201d sends the same one, not a second.", "nor forgotten by a reload");
     ok("nor by a reload", pi.got.length === before + 1);
     await page.click(`button:text-is("Send again")`);
     await t.says("Pi has it.");
@@ -776,7 +776,7 @@ const PARTS = {
     t.quiet = true;
     pi.next.push("drop");
     await page.keyboard.press("Control+Enter");
-    await t.says("Not known whether it arrived. \u201cSend again\u201d cannot deliver it twice.");
+    await t.says("Not known whether it arrived. \u201cSend again\u201d sends the same one, not a second.");
     t.quiet = false;
     await t.look("tell-unsure");
     await page.click('button:text-is("Send again")');

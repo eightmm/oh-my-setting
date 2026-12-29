@@ -327,7 +327,20 @@ whether the model sees any; a Pi without that field takes none.
 A message has an id that the page makes. Pi keeps it with the message in the conversation, so the
 same id is not delivered twice, also after Pi or the web was started again. If another Pi process
 got the message first, Pi looks for the id in the file of the conversation too, and says `unknown`
-if it cannot read that file. The id is not sent to a model. What became of a message:
+if it cannot read that file. The id is not sent to a model.
+
+Another extension of Pi can change the words of a message or drop its id. OMS then adds an entry
+`oms-web` to the conversation, which no model gets and the terminal does not show: it names the entry
+of the message, or says that nobody can. The same id sent again after a restart, or to another Pi, is
+then `delivered` or `unknown`, and Pi does not get it again. Two gaps stay:
+
+- Some are noted late: one that an extension took for itself 10 to 60 seconds later or when Pi leaves
+  the conversation, and a changed one that had waited in Pi's queue, or came after a typed prompt that
+  was taken back, at the end of the turn. If Pi is killed before that, the same message sent again
+  is given to Pi once more.
+- One that only waited beside a changed one can be `unknown` after Pi has quit, though it never arrived.
+
+What became of a message:
 
 | State | Means |
 |---|---|

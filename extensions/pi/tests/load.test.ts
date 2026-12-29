@@ -1345,7 +1345,32 @@ test("a real Pi that is stopped, slow, busy or gone on tells the web so and deli
 	}
 });
 
-test("a message that waited in another Pi until this one had read the file is not delivered again", async () => {
+test("a picture that Pi makes smaller changes nothing about its message", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	const { requests, close } = await model(r.home, (turn) => `answer ${turn}`);
+	const models = join(r.home, ".pi/agent/models.json");
+	writeFileSync(models, readFileSync(models, "utf8").replace('{"id":"local"', '{"input":["text","image"],"inputLimits":{"images":{"resize":{"maxWidth":4}}},"id":"local"'));
+	const name = `${id(1)}.png`;
+	mkdirSync(join(state, "../web/pictures"), { recursive: true });
+	writeFileSync(join(state, "../web/pictures", name), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAAAAADhZOFXAAAADElEQVR42mNgoA4AAABIAAEQRe/SAAAAAElFTkSuQmCC", "base64"));
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/local");
+	try {
+		const path = await listening(state, session);
+		await send(path, 1, "what is this", { pictures: [name] });
+		await until("its answer", async () => (await look(path)).state === "idle" && requests.length === 1);
+		assert.match(JSON.stringify(requests), /what is this\\n\\n\[Image: original 8x8, displayed at 4x4/);
+		assert.deepEqual(await states(path), { 1: "begun" });
+		assert.doesNotMatch(readFileSync(readdirSync(join(r.home, "sessions")).map((name) => join(r.home, "sessions", name))[0] as string, "utf8"), /oms-web/);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+for (const [strips, what] of [["", "delivered"], ["strip the id and ", "unknown"]] as const) test(`a message that waited in another Pi until this one had read the file is not delivered again (${what})`, async () => {
+	const text = `${strips}delete the oldest backup`;
 	const r = rig();
 	const state = shortState(r.home);
 	const held = Promise.withResolvers<void>();
@@ -1353,7 +1378,7 @@ test("a message that waited in another Pi until this one had read the file is no
 		if (turn === 2) await held.promise;
 		return `answer ${turn}`;
 	});
-	const args = ["--session-dir", join(r.home, "sessions"), "--model", "local/local"];
+	const args = ["--session-dir", join(r.home, "sessions"), "--model", "local/local", "-e", helper(r)];
 	const one = start(r.repo, ...args);
 	let two: ReturnType<typeof start> | undefined;
 	try {
@@ -1362,7 +1387,7 @@ test("a message that waited in another Pi until this one had read the file is no
 		await until("the first answer", async () => (await look(path)).state === "idle" && requests.length === 1);
 		await send(path, 2, "long work");
 		await until("the second request", () => requests.length === 2);
-		assert.equal((await send(path, 3, "delete the oldest backup")).state, "handed");
+		assert.equal((await send(path, 3, text)).state, "handed");
 		const { boot } = await look(path);
 		const file = readdirSync(join(r.home, "sessions")).map((name) => join(r.home, "sessions", name))[0] as string;
 		two = start(r.repo, ...args, "--session", file);
@@ -1371,10 +1396,11 @@ test("a message that waited in another Pi until this one had read the file is no
 		await until("the queued one", async () => (await states(path))[3] === "begun" && (await look(path)).state === "idle");
 		await one.stop();
 		const before = requests.length;
-		assert.deepEqual(await send(other, 3, "delete the oldest backup", { first: { boot, age: 600 } }), { v: 1, state: "delivered", why: "another Pi process has written it" });
+		const why = strips ? "another Pi process may have it" : "another Pi process has written it";
+		assert.deepEqual(await send(other, 3, text, { first: { boot, age: 600 } }), { v: 1, state: what, why });
 		await new Promise((r) => setTimeout(r, 300));
 		assert.equal(requests.length, before);
-		assert.equal(readFileSync(file, "utf8").split(`"omsId":"${id(3)}"`).length, 2);
+		assert.equal(readFileSync(file, "utf8").split(strips ? `"data":{"id":"${id(3)}","entry":"` : `"omsId":"${id(3)}"`).length, 2);
 	} finally {
 		held.resolve();
 		await one.stop();
@@ -1384,7 +1410,7 @@ test("a message that waited in another Pi until this one had read the file is no
 	}
 });
 
-for (const order of ["after", "before"]) test(`what an extension loaded ${order} OMS changes, takes or strips is never called lost or returned`, async () => {
+for (const order of ["after", "before"]) test(`what an extension loaded ${order} OMS changes, takes or strips is never called lost or returned, nor given to Pi again`, async () => {
 	const r = rig();
 	const state = shortState(r.home);
 	let hold: PromiseWithResolvers<void> | undefined;
@@ -1393,10 +1419,11 @@ for (const order of ["after", "before"]) test(`what an extension loaded ${order}
 		return `answer ${turn}`;
 	});
 	const both = ["-e", join(import.meta.dirname, "../src/oms.ts"), "-e", helper(r)];
-	const session = launch(r.repo, ["--session-dir", join(r.home, "sessions"), "--model", "local/local", ...(order === "after" ? both : [...both.slice(2), ...both.slice(0, 2)])], { oms: false });
+	const args = ["--session-dir", join(r.home, "sessions"), "--model", "local/local", ...(order === "after" ? both : [...both.slice(2), ...both.slice(0, 2)])];
+	let session = launch(r.repo, args, { oms: false });
 	const idle = (path: string, turns: number) => until(`${turns} requests and rest`, async () => requests.length === turns && (await look(path)).state === "idle");
 	try {
-		const path = await listening(state, session);
+		let path = await listening(state, session);
 		await send(path, 1, "strip the id");
 		await idle(path, 1);
 		assert.equal((await states(path))[1], "begun");
@@ -1409,16 +1436,15 @@ for (const order of ["after", "before"]) test(`what an extension loaded ${order}
 		await idle(path, 3);
 		assert.match(JSON.stringify(requests[2].messages), /change this, in short/);
 		assert.doesNotMatch(JSON.stringify(requests), /take this/);
-		// One loaded before leaves nothing to see, so only time tells, or the end of the session.
-		const known = order === "after" ? "unknown" : "handed";
-		assert.deepEqual(await states(path), { 1: "begun", 2: "begun", 3: known, 4: known });
+		// What one loaded before took leaves nothing to see, so only time tells, or the end of the session.
+		assert.deepEqual(await states(path), { 1: "begun", 2: "begun", 3: "unknown", 4: order === "after" ? "unknown" : "handed" });
 		// Changed and answered while another one still waits.
 		hold = Promise.withResolvers<void>();
 		await send(path, 5, "more work");
 		await until("the fourth request", () => requests.length === 4);
 		await send(path, 6, "change that");
 		await send(path, 7, "wait here", { when: "after" });
-		const { session: old } = await look(path);
+		const { session: old, boot } = await look(path);
 		hold.resolve();
 		hold = Promise.withResolvers<void>();
 		await until("the fifth request", () => requests.length === 5);
@@ -1426,6 +1452,23 @@ for (const order of ["after", "before"]) test(`what an extension loaded ${order}
 		await session.until(/"id":"new"[^\n]*"success":true/);
 		const was = async (n: number) => (await send(path, n, "x", { session: old })).was.state;
 		assert.deepEqual([await was(3), await was(4), await was(6)], ["unknown", "unknown", "unknown"]);
+		hold.resolve();
+
+		await session.stop("SIGKILL");
+		const dir = join(r.home, "sessions");
+		const file = readdirSync(dir).map((name) => join(dir, name)).find((at) => at.includes(old)) as string;
+		session = launch(r.repo, [...args, "--session", file], { oms: false });
+		path = await listening(state, session);
+		const before = requests.length;
+		const again = async (n: number, text: string) => (await send(path, n, text, { first: { boot, age: 600 } })).state;
+		assert.equal(await again(1, "strip the id"), "delivered");
+		assert.deepEqual([await again(3, "change this"), await again(4, "take this"), await again(6, "change that")], ["unknown", "unknown", "unknown"]);
+		// Noted before the model is asked, so a Pi that dies while it answers has written it.
+		hold = Promise.withResolvers<void>();
+		await send(path, 8, "change it all");
+		await until("the next request", () => requests.length === before + 1);
+		assert.ok(readFileSync(file, "utf8").includes(`"customType":"oms-web","data":{"id":"${id(8)}","entry":null}`));
+		assert.doesNotMatch(JSON.stringify(requests), /oms-web|omsId|0{31}[1-8]/);
 	} finally {
 		hold?.resolve();
 		await session.stop();

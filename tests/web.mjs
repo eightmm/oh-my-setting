@@ -999,7 +999,7 @@ test("a message without an answer is looked for, and sent again only by the user
     const { type, press, text, field, mine, look, state, draw, view } = await talking({ post: (...a) => post(...a) });
     type("run it");
     press();
-    await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d cannot deliver it twice\./.test(mine()[0]));
+    await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d sends the same one, not a second\./.test(mine()[0]));
     assert.equal(field().value, "", "it is not a draft too");
     await look();
     await look();
@@ -1422,7 +1422,7 @@ test("a running worker is told something, once, and only where it can take it", 
   const field = () => draw().querySelector("textarea");
   field().oninput({ target: { value: chat.tell.text } });
   button(draw(), "Tell it").onclick();
-  await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d cannot deliver it twice/.test(text()));
+  await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d sends the same one, not a second/.test(text()));
   assert.deepEqual(Object.keys(sent[0]).filter((k) => !["path", "headers"].includes(k)).sort(), Object.keys(chat.tell).sort());
   assert.equal(sent[0].path, "/runs/r1/tell");
   reply = chat.told;

@@ -85,7 +85,7 @@ async function open(work: (r: {
 	const host = { session: () => SESSION, barred: async () => undefined as string | undefined, busy: () => false };
 	const given: Any[] = [];
 	const core: Any = { started: false, call: async () => assert.fail("nothing starts a core") };
-	const api = { on: (event: string, handler: Any) => void (handlers[event] ??= []).push(handler), sendUserMessage: (text: string, how: object) => given.push([text, how]) };
+	const api = { on: (event: string, handler: Any) => void (handlers[event] ??= []).push(handler), sendUserMessage: (text: string, how: object) => given.push([text, how]), appendEntry: (customType: string, data: object) => entries.add(`o${entries.getEntries().length}`, { type: "custom", customType, data }) };
 	chat(api as unknown as ExtensionAPI, core, host);
 	try {
 		before(path);
@@ -485,7 +485,20 @@ test("pictures go with their words to a model that sees them, and those of an en
 	});
 });
 
+/** What the extension noted in the conversation, and what a new process makes of a message that was sent before. */
+const notes = (entries: Any) => entries.getEntries().filter((e: Any) => e.customType === "oms-web").map((e: Any) => e.data);
+const later = async (entries: Any, n: number, file?: string) => {
+	let got: Any[] = [];
+	await open(async ({ path, ctx, given }) => {
+		ctx.sessionManager.getSessionFile = () => file;
+		const { state } = await ask(path, { op: "send", id: id(n), text: `do ${n}`, when: "now", first: { boot: "00000000", age: 600 } });
+		got = [state, given.length];
+	}, entries);
+	return got;
+};
+
 test("a message whose id another extension dropped is in the conversation all the same", async () => {
+	const entries = sample();
 	await open(async ({ path, ctx, emit }) => {
 		const state = async (n: number) => (await look(path)).sent.find((m: Any) => m.id === id(n));
 		const give = async (n: number) => {
@@ -497,20 +510,78 @@ test("a message whose id another extension dropped is in the conversation all th
 		ctx.sessionManager.add("n1", { type: "custom", customType: "of another extension" });
 		ctx.sessionManager.add("n2", said({ role: "user", content: "do 1" }));
 		assert.deepEqual([(await state(1)).state, (await state(1)).entry], ["delivered", "n2"]);
+		assert.deepEqual(notes(entries), [{ id: id(1), entry: "n2" }]);
 		// Not stored, and the next message is another one.
 		await give(2);
 		ctx.sessionManager.add("n3", said({ role: "assistant", content: [] }));
 		ctx.sessionManager.add("n4", said({ role: "user", content: "typed" }));
 		await emit("agent_settled");
 		assert.equal((await state(2)).state, "lost");
-	});
+		await give(3);
+		entries.add("n5", said({ role: "user", content: "do 3", omsId: undefined }));
+		assert.equal((await state(3)).entry, "n5");
+	}, entries);
+	assert.deepEqual(notes(entries).slice(1), [{ id: id(3), entry: "n5" }]);
+	assert.deepEqual([await later(entries, 1), await later(entries, 3)], [["delivered", 0], ["delivered", 0]], "after a restart too");
 	// The first entry of all, and then the same words from the terminal.
 	await open(async ({ path, ctx, emit }) => {
 		await ask(path, { op: "send", id: id(1), text: "hello", when: "now" });
 		await emit("input", { source: "extension", text: "hello" });
 		assert.equal((await taken(emit, ctx, "hello", "e1")).omsId, id(1));
 		assert.equal((await taken(emit, ctx, "hello", "e2")).omsId, undefined);
+		await look(path);
+		assert.deepEqual(notes(ctx.sessionManager), [], "nobody had a hand in it");
 	}, session([]));
+});
+
+test("a message that another extension changed is not given to Pi again by a new process", async () => {
+	const input = (n: number, more = {}) => ({ source: "extension", text: `do ${n}`, ...more });
+	for (const order of ["after", "before"]) {
+		const entries = sample();
+		await open(async ({ path, ctx, emit }) => {
+			const states = async () => (await look(path)).sent.map((m: Any) => m.state);
+			for (const n of [1, 2]) await ask(path, { op: "send", id: id(n), text: `do ${n}`, when: "now" });
+			await emit("input", input(1, order === "before" ? { text: "do 1, in short" } : {}));
+			if (order === "before") assert.deepEqual(await states(), ["unknown", "unknown"], "it could be either");
+			await taken(emit, ctx, "do 1, in short", "n1");
+			await emit("input", input(2));
+			// Before the model is asked.
+			await emit("context", { messages: [] });
+			assert.deepEqual(await states(), ["unknown", "handed"]);
+			assert.deepEqual(notes(entries)[0], { id: id(1), entry: null });
+			await taken(emit, ctx, "do 2", "n2");
+			assert.deepEqual(await states(), ["unknown", "delivered"]);
+		}, entries);
+		assert.deepEqual([await later(entries, 1), await later(entries, 2)], [["unknown", 0], ["delivered", 0]], order);
+	}
+
+	// What waited beside it and went back into the input line is known as before.
+	const entries = sample();
+	await open(async ({ path, ctx, emit }) => {
+		for (const n of [1, 2]) {
+			await ask(path, { op: "send", id: id(n), text: `do ${n}`, when: "after" });
+			await emit("input", input(n, { streamingBehavior: "followUp" }));
+		}
+		await taken(emit, ctx, "do 1, in short", "n1");
+		assert.deepEqual([(await look(path)).sent.map((m: Any) => m.state), notes(entries)], [["handed", "handed"], []], "it may be on its way");
+		ctx.ui.getEditorText = () => "do 2";
+		await emit("agent_settled");
+		assert.deepEqual((await look(path)).sent.map((m: Any) => m.state), ["unknown", "returned"]);
+	}, entries);
+	assert.deepEqual(notes(entries), [{ id: id(1), entry: null }]);
+
+	// Another Pi noted it after this one had read the file. The note may lie across two pieces of it.
+	const file = join(mkdtempSync(join(tmpdir(), "oms-chat-")), "talk.jsonl");
+	const line = `{"type":"custom","customType":"oms-web","data":{"id":"${id(1)}","entry":null},"id":"n2"}\n`;
+	try {
+		for (const before of [0, 1024 * 1024 - 80, 1024 * 1024 - 20]) {
+			writeFileSync(file, `${" ".repeat(before)}${line}`);
+			assert.deepEqual(await later(sample(), 1, file), ["unknown", 0], `${before} bytes before it`);
+		}
+		assert.deepEqual(await later(sample(), 2, file), ["handed", 1], "it tells of no other");
+	} finally {
+		rmSync(join(file, ".."), { recursive: true });
+	}
 });
 
 test("a run in a session that Pi has left is held back only for a message from the web", async () => {

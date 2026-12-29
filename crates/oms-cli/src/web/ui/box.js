@@ -89,7 +89,7 @@ function said(m, idle) {
     case "returned": return ["warn", `Taken back into the terminal's input line; it may have been sent from there. ${AGAIN}`, "back"];
     case "lost": return ["bad", `Not delivered: ${sentence(m.why)}.`, "back"];
     case "unknown": return ["warn", `Not known whether it arrived${m.why ? `: ${sentence(m.why)}` : ""}. ${AGAIN}`, "back"];
-    case "unsure": return m.looked ? ["warn", `Not known whether it arrived. ${m.why ? `The last try was not sent: ${sentence(m.why)}. ` : ""}\u201cSend again\u201d cannot deliver it twice.`, "again"]
+    case "unsure": return m.looked ? ["warn", `Not known whether it arrived. ${m.why ? `The last try was not sent: ${sentence(m.why)}. ` : ""}\u201cSend again\u201d sends the same one, not a second.`, "again"]
       : ["quiet", "No answer came. Looking whether it arrived\u2026"];
     // Of a worker.
     case "queued": return ["quiet", "Kept for its prompt, which has not been sent yet."];
