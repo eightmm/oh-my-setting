@@ -286,7 +286,10 @@ class Tab {
     t.base = base;
     t.quiet = true; // an error in the console is what is asked for
     t.page.on("pageerror", (e) => ok("no script fails", false, e.stack));
-    t.page.on("console", (m) => { if (m.type() === "error" && !t.quiet) ok("nothing in the console", false, `${m.text()} ${m.location().url}`); });
+    // WebKit names a key of the viewport that it does not know, and refuses the style that
+    // Playwright itself adds for a picture.
+    const known = (text) => opt.browser === "webkit" && (/"interactive-widget" not recognized/.test(text) || (opt.out && /^Refused to apply a stylesheet/.test(text)));
+    t.page.on("console", (m) => { if (m.type() === "error" && !t.quiet && !known(m.text())) ok("nothing in the console", false, `${m.text()} ${m.location().url}`); });
     if (code) await t.login(code);
     return t;
   }
@@ -309,6 +312,19 @@ class Tab {
     await sleep(60);
     await this.until(`${hash} is loaded`, async () => !(await this.main()).includes("Loading\u2026"));
   }
+  gap() { return this.page.evaluate(() => document.documentElement.scrollHeight - innerHeight - scrollY); }
+  /// Turns the wheel until the page has left its end. WebKit drops a turn that meets a new entry.
+  async leaves(what) {
+    let turns = 0;
+    await this.until(what, async () => {
+      if (await this.gap() > 300) return true;
+      await this.page.mouse.wheel(0, -900);
+      turns++;
+      await sleep(200);
+      return false;
+    });
+    if (turns > 1) console.log(`     ${what}: ${turns} turns of the wheel`);
+  }
   /// At every size, light and dark: nothing is too wide, cut off or too small to touch.
   async look(name, before) {
     for (const [width, height] of SIZES) {
@@ -321,7 +337,8 @@ class Tab {
           const wide = document.documentElement.clientWidth;
           const at = (e) => e.getBoundingClientRect();
           const told = (all) => all.slice(0, 3).map((e) => e.outerHTML.slice(0, 160)).join(" | ");
-          const all = (what) => [...document.querySelectorAll(what)].filter((e) => at(e).width > 1);
+          // What a closed fold hides has a place too in Firefox, outside of the page.
+          const all = (what) => [...document.querySelectorAll(what)].filter((e) => at(e).width > 1 && e.checkVisibility());
           const scrolled = (e) => { for (let p = e.parentElement; p; p = p.parentElement) if (["auto", "scroll"].includes(getComputedStyle(p).overflowX)) return true; return false; };
           return {
             "scrolls sideways": document.documentElement.scrollWidth > wide ? `${document.documentElement.scrollWidth} of ${wide}` : "",
@@ -435,7 +452,6 @@ const PARTS = {
     const { home, f, t, pi } = await talking(browser);
     await t.look("session");
     const y = () => t.page.evaluate(() => scrollY);
-    const gap = () => t.page.evaluate(() => document.documentElement.scrollHeight - innerHeight - scrollY);
     const { page } = t;
     ok("what comes from Pi is text", await page.evaluate(() => !document.querySelector(".talk b b, .talk script, .talk .words b") && [...document.querySelectorAll(".entries a")].every((a) => /^https?:/.test(a.getAttribute("href")) && a.rel.includes("noopener") && a.textContent === a.getAttribute("href"))), await t.main());
     ok("an address can be opened", (await page.locator('.entries a[href="https://example.invalid/a?b=1"]').count()) === 1);
@@ -444,12 +460,11 @@ const PARTS = {
 
     for (let i = 0; i < 40; i++) pi.say("assistant", `Line ${i} of a long talk.\n\nWith two parts.`);
     await t.says("Line 39 of");
-    ok("the end is followed", (await gap()) < 5, await gap());
+    ok("the end is followed", (await t.gap()) < 5, await t.gap());
     // Somebody reads above, with something opened.
     await page.locator(".call summary").first().click();
     await page.mouse.move(600, 400);
-    await page.mouse.wheel(0, -900);
-    await t.until("it can be left", async () => (await gap()) > 300);
+    await t.leaves("it can be left");
     await sleep(300);
     const mark = await page.evaluate(() => { const e = [...document.querySelectorAll(".entries li")].find((l) => l.getBoundingClientRect().top > 100); return [e.dataset.key, e.getBoundingClientRect().top]; });
     const top = () => page.evaluate((k) => document.querySelector(`[data-key="${k}"]`).getBoundingClientRect().top, mark[0]);
@@ -462,11 +477,10 @@ const PARTS = {
     ok("it tells that there is more", /Newest \(6 more\)/.test(await t.main()), (await t.main()).slice(-300));
     if (opt.out) await page.screenshot({ path: join(opt.out, "session-above.png") });
     await page.click("text=Newest");
-    await t.until("back at the end", async () => (await gap()) < 5);
+    await t.until("back at the end", async () => (await t.gap()) < 5);
     pi.live = null; pi.put({ state: "idle" });
     // More than one page comes at once: what is read stays, and is not mixed with it.
-    await page.mouse.wheel(0, -900);
-    await t.until("it can be left again", async () => (await gap()) > 300);
+    await t.leaves("it can be left again");
     await sleep(300);
     const before = await top();
     const { changed } = pi;
@@ -492,7 +506,7 @@ const PARTS = {
     ok("the field keeps the focus", await box.evaluate((e) => e === document.activeElement));
     await page.reload();
     await t.until("a draft survives a reload", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
-    ok("at the end again", (await gap()) < 5, await gap());
+    ok("at the end again", (await t.gap()) < 5, await t.gap());
     t.quiet = true;
     await page.evaluate(() => sessionStorage.setItem("probe", "1"));
     await t.context.clearCookies();
@@ -588,7 +602,7 @@ const PARTS = {
     for (let i = 0; i < 30; i++) pi.say("assistant", `Line ${i} of a long talk.`);
     await t.says("Line 29 of");
     await page.mouse.move(600, 300);
-    await page.mouse.wheel(0, -900);
+    await t.leaves("it can be left");
     await t.says("Newest");
     pi.next.push("lose");
     t.quiet = true;
