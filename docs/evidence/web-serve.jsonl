@@ -1,0 +1,4 @@
+{"date": "2026-12-29", "real": "a shared Ubuntu server, tailscaled 1.106 of the user's own, userspace networking, no root", "step": "start with --tailscale", "serve_before": {}, "tailnet_served": true, "https_port": 443, "mapping": "Foreground, / to http://127.0.0.1:PORT"}
+{"step": "three rounds from another computer of the tailnet, over a second mapping without TLS", "page": [200, 200, 200], "api_without_login": [401, 401, 401], "by_another_name": [421, 421, 421]}
+{"step": "oms web stop", "serve_after": {}, "client_left": false}
+{"date": "2026-12-29", "real": "this computer, tailscaled as root, no operator set", "step": "start with --tailscale", "tailnet_served": false, "said": "Access denied: serve config denied", "serve_settings_changed": false}
