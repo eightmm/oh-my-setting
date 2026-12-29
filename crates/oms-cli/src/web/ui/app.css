@@ -48,6 +48,7 @@ button:hover:not(:disabled, [aria-disabled]) { background: var(--press); }
 button:is(:disabled, [aria-disabled]) { color: var(--dim); cursor: default; }
 button.main { background: var(--accent); border-color: var(--accent); color: var(--page); font-weight: 600; }
 button.main:hover { background: var(--ink); }
+button.main:is(:disabled, [aria-disabled]) { background: var(--press); border-color: var(--line); color: var(--dim); }
 input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-align: -2px; }
 
 /* Shapes of a state, drawn with borders and cuts: the policy of the page allows no inline picture. */
@@ -333,8 +334,8 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .counts dd { min-width: 28px; text-align: right; }
   .row { padding: 8px 2px; gap: 2px 10px; }
   .row .age { display: block; }
-  .session, .session.alone { grid-template-columns: minmax(0, 1fr) auto; }
-  .session .root { display: block; direction: ltr; text-align: right; }
+  .session, .session.alone { grid-template-columns: minmax(0, 1fr) fit-content(55%); }
+  .session .root { display: block; text-align: right; }
   .session > .where { order: 1; text-align: right; }
   .session > .name { order: 2; }
   .session > .root { order: 3; }
