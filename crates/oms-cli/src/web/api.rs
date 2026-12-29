@@ -92,6 +92,9 @@ pub async fn route(
         server.logins.end(&session)?;
         let mut reply = told(StatusCode::OK, json!({}));
         cookie(&mut reply, "", door, 0);
+        // Such as what somebody began to write.
+        let kept = HeaderValue::from_static("\"storage\"");
+        reply.headers_mut().insert("clear-site-data", kept);
         return Ok(reply);
     }
     if let Some((verb, id)) = act::verb(path) {

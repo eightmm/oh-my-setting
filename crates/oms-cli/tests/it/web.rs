@@ -29,6 +29,8 @@ const ACTS: &str = "Content-Type: application/json\r\nX-OMS-Act: 1\r\n";
 struct Web {
     child: Child,
     port: u16,
+    /// Asked here, as Tailscale does, and not at its port.
+    door: Option<PathBuf>,
     code: String,
     cookie: String,
 }
@@ -113,6 +115,7 @@ impl Web {
         Self {
             child,
             port,
+            door: None,
             code: said["code"].as_str().unwrap().into(),
             cookie: String::new(),
         }
@@ -163,6 +166,9 @@ impl Web {
         )
     }
     fn send(&self, method: &str, path: &str, headers: &str, body: &str) -> Got {
+        if let Some(door) = &self.door {
+            return through(door, self, method, path, headers, body);
+        }
         exchange(self.connect(), &self.request(method, path, headers, body))
     }
     fn get(&self, path: &str) -> Got {
@@ -170,7 +176,10 @@ impl Web {
     }
     /// What the page sends with every action.
     fn ours(&self) -> String {
-        format!("Origin: http://{}\r\n{ACTS}", self.host())
+        match self.door {
+            Some(_) => format!("Origin: https://desk.t.example\r\n{ACTS}"),
+            None => format!("Origin: http://{}\r\n{ACTS}", self.host()),
+        }
     }
     /// An action as the page asks for it: `r1/cancel`.
     fn act(&self, what: &str, body: &Value) -> Got {
@@ -312,18 +321,23 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
         fs::metadata(file).unwrap().permissions().mode() & 0o777
     };
     assert_eq!(mode(""), 0o700);
-    for name in ["sessions.json", "server.json", "lock"] {
+    for name in ["logins.json", "server.json", "lock"] {
         assert_eq!(mode(name), 0o600, "{name}");
     }
-    // It outlives a restart, but not its own end.
+    let out = web.send("POST", "/api/v1/logout", "", "");
+    assert_eq!(out.status, 200, "{}", out.body);
+    assert!(out.head.contains("oms_web=; ") && out.head.contains("max-age=0"));
+    // Also what was not sent yet.
+    let clear = "clear-site-data: \"storage\"\r\n";
+    assert!(out.head.contains(clear), "{}", out.head);
+    assert_eq!(web.get("/api/v1/nowhere").status, 401);
+    // While nobody serves here, others can take the port and are sent the cookie.
+    let code = rig.json(&["web", "link"])["code"].take();
+    web.cookie = cookie(&web.log_in_with(code.as_str().unwrap()));
     let kept = web.cookie.clone();
     drop(web);
     let mut web = Web::start(&rig);
     web.cookie = kept;
-    assert_eq!(web.get("/api/v1/nowhere").status, 404);
-    let out = web.send("POST", "/api/v1/logout", "", "");
-    assert_eq!(out.status, 200, "{}", out.body);
-    assert!(out.head.contains("oms_web=; ") && out.head.contains("max-age=0"));
     assert_eq!(web.get("/api/v1/nowhere").status, 401);
 }
 
@@ -554,7 +568,11 @@ fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
         "bin/xdg-open",
         "#!/bin/sh\necho \"$1\" >$HOME/opened.new; mv $HOME/opened.new $HOME/opened",
     );
-    let web = Web::with(&rig, &["--tailscale", "--open"]);
+    let kept = web.cookie.clone();
+    let mut web = Web::with(&rig, &["--tailscale", "--open"]);
+    // Nobody else can have this way in while OMS is off, so the login goes on.
+    web.cookie = kept;
+    assert_eq!(ask(&web, "GET", overview, ours, "").status, 200);
     let body = json!({"code": web.code}).to_string();
     assert_eq!(
         ask(&web, "POST", "/api/v1/login", &login, &body).status,
@@ -1676,7 +1694,15 @@ fn a_server_nobody_asks_reads_nothing() {
 #[cfg(target_os = "linux")]
 #[test]
 fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
-    let rig = Rig::new();
+    let mut rig = Rig::new();
+    // A login through Tailscale, since only that outlives the server.
+    in_tailnet(&mut rig);
+    rig.env.clear();
+    let start = |args: &[&str]| {
+        let mut web = Web::with(&rig, &[&["--tailscale"], args].concat());
+        web.door = Some(rig.home.join(STATE).join("web/serve.sock"));
+        web
+    };
     let read_only = |web: &Web| web.read("/overview")["read_only"].clone();
     save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
     let undecided = files(&rig.home.join(STATE).join("runs"), &[]);
@@ -1690,7 +1716,8 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     };
     let server = "this server only reads; start it with `oms web --control`";
     let login = "this login only reads; `oms web link --control` prints one that may act";
-    let web = Web::known(&rig);
+    let mut web = start(&[]);
+    web.log_in();
     assert_eq!(read_only(&web), true);
     refused(&web, server);
     let code = fs::read(rig.home.join(STATE).join("web/code")).ok();
@@ -1706,9 +1733,9 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
         all[0].as_object_mut().unwrap().remove("control").unwrap();
     };
     drop(web);
-    edit(&rig, "sessions.json", before);
+    edit(&rig, "logins.json", before);
 
-    let mut web = Web::with(&rig, &["--control"]);
+    let mut web = start(&["--control"]);
     let line =
         "Logins given for it may stop runs, judge results, apply patches and look at machines.\n";
     assert!(text(&rig.cli(&["web", "status"])).contains(line));
@@ -1742,13 +1769,13 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     );
     // What it was given for is worth nothing at a server that only reads.
     drop(web);
-    web = Web::start(&rig);
+    web = start(&[]);
     web.cookie = first.clone();
     assert_eq!(read_only(&web), true);
     refused(&web, server);
     // And all it needs is one that lets it.
     drop(web);
-    web = Web::with(&rig, &["--control"]);
+    web = start(&["--control"]);
     web.cookie = first;
     let got = web.act("r1/verdict", &json!({"verdict": "accepted"}));
     assert_eq!(got.status, 200, "{}", got.body);

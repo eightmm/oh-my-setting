@@ -26,19 +26,22 @@ OMS, start it again. To keep it when you close the terminal, run it inside tmux.
 ## Logging in
 
 The printed address holds a code. It works once, for 10 minutes, and is worth nothing after
-10 wrong tries or once there is a newer one. The browser then stays logged in for 30 days,
-also over a restart. Typing the code works too; small letters and spaces do not matter.
+10 wrong tries or once there is a newer one. On this computer the browser then stays
+logged in until `oms web` ends, and through Tailscale for 30 days, also over a restart. Typing
+the code works too; small letters and spaces do not matter.
 
 The server listens on 127.0.0.1 only. On Linux it also refuses connections of other
 accounts of this computer. macOS does not tell whose a connection is, so there the login
 alone keeps them out. Browsers send the cookie of `127.0.0.1` to every port of it: do not
 open untrusted local servers under that name in the same browser.
 
-Do not open the address while OMS does not serve it. On a computer with other accounts any of
-them can have the port then: it gets the cookie, and what it serves can stay in your browser
-and read along once OMS is back. Each login with a code clears what the browser kept for the
-address; an open page goes on until you reload it. If you did open it, delete
-`web/sessions.json` while OMS is off, log in with a new code and then reload the page.
+Do not open the address of this computer while OMS does not serve it. Where there are other
+accounts any of them can have the port then. The cookie that it gets opens nothing any more, but
+what it serves can stay in your browser and read along once OMS is back. Each login with a code
+clears what the browser kept for the address; an open page goes on until you reload it, also one
+through which you logged in. If you did open it, log in with a new code and then reload the page.
+
+A logout also removes from the browser what you wrote and did not send.
 
 ## Letting it act
 
@@ -246,7 +249,7 @@ the logins, the code, where the server runs, and the log of actions. Besides the
 itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
 something new; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
 of its repository and the list of changes. To log out every browser, stop it and delete
-`web/sessions.json`.
+`web/logins.json`.
 
 ## The socket of a Pi session
 
