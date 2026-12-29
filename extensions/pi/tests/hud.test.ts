@@ -660,9 +660,13 @@ test("work on another computer shows its last known state, and never a guess", (
 	assert.match(column(away, theme, 70, 60, now).join("\n"), /\n commands · 1 running · 1 failed\n/);
 	// The words are the core's; the how-to is added where it is asked for.
 	assert.deepEqual(elsewhere("  lab: offline"), ["Other computers (oms_machines: how to use them):", "  lab: offline"]);
-	const how = elsewhere("  lab: offline", true)[0] ?? "";
+	const how = elsewhere("  lab: offline", "rpc")[0] ?? "";
 	for (const part of ["oms machines NAME", "--refresh", "--discover", "oms jobs", "--request-id", "--get", "--from", "--lower", "$OMS_RUN", "$OMS_SCRATCH", "told of the end", "background: true"]) assert.ok(how.includes(part), part);
 	assert.ok(how.length < 1200, `${how.length}`);
+	// Each mode reads only what holds in it.
+	const print = elsewhere("  lab: offline", "print")[0] ?? "";
+	assert.ok(!how.includes("ends with its answer") && !how.includes("pi -p"));
+	assert.ok(print.includes("ends with its answer") && !print.includes("told of the end"));
 	assert.deepEqual(elsewhere(""), []);
 });
 

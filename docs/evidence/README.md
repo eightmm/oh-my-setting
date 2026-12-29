@@ -668,6 +668,11 @@ includes the queue. Names of machines are left out.
 only the OMS extension and an empty state folder. `pi` is the entry that the session already
 had there. `wall_s` is the whole command. No session text is kept here.
 
+[Live checks](live-checks.jsonl) of f82fb50a963f: `summary-chain` as in the summary edits, each
+step on the result of the one before; `paired` from `tests/paired.ts --live`, `rev: null` for
+native Pi; `place` a new `pi --mode rpc` with a small C program that anneals one seed on one core;
+the others jobs of one CPU on one real Slurm cluster. Seconds count from the request.
+
 [Checkpoint replay](checkpoint-replay.jsonl) contains counts and hook timings,
 not session text. [Incident follow-up](incident-followup.jsonl) records v07/v08
 on the three arms, with local identifiers removed. The two series use different
