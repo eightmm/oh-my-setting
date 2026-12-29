@@ -324,10 +324,7 @@ mod tests {
         let end = begin.replace("BEGIN", "END");
         let whole = format!("a\n{begin}\nMIIabc+/=\n{end}\nrest");
         assert_eq!(redact(&whole), format!("a\n{MARK}\nrest"));
-        assert_eq!(
-            redact(&format!("a\n{begin}\nMIIabc")),
-            format!("a\n{MARK}\n")
-        );
+        assert_eq!(redact(&format!("a\n{begin}\nMIIabc")), format!("a\n{MARK}"));
         // One that lies across the cut of a command is known before the cut.
         let set = format!(
             "{} && API_KEY=abcdefgh1234567890",
