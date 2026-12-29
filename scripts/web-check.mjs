@@ -967,6 +967,7 @@ esac
     ok("then the button", await send());
     await page.keyboard.press("Enter");
     await t.until("it is sent once", async () => pi.got.length === had + 1);
+    ok("the focus stays on it", await send());
     ok("it is said aloud", await t.until("aloud", async () => /Pi has it/.test(await page.locator("#said").textContent())), await page.locator("#said").textContent());
     await t.until("the next one can be written", async () => (await box.getAttribute("readonly")) === null);
     for (let i = 0; i < 2 && (await on()) !== "TEXTAREA"; i++) await page.keyboard.press("Shift+Tab");
