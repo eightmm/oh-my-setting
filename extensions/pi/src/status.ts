@@ -76,12 +76,16 @@ export function hosted(reading: Reading<Hosted> | null): string[] {
 	return lines;
 }
 
-const HOW_TO =
-	"Other computers (`oms on NAME -- COMMAND` runs current code and survives disconnects; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits to Slurm; both take `--request-id ID` for safe retries and `--data SET@VERSION` for $OMS_DATASET; without Slurm `--require gpus=1` or `--require vram_mb=N` keeps other runs off that GPU; runs share a directory, so name results by $OMS_RUN; reuse files in $OMS_SCRATCH if set; `oms machines` lists runs and results; `oms machines NAME` shows free resources, `--refresh` updates; `oms machines --discover` finds new devices on user request only; `oms jobs` lists Slurm jobs, `--gpus N` checks fit; where `oms on` says that this session is told of the end, do not wait or poll; else, and under `pi -p`, `oms attach ID` waits for it: run it with background: true; it also shows the output; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--lower] [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` compares runs with their code and conditions, `--from ID` replaces COMMAND for a finished run; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
+const howTo = (end: string) =>
+	`Other computers (\`oms on NAME -- COMMAND\` runs current code and survives disconnects; \`oms on NAME --submit -- ARGUMENTS OF SBATCH\` submits to Slurm; both take \`--request-id ID\` for safe retries and \`--data SET@VERSION\` for $OMS_DATASET; without Slurm \`--require gpus=1\` or \`--require vram_mb=N\` keeps other runs off that GPU; runs share a directory, so name results by $OMS_RUN; reuse files in $OMS_SCRATCH if set; \`oms machines\` lists runs and results; \`oms machines NAME\` shows free resources, \`--refresh\` updates; \`oms machines --discover\` finds new devices on user request only; \`oms jobs\` lists Slurm jobs, \`--gpus N\` checks fit; ${end} \`oms attach ID\` also shows the output; --get PATH fetches files, --stop ends it, only when the user wants that; \`oms bench NAME --metric M [--lower] [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND\` compares runs with their code and conditions, \`--from ID\` replaces COMMAND for a finished run; \`deny_machines = ["NAME"]\`, or "*", in .oms.toml keeps a project off them):`;
 
-/** The core's words on the other computers, with how to use them if `how`; nothing while none is registered. */
-export function elsewhere(text: string, how = false): string[] {
-	return text ? [how ? HOW_TO : "Other computers (oms_machines: how to use them):", text] : [];
+/** The core's words on the other computers, with how to use them if `mode`, Pi's, is given; nothing while none is registered. */
+export function elsewhere(text: string, mode?: ExtensionContext["mode"]): string[] {
+	// Said for this mode alone: left to find out its mode, a model spent four commands on it.
+	const end = mode === "print" || mode === "json"
+		? "wait for the end with `oms attach ID`, as this session ends with its answer;"
+		: "where `oms on` says that this session is told of the end, do not wait or poll; else `oms attach ID` with background: true waits for it;";
+	return text ? [mode ? howTo(end) : "Other computers (oms_machines: how to use them):", text] : [];
 }
 
 /** What is left of a plan, never rounded up. */
@@ -407,7 +411,7 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 
 async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext, machine?: string) {
 	const { text, machines } = await core.call("machines.status", { cwd: ctx.cwd, refresh: true, machine });
-	return { clusters: [], machines: machines.map(({ name, state, barred, scheduler, role, hardware }) => ({ name, state, barred, scheduler, role, hardware: hardware ?? null })), text: elsewhere(text, true).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md)." };
+	return { clusters: [], machines: machines.map(({ name, state, barred, scheduler, role, hardware }) => ({ name, state, barred, scheduler, role, hardware: hardware ?? null })), text: elsewhere(text, ctx.mode).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md)." };
 }
 
 /** Only read: OMS never touches a job it did not submit. */

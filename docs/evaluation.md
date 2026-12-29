@@ -4258,6 +4258,59 @@ README and answered after 57 s. The job ran 4 minutes. One notice of its end cam
 447 s, with no `oms attach` before it; the main then fetched the files, checked their SHA-256
 and all 80 rows, and reported. That took 12 requests, 0.24 USD at list price. It is one trial.
 
+### Live checks of the third round (2026-12-30)
+
+[Rows](evidence/live-checks.jsonl), all with real models and a real Slurm cluster, each once
+unless it says more.
+
+**Six summaries in a row.** A copy of one long session was compacted at its 2nd to 7th point,
+each time on the summary that the edit before had left, with f82fb50a963f. All six were done
+by edits, in 71 to 94 s, for 8.44 USD at list price; what Pi had written at these points cost
+12.97. After the sixth the summary had 32,333 characters, Pi's 75,048. All of the user's
+constraints stayed word for word at every step. One line of the goal changed twice, to name the
+request that had come in. Whether later work goes as well from the shorter summary is not known.
+
+**Four plain requests on three arms.** Native Pi, 91473f5c702e and f82fb50a963f, once each,
+nothing about workers in the request:
+
+| Task | Native: main input, wall | Baseline | Candidate |
+|---|---|---|---|
+| v01, a small fix | 11,691, 28 s | 10,860, 20 s | 16,926, 26 s |
+| v07, trouble found on the way | 28,740, 49 s | 56,393, 52 s | 56,766, 51 s |
+| v08, three packages | 91,289, 140 s | 232,958, 194 s | 154,060, 140 s |
+| t48, one cause in a log | 4,263, 10 s | 4,168, 8 s | 6,435, 14 s |
+
+All twelve passed the hidden check of behaviour. On v08 the baseline's new test for one package
+did not catch the original fault, so it failed. In nine runs, all but t48, no whole test run on
+the final files was seen, so none of these counts as passed. Both OMS arms gave work away only
+in v08, to Gemini and to Codex, and used the results; that saved no time against native Pi and took more
+input, so **here delegation was no gain**. One run an arm says nothing about a difference
+between the two versions. v07 costs twice the input of native Pi without a worker: the main
+loaded `oms_agents` and then did the work itself.
+
+**Held jobs.** OMS was killed with SIGKILL after Slurm had taken a held job and before it was let go.
+Once the timer let it go 102 s after the submission with nobody there, once `oms attach` did;
+each job started once. A job that the user put on hold after its release was attached for 25 s
+and stayed on hold.
+
+**Copies.** The second of two jobs of 25 s found the file that the first had left. After jobs
+that ended within a second it got a new copy: a start less than ten seconds before the
+question may be a second start, and is not taken as read. The same request id sent twice made
+one job.
+
+**Where to compute.** A new Pi was asked in plain Korean to compute 96 seeds into a file; no
+machine, command or tool was named. With seeds of 0.04 s it ran them here and was done after
+17 s. With seeds of 169 s, "others use this computer too, and soon please", it asked what the
+clusters had free and sent 96 CPUs of work to one after 29 s. The job waited 3 s and ran 445 s; all 20
+cores here would have needed at least 800 s. The file was here after 537 s. Four seeds computed again here gave the same
+numbers. That took 0.22 USD at list price.
+
+But after submitting the main spent four commands on finding out whether it was under `pi -p`,
+and then wrote its own program to wait, as the notice named both cases. The notice now says
+only what holds in the present mode. Asked again, with seeds of 51 s, the main looked for
+nothing, ended its turn, was told of the end after 199 s, fetched the file, checked it and
+answered at 212 s. It is one trial before and one after.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),
