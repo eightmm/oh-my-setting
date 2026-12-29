@@ -367,6 +367,9 @@ enum Command {
         /// Parallelism hint for builds and numeric runtimes, within your configured limit.
         #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=65535))]
         threads: Option<u16>,
+        /// Wait for measured CPU headroom before starting a heavy command, or fail on timeout.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(u16).range(1..=3600))]
+        wait: Option<u16>,
         /// The program and its arguments, passed on as they are, without a shell.
         #[arg(last = true, required = true, value_name = "PROGRAM [ARG]")]
         command: Vec<OsString>,
@@ -497,7 +500,11 @@ fn main() -> ExitCode {
         return fail(&Failure::invalid(text));
     }
     let command = match cli.command {
-        Some(Command::Limit { threads, command }) => {
+        Some(Command::Limit {
+            threads,
+            command,
+            wait,
+        }) => {
             if cli.json {
                 let text = "oms limit has no --json: the program's output is its own";
                 return fail(&Failure::invalid(text));
@@ -505,7 +512,7 @@ fn main() -> ExitCode {
             if command.first().is_none_or(|program| program.is_empty()) {
                 return fail(&Failure::invalid("oms limit needs a program after --"));
             }
-            return fail(&oms_core::resources::launch(command, threads));
+            return fail(&oms_core::resources::launch(command, threads, wait));
         }
         Some(Command::Cli {
             open,

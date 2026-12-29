@@ -41,6 +41,9 @@ pub struct Open {
     /// Refuse a different or missing policy when the pane reloads config.
     #[arg(long, hide = true, requires = "inside")]
     expected_limits: Option<String>,
+    #[cfg(feature = "web")]
+    #[arg(long, hide = true, requires = "inside")]
+    web_pane: bool,
 }
 
 impl Open {
@@ -100,6 +103,27 @@ pub fn account(id: &str, open: &Open, args: &[OsString]) -> Failure {
     let start = || {
         let paths = Paths::from_env()?;
         let cfg = Config::load(&paths)?;
+        #[cfg(feature = "web")]
+        if open.web_pane {
+            if !args.is_empty()
+                || !on_terminal()
+                || !cfg.tmux
+                || open.expected_limits != cfg.resources.map(policy_id)
+            {
+                return Err(Failure::invalid(
+                    "terminal or resource policy changed; open the terminal again",
+                ));
+            }
+            if id == "shell" {
+                let mut shell = Command::new("/bin/bash");
+                shell
+                    .args(["--noprofile", "--norc", "-i"])
+                    .env("HISTFILE", "/dev/null");
+                return launch((shell, cfg.resources));
+            }
+            oms_core::runs::Manager::open(None)?
+                .check_interactive(id, &std::env::current_dir()?)?;
+        }
         let login = cfg.login(id)?;
         let alone = args.is_empty() && on_terminal();
         let cli = || {
@@ -133,11 +157,20 @@ pub fn account(id: &str, open: &Open, args: &[OsString]) -> Failure {
             }
             cli.envs(billing::login_env(&login, |name| std::env::var(name).ok()));
             cli.args(args);
+            // AGY reports disabled overage on the assumption that the run passes this setting.
+            #[cfg(feature = "web")]
+            if open.web_pane && login.kind == Kind::Agy {
+                cli.args(["--settings", r#"{"useG1Credits":false}"#]);
+            }
             if alone && login.kind == Kind::Pi {
                 cli.arg("-e").arg(extension(&paths)?);
             }
             Ok((cli, cfg.resources))
         };
+        #[cfg(feature = "web")]
+        if open.web_pane {
+            return launch(cli()?);
+        }
         become_kept(cfg.tmux && alone, open, id, &["cli", "--inside", id], cli)
     };
     start().unwrap_or_else(|e| e)
@@ -367,7 +400,7 @@ fn on_path(program: &OsStr) -> bool {
         || std::env::split_paths(&path).any(|dir| dir.join(program).is_file())
 }
 
-fn policy_id(limits: Resources) -> String {
+pub(crate) fn policy_id(limits: Resources) -> String {
     oms_core::cache::name("limits", &[&format!("{limits:?}")])
 }
 

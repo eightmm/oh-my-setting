@@ -205,9 +205,46 @@ is at work and else once, and only while a page follows one. A page that names w
 open, as the overview and the list of projects, asks every five seconds while it is in view; opening a
 conversation and each action ask once.
 
-There is no terminal in the browser, and what Pi asks in a dialog is answered in its terminal; the
-page shows the question. A plain choice, yes or no, or line of text can be answered in pi-mobile too, so
-there the page links to it.
+What Pi asks in a dialog is still answered in its original terminal. The page shows the question
+and links to pi-mobile for plain choices, yes or no, or a line of text. The panel below is separate.
+
+## Commands and the side panel
+
+Use **/help** in a conversation. `/terminal` and `/resources` open the panel beside the chat
+(on a phone, over it). `/status`, `/projects`, `/usage`, `/machines` and `/jobs` open web views.
+Use Send or Ctrl+Enter. These exact commands stay in the browser. Other `/` and `!` lines are
+not sent to Pi or a shell. The chat draft and the terminal input are separate.
+
+**Resources** shows the host load, available memory, swap and pressure. On Linux with an
+existing [project scope](usage.md#limit-compute-use) it also shows kernel counters and
+limits. The CPU count is what the server can use, not necessarily the size of the host.
+No reading means unknown, not zero. No other machine is contacted.
+
+**Terminal** is off by default. Only enable it for a person you trust with a full shell as
+your Unix user, on Linux with tmux. The initial directory is the project root, **not a
+sandbox**. Use a trusted browser on this host or Tailscale with HTTPS.
+
+```sh
+oms web --control --terminal              # opt in at startup; do not use --open
+oms web link --control --terminal         # explicitly grant another login
+```
+
+A normal control login cannot read or type into the panel. The extra grant expires in eight
+hours or at logout or server restart. This does not shorten the underlying control login.
+Choose Shell, Claude, Codex or AGY and confirm. The CLI shortcuts require a subscription
+reading from `oms status` within five minutes, project permission and overage off. The check
+is at launch, not continuous billing supervision. CLI settings can change during a session.
+A shell can itself start other programs. Never enter passwords, keys or login codes here.
+Redaction cannot recognize every secret or recover what is off screen.
+
+The panel shows a periodically refreshed text screen, not a full terminal emulator. Send one
+line (up to 4,000 bytes) or a special key at a time. After an uncertain result, read the screen
+before trying again. Closing the panel leaves the work running. Reopen the same program in
+the same project and login to resume it. Each uses a separate tmux server, never one of your
+existing sessions. Use `exit` or the CLI's quit command **before logging out**. The host can
+still attach with the command shown in the panel; later logins cannot reclaim it from the web.
+Up to 12 live terminals per web server. Shell history is not written to disk by default; the
+programs you run may keep history. The web action log records neither input nor screen.
 
 ## Talking to Pi in pi-mobile
 
@@ -223,6 +260,20 @@ The page of a project also shows the branch and commit of its directory and how 
 changed, as Git says without changing or fetching anything, not even its index. It is read when you open the
 page and once a minute, not at each change of a run. Of a directory that is gone, or holds another
 repository now, nothing is said.
+
+## Tidying the project list
+
+The sidebar groups idle projects under the system temporary directory or your cache in
+**Temporary (N)**. Expand it to see the links. Pin a project with `oms projects pin ID`
+to keep it outside the group. This does not archive anything or change the Projects view.
+
+With a control login, open a project and choose **Archive** under **Project list**.
+Confirm to hide it from the overview and sidebar. This changes only the listing:
+no files, sessions or history are deleted. In **Projects**, select **Show archived
+projects too**, open it, and choose **Restore to the list** to bring it back.
+The browser refuses to archive pinned projects or those with known active work,
+open sessions, decisions or unfinished goals. This is a check, not a lock against
+work starting later. Project names alone are never a reason to hide them.
 
 ## GPUs of this computer
 

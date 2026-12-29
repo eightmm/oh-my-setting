@@ -93,6 +93,7 @@ const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
 const { diff } = await import(new URL("diff.js", ui));
 const { talk } = await import(new URL("talk.js", ui));
+const { Console } = await import(new URL("console.js", ui));
 const boxes = await import(new URL("box.js", ui));
 const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
@@ -1379,6 +1380,37 @@ test("the GPUs of this computer are shown as they are used, and nothing where th
   }
 });
 
+test("the sidebar puts away only temporary projects where nothing goes on or waits", async () => {
+  const { sidebar } = await import(new URL("parts.js", ui));
+  const { morph } = await import(new URL("dom.js", ui));
+  forget();
+  answer = () => ({ projects: [] });
+  const temp = (id) => ({ id, name: id, idle_temporary: true });
+  const rows = [temp("idle"), temp("gone"), { id: "plain", name: "live-cpu" }, temp("open")];
+  // What `morph` reads of a node and these tests' nodes lack: the key in the dataset, and the kind of a text.
+  const keyed = (node) => {
+    if (node["data-key"]) node.dataset.key = node["data-key"];
+    if (node.data !== undefined) node.nodeType = Node.TEXT_NODE;
+    node.childNodes.forEach(keyed);
+    return node;
+  };
+  const draw = (current) => { begin(); const nav = keyed(sidebar(rows, current)); settle(); return nav; };
+  const links = (node) => node.childNodes.filter((n) => n.nodeName === "a").map((n) => n["data-key"]);
+  const nav = draw("open");
+  const fold = nav.childNodes.at(-1);
+  assert.deepEqual(links(fold), ["idle", "gone"]);
+  assert.equal(fold.childNodes[0].textContent, "Temporary (2)");
+  assert.deepEqual(links(nav), rows.slice(2).map((p) => p.id));
+  assert.equal(fold.childNodes[1].href, "#/project/idle");
+  assert.equal(nav.childNodes.find((n) => n["data-key"] === "open")["aria-current"], "page");
+  fold.open = true;
+  morph(nav, draw());
+  assert.equal(nav.childNodes.at(-1), fold);
+  assert.equal(fold.open, true);
+  assert.deepEqual(links(fold), ["idle", "gone", "open"]);
+  assert.equal(fold.childNodes[0].textContent, "Temporary (3)");
+});
+
 test("the overview leads with every saved plan and a week of worker usage, even without trends", async () => {
   const { overview } = await import(new URL("views.js", ui));
   const { now } = await import(new URL("dom.js", ui));
@@ -1781,4 +1813,180 @@ test("a browser without speech recognition keeps the box, and nothing there can 
   assert.equal(button(draw(), "Start"), undefined);
   await quiet();
   assert.deepEqual([(draw(), field().value), sent], ["typed", []]);
+});
+
+test("web commands stay in the conversation UI and never become a shell or a Pi message", async (t) => {
+  const page = await talking();
+  t.after(() => page.view.close());
+  page.type("/help");
+  page.press();
+  assert.match(page.text(), /Web only.*\/terminal.*\/resources/);
+  assert.equal(page.field().value, "");
+  for (const word of ["/terminal ls", "!whoami", "/unknown"]) {
+    page.type(word);
+    page.press();
+    assert.match(page.text(), /Not sent.*\/help/);
+    assert.equal(page.field().value, word);
+  }
+  assert.deepEqual(sent, []);
+});
+
+/// The side panel with a server that keeps a screen; `page()` is what it draws.
+function panel(t, project = "p1", allowed = true) {
+  let listener = null;
+  document.addEventListener = (_, fn) => { listener = fn; };
+  document.removeEventListener = () => { listener = null; };
+  document.querySelector = () => null;
+  const state = { seq: 0, screen: "$ \x1b[31mred\x1b[0m <b>", down: false };
+  answer = async (path) => {
+    await state.slow?.promise;
+    if (state.down) throw new TypeError("no server");
+    if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
+    return { pane: "%1", seq: state.seq, screen: state.screen, program: "shell" };
+  };
+  sent = [];
+  asked = [];
+  const view = new Console(() => {});
+  t.after(() => { view.close(); delete document.addEventListener; delete document.removeEventListener; delete document.querySelector; document.visibilityState = "visible"; });
+  const page = () => view.render(project, allowed);
+  const all = (node, name) => [...(node.nodeName === name ? [node] : []), ...node.childNodes.flatMap((n) => all(n, name))];
+  const press = (text) => all(page(), "button").find((b) => b.textContent === text).onclick?.(); // one that is off has none
+  const open = async () => {
+    page();
+    view.show("terminal");
+    press("Shell\u2026");
+    assert.match(dialog.textContent, /shell authority.*sensitive/);
+    assert.deepEqual(sent, []);
+    dialog.find("main")[0].onclick();
+    await until("it is open", () => view.pane && !view.flight);
+  };
+  const type = (text) => all(page(), "input")[0].oninput({ target: { value: text } });
+  const submit = () => all(page(), "form")[0].onsubmit({ preventDefault() {} });
+  return { view, state, page, all, press, open, type, submit, hide: () => { document.visibilityState = "hidden"; listener(); } };
+}
+
+test("a terminal is opened after a question, shown as text, and sent to only by the user", async (t) => {
+  const { view, state, page, press, open, type, submit, all } = panel(t);
+  assert.equal(page(), null);
+  await open();
+  assert.equal(all(page(), "pre")[0].textContent, "$ red <b>");
+  state.seq = 4;
+  view.seq = 4;
+  type("ls");
+  state.slow = Promise.withResolvers();
+  submit();
+  submit();
+  press("C-c");
+  state.slow.resolve();
+  await until("answered", () => !view.busy);
+  press("Up");
+  await until("answered", () => !view.busy);
+  assert.deepEqual(sent.map(({ path, headers, ...body }) => body), [
+    { action: "open", program: "shell" },
+    { action: "input", text: "ls", pane: "%1", seq: 4 },
+    { action: "input", key: "Up", pane: "%1", seq: 4 },
+  ]);
+  assert.equal(sent[0].path, "/projects/p1/terminal");
+  assert.equal(view.draft, "");
+});
+
+test("an input without an answer keeps the words and is not sent again", async (t) => {
+  const { view, state, page, press, open, type, submit } = panel(t);
+  await open();
+  type("make");
+  state.down = true;
+  submit();
+  await until("it failed", () => view.error);
+  assert.match(page().textContent, /may or may not have reached/);
+  assert.equal(view.draft, "make");
+  submit();
+  press("Enter");
+  assert.equal(sent.length, 2);
+  state.down = false;
+  press("Read the screen again");
+  await until("read", () => !view.error);
+  assert.deepEqual(sent.map((s) => s.action), ["open", "input", "screen"]);
+});
+
+test("a panel asks nothing while hidden or closed, and close forgets the terminal", async (t) => {
+  const { view, page, open, type, hide } = panel(t);
+  await open();
+  type("secret");
+  hide();
+  const before = sent.length;
+  await new Promise((r) => setTimeout(r, 2100));
+  view.close();
+  assert.deepEqual([sent.length, view.draft, view.pane, page()], [before, "", null, null]);
+});
+
+test("without permission or a project no terminal is offered, and unknown resources say so", async (t) => {
+  const denied = panel(t, "p1", false);
+  denied.page();
+  denied.view.show("terminal");
+  assert.match(denied.page().textContent, /no permission/);
+  denied.view.render(null, true);
+  assert.match(denied.view.render(null, true).textContent, /no project/);
+  denied.view.show("resources");
+  await until("read", () => denied.view.host);
+  assert.match(denied.view.render(null, true).textContent, /1, unknown, 3.*unknown of 2\.0 GiB.*unknown/);
+  assert.deepEqual(sent, []);
+});
+
+test("a project is archived and restored only after a question, and not while it is in use", async () => {
+  const place = { id: "p1", name: "one", presence: "here", linked: 0, waiting: 0, archived: false };
+  let open = [];
+  let readOnly = false;
+  answer = (path, init) => {
+    if (init.method === "POST") {
+      place.archived = path.endsWith("/archive");
+      return { result: place.archived ? "archived" : "restored" };
+    }
+    if (path === "/overview") return { read_only: readOnly, projects: [] };
+    if (path === "/sessions") return { sessions: open, silent: [], others: [] };
+    if (path === "/inbox") return { items: [], total: 0 };
+    if (path === "/jobs") return { jobs: [] };
+    if (path.includes("/runs?")) return { runs: [], next: null };
+    if (path.endsWith("/benchmarks")) return { records: [], damaged_lines: 0, earlier: [] };
+    if (path.endsWith("/goals")) return { goals: [], total: 0 };
+    if (path.endsWith("/changes")) return { changes: [], total: 0 };
+    if (path.endsWith("/checkout")) return { checkout: null };
+    return { project: { ...place } };
+  };
+  forget();
+  sent = [];
+  const view = project("p1", () => {});
+  const draw = () => {
+    const page = new Node();
+    begin();
+    page.append(...view.render().flat(9).filter((n) => n instanceof Node));
+    settle();
+    return page;
+  };
+  const offered = async (word) => {
+    await until(word, () => button(draw(), word));
+    return button(draw(), word);
+  };
+
+  (await offered("Archive\u2026")).onclick();
+  assert.match(dialog.textContent, /Archive one\?.*No file or run is deleted and nothing is stopped/);
+  button(dialog, "Go back").onclick();
+  assert.deepEqual(sent, []);
+  (await offered("Archive\u2026")).onclick();
+  button(dialog, "Archive project").onclick();
+
+  (await offered("Restore to the list\u2026")).onclick();
+  assert.equal(sent.length, 1);
+  button(dialog, "Restore project").onclick();
+  await offered("Archive\u2026");
+  assert.deepEqual(sent.map((s) => [s.path, s.headers["X-OMS-Act"]]), [["/projects/p1/archive", "1"], ["/projects/p1/unarchive", "1"]]);
+
+  open = [{ id: "s", project_id: "p1", pid: 1, state: "idle", directory: "/work" }];
+  refreshShown();
+  await until("why not", () => /cannot be archived while a session is open in it/.test(draw().textContent));
+  assert.equal(button(draw(), "Archive\u2026"), undefined, "a button that is off does nothing");
+
+  readOnly = true;
+  refreshShown();
+  await until("nothing is offered", () => !/Project list/.test(draw().textContent));
+  view.close();
 });

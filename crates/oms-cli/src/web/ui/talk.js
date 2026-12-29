@@ -6,6 +6,7 @@ import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { choice, mark, note, phone, project, reads, state, tell, tile, title, to } from "./parts.js";
 import { Box } from "./box.js";
+import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
 
 const PAGE = 50;
@@ -330,6 +331,15 @@ export function talk(id, draw) {
   let stopping = null; // {turn, tone, text}
   let held = null;
   const box = new Box(id, `${path}/send`, draw, { twice: true, look: () => look(), goes: () => newest() });
+  const side = new Console(draw);
+  let help = false;
+  const panel = (tab) => { help = false; box.closeVoice(); side.show(tab); };
+  const commands = new Map([
+    ["/terminal", () => panel("terminal")], ["/resources", () => panel("resources")],
+    ["/status", () => { location.hash = "#/"; }],
+    ...["usage", "jobs", "machines", "projects"].map((name) => [`/${name}`, () => { location.hash = `#/${name}`; }]),
+  ]);
+  box.command = (word) => word === "/help" ? () => { help = true; } : commands.get(word);
 
   const gone = () => error?.status === 404;
   const silent = () => error?.status === 503 && error.told;
@@ -349,7 +359,7 @@ export function talk(id, draw) {
         row = got.session;
         list.session = typeof row.pictures === "boolean" ? id : null;
         last = got;
-        if (box.boot !== row.boot || row.twice) box.closeVoice();
+        if (box.boot !== row.boot || row.twice) { box.closeVoice(); side.close(); }
         box.boot = row.boot;
         coming.push({ got, from, newest });
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
@@ -453,6 +463,8 @@ export function talk(id, draw) {
       gone() ? mark("dash", "not open") : silent() ? mark("bang", "no answer") : state(row.state),
       works && may && choice("When Pi reads it", [["now", "Now"], ["after", "When it is done"]], when, (v) => { when = v; draw(); }),
       works && may && button("Stop", stop, stopping),
+      button("Terminal", () => panel("terminal")), button("Resources", () => panel("resources")),
+      button("/help", () => { help = !help; draw(); }),
       (apart || !place.follow) && button(fresh ? `Newest (${count(fresh)} more)` : "Newest", newest));
   }
 
@@ -461,6 +473,7 @@ export function talk(id, draw) {
     if (read !== false || gone()) box.closeVoice();
     return h("div.box", { "data-key": `at ${id}` },
       standing(),
+      help && h("div.tools", { "data-key": "commands" }, "Web only · not sent to Pi", [...commands].map(([word, run]) => button(word, run))),
       h("div", { "data-key": "why" },
         !gone() && row.asks && row.state === "asking" && note("warn", "Pi waits for an answer in its terminal: ", h("b", null, row.asks.title || row.asks.kind)),
         !gone() && row.state === "asking" && MIRRORED.includes(row.asks?.kind) && [note("quiet", "It may be answered in pi-mobile too."), phone()],
@@ -503,7 +516,10 @@ export function talk(id, draw) {
       !gone() && !silent() && (error.kind !== "network" || !row) && button("Try again", () => look()));
       const name = title(row?.name || project(row?.project_id)?.name || "Conversation", tile(row?.project_id, project(row?.project_id)?.name));
       // The parts below stay the same ones whatever comes and goes, or the box would lose the focus.
-      return h("div.talk", { "data-key": `talk ${id}` },
+      const allowed = reads() === false && use("/overview").data?.terminal === true && !gone() && !row?.twice;
+      const aside = side.render(row?.project_id ?? null, allowed);
+      return h("div", { class: side.open ? "with-console" : null, "data-key": `desk ${id}` },
+        h("div.talk", { "data-key": `talk ${id}` },
         h("div.top", { "data-key": "top" }, name, row && head()),
         h("div", { "data-key": "early" }, row && (earlier
           ? button(paging ? "Loading\u2026" : "Show earlier", page, paging) : list.size > 0 && h("p.quiet", null, "This is where it begins.")),
@@ -513,7 +529,7 @@ export function talk(id, draw) {
         h("div", { "data-key": "failed" }, failed || (!row && h("p.note.quiet", { role: "status" }, "Loading\u2026")),
           !row && gone() && box.text() && [note("quiet", "What you had written here:"), h("p.words", null, box.text())],
           row && !list.size && !error && note("quiet", "Nothing has been said yet.")),
-        row && writing());
+        row && writing()), aside);
     },
     drawn(main) {
       const at = main.querySelector('[data-slot="talk"]');
@@ -531,6 +547,7 @@ export function talk(id, draw) {
       closed = true;
       clearInterval(timer);
       box.closeVoice();
+      side.close();
       place.close();
     },
   };

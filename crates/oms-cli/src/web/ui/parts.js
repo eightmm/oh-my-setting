@@ -1,6 +1,6 @@
 // Pieces that several views share.
-import { age, clean, h, known, now, short, some, span, stamp, when } from "./dom.js";
-import { refresh, use } from "./api.js";
+import { age, apart, clean, h, known, now, short, some, span, stamp, when } from "./dom.js";
+import { last, refresh, use } from "./api.js";
 
 /// Addresses in the page. Only these build one, so an id can never be more than an id.
 export const to = {
@@ -136,6 +136,18 @@ export function tile(id, name) {
   const all = (use("/overview").data?.projects ?? []).toSorted((a, b) => (a.first_at ?? 0) - (b.first_at ?? 0) || (a.id < b.id ? -1 : 1));
   const at = all.findIndex((p) => p.id === id);
   return h("span.tile", { class: at < 0 ? "" : `h${at % HUES}`, "aria-hidden": "true" }, letters(name ?? all[at]?.name));
+}
+
+/// The projects in the sidebar; `current` is the one that the page is about.
+export function sidebar(projects = [], current = null) {
+  const link = (p) => h("a", { href: to.project(p.id), title: p.root, "data-key": p.id, "aria-current": p.id === current ? "page" : null },
+    tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))),
+    p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting)
+      : p.now?.counts.running ? h("i.shape.half.live", { role: "img", "aria-label": "running" }) : null);
+  const open = new Set(last("/sessions")?.sessions?.map((s) => s.project_id));
+  const away = new Set(projects.filter((p) => p.id !== current && p.idle_temporary === true && !open.has(p.id)));
+  return h("nav.projs", { "aria-label": "Projects" }, projects.filter((p) => !away.has(p)).map(link),
+    away.size > 0 && h("details", { "data-key": "temporary" }, h("summary", null, `Temporary (${away.size})`), [...away].map(link)));
 }
 
 /// One thing in a list: a mark, what it is, less important facts below, and how it stands at the right.
