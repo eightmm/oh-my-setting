@@ -1,0 +1,949 @@
+#!/usr/bin/env node
+// The page of `oms web` in a real browser: every view at six sizes, light and dark, and the
+// conversation with a Pi of this script. Outside scripts/check.sh, as it needs a browser.
+//
+//   cargo build -p oms-cli --features web
+//   node scripts/web-check.mjs --playwright DIR [--oms target/debug/oms] [--browser chromium]
+//        [--out DIR] [--socket] [PART...]
+//
+// DIR holds playwright-core (`npm i playwright-core` in a directory of your own). Of the server
+// everything is real, in a private HOME with fake providers and without tmux, ssh or Tailscale.
+// The fake Pi answers over HTTP in front of it, or with --socket on its own socket in the state
+// directory, through the server. Without a PART all of them run side by side.
+import { execFileSync, spawn } from "node:child_process";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { createRequire } from "node:module";
+import net from "node:net";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+
+const REPO = resolve(fileURLToPath(import.meta.url), "../..");
+const { values: opt, positionals: asked } = parseArgs({ allowPositionals: true, options: {
+  playwright: { type: "string" }, oms: { type: "string", default: join(REPO, "target/debug/oms") },
+  browser: { type: "string", default: "chromium" }, out: { type: "string" }, socket: { type: "boolean", default: false } } });
+const OMS = resolve(opt.oms);
+const SIZES = [[1920, 1080], [1440, 900], [1024, 768], [768, 1024], [390, 844], [360, 800]];
+const FIXTURE = JSON.parse(readFileSync(join(REPO, "tests/fixtures/pi-chat.json")));
+const LONG = "a-project-with-a-name-that-goes-on-and-on-and-has-no-place-to-break-anywhere-in-it";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---- A private OMS
+
+const homes = [];
+class Home {
+  constructor() {
+    homes.push(this);
+    // The names are short: the path of a socket may have 107 bytes.
+    this.dir = mkdtempSync(join(tmpdir(), "oms-web-"));
+    const bin = join(this.dir, "bin");
+    mkdirSync(bin);
+    // Nothing else is on its PATH: no real provider, tmux, ssh or Tailscale can be reached.
+    for (const tool of ["git", "sh", "bash", "env", "cat", "grep", "head", "sed", "sleep", "true", "false", "mkdir", "dirname", "chmod", "ls", "tr", "cut", "awk", "cp", "rm", "mv", "seq"]) {
+      const at = ["/usr/bin", "/bin"].map((d) => join(d, tool)).find(existsSync);
+      if (at) symlinkSync(at, join(bin, tool));
+    }
+    for (const provider of ["codex", "claude", "agy", "kiro-cli", "pi"]) symlinkSync(join(REPO, "tests/fake/provider.sh"), join(bin, provider));
+    this.env = { HOME: this.dir, PATH: bin, LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", TMUX_TMPDIR: this.dir };
+    for (const [name, at] of Object.entries({ XDG_CONFIG_HOME: ".config", XDG_STATE_HOME: "state", XDG_DATA_HOME: ".local/share", XDG_CACHE_HOME: ".cache", XDG_RUNTIME_DIR: "runtime", TMPDIR: "tmp" })) {
+      this.env[name] = join(this.dir, at);
+      mkdirSync(this.env[name], { recursive: true, mode: 0o700 });
+    }
+    this.state = join(this.env.XDG_STATE_HOME, "oms");
+    mkdirSync(join(this.env.XDG_CONFIG_HOME, "oms"), { recursive: true });
+    writeFileSync(join(this.env.XDG_CONFIG_HOME, "oms/config.toml"), "[limits]\nmax_fallbacks = 0\ntimeout_secs = 20\n");
+  }
+  repo(name) {
+    const at = join(this.dir, "work", name);
+    mkdirSync(at, { recursive: true });
+    writeFileSync(join(at, "a.txt"), "hello\nthere\n");
+    const git = (...a) => execFileSync(join(this.env.PATH, "git"), ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...a], { cwd: at, env: this.env, stdio: "ignore" });
+    git("init", "-q"); git("add", "a.txt"); git("commit", "-qm", "first");
+    return at;
+  }
+  oms(cwd, ...args) {
+    try { return execFileSync(OMS, args, { cwd, env: this.env, stdio: ["ignore", "pipe", "pipe"] }).toString(); } catch (e) { return `${e.stdout}`; }
+  }
+  record(id) { return JSON.parse(readFileSync(join(this.state, "runs", id, "run.json"))); }
+  /// A run like `from`, but as `more` says.
+  copy(from, id, more) {
+    const at = join(this.state, "runs", id);
+    cpSync(join(this.state, "runs", from), at, { recursive: true });
+    writeFileSync(join(at, "run.json"), JSON.stringify({ ...this.record(from), id, ...more }));
+  }
+  async up() {
+    this.server = spawn(OMS, ["--json", "web", "--port", "0", "--control"], { cwd: this.dir, env: this.env, stdio: ["ignore", "pipe", "inherit"] });
+    const line = await new Promise((ok, no) => { this.server.stdout.once("data", ok); this.server.once("exit", () => no(new Error("oms web ended at once"))); });
+    const said = JSON.parse(line);
+    this.port = Number(new URL(said.url).port);
+    return said.code;
+  }
+  async down() {
+    if (this.server?.exitCode !== null) return;
+    const over = new Promise((r) => this.server.once("exit", r));
+    this.server.kill("SIGTERM");
+    await over;
+  }
+  code(...more) { return JSON.parse(this.oms(this.dir, "--json", "web", "link", ...more)).code; }
+}
+
+/// Runs of every kind in two projects, one with a very long name.
+function seeded() {
+  const home = new Home();
+  const [one, two] = [home.repo("shop"), home.repo(LONG)];
+  home.oms(one, "run", "Review the parser", "--provider", "codex");
+  home.oms(one, "run", "Change the greeting FAKE=edit", "--write", "--action", "delegate", "--provider", "claude");
+  home.oms(one, "run", "Look for the reason FAKE=crash", "--provider", "codex");
+  home.oms(two, "run", `Read ${"every-single-one-of-the-files-".repeat(12)}`, "--provider", "codex");
+  const ids = {};
+  for (const id of readdirSync(join(home.state, "runs"))) {
+    const run = home.record(id);
+    ids[run.patch ? "patch" : run.status === "failed" ? "failed" : run.cwd === two ? "long" : "asked"] = id;
+  }
+  ids.unchecked = "rcheck1";
+  home.copy(ids.patch, ids.unchecked, { task: "This check must pass", verified: { passed: false, exit_code: 2, command: "make test", tail: "1 of 9 failed" } });
+  // At work, and owned by this script, which lives.
+  const mine = readFileSync(`/proc/${process.pid}/stat`, "utf8").split(") ").at(-1).split(" ")[19];
+  ids.live = "rlive1";
+  home.copy(ids.asked, ids.live, { status: "running", action: "delegate", provider: "claude", task: "Write the tests", session: "s-open", finished_at: null, created_at: Math.floor(Date.now() / 1000), started_at: Math.floor(Date.now() / 1000), activity: "reads a.txt", summary: "", owner: { pid: process.pid, started: mine } });
+  return { home, one, two, ids };
+}
+
+// ---- A Pi, as docs/web.md tells of its socket
+
+const COLD = { state: "idle", why: null, asks: null };
+export class Pi {
+  constructor(more) {
+    // Its shape is that of the fixture, so a field that goes from there goes here.
+    this.row = { ...FIXTURE.http.session.session, ...COLD, turn: 0, twice: false, ...more };
+    this.entries = [];
+    this.sent = [];
+    this.live = null;
+    this.tools = [];
+    this.next = []; // what the next requests to send meet: "refuse", "lose", "drop", "elsewhere"; else they are taken
+    this.got = []; // the bodies of all of them
+    this.silent = this.closed = false;
+    this.rev = 1;
+    this.changed = () => {};
+  }
+  say(kind, text, more) {
+    const id = `e${this.entries.length + 1}`;
+    this.entries.push({ id, at: Math.floor(Date.now() / 1000), kind, text, cut: 0, images: 0, ...more });
+    this.touch();
+    return id;
+  }
+  touch() { this.rev += 1; this.changed(this); }
+  put(more) { Object.assign(this.row, more); this.touch(); }
+  talk({ after, before, limit = 50 }) {
+    const to = before ? this.entries.findIndex((e) => e.id === before) : this.entries.length;
+    const from = after ? this.entries.findIndex((e) => e.id === after) + 1 : 0;
+    const lost = to < 0 || (after && (!from || to - from > limit));
+    const end = to < 0 ? this.entries.length : to;
+    const begin = Math.max(lost ? 0 : from, end - limit);
+    return { entries: this.entries.slice(begin, end), more: begin > 0 && (lost || !after) ? this.entries[begin].id : null, reset: Boolean(lost), live: this.live, tools: this.tools, sent: this.sent.slice(-32) };
+  }
+  send(ask) {
+    this.got.push(ask);
+    const how = this.next.shift();
+    if (how === "drop") return null;
+    if (how === "elsewhere") return { error: { kind: "elsewhere", message: "another conversation is open here" } };
+    const had = this.sent.find((s) => s.id === ask.id);
+    if (had) return { state: had.state, why: had.why, queued: had.queued };
+    if (how === "refuse") return { state: "refused", why: FIXTURE.http.refused.why };
+    this.sent.push({ id: ask.id, state: "handed", why: null, queued: this.row.state !== "idle", entry: null, text: ask.text });
+    this.touch();
+    return how === "lose" ? null : { state: "handed", why: null };
+  }
+  /// What became of the message sent last.
+  now(state, why = null) {
+    const s = this.sent.at(-1);
+    if (state === "delivered") s.entry = this.say("user", s.text, { web: s.id });
+    Object.assign(s, { state, why });
+    this.touch();
+  }
+  stop({ turn }) { return { result: turn === this.row.turn && this.row.state === "working" ? "asked" : "ended" }; }
+  tell(ask) { this.got.push(ask); return this.next.shift() === "drop" ? null : { result: "acknowledged", why: null }; }
+}
+
+/// The routes of the conversation as docs/web.md and the fixture have them.
+const OURS = /^\/api\/v1\/(sessions(\/|$)|projects\/[^/]+\/open$|runs\/[^/]+\/tell$)/;
+function overHttp(pis, url, body, opened) {
+  const path = url.pathname.replace("/api/v1", "");
+  const error = (status, kind, message) => [status, { error: { kind, message } }];
+  const found = pis.filter((p) => !p.closed);
+  if (path === "/sessions") return [200, { sessions: found.filter((p) => !p.silent).map((p) => p.row), silent: found.filter((p) => p.silent).map((p) => ({ pid: p.row.pid })), others: pis.others ?? [] }];
+  const [, kind, id, verb] = /^\/(sessions|projects|runs)\/([^/]+)(?:\/(send|stop|open|tell))?$/.exec(path) ?? [];
+  if (kind === "projects" && verb === "open") return [200, opened(decodeURIComponent(id))];
+  if (kind === "runs" && verb === "tell") {
+    const done = found[0].tell(body);
+    return done ? [200, done] : error(504, "timeout", "Pi gave no answer");
+  }
+  const pi = found.find((p) => p.row.id === decodeURIComponent(id));
+  if (!pi) return error(404, "not_open", "this conversation is not open in any Pi");
+  if (pi.silent) return error(503, "silent", "Pi does not answer");
+  if (!verb) return [200, { session: pi.row, ...pi.talk({ ...Object.fromEntries(url.searchParams), limit: Number(url.searchParams.get("limit") ?? 50) }) }];
+  if (verb === "stop") return [200, pi.stop(body)];
+  const { state, why, error: said } = pi.send(body) ?? {};
+  if (said) return [409, { result: "elsewhere", was: null }];
+  // The connection stays: a browser sends anew by itself what a broken one did not answer.
+  return state ? [state === "refused" ? 409 : 200, { result: state, why }] : error(504, "timeout", "Pi gave no answer");
+}
+
+/// The same Pi on a socket, for a server that knows of it.
+function overSocket(pi, dir) {
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const at = join(dir, `${pi.row.pid}.sock`);
+  const { id, name, pid, boot, directory, terminal, model } = pi.row;
+  const greeting = () => ({ v: 1, pid, boot, session: id, name, cwd: directory, pane: terminal && null, rev: pi.rev, state: pi.row.state, why: pi.row.why, asks: pi.row.asks, turn: pi.row.turn, model, sent: pi.sent.slice(-32).map(({ text, ...s }) => s) });
+  const server = net.createServer((socket) => {
+    socket.on("error", () => {});
+    if (pi.silent) return;
+    socket.write(`${JSON.stringify(greeting())}\n`);
+    let read = "";
+    socket.on("data", (more) => {
+      read += more;
+      if (!read.includes("\n")) return;
+      const ask = JSON.parse(read.split("\n", 1)[0]);
+      const said = ask.op === "talk" ? { ...greeting(), ...pi.talk(ask), sent: greeting().sent } : ask.op === "send" ? pi.send(ask) : ask.op === "stop" ? pi.stop(ask) : pi.tell(ask);
+      if (said) socket.end(`${JSON.stringify({ v: 1, ...said })}\n`);
+      else socket.destroy();
+    });
+  });
+  const listen = () => { rmSync(at, { force: true }); server.listen(at); };
+  listen();
+  pi.leave = () => server.close(); // takes its name away too
+  return pi.leave;
+}
+
+/// Stands before the server: passes on what is asked, and answers for the Pis unless they have sockets.
+async function front(home, pis, opened = () => ({ result: "opened", terminal: "shop" })) {
+  const streams = new Set();
+  const way = { off: false };
+  const told = [];
+  const tell = (event, data, to) => { for (const s of streams) if (!to || s.session === to) s.res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
+  const ends = [];
+  const joined = (pi) => {
+    if (opt.socket) ends.push(overSocket(pi, join(home.state, "pi")));
+    else pi.changed = () => tell("talk", { id: pi.row.id }, pi.row.id);
+  };
+  const server = http.createServer(async (req, res) => {
+    if (way.off) return res.destroy();
+    const url = new URL(req.url, "http://127.0.0.1");
+    const parts = [];
+    for await (const p of req) parts.push(p);
+    const body = Buffer.concat(parts);
+    if (!opt.socket && OURS.test(url.pathname)) {
+      // Who may ask is the server's to say.
+      const who = await fetch(`http://127.0.0.1:${home.port}/api/v1/overview`, { headers: { cookie: req.headers.cookie ?? "" } }).catch(() => null);
+      if (!who) return res.destroy();
+      if (!who.ok) { res.writeHead(who.status, { "content-type": "application/json" }); return res.end(await who.text()); }
+      const said = overHttp(pis, url, body.length ? JSON.parse(body) : null, opened);
+      res.writeHead(said[0], { "content-type": "application/json" });
+      return res.end(JSON.stringify(said[1]));
+    }
+    const session = url.searchParams.get("session");
+    if (!opt.socket) url.searchParams.delete("session");
+    const headers = { ...req.headers, host: `127.0.0.1:${home.port}` };
+    if (headers.origin) headers.origin = `http://127.0.0.1:${home.port}`;
+    const up = http.request({ host: "127.0.0.1", port: home.port, method: req.method, path: url.pathname + url.search, headers }, (r) => {
+      told.push([r.statusCode, url.pathname]);
+      res.writeHead(r.statusCode, r.headers);
+      if (url.pathname === "/api/v1/stream" && r.statusCode === 200) {
+        const s = { res, session };
+        streams.add(s);
+        res.on("close", () => streams.delete(s));
+      }
+      r.on("error", () => res.destroy());
+      r.pipe(res);
+    });
+    up.on("error", () => res.destroy());
+    res.on("close", () => up.destroy());
+    up.end(body);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  return { base: `http://127.0.0.1:${server.address().port}`, told, tell, join: joined, cut(off) { way.off = off; if (off) server.closeAllConnections(); }, close() { ends.forEach((e) => e()); server.closeAllConnections(); server.close(); } };
+}
+
+// ---- A page and what is looked at in it
+
+const bad = [];
+const tabs = [];
+let good = 0;
+const ok = (what, right, more = "") => {
+  if (right) good += 1;
+  else { bad.push(what); console.log(`FAIL ${what}\n     ${String(more).replaceAll("\n", "\n     ").slice(-900)}`); }
+};
+
+class Tab {
+  static async open(browser, base, code, more = {}) {
+    const t = new Tab();
+    tabs.push(t);
+    t.context = await browser.newContext({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce", ...more });
+    t.page = await t.context.newPage();
+    t.base = base;
+    t.quiet = true; // an error in the console is what is asked for
+    t.page.on("pageerror", (e) => ok("no script fails", false, e.stack));
+    t.page.on("console", (m) => { if (m.type() === "error" && !t.quiet) ok("nothing in the console", false, `${m.text()} ${m.location().url}`); });
+    if (code) await t.login(code);
+    return t;
+  }
+  async login(code) {
+    this.quiet = true;
+    await this.page.goto(`${this.base}/#login=${code}`);
+    await this.until("logged in", async () => (await this.text()).includes("Overview"));
+    this.quiet = false;
+  }
+  text(what = "#app") { return this.page.locator(what).innerText(); }
+  main() { return this.text("#main"); }
+  async until(what, test, ms = 12_000) {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(40)) if (await test().catch(() => false)) { ok(what, true); return true; }
+    ok(what, false, (await this.text().catch(() => "no page")).slice(-500));
+    return false;
+  }
+  says(words, what = `it says ${words}`) { return this.until(what, async () => (words instanceof RegExp ? words.test(await this.main()) : (await this.main()).includes(words))); }
+  async go(hash) {
+    await this.page.evaluate((h) => { location.hash = h; }, hash);
+    await sleep(60);
+    await this.until(`${hash} is loaded`, async () => !(await this.main()).includes("Loading\u2026"));
+  }
+  /// At every size, light and dark: nothing is too wide, cut off or too small to touch.
+  async look(name, before) {
+    for (const [width, height] of SIZES) {
+      await this.page.setViewportSize({ width, height });
+      if (before) await before();
+      for (const colorScheme of ["light", "dark"]) {
+        await this.page.emulateMedia({ colorScheme });
+        await sleep(40);
+        const seen = await this.page.evaluate(() => {
+          const wide = document.documentElement.clientWidth;
+          const at = (e) => e.getBoundingClientRect();
+          const told = (all) => all.slice(0, 3).map((e) => e.outerHTML.slice(0, 160)).join(" | ");
+          const all = (what) => [...document.querySelectorAll(what)].filter((e) => at(e).width > 1);
+          const scrolled = (e) => { for (let p = e.parentElement; p; p = p.parentElement) if (["auto", "scroll"].includes(getComputedStyle(p).overflowX)) return true; return false; };
+          return {
+            "scrolls sideways": document.documentElement.scrollWidth > wide ? `${document.documentElement.scrollWidth} of ${wide}` : "",
+            "goes over the edge": told(all("button, a, select, input, textarea, h1, h2, h3, p, dd, td, summary, .state").filter((e) => (at(e).right > wide + 1 || at(e).left < -1) && !scrolled(e))),
+            "is cut": told(all("button:not(.row, .fold), nav.links a, .state, .tag, h1, h2").filter((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== "contents" && getComputedStyle(e).display !== "inline")),
+            "is too small to touch": wide < 1000 ? told(all("button, select, textarea, input:not([type=checkbox]), nav a, a.row, summary, .head a").filter((e) => at(e).height < 32 && !e.closest(".chunk"))) : "",
+            "holds a word of the program": (document.body.innerText.match(/\b(undefined|NaN|null|\[object [A-Z]\w+\])/g) || []).join(),
+          };
+        });
+        for (const [what, found] of Object.entries(seen)) ok(`${name} at ${width} ${colorScheme}: ${what}`, !found, found);
+        if (opt.out) await this.page.screenshot({ path: join(opt.out, `${name}-${width}-${colorScheme}.png`) });
+      }
+    }
+    await this.page.emulateMedia({ colorScheme: "light" });
+    await this.page.setViewportSize({ width: 1440, height: 900 });
+  }
+  api(path) { return this.page.evaluate(async (p) => (await fetch(`/api/v1${p}`)).json(), path); }
+}
+
+/// Two conversations, one at work, and one Pi that says nothing.
+function talks(home, one, project) {
+  const pi = new Pi({ id: "s-open", pid: 4242, boot: "a1b2c3d4", name: "fix the greeting", project_id: project, directory: one, terminal: "shop" });
+  const e = FIXTURE.http.session.entries;
+  for (const { id, at, ...more } of e) pi.say(more.kind, more.text, { ...more, web: undefined });
+  pi.say("user", "Which file is it?\n\u314e\u314e and what does <b>bold</b> do?");
+  pi.say("assistant", "It is `a.txt`. See https://example.invalid/a?b=1, or [this](javascript:alert(1)).\n\n- one\n- two\n\n```\nconst a = '<script>';\n```\n");
+  const other = new Pi({ id: "s-other", pid: 4243, boot: "0a0a0a0a", name: null, project_id: null, directory: `/somewhere/${LONG}`, terminal: null, state: "working", turn: 4, model: "a-provider/with-a-model-that-has-a-long-name-32b" });
+  other.say("user", "go on");
+  const mute = new Pi({ id: "s-mute", pid: 4343 });
+  mute.silent = true;
+  return { pi, other, mute };
+}
+
+const WORDS = { succeeded: "succeeded", failed: "failed", running: "running", queued: "queued", cancelled: "cancelled", timed_out: "timed out" };
+
+const PARTS = {
+  /// Every view, and that its words are those of the data.
+  async views(browser) {
+    const { home, one, ids } = seeded();
+    const code = await home.up();
+    const pis = [];
+    const f = await front(home, pis);
+    const t = await Tab.open(browser, f.base, code);
+    const all = (await t.api("/projects")).projects;
+    const project = all.find((p) => p.root === one).id;
+    const { pi, other, mute } = talks(home, one, project);
+    pis.push(pi, other, mute);
+    pis.others = [{ terminal: "old", project_id: null }];
+    pis.forEach(f.join);
+    await t.until("the sessions", async () => (await t.page.locator(".row.session").count()) === 2);
+    const views = { overview: "#/", inbox: "#/inbox", projects: "#/projects", machines: "#/machines", jobs: "#/jobs", usage: "#/usage",
+      project: `#/project/${project}`, "project-long": `#/project/${all.find((p) => p.id !== project).id}`, report: `#/run/${ids.asked}/report`, activity: `#/run/${ids.asked}/activity`, output: `#/run/${ids.asked}/output`,
+      changes: `#/run/${ids.patch}/changes`, "check-failed": `#/run/${ids.unchecked}`, failed: `#/run/${ids.failed}`, live: `#/run/${ids.live}`, "long-task": `#/run/${ids.long}`, nowhere: "#/nowhere" };
+    for (const [name, hash] of Object.entries(views)) {
+      await t.go(hash);
+      ok(`${name} shows no failure`, !/Could not/.test(await t.main()), await t.main());
+      await t.look(name);
+    }
+    t.quiet = true; // 404 is the answer
+    await t.go("#/run/r0"); await t.look("run-unknown"); await t.go("#/project/p0"); await t.look("project-unknown");
+    t.quiet = false;
+    for (const run of (await t.api(`/projects/${project}/runs`)).runs) {
+      await t.go(`#/project/${project}`);
+      const word = run.verified?.passed === false && run.status === "succeeded" ? "check failed" : WORDS[run.status];
+      const row = await t.text(`a.run[data-key="${run.id}"]`);
+      ok(`the row of ${run.id} says ${word}`, row.startsWith(word), row);
+      await t.go(`#/run/${run.id}`);
+      const top = await t.text(".one > header .title");
+      ok(`its page says ${word}`, top.includes(word) && (word !== "check failed" || !top.includes("succeeded")), top);
+    }
+    await t.go("#/");
+    const rows = await t.page.locator(".row.session").allInnerTexts();
+    ok("the sessions with their states", rows.length === 2 && rows.some((r) => /^idle\s+fix the greeting\s+shop/.test(r)) && rows.some((r) => /^working\s+no name/.test(r)), rows);
+    ok("those that cannot be shown", /PID 4343\) does not answer/.test(await t.main()), await t.main());
+    // The server learns of these from tmux, which it does not have here.
+    if (!opt.socket) ok("and those without the extension", /old is not reachable from here/.test(await t.main()), await t.main());
+    // A page on the way.
+    await t.page.route("**/api/v1/usage*", async (r) => { await sleep(3000); await r.continue().catch(() => {}); });
+    await t.page.evaluate(() => { location.hash = "#/usage"; });
+    await t.page.click('button:text-is("30 days")');
+    await t.says("Loading\u2026", "a page that is loaded says so");
+    return [home, f];
+  },
+
+  /// An OMS that has done nothing yet, and the login.
+  async empty(browser) {
+    const home = new Home();
+    const code = await home.up();
+    const f = await front(home, []);
+    const t = await Tab.open(browser, f.base);
+    await t.page.goto(f.base);
+    await t.until("the login", async () => (await t.text()).includes("Login code"));
+    await t.look("login");
+    await t.page.fill("#code", "WRONGCODE1");
+    await t.page.keyboard.press("Enter");
+    await t.until("a wrong code says why", async () => (await t.text()).includes("Could not log in"));
+    await t.look("login-wrong");
+    await t.login(code);
+    for (const [name, hash] of Object.entries({ overview: "#/", inbox: "#/inbox", projects: "#/projects", machines: "#/machines", jobs: "#/jobs", usage: "#/usage" })) {
+      await t.go(hash);
+      await t.look(`empty-${name}`);
+    }
+    await t.go("#/");
+    ok("an empty OMS says so", /OMS knows no project yet/.test(await t.main()) && /No Pi session can be shown/.test(await t.main()), await t.main());
+    return [home, f];
+  },
+
+  /// The conversation: how it grows, who reads above, what is typed.
+  async chat(browser) {
+    const { home, f, t, pi } = await talking(browser);
+    await t.look("session");
+    const y = () => t.page.evaluate(() => scrollY);
+    const gap = () => t.page.evaluate(() => document.documentElement.scrollHeight - innerHeight - scrollY);
+    const { page } = t;
+    ok("what comes from Pi is text", await page.evaluate(() => !document.querySelector(".talk b b, .talk script, .talk .words b") && [...document.querySelectorAll(".entries a")].every((a) => /^https?:/.test(a.getAttribute("href")) && a.rel.includes("noopener") && a.textContent === a.getAttribute("href"))), await t.main());
+    ok("an address can be opened", (await page.locator('.entries a[href="https://example.invalid/a?b=1"]').count()) === 1);
+    const states = (await page.locator(".call summary").allInnerTexts()).join();
+    ok("a call that failed says so", /failed\s*bash/.test(states), states);
+
+    for (let i = 0; i < 40; i++) pi.say("assistant", `Line ${i} of a long talk.\n\nWith two parts.`);
+    await t.says("Line 39 of");
+    ok("the end is followed", (await gap()) < 5, await gap());
+    // Somebody reads above, with something opened.
+    await page.locator(".call summary").first().click();
+    await page.mouse.move(600, 400);
+    await page.mouse.wheel(0, -900);
+    await t.until("it can be left", async () => (await gap()) > 300);
+    await sleep(300);
+    const mark = await page.evaluate(() => { const e = [...document.querySelectorAll(".entries li")].find((l) => l.getBoundingClientRect().top > 100); return [e.dataset.key, e.getBoundingClientRect().top]; });
+    const top = () => page.evaluate((k) => document.querySelector(`[data-key="${k}"]`).getBoundingClientRect().top, mark[0]);
+    pi.live = { text: "I write ", cut: 0 };
+    pi.put({ state: "working", turn: 3 });
+    for (let i = 0; i < 6; i++) { pi.live = { text: `I write ${"more and more words ".repeat(i * 20)}`, cut: 0 }; pi.touch(); pi.say("assistant", `New ${i}`); await sleep(120); }
+    await t.says("New 5");
+    ok("nothing moves for who reads above", Math.abs((await top()) - mark[1]) < 1.5, `${await top()} ${mark[1]}`);
+    ok("what was opened stays open", await page.evaluate(() => document.querySelector(".call").open));
+    ok("it tells that there is more", /Newest \(6 more\)/.test(await t.main()), (await t.main()).slice(-300));
+    if (opt.out) await page.screenshot({ path: join(opt.out, "session-above.png") });
+    await page.click("text=Newest");
+    await t.until("back at the end", async () => (await gap()) < 5);
+    pi.live = null; pi.put({ state: "idle" });
+    // More than one page comes at once: what is read stays, and is not mixed with it.
+    await page.mouse.wheel(0, -900);
+    await t.until("it can be left again", async () => (await gap()) > 300);
+    await sleep(300);
+    const before = await top();
+    const { changed } = pi;
+    pi.changed = () => {};
+    for (let i = 0; i < 70; i++) pi.say("assistant", `Burst ${i}`);
+    pi.changed = changed;
+    pi.touch();
+    await sleep(600); // so that it has come, though nothing shows it
+    ok("the end is offered", (await page.locator('button:text-is("Newest")').count()) === 1);
+    ok("nothing moves for it", Math.abs((await top()) - before) < 1.5, `${await top()} ${before}`);
+    ok("nor is there a gap in what is shown", !(await t.main()).includes("Burst"));
+    await page.click("text=Newest");
+    await t.says("Burst 69");
+
+    // A draft, while everything around it changes.
+    const box = page.locator(".write textarea");
+    await box.click();
+    await page.keyboard.type("look at a.txt");
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("and b.txt");
+    for (let i = 0; i < 3; i++) { pi.say("assistant", `Meanwhile ${i}`); await page.keyboard.type("!"); await sleep(60); }
+    ok("Enter is a new line, and nothing is sent by it", (await box.inputValue()) === "look at a.txt\nand b.txt!!!" && !pi.got.length, await box.inputValue());
+    ok("the field keeps the focus", await box.evaluate((e) => e === document.activeElement));
+    await page.reload();
+    await t.until("a draft survives a reload", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
+    ok("at the end again", (await gap()) < 5, await gap());
+    t.quiet = true;
+    await page.evaluate(() => sessionStorage.setItem("probe", "1"));
+    await t.context.clearCookies();
+    pi.touch();
+    await t.until("logged out", async () => (await t.text()).includes("Login code"));
+    await t.login(home.code("--control"));
+    await t.go("#/session/s-open");
+    await t.until("and a login", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
+    ok("the storage was cleared by the login, or this proves nothing", await page.evaluate(() => !sessionStorage.getItem("probe")));
+    await page.reload();
+    await t.until("and a reload after it", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
+    t.quiet = true;
+    await page.click("text=Log out");
+    await t.until("logged out", async () => (await t.text()).includes("Login code"));
+    ok("a logout leaves no text", await page.evaluate(() => sessionStorage.length === 0));
+    await t.login(home.code("--control"));
+    await t.go("#/session/s-open");
+    await t.until("nor does the page know it", async () => (await box.inputValue()) === "");
+    return [home, f];
+  },
+
+  /// Many entries, page by page, and how quick the page still is.
+  async long(browser) {
+    const { home, f, t, pi } = await talking(browser);
+    const { page } = t;
+    for (let i = 0; i < 760; i++) pi.say(i % 3 ? "assistant" : "user", `Entry ${i}: ${"some words of it ".repeat(i % 7)}`, i % 3 === 1 ? { calls: [{ id: `t${i}`, name: "bash", args: "command: ls" }] } : {});
+    await t.says("Entry 759");
+    const top = (k) => page.evaluate((k) => document.querySelector(`.entries [data-key="${k}"]`).getBoundingClientRect().top, k);
+    const held = () => page.locator(".entries > li").count();
+    for (let i = 0; (await held()) < 500 && i < 12; i++) {
+      await page.evaluate(() => scrollTo(0, 0));
+      await sleep(80);
+      const [n, key] = [await held(), await page.evaluate(() => document.querySelector(".entries li").dataset.key)];
+      const was = await top(key);
+      await page.click("text=Show earlier");
+      await t.until("the page before", async () => (await held()) > n);
+      ok("what is read stays where it is", Math.abs((await top(key)) - was) < 1.5, `${await top(key)} ${was}`);
+    }
+    await page.evaluate(() => scrollTo(0, 0)); await sleep(80);
+    await page.click("text=Show earlier");
+    await t.until("no more than 500 are held", async () => (await held()) === 500 && !(await t.main()).includes("Entry 759"));
+    pi.say("assistant", "The very last");
+    await sleep(300);
+    ok("what is not held at the end is not shown out of place", !(await t.main()).includes("The very last"));
+    const slow = await page.evaluate(async () => {
+      const el = document.querySelector(".write textarea");
+      el.focus();
+      const all = [];
+      for (let i = 0; i < 20; i++) {
+        const at = performance.now();
+        document.execCommand("insertText", false, "x");
+        await new Promise((r) => setTimeout(() => requestAnimationFrame(() => setTimeout(r)), 17));
+        all.push(performance.now() - at - 17);
+      }
+      return all.sort((a, b) => a - b)[15];
+    });
+    ok("a key is quick with 500 entries", slow < 80, `${slow} ms`);
+    console.log(`     a key with 500 entries: ${Math.round(slow)} ms`);
+    await page.click("text=Newest");
+    await t.says("The very last");
+    return [home, f];
+  },
+
+  /// Every state of a message, by its words and by what can be done then.
+  async states(browser) {
+    const { home, f, t, pi } = await talking(browser);
+    const { page } = t;
+    const box = page.locator(".write textarea");
+    const send = async (text, how) => { if (how) pi.next.push(how); await box.fill(text); await page.keyboard.press("Control+Enter"); };
+    const buttons = () => page.locator(".mine button").allInnerTexts();
+    const shot = (name) => t.look(`state-${name}`);
+    // Refused: the text stays, and goes with the same id.
+    t.quiet = true; // a browser tells of the 409
+    await send("run it again", "refuse");
+    await t.says("Not sent: no model is chosen; use /model in the terminal.");
+    ok("the text stays in the box", (await box.inputValue()) === "run it again");
+    t.quiet = false;
+    await shot("refused");
+    await page.click('.write button:text-is("Send")');
+    await t.says("Pi has it.");
+    ok("under the same id, without a word of a first try", pi.got[0].id === pi.got[1].id && !pi.got[1].first && pi.got[1].when === "now", JSON.stringify(pi.got));
+    ok("the box is empty again", (await box.inputValue()) === "");
+    await shot("handed");
+    pi.put({ state: "working", turn: 3 });
+    pi.now("delivered");
+    await t.says("In the conversation.");
+    ok("it stands there once", (await page.locator('.talk .words:text-is("run it again")').count()) === 1);
+    await shot("delivered");
+    pi.now("begun");
+    await t.says("Pi answers.");
+    await shot("begun");
+    // Sent by somebody who reads above: what becomes of it is in view.
+    for (let i = 0; i < 30; i++) pi.say("assistant", `Line ${i} of a long talk.`);
+    await t.says("Line 29 of");
+    await page.mouse.move(600, 300);
+    await page.mouse.wheel(0, -900);
+    await t.says("Newest");
+    pi.next.push("lose");
+    t.quiet = true;
+    await box.fill("from above"); await page.keyboard.press("Control+Enter");
+    await t.says("Pi has it and reads it after its current step.");
+    t.quiet = false;
+    const [note, edge] = await page.evaluate(() => [".mine .note", ".box"].map((s) => document.querySelector(s).getBoundingClientRect())).then(([a, b]) => [a.bottom, b.top]);
+    ok("its state is in view", note > 60 && note <= edge + 1, `${note} ${edge}`);
+    pi.now("delivered"); pi.now("begun");
+    // While Pi works.
+    await page.click("text=When it is done");
+    await send("then commit");
+    await t.says("Pi has it and reads it when it is done.");
+    await shot("queued");
+    ok("as it was chosen", pi.got.at(-1).when === "after");
+    pi.put({ state: "idle" });
+    await t.says("Pi keeps it and reads it with the next message.");
+    pi.now("returned");
+    await t.says("Taken back into the terminal's input line");
+    await shot("returned");
+    await page.click("text=Back into the box");
+    await t.until("it is a draft again", async () => (await box.inputValue()) === "then commit" && !(await page.locator(".mine").count()));
+    await page.keyboard.press("Tab");
+    await box.focus(); await page.keyboard.press("Control+Enter");
+    await t.says("Pi has it.");
+    ok("with an id of its own", pi.got.at(-1).id !== pi.got.at(-2).id);
+    pi.now("lost", "Pi could not store it");
+    await t.says("Not delivered: Pi could not store it.");
+    await shot("lost");
+    await page.click("text=Put aside");
+    await send("what now");
+    await t.says("Pi has it.");
+    pi.now("unknown");
+    await t.says("Not known whether it arrived. If you send it once more, it may arrive twice.");
+    await shot("unknown");
+    await page.click("text=Put aside");
+    // The answer is lost, but not the message.
+    t.quiet = true;
+    await send("one", "lose");
+    await t.says("Pi has it.", "a look finds what arrived without an answer");
+    pi.now("delivered");
+    await t.until("it is in the conversation", async () => !(await page.locator(".mine").count()));
+    const before = pi.got.length;
+    await send("two", "drop");
+    await t.says("Not known whether it arrived. \u201cSend again\u201d cannot deliver it twice.");
+    await shot("unsure");
+    await sleep(2500);
+    ok("it is not sent again by itself", pi.got.length === before + 1);
+    await page.reload();
+    await t.says("\u201cSend again\u201d cannot deliver it twice.", "nor forgotten by a reload");
+    ok("nor by a reload", pi.got.length === before + 1);
+    await page.click(`button:text-is("Send again")`);
+    await t.says("Pi has it.");
+    ok("the same id, and what is known of the first try", pi.got.at(-1).id === pi.got.at(-2).id && pi.got.at(-1).first?.boot === "a1b2c3d4" && pi.got.at(-1).first.age >= 2 && !pi.got.at(-2).first, JSON.stringify(pi.got.slice(-2)));
+    pi.now("delivered"); pi.now("begun");
+    pi.silent = true;
+    await box.fill("still there?"); await page.keyboard.press("Control+Enter");
+    await t.says(/Not sent: .*does not answer/);
+    ok("the text stays then too", (await box.inputValue()) === "still there?");
+    await t.says(/No answer now: .*does not answer.*\. It is asked again/);
+    await shot("silent");
+    pi.silent = false; pi.touch();
+    await t.until("it answers again", async () => !(await t.main()).includes("No answer now"));
+    // What Pi does.
+    pi.put({ state: "asking", asks: { kind: "confirm", title: "Run it?" } });
+    await t.says("Pi waits for an answer in its terminal: Run it?"); await shot("asking");
+    pi.put({ state: "busy", asks: null, why: "a handoff is under way" });
+    await t.says("Pi takes no message now: a handoff is under way."); await shot("busy");
+    pi.put({ state: "working", why: null, turn: 9 }); pi.live = { text: "The tests run ", cut: 40_000 }; pi.tools = FIXTURE.http.session.tools; pi.touch();
+    await t.says("tests run"); await shot("working");
+    await page.click('button:text-is("Stop")');
+    await t.says("Pi was asked to stop."); await shot("stopping");
+    pi.live = null; pi.tools = []; pi.put({ state: "idle", twice: true });
+    const twin = new Pi({ ...pi.row, pid: 4299 }); // the server finds it out by itself
+    if (opt.socket) f.join(twin);
+    await t.says("Open in two Pi processes; close one to write from here.");
+    if (opt.socket) {
+      const both = (await t.api("/sessions")).sessions.filter((s) => s.id === "s-open");
+      ok("both processes are told of", both.length === 2 && both.every((s) => s.twice), JSON.stringify(both));
+      await t.go("#/");
+      await t.until("both have a row", async () => (await page.locator(".row.session").count()) === 3);
+      await t.go("#/session/s-open");
+      await t.says("Open in two Pi processes; close one to write from here.");
+    }
+    ok("nothing can be sent then", (await page.locator(".write button").getAttribute("aria-disabled")) === "true"); await shot("twice");
+    // It goes on to another conversation.
+    twin.leave?.();
+    if (!opt.socket) pi.put({ twice: false });
+    await t.until("one of them is closed", async () => !(await t.main()).includes("Open in two Pi processes"));
+    const next = new Pi({ id: "s-next", pid: pi.row.pid, name: "the next one", project_id: pi.row.project_id, directory: pi.row.directory, terminal: "shop" });
+    pi.closed = true; pi.leave?.(); f.join(next); t.pis.push(next); f.tell("sessions", {});
+    pi.touch();
+    await t.says("This conversation is not open in any Pi now. Pi went on to the next one."); await shot("closed");
+    ok("the draft is still there", (await box.inputValue()) === "still there?");
+    await page.click("text=the next one");
+    await t.says("Nothing has been said yet."); await shot("nothing-said");
+    // A login that only reads.
+    t.quiet = true;
+    await t.login(home.code());
+    t.quiet = false;
+    pi.closed = false; next.leave?.(); f.join(pi);
+    await t.go("#/session/s-open");
+    await t.says("This login only reads. oms web link --control prints one that may write.");
+    ok("and has no box", !(await box.count()) && !(await page.locator('button:text-is("Stop")').count())); await shot("reads");
+    return [home, f];
+  },
+
+  /// Pi is opened, asked about runs, and a worker is told something.
+  async ask(browser) {
+    const { home, one, ids } = seeded();
+    home.copy(ids.failed, "rfail1", { session: "s-open" });
+    const code = await home.up();
+    const pis = [];
+    let made = null;
+    const f = await front(home, pis, () => { setTimeout(() => { pis.push(made); f.tell("sessions", {}); }, 1500); return { result: "opened", terminal: "shop" }; });
+    const t = await Tab.open(browser, f.base, code);
+    const { page } = t;
+    const project = (await t.api("/projects")).projects.find((p) => p.root === one).id;
+    const { pi, other } = talks(home, one, project);
+    [pi, other].forEach(f.join);
+    made = pi;
+    const box = page.locator(".write textarea");
+    if (opt.socket) {
+      // Without tmux the server opens none: there is one already.
+      pis.push(pi);
+      await t.go(`#/project/${project}`);
+      await t.until("Pi is there", async () => (await page.locator(".row.session").count()) === 1);
+      await t.go(`#/run/${ids.asked}`);
+      await page.click('button:text-is("Follow up in Pi")');
+      await t.until("its conversation opens with the words", async () => (await box.inputValue()) === `Follow up on run ${ids.asked}: `);
+    } else {
+      // Opened for a run, with one question.
+      await t.go(`#/project/${project}`);
+      await t.says("None open.");
+      await t.look("project-none-open");
+      await t.go(`#/run/${ids.asked}`);
+      await page.click('button:text-is("Follow up in Pi")');
+      const asked = await page.locator("#ask").innerText();
+      ok("the question names the directory", asked.includes(one) && asked.includes(`Follow up on run ${ids.asked}:`), asked);
+      await t.look("ask-open");
+      await page.click('#ask button:text-is("Open Pi")');
+      await t.says("Waiting for it to answer");
+      await t.until("its conversation opens with the words", async () => (await box.inputValue()) === `Follow up on run ${ids.asked}: `);
+    }
+    ok("ready to go on, and not sent", !pi.got.length && await box.evaluate((e) => e === document.activeElement && e.selectionStart === e.value.length));
+    await page.keyboard.type("what of b.txt?");
+    // Words for another run come after those that stand there.
+    await t.go(`#/run/${ids.patch}/changes`);
+    await t.until("a part can be revised", async () => (await page.locator(".revise:visible").count()) > 0);
+    await t.look("revise");
+    await page.locator(".revise").first().click();
+    await t.until("both stand there", async () => /^Follow up on run .*what of b\.txt\?\n\nRevise file 1 of the patch of run \S+?(, tree \w+)?, @@ -\d\S* \+\d\S* @@: $/.test(await box.inputValue()));
+    ok("the end of a long text is in view", await box.evaluate((e) => e.scrollHeight - e.clientHeight - e.scrollTop < 2));
+    await t.look("session-asked");
+    await t.go("#/run/rfail1");
+    await page.click('button:text-is("Ask Pi to try again")');
+    await t.until("a failed run is asked for once more", async () => /Run rfail1 failed \(.+\)\. Look at why and try it again\.$/.test(await box.inputValue()));
+    ok("nothing was sent by itself", !pi.got.length);
+    await t.go(`#/project/${project}`);
+    ok("the project links it, and opens no second one", (await page.locator(".row.session").count()) === 1 && !(await page.locator('button:text-is("Open Pi here\u2026")').count()), await t.main());
+    await t.look("project-open");
+    // A worker at work.
+    await t.go(`#/run/${ids.live}`);
+    await t.until("a worker can be told", async () => (await box.count()) === 1);
+    await box.fill("Look at b.txt too");
+    t.quiet = true;
+    pi.next.push("drop");
+    await page.keyboard.press("Control+Enter");
+    await t.says("Not known whether it arrived. \u201cSend again\u201d cannot deliver it twice.");
+    t.quiet = false;
+    await t.look("tell-unsure");
+    await page.click('button:text-is("Send again")');
+    await t.says("The worker took it in.");
+    ok("as the same message", pi.got.length === 2 && pi.got[0].id === pi.got[1].id && pi.got[1].text === "Look at b.txt too", JSON.stringify(pi.got));
+    await t.look("tell-taken");
+    // Who only reads is offered nothing of it.
+    t.quiet = true;
+    await t.login(home.code());
+    t.quiet = false;
+    for (const hash of [`#/run/${ids.live}`, `#/run/${ids.asked}`, `#/run/${ids.patch}/changes`, `#/project/${project}`]) {
+      await t.go(hash);
+      const offered = await page.locator('.write, .revise:visible, button:text-is("Follow up in Pi"), button:text-is("Open Pi here\u2026")').count();
+      ok(`a login that only reads is offered nothing at ${hash}`, !offered, offered);
+    }
+    return [home, f];
+  },
+
+  /// Syllables that are composed, the keyboard alone, and a finger.
+  async typing(browser) {
+    const { home, f, t, pi } = await talking(browser);
+    const { page } = t;
+    const box = page.locator(".write textarea");
+    if (opt.browser === "chromium") {
+      const cdp = await t.context.newCDPSession(page);
+      const compose = (text) => cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });
+      await page.evaluate(() => { globalThis.heard = []; for (const n of ["compositionstart", "compositionend", "keydown"]) addEventListener(n, (e) => heard.push(`${n} ${e.key ?? e.data} ${e.isComposing ?? ""}`), true); });
+      await box.click();
+      await cdp.send("Input.insertText", { text: "\uc548\ub155" });
+      for (const part of ["\u314e", "\ud558", "\ud560"]) await compose(part);
+      const el = await box.elementHandle();
+      await page.keyboard.press("Control+Enter");
+      await sleep(200);
+      const heard = await page.evaluate(() => heard);
+      ok("the browser says that it composes, or this proves nothing", heard.some((x) => x === "keydown Enter true"), heard);
+      ok("no half syllable goes out", !pi.got.length, JSON.stringify(pi.got));
+      // Things come and go around it.
+      pi.say("assistant", "Meanwhile");
+      await t.says("Meanwhile");
+      await compose("\ud55c");
+      ok("a redraw does not break what is composed", (await page.evaluate(() => heard)).every((x) => !x.startsWith("compositionend")) && (await box.inputValue()) === "\uc548\ub155\ud55c", await box.inputValue());
+      ok("it is the same field", await el.evaluate((e) => e === document.querySelector(".write textarea") && e === document.activeElement));
+      // The button ends the syllable first.
+      await page.click('.write button:text-is("Send")');
+      await t.says("Pi has it.");
+      ok("whole, and once", pi.got.length === 1 && pi.got[0].text === "\uc548\ub155\ud55c", JSON.stringify(pi.got));
+      // Pressed by a program that leaves the focus where it is, as Safari does.
+      await box.click();
+      await compose("\uae00");
+      await page.evaluate(() => document.querySelector(".write button").click());
+      await t.until("also where a press leaves the focus", async () => pi.got.length === 2);
+      ok("whole again", pi.got[1]?.text === "\uae00", JSON.stringify(pi.got));
+      pi.now("delivered");
+    } else console.log("     no composition: only Chromium lets a script compose");
+    // The keyboard alone.
+    const had = pi.got.length;
+    await t.go("#/");
+    await page.waitForSelector(".row.session");
+    await page.evaluate(() => document.activeElement.blur());
+    const on = () => page.evaluate(() => document.activeElement.getAttribute("href") ?? document.activeElement.tagName);
+    for (let i = 0; i < 20 && (await on()) !== "#/session/s-open"; i++) await page.keyboard.press("j");
+    ok("the session is reached with j", (await on()) === "#/session/s-open", await on());
+    await page.keyboard.press("Enter");
+    await t.says("fix the greeting");
+    await t.until("the conversation", async () => (await box.count()) === 1);
+    for (let i = 0; i < 60 && (await on()) !== "TEXTAREA"; i++) await page.keyboard.press("Tab");
+    ok("the box is reached with Tab", (await on()) === "TEXTAREA");
+    const ring = await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle);
+    ok("where the focus is can be seen", ring === "solid", ring);
+    await page.keyboard.type("by keys");
+    await page.keyboard.press("Tab");
+    ok("then the button", (await on()) === "BUTTON");
+    await page.keyboard.press("Enter");
+    await t.until("it is sent once", async () => pi.got.length === had + 1);
+    ok("it is said aloud", await t.until("aloud", async () => /Pi has it/.test(await page.locator("#said").textContent())), await page.locator("#said").textContent());
+    await page.keyboard.press("Shift+Tab"); await page.keyboard.type("x"); await page.keyboard.press("Escape");
+    ok("Escape leaves the field and keeps the text", (await on()) !== "TEXTAREA" && (await box.inputValue()) === "x");
+    const names = await page.evaluate(() => [...document.querySelectorAll("#main :is(button, a, textarea, select, input)")].filter((e) => !(e.getAttribute("aria-label") || e.textContent.trim())).length);
+    ok("everything has a name", names === 0, names);
+    ok("no live region reads the tokens", !(await page.evaluate(() => document.querySelector(".entries").closest("[aria-live], [role=log], [role=status]") || document.querySelector(".now").closest("[aria-live], [role=status]"))));
+    // A finger, on a phone.
+    const phone = await Tab.open(browser, f.base, home.code("--control"), { viewport: { width: 360, height: 800 }, hasTouch: true, ...(opt.browser === "firefox" ? {} : { isMobile: true }) });
+    await phone.go("#/session/s-open");
+    await phone.page.locator(".write textarea").tap();
+    await phone.page.keyboard.type("from the phone");
+    await phone.page.locator('.write button:text-is("Send")').tap();
+    await phone.says("Pi has it.");
+    const seen = await phone.page.evaluate(() => { const [b, n] = [".write textarea", ".links"].map((s) => document.querySelector(s).getBoundingClientRect()); return [b.bottom, n.top, innerHeight, parseFloat(getComputedStyle(document.querySelector("textarea")).fontSize)]; });
+    ok("the box stands above the bar, in letters that do not zoom", seen[0] <= seen[1] && seen[1] < seen[2] && seen[3] >= 16, seen);
+    if (opt.out) await phone.page.screenshot({ path: join(opt.out, "phone.png") });
+    return [home, f];
+  },
+
+  /// The server goes and comes back while somebody writes.
+  async gone(browser) {
+    const { home, f, t, pi } = await talking(browser);
+    const { page } = t;
+    const box = page.locator(".write textarea");
+    await box.click();
+    await page.keyboard.type("half a thought");
+    t.quiet = true;
+    // Only the way to it is gone for a moment, with something else in focus.
+    const lost = async () => (await t.main()).includes("No connection for");
+    await t.go("#/");
+    await page.waitForSelector(".row.session");
+    const row = await page.locator(".row.session").first().elementHandle();
+    await row.focus();
+    f.cut(true);
+    await t.until("a lost connection is told", lost, 20_000);
+    ok("the focus stays", await row.evaluate((e) => e === document.activeElement));
+    f.cut(false);
+    await t.until("and when it is back", async () => !(await lost()), 40_000);
+    ok("the focus stays then too", await row.evaluate((e) => e === document.activeElement));
+    await t.go("#/session/s-open");
+    await t.until("the text is there", async () => (await box.inputValue()) === "half a thought");
+    await box.click();
+    const el = await box.elementHandle();
+    await home.down();
+    await t.until("a lost server is told", async () => (await t.text()).includes("Connection lost") && (await t.main()).includes("No connection for"), 20_000);
+    ok("what was there stays", (await t.main()).includes("Which file is it?"));
+    ok("the same field, with the focus", await el.evaluate((e) => e === document.activeElement && e.value === "half a thought"));
+    await t.look("server-gone");
+    await page.keyboard.press("Control+Enter");
+    await t.says("Not known whether it arrived");
+    await t.go("#/"); await t.look("server-gone-overview"); await t.go("#/session/s-open");
+    const code = await home.up();
+    await t.until("it is live again, or asks for a login", async () => /\bLive\b/.test(await t.text()) || (await t.text()).includes("Login code"), 40_000);
+    if ((await t.text()).includes("Login code")) { await t.login(code); await t.go("#/session/s-open"); }
+    await t.until("the text is still there", async () => (await t.main()).includes("half a thought"));
+    ok("and was not sent by itself", !pi.got.length);
+    await page.click(`button:text-is("Send again")`);
+    await t.says("Pi has it.");
+    ok("once", pi.got.length === 1 && pi.got[0].text === "half a thought", JSON.stringify(pi.got));
+    return [home, f];
+  },
+};
+
+/// A page that shows an open conversation, for a login that may write.
+async function talking(browser) {
+  const home = new Home();
+  const one = home.repo("shop");
+  home.oms(one, "run", "Review the parser", "--provider", "codex");
+  const code = await home.up();
+  const pis = [];
+  const f = await front(home, pis);
+  const t = await Tab.open(browser, f.base, code);
+  const project = (await t.api("/projects")).projects[0].id;
+  const { pi, other } = talks(home, one, project);
+  pis.push(pi, other);
+  pis.forEach(f.join);
+  t.pis = pis;
+  await t.go("#/session/s-open");
+  await t.says("Which file is it?", "the conversation");
+  return { home, f, t, pi, pis, one, project };
+}
+
+// ---- All of it
+
+async function run(names) {
+  if (!opt.playwright) throw new Error("say where playwright-core is: --playwright DIR");
+  const pw = createRequire(join(resolve(opt.playwright), "x.js"))("playwright-core");
+  if (opt.out) mkdirSync(opt.out, { recursive: true });
+  const browser = await pw[opt.browser].launch();
+  for (const name of names) {
+    const began = Date.now();
+    const [had, n] = [bad.length, good];
+    let used = [];
+    try { used = await PARTS[name](browser); } catch (e) { ok(`${name} goes to its end`, false, e.stack); }
+    const [home, f] = used;
+    for (const t of tabs) { t.quiet = true; await t.context.close(); }
+    f?.close();
+    await home?.down();
+    if (home) rmSync(home.dir, { recursive: true, force: true });
+    console.log(`${bad.length === had ? "ok  " : "FAIL"} ${name}: ${good - n} right, ${bad.length - had} wrong, ${((Date.now() - began) / 1000).toFixed(1)} s`);
+  }
+  await browser.close();
+}
+
+if (asked.length === 1) {
+  // A run that is broken off, or fails half way, leaves nothing running.
+  process.on("exit", () => { for (const h of homes) { h.server?.kill("SIGKILL"); rmSync(h.dir, { recursive: true, force: true }); } });
+  for (const s of ["SIGINT", "SIGTERM"]) process.on(s, () => process.exit(1));
+  await run(asked);
+  process.exit(bad.length ? 1 : 0);
+}
+// Each part by itself: a slow one holds up no other.
+const parts = asked.length ? asked : Object.keys(PARTS);
+const codes = await Promise.all(parts.map((name) => new Promise((done) =>
+  spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2).filter((a) => !asked.includes(a)), name], { stdio: "inherit" }).once("exit", done))));
+process.exit(codes.some(Boolean) ? 1 : 0);

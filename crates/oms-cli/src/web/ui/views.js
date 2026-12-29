@@ -1,10 +1,11 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
 import { age, apart, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
+import { Opening, button } from "./act.js";
 import { experiments } from "./bench.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
-import { choice, decides, empty, facts, flags, jobTable, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
+import { choice, decides, empty, facts, flags, jobTable, mobile, note, opens, part, projectRow, reads, runRow, section, sessionRow, state, table, taken, title, to, unheard, unreached, waitingRow } from "./parts.js";
 
 const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "patches to decide", "patch to decide"],
   ["failed", "agents failed in 24 h", "agent failed in 24 h"], ["commands_failed", "commands failed in 24 h", "command failed in 24 h"],
@@ -61,6 +62,16 @@ function projectList(draw) {
 
 const NONE = () => empty("OMS knows no project yet. One appears here after the first run in it.");
 
+/// The conversations that are open in Pi, and those that cannot be shown.
+function sessions(projects) {
+  const where = (s) => projects.find((p) => p.id === s.project_id)?.name ?? s.directory;
+  return section("Pi sessions", null, part(use("/sessions"), (d) => [
+    d.sessions.length ? h("div.rows", null, d.sessions.map((s) => sessionRow(s, where(s)))) : empty("No Pi session can be shown here now."),
+    d.silent.map((s) => note("warn", `A Pi process (PID ${s.pid}) does not answer.`)),
+    d.others.map(unreached),
+  ]));
+}
+
 export function overview(draw) {
   const list = projectList(draw);
   return {
@@ -72,6 +83,7 @@ export function overview(draw) {
           h("dt", null, d.counts[name] === 1 && one ? one : many), h("dd", null, count(d.counts[name]))))),
         d.inbox_total ? section("Needs you first", h("a", { href: "#/inbox" }, `All ${count(d.inbox_total)}`),
           part(use("/inbox"), (i) => (fresh(i.items).length ? waitingList(fresh(i.items).slice(0, TOP)) : empty("You have seen all of it.")))) : section("Needs you first", null, empty("Nothing waits for you.")),
+        sessions(d.projects),
         section("Projects", null, list(d.projects, NONE())),
       ])];
     },
@@ -205,7 +217,25 @@ const WHERE = { here: "on this computer", gone: "its directory is gone", unreach
 export function project(id, draw) {
   const list = runList(id, draw);
   const bench = experiments(id, draw);
+  const opening = new Opening(id, draw);
   let name = id;
+  /// The conversations that are open in it, and a way to open one where there is none.
+  const talks = (p) => section("Pi sessions", null, part(use("/sessions"), (d) => {
+    const mine = d.sessions.filter((s) => s.project_id === id);
+    const old = d.others.filter((o) => o.project_id === id);
+    const known = new Set([...mine, ...old].map((s) => s.terminal));
+    const rest = (p.now?.sessions ?? []).filter((s) => !known.has(s.name));
+    const none = !mine.length && !old.length && !rest.length;
+    return [
+      mine.length > 0 && h("div.rows", null, mine.map((s) => sessionRow(s))),
+      old.map(unreached),
+      rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at), ". No Pi answers there."))),
+      none && empty("None open."),
+      none && opens(p) && reads() === false && h("div.tools", null, button("Open Pi here\u2026", () => opening.ask(p, (s) => { location.hash = to.session(s.id); }), opening.busy)),
+      opening.told({}, "open"),
+      mobile(p),
+    ];
+  }));
   return {
     title: () => name,
     up: () => "#/projects",
@@ -229,8 +259,6 @@ export function project(id, draw) {
             ["Last used", [p.used_at ? when(p.used_at) : "unknown",
               p.last_possible_use > (p.used_at ?? 0) && h("div.quiet", null, `maybe as late as ${age(p.last_possible_use)}`)]],
             ["First seen", typeof p.first_at === "number" ? stamp(p.first_at) : "unknown"],
-            ["Sessions", !p.now ? "nothing within a week" : p.now.sessions.length ? [h("ul.plain", null, p.now.sessions.map((s) =>
-              h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at)))), mobile(p)] : "none open"],
             ["Summary", p.now?.summary || "nothing within a week"],
           ], "wide"),
           p.waiting || mine.length ? section("Needs you", null, part(waits, () => (mine.length ? [
@@ -238,6 +266,7 @@ export function project(id, draw) {
             reads() && h("p.note.quiet", null, "To decide, open the Agent Hub with /oms in Pi, in this project."),
             cut && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
           ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
+          talks(p),
           goals(id, p.root),
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
           bench.render(),
@@ -248,6 +277,7 @@ export function project(id, draw) {
     },
     event: list.event,
     reset: list.reset,
+    close() { opening.close(); },
   };
 }
 

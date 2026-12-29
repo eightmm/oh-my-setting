@@ -5,9 +5,11 @@ import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
 import { change } from "./project.js";
 import { mark, note, title, to } from "./parts.js";
+import * as box from "./box.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
 import { runView } from "./run.js";
+import { talk } from "./talk.js";
 
 const root = document.getElementById("app");
 const keys = document.getElementById("keys");
@@ -30,6 +32,7 @@ const parts = () => location.hash.replace(/^#\/?/, "").split("/").map((p) => { t
 function make([name, id, tab]) {
   if (name === "change" && tab) return change(id, tab, draw);
   if (name === "run" && id) return runView(id, tab, draw);
+  if (name === "session" && id) return talk(id, draw);
   if (name === "machine" && id) return machine(id, draw);
   if (name === "project" && id) return project(id, draw);
   const simple = { "": overview, inbox, projects, machines, jobs, usage }[name];
@@ -88,6 +91,7 @@ async function login(code) {
     setTheme(chosen);
     notices.keep(level);
     notices.putBack(put);
+    box.putBack();
     session = "in";
   } catch (e) {
     trouble = e.message;
@@ -104,6 +108,7 @@ async function logout() {
   try { await post("/logout", {}); } catch (e) {
     if (e.status !== 401) { said.textContent = `Could not log out: ${e.message}.`; return; }
   }
+  box.drop();
   leave();
 }
 
@@ -163,7 +168,8 @@ function frame() {
           ["system", "light", "dark"].map((t) => h("option", { value: t, selected: t === theme() }, t)))),
         h("button", { type: "button", onclick: logout }, "Log out"),
         h("button.help", { type: "button", onclick: help, "aria-label": "Keys" }, "?"))),
-    h("main", { id: "main" }, net.lost && note("bad", `No connection for ${span(Date.now() / 1000 - net.lost)}. What you see is from before; it is refreshed when the server answers.`),
+    // Its place stays, or what follows would be drawn anew and a field in it lose the focus.
+    h("main", { id: "main" }, h("div", { "data-key": "lost" }, net.lost && note("bad", `No connection for ${span(Date.now() / 1000 - net.lost)}. What you see is from before; it is refreshed when the server answers.`)),
       view.render()),
   ];
 }
@@ -188,8 +194,8 @@ function draw(at) {
   // The address says what is there: a view may not draw over another one.
   morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" ") }, frame()));
   view.drawn?.(document.getElementById("main"));
-  if (focus !== document.activeElement)
-    // What had it may be gone, such as the button of what was done.
+  if (focus !== document.activeElement && document.activeElement === document.body)
+    // What had it may be gone, such as the button of what was done. A view may also have given it to a field.
     (focus?.isConnected ? focus : document.querySelector("#main h1"))?.focus({ preventScroll: true });
   const waits = use("/overview").data?.inbox_total;
   if (notices.on()) use("/inbox"); // for as long as it is asked for, events refresh it
@@ -216,7 +222,7 @@ function watch() {
   want(session !== "in" || !(seen() || notices.on()) ? null : (seen() && view?.watches?.()) || "");
 }
 
-const SNAPSHOT = /^\/(overview|inbox|projects(\?|$))/;
+const SNAPSHOT = /^\/(overview|inbox|sessions$|projects(\?|$))/;
 listenLive((name, e) => {
   if (name === "reset") {
     refreshShown();
@@ -227,7 +233,10 @@ listenLive((name, e) => {
     const about = [e.id, e.project_id].filter(Boolean).map(encodeURIComponent);
     refreshShown((path) => SNAPSHOT.test(path) || path === "/jobs" || path.startsWith("/machines/") || (!/\/(patch|benchmarks|checkout|changes)$/.test(path) && path.split(/[/?]/).some((p) => about.includes(p))));
     view?.event?.(name, e);
-  } else if (name === "output") view?.event?.(name, e);
+  } else {
+    if (name === "sessions") refresh("/sessions");
+    if (name !== "state") view?.event?.(name, e);
+  }
   draw();
 });
 document.addEventListener("visibilitychange", () => {
@@ -248,11 +257,16 @@ setInterval(() => {
   if (stream.state !== "open") view?.reset?.();
 }, EVERY);
 // Ages move on; while the connection is lost, its seconds do.
-setInterval(() => { if (looked()) draw(); }, 5000);
+setInterval(() => {
+  if (!looked()) return;
+  // What a session does sends no event to those who do not watch it.
+  refreshShown((path) => path === "/sessions");
+  draw();
+}, 5000);
 
 // ---- Keys
 
-const KEYS = [["/", "search"], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["j / k", "next, previous row"], ["Enter", "open the row"],
+const KEYS = [["/", "search"], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["j / k", "next, previous row"], ["Enter", "open the row"], ["Ctrl+Enter", "send to Pi"],
   ["Esc", "leave the search, close this, or go up"], ["?", "this list"]];
 
 function help() {

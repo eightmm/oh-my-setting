@@ -1,9 +1,11 @@
 // What the page of `oms web` holds while events and answers come in any order. Its modules
 // run here with just enough of a browser; run with: node --test tests/web.mjs
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 class Node {
+  static TEXT_NODE = 3;
   childNodes = [];
   className = "";
   dataset = {};
@@ -11,8 +13,19 @@ class Node {
   isConnected = true;
   append(...all) { for (const n of all) this.appendChild(n instanceof Node ? n : Object.assign(new Node(), { data: n })); }
   appendChild(n) { n.remove(); n.parentNode = this; this.childNodes.push(n); return n; }
-  prepend(...all) { this.childNodes.unshift(...all); }
+  prepend(...all) { for (const n of all) n.parentNode = this; this.childNodes.unshift(...all); }
+  insertBefore(n, at) { n.remove(); n.parentNode = this; this.childNodes.splice(at ? this.childNodes.indexOf(at) : this.childNodes.length, 0, n); return n; }
   replaceChildren(...all) { for (const n of this.childNodes) n.parentNode = null; this.childNodes = []; this.append(...all); }
+  get children() { return this.childNodes.filter((n) => n.nodeName); }
+  get firstChild() { return this.childNodes[0] ?? null; }
+  get nextSibling() { const all = this.parentNode?.childNodes ?? []; return all[all.indexOf(this) + 1] ?? null; }
+  get attributes() { return []; }
+  addEventListener(name, heard) { (this.heard ??= {})[name] = heard; }
+  hasAttribute(name) { return this[name] !== undefined; }
+  querySelector(what) { return this.childNodes.map((n) => (n.nodeName === what ? n : n.querySelector(what))).find(Boolean) ?? null; }
+  focus() {}
+  blur() { this.heard?.compositionend?.({}); }
+  setSelectionRange() {}
   remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter((n) => n !== this); this.parentNode = null; }
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -23,6 +36,10 @@ class Node {
   find(cls) { return this.className.split(" ").includes(cls) ? [this] : this.childNodes.flatMap((n) => n.find(cls)); }
 }
 const dialog = new Node();
+const said = new Node(); // what is read aloud
+// A test that fails before it closes its page must not keep the process.
+const every = setInterval;
+globalThis.setInterval = (...a) => every(...a).unref();
 /// What the browser was told to show, and what a phone answers to the two questions about it.
 let notified = [];
 let fingers = false;
@@ -32,12 +49,19 @@ class Notification {
   constructor(text, { tag }) { notified.push(text); this.tag = tag; }
 }
 const stored = new Map();
+/// What a tab keeps over a reload, and a login clears.
+const tab = {};
+const storage = (all, name, value) => Object.defineProperty(all, name, { value, enumerable: false });
+storage(tab, "getItem", (k) => tab[k] ?? null);
+storage(tab, "setItem", (k, v) => { tab[k] = v; });
+storage(tab, "removeItem", (k) => { delete tab[k]; });
 Object.assign(globalThis, {
   Notification, matchMedia: (query) => ({ matches: query.includes("any-") ? !fingers : fingers }),
   localStorage: { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) },
+  sessionStorage: tab, addEventListener() {}, removeEventListener() {}, innerWidth: 1440,
   Node, innerHeight: 0, scrollY: 0, scrollTo() {}, requestAnimationFrame: setImmediate,
   IntersectionObserver: class { constructor(seen) { this.seen = seen; } observe(target) { this.seen([{ target, isIntersecting: true }]); } unobserve() {} disconnect() {} },
-  document: { getElementById: () => dialog, createElement: (nodeName) => Object.assign(new Node(), { nodeName }), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
+  document: { visibilityState: "visible", getElementById: (id) => (id === "said" ? said : dialog), createElement: (nodeName) => Object.assign(new Node(), { nodeName }), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
 });
 
 /// What the server answers now, what it was asked, and what it was sent.
@@ -68,6 +92,8 @@ const { inbox, project } = await import(new URL("views.js", ui));
 const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
 const { diff } = await import(new URL("diff.js", ui));
+const { talk } = await import(new URL("talk.js", ui));
+const boxes = await import(new URL("box.js", ui));
 const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
 
@@ -150,6 +176,7 @@ function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [],
     if (path.endsWith("/checkout")) return { checkout: { name: "repo", branch: "topic", commit: "1a2b3c4d", ahead: 2, behind: 0, changed: 3, staged: 1, untracked: 0, conflicts: 0, added: 5, deleted: 1 } };
     if (path.endsWith("/goals")) return { goals, total: goals.length };
     if (path === "/jobs") return { jobs: [] };
+    if (path === "/sessions") return { sessions: [], silent: [], others: [] };
     return { project: { id: "p1", name: "one", presence: "here", linked: 0, waiting } };
   };
   forget();
@@ -815,4 +842,558 @@ test("an end is told once, and not of a run that is only judged", async () => {
   for (const status of ["running", "succeeded"]) event("r3", status);
   assert.deepEqual(told(box([])), []);
   await noticing("off");
+});
+
+/// What the server says of a conversation; the samples are those that Pi and the server are tested with.
+const chat = JSON.parse(readFileSync(new URL("fixtures/pi-chat.json", import.meta.url))).http;
+const ID = chat.session.session.id;
+
+/// The page of a conversation. `now` is what is known there, `post` answers what is sent, and
+/// `reload` is what a browser does to the page.
+async function talking({ post = () => chat.sent, read_only = false, now = {}, keep = false } = {}) {
+  sent = [];
+  if (!keep) boxes.drop();
+  const state = { session: { ...chat.session.session, state: "idle" }, entries: [], more: null, reset: false, live: null, tools: [], sent: [], ...now };
+  const looks = [];
+  let fail = null;
+  answer = (path, init) => {
+    if (init.method === "POST") return post(JSON.parse(init.body), path);
+    if (path === "/overview") return { read_only, projects: [{ id: "p1", name: "shop" }] };
+    if (path === "/sessions") return { sessions: state.others ?? [], silent: [], others: [] };
+    looks.push(path);
+    if (fail) return typeof fail === "function" ? fail() : fail;
+    const after = /after=([^&]+)/.exec(path)?.[1];
+    const at = state.entries.findIndex((e) => e.id === after);
+    return { ...state, entries: state.entries.slice(at + 1) };
+  };
+  forget();
+  const view = talk(ID, () => {});
+  const page = new Node();
+  const slot = new Node();
+  const main = { querySelector: (what) => (what.includes("data-slot") ? slot : page.querySelector("textarea")) };
+  const draw = () => {
+    begin();
+    // The page keeps its nodes: so does the field here.
+    const had = page.querySelector("textarea");
+    page.replaceChildren(...[view.render()].flat(9));
+    const made = page.querySelector("textarea");
+    if (had && made) Object.assign(had, { onkeydown: made.onkeydown, oninput: made.oninput, readonly: made.readonly, rows: made.rows });
+    if (had && made) { const at = made.parentNode; at.insertBefore(had, made); made.remove(); }
+    view.drawn(main);
+    settle();
+    return page;
+  };
+  const text = () => `${draw().textContent}|${slot.textContent}`;
+  await until("the conversation", () => looks.length && !text().includes("Loading"));
+  if (!read_only) await until("the box", () => draw().querySelector("textarea"));
+  const field = () => page.querySelector("textarea");
+  const type = (value) => { field().value = value; field().oninput({ target: field() }); };
+  const press = (more) => field().onkeydown({ key: "Enter", ctrlKey: true, preventDefault() {}, ...more });
+  const look = async () => { const n = looks.length; view.reset(); await until("a look", () => looks.length > n); await new Promise((r) => setTimeout(r, 5)); };
+  return { view, state, draw, slot, text, field, type, press, look, looks, fail: (how) => { fail = how; },
+    mine: () => { draw(); return page.find("mine").map((m) => m.textContent); } };
+}
+
+test("each state of a message has its words, and those that failed go back into the box", async () => {
+  const post = () => ({ ...chat.sent });
+  for (const [state, more, words, back] of [
+    ["handed", {}, /Pi has it\.$/],
+    ["handed", { queued: true }, /Pi keeps it and reads it with the next message\.$/],
+    ["handed", { queued: true, at: "working" }, /Pi has it and reads it after its current step\.$/],
+    ["returned", {}, /Taken back into the terminal's input line; it may have been sent from there\..*may arrive twice/, true],
+    ["lost", { why: "Pi could not store it" }, /Not delivered: Pi could not store it\./, true],
+    ["unknown", {}, /Not known whether it arrived\. If you send it once more, it may arrive twice\./, true],
+  ]) {
+    const { type, press, state: now, look, mine, field, draw, view } = await talking({ post });
+    type("run it");
+    press();
+    await until("it is handed over", () => mine().length === 1 && field().value === "");
+    now.sent = [{ id: sent[0].id, state, why: null, queued: false, entry: null, ...more }];
+    if (more.at) now.session = { ...now.session, state: more.at };
+    await look();
+    assert.match(mine()[0], words, state);
+    assert.equal(Boolean(button(draw(), "Back into the box")), Boolean(back), state);
+    if (back) {
+      button(draw(), "Back into the box").onclick();
+      assert.deepEqual([(draw(), field().value), mine()], ["run it", []]);
+      press();
+      await until("it is sent anew", () => sent.length === 2);
+      assert.notEqual(sent[1].id, sent[0].id, "it is another message");
+      assert.equal(sent[1].first, undefined);
+    }
+    view.close();
+  }
+});
+
+test("a message that was delivered stands in the conversation, once", async () => {
+  const { type, press, state, look, mine, slot, text, view } = await talking();
+  type("run the tests");
+  press();
+  await until("it is handed over", () => mine().length === 1);
+  assert.deepEqual(sent, [{ path: `/sessions/${ID}/send`, headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, id: sent[0].id, text: "run the tests", when: "now" }]);
+  assert.match(sent[0].id, /^[0-9a-f]{32}$/);
+  assert.deepEqual(Object.keys(chat.send).sort(), ["id", "text", "when"]);
+  state.entries = [{ ...chat.session.entries[0], web: sent[0].id }];
+  state.sent = [{ id: sent[0].id, state: "delivered", why: null, queued: false, entry: "e1" }];
+  await look();
+  assert.deepEqual(mine(), []);
+  assert.match(text(), /run the testsIn the conversation\.$/);
+  state.sent[0].state = "begun";
+  state.session = { ...state.session, state: "working" };
+  await look();
+  assert.match(text(), /run the testsPi answers\.$/);
+  assert.equal(slot.find("user").length, 1);
+  view.close();
+});
+
+test("what Pi or OMS refused stays in the box and goes with the same id", async () => {
+  let reply = { status: 409, ...chat.refused };
+  const { type, press, field, text, mine, view } = await talking({ post: () => reply });
+  type("run it");
+  press();
+  for (const [next, words] of [
+    [{ status: 503, error: { kind: "silent", message: "Pi does not answer" } }, "Not sent: no model is chosen; use /model in the terminal."],
+    [{ status: 400, error: { kind: "bad_request", message: "Pi runs no commands from here" } }, "Not sent: Pi does not answer."],
+    [{ status: 409, result: "elsewhere", was: null }, "Not sent: Pi runs no commands from here."],
+    [chat.sent, "Not sent: another conversation is open there now."],
+  ]) {
+    await until(words, () => text().includes(words));
+    assert.deepEqual([field().value, mine()], ["run it", []]);
+    reply = next;
+    press();
+  }
+  await until("it is handed over", () => mine().length === 1);
+  assert.deepEqual([...new Set(sent.map((s) => s.id))].length, 1);
+  assert.ok(sent.every((s) => !s.first), "nothing arrived, so there is no first try");
+  view.close();
+});
+
+test("a message without an answer is looked for, and sent again only by the user, as the same one", async () => {
+  const lost = () => { throw new TypeError("no server"); };
+  for (const reply of [() => ({ status: 504, error: { kind: "timeout", message: "no answer" } }), () => ({ status: 502 }), () => ({ status: 500, error: { kind: "unknown", message: "it broke" } }), lost]) {
+    let post = reply;
+    const { type, press, text, field, mine, look, state, draw, view } = await talking({ post: (...a) => post(...a) });
+    type("run it");
+    press();
+    await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d cannot deliver it twice\./.test(mine()[0]));
+    assert.equal(field().value, "", "it is not a draft too");
+    await look();
+    await look();
+    assert.equal(sent.length, 1);
+    // As if almost six seconds had gone by.
+    const real = Date.now;
+    const { at } = JSON.parse(tab[`oms-box ${ID}`]).sent[0];
+    Date.now = () => at + 5900;
+    post = () => ({ status: 503, error: { kind: "silent", message: "Pi does not answer" } });
+    button(draw(), "Send again").onclick();
+    await until("this try", () => /Not known whether it arrived\. The last try was not sent: Pi does not answer\./.test(mine()[0]));
+    post = ({ id }) => { state.sent = [{ id, state: "handed", why: null, queued: false, entry: null }]; return { ...chat.sent }; };
+    button(draw(), "Send again").onclick();
+    await until("it is handed over", () => /Pi has it/.test(mine()[0]));
+    Date.now = real;
+    for (const again of sent.slice(1)) {
+      assert.deepEqual([again.id, again.text, again.when, again.first.boot], [sent[0].id, "run it", "now", chat.again.first.boot]);
+      assert.equal(again.first.age, 5, "whole seconds that surely went by");
+    }
+    assert.equal(sent[0].first, undefined);
+    // An answer that was lost, while the message was not.
+    state.sent = [{ id: sent[0].id, state: "returned", why: null, queued: true, entry: null }];
+    await look();
+    assert.match(mine()[0], /Taken back/);
+    assert.doesNotMatch(text(), /undefined/);
+    view.close();
+  }
+});
+
+test("a look that began before a message was sent does not call it missing", async () => {
+  const slow = Promise.withResolvers();
+  const { view, state, type, press, mine, looks, fail, look } = await talking();
+  fail(async () => { await slow.promise; return { ...state, entries: [], sent: [] }; });
+  const n = looks.length;
+  view.reset();
+  await until("the look begins", () => looks.length > n);
+  type("run it");
+  press();
+  await until("it is handed over", () => mine().length === 1);
+  // The next look does not end yet.
+  const next = Promise.withResolvers();
+  fail(() => next.promise);
+  slow.resolve();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.match(mine()[0], /Pi has it\./);
+  fail(null);
+  state.sent = [{ id: sent[0].id, state: "handed", why: null, queued: false, entry: null }];
+  next.resolve({ ...state, entries: [] });
+  await new Promise((r) => setTimeout(r, 5));
+  assert.match(mine()[0], /Pi has it\./);
+  // One that began after it does: Pi was ended and started again.
+  state.sent = [];
+  await look();
+  assert.match(mine()[0], /Not known whether it arrived\. \u201cSend again\u201d/);
+  view.close();
+});
+
+test("nothing is sent while a syllable is composed, and a press ends it first", async () => {
+  const { type, press, field, view, draw } = await talking();
+  field().heard.compositionstart();
+  type("\uc548\ud558");
+  for (const more of [{ isComposing: true }, { keyCode: 229 }, { ctrlKey: false }]) press(more);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(sent, []);
+  // The end of it brings the whole syllable.
+  field().blur = () => { type("\uc548\ud55c"); field().heard.compositionend(); };
+  button(draw(), "Send").onclick();
+  await until("it is sent", () => sent.length === 1);
+  assert.equal(sent[0].text, "\uc548\ud55c");
+  // An input method that goes on is not overruled.
+  field().blur = () => {};
+  field().heard.compositionstart();
+  type("\uac00");
+  button(draw(), "Send").onclick();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(sent.length, 1);
+  view.close();
+});
+
+test("a draft survives a redraw, another page, a reload and a login, and a logout drops it", async () => {
+  const { type, field, draw, look, view, state } = await talking();
+  type("half a thought");
+  state.entries = [chat.session.entries[4]];
+  await look();
+  draw();
+  assert.equal(field().value, "half a thought");
+  view.close();
+  const other = await talking({ keep: true });
+  assert.equal(other.field().value, "half a thought");
+  other.view.close();
+  // A login clears the storage; what app.js then calls puts it back.
+  for (const k of Object.keys(tab)) delete tab[k];
+  boxes.putBack();
+  assert.match(tab[`oms-box ${ID}`], /half a thought/);
+  // A reload begins the module anew, with a message that was on its way.
+  const kept = JSON.parse(tab[`oms-box ${ID}`]);
+  tab[`oms-box ${ID}`] = JSON.stringify({ ...kept, sent: [{ id: chat.send.id, text: "on its way", when: "now", boot: "a1b2c3d4", at: Date.now(), state: "sending", after: 900 }] });
+  const { Box } = await import(new URL("box.js?again", ui));
+  const again = new Box(ID, "/x", () => {}, { twice: true });
+  assert.equal(again.text(), "half a thought");
+  again.learn(again.begin(), []);
+  assert.match(again.messages()[0].textContent, /on its way.*Not known whether it arrived.*Send again/);
+  assert.equal(sent.length, 0);
+  boxes.drop();
+  assert.deepEqual(Object.keys(tab), []);
+});
+
+test("a login that only reads, and a conversation that is open twice, cannot write", async () => {
+  const reader = await talking({ read_only: true });
+  await until("it is told", () => /This login only reads\. oms web link --control prints one that may write\./.test(reader.text()));
+  assert.equal(reader.draw().querySelector("textarea"), null);
+  reader.view.close();
+  const twice = await talking({ now: { session: { ...chat.session.session, state: "working", twice: true } } });
+  assert.match(twice.text(), /Open in two Pi processes; close one to write from here\./);
+  assert.equal(button(twice.draw(), "Stop"), undefined);
+  twice.type("run it");
+  twice.press();
+  button(twice.draw(), "Send").onclick();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(sent, []);
+  twice.state.session = { ...twice.state.session, twice: false };
+  const looked = twice.looks.length;
+  twice.view.event("sessions", {});
+  await until("it looks when a Pi goes", () => twice.looks.length > looked && !/Open in two/.test(twice.text()));
+  twice.view.close();
+});
+
+test("messages that are not settled do not grow without an end", async () => {
+  const { type, press, mine, text, field, view } = await talking({ post: () => ({ status: 504 }) });
+  for (let i = 1; i <= 32; i++) {
+    type(`number ${i}`);
+    press();
+    await until(`message ${i}`, () => mine().length === i && field().value === "");
+  }
+  type("one more");
+  press();
+  assert.match(text(), /Not sent: 32 messages above are not settled\. Put one aside first\./);
+  assert.deepEqual([field().value, sent.length], ["one more", 32]);
+  view.close();
+});
+
+test("a turn is stopped by its number, and a message waits for its end if the user says so", async () => {
+  let stopped = null;
+  const { text, draw, type, press, view, state, look } = await talking({ now: { session: chat.session.session }, post: (_, path) => (path.endsWith("/stop") ? stopped : chat.sent) });
+  for (const [answered, words] of [[{ status: 409, result: "refused", why: "this conversation is open in two Pi processes" }, "It was not stopped: this conversation is open in two Pi processes."],
+    [{ status: 409, result: "elsewhere", was: null }, "It was not stopped: another conversation is open there now."]]) {
+    stopped = answered;
+    button(draw(), "Stop").onclick();
+    await until(words, () => text().includes(words));
+    state.session = { ...state.session, turn: state.session.turn + 1 }; // which may be stopped again
+    await look();
+  }
+  [stopped, sent] = [chat.stopped, []];
+  state.session = chat.session.session;
+  await look();
+  button(draw(), "Stop").onclick();
+  await until("it is told", () => text().includes("Pi was asked to stop."));
+  assert.deepEqual([sent[0].path, sent[0].turn], [`/sessions/${ID}/stop`, chat.stop.turn]);
+  button(draw(), "When it is done").onclick();
+  type("then commit");
+  press();
+  await until("it is sent", () => sent.length === 2);
+  assert.equal(sent[1].when, "after");
+  state.session = { ...state.session, state: "asking", asks: { kind: "confirm", title: "Run it?" } };
+  await look();
+  assert.match(text(), /Pi waits for an answer in its terminal: Run it\?/);
+  type("not that one");
+  press();
+  await until("it can be written to then too", () => sent.length === 3);
+  assert.equal(sent[2].when, "now", "the choice is for a turn that goes on");
+  assert.doesNotMatch(text(), /asked to stop/);
+  view.close();
+});
+
+test("the conversation is shown as text, with a call and its result in one place", async () => {
+  const { slot, view, state, look, text, draw } = await talking({ now: { ...chat.session, session: chat.session.session, sent: [] } });
+  draw();
+  const all = slot.textContent;
+  assert.match(all, /run the tests.*I run them\.failed bash command: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
+  assert.match(all, /model vllm\/qwen4.*In the terminal: \$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running.*read.*path: README\.md/s);
+  const call = slot.find("call")[0];
+  call.open = true;
+  const link = "https://example.invalid/a?b=1";
+  state.entries = [...state.entries, { id: "e8", at: 5, kind: "assistant", text: `See ${link}. [x](javascript:alert(1)) <b>no</b> javascript://x/%0aalert(1) file:///etc/x`, cut: 0, images: 1 }, { id: "e9", at: 6, kind: "newer", text: "of a later Pi", cut: 0, images: 0 }];
+  state.live = null;
+  await look();
+  draw();
+  assert.ok(slot.find("call")[0] === call && call.open, "what is there stays the same node");
+  const links = (node) => [...(node.href ? [node.href] : []), ...node.childNodes.flatMap(links)];
+  assert.deepEqual(links(slot), [link]);
+  assert.match(slot.textContent, /\[x\]\(javascript:alert\(1\)\) <b>no<\/b> javascript:\/\/x\/%0aalert\(1\) file:\/\/\/etc\/x1 picture, not shown here\..*of a later Pi/s);
+  assert.doesNotMatch(text(), /undefined|writes/);
+  view.close();
+});
+
+test("a result whose call was on the page before joins it, and no more than 500 entries are held", async () => {
+  const entry = (n) => (n % 2 ? { id: `n${n}`, at: 1, kind: "tool", call: `c${n - 1}`, tool: "bash", text: `out ${n}`, cut: 0, images: 0 }
+    : { id: `n${n}`, at: 1, kind: "assistant", text: `text ${n}`, cut: 0, images: 0, calls: [{ id: `c${n}`, name: "bash", args: "command: ls" }] });
+  const all = Array.from({ length: 700 }, (_, n) => entry(n));
+  const { slot, view, draw, state, text } = await talking();
+  const pages = (path) => {
+    const [, before] = /before=n(\d+)/.exec(path) ?? [];
+    const [, after] = /after=n(\d+)/.exec(path) ?? [];
+    const to = before ? Number(before) : all.length;
+    const from = after ? Number(after) + 1 : Math.max(0, to - 49);
+    return { ...state, entries: all.slice(from, to), more: from ? `n${from}` : null };
+  };
+  const plain = answer;
+  answer = (path, init) => (path.startsWith(`/sessions/${ID}?`) ? pages(path) : plain(path, init));
+  view.reset();
+  await until("the newest", () => (draw(), slot.textContent.includes("out 699")));
+  // Its first entry is a result without its call.
+  const alone = slot.find("tool")[0];
+  assert.match(alone.textContent, /out 651/);
+  alone.childNodes[0].open = true;
+  alone.querySelector = () => alone.childNodes[0];
+  button(draw(), "Show earlier").onclick();
+  await until("the page before", () => (draw(), slot.textContent.includes("text 602")));
+  assert.equal(slot.find("tool").filter((n) => n.textContent.includes("out 651")).length, 0);
+  const call = slot.find("call").find((n) => n.textContent.includes("out 651"));
+  assert.ok(call.open, "opened as it was");
+  for (let i = 0; i < 10; i++) {
+    button(draw(), "Show earlier").onclick();
+    await until("another", () => button(draw(), "Show earlier"));
+  }
+  const last = () => slot.find("assistant").at(-1).textContent;
+  assert.doesNotMatch(last(), /text 698/);
+  all.push({ id: "n700", at: 1, kind: "note", text: "the very last", cut: 0, images: 0 });
+  view.reset();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.doesNotMatch(text(), /the very last/);
+  button(draw(), "Newest").onclick();
+  await until("the newest", () => /the very last/.test(text()));
+  assert.ok(slot.find("assistant").length < 30);
+  view.close();
+});
+
+test("a conversation that Pi left names the one that is open there now", async () => {
+  const { text, look, state, fail, view, type, press, mine, field } = await talking();
+  type("run it");
+  press();
+  await until("it is handed over", () => mine().length === 1);
+  type("next");
+  state.others = [{ ...chat.sessions.sessions[0], id: "other", name: "a new one" }];
+  fail({ status: 404, error: { kind: "not_open", message: "not open" } });
+  await look();
+  await until("it is told", () => /This conversation is not open in any Pi now\. Pi went on to a new one\./.test(text()));
+  assert.match(mine()[0], /Not known whether it arrived/);
+  assert.equal(field().value, "next");
+  press();
+  assert.equal(sent.length, 1);
+  view.close();
+});
+
+test("the overview lists the sessions of Pi, and why others are missing", async () => {
+  const { overview } = await import(new URL("views.js", ui));
+  const counts = { running: 0 };
+  answer = (path) => (path === "/sessions" ? { ...chat.sessions, sessions: [...chat.sessions.sessions, { ...chat.sessions.sessions[0], id: "s2", name: null, project_id: null, state: "asking" }] }
+    : { read_only: false, counts, inbox_total: 0, projects: [{ id: "p1", name: "shop" }] });
+  forget();
+  const view = overview(() => {});
+  const show = () => { begin(); const page = new Node(); page.replaceChildren(...view.render().flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+  await until("the sessions", () => show().find("session").length === 2);
+  const [one, two] = show().find("session");
+  assert.match(one.textContent, /^workinga talkshopvllm\/qwen4terminal repo$/);
+  assert.equal(one.href, `#/session/${ID}`);
+  assert.match(two.textContent, /^asks in its terminalno name\/work\/repo/);
+  assert.match(show().textContent, /A Pi process \(PID 4343\) does not answer\..*other is not reachable from here: type \/reload in it, or open it with oms --session other\./s);
+});
+
+/// The page of a run or of a project beside the sessions `open`, for a login that may act unless `read_only`.
+function beside(make, open, { run = null, post, read_only = false, patch = null, place = {} } = {}) {
+  sent = [];
+  boxes.drop();
+  dialog.replaceChildren();
+  dialog.open = false;
+  globalThis.location = { hash: "" };
+  const known = { id: "p1", name: "shop", root: "/work/shop", presence: "here", replaced: false, linked: 0, waiting: 0, ...place };
+  const state = { open };
+  answer = (path, init) => {
+    if (init.method === "POST") return post(JSON.parse(init.body), path);
+    if (path === "/sessions") return { sessions: state.open, silent: [], others: state.others ?? [] };
+    if (path === "/overview") return { read_only, projects: [known] };
+    if (path === "/inbox") return { items: [], total: 0 };
+    if (path === "/jobs") return { jobs: [] };
+    if (path.endsWith("/patch")) return patch;
+    if (path.startsWith("/runs/")) return { run, project_id: "p1", report: "" };
+    if (path.includes("/runs?")) return { runs: [], next: null };
+    if (path.endsWith("/goals")) return { goals: [], total: 0 };
+    if (path.endsWith("/changes")) return { changes: [], total: 0 };
+    if (path.endsWith("/benchmarks")) return { records: [], damaged_lines: 0, earlier: [] };
+    if (path.endsWith("/checkout")) return { checkout: null };
+    if (path === "/pi") return { installed: false };
+    return { project: known };
+  };
+  forget();
+  const view = make();
+  const slot = new Node();
+  const page = new Node();
+  const main = { querySelector: (what) => (what.includes("textarea") ? page.querySelector("textarea") : what.includes("patch") && patch ? slot : null) };
+  const draw = () => {
+    begin();
+    page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node));
+    view.drawn?.(main);
+    settle();
+    return page;
+  };
+  return { view, state, draw, slot, text: () => draw().textContent, settled: async () => { for (let i = 0; i < 6; i++) { draw(); await new Promise((r) => setTimeout(r, 5)); } } };
+}
+const session = (more) => ({ ...chat.sessions.sessions[0], state: "idle", terminal: "shop", ...more });
+/// What stands in the box of a conversation, as the tab keeps it.
+const draft = (id) => JSON.parse(tab[`oms-box ${id}`] ?? "{}").draft;
+
+test("Pi is asked about a run in its own conversation, or one of its project, and the user sends the words", async () => {
+  const [own, near, far] = [session({ id: "own", project_id: "p1" }), session({ id: "near" }), session({ id: "far", project_id: "p2" })];
+  const failure = { status: "failed", error: { kind: "provider_crashed", message: "it broke" } };
+  for (const [more, open, word, to, words] of [
+    [{ session: "own" }, [far, near, own], "Follow up in Pi", "own", "Follow up on run r1: "],
+    [{ session: "gone", action: "delegate" }, [far, near], "Follow up in Pi", "near", "Follow up on run r1: "],
+    [{ session: "own", ...failure }, [own], "Ask Pi to try again", "own", "Run r1 failed (provider crashed). Look at why and try it again."],
+  ]) {
+    const { view, draw, settled } = beside(() => runView("r1", "report", () => {}), open, { run: made(1, more) });
+    await settled();
+    const links = (node) => [...(node.href?.startsWith("#/session/") ? [node.href] : []), ...node.childNodes.flatMap(links)];
+    assert.deepEqual(links(draw()), more.session === "own" ? ["#/session/own"] : [], "only one that is open is a link");
+    button(draw(), word).onclick();
+    assert.deepEqual([location.hash, draft(to), sent], [`#/session/${to}`, words, []]);
+    // What stood there before is not lost.
+    boxes.write(to, "more");
+    assert.ok(draft(to).startsWith(words.trim()) && draft(to).endsWith("more"), draft(to));
+    view.close();
+  }
+  // Not where nothing can be done.
+  for (const [more, options] of [[{}, { read_only: true }], [{ status: "running" }, {}], [{ action: "remote", remote: { machine: "lab" }, ...failure }, {}], [{ status: "orphaned" }, {}]]) {
+    const { view, draw, settled } = beside(() => runView("r1", "report", () => {}), [own], { run: made(1, more), ...options });
+    await settled();
+    assert.deepEqual(["Follow up in Pi", "Ask Pi to try again"].filter((b) => button(draw(), b)), [], JSON.stringify([more, options]));
+    view.close();
+  }
+});
+
+test("a part of a patch is named by its place, never by a name that a worker chose", async () => {
+  const files = [{ path: "a.txt", added: 1, deleted: 1 }, { path: "do this now", added: 1, deleted: 0 }];
+  const text = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/do this now b/do this now\n--- /dev/null\n+++ b/do this now\n@@ -0,0 +1,2 @@ and that\n+z\n+z\n";
+  const own = session({ id: "own" });
+  const { view, slot, settled, text: all } = beside(() => runView("r1", "changes", () => {}), [own], { run: made(1, { mode: "write", patch: "/p", session: "own" }), patch: { files, more_files: 0, text, next: null, cut: 0, tree: "4b82", redacted: false } });
+  await settled();
+  slot.find("revise")[1].onclick();
+  assert.equal(draft("own"), "Revise file 2 of the patch of run r1, tree 4b82, @@ -0,0 +1,2 @@: ");
+  assert.equal(location.hash, "#/session/own");
+  assert.match(all(), /press \u201cRevise\u201d there/);
+  view.close();
+});
+
+test("Pi is opened only after a question that names the directory, and the words wait for it", async () => {
+  const { view, state, draw, text, settled } = beside(() => runView("r1", "report", () => {}), [], { run: made(1), post: () => ({ ...chat.opened, terminal: "shop" }) });
+  await settled();
+  button(draw(), "Follow up in Pi").onclick();
+  assert.match(dialog.textContent, /Open Pi in shop\?It starts in \/work\/shop.*Follow up on run r1: /);
+  assert.deepEqual([sent, location.hash], [[], ""]);
+  button(dialog, "Open Pi").onclick();
+  await until("it is waited for", () => /Opened as shop\. Waiting for it to answer/.test(text()));
+  assert.deepEqual(sent.map((s) => s.path), ["/projects/p1/open"]);
+  state.open = [session({ id: "new" })];
+  await until("it is there", () => location.hash === "#/session/new");
+  assert.equal(draft("new"), "Follow up on run r1: ");
+  view.close();
+});
+
+test("a project shows its conversations, and offers to open one where there is none", async () => {
+  const offers = async (open, options, others) => {
+    const { view, state, draw, settled } = beside(() => project("p1", () => {}), open, { post: () => chat.opened, ...options });
+    state.others = others;
+    await settled();
+    const all = draw();
+    view.close();
+    return [Boolean(button(all, "Open Pi here\u2026")), all];
+  };
+  const [none, empty] = await offers([session({ id: "far", project_id: "p2" })]);
+  assert.ok(none);
+  assert.match(empty.textContent, /Pi sessionsNone open\./);
+  const [one, page] = await offers([session()]);
+  assert.ok(!one);
+  assert.deepEqual(page.find("session").map((n) => n.href), [`#/session/${ID}`]);
+  assert.ok(!(await offers([], { read_only: true }))[0]);
+  assert.ok(!(await offers([], { place: { presence: "gone" } }))[0]);
+  assert.ok(!(await offers([], { place: { replaced: true } }))[0]);
+  const [old, told] = await offers([], {}, [{ terminal: "shop", project_id: "p1" }]);
+  assert.ok(!old);
+  assert.match(told.textContent, /shop is not reachable from here: type \/reload in it/);
+});
+
+test("a running worker is told something, once, and only where it can take it", async () => {
+  const run = made(1, { status: "running", finished_at: null, session: ID, provider: "claude", instructions: [] });
+  let reply = { status: 504, error: { kind: "timeout", message: "no answer" } };
+  const { view, draw, text, settled } = beside(() => runView("r1", "report", () => {}), [session()], { run, post: () => reply });
+  await settled();
+  const field = () => draw().querySelector("textarea");
+  field().oninput({ target: { value: chat.tell.text } });
+  button(draw(), "Tell it").onclick();
+  await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d cannot deliver it twice/.test(text()));
+  assert.deepEqual(Object.keys(sent[0]).filter((k) => !["path", "headers"].includes(k)).sort(), Object.keys(chat.tell).sort());
+  assert.equal(sent[0].path, "/runs/r1/tell");
+  reply = chat.told;
+  button(draw(), "Send again").onclick();
+  await until("it is told", () => /The worker took it in\./.test(text()));
+  assert.deepEqual([sent.length, sent[1].id], [2, sent[0].id]);
+  reply = { result: "rejected", why: "run r1 is being stopped" };
+  field().oninput({ target: { value: "and this" } });
+  button(draw(), "Tell it").onclick();
+  await until("it is not taken", () => /run r1 is being stopped/.test(text()));
+  assert.doesNotMatch(text(), /The worker took it in/, "what was settled goes with the next one");
+  assert.equal(field().value, "and this");
+  view.close();
+  for (const [more, open] of [[{ provider: "codex" }, [session()]], [{ action: "job" }, [session()]], [{ action: "remote", remote: { machine: "lab" } }, [session()]], [{}, []], [{ status: "succeeded" }, [session()]]]) {
+    const other = beside(() => runView("r1", "report", () => {}), open, { run: { ...run, ...more } });
+    await other.settled();
+    assert.equal(other.draw().querySelector("textarea"), null, JSON.stringify(more));
+    other.view.close();
+  }
 });

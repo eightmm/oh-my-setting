@@ -34,7 +34,7 @@ class Reader {
       if (hunk) {
         this.inside = true;
         [this.old, this.now] = [Number(hunk[1]), Number(hunk[2])];
-        part.rows.push({ kind: "hunk", text: line });
+        part.rows.push({ kind: "hunk", text: line, file: part.i, span: /-[\d,]+ \+[\d,]+/.exec(line)[0] });
       } else if (this.inside) {
         const kind = { "+": "add", "-": "del", " ": "same" }[line[0]] || "meta";
         part.rows.push({ kind, text: line, old: kind === "del" || kind === "same" ? this.old++ : "", now: kind === "add" || kind === "same" ? this.now++ : "" });
@@ -50,8 +50,9 @@ class Reader {
   }
 }
 
-const row = (r) => h("div", { class: `line ${r.kind}` },
-  h("span.no", { "data-old": r.old, "data-now": r.now, "aria-hidden": "true" }), h("span", null, r.text || " "));
+const row = (revise) => (r) => h("div", { class: `line ${r.kind}` },
+  h("span.no", { "data-old": r.old, "data-now": r.now, "aria-hidden": "true" }), h("span", null, r.text || " "),
+  r.span && revise && h("button.revise", { type: "button", "aria-label": `Revise ${r.span}`, onclick: () => revise(r.file + 1, r.span) }, "Revise"));
 
 /// The rest of a very long line follows as rows without a number.
 const long = (r) => (r.text.length <= 6000 ? r : pieces(r.text).map((text, i) => (i ? { kind: r.kind, text } : { ...r, text })));
@@ -69,8 +70,9 @@ export function withheld(got) {
 /// `got` is the first page of a patch. Its `files` count the whole patch in its order, while `text`
 /// can end before that: then `more(offset)` reads on, and `got` says what is still not shown. The
 /// names that the user picks go into `chosen`, and `told` hears of that and of each page; the page
-/// shows the boxes only to who may. Without `chosen` there are none.
-export function diff(got, more, told, chosen) {
+/// shows the boxes only to who may. Without `chosen` there are none. `revise` gets the place of a file
+/// in the patch, from 1 on, and the lines of a part that the user wants changed.
+export function diff(got, more, told, chosen, revise) {
   const reader = new Reader();
   const blocks = []; // {path, body, set} for each file whose text is here, by its place in the patch
   const list = h("ul.files");
@@ -115,7 +117,7 @@ export function diff(got, more, told, chosen) {
   const add = (text) => {
     for (const { i, rows } of reader.feed(text)) {
       if (!blocks[i]) block(i);
-      blocks[i].body.append(...windowed(rows.flatMap(long), (r) => r.text.length, row).map((c) => c.el));
+      blocks[i].body.append(...windowed(rows.flatMap(long), (r) => r.text.length, row(revise)).map((c) => c.el));
     }
   };
 
