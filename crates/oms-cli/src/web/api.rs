@@ -4,7 +4,7 @@ use super::{
     Server, act, bench, files,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
-    pi,
+    pi, project,
     snapshot::Snapshot,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -231,6 +231,7 @@ async fn read(
             query.only(&["before", "limit"])?;
             runs(server, id, query).await
         }
+        ["projects", id, "goals"] => project::goals(server, id, &query).await,
         ["projects", id, "benchmarks"] => bench::list(server, id, &query).await,
         ["projects", id, "compare"] => bench::compare(server, id, &query).await,
         ["runs", id] => {

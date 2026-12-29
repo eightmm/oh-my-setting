@@ -129,7 +129,7 @@ test("output goes on after a request that failed", async () => {
 });
 
 /// The page of a project that has `runs`, the newest first.
-function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = []) {
+function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [], goals = []) {
   answer = (path) => {
     if (path.endsWith("/benchmarks")) return { records, damaged_lines: 0, earlier: [] };
     if (path.includes("/compare?")) return records.verdict;
@@ -141,6 +141,7 @@ function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [])
     }
     if (path.startsWith("/runs/")) return { run: all.find((r) => `/runs/${r.id}` === path) };
     if (path === "/inbox") return inbox;
+    if (path.endsWith("/goals")) return { goals, total: goals.length };
     if (path === "/jobs") return { jobs: [] };
     return { project: { id: "p1", name: "one", presence: "here", linked: 0, waiting } };
   };
@@ -212,6 +213,24 @@ test("a project says when the inbox does not list all that waits there", async (
   const items = [{ kind: "patch_review", project_id: "p1", run: "r1", next: "review patch", at: 1 }];
   const { draw } = listed([made(1)], { items, total: 5 }, 5);
   await until("the rest", () => draw().textContent.includes("5 decisions in all"));
+});
+
+test("a goal tells what is verified from what is only said", async () => {
+  const goal = (id, state, more) => ({ id, state, objective: `goal ${id}`, reason: null, until: null, check: null, ci: false, criteria: [], last: null, turns: 3, max_turns: 20, deadline: null, directory: "/repo", started_at: 1, touched_at: 2, ...more });
+  const c = (text, done, verified, run = null) => ({ text, done, verified, run, why: "no matching completed check" });
+  const goals = [goal("g2", "met", { check: "make" }), goal("g1", "paused", { reason: "it needs you.", last: { at: 1, passed: false, said: "exit 2", run: "r9" },
+    criteria: [c("builds", true, true, "r7"), c("fast", true, false), c("small", false, false)] })];
+  const { draw } = listed([made(1)], undefined, 0, [], goals);
+  await until("the goals", () => draw().find("goal").length === 2);
+  const [waits, over] = draw().find("goal").map((n) => n.textContent);
+  assert.match(waits, /^paused goal g1Paused: it needs you\. Resume or end it in Pi with \/oms\./);
+  assert.match(waits, /Criteria2 of 3 done, 1 verified.*Turns3 of 20.*Last checknot passed.*exit 2r9/);
+  assert.match(waits, /verified builds r7said, not verified fast \(no matching completed check\)open small$/);
+  assert.match(over, /^met goal g2Met bymake/);
+  assert.match(draw().textContent, /1 goal that ended/);
+  const none = listed([made(1)]);
+  await until("the runs", () => none.draw().find("run").length);
+  assert.doesNotMatch(none.draw().textContent, /Goals/);
 });
 
 test("a job whose cancel Slurm took says so until it has ended", async () => {

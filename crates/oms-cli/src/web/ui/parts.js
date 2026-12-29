@@ -18,6 +18,8 @@ const STATES = {
   available: ["available", "disc"], registered: ["never connected", "ring"], offline: ["offline", "dash"],
   unreachable: ["unreachable", "cross"], login_required: ["login required", "bang"], disabled: ["disabled", "dash"],
   expired: ["expired", "dash"], archived: ["not configured any more", "dash"],
+  // Goals.
+  active: ["active", "half"], paused: ["paused", "diamond"], met: ["met", "disc"], stopped: ["stopped", "dash"],
   // What waits.
   verification_failed: ["check failed", "cross"], patch_review: ["patch to review", "diamond"],
   agent_failed: ["agent failed", "cross"], command_failed: ["command failed", "cross"],

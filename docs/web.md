@@ -122,6 +122,13 @@ shares, not one of them. OMS reads the port and `publicUrl` in pi-mobile's setti
 whether something listens there. With `--tailscale` it also asks Tailscale for pi-mobile's
 address, once, when it starts.
 
+## Goals
+
+The page of a project shows the goals set in it that OMS still has, the last 20: what is to be
+reached, how many turns it took, what the last check said, and why one is paused. A criterion is
+"verified" only where a run has shown it; what the model only says is marked as such. That is as OMS
+last checked: the page checks nothing anew. To set, resume or end a goal, use Pi.
+
 ## Experiments
 
 The page of a project lists what [`oms bench`](machines.md#comparing-runs) measured in it: the

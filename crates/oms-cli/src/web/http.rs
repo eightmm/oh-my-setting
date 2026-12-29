@@ -60,6 +60,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("/md.js", JS, include_bytes!("ui/md.js")),
     ("/notices.js", JS, include_bytes!("ui/notices.js")),
     ("/parts.js", JS, include_bytes!("ui/parts.js")),
+    ("/project.js", JS, include_bytes!("ui/project.js")),
     ("/run.js", JS, include_bytes!("ui/run.js")),
     ("/views.js", JS, include_bytes!("ui/views.js")),
     (

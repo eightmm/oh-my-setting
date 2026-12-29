@@ -1180,6 +1180,7 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
         "/runs/r999/events",
         "/runs/r999/output",
         &format!("/projects/{project}/benchmarks"),
+        &format!("/projects/{project}/goals"),
         "/runs/m1/files",
     ] {
         web.read(path);
@@ -1192,6 +1193,92 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
     assert_eq!(after.len(), before.len());
     let asked = rig.read("asked");
     assert!(asked.lines().all(|l| l.starts_with("tmux ")), "{asked}");
+}
+
+#[test]
+fn the_goals_of_a_project_are_shown_as_they_are_kept() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let other = rig.home.join("other");
+    rig.git(&["clone", "-q", ".", other.to_str().unwrap()]);
+    let mut set = |session: &str, cwd: &Path, more: Value| {
+        let mut how = json!({
+            "op": "start", "session": session, "cwd": cwd, "objective": format!("goal {session}"),
+            "approved": true,
+        });
+        for (key, value) in more.as_object().unwrap() {
+            how[key] = value.clone();
+        }
+        client.call("goal.update", how).unwrap()
+    };
+    let criteria = json!([
+        {"text": "it builds", "command": "make"}, {"text": "it is fast"}, {"text": "it is small"},
+    ]);
+    set("s1", &rig.repo, json!({"criteria": criteria, "turns": 7}));
+    set("s2", &other, json!({"check": "make"}));
+    let pause = json!({"op": "pause", "session": "s1", "reason": "it needs a decision"});
+    client.call("goal.update", pause).unwrap();
+    // As the core leaves it after a check, and with a key where nobody looked for one.
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let cache = rig.home.join(STATE).join("cache");
+    let kept = cache.join(oms_core::cache::name("goal", &["s1"]));
+    let mut goal: Value = serde_json::from_slice(&fs::read(&kept).unwrap()).unwrap();
+    for n in 0..2 {
+        goal["items"][n]["done"] = true.into();
+    }
+    goal["items"][0]["verified"] = true.into();
+    goal["items"][0]["run"] = "r7".into();
+    goal["progress"] = json!(format!("half with {key}"));
+    goal["checks"] = json!([
+        {"at": 5, "said": "old", "passed": true}, {"at": 9, "said": "exit 2", "passed": false},
+    ]);
+    fs::write(&kept, goal.to_string()).unwrap();
+    // Neither one that is being saved nor one that is no goal is in the way.
+    fs::write(kept.with_extension("tmp"), goal.to_string()).unwrap();
+    fs::write(cache.join("goal-0000000000000000"), "{").unwrap();
+
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let mut run = record(&rig, "r2", 5, RunStatus::Succeeded);
+    run.cwd = other.display().to_string();
+    save(&store, &run);
+    let web = Web::known(&rig);
+    let id = project(&web, &rig);
+    let got = web.read(&format!("/projects/{id}/goals"));
+    assert_eq!(got["total"], 1, "{got:#}");
+    let goal = &got["goals"][0];
+    for (name, is) in [
+        ("objective", json!("goal s1")),
+        ("state", json!("paused")),
+        ("reason", json!("it needs a decision")),
+        ("turns", json!(0)),
+        ("max_turns", json!(7)),
+        ("progress", json!("half with [redacted]")),
+        ("directory", json!(rig.repo)),
+        (
+            "last",
+            json!({"at": 9, "said": "exit 2", "passed": false, "run": null}),
+        ),
+    ] {
+        assert_eq!(goal[name], is, "{name}: {goal:#}");
+    }
+    let criteria = goal["criteria"].as_array().unwrap().iter();
+    let criteria: Vec<_> = criteria
+        .map(|c| (&c["done"], &c["verified"], &c["run"]))
+        .collect();
+    let (yes, no) = (&json!(true), &json!(false));
+    assert_eq!(
+        criteria,
+        [
+            (yes, yes, &json!("r7")),
+            (yes, no, &Value::Null),
+            (no, no, &Value::Null)
+        ]
+    );
+    let theirs = web.read("/runs/r2")["project_id"].take();
+    let theirs = web.read(&format!("/projects/{}/goals", theirs.as_str().unwrap()));
+    assert_eq!(theirs["goals"][0]["check"], "make", "{theirs:#}");
+    assert_eq!(web.get("/api/v1/projects/p00000000/goals").status, 404);
 }
 
 /// A command on another machine that went on when it was last looked at.

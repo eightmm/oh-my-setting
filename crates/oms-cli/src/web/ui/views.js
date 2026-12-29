@@ -2,6 +2,7 @@
 import { age, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { experiments } from "./bench.js";
+import { goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
 import { choice, decides, empty, facts, flags, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
 
@@ -204,7 +205,6 @@ export function project(id, draw) {
         h("a", { href: "#/projects" }, "Go to the projects")];
       if (r.data) name = String(known(r.data.project.name));
       return [title(name, r.data && flags(r.data.project), taken(r.data)), part(r, ({ project: p }) => {
-        const g = p.now?.goals;
         const waits = use("/inbox");
         const cut = waits.data?.total > waits.data?.items.length;
         const mine = waits.data?.items.filter((i) => i.project_id === id) || [];
@@ -218,7 +218,6 @@ export function project(id, draw) {
             ["Last used", [p.used_at ? when(p.used_at) : "unknown",
               p.last_possible_use > (p.used_at ?? 0) && h("div.quiet", null, `maybe as late as ${age(p.last_possible_use)}`)]],
             ["First seen", typeof p.first_at === "number" ? stamp(p.first_at) : "unknown"],
-            ["Goals", !p.now ? "nothing within a week" : g.active + g.paused ? [`${g.active} active, ${g.paused} paused`, g.until && `, goes on ${age(g.until)}`] : "none"],
             ["Sessions", !p.now ? "nothing within a week" : p.now.sessions.length ? [h("ul.plain", null, p.now.sessions.map((s) =>
               h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at)))), mobile(p)] : "none open"],
             ["Summary", p.now?.summary || "nothing within a week"],
@@ -228,6 +227,7 @@ export function project(id, draw) {
             reads() && h("p.note.quiet", null, "To decide, open the Agent Hub with /oms in Pi, in this project."),
             cut && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
           ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
+          goals(id, p.root),
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
           bench.render(),
           section("Runs", null, list.render()),
