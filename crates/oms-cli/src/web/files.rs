@@ -108,7 +108,7 @@ pub async fn preview(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Resul
 }
 
 /// Without what the cut may have split: half a key is not known as one.
-fn whole(text: &str, end: bool) -> &str {
+pub fn whole(text: &str, end: bool) -> &str {
     let part = |c: char| c.is_ascii_alphanumeric() || "+/=_.~:@%\\-\u{fffd}".contains(c);
     if !end {
         // A password may have any letter; but one long line of data has no space for long.

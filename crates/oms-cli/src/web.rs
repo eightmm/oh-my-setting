@@ -41,6 +41,7 @@ mod picture;
 mod project;
 mod snapshot;
 mod tail;
+mod talk;
 
 use login::{Door, Logins};
 
@@ -161,6 +162,7 @@ pub struct Server {
     manager: Arc<Manager>,
     board: snapshot::Board,
     tail: Arc<tail::Tail>,
+    talk: talk::Talk,
     /// Places to read files at once, and for open pages.
     reads: Arc<Semaphore>,
     streams: Arc<Semaphore>,
@@ -256,7 +258,17 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         .mode(0o700)
         .create(&dir)?;
     let _lock = claim(&dir)?;
-    let asked = Config::load(&Paths::from_env()?)?.network.tailscale;
+    let paths = Paths::from_env()?;
+    let cfg = Config::load(&paths)?;
+    let absent = |name: &&String| std::env::var_os(name).is_none_or(|v| v.is_empty());
+    let keys = cfg.accounts.values().filter_map(|a| a.key_env.as_ref());
+    for name in keys.filter(absent) {
+        eprintln!(
+            "oms web: {name} is not set here, so that key is left out of what is shown only if \
+             its form is known"
+        );
+    }
+    let asked = cfg.network.tailscale;
     let (tailscale, pi) = match web.tailscale {
         Some(_) => (
             Some(own_name(&manager, &asked).await?),
@@ -297,6 +309,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         acts: act::Acts::new(&dir),
         board: snapshot::Board::start(manager.store.clone(), generation, move || pages.again()),
         tail,
+        talk: talk::Talk::new(&paths.state),
         reads: Arc::new(Semaphore::new(READS)),
         streams: Arc::new(Semaphore::new(STREAMS)),
         downloads: Arc::new(Semaphore::new(DOWNLOADS)),
@@ -418,6 +431,8 @@ fn announce(record: &Record, code: &str, local: bool, control: bool, json: bool)
     say!("The code alone, to type it: {code}");
     if control {
         say!("This login may also stop runs, judge results, apply patches and look at machines.");
+    } else {
+        say!("It reads all that OMS shows, also what is said in your open Pi sessions.");
     }
 }
 

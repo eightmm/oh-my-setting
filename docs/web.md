@@ -1,7 +1,7 @@
 # In a browser
 
-`oms web` shows the projects, agents, patches, machines and usage of this computer in your
-browser, also on your phone. It only reads, unless you start it with `--control`: then a login
+`oms web` shows the projects, open conversations with Pi, agents, patches, machines and usage of
+this computer in your browser, also on your phone. It only reads, unless you start it with `--control`: then a login
 that you gave for it can also [act](#letting-it-act).
 
 ## Install and run
@@ -118,7 +118,28 @@ connection it does not open. Being in your network is no login, nor
 is the name that Tailscale adds to a request. Never use `tailscale funnel` for it: that
 opens the login page to the internet.
 
-## Talking to Pi
+## Conversations
+
+The overview lists the sessions of Pi that are open on this computer: what each does, its model,
+its project and its terminal. One can be opened and read: what was said, which tools ran and the
+beginning of what they printed, the answer that is being written, and why one broke off. The
+newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
+shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
+
+OMS asks the Pi processes themselves and keeps nothing of what they say. A conversation that is
+open in no Pi now can therefore not be read here: open it in a terminal first. A Pi that does not
+answer within 0.3 seconds, such as one that was stopped, is named by its process number. Sessions
+of `oms` that no Pi answers for are listed apart: type `/reload` there if the extension is from
+before this, or look with `oms --session NAME`.
+
+Every login sees the conversations, also one that only reads. Keys that OMS recognizes are left
+out. One of no known form, as that of your own gateway, it knows only if its variable
+([`key_env`](providers.md#several-accounts)) is set where you start `oms web`, which then names those that are not.
+
+There is no terminal in the browser, and what Pi asks in a dialog is answered in its terminal; the
+page shows the question.
+
+## Talking to Pi in pi-mobile
 
 Where a session of Pi is open in a project, its page and that of a patch to decide on link to
 pi-mobile, or say what is missing for that. The link opens the list of all sessions that it

@@ -457,6 +457,9 @@ struct Session {
     place: String,
     /// The program is gone, and only what the user opened beside it is left.
     ended: bool,
+    /// Where the program was started; versions before did not note it.
+    #[cfg(feature = "web")]
+    pane: String,
     /// What others see of it: `terminals` show it now, and somebody last typed
     /// there at `used_at`.
     info: oms_core::projects::Session,
@@ -465,6 +468,28 @@ struct Session {
 /// All sessions of this user, the last used first.
 pub fn sessions() -> Vec<oms_core::projects::Session> {
     list().into_iter().map(|s| s.info).collect()
+}
+
+/// A session in which a program still runs, as the web tells it.
+#[cfg(feature = "web")]
+pub struct Terminal {
+    pub name: String,
+    pub directory: String,
+    /// tmux's id of the pane that the program was started in.
+    pub pane: String,
+    /// Opened for Pi and not for the CLI of an account.
+    pub pi: bool,
+}
+
+#[cfg(feature = "web")]
+pub fn terminals() -> Vec<Terminal> {
+    let one = |s: Session| Terminal {
+        name: s.info.name,
+        directory: s.info.directory,
+        pane: s.pane,
+        pi: s.place.is_empty() || s.place.ends_with(':'),
+    };
+    list().into_iter().filter(|s| !s.ended).map(one).collect()
 }
 
 fn list() -> Vec<Session> {
@@ -488,6 +513,8 @@ fn parse(list: &str) -> Vec<Session> {
             id: id.into(),
             place: place.into(),
             ended: !pane.is_empty() && !panes.contains(&format!("[{pane}]")),
+            #[cfg(feature = "web")]
+            pane: pane.into(),
             info: oms_core::projects::Session {
                 name: name.into(),
                 directory: directory.into(),

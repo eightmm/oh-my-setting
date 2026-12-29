@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod talk;
+
 const STATE: &str = ".local/state/oms";
 const WAIT: Duration = Duration::from_secs(30);
 #[cfg(target_os = "linux")]
@@ -1719,6 +1721,8 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     assert_eq!(read_only(&web), false);
     let plain = text(&rig.cli(&["web", "link"]));
     assert!(!plain.contains("may also stop runs"), "{plain}");
+    let reads = "It reads all that OMS shows, also what is said in your open Pi sessions.\n";
+    assert!(plain.contains(reads), "{plain}");
     let link = |web: &mut Web, args: &[&str]| {
         let said = rig.json(args);
         assert_eq!(said["control"], args.contains(&"--control"));

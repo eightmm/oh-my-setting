@@ -1,0 +1,616 @@
+//! The conversations that are open in Pi. Every Pi with the extension listens on a socket of
+//! its own in `<state>/pi` and says first what it is; this is its only client, and docs/web.md
+//! has the protocol. What Pi says is others' text: each string of it is cleaned and bounded
+//! here, once, and only fields that are known go on to a page.
+use super::{
+    Server,
+    api::{Query, reading, shown},
+    files::whole,
+    http::Refusal,
+};
+use crate::session::{self, Terminal};
+use hyper::StatusCode;
+use oms_core::{projects::registry::Registry, scrub, types::Failure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
+    fs, io,
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    sync::Semaphore,
+    task::JoinSet,
+    time::{Instant, timeout, timeout_at},
+};
+
+/// Sockets asked at most, the newest, and of the names in their directory.
+const SOCKETS: usize = 256;
+const NAMES: usize = 4096;
+/// Conversations in a list.
+const LISTED: usize = 64;
+/// Connections of one look at once, and looks.
+const AT_ONCE: usize = 64;
+const LOOKS: usize = 4;
+/// For all of a greeting, however slowly it comes.
+const GREETING: Duration = Duration::from_millis(300);
+/// For a request and all of its answer.
+const TALK: Duration = Duration::from_secs(3);
+const PLACE_WAIT: Duration = Duration::from_secs(3);
+const TERMINALS: Duration = Duration::from_secs(1);
+/// Bytes of a greeting and of an answer.
+const LINE: usize = 64 * 1024;
+const ANSWER: usize = 4 * 1024 * 1024;
+/// Entries of one page, and what else a page may hold.
+const PAGE: usize = 50;
+const CALLS: usize = 256;
+const SENT: usize = 32;
+/// Bytes of one text as it is shown: a control character takes more room by its number.
+const TEXT: usize = 64 * 1024;
+const ARGS: usize = 4 * 1024;
+const NAME: usize = 1024;
+const PLACE: usize = 4 * 1024;
+/// Of the id of a conversation or an entry.
+const ID: usize = 128;
+
+pub struct Talk {
+    dir: PathBuf,
+    looks: Arc<Semaphore>,
+    /// tmux is asked by one at a time: if it hangs, one thread does.
+    terminals: Arc<Semaphore>,
+}
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum State {
+    Idle,
+    Working,
+    Asking,
+    Busy,
+}
+
+/// What became of a message that was sent from here.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Fate {
+    Handed,
+    Delivered,
+    Begun,
+    Returned,
+    Lost,
+    Unknown,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Asks {
+    kind: String,
+    title: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Sent {
+    id: String,
+    state: Fate,
+    why: Option<String>,
+    queued: bool,
+    entry: Option<String>,
+}
+
+/// What a Pi says of itself before anybody asks.
+#[derive(Deserialize)]
+struct Greeting {
+    v: u32,
+    pid: u32,
+    boot: String,
+    session: String,
+    name: Option<String>,
+    cwd: String,
+    pane: Option<String>,
+    state: State,
+    why: Option<String>,
+    asks: Option<Asks>,
+    turn: u64,
+    model: Option<String>,
+    sent: Vec<Sent>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Call {
+    id: String,
+    name: String,
+    args: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    User,
+    Assistant,
+    Tool,
+    Command,
+    Note,
+    Summary,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Entry {
+    id: String,
+    at: i64,
+    kind: Kind,
+    text: String,
+    /// Bytes that are missing of the text.
+    cut: u64,
+    images: u32,
+    /// The id under which a page sent it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    calls: Option<Vec<Call>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed: Option<bool>,
+}
+
+/// The end of the answer that is being written.
+#[derive(Serialize, Deserialize)]
+struct Live {
+    text: String,
+    cut: u64,
+}
+
+/// What an answer to `talk` has besides a greeting. The two are read one after the other:
+/// serde would keep all that it does not know yet to read them at once.
+#[derive(Deserialize)]
+struct Page {
+    entries: Vec<Entry>,
+    more: Option<String>,
+    reset: bool,
+    live: Option<Live>,
+    tools: Vec<Call>,
+}
+
+#[derive(Deserialize)]
+struct Refused {
+    error: Why,
+}
+
+#[derive(Deserialize)]
+struct Why {
+    kind: String,
+    message: String,
+}
+
+/// Pi cuts names and titles too and does not say so: one that is as long as they get may end
+/// in half a key.
+fn clean(text: &str, most: usize) -> String {
+    let text = match text.len() + 3 < most {
+        true => text,
+        false => whole(text, false),
+    };
+    scrub::head(&shown(text).0, most).into()
+}
+
+fn cleaned(text: &mut String, most: usize) {
+    *text = clean(text, most);
+}
+
+fn some(text: &mut Option<String>, most: usize) {
+    if let Some(text) = text {
+        cleaned(text, most);
+    }
+}
+
+/// Of a text that was cut already, first what the cut may have split goes; `end` if only its
+/// end came.
+fn part(text: &mut String, cut: &mut u64, end: bool) {
+    let mut kept = text.as_str();
+    if *cut > 0 {
+        kept = whole(kept, end);
+        *cut += (text.len() - kept.len()) as u64;
+    }
+    let all = shown(kept).0;
+    let short = scrub::head(&all, TEXT);
+    *cut += (all.len() - short.len()) as u64;
+    *text = short.into();
+}
+
+impl Greeting {
+    /// None if it is none that this OMS understands.
+    fn read(line: &[u8]) -> Option<Self> {
+        let mut said: Self = serde_json::from_slice(line).ok()?;
+        let hex = said.boot.len() <= 64 && said.boot.bytes().all(|b| b.is_ascii_hexdigit());
+        if said.v != 1 || !hex || !plain(&said.session) {
+            return None;
+        }
+        some(&mut said.name, NAME);
+        cleaned(&mut said.cwd, PLACE);
+        some(&mut said.why, NAME);
+        if let Some(asks) = &mut said.asks {
+            cleaned(&mut asks.kind, NAME);
+            cleaned(&mut asks.title, NAME);
+        }
+        some(&mut said.model, NAME);
+        let old = said.sent.len().saturating_sub(SENT);
+        said.sent.drain(..old);
+        for sent in &mut said.sent {
+            cleaned(&mut sent.id, ID);
+            some(&mut sent.why, NAME);
+            some(&mut sent.entry, ID);
+        }
+        Some(said)
+    }
+
+    fn row(&self, twice: bool, project: Option<&String>, terminals: &[Terminal]) -> Value {
+        let terminal = self.pane.as_ref().and_then(|pane| {
+            let own = terminals.iter().find(|t| t.pane == *pane);
+            own.map(|t| &t.name)
+        });
+        json!({
+            "id": self.session,
+            "pid": self.pid,
+            "boot": self.boot,
+            "name": self.name,
+            "project_id": project,
+            "directory": self.cwd,
+            "terminal": terminal,
+            "state": self.state,
+            "why": self.why,
+            "asks": self.asks,
+            "turn": self.turn,
+            "model": self.model,
+            // Two processes write one conversation and do not hear of each other.
+            "twice": twice,
+        })
+    }
+}
+
+impl Page {
+    fn read(line: &[u8], limit: usize) -> Option<Self> {
+        let mut page: Self = serde_json::from_slice(line).ok()?;
+        let calls = |e: &Entry| e.calls.as_ref().map_or(0, Vec::len);
+        if page.entries.len() > limit
+            || page.tools.len() > CALLS
+            || page.entries.iter().any(|e| calls(e) > CALLS)
+        {
+            return None;
+        }
+        some(&mut page.more, ID);
+        for entry in &mut page.entries {
+            cleaned(&mut entry.id, ID);
+            part(&mut entry.text, &mut entry.cut, false);
+            some(&mut entry.web, ID);
+            some(&mut entry.model, NAME);
+            some(&mut entry.error, PLACE);
+            some(&mut entry.call, NAME);
+            some(&mut entry.tool, NAME);
+        }
+        let calls = page.entries.iter_mut().filter_map(|e| e.calls.as_mut());
+        for call in calls.flatten().chain(&mut page.tools) {
+            cleaned(&mut call.id, NAME);
+            cleaned(&mut call.name, NAME);
+            cleaned(&mut call.args, ARGS);
+        }
+        if let Some(live) = &mut page.live {
+            // Half a key is not known as one, and the other half may be on its way.
+            let word = live
+                .text
+                .trim_end_matches(|c: char| !c.is_whitespace())
+                .len();
+            live.text.truncate(word);
+            part(&mut live.text, &mut live.cut, true);
+        }
+        Some(page)
+    }
+}
+
+/// Whether it can be the id of a conversation, as Pi makes them and lets the user choose them.
+pub fn plain(id: &str) -> bool {
+    let sign = |b: u8| b.is_ascii_alphanumeric() || b"-_.".contains(&b);
+    (1..=ID).contains(&id.len()) && id.bytes().all(sign)
+}
+
+/// A process that was asked who it is.
+enum Met {
+    /// The connection is kept only where somebody has something to ask on it.
+    Open(Box<Greeting>, Option<UnixStream>),
+    /// It is there and does not say it.
+    Silent(u32),
+}
+
+/// One line and nothing after it; None if it is longer, or ends without a line.
+async fn line(io: &mut UnixStream, most: usize) -> Option<Vec<u8>> {
+    let mut got = Vec::with_capacity(8 * 1024);
+    loop {
+        let seen = got.len();
+        let mut some = (&mut *io).take((most + 1 - seen) as u64);
+        if some.read_buf(&mut got).await.ok()? == 0 {
+            return None;
+        }
+        if let Some(at) = got[seen..].iter().position(|b| *b == b'\n') {
+            let end = seen + at;
+            let alone = end + 1 == got.len();
+            got.truncate(end);
+            return alone.then_some(got);
+        }
+        if got.len() > most {
+            return None;
+        }
+    }
+}
+
+/// None where nobody listens, or somebody else does.
+async fn greet(pid: u32, path: &Path, want: Option<&str>) -> Option<Met> {
+    let by = Instant::now() + GREETING;
+    let mut io = match timeout_at(by, UnixStream::connect(path)).await {
+        Ok(Ok(io)) => io,
+        // Left by a Pi that crashed, or gone since its name was read.
+        Ok(Err(e))
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            return None;
+        }
+        // Such as a Pi that was stopped and has a full queue by now.
+        _ => return Some(Met::Silent(pid)),
+    };
+    let me = rustix::process::getuid().as_raw();
+    if !io.peer_cred().is_ok_and(|c| c.uid() == me) {
+        return None;
+    }
+    let said = timeout_at(by, line(&mut io, LINE)).await.ok().flatten();
+    let Some(said) = said.and_then(|line| Greeting::read(&line)) else {
+        return Some(Met::Silent(pid));
+    };
+    let kept = want == Some(said.session.as_str());
+    Some(Met::Open(Box::new(said), kept.then_some(io)))
+}
+
+/// The sockets that Pi processes of this user made, the newest first.
+fn sockets(dir: &Path) -> Vec<(u32, PathBuf)> {
+    let me = rustix::process::getuid().as_raw();
+    let one = |entry: fs::DirEntry| {
+        let name = entry.file_name();
+        let pid = name.to_str()?.strip_suffix(".sock")?.parse().ok()?;
+        // Of a link this is the link itself.
+        let meta = entry.metadata().ok()?;
+        let ours = meta.file_type().is_socket() && meta.uid() == me;
+        ours.then(|| ((meta.mtime(), meta.mtime_nsec()), pid, entry.path()))
+    };
+    let all = fs::read_dir(dir).into_iter().flatten().take(NAMES);
+    let mut all: Vec<_> = all.filter_map(|e| one(e.ok()?)).collect();
+    all.sort_by_key(|(at, pid, _)| Reverse((*at, *pid)));
+    all.truncate(SOCKETS);
+    all.into_iter().map(|(_, pid, path)| (pid, path)).collect()
+}
+
+impl Talk {
+    pub fn new(state: &Path) -> Self {
+        Self {
+            dir: state.join("pi"),
+            looks: Arc::new(Semaphore::new(LOOKS)),
+            terminals: Arc::new(Semaphore::new(1)),
+        }
+    }
+
+    /// Asks every Pi who it is. One that keeps us waiting holds up only this look, and that
+    /// for a moment. Connections of the conversation `want` are kept.
+    async fn look(&self, want: Option<&str>) -> Result<Vec<Met>, Refusal> {
+        let busy = || Refusal::busy("too many ask for the sessions of Pi");
+        let place = timeout(PLACE_WAIT, self.looks.clone().acquire_owned()).await;
+        let place = place.map_err(|_| busy())?.map_err(super::http::no_place)?;
+        let dir = self.dir.clone();
+        // If the disk hangs the place stays taken, and nobody waits for it.
+        let names = tokio::task::spawn_blocking(move || (sockets(&dir), place));
+        let names = timeout(PLACE_WAIT, names).await.map_err(|_| busy())?;
+        let (names, _place) = names.map_err(|e| Failure::invalid(e.to_string()))?;
+        let mut left = names.into_iter().enumerate();
+        let mut asked = JoinSet::new();
+        let mut met = BTreeMap::new();
+        loop {
+            while asked.len() < AT_ONCE
+                && let Some((n, (pid, path))) = left.next()
+            {
+                let want = want.map(ToString::to_string);
+                asked.spawn(async move { (n, greet(pid, &path, want.as_deref()).await) });
+            }
+            match asked.join_next().await {
+                Some(Ok((n, Some(one)))) => drop(met.insert(n, one)),
+                Some(_) => {}
+                None => return Ok(met.into_values().collect()),
+            }
+        }
+    }
+
+    /// The Pi processes that have this conversation open now, at least one.
+    async fn find(&self, id: &str) -> Result<Vec<(Greeting, UnixStream)>, Refusal> {
+        let closed = || {
+            let why = "this conversation is not open in any Pi now";
+            Refusal::new(StatusCode::NOT_FOUND, "not_open", why)
+        };
+        if !plain(id) {
+            return Err(closed());
+        }
+        let (mut open, mut silent) = (Vec::new(), Vec::new());
+        for met in self.look(Some(id)).await? {
+            match met {
+                Met::Open(said, Some(io)) => open.push((*said, io)),
+                Met::Open(..) => {}
+                Met::Silent(pid) => silent.push(pid.to_string()),
+            }
+        }
+        match (open.is_empty(), silent.is_empty()) {
+            (false, _) => Ok(open),
+            (_, true) => Err(closed()),
+            // It may be the one.
+            _ => {
+                let who = silent.join(", ");
+                Err(unheard(&format!(
+                    "a Pi process (PID {who}) does not answer, and no other has this conversation open"
+                )))
+            }
+        }
+    }
+
+    /// The sessions of OMS's own tmux server; none where that does not answer in time.
+    async fn terminals(&self) -> Vec<Terminal> {
+        let place = timeout(TERMINALS, self.terminals.clone().acquire_owned()).await;
+        let Ok(Ok(place)) = place else {
+            return Vec::new();
+        };
+        let asked = tokio::task::spawn_blocking(move || {
+            let _place = place;
+            session::terminals()
+        });
+        let told = timeout(TERMINALS, asked).await;
+        told.map(Result::unwrap_or_default).unwrap_or_default()
+    }
+}
+
+/// Certainly nothing was carried out.
+fn unheard(why: &str) -> Refusal {
+    Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "silent", why)
+}
+
+fn odd(pid: u32) -> Refusal {
+    let why = format!("Pi (PID {pid}) answered something that OMS does not understand");
+    Refusal::new(StatusCode::BAD_GATEWAY, "failed", why)
+}
+
+/// Writes one request and waits for its answer, a line.
+async fn ask(io: &mut UnixStream, request: &Value, within: Duration) -> Option<Vec<u8>> {
+    let by = Instant::now() + within;
+    let request = format!("{request}\n");
+    let sent = timeout_at(by, io.write_all(request.as_bytes())).await;
+    sent.ok()?.ok()?;
+    timeout_at(by, line(io, ANSWER)).await.ok().flatten()
+}
+
+/// The project of each directory. May ask its disk, so not on the loop.
+fn owners<'a>(
+    known: Option<&Registry>,
+    places: impl Iterator<Item = &'a str>,
+) -> BTreeMap<&'a str, String> {
+    let mut all = BTreeMap::new();
+    for place in places {
+        if !all.contains_key(place)
+            && let Some(known) = known
+            && let Some(own) = known.owner(Path::new(place), oms_core::now())
+        {
+            all.insert(place, own.id.clone());
+        }
+    }
+    all
+}
+
+/// Every conversation that is open, the processes that do not say theirs, and the sessions of
+/// OMS that nobody hears of here.
+pub async fn list(server: &Arc<Server>, query: &Query<'_>) -> Result<Value, Refusal> {
+    query.only(&[])?;
+    let (mut open, mut silent) = (Vec::new(), Vec::new());
+    for met in server.talk.look(None).await? {
+        match met {
+            Met::Open(said, _) => open.push(said),
+            Met::Silent(pid) => silent.push(json!({"pid": pid})),
+        }
+    }
+    let terminals = server.talk.terminals().await;
+    let now = server.board.get().await.ok();
+    reading(server, move |_| {
+        let heard = |t: &Terminal| open.iter().any(|s| s.pane.as_ref() == Some(&t.pane));
+        let others: Vec<_> = terminals.iter().filter(|t| t.pi && !heard(t)).collect();
+        let places = open.iter().map(|s| s.cwd.as_str());
+        let places = places.chain(others.iter().map(|t| t.directory.as_str()));
+        let own = owners(now.as_ref().map(|n| &n.registry), places);
+        let rows = open.iter().take(LISTED).map(|said| {
+            let same = open.iter().filter(|s| s.session == said.session).count();
+            said.row(same > 1, own.get(said.cwd.as_str()), &terminals)
+        });
+        let rest = others
+            .iter()
+            .map(|t| json!({"terminal": t.name, "project_id": own.get(t.directory.as_str())}));
+        Ok(json!({
+            "sessions": rows.collect::<Vec<_>>(),
+            "silent": silent,
+            "others": rest.collect::<Vec<_>>(),
+        }))
+    })
+    .await
+}
+
+/// One page of a conversation: the newest, what came after an entry, or what is before one.
+pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<Value, Refusal> {
+    query.only(&["after", "before", "limit"])?;
+    let limit = query.count(PAGE, PAGE)?;
+    let mut request = json!({"v": 1, "op": "talk", "session": id, "limit": limit});
+    let from = ["after", "before"].map(|name| (name, query.get(name)));
+    if from.iter().all(|(_, entry)| entry.is_some()) {
+        return Err(Refusal::bad("`after` or `before`, not both"));
+    }
+    for (name, entry) in from {
+        let Some(entry) = entry else { continue };
+        if !(1..=ID).contains(&entry.len()) {
+            return Err(Refusal::bad(format!("`{name}` is no entry")));
+        }
+        request[name] = entry.into();
+    }
+    let mut open = server.talk.find(id).await?;
+    let twice = open.len() > 1;
+    let (met, mut io) = open.swap_remove(0);
+    let pid = met.pid;
+    let answer = ask(&mut io, &request, TALK).await;
+    let answer = answer.ok_or_else(|| {
+        unheard(&format!(
+            "Pi (PID {pid}) did not answer in {} s",
+            TALK.as_secs()
+        ))
+    })?;
+    let terminals = match met.pane {
+        Some(_) => server.talk.terminals().await,
+        None => Vec::new(),
+    };
+    // Its projects may be from long ago: a directory seldom changes its project.
+    let now = match server.board.last() {
+        Some(now) => Some(now),
+        None => server.board.get().await.ok(),
+    };
+    let id = id.to_string();
+    reading(server, move |_| {
+        if let Ok(Refused { error }) = serde_json::from_slice(&answer) {
+            let why = clean(&error.message, NAME);
+            return Err(match &*error.kind {
+                "elsewhere" => Refusal::new(StatusCode::NOT_FOUND, "not_open", why),
+                _ => Refusal::new(StatusCode::BAD_GATEWAY, "failed", format!("Pi: {why}")),
+            });
+        }
+        let said = Greeting::read(&answer).filter(|s| s.session == id && s.boot == met.boot);
+        let (Some(said), Some(page)) = (said, Page::read(&answer, limit)) else {
+            return Err(odd(pid));
+        };
+        let own = owners(now.as_ref().map(|n| &n.registry), [&*said.cwd].into_iter());
+        Ok(json!({
+            "session": said.row(twice, own.get(&*said.cwd), &terminals),
+            "entries": page.entries,
+            "more": page.more,
+            "reset": page.reset,
+            "live": page.live,
+            "tools": page.tools,
+            "sent": said.sent,
+        }))
+    })
+    .await
+}

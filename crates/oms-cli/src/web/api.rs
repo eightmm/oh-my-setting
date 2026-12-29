@@ -6,6 +6,7 @@ use super::{
     login::{Door, Known, SESSION_SECS},
     pi, project,
     snapshot::Snapshot,
+    talk,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{
@@ -199,7 +200,7 @@ impl<'a> Query<'a> {
         };
         self.get(name).map(read).transpose()
     }
-    fn count(&self, usual: usize, most: usize) -> Result<usize, Refusal> {
+    pub fn count(&self, usual: usize, most: usize) -> Result<usize, Refusal> {
         let asked = self.number("limit")?.unwrap_or(usual);
         Ok(asked.clamp(1, most))
     }
@@ -302,6 +303,8 @@ async fn read(
         }
         ["runs", id, "files"] => files::list(server, id, &query).await,
         ["runs", id, "preview"] => files::preview(server, id, &query).await,
+        ["sessions"] => talk::list(server, &query).await,
+        ["sessions", id] => talk::show(server, id, &query).await,
         ["machines"] => {
             query.only(&[])?;
             reading(server, machines).await
@@ -369,9 +372,9 @@ pub fn patch_page(patch: Patch, offset: usize) -> Result<Value, Refusal> {
     Ok(said)
 }
 
-/// A patch as somebody decides on it, and whether keys were left out. Its control characters
-/// are named: taken out as from what a terminal got, some take the lines after them along.
-fn shown(patch: &str) -> (String, bool) {
+/// A patch as somebody decides on it, or what Pi said, and whether keys were left out. Its control
+/// characters are named: taken out as from what a terminal got, some take the lines after them along.
+pub fn shown(patch: &str) -> (String, bool) {
     // The colors around a key would keep it from being known as one. Then they go too, but
     // never what opens a text of its own, which can go on over lines.
     let open = named(patch, |_, next| next.is_some_and(|c| "]PX^_".contains(c)));
