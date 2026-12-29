@@ -112,13 +112,13 @@ A patch goes only where OMS knows the repository that it was made in: not into a
 same path, also after you moved the original. A project that is new to OMS takes a few
 seconds until then, and a new name or place a minute or two.
 
-**Voice input** in a writable Pi conversation is optional. Open the microphone panel, choose
-Korean or English and press **Start**. Your browser may send audio to its speech recognition
-service. Do not start if that is unsuitable for the conversation. OMS does not capture or store
-audio. Press **Stop** to finish (automatic after one minute), review the draft, then press
-**Send** yourself. **Cancel**, hiding the tab or leaving the conversation discards unfinished
-dictation. The text you keep stays in this tab like any typed draft. This needs a secure page
-(HTTPS or localhost). If the browser does not support it, try your keyboard's dictation instead.
+**Voice input** in a writable Pi conversation is optional. Choose Korean (the default) or English
+below the box, then tap the microphone: it listens at once. Your browser may send audio to its
+speech recognition service; do not tap if that is unsuitable for the conversation. OMS does not
+capture or store audio. Tap the microphone again to finish (automatic after one minute), review
+the draft, then press **Send** yourself. **Cancel**, hiding the tab or leaving the conversation discards
+unfinished dictation. The text you keep stays in this tab like any typed draft. This needs a secure
+page (HTTPS or localhost). If the browser does not support it, try your keyboard's dictation instead.
 
 A message can bring up to 6 pictures: paste them into the box, or choose or take them with "+". The
 browser draws each anew, at most 2,000 pixels a side, so the place where a phone took it does not go

@@ -1514,6 +1514,33 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.match(show().textContent, /other is not reachable from here: type \/reload in it/);
 });
 
+test("overview omits empty work and zero counts, but keeps failed projects outside the idle list", async () => {
+  const { overview } = await import(new URL("views.js", ui));
+  const counts = { running: 0, done: 0, failed: 0, commands_failed: 0 };
+  const idle = Array.from({ length: 6 }, (_, i) => ({ id: `p${i}`, name: `idle${i}`, now: { counts } }));
+  const projects = [...idle];
+  answer = (path) => (path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines: [] }
+    : path === "/gpu" ? { state: "none" } : path === "/inbox" ? box([]) : path.startsWith("/usage") ? { summary: { quota: [] } }
+    : { counts, inbox_total: 0, projects, live: [] });
+  const view = overview();
+  const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+  forget();
+  await until("idle project names", () => show().find("names").length);
+  assert.doesNotMatch(show().textContent, /0 done|0 failed|At work|Other projects|Nothing to decide/);
+  assert.match(show().textContent, /idle5/);
+  counts.commands_failed = 1;
+  projects.splice(0, projects.length, ...idle.map((p) => ({ ...p, now: { counts: { ...counts, commands_failed: 0 } } })), { id: "p7", name: "review", now: { counts } });
+  forget();
+  await until("failed project", () => show().find("card").length);
+  const page = show();
+  assert.match(page.find("card")[0].textContent, /review.*1 failed/);
+  assert.match(page.textContent, /1 failed in 24 hours/);
+  const [rest] = page.find("group");
+  assert.match(rest.textContent, /Other projects \(6\).*idle5/);
+  assert.doesNotMatch(rest.textContent, /review/);
+  assert.ok(!rest.open);
+});
+
 test("the row of a project tells what its Pi does, what waits and what failed", async () => {
   const { projects } = await import(new URL("views.js", ui));
   let open = [];
@@ -1874,7 +1901,7 @@ function hearing(t, name = "SpeechRecognition") {
   globalThis.isSecureContext = true;
   t.after(() => { for (const k of ["SpeechRecognition", "webkitSpeechRecognition", "isSecureContext"]) delete globalThis[k]; });
 }
-/// A writable conversation with words in its box and the voice panel open.
+/// A writable conversation with words in its box. `tap` is one press of the microphone.
 async function dictating(t, name) {
   hearing(t, name);
   const page = await talking();
@@ -1883,20 +1910,20 @@ async function dictating(t, name) {
   const [mic] = mics(page.draw());
   assert.ok(mic, "the composer offers voice input");
   assert.ok(mic.className.split(" ").includes("mic"));
-  mic.onclick({ preventDefault() {} });
+  const tap = () => mics(page.draw())[0].onclick({ preventDefault() {} });
   const press = (word) => {
     const found = button(page.draw(), word);
     assert.ok(found, `the panel has ${word}`);
     found.onclick({ preventDefault() {} });
   };
   const running = () => Recognition.made.filter((r) => r.started);
-  return { ...page, press, running };
+  return { ...page, tap, press, running };
 }
 const quiet = () => new Promise((r) => setTimeout(r, 20));
 
 for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
-  test(`voice input with ${name} starts only when asked, adds final words once and sends nothing`, async (t) => {
-    const { draw, field, press, running } = await dictating(t, name);
+  test(`voice input with ${name} starts on one tap, adds final words once and sends nothing`, async (t) => {
+    const { draw, field, tap, running } = await dictating(t, name);
     const panel = draw();
     const [select] = selects(panel);
     assert.ok(select, "a language can be chosen");
@@ -1904,13 +1931,14 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
     const chosen = options.find((o) => o.selected !== undefined && o.selected !== false)?.value ?? select.value ?? options[0]?.value;
     assert.equal(chosen, "ko-KR");
     assert.match(panel.textContent, /privacy|audio|speech (service|recognition)/i);
-    for (const word of ["Start", "Cancel"]) assert.ok(button(panel, word), word);
-    assert.equal(button(panel, "Stop"), undefined, "no stop action before Start");
+    for (const word of ["Start", "Stop", "Cancel"]) assert.equal(button(panel, word), undefined, word);
     await quiet();
-    assert.equal(running().length, 0, "opening the panel does not listen");
+    assert.equal(Recognition.made.length, 0, "nothing listens before the tap");
 
-    press("Start");
-    assert.equal(running().length, 1);
+    tap();
+    assert.equal(running().length, 1, "it listens within the tap itself");
+    assert.ok(mics(draw())[0].className.split(" ").includes("listening"));
+    assert.ok(button(draw(), "Cancel"));
     const [heard] = running();
     assert.deepEqual([heard.started, heard.lang], [1, "ko-KR"]);
     heard.emit("start");
@@ -1921,8 +1949,9 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
     field().onkeydown({ key: "Enter", ctrlKey: true, preventDefault() {} });
     assert.deepEqual(sent, [], "Ctrl+Enter cannot send a partial dictation");
     heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11", false]);
-    press("Stop");
-    assert.ok(heard.stopped, "stop lets the last words come");
+    tap();
+    tap();
+    assert.equal(heard.stopped, 1, "the second tap stops once and lets the last words come");
     heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11\uc2b5\ub2c8\ub2e4", true]);
     heard.emit("end");
     await quiet();
@@ -1934,14 +1963,13 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
   });
 
 test("voice input listens in the language that was chosen", async (t) => {
-  const { draw, press, running } = await dictating(t);
+  const { draw, tap, press, running } = await dictating(t);
   const panel = draw();
   const [select] = selects(panel);
   assert.ok(every_node(select, (n) => n.nodeName === "option").some((o) => o.value === "en-US"));
   select.value = "en-US";
   (select.onchange ?? select.oninput)?.({ target: select });
-  // The same tree: this page does not keep a choice over a redraw as a browser does.
-  button(panel, "Start").onclick({ preventDefault() {} });
+  tap();
   assert.equal(running()[0]?.lang, "en-US");
   press("Cancel");
 });
@@ -1949,7 +1977,7 @@ test("voice input listens in the language that was chosen", async (t) => {
 for (const [how, leave] of [["Cancel", ({ press }) => press("Cancel")], ["leaving the conversation", ({ view }) => view.close()]])
   test(`no words come into the draft after ${how}`, async (t) => {
     const page = await dictating(t);
-    page.press("Start");
+    page.tap();
     const [heard] = page.running();
     heard.emit("start");
     heard.say(0, ["discarded", true]);
@@ -1978,13 +2006,13 @@ test("voice input is offered only in the box of a Pi session that may be written
 
 test("a denied microphone is reported without the service text and a new attempt keeps the draft", async (t) => {
   const page = await dictating(t);
-  page.press("Start");
+  page.tap();
   const [first] = page.running();
   const late = first.onresult;
   first.emit("error", { error: "not-allowed", message: "private diagnostic" });
   assert.match(page.text(), /Microphone access denied/);
   assert.doesNotMatch(page.text(), /private diagnostic/);
-  page.press("Start");
+  page.tap();
   late({ results: [Object.assign([{ transcript: "late" }], { isFinal: true })] });
   const second = page.running()[1];
   page.type("edited");
@@ -1996,7 +2024,7 @@ test("a denied microphone is reported without the service text and a new attempt
 
 test("voice input respects IME composition and the message byte limit", async (t) => {
   const page = await dictating(t);
-  page.press("Start");
+  page.tap();
   const [heard] = page.running();
   page.field().heard.compositionstart();
   heard.say(0, ["추가", true]);
@@ -2006,8 +2034,7 @@ test("voice input respects IME composition and the message byte limit", async (t
   await until("the last IME input and dictation", () => (page.draw(), page.field().value === "작성 중 추가"));
   const long = "a".repeat(16380);
   page.type(long);
-  mics(page.draw())[0].onclick();
-  page.press("Start");
+  page.tap();
   const more = page.running()[1];
   more.say(0, ["한글", true]);
   more.emit("end");
@@ -2022,7 +2049,7 @@ test("hiding the page or restarting Pi aborts voice input and drops incoming wor
   document.addEventListener = (name, fn) => { if (name === "visibilitychange") hidden = fn; };
   document.removeEventListener = (name, fn) => { if (hidden === fn) hidden = null; };
   t.after(() => { delete document.addEventListener; delete document.removeEventListener; document.visibilityState = "visible"; });
-  page.press("Start");
+  page.tap();
   const [first] = page.running();
   first.say(0, ["discard", true]);
   document.visibilityState = "hidden";
@@ -2030,14 +2057,27 @@ test("hiding the page or restarting Pi aborts voice input and drops incoming wor
   assert.equal(first.aborted, 1);
   assert.equal(hidden, null);
   document.visibilityState = "visible";
-  mics(page.draw())[0].onclick();
-  page.press("Start");
+  page.tap();
   const second = page.running()[1];
   page.state.session.boot = "different";
   await page.look();
   assert.equal(second.aborted, 1);
   assert.equal(hidden, null);
   assert.equal(draft(ID), "typed");
+  assert.deepEqual(sent, []);
+});
+
+test("a stop that the speech service never finishes leaves the draft unchanged", async (t) => {
+  const page = await dictating(t);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  page.tap();
+  const [heard] = page.running();
+  heard.say(0, ["kept", true], ["not yet", false]);
+  page.tap();
+  t.mock.timers.tick(5000);
+  assert.equal(heard.aborted, 1);
+  assert.match(page.text(), /did not finish/);
+  assert.equal(page.field().value, "typed");
   assert.deepEqual(sent, []);
 });
 
@@ -2050,7 +2090,7 @@ test("a browser without speech recognition keeps the box, and nothing there can 
   const [mic] = mics(draw());
   mic.onclick();
   assert.match(draw().textContent, /not available.*keyboard/i);
-  assert.equal(button(draw(), "Start"), undefined);
+  assert.deepEqual(selects(draw()), []);
   await quiet();
   assert.deepEqual([(draw(), field().value), sent], ["typed", []]);
 });

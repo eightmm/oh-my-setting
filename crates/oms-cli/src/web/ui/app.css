@@ -164,7 +164,7 @@ input[type="search"] { width: 260px; }
 .card .tally { flex-wrap: wrap; gap: 2px 14px; font-size: 13px; margin-top: auto; }
 .age { color: var(--dim); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .calm { margin-top: 20px; }
-.calm h3 { color: var(--dim); font-weight: 500; margin-bottom: 8px; }
+.calm .group > summary > h2 { color: var(--dim); font-weight: 500; font-size: 14px; }
 .names { display: flex; flex-wrap: wrap; gap: 6px; }
 .names a { display: flex; align-items: center; gap: 8px; padding: 4px 12px 4px 4px; border-radius: 10px; background: var(--sheet); color: var(--ink); text-decoration: none; min-width: 0; overflow-wrap: anywhere; }
 .names a:hover { background: var(--press); }
@@ -430,9 +430,11 @@ p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding
 .write .word, .write .added, .write .voice { grid-column: 1 / -1; }
 .write .mic { display: grid; place-items: center; width: 40px; padding: 0; color: var(--accent); }
 .write .mic.listening { color: var(--sheet); background: var(--bad); }
-.voice { padding: 8px; border-top: 1px solid var(--line); font-size: 14px; overflow-wrap: anywhere; }
-.voice .tools { margin: 8px 0 0; gap: 6px; }
-.voice [role="status"] { max-height: 5em; overflow: auto; margin-top: 6px; }
+.voice { min-width: 0; padding: 0 4px; font-size: 13px; overflow-wrap: anywhere; }
+.voice .tools { flex-wrap: nowrap; margin: 0; gap: 8px; }
+.voice .tools select { flex: none; min-height: 34px; padding: 2px 4px; border-color: transparent; color: var(--dim); }
+.voice .tools span { flex: 1; min-width: 0; font-size: 12px; line-height: 16px; }
+.voice .transcript { max-height: 5em; overflow: auto; margin: 4px 0; }
 .write .add { position: relative; display: grid; place-items: center; width: 40px; height: 40px; border-radius: 11px; color: var(--dim); font-size: 24px; line-height: 1; cursor: pointer; }
 .write .add:hover { color: var(--accent); background: var(--page); }
 .write .add:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
