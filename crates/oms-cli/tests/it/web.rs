@@ -2270,7 +2270,10 @@ fn the_gpus_of_this_computer_are_read_once_for_all_pages() {
                 (&json!("works"), &Value::Null)
             );
             let usage = "in use, 40 GB used, 7.8 GB can be reserved, 87% busy";
-            assert_eq!(got["cards"], json!([{"name": "RTX 6000", "usage": usage}]));
+            assert_eq!(
+                got["cards"],
+                json!([{"name": "RTX 6000", "usage": usage, "busy_percent": 87, "used_mb": 40960, "memory_mb": 49152}])
+            );
             assert!(got["looked_at"].is_i64() && !got.to_string().contains("secret"));
         }
     });

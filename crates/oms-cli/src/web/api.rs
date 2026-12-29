@@ -603,7 +603,12 @@ async fn gpu(server: &Arc<Server>) -> Result<Value, Refusal> {
     let kept = timeout(GPU_WAIT, read).await;
     let kept = kept.map_err(|_| Refusal::busy("the GPUs did not answer in 18 s"))??;
     let found = kept.value.unwrap_or_default();
-    let card = |c: &facts::Card| json!({"name": c.name, "usage": c.usage()});
+    let card = |c: &facts::Card| {
+        json!({
+            "name": c.name, "usage": c.usage(), "busy_percent": c.busy_percent,
+            "used_mb": c.used_mb, "memory_mb": c.memory_mb,
+        })
+    };
     Ok(json!({
         "state": found.gpu,
         "why": kept.error.map(|e| e.message).or(found.gpu_detail),
@@ -677,6 +682,7 @@ fn machine_row(
         "gpus": kept.as_ref().and_then(|k| k.value.as_ref()).map(|f| {
             f.gpus().iter().map(|(kind, free)| json!({"kind": kind, "free": free})).collect::<Vec<_>>()
         }),
+        "room": kept.as_ref().and_then(|k| Some(k.value.as_ref()?.room(m.scheduler.is_some()))),
         "note": m.notes,
     });
     if let Some(wanted) = &m.tailscale {

@@ -703,9 +703,19 @@ impl Off {
     }
 }
 
+/// Of what works in a computer or a cluster: how much is free, and all. None is unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Room {
+    pub cpus: Option<(u64, u64)>,
+    pub memory_mb: Option<(u64, u64)>,
+    pub gpus: Option<(u64, u64)>,
+}
+
 /// What `sinfo -N` showed of a cluster, and what `scontrol` added.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Nodes {
+    /// Of all nodes that take jobs, each counted once however many partitions it is in.
+    pub room: Room,
     pub off: Vec<Off>,
     pub gpus: Vec<Gpus>,
     pub partitions: Vec<Partition>,
@@ -763,6 +773,7 @@ pub fn nodes(text: &str) -> Nodes {
     let mut all: BTreeMap<(String, String), Gpus> = BTreeMap::new();
     let mut partitions: BTreeMap<String, Partition> = BTreeMap::new();
     let mut off: BTreeMap<String, Off> = BTreeMap::new();
+    let mut whole: BTreeMap<&str, Room> = BTreeMap::new();
     for line in rows.lines() {
         let parts: Vec<_> = line.split(SEPARATOR).collect();
         let &[
@@ -821,6 +832,19 @@ pub fn nodes(text: &str) -> Nodes {
         let free_mb = memory
             .zip(number(allocated))
             .map(|(all, given)| all.saturating_sub(given));
+        if usable {
+            let gpus = cards(gres).zip(cards(used)).and_then(|(all, used)| {
+                let sum = |of: BTreeMap<_, u64>| of.into_values().try_fold(0, u64::checked_add);
+                let all = sum(all)?;
+                Some((all.saturating_sub(sum(used)?), all))
+            });
+            let room = Room {
+                cpus: count(1).zip(count(3)),
+                memory_mb: free_mb.zip(memory),
+                gpus,
+            };
+            whole.insert(node, room);
+        }
         let partition = partitions.entry(name.clone()).or_insert_with(|| Partition {
             name: name.clone(),
             up,
@@ -918,7 +942,20 @@ pub fn nodes(text: &str) -> Nodes {
             same
         });
     }
+    // One that does not say how much it has leaves the sum unknown.
+    let sum = |of: fn(&Room) -> Option<(u64, u64)>| {
+        whole.values().map(of).reduce(|sum, one| {
+            let ((free, all), (more, of)) = sum.zip(one)?;
+            Some((free.checked_add(more)?, all.checked_add(of)?))
+        })?
+    };
+    let room = Room {
+        cpus: sum(|r| r.cpus),
+        memory_mb: sum(|r| r.memory_mb),
+        gpus: sum(|r| r.gpus),
+    };
     Nodes {
+        room,
         off: off.into_values().collect(),
         gpus: all.into_values().collect(),
         partitions: partitions.into_values().collect(),

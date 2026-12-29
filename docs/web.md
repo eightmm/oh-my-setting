@@ -39,8 +39,8 @@ changes over the selected period. The seven-day totals count ended worker runs, 
 Pi conversation. Cache reads are included in input, not added to it.
 
 Under it stand the decisions, Today, the picture of what runs where, and the projects. The first
-line also counts the conversations in which Pi asks you something or works. A machine shows its
-free GPUs and what is out of service there, as of the last look; `oms machines NAME` looks again.
+line also counts the conversations in which Pi asks you something or works. Beside
+them stands how much of each computer is in use, and what is out of service there.
 
 "What runs where" is made of the records that the page has anyway. Each project is a card with
 what it does. A line leads from each to its place: Pi, the login of an agent or the commands of
@@ -378,12 +378,21 @@ The browser refuses to archive pinned projects or those with known active work,
 open sessions, decisions or unfinished goals. This is a check, not a lock against
 work starting later. Project names alone are never a reason to hide them.
 
-## GPUs of this computer
+## Computers in use
 
-The overview shows the NVIDIA GPUs of this computer and how they are used, with the time. While it is
-open and in view `nvidia-smi` is asked once a minute, for all pages together, and at most once in 15
-minutes where it fails or there is no card. No other machine is asked: those are shown as OMS last
-saw them.
+Overview shows for each computer how much of its processors, memory and GPUs is in use.
+
+- **This computer** is read while the page is open. Its processors count as in use by the programs
+  that ran or waited in the last minute (the load), of a GPU by how busy it is. While the page is in
+  view `nvidia-smi` is asked once a minute, for all pages together, and at most once in 15 minutes
+  where it fails or there is no card.
+- **A cluster** counts what jobs were given on all nodes that take jobs. A node in several
+  partitions counts once. The numbers of its login node are on the page of the machine.
+- **Any other machine** counts its load, its memory and the GPUs that are not free.
+
+The machines are shown as OMS last saw them, with the time: no page asks them by itself. A login that
+may act can press **Look at the machines now**, which connects once to each of them, one after the
+other. After an update of OMS a cluster has no numbers until the next look.
 
 ## Goals
 

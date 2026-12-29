@@ -157,6 +157,8 @@ pub struct Facts {
     pub nodes: Vec<Gpus>,
     #[serde(default)]
     pub off: Vec<slurm::Off>,
+    #[serde(default)]
+    pub room: slurm::Room,
     /// Why `sinfo` showed neither.
     pub nodes_error: Option<String>,
     pub accounts: Vec<Account>,
@@ -187,6 +189,31 @@ impl Facts {
             all.push(format!("{more} more"));
         }
         all
+    }
+
+    /// How much of it is free: of the nodes behind a login node, or of the computer itself.
+    /// There the processors that programs ran or waited for in the last minute are in use.
+    pub fn room(&self, cluster: bool) -> slurm::Room {
+        if cluster {
+            return self.room;
+        }
+        let load = self.load.filter(|n| n.is_finite() && *n >= 0.);
+        let idle = |all: u64| Some((all.saturating_sub(load?.ceil() as u64), all));
+        let memory = self.memory_limit_kb.or(self.memory_kb);
+        let free = self
+            .cards
+            .iter()
+            .try_fold(0, |n, c| Some(n + u64::from(c.free?)));
+        slurm::Room {
+            cpus: self.threads.and_then(idle),
+            memory_mb: self
+                .memory_free_kb
+                .zip(memory)
+                .map(|(free, all)| (free >> 10, all >> 10)),
+            gpus: free
+                .filter(|_| matches!(self.gpu, GpuState::Works | GpuState::None))
+                .map(|free| (free, self.cards.len() as u64)),
+        }
     }
 
     /// The models of GPU on a cluster and how many of each a job could have at least: one card
@@ -667,6 +694,7 @@ async fn ask(link: &Link<'_>) -> Result<Facts> {
     match sinfo.map(|code| slurm::sinfo(code, nodes)) {
         Some(Ok(nodes)) => {
             (facts.nodes, facts.partitions, facts.off) = (nodes.gpus, nodes.partitions, nodes.off);
+            facts.room = nodes.room;
         }
         Some(Err(why)) => facts.nodes_error = Some(why),
         None => {}
@@ -744,6 +772,22 @@ mod tests {
         assert!(later.contains("root: 2.0 GB of 20 GB free then"), "{later}");
         let rows = "gpu~up~mixed~2/2/0/4~64000~0~gpu:a100:4~gpu:a100:1~1-00:00:00~n~";
         let rows = format!("{rows}\n{}", rows.replace("gpu~up~mixed", "old~up~down*"));
+        let idle = "~up~idle~0/8/0/8~32000~0~(null)~~UNLIMITED~m~";
+        let both = format!(
+            "{rows}\ncpu{idle}\nmore{idle}\n{}",
+            rows.lines().next().unwrap().replace("gpu~up", "all~up")
+        );
+        let room = slurm::nodes(&both.replace('~', "\u{1f}")).room;
+        assert_eq!(room.cpus, Some((10, 12)), "a node in two partitions is one");
+        assert_eq!(
+            (room.memory_mb, room.gpus),
+            (Some((96_000, 96_000)), Some((3, 4)))
+        );
+        let silent = both.replace("0/8/0/8", "N/A").replace('~', "\u{1f}");
+        let silent = slurm::nodes(&silent).room;
+        assert_eq!((silent.cpus, silent.memory_mb), (None, room.memory_mb));
+        let down = rows.lines().last().unwrap().replace('~', "\u{1f}");
+        assert_eq!(slurm::nodes(&down).room, slurm::Room::default());
         let nodes = slurm::nodes(&rows.replace('~', "\u{1f}"));
         let cluster = Facts {
             nodes: nodes.gpus,

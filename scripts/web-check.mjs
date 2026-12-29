@@ -539,7 +539,7 @@ esac
     const now = Math.floor(Date.now() / 1000);
     const run = (name, project_id, more) => ({ id: name, project_id, action: "delegate", status: "running", provider: "claude", model: "a-model", task: `Do what ${name} is there for, and then ${"more of it ".repeat(6)}`, activity: "Reads src/parser.rs and all of its tests", at: now - 400, ...more });
     const job = (name, phase, more) => ({ id: name, phase, machine: "a-cluster", project_id: id(two), job: "153832", live: true, task: `--job-name=${name} run.sh`, why: null, started_at: now - 9000, seen_at: now - 60, ...more });
-    const lab = (name, more) => ({ name, state: "available", last: { at: now - 900, state: "available" }, hardware: "24 cores", role: "slurm-login", off: [], looked_at: now - 900, gpus: [{ kind: "a100", free: 2 }], ...more });
+    const lab = (name, more) => ({ name, state: "available", last: { at: now - 900, state: "available" }, hardware: "24 cores", role: "slurm-login", off: [], looked_at: now - 900, gpus: [{ kind: "a100", free: 2 }], room: { cpus: [62, 128], memory_mb: [307_200, 512_000], gpus: [2, 24] }, ...more });
     const command = { action: "job", provider: null, task: "make" };
     let live = [run("tests", id(one)), run("review", id(one), { provider: "codex" }), run("docs", id(one), { provider: "agy" }), run("make1", id(third), command), run("make2", id(third), command), run("left", id(third), { provider: "a-second-account-of-agy", status: "orphaned" })];
     let jobs = [job("fold", "running"), job("wait1", "queued", { why: "waits: QOSMaxGRESPerUser" }), job("wait2", "queued"), job("sweep", "running", { machine: "far-away", project_id: id(third) }), job("train", "failed", { live: false, project_id: id(one), why: "exit 1: out of memory" })];

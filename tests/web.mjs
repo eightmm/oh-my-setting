@@ -1819,32 +1819,55 @@ test("the row of a project tells what its Pi does, what waits and what failed", 
   }
 });
 
-test("the GPUs of this computer are shown as they are used, and nothing where there is none", async () => {
+test("each computer shows how much of its processors, memory and GPUs is in use, and what nobody knows", async () => {
   const { overview } = await import(new URL("views.js", ui));
-  let gpu;
-  answer = (path) => (path === "/gpu" ? gpu : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines: [] } : path === "/inbox" ? box([]) : path.startsWith("/usage") ? { summary: { quota: [] } }
-    : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
-  const cards = [{ name: "RTX 6000", usage: "in use, 40 GB used" }, { name: "RTX 6000", usage: "free" }];
-  for (const [said, words] of [
-    [{ state: "works", why: null, looked_at: 5, cards }, /GPUs hereas of .*RTX 6000in use40 GB usedRTX 6000free/],
-    [{ state: "works", why: "it broke", looked_at: 5, cards }, /RTX 6000free.*Not read again: it broke\./],
-    [{ state: "fails", why: "no answer in 15 s", looked_at: 5, cards: [] }, /Unknown, nvidia-smi fails: no answer in 15 s\./],
-    [{ state: "unknown", why: null, looked_at: 5, cards: [] }, /GPUs hereas of .*Unknown\./],
-    [{ status: 503, error: { kind: "busy", message: "the GPUs did not answer in 18 s" } }, /GPUs hereUnknown: the GPUs did not answer in 18 s\./],
-    [{ state: "none", why: null, looked_at: 5, cards: [] }, null],
-  ]) {
-    gpu = said;
-    asked = [];
-    forget();
-    const view = overview();
-    const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page.textContent; };
-    if (words) await until(`${words}`, () => words.test(show()));
-    else {
-      await until("it is asked", () => (show(), asked.includes("/gpu")));
-      await new Promise((r) => setTimeout(r, 20));
-      assert.doesNotMatch(show(), /GPUs/);
-    }
-  }
+  let [gpu, host, machines, read_only, looks] = [{ state: "none" }, null, [], true, []];
+  answer = (path, init) => {
+    if (init.method === "POST") { looks.push(path); return path.includes("far") ? { result: "no_answer", message: "timed out" } : { result: "looked" }; }
+    return path === "/gpu" ? gpu : path === "/resources" ? host : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines } : path === "/inbox" ? box([]) : path.startsWith("/usage") ? { summary: { quota: [] } }
+      : { read_only, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] };
+  };
+  let view;
+  const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+  const rows = () => show().find("machine").map((r) => r.textContent);
+  const open = async (words) => { view?.close(); forget(); view = overview(() => {}); await until(`${words}`, () => words.test(rows().join(" | "))); return rows(); };
+  const card = (more) => ({ name: "RTX 6000", usage: "in use, 40 GB used", busy_percent: 87, used_mb: 40_960, memory_mb: 49_152, ...more });
+  host = { cpus: 20, load: [11.65, 1, 1], memory_mib: 131_072, available_mib: 87_040 };
+  gpu = { state: "works", why: null, looked_at: 5, cards: [card()] };
+  assert.deepEqual(await open(/CPU58%.*GPU87%/), ["This computerCPU58%load 11.65 of 20Memory34%43 of 128 GBGPU87%40 of 48 GBRTX 6000"]);
+  gpu = { ...gpu, why: "it broke", cards: [card(), card({ busy_percent: null, used_mb: null })] };
+  assert.match((await open(/GPU 2/))[0], /GPU 187%40 of 48 GBGPU 2unknownNot|GPU 2unknown.*GPU: Not read again: it broke\./);
+  // More waits than there are processors: it is full, not more than that.
+  host = { cpus: 4, load: [9, 1, 1], memory_mib: null, available_mib: null };
+  gpu = { state: "fails", why: "no answer in 15 s", cards: [] };
+  assert.match((await open(/fails/))[0], /CPU100%load 9 of 4Memoryunknown.*GPU: nvidia-smi fails: no answer in 15 s\./);
+  gpu = { state: "none", why: null, cards: [] };
+  assert.doesNotMatch((await open(/CPU100%/))[0], /GPU/);
+  gpu = { status: 503, error: { kind: "busy", message: "the GPUs did not answer in 18 s" } };
+  assert.match((await open(/18 s/))[0], /GPU: the GPUs did not answer in 18 s\./);
+
+  const lab = (name, room, more) => ({ name, state: "available", last: { at: 5, state: "available" }, hardware: "24 cores", looked_at: 5, off: [], room, ...more });
+  machines = [lab("hub", { cpus: [62, 128], memory_mb: [307_200, 512_000], gpus: [2, 24] }, { off: ["n4 is down"] }), lab("plain", { cpus: [8, 8], memory_mb: null, gpus: [0, 0] }),
+    lab("old", null), lab("far", null, { state: "unreachable", last: { at: 5, state: "unreachable" }, hardware: null, looked_at: null }), lab("shut", null, { state: "disabled" })];
+  const [, hub, plain, old, far, ...none] = await open(/hub/);
+  assert.match(hub, /^hubCPU52%66 of 128Memory40%200 of 500 GBGPU92%22 of 24n4 is downas of /);
+  assert.match(plain, /^plainCPU0%0 of 8MemoryunknownGPUnoneas of /);
+  assert.match(old, /^old24 coresas of /);
+  assert.match(far, /^farOMS has not looked at it yet\.unreachable/);
+  assert.deepEqual(none, []);
+  assert.match(show().textContent, /1 machine not in use by OMS\./);
+  // Nothing connects by itself, and who only reads cannot make it.
+  assert.ok(!button(show(), "Look at the machines now\u2026"));
+  assert.deepEqual(looks, []);
+  read_only = false;
+  await open(/hub/);
+  button(show(), "Look at the machines now\u2026").onclick();
+  assert.match(dialog.textContent, /hub, plain, old, far, one after the other/);
+  assert.deepEqual(looks, []);
+  button(dialog, "Look now").onclick();
+  await until("all were asked", () => looks.length === 4 && /No answer: timed out/.test(rows()[4]));
+  assert.deepEqual(looks, ["/machines/hub/look", "/machines/plain/look", "/machines/old/look", "/machines/far/look"]);
+  view.close();
 });
 
 test("the sidebar puts away only temporary projects where nothing goes on or waits", async () => {
@@ -1887,7 +1910,7 @@ test("the overview shows each machine that OMS may use, and what of a cluster is
   forget();
   const view = overview();
   const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
-  await until("the machines", () => show().find("machine").length === 2);
+  await until("the machines", () => show().find("machine").length === 3);
   const page = show();
   // At the top the first two, and in its row further down all of it.
   const [top, row, ...more] = page.find("off");
@@ -1896,8 +1919,8 @@ test("the overview shows each machine that OMS may use, and what of a cluster is
   assert.match(row.textContent, /^partition old is closed; n4 is down \(gpu, 2 GPUs\); n5 is down$/);
   assert.deepEqual(more, []);
   assert.ok(page.textContent.indexOf("lab: partition") < page.textContent.indexOf("Left in your plans"));
-  assert.match(page.find("machine")[0].textContent, /^labGPUs free: 3 × rtx 4070partition/);
-  assert.match(page.textContent, /lab.*small.*1 machine not in use\./);
+  assert.match(page.find("machine")[1].textContent, /^labOMS has not looked at it yet\.partition/);
+  assert.match(page.textContent, /lab.*small.*1 machine not in use by OMS\./);
 });
 
 test("the overview leads with every saved plan and a week of worker usage, even without trends", async () => {
@@ -1920,13 +1943,14 @@ test("the overview leads with every saved plan and a week of worker usage, even 
     const draw = () => { begin(); const node = new Node(); node.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return node; };
     await until("quota", () => draw().textContent.includes("Remaining quota unknown: other"));
     const page = draw();
-    assert.equal(page.find("window").length, readings.length);
+    const plan = (n) => n.find("login").flatMap((l) => l.find("window"));
+    assert.equal(plan(page).length, readings.length);
     assert.ok(page.textContent.indexOf("Left in your plans") < page.textContent.indexOf("Projects"));
     assert.match(page.textContent, /2 worker runs: tokens in at least 1,250, of them from the cache at least 250, out at least 50/);
     assert.deepEqual(asked.filter((p) => p.startsWith("/usage")), ["/usage?days=7&by=provider&plans=1"]);
     if (readings.length) {
       assert.deepEqual(page.find("login").map((n) => n.find("window").length), [2, 1, 1]);
-      const [small, reset, stale, none] = page.find("window");
+      const [small, reset, stale, none] = plan(page);
       assert.match(small.textContent, /^weekly<1%in /);
       for (const unknown of [reset, stale]) {
         assert.match(unknown.textContent, /unknown/);

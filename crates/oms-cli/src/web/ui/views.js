@@ -3,6 +3,7 @@ import { age, apart, count, h, icon, known, now, short, some, span, stamp, when 
 import { get, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button } from "./act.js";
 import { experiments } from "./bench.js";
+import { Computers } from "./computers.js";
 import { Flow } from "./flow.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
@@ -117,19 +118,6 @@ function board(projects) {
   });
 }
 
-/// Why there is no use to show, where there may be a card.
-const NO_USE = { no_tool: "There is an NVIDIA GPU, but no nvidia-smi", fails: "Unknown, nvidia-smi fails" };
-/// The cards of this computer as they are used now. Until that is known nothing holds a place for it.
-function gpus() {
-  const { data: d, error } = use("/gpu");
-  if (!d) return error && error.kind !== "network" && section("GPUs here", null, empty(`Unknown: ${error.message}.`));
-  if (d.state === "none") return null;
-  const row = (c, i) => line("div.row", { "data-key": i }, { lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, c.name), meta: c.usage.split(", ") });
-  return section("GPUs here", d.looked_at && h("span.quiet", null, "as of ", when(d.looked_at)), d.state === "works"
-    ? [h("div.rows", null, d.cards.map(row)), d.why && empty(`Not read again: ${d.why}.`)]
-    : empty([NO_USE[d.state] ?? "Unknown", d.why].filter(Boolean).join(": "), "."));
-}
-
 /// What the runs of all providers used together. What no run reported is unknown, not none.
 function spent(groups) {
   const sum = (key) => groups.reduce((n, g) => n + (g[key] ?? 0), 0);
@@ -159,6 +147,7 @@ function remaining() {
     }));
 }
 
+
 const usable = (d) => d.machines.filter((m) => !CLOSED.includes(m.state));
 
 /// What of each cluster is out of service, said at the top. The page of the machine names all of it.
@@ -186,6 +175,7 @@ function picture(flow, d) {
 export function overview(draw) {
   const flow = new Flow(draw);
   const today = new Today(draw);
+  const computers = new Computers(draw);
   return {
     title: () => "Overview",
     render() {
@@ -207,18 +197,12 @@ export function overview(draw) {
             part(waits, (i) => waitingList(i.items.filter(decides).slice(0, TOP)))),
           d.projects.length > 0 && [today.render(), h("section.where", { "data-key": "where" }, h("div.title", null, h("h2", null, "What runs where")), picture(flow, d))],
           h("div.beside", { "data-key": "beside" },
-            gpus(),
-            part(clusters, (m) => {
-              const on = usable(m);
-              const off = m.machines.length - on.length;
-              return m.machines.length ? section("Machines", h("a", { href: "#/machines" }, `All ${count(m.machines.length)}`),
-                h("div.rows", null, on.map(roomRow)), off > 0 && empty(`${some(off, "machine")} not in use.`)) : null;
-            })),
+            computers.render(clusters)),
           h("section.board", { "data-key": "board" }, h("div.title", null, h("h2", null, "Projects"), h("a", { href: "#/projects" }, `All ${count(d.projects.length)}`)), board(d.projects)));
       });
     },
     drawn: (main) => flow.drawn(main),
-    close: () => today.close(),
+    close: () => { today.close(); computers.close(); },
   };
 }
 
@@ -461,11 +445,6 @@ const free = (gpus) => {
   const some = gpus.filter((g) => g.free).map((g) => `${g.free} \u00d7 ${g.kind.replace(/^nvidia_|geforce_/g, "").replaceAll("_", " ")}`);
   return some.length ? `GPUs free: ${some.join(", ")}` : "No GPU free";
 };
-/// For the main page: what is free there and what is wrong. What it is good for stands on its page.
-const roomRow = (m) => line("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, {
-  lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, m.name),
-  meta: [h("span.what", null, m.gpus?.length ? free(m.gpus) : m.hardware || "OMS has not looked at it yet."), ill(m, false), stands(m)],
-});
 /// How it last stood, what it is good for and what is wrong with it. Its own page has the rest.
 const machineRow = (m) => line("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, {
   lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, m.name),
