@@ -1995,6 +1995,31 @@ fn a_run_whose_files_a_power_loss_emptied_is_lost_and_not_running() {
     let next = rig.cli(&["on", "lab", "--", "cat a.txt"]);
     assert_eq!(out(&next), "other", "{next:?}");
     assert!(rig.git(&["-C", repo.to_str().unwrap(), "config", "core.fsync"]) == "all\n");
+    // One file of a commit that is whole itself: for that commit, and for the next.
+    rig.git(&["add", "a.txt"]);
+    rig.git(&["commit", "-qm", "other"]);
+    assert_eq!(out(&rig.cli(&["on", "lab", "--", "cat a.txt"])), "other");
+    let blob = rig.git(&["hash-object", "a.txt"]);
+    let (dir, name) = blob.trim().split_at(2);
+    let blob = repo.join("objects").join(dir).join(name);
+    for commit in ["the same", "the next"] {
+        fs::remove_file(&blob).unwrap();
+        fs::File::create(&blob).unwrap();
+        fs::remove_dir_all(file("../../trees")).unwrap();
+        if commit == "the next" {
+            rig.git(&["commit", "-q", "--allow-empty", "-m", commit]);
+        }
+        let on = rig.cli(&["on", "lab", "--", "cat a.txt"]);
+        assert_eq!(out(&on), "other", "{commit}: {on:?}");
+    }
+    // The run of which nothing is left keeps no copy from the next one, nor from `cleanup`.
+    empty("tree");
+    let place = || {
+        let on = rig.cli(&["on", "lab", "--", "pwd"]);
+        assert!(on.status.success(), "{on:?}");
+        out(&on).trim().to_string()
+    };
+    assert_eq!(place(), place());
 }
 
 #[test]
@@ -2209,6 +2234,20 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
         err(&far).contains("went to another cluster, other, and was cancelled there\n"),
         "{far:?}"
     );
+
+    // A power loss there before `trying` was on disk: Slurm was never asked, and the same job may
+    // be sent.
+    for name in ["host", "tree", "trying"] {
+        fs::write(trying.with_file_name(name), "").unwrap();
+    }
+    let host = fs::File::options()
+        .append(true)
+        .open(trying.with_file_name("host"));
+    let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    host.unwrap().set_modified(old).unwrap();
+    let never = rig.cli(&["attach", lost]);
+    assert!(err(&never).contains("it was never submitted"), "{never:?}");
+    assert_eq!(run(&rig, lost)["status"], "failed");
 
     // The answer is lost on the way: the job is looked up, not submitted again.
     let before = rig.read("far/slurm/calls").matches("sbatch").count();
