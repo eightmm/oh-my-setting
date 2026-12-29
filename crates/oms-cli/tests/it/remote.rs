@@ -1969,7 +1969,8 @@ fn what_a_run_needs_is_on_disk_before_it_begins() {
     assert_eq!(calls(), "sync \nruns\n");
     fs::remove_file(rig.home.join("far/old")).unwrap();
 
-    // Slurm may begin a job as soon as it has it, and only its number stops it.
+    // Slurm may begin a job as soon as it has it, and only its number stops it. That it is
+    // let go is noted before Slurm does it.
     rig.put("far/slurm/calls", "");
     let words = ["--gpus=1", "--time=1:00:00", "job.sh"];
     let sent = rig.cli(&[&["on", "lab", "--submit", "--"][..], &words].concat());
@@ -1984,7 +1985,7 @@ fn what_a_run_needs_is_on_disk_before_it_begins() {
     });
     assert_eq!(
         order.by_ref().collect::<Vec<_>>(),
-        ["sync", "sbatch", "sync", "scontrol release"],
+        ["sync", "sbatch", "sync", "sync", "scontrol release"],
         "{calls}"
     );
     assert!(!calls.contains("no "), "{calls}");
@@ -3664,7 +3665,7 @@ fn what_a_run_was_started_for_is_kept_until_the_user_follows_it_elsewhere() {
     eventually("it runs", || rig.home.join("far/two").exists());
     let live = rig.json(&["machines"])["running"][0]["id"].clone();
     let live = live.as_str().unwrap();
-    let first = grant(&rig, live);
+    let mut first = grant(&rig, live);
     assert_eq!(
         (&first["host"], &first["root"]),
         (&json!("lab.invalid"), &json!("~"))
@@ -3708,6 +3709,9 @@ fn what_a_run_was_started_for_is_kept_until_the_user_follows_it_elsewhere() {
     fs::remove_file(&path).unwrap();
     rig.config(&config);
     attach(live);
+    // Where it was started nobody can say any more.
+    let cwd = first.as_object_mut().unwrap().remove("cwd");
+    assert_eq!(cwd, Some(json!(rig.repo)));
     assert_eq!(grant(&rig, live), first);
     rig.put("far/go", "");
 
@@ -4079,7 +4083,7 @@ fn nobody_asks_for_a_run_under_other_settings_until_they_are_restored() {
 }
 
 #[test]
-fn a_tick_finds_the_number_of_a_job_and_never_lets_it_go() {
+fn a_tick_lets_a_job_go_that_oms_left_on_hold_and_cancels_none() {
     let rig = rig();
     cluster(&rig);
     rig.put("far/slurm/fail.squeue", "no answer\n");
@@ -4131,8 +4135,9 @@ fn a_tick_finds_the_number_of_a_job_and_never_lets_it_go() {
     assert_eq!((tick(&rig), looks().1["failures"].take()), (1, json!(2)));
     assert_eq!(tick(&rig), 0);
     assert!(followed(&rig, lost).unwrap().0.unwrap() > 72);
-    // It answers: its number is known, and that is all.
+    // It answers: its number is known. The project keeps off the machine now, so that is all.
     fs::remove_file(rig.home.join("far.fail")).unwrap();
+    rig.put("repo/.oms.toml", "deny_machines = ['lab']\n");
     later(200);
     assert!(tick(&rig) > 0);
     let found = run(&rig, lost)["remote"]["slurm"].take();
@@ -4149,6 +4154,14 @@ fn a_tick_finds_the_number_of_a_job_and_never_lets_it_go() {
         (1, 0, 0)
     );
     assert!(!timer(&rig).1);
+    // Not any more: it goes, once.
+    fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
+    pause_over(&rig);
+    assert!(tick(&rig) > 0);
+    assert_eq!(run(&rig, lost)["remote"]["slurm"]["held"], false);
+    pause_over(&rig);
+    assert_eq!(tick(&rig), 1);
+    assert_eq!(calls("release 101"), 1);
     set(&rig, "101", 1, "COMPLETED");
     rig.cli(&["attach", lost, "--every", "1"]);
     assert_eq!(run(&rig, lost)["status"], "succeeded");
@@ -4176,10 +4189,341 @@ fn a_tick_finds_the_number_of_a_job_and_never_lets_it_go() {
     assert_eq!(followed(&rig, lost).unwrap(), (None, why));
     assert_eq!(
         (calls("sbatch"), calls("release"), calls("scancel")),
-        (2, 0, 0)
+        (2, 1, 0)
     );
     rig.cli(&["attach", lost]);
-    assert_eq!((calls("release"), calls("scancel 102")), (0, 1));
+    assert_eq!((calls("release"), calls("scancel 102")), (1, 1));
+}
+
+/// Submits a job that nobody can check, so that it stays on hold: its run, its number and
+/// what was started there for it.
+fn on_hold(rig: &Rig, from: &Path, words: &[&str]) -> (String, String, String) {
+    rig.put("far/slurm/fail.squeue", "no answer\n");
+    let mut on = rig.command();
+    on.args(["on", "lab", "--submit"]);
+    let (options, words) = words.split_at(if words[0] == "--in" { 2 } else { 0 });
+    let on = on.args(options).args(["--", "--time=1:00:00"]).args(words);
+    let sent = on.current_dir(from).output().unwrap();
+    fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    assert!(err(&sent).contains("nobody could check it"), "{sent:?}");
+    let run = run(rig, &id(&sent))["remote"].take();
+    let word = |of: &Value| of.as_str().unwrap().to_string();
+    let there = format!("far/.oms-v2/{}/runs/{}", word(&run["place"]), id(&sent));
+    (id(&sent), word(&run["slurm"]["job"]), there)
+}
+
+#[test]
+fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
+    let rig = rig();
+    cluster(&rig);
+    let config = rig.read(".config/oms/config.toml");
+    let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
+    let held = |id: &str| run(&rig, id)["remote"]["slurm"]["held"] == true;
+    let round = || {
+        pause_over(&rig);
+        tick(&rig)
+    };
+    // Another job runs all the time, so that each look also learns about the one on hold.
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "base.sh"]);
+    assert!(sent.status.success(), "{sent:?}");
+    set(&rig, "101", 1, "RUNNING");
+    let project = rig.repo.join(".oms.toml");
+    let lock = rig.home.join(".local/state/oms/remote/submit-lab.lock");
+    let other = rig.home.join(".local/state/oms/runs/mother");
+    let submit = "[machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n";
+    assert!(config.contains(submit), "{config}");
+    let with = |from: &str, to: &str| rig.config(&config.replacen(from, to, 1));
+    // What it says then, and whether it is tried again by itself.
+    for (n, (what, why, again)) in [
+        ("off", "lab is disabled", false),
+        ("over", "on hold; `oms attach", false),
+        ("unsubmitted", "on hold; `oms attach", false),
+        ("barred", "on hold; `oms attach", false),
+        ("unread", ".oms.toml", true),
+        ("locked", "", true),
+        ("damaged", "mother", true),
+        ("crowded", "3 GPUs, and max_gpus = 2", true),
+        (
+            "long",
+            "on hold: its time limit is over max_hours = 4; `oms attach",
+            false,
+        ),
+        (
+            "another time",
+            "on hold: cannot confirm that held job",
+            false,
+        ),
+        (
+            "another place",
+            "on hold: cannot confirm that held job",
+            false,
+        ),
+        ("by an operator", "on hold: somebody else holds job", false),
+        ("old mark", "on hold; `oms attach", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let name = format!("{n}.sh");
+        let words = ["--gpus=1", &name];
+        let (id, job, _) = on_hold(&rig, &rig.repo, &words[usize::from(what != "crowded")..]);
+        let mark = format!(".local/state/oms/remote/{id}.follow");
+        let file = format!("far/slurm/{job}");
+        let record = format!(".local/state/oms/runs/{id}/run.json");
+        let kept = [&mark, &file, &record].map(|name| (name, rig.read(name)));
+        let turn = fs::File::create(&lock).unwrap();
+        match what {
+            "off" => with("scheduler =", "enabled = false\nscheduler ="),
+            "over" => with("scheduler =", "until = '2020-01-01'\nscheduler ="),
+            "unsubmitted" => with(submit, ""),
+            "barred" => rig.put("repo/.oms.toml", "deny_machines = ['*']\n"),
+            "unread" => rig.put("repo/.oms.toml", "deny_machines = ["),
+            "locked" => turn.lock().unwrap(),
+            "damaged" => rig.put(".local/state/oms/runs/mother/run.json", "{"),
+            "crowded" => set(&rig, "101", 3, "2"),
+            "long" => set(&rig, &job, 4, "5:00:00"),
+            "another time" => set(&rig, &job, 8, "1700000000"),
+            "another place" => set(&rig, &job, 6, "/another"),
+            "by an operator" => set(&rig, &job, 2, "JobHeldAdmin"),
+            "old mark" => {
+                let mut old: Value = serde_json::from_str(&kept[0].1).unwrap();
+                old.as_object_mut().unwrap().remove("cwd").unwrap();
+                rig.put(&mark, &old.to_string());
+            }
+            _ => unreachable!(),
+        }
+        round();
+        let (release, cancel) = (format!("release {job}"), format!("scancel {job}"));
+        assert_eq!((calls(&release), calls(&cancel)), (0, 0), "{what}");
+        assert!(held(&id), "{what}");
+        let says = || {
+            let (next, said) = followed(&rig, &id).unwrap();
+            assert!(said.contains(why), "{what}: {said}");
+            assert_eq!(next.is_some(), again, "{what}: {said}");
+        };
+        says();
+        if !again {
+            // One look, for the job that runs. It says no more of this one than before.
+            assert_eq!(round(), usize::from(what != "off"), "{what}");
+            says();
+        }
+        // Without that, and with nothing else changed, it goes.
+        rig.config(&config);
+        let _ = fs::remove_file(&project);
+        let _ = fs::remove_dir_all(&other);
+        turn.unlock().unwrap();
+        set(&rig, "101", 3, "0");
+        kept.iter().for_each(|(name, text)| rig.put(name, text));
+        round();
+        assert_eq!((calls(&release), calls(&cancel)), (1, 0), "{what}");
+        assert!(!held(&id), "{what}");
+        set(&rig, &job, 1, "COMPLETED");
+    }
+    assert_eq!(calls("scancel"), 0);
+
+    // One that the user let go meanwhile is his: also when he holds it again after a look.
+    let (id, job, _) = on_hold(&rig, &rig.repo, &["user.sh"]);
+    rig.put("repo/.oms.toml", "deny_machines = ['lab']\n");
+    set(&rig, &job, 2, "Priority");
+    ended_ago(&rig, &id, 100);
+    round();
+    fs::remove_file(&project).unwrap();
+    set(&rig, &job, 2, "JobHeldUser");
+    round();
+    assert_eq!((held(&id), calls(&format!("release {job}"))), (false, 0));
+    // `attach` says who can let it go.
+    let mut attach = rig.command();
+    let said = fs::File::create(rig.home.join("attach.err")).unwrap();
+    let mut attach = attach.args(["attach", &id]).stderr(said).spawn().unwrap();
+    eventually("it is told", || {
+        let hint = format!("`scontrol release {job}` on lab lets it go");
+        rig.read("attach.err").contains(&hint)
+    });
+    attach.kill().unwrap();
+    attach.wait().unwrap();
+    set(&rig, &job, 1, "COMPLETED");
+
+    // Started outside a repository, no project's rules can be read: only the user lets it go.
+    let (id, job, _) = on_hold(&rig, &rig.home, &["--in", "~", "bare.sh"]);
+    round();
+    assert!(held(&id) && calls(&format!("release {job}")) == 0);
+    let (next, why) = followed(&rig, &id).unwrap();
+    assert!(
+        next.is_none() && why.starts_with("on hold; `oms attach"),
+        "{why}"
+    );
+    assert!(rig.cli(&["attach", &id, "--forget"]).status.success());
+
+    // From a linked worktree the rules there count, and no other's.
+    let tree = rig.home.join("linked");
+    rig.git(&["worktree", "add", "-q", tree.to_str().unwrap()]);
+    let (id, job, _) = on_hold(&rig, &tree, &["linked.sh"]);
+    let release = format!("release {job}");
+    rig.put("linked/.oms.toml", "deny_machines = ['lab']\n");
+    round();
+    assert!(held(&id) && calls(&release) == 0);
+    fs::remove_file(tree.join(".oms.toml")).unwrap();
+    // Nobody knows them while it is not there, as before its disk is.
+    let away = rig.home.join("away");
+    fs::rename(&tree, &away).unwrap();
+    round();
+    assert!(held(&id) && calls(&release) == 0);
+    let gone = "the directory it was started in is not there";
+    assert_eq!(followed(&rig, &id).unwrap(), (Some(120), gone.into()));
+    // Another repository in its place is not the project it was started for.
+    rig.git(&["init", "-q", tree.to_str().unwrap()]);
+    round();
+    assert!(held(&id) && calls(&release) == 0);
+    assert_eq!(followed(&rig, &id).unwrap().0, None);
+    fs::remove_dir_all(&tree).unwrap();
+    fs::rename(&away, &tree).unwrap();
+    // Nor is one tried for ever that waits for something.
+    let file = format!(".local/state/oms/runs/{id}/run.json");
+    let kept = rig.read(&file);
+    let mut old: Value = serde_json::from_str(&kept).unwrap();
+    let at = old["remote"]["started_at"].as_i64().unwrap();
+    old["remote"]["started_at"] = json!(at - 8 * 86_400);
+    rig.put(&file, &old.to_string());
+    pause_over(&rig);
+    let (next, why) = followed(&rig, &id).unwrap();
+    assert!(next.is_none() && why.contains("checks it again"), "{why}");
+    rig.put(&file, &kept);
+    round();
+    assert!(!held(&id) && calls(&release) == 1);
+}
+
+#[test]
+fn a_release_that_was_tried_is_repeated_only_for_the_user() {
+    let rig = rig();
+    cluster(&rig);
+    let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
+    let held = |id: &str| run(&rig, id)["remote"]["slurm"]["held"] == true;
+    let round = || {
+        pause_over(&rig);
+        tick(&rig)
+    };
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "base.sh"]);
+    assert!(sent.status.success(), "{sent:?}");
+    set(&rig, "101", 1, "RUNNING");
+    let attached = |id: &str, job: &str, releases: usize| {
+        let mut attach = rig.command();
+        let mut attach = attach.args(["attach", id]).spawn().unwrap();
+        eventually("it goes", || !held(id));
+        attach.kill().unwrap();
+        attach.wait().unwrap();
+        assert_eq!(calls(&format!("release {job}")), releases);
+        set(&rig, job, 1, "COMPLETED");
+    };
+
+    // It was let go, the answer to that was lost on the way, and it is on hold again: the user
+    // did that, or Slurm did after a power loss there. Nobody can tell which.
+    let (id, job, there) = on_hold(&rig, &rig.repo, &["a.sh"]);
+    let before = rig.read(&format!(".local/state/oms/runs/{id}/run.json"));
+    round();
+    assert_eq!(calls(&format!("release {job}")), 1);
+    assert!(!held(&id) && rig.home.join(&there).join("released").exists());
+    rig.put(&format!(".local/state/oms/runs/{id}/run.json"), &before);
+    set(&rig, &job, 2, "JobHeldUser");
+    let says = || {
+        let (next, why) = followed(&rig, &id).unwrap();
+        assert!(
+            next.is_none() && why.starts_with("on hold: a release was tried before, "),
+            "{why}"
+        );
+        assert!(why.contains(&format!("`oms attach {id}`")), "{why}");
+    };
+    for _ in 0..3 {
+        round();
+        assert!(held(&id));
+        assert_eq!(calls(&format!("release {job}")), 1);
+        says();
+    }
+    // Nor does a session that is open, which does not even ask.
+    let mut server = rig.serve();
+    let ask = json!({"cwd": rig.repo, "refresh": true});
+    let kept = rig.read(&format!(".local/state/oms/remote/{id}.follow"));
+    for fresh in [false, true] {
+        if fresh {
+            // As if no tick had tried it before.
+            let mut mark: Value = serde_json::from_str(&kept).unwrap();
+            mark.as_object_mut().unwrap().remove("refused").unwrap();
+            let file = format!(".local/state/oms/remote/{id}.follow");
+            rig.put(&file, &mark.to_string());
+        }
+        pause_over(&rig);
+        fs::create_dir(rig.home.join(".local/state/oms/cache")).unwrap();
+        ended_ago(&rig, &id, 100);
+        server.call("machines.status", ask.clone()).unwrap();
+        assert!(held(&id));
+        assert_eq!(calls(&format!("release {job}")), 1);
+        says();
+    }
+    drop(server);
+    // The user asks for it: it goes.
+    attached(&id, &job, 2);
+
+    // Slurm refuses: its words are kept, and the user can have it tried again.
+    let (id, job, _) = on_hold(&rig, &rig.repo, &["b.sh"]);
+    rig.put("far/slurm/fail.scontrol", "slurm_update error: Busy\n");
+    round();
+    fs::remove_file(rig.home.join("far/slurm/fail.scontrol")).unwrap();
+    let (next, why) = followed(&rig, &id).unwrap();
+    assert!(
+        next.is_none() && why.starts_with("on hold: slurm_update error: Busy"),
+        "{why}"
+    );
+    round();
+    assert!(held(&id));
+    assert_eq!((calls(&format!("release {job}")), calls("scancel")), (1, 0));
+    attached(&id, &job, 2);
+}
+
+#[test]
+fn a_slow_check_of_a_job_on_hold_keeps_no_news_of_others_back() {
+    let rig = rig();
+    cluster(&rig);
+    fs::create_dir(rig.home.join("far/real")).unwrap();
+    let real = rig.home.join("far/real/squeue");
+    fs::rename(rig.home.join("far/modules/squeue"), real).unwrap();
+    // The first answers at once, each one after that not for a while.
+    tool(
+        &rig,
+        "squeue",
+        "#!/bin/sh\n[ ! -e ~/slow ] || { mv ~/slow ~/slower; exec ~/real/squeue \"$@\"; }\nn=600; while [ -e ~/slower ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done\nexec ~/real/squeue \"$@\"\n",
+    );
+    let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
+    let submit =
+        |name: &str| id(&rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", name]));
+    let other = submit("a.sh");
+    let (held, job, _) = on_hold(&rig, &rig.repo, &["b.sh"]);
+    set(&rig, "101", 1, "COMPLETED");
+    // A look counts only when it is later than what the record last learned.
+    ended_ago(&rig, &other, 100);
+    rig.put("far/slow", "");
+    pause_over(&rig);
+    tick(&rig);
+    assert!(rig.home.join("far/slower").exists());
+    assert_eq!(run(&rig, &other)["status"], "succeeded");
+    assert_eq!(run(&rig, &held)["remote"]["slurm"]["held"], true);
+    // Its machine did answer: no pause for that, and it is tried again with the next look.
+    let (next, why) = followed(&rig, &held).unwrap();
+    assert_eq!(why, "its check took more than 20 s");
+    assert!((1..=120).contains(&next.unwrap()), "{next:?}");
+    let cache = fs::read_dir(rig.home.join(".local/state/oms/cache")).unwrap();
+    let mut cache = cache.map(|f| f.unwrap().file_name().into_string().unwrap());
+    let look = cache.find(|f| f.starts_with("machine-") && f.ends_with(".json"));
+    let look = rig.read(&format!(".local/state/oms/cache/{}", look.unwrap()));
+    let look: Value = serde_json::from_str(&look).unwrap();
+    assert_eq!(
+        (&look["failures"], &look["error"]),
+        (&json!(0), &Value::Null)
+    );
+    fs::remove_file(rig.home.join("far/slower")).unwrap();
+    pause_over(&rig);
+    tick(&rig);
+    assert_eq!(run(&rig, &held)["remote"]["slurm"]["held"], false);
+    let release = format!("release {job}");
+    assert_eq!((calls(&release), calls("scancel")), (1, 0));
 }
 
 #[test]

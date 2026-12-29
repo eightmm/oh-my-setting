@@ -450,6 +450,19 @@ pub struct Link<'a> {
     machine: &'a Machine,
     /// Only for unattended collection. No project rule is itself a policy.
     collection: Option<(&'a str, Option<&'a config::Results>)>,
+    by: By,
+}
+
+/// For whom a job on hold is let go or cancelled.
+#[derive(Clone, Copy, PartialEq)]
+enum By {
+    /// The user asks for it now.
+    User,
+    /// A session of the user is open. It lets go of a job once, as it cannot tell a later hold
+    /// of the user from that of OMS.
+    Session,
+    /// Nobody is there: that also cancels nothing.
+    Timer,
 }
 
 /// A number nobody else has: it is in names that must not meet.
@@ -866,7 +879,7 @@ pub async fn start(
     ];
     // First the mark: a power loss between the two would leave a run that nobody follows.
     let link = Link::new(store, asked.machine, machine);
-    recover::grant(&link, cfg, &record, on);
+    recover::grant(&link, cfg, &record, Some(asked.cwd), on);
     records::save_with_request(store, &record, request_root)?;
     drop(claim);
     prune(store);
@@ -904,7 +917,7 @@ async fn finish(
 ) {
     if !matches!(collect(link, record, sure, on).await, Ok(true)) {
         // Where it was followed to its end is where the rest is.
-        recover::grant(link, cfg, record, on);
+        recover::grant(link, cfg, record, None, on);
     } else if shown && sure {
         seen(link.store, record);
     }
@@ -938,7 +951,7 @@ struct Here<'a> {
 
 /// One machine's turn: at most one look for these runs, then what those that have ended owe,
 /// one after the other. Without `here` they are of any project and nobody is there: then
-/// nothing is released, cancelled or ended. Says in how many seconds it is worth asking again.
+/// nothing is cancelled or ended, and only what OMS left on hold is let go. Says in how many seconds it is worth asking again.
 async fn tend(
     store: &Store,
     cfg: &Config,
@@ -948,7 +961,10 @@ async fn tend(
     here: Option<Here<'_>>,
     age: i64,
 ) -> Option<i64> {
-    let link = Link::new(store, name, cfg.machines.get(name)?);
+    let link = Link {
+        by: here.as_ref().map_or(By::Timer, |_| By::Session),
+        ..Link::new(store, name, cfg.machines.get(name)?)
+    };
     let mut next = None;
     if !live && let rest @ 1.. = resting(&link) {
         return Some(rest);
@@ -963,6 +979,10 @@ async fn tend(
         next = Some(pause.unwrap_or(PACE));
         if reading.is_none_or(|r| r.error.is_some()) {
             return next;
+        }
+        // Only now, as its check may be slow: what the others came to is known by then.
+        if link.by == By::Timer {
+            accounting::let_go(&link, ids).await;
         }
     }
     // Refresh just the affected records after a look or requeue.
@@ -1170,6 +1190,13 @@ async fn outlast(
             let reason = slurm.rows.iter().find_map(|r| r.reason.clone());
             let reason = reason.map_or(String::new(), |r| format!(" ({r})"));
             on(Event::Note(format!("{}{reason}", slurm.state)));
+            if !slurm.held && slurm.rows.iter().any(Job::held) {
+                let (job, name) = (slurm.job.unwrap_or_default(), link.name);
+                on(Event::Note(format!(
+                    "it was let go before, so you hold it, or Slurm since a restart: \
+                     `scontrol release {job}` on {name} lets it go"
+                )));
+            }
             told = slurm.state;
         }
         if !record.live() {
@@ -1291,7 +1318,7 @@ pub async fn attach(
     machines::same_device(store, &name, machine).await?;
     link.held(&record)?;
     if record.live() {
-        recover::grant(&link, cfg, &record, on);
+        recover::grant(&link, cfg, &record, None, on);
     }
     let Some(slurm) = &record.slurm else {
         let done = follow(&link, &mut record, None, PATIENCE, on).await;
@@ -1308,7 +1335,7 @@ pub async fn attach(
     let sure = again(&link, &mut record, on).await?;
     if record.live() {
         // Also one that had ended and that Slurm runs again.
-        recover::grant(&link, cfg, &record, on);
+        recover::grant(&link, cfg, &record, None, on);
     }
     on(Event::About(&record));
     let shown = outlast(&link, &mut record, every.into(), on).await?;

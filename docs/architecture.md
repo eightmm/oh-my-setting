@@ -1470,8 +1470,10 @@ keep to one pause. The manifest beside the results counts in `tries` how often t
 nobody asked for; its file time is when the last one was made. Its `provenance` repeats what the run's record says of
 checkout, job, commit, dataset, command, intent, times and exit code, as the record may be pruned; nothing decides by it. With no Pi open `oms schedule tick` looks
 (`remote/recover.rs`, [Schedules](#schedules)), by the same `tend` as an open Pi: one look for all runs of a machine, then
-their results one after the other. In a tick it finds at most the number of an unclear submission, and releases, cancels
-and submits nothing. Where the state directory cannot be written, as on a full disk, a tick asks nobody, as it would ask again 30 seconds later. A look without an answer, or with one that has no news of a run, does not move `seen_at`; only the try of a start does. A fetched file is synced to disk before its rename, and
+their results one after the other. In a tick it also finds the number of an unclear submission, and after the look it lets
+go of at most one job a machine that a process left on hold; it cancels and submits nothing. That check has 20 s, and its
+failure is no failed look, so it holds back no news of other runs. Before Slurm is asked for a release the run's directory
+there gets a file `released`; where it exists, only a request of the user releases again. Where the state directory cannot be written, as on a full disk, a tick asks nobody, as it would ask again 30 seconds later. A look without an answer, or with one that has no news of a run, does not move `seen_at`; only the try of a start does. A fetched file is synced to disk before its rename, and
 its directory before the manifest says that it is here.
 
 ### Reservations
@@ -1527,7 +1529,8 @@ weeks the newest successful run of each local model configuration, action and mo
 rejected. `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` what a start
  there keeps meanwhile and the files fetched from there, which nothing prunes, and for each run `ID.follow` (`remote/recover.rs`),
- which names the `host` and `root` it was started for and a digest of the `setup` and result rules, rewritten when the user
+ which names the `host` and `root` it was started for, a digest of the `setup` and result rules and the directory here that
+ it was started from (`cwd`), and in `refused` why a job on hold was not let go with nobody there. It is rewritten when the user
  attaches it under others and dropped with its record or once the run is settled. Without it no tick asks for the run, nor
  while a client that follows a command holds its lock; `machines/` how the last
  connection to each went, `web/` the logins of [`oms web`](web.md) and the log of what they did, `bench/` one file per project with the last 1000 measured numbers

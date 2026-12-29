@@ -388,9 +388,8 @@ On Linux with a systemd user manager, `oms on`, `oms attach` and an open Pi star
 as long as something that you started or attached still runs elsewhere or has results to bring.
 It is the one that [schedules](architecture.md#schedules) use. It asks each machine for all of
 its runs at once, every two minutes, and then fetches their results one after the other.
-It only looks and fetches: it starts, releases, cancels and ends nothing, and asks no model. A
-job that stayed on hold waits for an open Pi or `oms attach ID`. While a client follows a
-command, the timer leaves it to that client. When nothing is left the timer stops by itself.
+It looks and fetches, and lets go of a [job that OMS left on hold](#slurm): it starts, cancels and
+ends nothing, and asks no model. While a client follows a command, the timer leaves it to that client. When nothing is left the timer stops by itself.
 
 ```bash
 oms schedule                              # `remote`: each run, when it is asked for next, or why not; `timer`: its unit
@@ -482,7 +481,24 @@ over a limit is cancelled before it starts, with the reason. That, and a job tha
 `--clusters` sent to another cluster, is all OMS cancels without being asked; a job that
 somebody has released meanwhile is left alone. If nobody can check it, a job stays on hold
 and `attach`, or the next look at that project's jobs, checks again, unless the machine may not be
-used any more. The same command on the same code is not submitted twice while
+used any more.
+
+With no Pi open the [timer](#when-nobody-looks) checks such a job, as after OMS or this computer
+stopped between `sbatch` and the release. It uses the same checks, and the `.oms.toml` of the directory
+where you submitted it. It never cancels: what is over a limit stays on hold. `oms schedule` says why
+one stays. What can pass, such as other jobs that fill the limits or a directory that is not there, is
+tried again with each look, for seven days after the submission. All else waits for `oms attach ID`,
+which checks it again and releases or cancels it: a time limit that is too long, a hold by an operator,
+a job that cannot be confirmed, a refusal by Slurm, and one that you
+submitted from outside a repository, or before OMS kept the directory.
+
+Without you asking, OMS tries to release a job only once. If the answer was lost and the job is on hold
+afterwards, you may have done that, or Slurm did as it came back from a power loss; then only `attach`
+releases it. If OMS knew that it had released the job, `attach` only shows the hold and names the
+`scontrol release` for it. A `scontrol hold` of a job that OMS still holds itself changes nothing in Slurm, and OMS
+cannot see it: use `oms attach ID --stop` for one that is not to run.
+
+The same command on the same code is not submitted twice while
 the first one waits or runs, unless you add `--again`; nor while `sbatch` gave no answer and
 nobody can tell whether Slurm has the job. That takes three looks at a queue without it, the first
 no sooner than five minutes after the submission.
@@ -540,7 +556,7 @@ has forgotten is looked up in the accounting; without accounting it ends as `los
 failed, and while the accounting is out of reach it stays open. One that only the accounting still
 shows as waiting or running, as after the loss of its node, does neither: after three such looks in a row
 it ends as `lost`, and a result that comes later still counts. Until then a new job stays on hold beside
-it, and `attach` looks again and releases that one. Of a failed job `attach` shows the end of its
+it, and `attach` or the timer looks again and releases that one. Of a failed job `attach` shows the end of its
 log and of its error file, when `--error` gave it one. For an array, OMS
 remembers observed task indices across restarts, even when the display retains only
 20 rows. A new or duplicate task cannot stand in for a missing one. Even a failed
