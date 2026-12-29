@@ -42,6 +42,24 @@ export function state(name) {
   return mark(shape, word);
 }
 
+/// A disabled machine is only listed: OMS does not try it, so it is not called offline.
+export const omsState = (name) => (name === "disabled" ? h("span.quiet", null, "Inventory only") : state(name));
+
+// What Tailscale listed of a device. That is not whether OMS can run something there.
+const TAILSCALE = {
+  online: ["online", "disc", "good"], offline: ["offline", "dash"], unknown: ["unknown", "query"],
+  replaced: ["device replaced", "bang"], unavailable: ["unavailable", "query"], local: ["this computer", "disc"],
+};
+/// The stored word on a device and its age; a stale one loses its colour.
+export function tailscale(t) {
+  const [word, shape, tone] = TAILSCALE[t.state] || TAILSCALE.unknown;
+  if (typeof t.at !== "number") return mark("query", t.state === "unavailable" ? "unavailable" : "not checked");
+  return h("div.net", null, mark(shape, word, t.stale ? "still" : tone), t.stale && [" ", h("span.tag.warn", null, "stale")],
+    h("div.quiet", null, "as of ", when(t.at)));
+}
+
+export const networkNote = () => note("quiet", "Tailscale shows a saved status, not an SSH check. Update it on the OMS host with ", h("code", null, "oms machines --discover"), ".");
+
 export const live = (run) => ["queued", "waiting", "starting", "running", "orphaned"].includes(run.status);
 
 /// Whether this login may only look. As long as nobody has said, it is neither yes nor no.
