@@ -20,6 +20,8 @@ use tokio::time::Instant;
 
 /// Looks that have to agree before something uncertain counts.
 pub(super) const SURE: u32 = 3;
+/// Seconds from one of them to the next that counts: each submission is a look too.
+const APART: i64 = super::PACE / 2;
 /// How long a submission waits for another. What a display's look settles takes less.
 const TURN: Duration = Duration::from_secs(30);
 const BRIEF: Duration = Duration::from_secs(20);
@@ -984,11 +986,14 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         // still lists some of an array, nobody has asked the accounting for the rest.
         let sure = !matches!(worst, Phase::Unknown | Phase::Broken);
         let unasked = listed && seen < slurm.task_ids.len() as u64;
-        slurm.unsure = if sure {
-            0
-        } else {
-            slurm.unsure.saturating_add(u32::from(!unasked))
-        };
+        let soon = slurm.unsure > 0
+            && (found.clock.zip(slurm.unsure_at)).is_some_and(|(now, last)| now - last < APART);
+        if sure {
+            slurm.unsure = 0;
+        } else if !unasked && !soon {
+            slurm.unsure = slurm.unsure.saturating_add(1);
+            slurm.unsure_at = found.clock;
+        }
         if sure || slurm.unsure >= SURE {
             let code = rows
                 .iter()

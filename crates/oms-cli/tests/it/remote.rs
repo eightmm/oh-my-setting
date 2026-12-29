@@ -3216,7 +3216,26 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         "{said}"
     );
     assert_eq!((calls("release 104"), calls("scancel 104")), (0, 0));
+    // Looks a moment apart are one.
+    let unsure = || kept()["remote"]["slurm"]["unsure"].take();
+    assert_eq!(unsure(), 1);
+    for n in ["e.sh", "f.sh"] {
+        let more = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", n]);
+        assert!(err(&more).contains("stays on hold: job 103 is"), "{more:?}");
+        rig.cli(&["attach", &self::id(&more), "--stop"]);
+    }
+    assert_eq!(
+        (unsure(), &kept()["remote"]["progress"]["state"]),
+        (json!(1), &json!("running"))
+    );
+    // The clock there goes on by a minute at each look.
+    tool(
+        &rig,
+        "date",
+        "#!/bin/sh\necho x >>~/minutes\necho $(($(/bin/date \"$@\") + 60 * $(wc -l <~/minutes)))\n",
+    );
     let lost = rig.cli(&["attach", id, "--every", "1"]);
+    fs::remove_file(rig.home.join("far/bin/date")).unwrap();
     assert!(!lost.status.success(), "{lost:?}");
     assert_eq!(kept()["remote"]["progress"]["state"], "lost");
     let why = kept()["remote"]["why"].take();

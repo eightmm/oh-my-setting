@@ -213,6 +213,9 @@ pub struct Submitted {
     task_ids: BTreeSet<u32>,
     /// Looks in a row that found nothing certain.
     unsure: u32,
+    /// When the last of them was, by the cluster's clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unsure_at: Option<i64>,
     /// When Slurm was last asked about it, by the cluster's own clock: what a read
     /// showed is of then, and only a start since then is news.
     #[serde(default)]
