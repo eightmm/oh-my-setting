@@ -387,7 +387,10 @@ pub fn patch_page(patch: Patch, offset: usize) -> Result<Value, Refusal> {
 pub fn shown(patch: &str) -> (String, bool) {
     // The colors around a key would keep it from being known as one. Then they go too, but
     // never what opens a text of its own, which can go on over lines.
-    let open = named(patch, |_, next| next.is_some_and(|c| "]PX^_".contains(c)));
+    // Only an escape opens one: a line of a private key may begin with these letters too.
+    let open = named(patch, |c, next| {
+        c == '\u{1b}' && next.is_some_and(|c| "]PX^_".contains(c))
+    });
     let bare = scrub::redact(&open);
     if bare != scrub::plain(&open) {
         return (bare.into_owned(), true);
@@ -657,5 +660,30 @@ fn cookie(reply: &mut Reply, token: &str, door: Door, secs: i64) {
         format!("oms_web={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={secs}{secure}");
     if let Ok(value) = HeaderValue::from_str(&text) {
         reply.headers_mut().insert(header::SET_COOKIE, value);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_private_key_is_hidden_whatever_its_lines_begin_with() {
+        let begin = format!("-----BEGIN RSA {} KEY-----", "PRIVATE");
+        let end = begin.replace("BEGIN", "END");
+        for first in ["MIIabc", "PabcDEF", "XabcDEF", "/abcDEF"] {
+            for (mark, color) in [("", ""), ("+", ""), ("", "\u{1b}[31m")] {
+                let text = format!(
+                    "a\n{color}{mark}{begin}\n{mark}MIIone\n{mark}{first}\n{mark}Plast+/=\n{mark}{end}\nrest"
+                );
+                let (shown, hidden) = super::shown(&text);
+                assert!(hidden, "{text:?}");
+                for part in ["MIIone", first, "Plast"] {
+                    assert!(!shown.contains(part), "{text:?} gives {shown:?}");
+                }
+                assert!(
+                    shown.starts_with("a\n") && shown.ends_with("\nrest"),
+                    "{shown:?}"
+                );
+            }
+        }
     }
 }
