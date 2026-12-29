@@ -294,7 +294,7 @@ mod tests {
             &serde_json::to_vec(&saved).unwrap(),
         )
         .unwrap();
-        let logins = Logins::open(&dir.0, true);
+        let logins = Logins::open(&dir.0, true).unwrap();
         let mut first = logins.knows("first", Door::Tailnet, now).unwrap();
         assert!(!logins.terminal(&first, true));
         first.terminal = true; // Serve identified the owner on this request only.
