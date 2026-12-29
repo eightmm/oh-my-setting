@@ -3,7 +3,7 @@
 // and says what it does. The web may then ask one thing. It is described in
 // docs/web.md; tests/fixtures/pi-chat.json has a sample of each line.
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, createReadStream, mkdirSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -32,9 +32,11 @@ const TOLD = 32;
 const WAITING = 8;
 /** Alt+Up empties the queue and ends no run, but a message is on its way through it too. */
 const GONE_MS = 1000;
-/** After this long in an idle Pi a message that began nothing, or that never passed, is not awaited any more. */
+/** After this long a message that began nothing in an idle Pi, or that never passed, is not awaited any more. */
 const BEGIN_MS = 10_000;
 const PASS_MS = 60_000;
+const TAKEN = "an extension of Pi may have taken or changed it";
+const ELSEWHERE = "Pi went on to another conversation";
 
 type Message = Extract<SessionEntry, { type: "message" }>["message"];
 type Session = Pick<ExtensionContext["sessionManager"], "getEntry" | "getLeafId">;
@@ -79,14 +81,16 @@ interface Sent {
 	/** When Pi was given it, and when it had passed the input handlers up to this one. */
 	at: number;
 	passed?: number;
-	/** Pi is about to store it. */
-	seen?: boolean;
+	/** Pi is about to store it: the number of entries before it. */
+	seen?: number;
 	/** Since when nothing waits in Pi's queue. */
 	gone?: number;
 }
 /** The key that holds a message's id in the conversation, beside what Pi keeps of it. */
 const OMS_ID = "omsId";
 type Tagged = { [OMS_ID]?: string };
+/** Where a message was given first, and how many seconds ago. */
+type First = { boot?: unknown; age?: unknown } | undefined;
 
 /** What outlives /new and /reload, as plain data: Pi builds the extension anew for each. */
 interface Shelf {
@@ -136,6 +140,8 @@ export function args(value: unknown): string {
 	return kept.cut ? `${kept.text.replace(/\S*$/, "")}…` : kept.text;
 }
 
+/** Pi's input line does not keep a tab, nor the space around the words. */
+const flat = (text: string) => text.replace(/\s+/g, " ").trim();
 const words = (content: unknown): string =>
 	typeof content === "string" ? content : blocks(content, "text").map((b) => b.text).join("\n");
 // biome-ignore lint: a block has what its type says; anything else is not looked at.
@@ -218,6 +224,28 @@ export interface ChatHost {
 	busy(): boolean;
 }
 
+/**
+ * Whether the file of a conversation holds the message; undefined if nobody can say. It is read
+ * in pieces, since it can be large and Pi goes on meanwhile, and only while somebody waits.
+ */
+async function written(file: string | undefined, id: string, gone: () => boolean): Promise<boolean | undefined> {
+	if (!file) return false;
+	const key = Buffer.from(`"${OMS_ID}":"${id}"`);
+	let end = Buffer.alloc(0);
+	try {
+		for await (const chunk of createReadStream(file, { highWaterMark: KIB * KIB })) {
+			if (gone()) return undefined;
+			const part = Buffer.concat([end, chunk]);
+			if (part.includes(key)) return true;
+			// The next piece can begin inside the key.
+			end = part.subarray(-key.length);
+		}
+		return false;
+	} catch (e) {
+		return (e as NodeJS.ErrnoException).code === "ENOENT" ? false : undefined;
+	}
+}
+
 export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, host: ChatHost): void {
 	const self = (shelf[CHAT] ??= { boot: randomBytes(4).toString("hex"), rev: 0, turn: 0, sent: [] });
 	let here: ExtensionContext | undefined;
@@ -235,11 +263,15 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	/** The session of this instance, also after it was left, and how it was left. */
 	let session = "";
 	const left = Promise.withResolvers<string>();
+	/** Prompts of others that Pi has not stored yet, and when it stored one that nobody had given it. */
+	let others = 0;
+	let changed = 0;
 	const mine = () => self.sent.filter((m) => m.session === session);
 	const set = (m: Sent, state: Sent["state"], why: string | null = null) => {
 		m.state = state;
 		m.why = why;
 	};
+	const over = async () => host.session() !== session && (await left.promise) !== "reload";
 	/** The entry of a message: written with it, so it is there after a restart too. */
 	const stored = (ctx: ExtensionContext, id: string) =>
 		ctx.sessionManager.getEntries().findLast((e) => e.type === "message" && (e.message as Tagged)[OMS_ID] === id)?.id;
@@ -252,18 +284,23 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		const idle = ctx.isIdle();
 		for (const m of mine()) {
 			if (m.state === "delivered" || m.state === "begun" || m.state === "lost") continue;
-			if (m.seen) {
-				m.entry = stored(ctx, m.id) ?? null;
+			if (m.seen !== undefined) {
+				// Another extension can drop the id; the message is then the next one all the same.
+				const next = ctx.sessionManager.getEntries().slice(m.seen).find((e) => e.type === "message");
+				const same = next?.type === "message" && next.message.role === "user" && !(OMS_ID in next.message);
+				m.entry = stored(ctx, m.id) ?? (same ? next.id : null);
 				if (m.entry) set(m, "delivered");
 				else if (settled) set(m, "lost", "Pi could not store it");
 			} else if (m.state !== "handed") {
 				continue;
 			} else if (m.passed === undefined) {
-				if (idle && now - m.at > PASS_MS) set(m, "unknown", "an extension of Pi may have taken it");
+				if (now - m.at > PASS_MS) set(m, "unknown", TAKEN);
 			} else if (ctx.hasPendingMessages()) {
 				m.gone = undefined;
 			} else if (m.queued) {
-				if (settled || now - (m.gone ??= now) >= GONE_MS) set(m, "returned");
+				if (!settled && now - (m.gone ??= now) < GONE_MS) continue;
+				if (flat(ctx.ui.getEditorText()).includes(flat(m.text))) set(m, "returned");
+				else set(m, "unknown", TAKEN);
 			} else if (settled || (idle && now - m.passed > BEGIN_MS)) {
 				set(m, "unknown", "Pi began nothing with it");
 			}
@@ -272,6 +309,8 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 
 	function doing(ctx: ExtensionContext): { state: "idle" | "working" | "asking" | "busy"; why: string | null } {
 		if (host.busy()) return { state: "busy", why: "a handoff is under way" };
+		// What it got now would wait for a turn that nobody begins.
+		if (ctx.signal?.aborted) return { state: "busy", why: "Pi is stopping its turn" };
 		const idle = ctx.isIdle();
 		// A run that could not start is never settled.
 		if (idle) running = false;
@@ -319,7 +358,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	const isText = (text: unknown): text is string => typeof text === "string" && text !== "" && Buffer.byteLength(text) <= TEXT;
 
 	/** Gives Pi a message of the user, once for each id. No `await` in here: what is looked at first still holds when Pi gets it. */
-	function send(ctx: ExtensionContext, ask: Record<string, unknown>, barred: string | undefined) {
+	function send(ctx: ExtensionContext, ask: Record<string, unknown>, barred: string | undefined, file: boolean | undefined) {
 		const { id, text, when } = ask;
 		if (!isId(id) || !isText(text) || (when !== "now" && when !== "after")) return error("failed", "not a message");
 		const say = (state: Sent["state"] | "refused", why: string | null = null) => ({ v: 1, state, why });
@@ -327,12 +366,14 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		const known = self.sent.find((m) => m.id === id);
 		if (known) return say(known.state, known.why);
 		if (stored(ctx, id)) return say("delivered");
-		// Another process may have this conversation too. It wrote the message after this one had
-		// read the file, unless this one began later. A clock can stand still while the computer sleeps.
-		const first = ask.first as { boot?: unknown; age?: unknown } | undefined;
+		// Another process got it first. It may have written it after this one had read the file.
+		// If it did not, it may still have it, unless this one began later. A clock can stand
+		// still while the computer sleeps.
+		const first = ask.first as First;
 		const runs = Math.max(performance.now(), Date.now() - performance.timeOrigin) / 1000;
-		if (first && first.boot !== self.boot && !(runs < Number(first.age))) {
-			return say("unknown", "another Pi process may have it");
+		if (first && first.boot !== self.boot) {
+			if (file) return say("delivered", "another Pi process has written it");
+			if (file === undefined || !(runs < Number(first.age))) return say("unknown", "another Pi process may have it");
 		}
 		const { state, why } = doing(ctx);
 		const waiting = mine().filter((m) => m.state === "handed");
@@ -376,14 +417,20 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	/** Nothing when the asker has left: what nobody waits for is not carried out. */
 	async function answer(ask: Record<string, unknown> | null, gone: () => boolean): Promise<object | undefined> {
 		if (ask?.v !== 1 || !["talk", "send", "stop", "tell"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
-		// It can start the core, so the rest is looked at after it.
-		const barred = ask.op === "send" && here && ask.session === host.session() ? await host.barred(here) : undefined;
+		// It can start the core and read a large file, so the rest is looked at after it.
+		let barred: string | undefined;
+		let file: boolean | undefined = false;
+		if (ask.op === "send" && here && ask.session === host.session()) {
+			const first = ask.first as First;
+			if (first && first.boot !== self.boot && isId(ask.id)) file = await written(here.sessionManager.getSessionFile(), ask.id, gone);
+			if (!gone() && here) barred = await host.barred(here);
+		}
 		if (gone() || !here) return undefined;
 		if (ask.session !== host.session()) {
 			const was = self.sent.find((m) => m.id === ask.id);
 			return { ...error("elsewhere", "another conversation is open here"), ...(was ? { was: { state: was.state, why: was.why } } : {}) };
 		}
-		if (ask.op === "send") return send(here, ask, barred);
+		if (ask.op === "send") return send(here, ask, barred, file);
 		if (ask.op === "tell") return tell(ask);
 		return ask.op === "stop" ? stop(here, ask.turn) : talk(here, ask);
 	}
@@ -486,7 +533,12 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		// After /reload the same session goes on.
 		if (here && reason !== "reload") {
 			look(ctx);
-			for (const m of mine()) if (m.state === "handed") set(m, "lost", "Pi went on to another conversation");
+			for (const m of mine()) {
+				if (m.state !== "handed") continue;
+				// What did not pass, or passed before an unknown one was stored, may be in the conversation.
+				if (m.passed === undefined || m.passed < changed) set(m, "unknown", TAKEN);
+				else set(m, "lost", ELSEWHERE);
+			}
 		}
 		left.resolve(reason);
 		here = undefined;
@@ -500,9 +552,14 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		const m = event.source === "extension" ? mine().findLast((m) => m.passed === undefined && m.text === event.text) : undefined;
 		if (m) {
 			// Pi 1.10 would begin a run in the session that it has left.
-			if (host.session() !== session && (await left.promise) !== "reload") return { action: "handled" };
+			if (await over()) {
+				set(m, "lost", ELSEWHERE);
+				return { action: "handled" };
+			}
 			m.passed = performance.now();
 			m.queued = event.streamingBehavior !== undefined;
+		} else {
+			others++;
 		}
 		if (!event.streamingBehavior) starting = true;
 		return undefined;
@@ -514,7 +571,13 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		});
 	}
 	// Not `agent_start`, which comes again for each retry.
-	pi.on("before_agent_start", () => {
+	pi.on("before_agent_start", async (event) => {
+		// An extension loaded later held the message until Pi had left the session. Nothing can stop
+		// that run any more, so it is not begun: Pi waits nowhere for a prompt that an extension gave
+		// it. For one that was typed it does, and would read no other.
+		const m = event.messageType === "user" ? mine().find((m) => m.passed !== undefined && m.seen === undefined && m.text === event.prompt) : undefined;
+		if (m && (await over()) && m.state === "lost") await new Promise(() => {});
+		if (!here) return;
 		self.turn++;
 		running = true;
 		starting = false;
@@ -531,15 +594,19 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		live = message;
 		self.rev++;
 	});
-	pi.on("message_end", ({ message }) => {
+	pi.on("message_end", ({ message }, ctx) => {
 		if (message.role === "assistant") live = undefined;
 		self.rev++;
 		if (message.role !== "user") return undefined;
 		const text = words(message.content);
-		const same = mine().filter((m) => m.passed !== undefined && !m.seen && m.state !== "lost" && m.text === text);
+		const same = mine().filter((m) => m.passed !== undefined && m.seen === undefined && m.state !== "lost" && m.text === text);
 		const m = same.find((m) => m.state === "handed") ?? same[0];
-		if (!m) return undefined;
-		m.seen = true;
+		if (!m) {
+			if (others > 0) others--;
+			else changed = performance.now();
+			return undefined;
+		}
+		m.seen = here ? ctx.sessionManager.getEntries().length : 0;
 		// Pi stores what this returns, in one piece.
 		return { message: { ...message, [OMS_ID]: m.id } as typeof message };
 	});

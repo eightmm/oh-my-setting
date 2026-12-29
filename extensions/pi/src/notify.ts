@@ -149,7 +149,11 @@ export function deliveries(pi: ExtensionAPI, core: Core, busy: (id: string) => b
 	function check(ctx: ExtensionContext, resume: boolean) {
 		const stamp = generation;
 		void reconcile(ctx, resume).catch((error: Error) => {
-			if (stamp === generation) ctx.ui.notify(`Could not confirm delivery of OMS results. ${format.flat(error.message).slice(0, 240)}`, "warning");
+			try {
+				if (stamp === generation) ctx.ui.notify(`Could not confirm delivery of OMS results. ${format.flat(error.message).slice(0, 240)}`, "warning");
+			} catch {
+				// A run can end in a session that Pi has left. Thrown from here, that would end Pi.
+			}
 		});
 	}
 	pi.on("agent_settled", (_event, ctx) => check(ctx, false));
