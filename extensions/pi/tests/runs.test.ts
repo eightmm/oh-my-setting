@@ -833,7 +833,8 @@ run("the HUD says when another project waits for the user, and the projects comm
 	mkdirSync(elsewhere);
 	execFileSync("git", ["init", "-q"], { cwd: elsewhere });
 	execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "--allow-empty", "-m", "work"], { cwd: elsewhere });
-	writeFileSync(join(cache, "goal-1"), JSON.stringify({ cwd: elsewhere, state: "paused", until: null, objective: "SECRET" }));
+	writeFileSync(join(cache, "goal-1"), JSON.stringify({ cwd: elsewhere, state: "paused", until: null, objective: "SECRET",
+		id: "g", ci: false, items: [], turns: 0, max_turns: 9, tokens: 0, idle: 0, same: 0, check_secs: 1, checks: [], started_at: 1 }));
 	const { text, up } = tui(r);
 	await r.emit("session_start");
 	await until("the widget", up);
