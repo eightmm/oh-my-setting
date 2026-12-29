@@ -61,7 +61,8 @@ export function icon(name) {
 }
 
 const key = (node) => node.dataset?.key;
-const alike = (a, b) => a.nodeName === b.nodeName && key(a) === key(b);
+/// A formula is another one if its source is.
+const alike = (a, b) => a.nodeName === b.nodeName && key(a) === key(b) && a.dataset?.tex === b.dataset?.tex;
 
 /// Makes `have` look like `want` with as few changes as it can, so that focus, selection,
 /// typed text and opened details survive a refresh. What is in a `data-slot` is left alone.

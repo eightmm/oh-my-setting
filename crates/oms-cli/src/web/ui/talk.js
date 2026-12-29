@@ -3,6 +3,7 @@ import { clean, count, h, known, morph, some, stamp } from "./dom.js";
 import { act, get, use } from "./api.js";
 import { button } from "./act.js";
 import { stream } from "./live.js";
+import { formulas } from "./math.js";
 import { markdown } from "./md.js";
 import { choice, mark, note, phone, project, reads, state, tell, tile, title, to } from "./parts.js";
 import { Box } from "./box.js";
@@ -518,6 +519,7 @@ export function talk(id, draw) {
     drawn(main) {
       const at = main.querySelector('[data-slot="talk"]');
       if (at && slot.parentNode !== at) at.replaceChildren(slot);
+      formulas(slot, draw);
       if (row) box.drawn(main);
       if (place.follow) place.end();
       else held();

@@ -989,6 +989,77 @@ esac
     return [home, f];
   },
 
+  /// Formulas, code, lists and tables in what Pi says.
+  async written(browser) {
+    const { home, f, t, pi } = await talking(browser);
+    const { page } = t;
+    const asked = () => f.told.filter(([, path]) => path.startsWith("/katex/")).map(([, path]) => path);
+    ok("a page without a formula loads nothing for one", !asked().length, asked());
+    const count = (what) => page.locator(what).count();
+    const wide = "E = \\sum_\\text{bonds} k_b (r - r_0)^2 + \\sum_\\text{angles} k_\\theta (\\theta - \\theta_0)^2 + \\sum_{i<j} \\left[\\frac{A_{ij}}{R_{ij}^{12}} - \\frac{B_{ij}}{R_{ij}^6} + \\frac{q_i q_j}{\\epsilon R_{ij}}\\right]".repeat(2);
+    pi.say("assistant", ["## The energy $E_n$", "\uc5ec\uae30\uc11c $\\hat{H}$\ub294 \ud574\ubc00\ud1a0\ub2c8\uc548, \\(\\psi\\)\ub294 *\ud30c\ub3d9\ud568\uc218*. It costs $5 or $10, in $HOME:$PATH.",
+      "$$\n\\begin{aligned}\np_i &= \\frac{e^{z_i}}{\\sum_j e^{z_j}} \\\\\n\\mathcal{L} &= \\begin{cases} 1 & \\text{\uac70\uc9d3} \\\\ 0 & \\pmb{x} \\fcolorbox{red}{blue}{y} \\end{cases}\n\\end{aligned}\n$$", `$$${wide}$$`,
+      "| Method | $\\Delta G$ | Note |\n|:--|--:|:-:|\n| $P(a|b)$ | $-9.4 \\pm 0.6$ | \\(\\ce{2H2 + O2 -> 2H2O}\\) |\n| `a|b` | 2 | ~~old~~ |",
+      "1. First\n\n   ```python\n   def f(x):  # doubles\n       return 2 * x + len('a string that goes on and on so that this line has to be scrolled in its box')\n   ```\n2. Then\n   - [x] done with $x$\n   - [ ] to do\n\n> - in a quote", "```diff\n-old\n+new\n```",
+      "See [the guide](https://docs.example.invalid/a?b=1)."].join("\n\n"));
+    const all = 10;
+    await t.until("the formulas are drawn", async () => (await count(".math > .katex, .math > .katex-display")) === all && (await count(".math")) === all);
+    ok("what draws them comes once", new Set(asked()).size === asked().length && ["/katex/katex.min.css", "/katex/katex.min.js", "/katex/mhchem.min.js"].every((p) => asked().includes(p)) && f.told.every(([status, path]) => status === 200 || !path.startsWith("/katex/")), asked());
+    ok("in their own letters", await page.evaluate(() => document.fonts.check("1em KaTeX_Main") && document.fonts.check("italic 1em KaTeX_Math")));
+    ok("a price and a path stay text", (await t.main()).includes("It costs $5 or $10, in $HOME:$PATH."));
+    ok("each can be read aloud", (await count(".math math annotation")) === all && (await count('.math .katex-html[aria-hidden="true"]')) === all);
+    ok("a link says where it leads", (await t.text('.entries a[href="https://docs.example.invalid/a?b=1"]')) === "the guide docs.example.invalid");
+    await t.until("the end is followed still", async () => (await t.gap()) < 5);
+    await t.look("written");
+    // The colours of code, on what is behind them.
+    for (const colorScheme of ["light", "dark"]) {
+      await page.emulateMedia({ colorScheme });
+      const low = await page.evaluate(() => {
+        const light = (c) => { const [r, g, b] = c.match(/[\d.]+/g).slice(0, 3).map((v) => v / 255).map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+        return [...document.querySelectorAll(".listing pre span, .listing .bar > *")].map((e) => { const [a, b] = [light(getComputedStyle(e).color), light(getComputedStyle(e.closest(".listing")).backgroundColor)].sort((x, y) => y - x); return [(a + 0.05) / (b + 0.05), e.className]; }).filter(([by]) => by < 4.5);
+      });
+      ok(`code can be read, ${colorScheme}`, !low.length && (await count(".listing pre span")) > 4, low.join(" | "));
+    }
+    await page.emulateMedia({ colorScheme: "light" });
+    // Copying gives the source, whatever was chosen of a formula.
+    const copied = await page.evaluate(() => {
+      const [from, to] = [document.querySelector(".report h4, .report h3"), document.querySelector(".report p .math:nth-of-type(2)")];
+      getSelection().setBaseAndExtent(from, 0, to.querySelector(".katex-html .mord").firstChild, 0);
+      const data = new DataTransfer();
+      to.dispatchEvent(new ClipboardEvent("copy", { bubbles: true, cancelable: true, clipboardData: data }));
+      getSelection().removeAllRanges();
+      return data.getData("text/plain");
+    });
+    ok("a copy has the source", copied === "The energy $E_n$\n\n\uc5ec\uae30\uc11c $\\hat{H}$\ub294 \ud574\ubc00\ud1a0\ub2c8\uc548, $\\psi$", JSON.stringify(copied));
+    // While Pi writes, what is drawn stays the same nodes, where the reader scrolled them to.
+    await page.setViewportSize({ width: 360, height: 800 });
+    const live = `One $a_1$ and\n\n$$${wide}$$\n\n`;
+    pi.live = { text: `${live}then $b`, cut: 0 };
+    pi.put({ state: "working", turn: 5 });
+    await t.until("the closed ones are drawn, the open one is text", async () => (await count(".now .katex")) === 2 && /then \$b$/.test((await t.text(".now")).trim()));
+    const box = await page.locator(".now .display").elementHandle();
+    await box.evaluate((e) => { e.first = e.firstChild; e.scrollLeft = 120; });
+    for (let i = 0; i < 4; i++) { pi.live = { text: `${live}then $b_${i}$ and ${"more ".repeat(i)}`, cut: 0 }; pi.touch(); await t.until(`draw ${i}`, async () => (await t.text(".now")).includes("more ".repeat(i).trim()) && (await count(".now .katex")) === 3); }
+    ok("they are not drawn again, and stay where they were scrolled to", await box.evaluate((e) => e.isConnected && e.firstChild === e.first && e.scrollLeft === 120));
+    ok("the page does not scroll sideways", await page.evaluate(() => document.documentElement.scrollWidth === innerWidth));
+    pi.live = null; pi.put({ state: "idle" });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    // What cannot be drawn, or would take a browser too long.
+    const deep = "\\boxed{".repeat(100) + "x" + "}".repeat(100);
+    pi.say("assistant", `Broken $\\frac{$ and $${deep}$ and $\\href{javascript:alert(1)}{y}$ $\\includegraphics{https://example.invalid/x.png}$ end`);
+    await t.says("end", "a page with those is there");
+    await t.until("those are shown as they were written", async () => (await page.locator(".entries > li:last-child .math > code").allInnerTexts()).join() === `$\\frac{$,$${deep}$`);
+    ok("a formula opens nothing", (await count(".math a, .math img")) === 0);
+    // Without the files the source is what there is.
+    const bare = await Tab.open(browser, f.base, home.code());
+    bare.quiet = true;
+    await bare.page.route("**/katex/katex.min.js", (route) => route.abort());
+    await bare.go("#/session/s-open");
+    await bare.says("$\\hat{H}$", "the source is there where nothing can draw it");
+    ok("and only that", (await bare.page.locator(".katex").count()) === 0 && (await bare.page.locator(".math > code").count()) > all);
+    return [home, f];
+  },
+
   /// The server goes and comes back while somebody writes.
   async gone(browser) {
     const { home, f, t, pi } = await talking(browser);

@@ -45,6 +45,16 @@ const WAITS: Waits = Waits {
 const KNOWN: usize = 64;
 const STRANGERS: usize = 48;
 
+macro_rules! font {
+    ($name:literal) => {
+        (
+            concat!("/katex/fonts/KaTeX_", $name, ".woff2"),
+            "font/woff2",
+            include_bytes!(concat!("ui/katex/fonts/KaTeX_", $name, ".woff2")),
+        )
+    };
+}
+
 /// The page, which is in the binary. It holds nothing of the user's.
 const FILES: &[(&str, &str, &[u8])] = &[
     ("/", HTML, include_bytes!("ui/index.html")),
@@ -54,6 +64,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("/app.js", JS, include_bytes!("ui/app.js")),
     ("/bench.js", JS, include_bytes!("ui/bench.js")),
     ("/box.js", JS, include_bytes!("ui/box.js")),
+    ("/code.js", JS, include_bytes!("ui/code.js")),
     ("/files.js", JS, include_bytes!("ui/files.js")),
     ("/shown.js", JS, include_bytes!("ui/shown.js")),
     ("/diff.js", JS, include_bytes!("ui/diff.js")),
@@ -61,6 +72,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("/lines.js", JS, include_bytes!("ui/lines.js")),
     ("/live.js", JS, include_bytes!("ui/live.js")),
     ("/machine.js", JS, include_bytes!("ui/machine.js")),
+    ("/math.js", JS, include_bytes!("ui/math.js")),
     ("/md.js", JS, include_bytes!("ui/md.js")),
     ("/notices.js", JS, include_bytes!("ui/notices.js")),
     ("/parts.js", JS, include_bytes!("ui/parts.js")),
@@ -76,19 +88,61 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ),
     ("/icon-192.png", PNG, include_bytes!("ui/icon-192.png")),
     ("/icon-512.png", PNG, include_bytes!("ui/icon-512.png")),
+    // Draws formulas; not ours, see ui/katex/README.md.
+    (
+        "/katex/LICENSES.txt",
+        TEXT,
+        include_bytes!("ui/katex/LICENSES.txt"),
+    ),
+    (
+        "/katex/katex.min.css",
+        CSS,
+        include_bytes!("ui/katex/katex.min.css"),
+    ),
+    (
+        "/katex/katex.min.js",
+        JS,
+        include_bytes!("ui/katex/katex.min.js"),
+    ),
+    (
+        "/katex/mhchem.min.js",
+        JS,
+        include_bytes!("ui/katex/mhchem.min.js"),
+    ),
+    font!("AMS-Regular"),
+    font!("Caligraphic-Bold"),
+    font!("Caligraphic-Regular"),
+    font!("Fraktur-Bold"),
+    font!("Fraktur-Regular"),
+    font!("Main-Bold"),
+    font!("Main-BoldItalic"),
+    font!("Main-Italic"),
+    font!("Main-Regular"),
+    font!("Math-BoldItalic"),
+    font!("Math-Italic"),
+    font!("SansSerif-Bold"),
+    font!("SansSerif-Italic"),
+    font!("SansSerif-Regular"),
+    font!("Script-Regular"),
+    font!("Size1-Regular"),
+    font!("Size2-Regular"),
+    font!("Size3-Regular"),
+    font!("Size4-Regular"),
+    font!("Typewriter-Regular"),
 ];
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
 const MANIFEST: &str = "application/manifest+json";
 const PNG: &str = "image/png";
+const TEXT: &str = "text/plain; charset=utf-8";
 
 const HEADERS: &[(&str, &str)] = &[
     (
         "content-security-policy",
         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
-         connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; \
-         frame-ancestors 'none'",
+         font-src 'self'; connect-src 'self'; manifest-src 'self'; base-uri 'none'; \
+         form-action 'none'; frame-ancestors 'none'",
     ),
     ("x-content-type-options", "nosniff"),
     ("referrer-policy", "no-referrer"),

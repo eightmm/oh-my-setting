@@ -3,6 +3,7 @@ import { apart, clean, h, morph, span, icon } from "./dom.js";
 import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
+import { formulas } from "./math.js";
 import { change } from "./project.js";
 import { mark, note, title, to, tile } from "./parts.js";
 import * as box from "./box.js";
@@ -196,7 +197,9 @@ function draw(at) {
   begin();
   // The address says what is there: a view may not draw over another one.
   morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" ") }, frame()));
-  view.drawn?.(document.getElementById("main"));
+  const main = document.getElementById("main");
+  view.drawn?.(main);
+  formulas(main, draw);
   if (focus !== document.activeElement && document.activeElement === document.body)
     // What had it may be gone, such as the button of what was done. A view may also have given it to a field.
     (focus?.isConnected ? focus : document.querySelector("#main h1"))?.focus({ preventScroll: true });

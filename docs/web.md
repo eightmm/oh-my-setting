@@ -187,6 +187,15 @@ shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
 Commands, reads and other steps between two things that were said stand on one line, "Ran 3
 commands, read 2 files", which opens to all of them and says if one failed.
 
+What Pi and workers write is drawn as Markdown, as is a `.md` file under [Files](#fetched-files). Formulas
+stand between `$…$` or `\(…\)`, or `$$…$$`, `\[…\]` or a ` ```math ` block for one on lines of its own;
+chemistry is `\ce{…}`. A price or `$HOME` stays text. One that is too wide scrolls in its place, a copy has its source,
+and what cannot be drawn, is longer than 4,000 characters or nests very deep is shown as it was
+written. A link that Pi writes as `[words](address)` names the host that it leads to beside them; a
+worker's stays text. [KaTeX](https://katex.org) draws the formulas. It comes from OMS itself,
+once a page has one; what it is and its licences are in `crates/oms-cli/src/web/ui/katex/`, and the
+server gives the licences at `/katex/LICENSES.txt`.
+
 OMS asks the Pi processes themselves. Of what they say it keeps only the first 300 bytes of the last
 thing said, in memory, for the overview. A conversation that is
 open in no Pi now can therefore not be read here: open it in a terminal first. A Pi that does not
