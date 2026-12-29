@@ -1318,7 +1318,9 @@ pub struct Waiting {
 pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usize, usize) {
     let line = |next: &str, at: i64| format!("{next} · {}", ago(now - at));
     let mut all = Vec::new();
-    for run in store.matching(|_| true).unwrap_or_default() {
+    let web = super::web(store);
+    let of_projects = |run: &RunRecord| !Path::new(&run.cwd).starts_with(&web);
+    for run in store.matching(of_projects).unwrap_or_default() {
         let Some(run) = settled(store, run) else {
             continue;
         };

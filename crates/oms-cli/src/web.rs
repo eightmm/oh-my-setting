@@ -1,6 +1,6 @@
 //! `oms web`: what the core knows, in this user's browser. It only reads, unless it was
-//! started with `--control`: then a login that was given for it can act (see `act`). It owns
-//! no run. All it writes by itself are its own files under `<state>/web`, and which projects it
+//! started with `--control`: then a login that was given for it can act (see `act`). The one
+//! run it owns is the question of `today`, for a press. All it writes by itself are its own files under `<state>/web`, and which projects it
 //! found, as every other command that lists them does.
 use crate::stop_signal;
 use clap::{
@@ -46,6 +46,7 @@ mod shown;
 mod snapshot;
 mod tail;
 mod talk;
+mod today;
 
 use login::{Door, Logins};
 
@@ -190,6 +191,7 @@ pub struct Server {
     tail: Arc<tail::Tail>,
     talk: talk::Talk,
     shown: shown::Shown,
+    today: today::Today,
     /// Places to read files at once, and for open pages.
     reads: Arc<Semaphore>,
     streams: Arc<Semaphore>,
@@ -260,7 +262,8 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
     if web.terminal && !cfg!(target_os = "linux") {
         return Err(Failure::invalid("web terminals need Linux and tmux"));
     }
-    let manager = Manager::open(None)?;
+    // What it asks a model for a press is never paid for, whatever the settings allow.
+    let manager = Manager::unpaid(None)?;
     let dir = place()?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -341,6 +344,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         tail,
         talk: talk::Talk::new(&paths.state),
         shown: shown::Shown::new(&dir),
+        today: today::Today::open(&dir),
         reads: Arc::new(Semaphore::new(READS)),
         streams: Arc::new(Semaphore::new(STREAMS)),
         downloads: Arc::new(Semaphore::new(DOWNLOADS)),
@@ -427,7 +431,8 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         () = stop_signal() => Ok(ExitCode::SUCCESS),
         ended = work => ended.map(|()| ExitCode::FAILURE),
     };
-    server.acts.stop().await;
+    // The first lets nothing begin before the other waits.
+    tokio::join!(server.acts.stop(), server.today.stop());
     let stays = stays(&dir);
     if let Some(front) = front {
         front.end().await;

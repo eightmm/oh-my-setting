@@ -20,6 +20,8 @@ use std::{
 mod archive;
 mod console;
 mod talk;
+#[cfg(target_os = "linux")]
+mod today;
 
 const STATE: &str = ".local/state/oms";
 const WAIT: Duration = Duration::from_secs(30);
@@ -1473,6 +1475,7 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
         "/overview",
         "/inbox",
         "/usage",
+        "/today",
         "/runs/r999/events",
         "/runs/r999/output",
         &format!("/projects/{project}/benchmarks"),

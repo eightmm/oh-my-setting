@@ -14,7 +14,7 @@ you ── oms run / agents / … ───────────────�
 | Part | Owns |
 |---|---|
 | `crates/oms-core` | providers, billing guard, routing, processes, worktrees, run records |
-| `crates/oms-cli` | the `oms` command, including the `serve` endpoint and, with the Cargo feature `web`, the server of [`oms web`](web.md), which acts only for a login that was given for it |
+| `crates/oms-cli` | the `oms` command, including the `serve` endpoint and, with the Cargo feature `web`, the server of [`oms web`](web.md), which acts only for a login that was given for it, and whose only run is the question of [Today](web.md#today) |
 | `extensions/pi` | the `oms_` tools, `background` for `bash`, `/oms`, the HUD, the Agent Hub. No policy |
 
 Pi keeps the conversation, the model loop, its own logins, themes and sessions.
@@ -1535,7 +1535,7 @@ the last answers of GitHub, of clusters and of provider logins, `remote/` what a
  attaches it under others and dropped with its record or once the run is settled. Without it no tick asks for the run, nor
  while a client that follows a command holds its lock. Beside it `ID.tell` names the Pi session that started the run
  (`PI_SESSION_ID`, only with `PI_SESSION_FILE`), until that session was told of the end; `machines/` how the last
- connection to each went, `web/` the logins of [`oms web`](web.md) and the log of what they did, `bench/` one file per project with the last 1000 measured numbers
+ connection to each went, `web/` the logins of [`oms web`](web.md), the log of what they did and the last answer about [today](web.md#today), `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.
 
