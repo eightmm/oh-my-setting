@@ -174,6 +174,8 @@ pub struct Server {
     reads: Arc<Semaphore>,
     streams: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
+    /// One, for the GPUs of this computer: a card that hangs holds up only who asks for it.
+    gpu: Arc<Semaphore>,
 }
 
 impl Server {
@@ -316,6 +318,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         reads: Arc::new(Semaphore::new(READS)),
         streams: Arc::new(Semaphore::new(STREAMS)),
         downloads: Arc::new(Semaphore::new(DOWNLOADS)),
+        gpu: Arc::new(Semaphore::new(1)),
         manager,
     });
     let work = async {

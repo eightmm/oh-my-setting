@@ -21,7 +21,10 @@ use oms_core::{
     machines,
     patches::Patch,
     projects::{self, registry},
-    remote::{self, facts::Facts},
+    remote::{
+        self,
+        facts::{self, Facts, GpuState},
+    },
     rpc, scrub,
     store::{PAGE, plain_id},
     usage,
@@ -45,6 +48,11 @@ pub const PICTURE_WAIT: Duration = Duration::from_secs(60);
 /// How long a request waits for one of the few places to read, and then for its files.
 const PLACE_WAIT: Duration = Duration::from_secs(3);
 const READ_WAIT: Duration = Duration::from_secs(15);
+/// For the GPUs: `nvidia-smi` has 15 s, and a page gives up after 20.
+const GPU_WAIT: Duration = Duration::from_secs(18);
+/// How long a computer whose GPUs cannot be read is not asked again. Of a dead card each
+/// question leaves a program behind that nothing can end.
+const GPU_REST: i64 = 900;
 const RUNS: usize = 50;
 const MOST_RUNS: usize = 200;
 const EVENTS: usize = 200;
@@ -237,6 +245,10 @@ async fn read(
         ["overview"] => {
             query.only(&[])?;
             overview(server, known).await
+        }
+        ["gpu"] => {
+            query.only(&[])?;
+            gpu(server).await
         }
         ["pi"] => {
             query.only(&[])?;
@@ -503,6 +515,41 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
         "projects": rows,
         "live": now.live,
         "snapshot_at": now.at,
+    }))
+}
+
+/// The GPUs of this computer. The core reads them at most once a minute for all that ask, and
+/// goes on to the end when a page leaves: then what it found is kept.
+async fn gpu(server: &Arc<Server>) -> Result<Value, Refusal> {
+    let store = server.manager.store.clone();
+    let place = server.gpu.clone().acquire_owned();
+    let read = async {
+        let place = place.await.map_err(http::no_place)?;
+        let done = tokio::task::spawn_blocking(move || {
+            let _place = place;
+            let rests = |k: &Reading<Facts>| {
+                let bad = k.value.as_ref().is_some_and(|f| f.gpu != GpuState::Works);
+                bad && oms_core::now() - k.observed_at < GPU_REST
+            };
+            match cache::peek(&store, "local-gpu").filter(rests) {
+                Some(kept) => Ok(kept),
+                None => Handle::current().block_on(facts::local(&store, true, false)),
+            }
+        });
+        let failed = StatusCode::INTERNAL_SERVER_ERROR;
+        let kept = done.await;
+        let kept = kept.map_err(|e| Refusal::new(failed, "unknown", e.to_string()))?;
+        kept.map_err(Refusal::from)
+    };
+    let kept = timeout(GPU_WAIT, read).await;
+    let kept = kept.map_err(|_| Refusal::busy("the GPUs did not answer in 18 s"))??;
+    let found = kept.value.unwrap_or_default();
+    let card = |c: &facts::Card| json!({"name": c.name, "usage": c.usage()});
+    Ok(json!({
+        "state": found.gpu,
+        "why": kept.error.map(|e| e.message).or(found.gpu_detail),
+        "looked_at": Some(kept.observed_at).filter(|at| *at > 0),
+        "cards": found.cards.iter().map(card).collect::<Vec<_>>(),
     }))
 }
 

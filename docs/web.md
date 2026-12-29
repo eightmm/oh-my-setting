@@ -110,7 +110,9 @@ neither gets it; one that does not answer is not counted. "Pi does not answer" m
 sent; "it is not known whether" that Pi had the message and did not say what it did with it.
 Sending the same one again is safe, as Pi knows it by its id.
 
-It starts and retries no agent: ask for that in a conversation. An action goes on to its end when
+It starts and retries no agent: ask for that in a conversation. The page of a run that failed,
+here or on another machine, puts the words for it into the box of Pi, and you send them. For one
+that ended there without a known result they ask what became of it first. An action goes on to its end when
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
 15 seconds for one, but not for another machine.
 
@@ -154,8 +156,8 @@ opens the login page to the internet.
 ## Conversations
 
 The overview shows each project that has a session of Pi open on this computer, a run at work or a
-decision for you, with the last thing that was said in it; the others stand below it by name. A
-conversation can be opened and read: what was said, which tools ran and the
+decision for you, with the last thing that was said in it, its model and whether Pi works or asks; the
+others stand below it by name. A conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
 newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
 shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
@@ -181,7 +183,8 @@ is at work and else once, and only while a page follows one. The overview, openi
 and each action ask once.
 
 There is no terminal in the browser, and what Pi asks in a dialog is answered in its terminal; the
-page shows the question.
+page shows the question. A plain choice, yes or no, or line of text can be answered in pi-mobile too, so
+there the page links to it.
 
 ## Talking to Pi in pi-mobile
 
@@ -197,6 +200,13 @@ The page of a project also shows the branch and commit of its directory and how 
 changed, as Git says without changing or fetching anything, not even its index. It is read when you open the
 page and once a minute, not at each change of a run. Of a directory that is gone, or holds another
 repository now, nothing is said.
+
+## GPUs of this computer
+
+The overview shows the NVIDIA GPUs of this computer and how they are used, with the time. While it is
+open and in view `nvidia-smi` is asked once a minute, for all pages together, and at most once in 15
+minutes where it fails or there is no card. No other machine is asked: those are shown as OMS last
+saw them.
 
 ## Goals
 
@@ -262,7 +272,11 @@ decisions, failures too, or also every other end of a run. They come only while 
 open, which can be hidden, and tell of what has changed since. Each is told once and says
 the project and what to do, never a task or a path, as it can be read on a locked screen.
 Nothing is sent to anybody for it. A phone's browser stops a hidden page: there use
-[pi-mobile](extensions.md), which has notices of its own.
+[pi-mobile](extensions.md), whose own notices, once you turn them on there, reach a locked phone,
+encrypted, through its push service. They cover the conversation, not the runs: that a turn of Pi
+of more than 20 seconds ended, or that Pi asks something, and none within 2 minutes after somebody typed
+at a Pi terminal here. None is sent for a run of `oms run`, a job elsewhere that no Pi waits for, a
+patch that waits or a login that is needed: for those look into the inbox.
 
 ## What it shows, and what not
 
@@ -296,7 +310,7 @@ of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
 the logins, the code, where the server runs, and the log of actions. Besides these it writes by
 itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
-something new, with `--tailscale` at its start what Tailscale said (`cache/tailnet.json` and its lock), and nothing of a conversation but the pictures that you add to one; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
+something new, with `--tailscale` at its start what Tailscale said (`cache/tailnet.json` and its lock), for the overview how the GPUs are used (`cache/local-gpu.json` and its lock), and nothing of a conversation but the pictures that you add to one; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
 of its repository and the list of changes. To log out every browser, stop it and delete
 `web/logins.json`.
 

@@ -41,7 +41,7 @@ class Home {
     const bin = join(this.dir, "bin");
     mkdirSync(bin);
     // Nothing else is on its PATH: no real provider, tmux, ssh or Tailscale can be reached.
-    for (const tool of ["git", "sh", "bash", "env", "cat", "grep", "head", "sed", "sleep", "true", "false", "mkdir", "dirname", "chmod", "ls", "tr", "cut", "awk", "cp", "rm", "mv", "seq"]) {
+    for (const tool of ["git", "sh", "bash", "env", "cat", "grep", "head", "sed", "sleep", "true", "false", "mkdir", "dirname", "chmod", "ls", "tr", "cut", "awk", "cp", "rm", "mv", "seq", "sort"]) {
       const at = ["/usr/bin", "/bin"].map((d) => join(d, tool)).find(existsSync);
       if (at) symlinkSync(at, join(bin, tool));
     }
@@ -379,7 +379,14 @@ const WORDS = { succeeded: "succeeded", failed: "failed", running: "running", qu
 const PARTS = {
   /// Every view, and that its words are those of the data.
   async views(browser) {
-    const { home, one, ids } = seeded();
+    const { home, one, two, ids } = seeded();
+    // A card at work, with a program that holds no reservation.
+    writeFileSync(join(home.dir, "bin/nvidia-smi"), `#!/bin/sh
+case $* in
+*query-gpu=uuid,name*) echo 'G1, NVIDIA RTX 6000 Ada Generation, 49140, 40960, 87, 550.1, 8000' ;;
+*query-compute-apps*) echo 'G1, 1, 40960' ;;
+esac
+`, { mode: 0o755 });
     const code = await home.up();
     const pis = [];
     const f = await front(home, pis);
@@ -417,6 +424,15 @@ const PARTS = {
     ok("those that cannot be shown", /PID 4343\) does not answer/.test(await t.main()), await t.main());
     // The server learns of these from tmux, which it does not have here.
     if (!opt.socket) ok("and those without the extension", /old is not reachable from here/.test(await t.main()), await t.main());
+    await t.says(/in use\s+40 GB used[^]*87% busy/, "how the GPU is used");
+    const asks = new Pi({ id: "s-asks", pid: 4244, name: "a question", project_id: all.find((p) => p.root === two).id, directory: two, state: "asking", asks: { kind: "confirm", title: "Run it?" } });
+    pis.push(asks);
+    f.join(asks);
+    await t.go("#/projects");
+    await t.until("the row of a project says that its Pi asks", async () => /qwen4[^]*Pi asks/.test(await t.text(`a.project[data-key="${asks.row.project_id}"]`)));
+    await t.look("projects-asking");
+    await t.go("#/");
+    await t.look("overview-asking");
     // A page on the way.
     await t.page.route("**/api/v1/usage*", async (r) => { await sleep(3000); await r.continue().catch(() => {}); });
     await t.page.evaluate(() => { location.hash = "#/usage"; });
@@ -719,6 +735,9 @@ const PARTS = {
   async ask(browser) {
     const { home, one, ids } = seeded();
     home.copy(ids.failed, "rfail1", { session: "s-open" });
+    const { created_at } = home.record(ids.failed);
+    home.copy(ids.failed, "mlost1", { session: "s-open", action: "remote", status: "interrupted", error: { kind: "interrupted", message: "gone there without an exit code" }, remote: { id: "mlost1", machine: "lab", project: "shop",
+      place: "shop-0", command: "python train.py", started_at: created_at, seen_at: created_at, progress: { state: "lost" }, head: null, changed: 0, commit: null, changed_there: 0, directory: null, computer: null, slurm: null } });
     const code = await home.up();
     const pis = [];
     let made = null;
@@ -765,6 +784,10 @@ const PARTS = {
     await t.go("#/run/rfail1");
     await page.click('button:text-is("Ask Pi to try again")');
     await t.until("a failed run is asked for once more", async () => /Run rfail1 failed \(.+\)\. Look at why and try it again\.$/.test(await box.inputValue()));
+    await t.go("#/run/mlost1");
+    await t.look("remote-lost");
+    await page.click('button:text-is("Ask Pi what became of it")');
+    await t.until("one that was lost elsewhere is asked about", async () => /Run mlost1 on lab ended without a known result\. .*do not start it again before that is known\.$/.test(await box.inputValue()));
     ok("nothing was sent by itself", !pi.got.length);
     await t.go(`#/project/${project}`);
     ok("the project links it, and opens no second one", (await page.locator(".row.session").count()) === 1 && !(await page.locator('button:text-is("Open Pi here\u2026")').count()), await t.main());

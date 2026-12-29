@@ -139,7 +139,7 @@ input[type="search"] { width: 260px; }
 .card .top .age { margin-left: auto; }
 .card .session { flex-direction: column; gap: 5px; flex: 1; }
 .card .last { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; word-break: keep-all; overflow-wrap: anywhere; }
-.card .session .state { margin-top: auto; font-size: 13px; }
+.card .session .meta { margin-top: auto; }
 .card .tally { flex-wrap: wrap; gap: 2px 14px; font-size: 13px; margin-top: auto; }
 .age { color: var(--dim); font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .calm { margin-top: 20px; }
@@ -228,7 +228,7 @@ aside .facts > div { display: grid; grid-template-columns: 92px minmax(0, 1fr); 
 aside .facts dt { line-height: 18px; }
 .unfold { display: none; }
 .tabs { position: sticky; top: var(--bar); z-index: 2; display: flex; background: var(--page); border-bottom: 1px solid var(--line); margin-bottom: 10px; }
-.tabs a { padding: 9px 16px; color: var(--dim); text-decoration: none; }
+.tabs a { padding: 9px 12px; color: var(--dim); text-decoration: none; }
 .tabs a:hover { color: var(--ink); }
 .tabs a[aria-current] { box-shadow: inset 0 -3px var(--accent); color: var(--ink); font-weight: 650; }
 .report { font-size: 15px; line-height: 25px; max-width: 76ch; }
