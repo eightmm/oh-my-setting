@@ -555,8 +555,8 @@ esac
     const id = (root) => known.find((p) => p.root === root).id;
     const { pi } = talks(home, one, id(one));
     pis.push(pi, new Pi({ id: "s-asks", pid: 4244, name: "a question", project_id: id(two), directory: two, state: "asking" }), new Pi({ id: "s-works", pid: 4245, name: "the notes", project_id: id(third), directory: third, state: "working", turn: 2 }));
-    pis.slice(1).forEach(f.join);
     pi.row.state = "working";
+    pis.forEach(f.join);
     const now = Math.floor(Date.now() / 1000);
     const run = (name, project_id, more) => ({ id: name, project_id, action: "delegate", status: "running", provider: "claude", model: "a-model", task: `Do what ${name} is there for, and then ${"more of it ".repeat(6)}`, activity: "Reads src/parser.rs and all of its tests", at: now - 400, ...more });
     const job = (name, phase, more) => ({ id: name, phase, machine: "a-cluster", project_id: id(two), job: "153832", live: true, task: `--job-name=${name} run.sh`, why: null, started_at: now - 9000, seen_at: now - 60, ...more });
@@ -680,7 +680,7 @@ esac
     }
     await t.look("main-words", null, sizes);
     // That Pi is closed before they are sent.
-    pis.splice(2, 1);
+    pis.splice(2, 1)[0].leave?.();
     t.quiet = true; // 404
     await page.reload();
     await t.until("the words outlive its conversation", async () => (await t.main()).includes("not open in any Pi") && (await t.main()).includes("Then go on."));
@@ -688,7 +688,7 @@ esac
     t.quiet = false;
     await page.click('button:text-is("Take your words to the project")');
     await t.until("and wait in its project", async () => (await t.text(".offer")).includes("Then go on."));
-    pis.splice(0, 1);
+    pis.splice(0, 1)[0].leave?.();
     await t.go("#/");
     await t.until("another Pi is gone", async () => (await page.locator('.today .row[href*="/project/"]').count()) === 2);
     await page.click('.today .row:has-text("training")');
@@ -710,7 +710,7 @@ esac
 
     // Nothing at work is one line. Who only reads is offered no question.
     [live, jobs] = [[], []];
-    pis.length = 0;
+    for (const remaining of pis.splice(0)) remaining.leave?.();
     await page.reload();
     await t.says("Nothing runs now.");
     ok("and no picture, but the machines that are down", !(await page.locator(".flow").count()) && (await page.locator(".to.only .place.ill").count()) === 4);
