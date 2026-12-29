@@ -591,7 +591,7 @@ esac
 
   /// Every state of a message, by its words and by what can be done then.
   async states(browser) {
-    const { home, f, t, pi } = await talking(browser);
+    const { home, f, t, pi, pis } = await talking(browser);
     const { page } = t;
     const box = page.locator(".write textarea");
     const send = async (text, how) => { if (how) pi.next.push(how); await box.fill(text); await page.keyboard.press("Control+Enter"); };
@@ -702,7 +702,13 @@ esac
       const both = (await t.api("/sessions")).sessions.filter((s) => s.id === "s-open");
       ok("both processes are told of", both.length === 2 && both.every((s) => s.twice), JSON.stringify(both));
       await t.go("#/");
-      await t.until("both have a row", async () => (await page.locator(".row.session").count()) === 3);
+      // The two in the project are links on its card. Only the unassigned Pi has a row.
+      const expected = [pi, twin, pis[1]].map(({ row: s }) => `#/session/${s.id} ${s.id} ${s.pid}`).sort();
+      await t.until("each process has its own conversation link", async () => {
+        const links = await page.locator("#main a.session").evaluateAll((as) =>
+          as.map((a) => `${a.hash} ${a.dataset.key}`).sort());
+        return links.length === 3 && links.every((link, i) => link === expected[i]);
+      });
       await t.go("#/session/s-open");
       await t.says("Open in two Pi processes; close one to write from here.");
     }
