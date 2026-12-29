@@ -59,7 +59,8 @@ pub async fn checkout(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Resu
             return Ok(json!({"checkout": null}));
         };
         let seen = Handle::current().block_on(workspace::overview(&root));
-        Ok(json!({"checkout": seen.map_err(refused)?}))
+        let seen = seen.map_err(refused)?;
+        Ok(json!({"checkout": seen, "bare": seen.bare}))
     })
     .await
 }

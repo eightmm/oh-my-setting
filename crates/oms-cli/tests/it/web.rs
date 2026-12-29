@@ -3003,6 +3003,11 @@ fn the_checkout_of_a_project_is_read_and_left_alone() {
     rig.put("repo/new.txt", "new\n");
     rig.put("repo/staged.txt", "one\ntwo\n");
     rig.git(&["add", "staged.txt"]);
+    rig.git(&["clone", "-q", "--bare", ".", "../bare"]);
+    rig.git(&["-C", "../bare", "worktree", "add", "-q", "../tree"]);
+    let mut run = record(&rig, "r2", 5, RunStatus::Succeeded);
+    run.cwd = rig.home.join("tree").display().to_string();
+    save(&store(&rig), &run);
     let web = Web::known(&rig);
     let id = project(&web, &rig);
     // Its time is no longer that of the index, so a plain `git status` would write that.
@@ -3025,6 +3030,14 @@ fn the_checkout_of_a_project_is_read_and_left_alone() {
         assert_eq!(seen[name], is, "{name}: {seen}");
     }
     assert!(files(&rig.repo, &[]) == before);
+    // One without files of its own is a repository all the same.
+    let bare = web.read("/runs/r2")["project_id"].take();
+    let bare = web.read(&format!("/projects/{}/checkout", bare.as_str().unwrap()));
+    assert_eq!(
+        (&bare["bare"], &bare["checkout"]["name"]),
+        (&json!(true), &Value::Null)
+    );
+    assert_eq!(web.read(&path)["bare"], false);
     // Another repository at its place is not it.
     fs::rename(&rig.repo, rig.home.join("away")).unwrap();
     assert_eq!(web.read(&path)["checkout"], Value::Null);

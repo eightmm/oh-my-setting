@@ -9,13 +9,14 @@ const at = (id, what) => `/projects/${encodeURIComponent(id)}/${what}`;
 /// Where the files of a project stand in Git, read when the page is opened and each minute.
 export function checkout(p) {
   if (p.presence !== "here" || p.replaced) return null;
-  return part(use(at(p.id, "checkout")), ({ checkout: c }) => {
+  return part(use(at(p.id, "checkout")), ({ checkout: c, bare }) => {
     if (!c) return "unknown";
+    if (bare) return "no files of its own: a bare Git repository";
     if (!c.name) return "no Git repository";
     const all = [[c.changed, "changed"], [c.staged, "of them staged"], [c.conflicts, "of them in conflict"], [c.untracked, "untracked"]].filter(([n]) => n);
     return [c.branch ? h("b", null, c.branch) : "no branch", c.commit ? [" at ", h("code", null, c.commit)] : ", no commit yet",
       c.ahead + c.behind > 0 && `, ${count(c.ahead)} ahead of and ${count(c.behind)} behind its upstream as last fetched`,
-      h("div.quiet", null, all.length ? `${all.map(([n, what]) => `${count(n)} ${what}`).join(", ")}${c.added + c.deleted ? ` (+${count(c.added)} \u2212${count(c.deleted)})` : ""}` : "nothing changed")];
+      h("div.quiet", null, all.length ? `${all.map(([n, what]) => `${count(n)} ${what}`).join(", ")}${c.changed && c.added === null ? " (lines not counted)" : c.added + c.deleted ? ` (+${count(c.added)} \u2212${count(c.deleted)})` : ""}` : "nothing changed")];
   });
 }
 

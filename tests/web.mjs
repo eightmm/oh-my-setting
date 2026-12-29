@@ -227,6 +227,20 @@ test("the checkout of a project that is here is shown", async () => {
   await until("the branch", () => /Checkouttopic at 1a2b3c4d, 2 ahead of and 0 behind its upstream as last fetched3 changed, 1 of them staged \(\+5 \u22121\)/.test(draw().textContent));
 });
 
+test("a checkout says what it is and what is not known of it", async () => {
+  const git = { name: "repo", branch: "topic", commit: "1a2b3c4d", ahead: null, behind: null, changed: 3, staged: 0, untracked: 0, conflicts: 0, added: null, deleted: null };
+  for (const [said, words] of [
+    [{ checkout: git, bare: false }, /Checkouttopic at 1a2b3c4d3 changed \(lines not counted\)/],
+    [{ checkout: { ...git, name: null }, bare: true }, /Checkoutno files of its own: a bare Git repository/],
+    [{ checkout: { ...git, name: null }, bare: false }, /Checkoutno Git repository/],
+  ]) {
+    const { draw } = listed([made(1)]);
+    const plain = answer;
+    answer = (path) => (path.endsWith("/checkout") ? said : plain(path));
+    await until(String(words), () => words.test(draw().textContent));
+  }
+});
+
 test("the changes of a project are listed, and one is read", async () => {
   const row = (n, more) => ({ id: `k-c${n}`, at: n, label: `turn ${n}`, kind: "turn", of: null, files: ["a", "b", "c"], total: 5, left_out: [], kept_until: null, directory: "/linked", gone: false, ...more });
   const all = [7, 6, 5, 4, 3, 2].map((n) => row(n));
