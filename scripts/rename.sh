@@ -46,6 +46,13 @@ if [ "$clean" = 1 ]; then
         printf 'These still use the old name; end them first (close and open each Pi again):\n%s' "$busy" >&2
         exit 1
     fi
+    # Tailscale takes a socket only from root, so this one is not for a script.
+    served=$(tailscale serve status 2>/dev/null | grep -F "unix:$state-v2/" || true)
+    if [ -n "$served" ]; then
+        printf 'Tailscale leads to the old path of the web; run this once, with the port it has now:\n  %s\n' \
+            "sudo tailscale serve --bg --https=443 unix:$state/web/serve.sock" >&2
+        exit 1
+    fi
     # Copies of projects are not records: git keeps their paths, and corrects them itself.
     find "$state" -path "$state/worktrees" -prune -o -name '*.json' -type f -print0 |
         { xargs -0r grep -lZF "$state-v2/" || true; } | xargs -0r sed -i "s#$state-v2/#$state/#g"

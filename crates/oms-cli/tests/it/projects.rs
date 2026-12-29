@@ -125,7 +125,8 @@ fn runs(rig: &Rig, id: &str) -> Vec<String> {
 fn inbox(rig: &Rig) -> (Vec<Waiting>, usize) {
     let store = store(rig);
     let all = registry::discover(&store, &[], oms_core::now()).unwrap();
-    registry::inbox(&store, &all, oms_core::now())
+    let (items, total, _) = registry::inbox(&store, &all, oms_core::now());
+    (items, total)
 }
 
 fn out(o: &Output) -> String {

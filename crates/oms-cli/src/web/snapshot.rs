@@ -71,6 +71,8 @@ pub struct Snapshot {
     pub rows: Vec<Row>,
     pub inbox: Vec<Waiting>,
     pub inbox_total: usize,
+    /// How many of them want a decision, also of those that are cut off.
+    pub decisions: usize,
     /// What the runs that wait or are at work were asked for, by their id.
     pub tasks: BTreeMap<String, String>,
     /// The runs that are at work, the newest first.
@@ -240,7 +242,7 @@ fn read(
         *last = Some(Look { began, at, outside });
     }
     let rows = registry::board(store, &registry, "", sessions, at);
-    let (inbox, inbox_total) = registry::inbox(store, &registry, at);
+    let (inbox, inbox_total, decisions) = registry::inbox(store, &registry, at);
     let waiting = inbox
         .iter()
         .filter_map(|w| store.load(w.run.as_ref()?).ok());
@@ -265,6 +267,7 @@ fn read(
         rows,
         inbox,
         inbox_total,
+        decisions,
         tasks,
         live,
         done: Instant::now(),

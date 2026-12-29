@@ -95,6 +95,13 @@ run("what ends during a turn the user stops goes along with their next prompt", 
 	await r.emit("agent_settled", { aborted: false });
 	await until("the message", () => r.messages.length === 2);
 	assert.deepEqual(r.messages[1]?.options, { deliverAs: "steer", triggerTurn: true });
+	// One that has only just ended when the user stops is held too.
+	await r.emit("agent_start");
+	const last = await start(r, "echo last");
+	await until("its end", () => r.status.at(-1) === undefined);
+	await r.emit("agent_settled", { aborted: true });
+	await until("its notice", () => r.notes.some((note) => note.startsWith(`You stopped the turn: ${last} succeeded.`)));
+	assert.equal(r.messages.length, 2);
 });
 
 run("a billing stop survives reload without a background result buying another turn", async (r) => {

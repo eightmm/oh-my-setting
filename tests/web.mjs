@@ -23,6 +23,7 @@ class Node {
   addEventListener(name, heard) { (this.heard ??= {})[name] = heard; }
   hasAttribute(name) { return this[name] !== undefined; }
   querySelector(what) { return this.childNodes.map((n) => (n.nodeName === what ? n : n.querySelector(what))).find(Boolean) ?? null; }
+  querySelectorAll(what) { return what === ".math" ? this.find("math") : []; }
   focus() {}
   blur() { this.heard?.compositionend?.({}); }
   setSelectionRange() {}
@@ -88,7 +89,7 @@ const ui = new URL("../crates/oms-cli/src/web/ui/", import.meta.url);
 const { markdown } = await import(new URL("md.js", ui));
 const { Output } = await import(new URL("lines.js", ui));
 const { change } = await import(new URL("project.js", ui));
-const { inbox, machines, project } = await import(new URL("views.js", ui));
+const { inbox, jobs, machines, project, usage } = await import(new URL("views.js", ui));
 const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
 const { diff } = await import(new URL("diff.js", ui));
@@ -106,12 +107,137 @@ test("a table and a quote in a report look like one", () => {
   assert.equal(of("pre")[0].textContent, "| no table |");
 });
 
+const { finder, given } = await import(new URL("math.js", ui));
+const of = (name, node) => [...(node.nodeName === name ? [node] : []), ...node.childNodes.flatMap((n) => of(name, n))];
+/// The formulas in a text, as their sources.
+const math = (text) => markdown(text, true).find("math").map((m) => m["data-tex"]);
+
 test("a report with a line that patterns stumble over is drawn at once", () => {
-  for (const line of [`# ${" ".repeat(200_000)}x\u2028end`, `- ${" ".repeat(200_000)}x\rend`]) {
+  const many = (sign, n = 100_000) => sign.repeat(n / sign.length);
+  for (const text of [`# ${" ".repeat(200_000)}x\u2028end`, `- ${" ".repeat(200_000)}x\rend`,
+    ...["$", "$$ ", "$a ", "$a$b", "*", "*a ", "*a* ", "**a", "* a ", "~~a ", "[", "[a", "[a](https://x", "[a](https://x(", "|", "| $a ", "`", "` `` ", "\\", "\\(", "\\[ ", "\\$", "{", "https://", "https://!", "<", "<br", "[[a]", "a**b", "$x$a", "\\begin{align}", "\\begin{align}x\\end{align} "].map((sign) => `${many(sign)} end`),
+    ...["$$\na\n\n", "$$ a\n\n", "\\[\n", "> ", "- ", "- a\n\n\n", "1. a\n", "```\n", "$$", "| a |\n", " - a\n   "].map((line) => `${many(line)}\nend`),
+    `|${many("a|")}\n|-|\n${many("|\n")}end`, `- a${many("\n")}end`, `$${many("{")}$ end`, `$$\n${many("\\frac{")}\n$$ end`,
+    `|a|\n|${many("-")}x\nend`, `|a|\n${many("|")}x\nend`, `[a](https://x${many(" ")}\nend`, `1.${many(" ")}2 end`,
+    ...["python", "bash", "rust", "js", "json", "toml", "yaml", "c", "diff"].flatMap((name) => ["\"", "'", "/*", "a-", "\"a\" ", "$", "#", "1e", "\\", "`", "b"].map((sign) => `\`\`\`${name}\n${many(sign, 19_000)}\n\`\`\`\nend`))]) {
     const began = performance.now();
-    assert.match(markdown(line).textContent, /end/);
-    assert.ok(performance.now() - began < 1000, `${performance.now() - began} ms`);
+    assert.match(markdown(text, true).textContent, /end/);
+    assert.ok(performance.now() - began < 1000, `${performance.now() - began} ms for ${text.slice(0, 40)}`);
   }
+});
+
+test("a formula is told from a price and from a shell", () => {
+  for (const [text, ...found] of [
+    ["$E$\ub294 \uc5d0\ub108\uc9c0, $\\psi$\uc758 \uac12($x$)", "$E$", "$\\psi$", "$x$"],
+    ["a 3$\\times$3 matrix, $n$-th, $|x|$ and $x_1$, $x_2$.", "$\\times$", "$n$", "$|x|$", "$x_1$", "$x_2$"],
+    ["\\(a*b\\) and *it* \\(c*d\\)", "$a*b$", "$c*d$"],
+    ["see $$a_1$$ there", "$$a_1$$"],
+    ["\\[ x \\]", "$$x$$"],
+    ["so:\n$$\n- a\n\n+ b\n$$\nthen", "$$- a\n+ b$$"],
+    ["```math\n\\frac{1}{2}\n```", "$$\\frac{1}{2}$$"],
+    ["- one\n\n  $$\n  x\n  $$", "$$x$$"],
+    ["## The $x$ of **the $y*z*$** > ~~$q$~~\n\n> - $r$", "$x$", "$y*z*$", "$q$", "$r$"],
+    ["$\\$5$ is \\$5 and \\$6", "$\\$5$"],
+    // Next to a letter or a number, as units, chemistry and ends of words are written.
+    ["H$_2$O, CO$_2$, 37$^\\circ$C, Ca$^{2+}$, 10$^{-5}$ M, cm$^{-1}$, m$^2$ and $^{13}$C", "$_2$", "$_2$", "$^\\circ$", "$^{2+}$", "$^{-5}$", "$^{-1}$", "$^2$", "$^{13}$"],
+    ["$k$NN, $n$th, $H_2$O, $10^{-5}$M, $5\\,\\mu$g, $N$D", "$k$", "$n$", "$H_2$", "$10^{-5}$", "$5\\,\\mu$", "$N$"],
+    ["it is $\\alpha +\n\\beta$ long", "$\\alpha +\n\\beta$"],
+    ["\\begin{align}\na &= b \\\\\n- c &= d\n\\end{align}", "$$\\begin{align}\na &= b \\\\\n- c &= d\n\\end{align}$$"],
+    // None of these is one.
+    ["$5 and $10"], ["cost $3.50/$15"], ["US$ 5, US$5 or 5$, A$5"], ["$HOME:$PATH and ${A}${B} or $(a)$(b)"], ["echo $1 $2 $@ '$x' and '$y' $? $$"],
+    ["\\$x\\$"], ["`$x$` and ``$`$``"], ["```\n$x$\n$$\ny\n$$\n```"], ["$5 million, then 10$"], ["cost ($) and price ($)"], ["$5\uc5d0\uc11c 10$\uae4c\uc9c0"],
+    ['"$PATH", "$@"'], ["$x$y or $_GET,$_POST"], ["^foo$|^bar$ or ^[a-z]+$|^[0-9]+$"], ["sed -e 's/^/$/;s/$/x/'"], ["$$HOME and $$x"], ["costs $5 a\nmonth, not 10$"], ["$HOME\nor$PATH_2$"],
+    // Nor is what has no end yet.
+    ["so $x"], ["so \\(x"], ["$$\nx\n"], ["\\[ x"], ["```math\nx"], ["$$"], ["$$$$"], ["\\[ \\]"],
+  ]) assert.deepEqual(math(text), found, text);
+  assert.equal(markdown("\\$5 \\*a\\* a\\_b C:\\dir \\\\(x\\\\)").textContent, "$5 *a* a_b C:\\dir \\\\(x\\\\)");
+  assert.equal(markdown("so $x").textContent, "so $x");
+  // Signs in a formula are no emphasis, and the source is there until it is drawn.
+  const all = markdown("$a_1*b$ and $c*d_2$");
+  assert.deepEqual([of("em", all).length, all.textContent], [0, "$a_1*b$ and $c*d_2$"]);
+  assert.equal(finder("a$x$")(1), null);
+});
+
+test("a formula says all that its author wrote, or stays as it is", () => {
+  // Each short one of these stands for a text that no browser can hold.
+  for (const tex of [`\\def\\a{${"x".repeat(400)}}${"\\a".repeat(400)}`, "\\gdef\\a{x}", "\\newcommand{\\a}{x}", "\\providecommand\\a{x}", "\\global\\let\\a=b", "\\futurelet\\a b",
+    // And these can turn words round.
+    "\\text{a\\char\"202E b}", "\\@char{8238}", "x".repeat(4001)]) assert.equal(given(`$${tex}$`, false), null, tex);
+  assert.equal(given("$95% \\% \\\\%$", false), "95\\% \\% \\\\\\%");
+  assert.equal(given("$$\\label{eq:a} \\left( \\delta \\right)$$", true), " \\left( \\delta \\right)");
+});
+
+test("a | in a formula or in code splits no cell, and columns stand as they say", () => {
+  const all = markdown("| $P(a|b)$ | n | c |\n|:--|--:|:-:|\n| `x|y` | \\(|q|\\) | $5 | 6$ |\n| a \\| b | **$\\|v\\|$** |\n");
+  assert.deepEqual([of("th", all), of("td", all)].map((c) => c.map((n) => n.textContent)), [["$P(a|b)$", "n", "c"], ["x|y", "$|q|$", "$5", "a | b", "$\\|v\\|$", ""]]);
+  assert.deepEqual(of("td", all).slice(0, 3).map((n) => n.className), ["", "right", "middle"]);
+  assert.equal(of("td", markdown("| a | b |\n---|---\n| 1 | 2 |")).length, 2);
+  assert.equal(markdown("| a |\n- b").textContent, "| a |\u2022b");
+  const bare = markdown("Name | Value\n--- | ---\na<br>b | $|x|$\n\nx | y");
+  assert.deepEqual([of("td", bare).map((n) => n.textContent), of("br", bare).length, of("p", bare)[0].textContent], [["ab", "$|x|$"], 1, "x | y"]);
+  assert.equal(markdown(`|a|\n|-|\n${"|b|\n".repeat(30)}`).find("tall").length, 1);
+});
+
+test("lists hold what stands below their items", () => {
+  const all = markdown("1. one\n\n   more\n   ```bash\nls $HOME\n   ```\n2. two\n   - [x] in\n     - deep\n   - [ ] out\n\nafter\n\n> - q\n> - r");
+  const [list, , quote] = all.childNodes;
+  assert.deepEqual(list.childNodes.map((n) => n.find("dot")[0].textContent), ["1.", "2."]);
+  assert.match(list.childNodes[0].textContent, /^1\.onemorebashCopyls \$HOME$/);
+  assert.deepEqual(list.find("tick").map((n) => n["aria-label"]), ["done", "to do"]);
+  assert.equal(of("ul", list).length, 3);
+  assert.deepEqual([quote.nodeName, of("li", quote).length], ["blockquote", 2]);
+  // A date is none.
+  for (const date of ["2026. 12. 29. \ud68c\uc758", "2026. 12. 29."]) assert.deepEqual([of("li", markdown(date)).length, markdown(date).textContent], [0, date]);
+  assert.equal(markdown("1. 2026. 12. 29. \ud68c\uc758").textContent, "1.2026. 12. 29. \ud68c\uc758");
+});
+
+test("words are set off as Markdown says, and stars of a program stay", () => {
+  const signs = (text) => { const all = markdown(text); return ["em", "strong", "del"].map((name) => of(name, all).map((n) => n.textContent)); };
+  assert.deepEqual(signs("*a* **b *c* d** ***e*** ~~f~~ **\uac15\uc870**\ub294"), [["a", "c", "e"], ["b c d", "e", "\uac15\uc870"], ["f"]]);
+  assert.deepEqual(signs("**x *y***"), [["y"], ["x y"], []]);
+  assert.deepEqual(signs("3**\ubc30**, 2**\ubc30**. Python**\uc740** GPU**(\ud544\uc218)**\uc640 CPU**(\uc120\ud0dd)** API**s**")[1], ["\ubc30", "\ubc30", "\uc740", "(\ud544\uc218)", "(\uc120\ud0dd)", "s"]);
+  assert.deepEqual(signs("x**2 + y**2, so **this**")[1], ["this"]);
+  assert.deepEqual(signs("*.py and *.js, f(*args, **kwargs) and *this* of **that**"), [["this"], ["that"], []]);
+  assert.deepEqual(signs("f(*args, **kwargs), int *p, **p and *it* and **that**\ub294, GPU**\uba54\ubaa8\ub9ac**\ub294")[1], ["that", "\uba54\ubaa8\ub9ac"]);
+  assert.deepEqual(signs("**GPU**\uc640**CPU**, **a *b* GPU**\ub97c **c**")[1], ["GPU", "CPU", "a b GPU", "c"]);
+  assert.deepEqual(signs("2 * 3 * 4, a*b*c, 2**3 and 4**5, *p, `**a**`, **open"), [[], [], []]);
+  assert.equal(markdown("**open *a `x").textContent, "**open *a `x");
+});
+
+test("a link shows where it leads, and only in what Pi says", () => {
+  const text = "[the guide](https://docs.example.invalid/a_(b)?c=1), [x](https://good.example@evil.example/), [https://a.example/x](https://a.example/x), [y](javascript:alert(1)) and **https://b.example/z**.";
+  const links = of("a", markdown(text, true));
+  assert.deepEqual(links.map((n) => [n.href, n.textContent]), [["https://docs.example.invalid/a_(b)?c=1", "the guide docs.example.invalid"],
+    ["https://good.example@evil.example/", "x evil.example"], ["https://a.example/x", "https://a.example/x"], ["https://b.example/z", "https://b.example/z"]]);
+  assert.equal(links[0].title, links[0].href);
+  assert.ok(links.every((n) => n.rel === "noopener noreferrer"));
+  const more = markdown('See ![plot](https://a.example/p.png), [RFC](https://b.example/r "HTTP") and [[1]](https://c.example/a).', true);
+  assert.deepEqual([more.textContent, of("a", more).length], ["See plot a.example, RFC b.example and [1] c.example.", 3]);
+  const worker = markdown(text);
+  assert.equal(of("a", worker).length, 0);
+  assert.match(worker.textContent, /^\[the guide\]\(https:\/\/docs.*\[y\]\(javascript:alert\(1\)\) and https:\/\/b\.example\/z\.$/);
+});
+
+test("code has its language, a button and a few colours", async () => {
+  const code = (name, text) => markdown(`\`\`\`${name}\n${text}\n\`\`\``);
+  const colours = (name, text) => ["t-note", "t-text", "t-digit", "t-word"].map((c) => code(name, text).find(c).map((n) => n.textContent));
+  assert.deepEqual(colours("python", "def f(x):  # it's\n    return 'a # b' + str(1e-5) + define"), [["# it's"], ["'a # b'"], ["1e-5"], ["def", "return"]]);
+  assert.deepEqual(colours("sh", "if [ $# ]; then echo a#b \"$X\"; fi # end"), [["# end"], ['"$X"'], ["$#"], ["if", "then", "fi"]]);
+  assert.deepEqual(colours("Rust", "fn f<'a>(c: &'a str) -> u8 { b'x' /* no\n fn */ }"), [["/* no\n fn */"], ["'x'"], [], ["fn"]]);
+  assert.deepEqual(colours("json", '{"a": "b", "c" : [1.5, true]}'), [[], ['"b"'], ["1.5"], ['"a"', '"c"', "true"]]);
+  assert.deepEqual(colours("yaml", "a.b-c: x#y # z\nurl: http://a"), [["# z"], [], [], ["a.b-c", "url"]]);
+  assert.deepEqual(colours("c++", "#include <a.h>\nint x = 0x1F; // c"), [["// c"], [], ["0x1F"], ["#include", "int"]]);
+  assert.deepEqual(["t-text", "t-gone"].map((c) => code("diff", "-a\n+b\n c").find(c).map((n) => n.textContent)), [["+b\n"], ["-a\n"]]);
+  assert.deepEqual(colours("constructor", "if 1 'a'"), [[], [], [], []]);
+  // What is copied is the code as it was, also where it is indented.
+  const all = markdown("- a\n  ```py\n  if x:\n      y\n  ```");
+  assert.equal(all.find("bar")[0].childNodes[0].textContent, "py");
+  let copied;
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async (text) => { copied = text; } } } });
+  const press = of("button", all)[0];
+  press.onclick({ currentTarget: press });
+  await until("it is copied", () => press.textContent === "Copied");
+  assert.equal(copied, "if x:\n    y");
 });
 
 /// The output of a run: `text` is what it has written.
@@ -256,6 +382,33 @@ test("a project says when the inbox does not list all that waits there", async (
   const items = [{ kind: "patch_review", project_id: "p1", run: "r1", next: "review patch", at: 1 }];
   const { draw } = listed([made(1)], { items, total: 5 }, 5);
   await until("the rest", () => draw().textContent.includes("5 decisions in all"));
+  // Where every decision is there, only the failures can be more.
+  const more = listed([made(1)], { items: [...items, { ...items[0], kind: "timed_out", why: "timeout", run: "r2" }], total: 230 }, 1);
+  await until("the failures", () => more.draw().find("group").length === 2);
+  assert.doesNotMatch(more.draw().textContent, /in all here/);
+  assert.match(more.draw().find("group")[1].textContent, /^At least 1 failedreview patchtimed out/, "and its reason is not told twice");
+});
+
+test("the page of a project leads with what is to be decided, and does not repeat its name in the rows", async () => {
+  const goals = [["g1", "make it fast", 7], ["g2", "make it small", 9]].map(([id, objective, touched_at]) => ({ id, objective, touched_at, state: "paused", criteria: [], progress: "done so far ".repeat(60), turns: 1, max_turns: 9, started_at: 1 }));
+  const items = [{ kind: "goal_paused", project_id: "p1", project: "one", run: null, next: "resume or stop the goal", at: 9 }, waiting("command_failed", "r2", 4)];
+  const { draw } = listed([made(1)], { items, total: 2 }, 1, [], goals);
+  const plain = answer;
+  const work = { project_id: "p1", action: "delegate", status: "running", task: "Fix the parser", activity: "Reads", provider: "codex", at: 1 };
+  answer = (path) => (path === "/overview" ? { projects: [], live: [{ ...work, id: "r9" }, { ...work, id: "r8", action: "job", task: "make" }, { ...work, id: "m1", action: "remote" }, { ...work, id: "r7", project_id: "p2" }] } : plain(path));
+  await until("all of it", () => draw().find("at").length === 2 && draw().find("goal").length === 2);
+  const page = draw();
+  assert.match(page.textContent, /Needs you.*Pi sessions.*At work.*1 failed.*Goals.*Runs/);
+  const [goal, failure] = page.find("wait");
+  assert.match(goal.textContent, /^make it smallgoal paused/);
+  assert.equal(goal.href, undefined, "the page is here already");
+  assert.equal(page.find("group")[1].find("wait")[0], failure);
+  assert.equal(page.find("group")[1].open, undefined);
+  assert.deepEqual(page.find("at").map((n) => [n["data-key"], n.find("tile").length, /one/.test(n.textContent)]), [["r9", 0, false], ["r8", 0, false]]);
+  // What came long after the beginning of a note is a press away, and none of it is left out.
+  const long = page.find("goal")[0].querySelector("details");
+  assert.ok(long.childNodes[0].textContent.length < 250);
+  assert.equal(long.textContent.replace("\u2026", ""), goals[0].progress);
 });
 
 test("the checkout of a project that is here is shown", async () => {
@@ -325,8 +478,8 @@ test("a goal tells what is verified from what is only said", async () => {
 test("a job whose cancel Slurm took says so until it has ended", async () => {
   const slurm = { job: "101", state: "RUNNING", stopping: true };
   const page = new Node();
-  for (const [status, said] of [["running", "101, RUNNING, cancel requested"], ["cancelled", "101, RUNNING"]]) {
-    listed([made(1, { status, remote: { slurm } })]);
+  for (const [status, said, changed, commit] of [["running", "101, RUNNING, cancel requested", 1, " and 1 uncommitted file"], ["cancelled", "101, RUNNING", 0, ""]]) {
+    listed([made(1, { status, action: "remote", remote: { slurm, head: "1a2b3c4d5e6f", changed } })]);
     const view = runView("r1", "result", () => {});
     const job = () => {
       page.replaceChildren(...[view.render()].flat(9));
@@ -334,6 +487,7 @@ test("a job whose cancel Slurm took says so until it has ended", async () => {
     };
     await until("the job", () => job());
     assert.equal(job(), said);
+    assert.ok(page.textContent.includes(`Commit1a2b3c4d${commit}Last heard of`), page.textContent);
   }
 });
 
@@ -344,11 +498,12 @@ test("fetched files say how they came, and only what the core gives can be taken
   const plain = answer;
   let collected = "partial";
   const text = "begin<b>x</b>";
+  const notes = "# Notes\n\n$E$ is <b>x</b>, see [x](https://a.example/)";
   let kind = { binary: true };
   answer = (path) => {
     if (path.endsWith("/files")) return { directory: "/s", machine: "lab", collected, later_runs: ["m2"], files: [row(odd, "checksum"), row("out/s", "size", { provisional: true }),
-      row("out/big", "remote_only", { withheld: "it is only on lab" }), row("out/bad", "failed", { withheld: "it did not come: no room" }), row("/x/m1.out", "checksum", { printed: true })] };
-    if (path.includes("/preview?")) return path.endsWith("out%2Fs") ? kind : { text, cut: true };
+      row("out/big", "remote_only", { withheld: "it is only on lab" }), row("out/bad", "failed", { withheld: "it did not come: no room" }), row("/x/m1.out", "checksum", { printed: true }), row("out/notes.md", "checksum")] };
+    if (path.includes("/preview?")) return path.endsWith("out%2Fs") ? kind : { text: path.endsWith(".md") ? notes : text, cut: true };
     return plain(path);
   };
   const page = new Node();
@@ -362,7 +517,7 @@ test("fetched files say how they came, and only what the core gives can be taken
   assert.match(at("out/big").textContent, /only on lab/);
   assert.match(at("out/bad").textContent, /it did not come: no room/);
   const links = (node) => [...(node.href && node.download ? [[node.href, node.download]] : []), ...node.childNodes.flatMap(links)];
-  assert.deepEqual(links(draw()).map(([href]) => href), ["out%2Fa%20b%26c%3D1.csv", "out%2Fs"].map((f) => `/api/v1/runs/r1/file?from=${f}`));
+  assert.deepEqual(links(draw()).map(([href]) => href), ["out%2Fa%20b%26c%3D1.csv", "out%2Fs", "out%2Fnotes.md"].map((f) => `/api/v1/runs/r1/file?from=${f}`));
   assert.equal(links(draw())[0][1], "a b&c=1.csv");
   assert.ok(!button(at("out/big"), "Preview") && at("/x/m1.out").textContent.startsWith("What it printed"));
 
@@ -371,6 +526,11 @@ test("fetched files say how they came, and only what the core gives can be taken
   assert.equal(asked.find((p) => p.includes("preview")), "/runs/r1/preview?from=out%2Fa%20b%26c%3D1.csv");
   // Text of another machine stays text.
   assert.ok(draw().find("lines").some((n) => n.textContent === text));
+  // Notes are drawn as a report is.
+  button(at("out/notes.md"), "Preview").onclick();
+  await until("the notes", () => draw().find("report").length);
+  assert.equal(draw().find("report")[0].textContent, "Notes$E$ is <b>x</b>, see [x](https://a.example/)");
+  assert.equal(draw().find("math").length, 1);
   button(at("/x/m1.out"), "Preview").onclick();
   await until("its end", () => draw().textContent.includes("Only its end:"));
   button(at("out/s"), "Preview").onclick();
@@ -683,11 +843,12 @@ test("all that can be chosen is not all where the page cannot name every file", 
   }
 });
 
-test("the machine list distinguishes stored advertisements from permission to connect", async () => {
+test("the machine list says when each last answered, and folds those that OMS does not connect to", async () => {
   forget();
   sent = [];
   const peers = ["online", "offline", "unknown"].map((state, i) => ({ name: `lab${i}`, state: "disabled",
     tailscale: { state, os: "linux", at: i === 2 ? null : 50, stale: i !== 0 } }));
+  const met = (name, state, t, off = []) => ({ name, state: state === "available" && t ? "unknown" : state, last: { at: 40, state }, tailscale: t && { state: t, at: 50, stale: true }, note: `${name} is good`, off, looked_at: 40 });
   let all = [{ name: "plain", state: "registered" }];
   answer = () => ({ machines: all });
   const view = machines();
@@ -699,13 +860,15 @@ test("the machine list distinguishes stored advertisements from permission to co
     return page;
   };
   await until("the list", () => draw().textContent.includes("plain"));
-  assert.doesNotMatch(draw().textContent, /--discover/);
-  all = [...all, ...peers];
+  all = [...all, met("works", "available", "online"), met("away", "available", "offline", ["n4 is down"]), met("shut", "unreachable"), ...peers];
   button(draw(), "Reload list").onclick();
   await until("new inventory", () => draw().textContent.includes("lab2"));
-  const text = draw().textContent;
-  assert.match(text, /4 registered, 3 on Tailscale, 3 inventory only/);
-  assert.match(text, /lab0 linuxTailscale: online.*Inventory only.*lab1 linuxTailscale: offline stale.*Inventory only.*lab2 linuxTailscale: not checked.*Inventory only/);
+  // An answer from then is not said to be one of now, and Tailscale is named only where it differs.
+  assert.deepEqual(draw().find("machine").slice(0, 4).map((m) => m.textContent.replace(/\d+d ago/g, "AGO")), ["plainnever connectedOMS has not looked at it yet.",
+    "worksanswered AGOworks is good", "awayanswered AGO, offline on Tailscale AGOn4 is down, AGOaway is good", "shutunreachable AGOshut is good"]);
+  const [closed] = draw().find("group");
+  assert.match(closed.textContent, /^3 machines that OMS does not connect tolab0linux.*lab1linux.*lab2linux/);
+  assert.equal(closed.open, undefined);
   assert.deepEqual(sent, []);
 });
 
@@ -725,8 +888,10 @@ test("a machine is looked at only where that is allowed, and says what came of i
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(offered(draw), all, JSON.stringify([more, read_only]));
   }
-  const { draw } = open({});
+  const { draw } = open({ off: ["n4 is down"], tailscale: { state: "offline", at: 9 }, jobs: [{ id: "m1", phase: "succeeded", live: false }, { id: "m2", phase: "running", live: true }] });
   await until("the button", () => button(draw(), "Look now\u2026"));
+  assert.match(draw().textContent, /^labavailable .* ago, offline on Tailscale .* agon4 is down, .* ago/, "what is wrong with it stands at the top");
+  assert.deepEqual(draw().find("job").map((j) => j["data-key"]), ["m2", "m1"], "what still runs comes first");
   button(draw(), "Look now\u2026").onclick();
   assert.deepEqual(sent, []);
   button(dialog, "Look now").onclick();
@@ -744,8 +909,8 @@ const told = (inbox) => {
   return notified;
 };
 
-test("a project in which Pi is open says how to reach it", async () => {
-  const { mobile } = await import(new URL("parts.js", ui));
+test("a project in which Pi is open links to pi-mobile where that answers, and a conversation says how to get there", async () => {
+  const { mobile, phone } = await import(new URL("parts.js", ui));
   const { h } = await import(new URL("dom.js", ui));
   const open = { now: { sessions: [{ name: "s" }] } };
   let pi;
@@ -758,11 +923,12 @@ test("a project in which Pi is open says how to reach it", async () => {
   ]) {
     pi = said;
     forget();
-    const show = () => h("p", null, mobile(open));
+    const show = () => h("p", null, phone());
     begin(); show(); settle();
     await until("it is told", () => words.test(show().textContent));
     const link = show().childNodes.find((n) => n.href);
     assert.deepEqual([link?.href, link?.rel], [href, href && "noopener noreferrer"]);
+    assert.equal(Boolean(mobile(open)), Boolean(href), "a project says nothing where there is no link");
     asked = [];
     for (const closed of [undefined, { now: null }, { now: { sessions: [] } }]) assert.equal(mobile(closed), null);
     assert.deepEqual(asked, []);
@@ -811,12 +977,24 @@ test("the inbox is filtered, and what is only told can be put aside", async () =
   forget();
   await until("both", () => rows().length === 2);
   button(draw(), "Mark 1 as seen").onclick();
-  assert.match(draw().textContent, /review patch.*Seen in this browser.*inspect failure/s);
+  assert.match(draw().textContent, /review patch.*1 seen in this browser.*inspect failure/s);
   assert.equal(button(draw(), "Mark 1 as seen"), undefined, "a decision cannot be put aside");
   items[1] = { ...items[1], at: 6 };
   refreshShown();
-  await until("it failed again", () => !/Seen in this browser/.test(draw().textContent));
+  await until("it failed again", () => !/seen in this browser/.test(draw().textContent));
   stored.delete("oms-seen");
+  // What only failed is folded below a decision, and open where there is none.
+  const news = () => draw().find("group")[0];
+  assert.match(draw().textContent, /Needs you.*review patch.*1 failed.*inspect failure/s);
+  assert.equal(news().open, undefined);
+  items.splice(0, 1, { ...items[1], kind: "connection_lost", run: "r9" });
+  refreshShown();
+  await until("nothing to decide", () => /Nothing to decide\./.test(draw().textContent));
+  assert.match(news().textContent, /^1 failed, 1 to look at/);
+  assert.equal(news().open, "");
+  // Folded by hand it stays so.
+  news().childNodes[0].onclick({ currentTarget: { parentNode: { open: true } } });
+  assert.equal(news().open, undefined);
 });
 
 test("notices are off until they are asked for, and a phone is sent elsewhere", async () => {
@@ -830,8 +1008,9 @@ test("notices are off until they are asked for, and a phone is sent elsewhere", 
   await noticing("decisions");
   assert.deepEqual([notices.on(), notified], [true, ["Notices are on."]]);
   fingers = true;
-  assert.match(notices.setting(() => {}).textContent, /come from pi-mobile/);
+  assert.match(notices.none(), /come from pi-mobile/);
   fingers = false;
+  assert.equal(notices.none(), false);
   await noticing("off");
 });
 
@@ -842,12 +1021,14 @@ test("what waits is told once, and what was there before is not", async () => {
   await noticing("decisions");
   const old = waiting("patch_review", "r1", 5);
   const goal = waiting("goal_paused", null, 6);
+  const unchecked = waiting("verification_failed", "r4", 8);
   const failure = waiting("agent_failed", "r2", 7);
   assert.deepEqual(told(box([old])), [], "the first answer is only remembered");
   const next = box([old, goal, failure]);
   assert.deepEqual(told(next), ["repo: see goal_paused"]);
   assert.deepEqual(told(next), [], "the same answer again");
   assert.deepEqual(told(box([failure, goal, old])), []);
+  assert.deepEqual(told(box([unchecked, failure, goal, old])), ["repo: see verification_failed"], "its patch waits for a yes or no too");
   assert.deepEqual(told(box([])), []);
   assert.deepEqual(told(box([old])), ["repo: see patch_review"], "it was settled and came back");
   await noticing("failures");
@@ -1298,12 +1479,14 @@ test("the overview shows each project with what was last said, what is at work, 
   const counts = { running: 1, done: 3, failed: 0, commands_failed: 1 };
   const last = { kind: "assistant", text: "**All** tests\npass.", at: 5 };
   const known = [{ id: "p1", name: "shop", waiting: 2, used_at: 9 }, { id: "p4", name: "BioColony", waiting: 0 }];
+  const command = (id, at) => ({ id, project_id: "p1", action: "job", status: "running", task: "$(cat x) | tee", at });
   const work = { id: "r9", project_id: "p4", action: "delegate", status: "running", task: "Fix the parser", activity: "Reads parser.rs", provider: "codex", model: "sol", at: 1 };
   const job = { id: "m1", project_id: "p1", machine: "hub", live: true, phase: "running", job: "77", task: "--partition=gpu --job-name=fold-7 train.sh", line: "m1 on hub: job 77", started_at: 1, seen_at: 2 };
   const quota = [{ login: "codex", window: "weekly", last_used: 90, last_at: 1, resets_at: 9e9 }];
   answer = (path) => (path === "/sessions" ? { ...chat.sessions, sessions: [{ ...chat.sessions.sessions[0], last }, { ...chat.sessions.sessions[0], id: "s2", name: null, project_id: null, state: "asking" }] }
     : path === "/jobs" ? { jobs: [job, { ...job, id: "m2", live: false }] } : path.startsWith("/usage") ? { summary: { quota } } : path === "/machines" ? { machines: [] }
-    : { read_only: false, counts, inbox_total: 0, projects: known, live: [work] });
+    : path === "/inbox" ? { items: [waiting("command_failed", "r8", 4), waiting("patch_review", "r7", 3), waiting("connection_lost", "r6", 2)], total: 3, decisions: 1 }
+    : { read_only: false, counts, inbox_total: 7, projects: known, live: [command("c1", 9), work, command("c2", 5)] });
   forget();
   const view = overview();
   const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
@@ -1315,29 +1498,35 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.match(two.textContent, /\/work\/repo.*asks in its terminal/);
   const page = show();
   assert.match(page.find("card")[0].textContent, /^SHshop.*2 decisions$/);
+  assert.deepEqual(page.find("wait").map((n) => n["data-key"]), ["patch_review r7"], "only what is to be decided needs somebody");
   assert.equal(page.find("names")[0].textContent, "BCBioColony");
-  assert.match(page.textContent, /1 at work, 2 decisions for you3 done and 1 failed/);
-  assert.match(page.find("at")[0].textContent, /^BCFix the parsersolReads parser\.rs/);
+  const ways = (node) => [...(node.href === "#/inbox" ? [node.textContent] : []), ...node.childNodes.flatMap(ways)];
+  assert.deepEqual(ways(page), ["1 failed", "1 more to look at", "All 7", "2 decisions"]);
+  assert.match(page.textContent, /7 decisions for you, 1 at work3 done and 1 failed in 24 hours1 more to look at/);
+  const [agent, commands, ...more] = page.find("at");
+  assert.match(agent.textContent, /^BCFix the parsersolReads parser\.rs/);
+  assert.match(commands.textContent, /^SHshop2 commands/, "the text of a command says little to a person");
+  assert.equal(more.length, 0);
   assert.deepEqual(page.find("job").map((j) => j.find("what")[0].textContent), ["fold-7"], "only what still runs there, by the name it was given");
-  assert.match(page.find("plan")[0].textContent, /^codex weekly10% left/);
+  assert.match(page.find("login")[0].textContent, /^codexread .+ agoweekly10%in /);
   assert.match(show().textContent, /A Pi process \(PID 4343\) does not answer\./);
   assert.match(show().textContent, /other is not reachable from here: type \/reload in it/);
 });
 
-test("the row of a project tells what its Pi does and with which model", async () => {
+test("the row of a project tells what its Pi does, what waits and what failed", async () => {
   const { projects } = await import(new URL("views.js", ui));
   let open = [];
   let waiting = 0;
-  const row = (id, waiting, failed) => ({ id, name: "shop", root: "/work/shop", presence: "here", waiting, now: { counts: { running: 0, waiting: 0, failed, commands_failed: 0 }, summary: "1 failed" } });
+  const row = (id, waiting, failed) => ({ id, name: "shop", root: "/work/shop", presence: "here", waiting, now: { counts: { running: 0, waiting: 0, failed, commands_failed: 0 }, summary: "1 failed", changed_at: 5 } });
   answer = (path) => (path !== "/sessions" ? { projects: [row("p1", waiting, 1), row("p2", 0, 0)] }
     : open ? { sessions: open, silent: [], others: [] } : { status: 503, error: { kind: "busy", message: "too much is read already" } });
   for (const [states, waits, words, counts] of [
-    [null, 0, /1 failed1 failed/, [0, 0]],
-    [[], 0, /1 failed1 failed/, [0, 0]],
-    [["idle"], 0, /qwen41 failed1 failed/, [0, 0]],
-    [["idle", "working"], 0, /qwen41 failedPi works/, [0, 1]],
-    [["working", "asking"], 0, /qwen41 failedPi asks/, [1, 1]],
-    [["asking"], 2, /qwen41 failed2 decisions/, [1, 0]],
+    [null, 0, /shopPi unknown1 failed in 24h/, [0, 0]],
+    [[], 0, /shop1 failed in 24h/, [0, 0]],
+    [["idle"], 0, /shopPi is idle1 failed in 24h/, [0, 0]],
+    [["idle", "working"], 0, /shopPi works1 failed in 24h/, [0, 1]],
+    [["working", "asking"], 0, /shopPi asks1 failed in 24h/, [1, 1]],
+    [["asking"], 2, /shopPi asks1 failed in 24h.*2 decisionsused/, [1, 0]],
   ]) {
     open = states?.map((state, i) => session({ id: `s${i}`, project_id: "p1", state }));
     waiting = waits;
@@ -1347,14 +1536,14 @@ test("the row of a project tells what its Pi does and with which model", async (
     await until(`${states}`, () => words.test(show().find("project")[0]?.textContent));
     assert.deepEqual(["Needs you", "At work"].map((w) => Number(show().find("choice")[0].childNodes.find((b) => b.textContent.startsWith(w)).textContent.slice(w.length))), counts, `${states}`);
     // What the Pi of the other one does is not known without an answer.
-    await until("the other project", () => show().find("project")[1].textContent.endsWith(open ? "quietunknown" : "unknownunknown"));
+    await until("the other project", () => show().find("project")[1].textContent.includes(open ? "shopquiet" : "shopPi unknown"));
   }
 });
 
 test("the GPUs of this computer are shown as they are used, and nothing where there is none", async () => {
   const { overview } = await import(new URL("views.js", ui));
   let gpu;
-  answer = (path) => (path === "/gpu" ? gpu : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines: [] } : path.startsWith("/usage") ? { summary: { quota: [] } }
+  answer = (path) => (path === "/gpu" ? gpu : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines: [] } : path === "/inbox" ? box([]) : path.startsWith("/usage") ? { summary: { quota: [] } }
     : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
   const cards = [{ name: "RTX 6000", usage: "in use, 40 GB used" }, { name: "RTX 6000", usage: "free" }];
   for (const [said, words] of [
@@ -1381,17 +1570,23 @@ test("the GPUs of this computer are shown as they are used, and nothing where th
 
 test("the overview shows each machine that OMS may use, and what of a cluster is out of service", async () => {
   const { overview } = await import(new URL("views.js", ui));
-  const one = (name, state, off) => ({ name, state, off, looked_at: 5, last: null, tailscale: { state: "online" } });
-  const machines = [one("lab", "unknown", ["partition old is closed", "n4 is down (gpu, 2 GPUs)"]), one("small", "available", []), one("closed", "disabled", [])];
+  const one = (name, state, off, gpus) => ({ name, state, off, gpus, looked_at: 5, last: null, tailscale: { state: "online" } });
+  const machines = [one("lab", "unknown", ["partition old is closed", "n4 is down (gpu, 2 GPUs)", "n5 is down"], [{ kind: "nvidia_geforce_rtx_4070", free: 3 }, { kind: "a100", free: 0 }]), one("small", "available", []), one("closed", "disabled", ["n1 is down"])];
   answer = (path) => (path === "/gpu" ? { state: "none" } : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines }
-    : path.startsWith("/usage") ? { summary: { quota: [] } } : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
+    : path === "/inbox" ? box([]) : path.startsWith("/usage") ? { summary: { quota: [] } } : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
   forget();
   const view = overview();
   const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
   await until("the machines", () => show().find("machine").length === 2);
   const page = show();
-  assert.match(page.find("off")[0].textContent, /^partition old is closed; n4 is down \(gpu, 2 GPUs\), .+ ago$/);
-  assert.equal(page.find("off").length, 1);
+  // At the top the first two, and in its row further down all of it.
+  const [top, row, ...more] = page.find("off");
+  assert.equal(top.href, "#/machine/lab");
+  assert.match(top.textContent, /^lab: partition old is closed; n4 is down \(gpu, 2 GPUs\) and 1 more, .+ ago$/);
+  assert.match(row.textContent, /^partition old is closed; n4 is down \(gpu, 2 GPUs\); n5 is down$/);
+  assert.deepEqual(more, []);
+  assert.ok(page.textContent.indexOf("lab: partition") < page.textContent.indexOf("Left in your plans"));
+  assert.match(page.find("machine")[0].textContent, /^labGPUs free: 3 × rtx 4070partition/);
   assert.match(page.textContent, /lab.*small.*1 machine not in use\./);
 });
 
@@ -1409,26 +1604,55 @@ test("the overview leads with every saved plan and a week of worker usage, even 
     answer = (path) => {
       asked.push(path);
       if (path.startsWith("/usage")) return { plans: readings, unreported: ["other"], summary: { groups, quota: [{ ...q, login: "old" }] } };
-      return { projects: [], counts: { done: 0 }, machines: [], jobs: [], sessions: [], others: [], silent: [] };
+      return { projects: [], counts: { done: 0 }, machines: [], jobs: [], items: [], sessions: [], others: [], silent: [] };
     };
     const view = overview();
     const draw = () => { begin(); const node = new Node(); node.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return node; };
     await until("quota", () => draw().textContent.includes("Remaining quota unknown: other"));
     const page = draw();
-    assert.equal(page.find("plan").length, readings.length);
-    assert.ok(page.textContent.indexOf("Plan limits") < page.textContent.indexOf("Projects"));
-    assert.match(page.textContent, /at least 1,250.*at least 50.*at least 250/);
+    assert.equal(page.find("window").length, readings.length);
+    assert.ok(page.textContent.indexOf("Left in your plans") < page.textContent.indexOf("Projects"));
+    assert.match(page.textContent, /2 worker runs: tokens in at least 1,250, of them from the cache at least 250, out at least 50/);
     assert.deepEqual(asked.filter((p) => p.startsWith("/usage")), ["/usage?days=7&by=provider&plans=1"]);
     if (readings.length) {
-      const [small, reset, stale, none] = page.find("plan");
-      assert.match(small.textContent, /<1% left/);
+      assert.deepEqual(page.find("login").map((n) => n.find("window").length), [2, 1, 1]);
+      const [small, reset, stale, none] = page.find("window");
+      assert.match(small.textContent, /^weekly<1%in /);
       for (const unknown of [reset, stale]) {
         assert.match(unknown.textContent, /unknown/);
         assert.ok(!unknown.querySelector("progress"));
       }
-      assert.match(none.textContent, /0% left.*old reading/);
+      assert.match(none.textContent, /^weekly0%in /);
     } else assert.match(page.textContent, /No plan readings.*oms status/);
   }
+});
+
+test("jobs at work come first, and why one waits or failed can be read without a mouse", async () => {
+  const job = (id, more) => ({ id, project_id: null, machine: "hub", job: "77", task: "train.sh", why: null, started_at: 1, seen_at: 2, ...more });
+  answer = (path) => (path === "/jobs" ? { jobs: [job("m1", { phase: "failed", live: false, why: "never started: job 77 was cancelled before it started" }), job("m2", { phase: "queued", live: true, why: "waits: Resources" })] } : { projects: [] });
+  forget();
+  const view = jobs();
+  const draw = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+  await until("the jobs", () => draw().find("job").length === 2);
+  assert.match(draw().textContent, /Not ended.*Waits: Resources.*Ended.*Never started: job 77 was cancelled/);
+  const [waits, failed] = draw().find("job").map((j) => j.find("meta")[0].textContent);
+  assert.match(waits, /^hubjob 77sent .*seen .*Waits: Resources$/);
+  assert.match(failed, /^hubsent .*Never started/, "the number stands there once");
+  assert.equal(draw().find("tile")[0].textContent, "", "a drawing, where no project is known");
+});
+
+test("tokens that runs did not report are not shown as none", async () => {
+  const group = (key, more) => ({ key, runs: 2, succeeded: 2, failed: 0, cancelled: 0, failures: {}, median_secs: 3, input_tokens: 5, output_tokens: 6, cached_tokens: null, unmeasured: 0, verified: { yes: 0, of: 0 }, adopted: { yes: 0, of: 0 }, ...more });
+  answer = () => ({ summary: { since: 1, quota: [], groups: [group("all"), group("some", { unmeasured: 1 }), group("none", { unmeasured: 2, input_tokens: 0, output_tokens: 0 })] } });
+  forget();
+  const view = usage(() => {});
+  const draw = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+  await until("the table", () => draw().find("lean").length === 1);
+  const tokens = () => draw().find("lean")[0].childNodes[1].childNodes.map((r) => r.childNodes.filter((c) => /put tokens/.test(c["data-head"])).map((c) => c.textContent).join());
+  assert.deepEqual(tokens(), ["5,6", "at least 5,at least 6", "unknown,unknown"]);
+  button(draw(), "All numbers").onclick();
+  assert.equal(draw().find("lean").length, 0);
+  assert.equal(button(draw(), "Fewer numbers")["aria-pressed"], undefined, "its words tell the state");
 });
 
 /// The page of a run or of a project beside the sessions `open`, for a login that may act unless `read_only`.

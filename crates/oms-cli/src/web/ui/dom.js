@@ -62,7 +62,8 @@ export function icon(name) {
 }
 
 const key = (node) => node.dataset?.key;
-const alike = (a, b) => a.nodeName === b.nodeName && key(a) === key(b);
+/// A formula is another one if its source is.
+const alike = (a, b) => a.nodeName === b.nodeName && key(a) === key(b) && a.dataset?.tex === b.dataset?.tex;
 
 /// Makes `have` look like `want` with as few changes as it can, so that focus, selection,
 /// typed text and opened details survive a refresh. What is in a `data-slot` is left alone.
@@ -110,7 +111,8 @@ export function short(n) {
   if (typeof n !== "number") return "unknown";
   if (n < 10_000) return count(n);
   if (n < 999_500) return `${Math.round(n / 1000)}k`;
-  return `${(n / 1e6).toFixed(n < 99_500_000 ? 1 : 0)}M`;
+  if (n < 999_500_000) return `${(n / 1e6).toFixed(n < 99_500_000 ? 1 : 0)}M`;
+  return `${(n / 1e9).toFixed(1)}B`;
 }
 
 export function span(secs) {

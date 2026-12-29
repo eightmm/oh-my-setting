@@ -1,5 +1,5 @@
 // Pieces that several views share.
-import { age, clean, h, known, now, short, some, span, stamp, when } from "./dom.js";
+import { age, clean, count, h, icon, known, now, short, some, span, stamp, when } from "./dom.js";
 import { refresh, use } from "./api.js";
 
 /// Addresses in the page. Only these build one, so an id can never be more than an id.
@@ -58,8 +58,6 @@ export function tailscale(t) {
     " ", h("span.quiet", null, "as of ", when(t.at)));
 }
 
-export const networkNote = () => note("quiet", "Tailscale shows a saved status, not an SSH check. Update it on the OMS host with ", h("code", null, "oms machines --discover"), ".");
-
 export const live = (run) => ["queued", "waiting", "starting", "running", "orphaned"].includes(run.status);
 
 /// Whether this login may only look. As long as nobody has said, it is neither yes nor no.
@@ -106,6 +104,13 @@ export const section = (text, more, ...body) =>
   h("section", null, h("div.title", null, h("h2", null, text), more), body);
 export const empty = (...text) => h("p.note.quiet", null, text);
 
+const unfolded = new Map();
+/// A group below its heading, `open` until somebody folds or unfolds it. That holds until the page
+/// is loaded anew, so who comes back from a row of it finds that row.
+export const fold = (key, open, head, ...body) =>
+  h("details.group", { "data-key": key, open: unfolded.get(key) ?? open },
+    h("summary", { onclick: (e) => unfolded.set(key, !e.currentTarget.parentNode.open) }, h("h2", null, head)), body);
+
 /// Pairs of a name and a value; a null value leaves the pair out.
 export const facts = (rows, cls) =>
   h("dl.facts", { class: cls }, rows.filter(([, v]) => v !== null && v !== undefined && v !== false).map(([name, value]) =>
@@ -116,9 +121,10 @@ export const choice = (label, options, chosen, pick) =>
   h("div.choice", { role: "group", "aria-label": label }, options.map(([value, text]) =>
     h("button", { type: "button", "aria-pressed": String(value === chosen), onclick: () => pick(value) }, text)));
 
-/// A table that becomes a list of named values on a narrow screen.
-export const table = (label, heads, rows) =>
-  h("table.sheet", { "aria-label": label },
+/// A table that becomes a list of named values on a narrow screen. Where `all` is false a phone
+/// leaves out the columns of the class `more`.
+export const table = (label, heads, rows, all) =>
+  h("table.sheet", { class: all === false ? "lean" : "", "aria-label": label },
     h("thead", null, h("tr", null, heads.map(([head, cls]) => h("th", { class: cls, scope: "col" }, head)))),
     h("tbody", null, rows.map(({ key, cells }) => h("tr", { "data-key": key }, cells.map((cell, i) =>
       h(i ? "td" : "th", { class: heads[i][1], scope: i ? null : "row", "data-head": heads[i][0] }, h("div", null, cell)))))));
@@ -135,7 +141,8 @@ const HUES = 10;
 export function tile(id, name) {
   const all = (use("/overview").data?.projects ?? []).toSorted((a, b) => (a.first_at ?? 0) - (b.first_at ?? 0) || (a.id < b.id ? -1 : 1));
   const at = all.findIndex((p) => p.id === id);
-  return h("span.tile", { class: at < 0 ? "" : `h${at % HUES}`, "aria-hidden": "true" }, letters(name ?? all[at]?.name));
+  if (at < 0 && !name) return h("span.tile.plain", { "aria-hidden": "true" }, icon("projects"));
+  return h("span.tile", { class: at < 0 ? "" : `h${at % HUES}`, "aria-hidden": "true" }, letters(name ?? all[at].name));
 }
 
 /// One thing in a list: a mark, what it is, less important facts below, and how it stands at the right.
@@ -147,13 +154,27 @@ export function line(what, attrs, { lead, text, meta, side }) {
 /// The name that a job was given, or else what it runs without the options before it.
 const jobName = (j) => /(?:^|\s)(?:--job-name[= ]|-J ?)([^\s-]\S*)/.exec(j.task ?? "")?.[1]
   || (first(j.task) || "").replace(/^(?:-\S+\s+)+/, "").replace(/^[-\u2026]\S*$/, "") || (j.job ? `Job ${j.job}` : j.id);
-/// What OMS started on other machines, as it last heard.
-export const jobRow = (j) => line("a.row.job", { href: to.run(j.id), "data-key": j.id, title: j.line }, {
+const sentence = (text) => clean(text).replace(/^./u, (c) => c.toUpperCase());
+/// What OMS started on other machines, as it last heard, with the reason where one waits or failed.
+export const jobRow = (j) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
   lead: tile(j.project_id), text: h("b", null, jobName(j)),
-  meta: [h("span.name", null, j.machine), j.job && `job ${j.job}`, h("span", null, "started ", when(j.started_at)), h("span.seen", null, "seen ", when(j.seen_at))],
+  meta: [h("span.name", null, j.machine), j.job && !j.why?.includes(`job ${j.job}`) && `job ${j.job}`, h("span", null, "sent ", when(j.started_at)),
+    j.live && h("span.seen", null, "seen ", when(j.seen_at)), j.why && h("span.why", null, sentence(j.why))],
   side: state(j.phase),
 });
-export const jobTable = (jobs) => h("div.rows", null, jobs.map(jobRow));
+export const jobTable = (jobs) => h("div.rows", null, jobs.toSorted((a, b) => Boolean(b.live) - Boolean(a.live)).map(jobRow));
+
+/// How a machine stood when OMS last heard of it. An answer from then says nothing of now, and
+/// Tailscale is named only where it came later and speaks against it.
+export function stands({ state: name, last, tailscale: t }) {
+  const at = typeof last?.at === "number" && when(last.at);
+  const against = { offline: "offline on Tailscale ", replaced: "another device has its Tailscale name " }[t?.state];
+  return h("span.stands", null, last?.state === "available" ? mark("ring", ["answered ", at]) : [state(name), at && [" ", at]],
+    against && !(t.at <= last?.at) && [", ", against, typeof t.at === "number" && when(t.at)]);
+}
+
+/// The nodes and partitions of a cluster that take no job, as of the last look.
+export const ill = (m, dated = true) => m.off?.length > 0 && h("span.off", null, m.off.join("; "), dated && [", ", when(m.looked_at)]);
 
 /// The beginning of a text without its marks, on one line.
 const gist = (text) => clean(text).replace(/\[([^\]\n]{1,200})\]\([^)\s]{1,500}\)/g, "$1").replace(/[*`#>|]+/g, "").replace(/\s+/g, " ").trim().slice(0, 220);
@@ -173,8 +194,11 @@ export const opens = (p) => p?.presence === "here" && !p.replaced;
 /// A session of OMS in tmux that does not answer to the web.
 export const unreached = (o) => h("p.note.quiet", { "data-key": o.terminal }, h("b", null, o.terminal), " is not reachable from here: type /reload in it, or open it with ", h("code", null, `oms --session ${o.terminal}`), ".");
 
-/// Where to talk to Pi itself, for a project in which it is open.
-export const mobile = (project) => (project?.now?.sessions.length ? phone() : null);
+/// The way to pi-mobile, for a project in which Pi is open and where there is one.
+export function mobile(project) {
+  const pi = project?.now?.sessions.length ? use("/pi").data : null;
+  return pi?.answers && pi.url ? phone() : null;
+}
 export function phone() {
   const said = (...text) => h("p.note.quiet", null, text);
   return part(use("/pi"), (pi) => {
@@ -221,19 +245,27 @@ export function runRow(run) {
 }
 
 /// A run that is at work now, by what it does at this moment.
-export const liveRow = (r, name) => line("a.row.at", { href: to.run(r.id), "data-key": r.id }, {
-  lead: tile(r.project_id, name), text: command(r) ? h("code", null, first(r.task) || r.id) : first(r.task) || "no task text",
+export const liveRow = (r, name, named = true) => line("a.row.at", { class: named ? "" : "alone", href: to.run(r.id), "data-key": r.id }, {
+  lead: named && tile(r.project_id, name), text: command(r) ? h("code", null, first(r.task) || r.id) : first(r.task) || "no task text",
   // The last line that a command printed says little without the others.
-  meta: command(r) ? known(name) : [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || known(r.status))],
+  meta: command(r) ? named && known(name) : [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || known(r.status))],
   side: h("span.age", null, span(now() - r.at)),
 });
 
-/// Whether it waits for a yes or no. That cannot be put aside as seen.
-export const decides = (item) => ["patch_review", "verification_failed", "goal_paused", "question"].includes(item.kind);
+/// What waits for a yes or no, as the server counts it. That cannot be put aside as seen.
+export const DECISIONS = ["patch_review", "verification_failed", "goal_paused", "question"];
+export const decides = (item) => DECISIONS.includes(item.kind);
+export const broke = (item) => STATES[item.kind]?.[1] === "cross";
+/// What only tells that something went wrong, by its number.
+export function troubles(items) {
+  const failed = items.filter(broke).length;
+  return [failed && `${count(failed)} failed`, items.length > failed && `${count(items.length - failed)} to look at`].filter(Boolean).join(", ");
+}
 
 export function waitingRow(item, named = true) {
-  const where = item.run ? to.run(item.run) : item.project_id ? to.project(item.project_id) : null;
-  const why = item.why && item.why !== item.kind && item.why !== "unknown" && ` (${item.why.replaceAll("_", " ")})`;
+  // What is no run waits in its project, whose own page needs no way there.
+  const where = item.run ? to.run(item.run) : named && item.project_id ? to.project(item.project_id) : null;
+  const why = item.why && ![item.kind, "unknown", item.kind === "timed_out" && "timeout"].includes(item.why) && ` (${item.why.replaceAll("_", " ")})`;
   return line(where ? "a.row.wait" : "div.row.wait", { class: named ? "" : "alone", href: where, "data-key": `${item.kind} ${item.run || item.project_id || item.project}` }, {
     lead: named && tile(item.project_id, item.project),
     // What to do says itself beside a task: a patch is there to be reviewed.
@@ -248,16 +280,19 @@ const PRESENCE = { gone: "directory gone", unreachable: "unreachable", unknown: 
 /// The conversations of Pi that are open in a project and, with a state, those that are in it.
 export const openIn = (p, state) => use("/sessions").data?.sessions.filter((s) => s.project_id === p.id && (!state || s.state === state)) ?? [];
 
-function standing(p) {
+const PI = { asking: ["diamond", "Pi asks"], working: ["half", "Pi works"], busy: ["bang", "Pi is busy"], idle: ["ring", "Pi is idle"] };
+/// What goes on in a project: its Pi, what is at work or waits for a place, and what failed.
+function doing(p) {
   const c = p.now?.counts;
-  if (p.waiting) return mark("diamond", some(p.waiting, "decision"));
-  if (openIn(p, "asking").length) return mark("diamond", "Pi asks");
-  if (c?.running) return mark("half", `${c.running} running`);
-  if (c?.waiting) return mark("ring", `${c.waiting} waiting`);
-  if (openIn(p, "working").length) return mark("half", "Pi works");
-  if (c && c.failed + c.commands_failed) return mark("cross", `${c.failed + c.commands_failed} failed`);
-  // Until its Pi was asked, or where that failed, nobody knows.
-  return use("/sessions").data ? mark("dash", "quiet") : state("unknown");
+  const pi = Object.keys(PI).find((s) => openIn(p, s).length);
+  const failed = (c?.failed || 0) + (c?.commands_failed || 0);
+  const all = [
+    // Until its Pi was asked, or where that failed, nobody knows.
+    pi ? mark(...PI[pi]) : !use("/sessions").data && mark("query", "Pi unknown"),
+    c?.running > 0 && mark("half", some(c.running, "run")), c?.waiting > 0 && mark("ring", `${count(c.waiting)} queued`),
+    failed > 0 && mark("cross", `${count(failed)} failed in 24h`),
+  ].filter(Boolean);
+  return all.length ? all : h("span", null, "quiet");
 }
 
 /// Presence is told only where it is not the plain case.
@@ -274,27 +309,34 @@ export const summary = (p) => (p.now?.summary || "nothing within a week").split(
 export function projectRow(p) {
   return line("a.row.project", { href: to.project(p.id), "data-key": p.id }, {
     lead: tile(p.id, p.name), text: [h("b", null, known(p.name)), flags(p)],
-    meta: [h("span.root", { title: p.root }, h("bdi", null, p.root || "known only from remote work")),
-      [...new Map(openIn(p).map((s) => [s.model, model(s)])).values()], summary(p)],
-    side: [standing(p), h("span.age", null, p.used_at ? when(p.used_at) : "unknown")],
+    meta: [doing(p), h("span.root", { title: p.root }, h("bdi", null, p.root || "known only from remote work"))],
+    side: [p.waiting > 0 && mark("diamond", some(p.waiting, "decision")), h("span.age", null, "used ", when(p.used_at))],
   });
 }
 
-/// How much of a plan is left, as its provider last said it.
-export function plan(q) {
+/// What is left of a plan, as its provider last said it: nothing where that is not known.
+function remains(q) {
   const valid = Number.isFinite(q.last_used) && q.last_used >= 0 && !(q.valid_until <= now());
   const left = valid ? Math.max(0, 100 - q.last_used) : null;
   const reset = typeof q.resets_at === "number" ? q.resets_at : null;
   // What was said before the window began anew says nothing of this one.
   const over = reset !== null && reset <= now();
-  const percent = left > 0 && left < 1 ? "<1" : Math.floor(left);
-  return h("div.plan", { "data-key": `${q.login} ${q.window}` },
-    h("span.name", null, h("b", null, q.login), ` ${q.window}`), h("span.num", null, over ? "reset · unknown" : left === null ? "unknown" : `${percent}% left`),
-    !over && left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": `${q.login} ${q.window}, left` }),
-    h("span.meta", null,
-      h("span", null, reset === null ? "no reset known" : `${over ? "reset" : "resets"} ${age(reset)} \u00b7 ${stamp(reset).slice(0, 16)}`),
-      h("span", null, "read ", when(q.last_at)), q.kept && h("span.tag", null, "old reading")));
+  return { over, reset, left: over ? null : left, words: over || left === null ? "unknown" : `${left > 0 && left < 1 ? "<1" : Math.floor(left)}%` };
 }
+const gauge = (q, left) => left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": `${q.login} ${q.window}, left` });
+
+/// A reading as old as this says when it was made.
+const STALE = 1800;
+/// The plans of one login, a line each. The one with the least left comes first.
+function login(name, plans) {
+  const all = plans.map((q) => ({ q, ...remains(q) })).sort((a, b) => (a.left ?? 101) - (b.left ?? 101));
+  const oldest = Math.min(...plans.map((q) => q.last_at));
+  return h("article.login", { "data-key": name }, h("h3", null, name, now() - oldest > STALE && h("span.age", null, "read ", when(oldest))),
+    all.map(({ q, over, reset, left, words }) => h("div.window", { "data-key": q.window, title: reset === null ? "no reset known" : `${over ? "reset" : "resets"} ${stamp(reset).slice(0, 16)}` },
+      h("span.name", null, q.window), gauge(q, left) || h("span"), h("span.num", null, words), h("span.age", null, reset !== null && (over ? "reset" : age(reset))))));
+}
+
+export const logins = (all) => h("div.logins", null, [...new Set(all.map((q) => q.login))].map((name) => login(name, all.filter((q) => q.login === name))));
 
 export function tokens(u) {
   if (!u) return null;

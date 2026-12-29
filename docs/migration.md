@@ -12,12 +12,14 @@ Reload each open Pi. Once each was also closed and opened again, take the links 
 scripts/rename.sh --clean   # names what still uses the old paths, or corrects the records
 ```
 
-Two things you rename yourself:
+Three things you rename yourself:
 
 - `.oms-v2.toml` in a project becomes `.oms.toml`. The old file **no longer counts**, so its
   denials do not hold until you do.
 - `ROOT/.oms-v2` on each machine and cluster: `mv .oms-v2 .oms && ln -s .oms .oms-v2` there. The
   link keeps running jobs right; remove it once they ended.
+- Where Tailscale Serve leads to `…/oms-v2/web/serve.sock`, it goes on through the link.
+  `--clean` prints the one command that names the new path, as it needs `sudo`.
 
 ## From the command before Rust
 
