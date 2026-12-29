@@ -140,7 +140,7 @@ test("a formula is told from a price and from a shell", () => {
     ["$\\$5$ is \\$5 and \\$6", "$\\$5$"],
     // Next to a letter or a number, as units, chemistry and ends of words are written.
     ["H$_2$O, CO$_2$, 37$^\\circ$C, Ca$^{2+}$, 10$^{-5}$ M, cm$^{-1}$, m$^2$ and $^{13}$C", "$_2$", "$_2$", "$^\\circ$", "$^{2+}$", "$^{-5}$", "$^{-1}$", "$^2$", "$^{13}$"],
-    ["$k$NN, $n$th, $H_2$O, $10^{-5}$M, $5\\,\\mu$g", "$k$", "$n$", "$H_2$", "$10^{-5}$", "$5\\,\\mu$"],
+    ["$k$NN, $n$th, $H_2$O, $10^{-5}$M, $5\\,\\mu$g, $N$D", "$k$", "$n$", "$H_2$", "$10^{-5}$", "$5\\,\\mu$", "$N$"],
     ["it is $\\alpha +\n\\beta$ long", "$\\alpha +\n\\beta$"],
     ["\\begin{align}\na &= b \\\\\n- c &= d\n\\end{align}", "$$\\begin{align}\na &= b \\\\\n- c &= d\n\\end{align}$$"],
     // None of these is one.
@@ -188,6 +188,7 @@ test("lists hold what stands below their items", () => {
   assert.deepEqual([quote.nodeName, of("li", quote).length], ["blockquote", 2]);
   // A date is none.
   for (const date of ["2026. 12. 29. \ud68c\uc758", "2026. 12. 29."]) assert.deepEqual([of("li", markdown(date)).length, markdown(date).textContent], [0, date]);
+  assert.equal(markdown("1. 2026. 12. 29. \ud68c\uc758").textContent, "1.2026. 12. 29. \ud68c\uc758");
 });
 
 test("words are set off as Markdown says, and stars of a program stay", () => {
@@ -197,6 +198,8 @@ test("words are set off as Markdown says, and stars of a program stay", () => {
   assert.deepEqual(signs("3**\ubc30**, 2**\ubc30**. Python**\uc740** GPU**(\ud544\uc218)**\uc640 CPU**(\uc120\ud0dd)** API**s**")[1], ["\ubc30", "\ubc30", "\uc740", "(\ud544\uc218)", "(\uc120\ud0dd)", "s"]);
   assert.deepEqual(signs("x**2 + y**2, so **this**")[1], ["this"]);
   assert.deepEqual(signs("*.py and *.js, f(*args, **kwargs) and *this* of **that**"), [["this"], ["that"], []]);
+  assert.deepEqual(signs("f(*args, **kwargs), int *p, **p and *it* and **that**\ub294, GPU**\uba54\ubaa8\ub9ac**\ub294")[1], ["that", "\uba54\ubaa8\ub9ac"]);
+  assert.deepEqual(signs("**GPU**\uc640**CPU**, **a *b* GPU**\ub97c **c**")[1], ["GPU", "CPU", "a b GPU", "c"]);
   assert.deepEqual(signs("2 * 3 * 4, a*b*c, 2**3 and 4**5, *p, `**a**`, **open"), [[], [], []]);
   assert.equal(markdown("**open *a `x").textContent, "**open *a `x");
 });

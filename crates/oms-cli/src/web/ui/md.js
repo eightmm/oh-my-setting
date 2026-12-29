@@ -18,8 +18,8 @@ const at = (pattern, text, i) => { pattern.lastIndex = i; return pattern.exec(te
 const NAME = /[A-Za-z0-9]/;
 /// Marks that wait at once: a list of *.py, *.js opens many and ends none.
 const OPEN = 50;
-/// The end of a word, as in API**s**. 2**3 is none.
-const WITHIN = /\*\*\w+\*\*(?!\w)/y;
+/// A part of a word, as in API**s**. 2**3 is none.
+const WITHIN = /\*\*[^\s*]+\*\*(?!\w)/y;
 /// What touches a formula stays on its line, as far as it is no long word, nor the formula a long one.
 const SHORT = 60;
 const LEFT = /(?<![\w(])[\w(]{1,12}$/;
@@ -99,11 +99,13 @@ function inline(text, links) {
       if (n === 3 && open.at(-1)?.mark[0] === c && !open.some((o) => o.mark === mark)) mark = open.at(-1).mark;
       const [before, after] = [text[i - 1] ?? " ", text[i + mark.length] ?? " "];
       const was = open.findLastIndex((o) => o.mark === mark);
+      const within = mark === "**" && NAME.test(before) && at(WITHIN, text, i);
       i += mark.length;
-      if (was >= 0 && /\S/.test(before) && (mark !== "*" || !NAME.test(after))) {
+      // One of a program that waits since long, as in **kwargs, is not ended by a part of a word.
+      if (was >= 0 && /\S/.test(before) && (mark !== "*" || !NAME.test(after)) && !(within && nodes.some((n) => typeof n !== "string"))) {
         while (open.length > was + 1) end(false);
         end(true);
-      } else if (open.length < OPEN && Object.hasOwn(MARKS, mark) && /\S/.test(after) && (!NAME.test(before) || (mark === "**" && (!NAME.test(after) || at(WITHIN, text, i - 2))))) {
+      } else if (open.length < OPEN && Object.hasOwn(MARKS, mark) && /\S/.test(after) && (!NAME.test(before) || within || (mark === "**" && !NAME.test(after)))) {
         put();
         open.push({ mark, nodes });
         nodes = [];
@@ -131,7 +133,7 @@ const ROW = /^\s*\|/;
 const BELOW = /^[\s|:-]+$/;
 const headed = (line, below = "") => line.includes("|") && ["|", "-"].every((sign) => below.includes(sign)) && BELOW.test(below);
 /// `2026. 12. 29.` is a date and no list.
-const ITEM = /^(\s*)(?:[-*+]|(\d{1,4})[.)](?!\s+\d{1,4}[.)](?:\s|$)))\s+(.*)$/;
+const ITEM = /^(\s*)(?:[-*+]|(\d{1,4})[.)](?!\s+\d{1,2}[.)](?:\s|$)))\s+(.*)$/;
 const TASK = /^\[([ xX])\]\s+/;
 /// A formula of more lines, from the start of one.
 const SHOWN = /^\s*(\$\$(?!\$)|\\\[|\\begin\{(?:align|alignat|equation|gather)\*?\})(.*)$/;
