@@ -2,7 +2,7 @@
 //! Every field may be missing: what Slurm does not say is not made up here.
 use crate::{config::Submit, remote::facts::gb, scrub};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 
 const SEPARATOR: char = '\u{1f}';
 
@@ -255,7 +255,9 @@ fn output(pattern: &str, job: &Job, raw: &str) -> Option<String> {
             (c, _) => out.push(c),
         }
     }
-    Some(out)
+    // Slurm 26.05 leaves a relative name as it was given.
+    let whole = Path::new(&job.directory).join(out);
+    Some(whole.to_string_lossy().into())
 }
 
 /// The rows of `squeue`, and how many lines were none: a job's name can hold any byte.
@@ -892,13 +894,20 @@ mod tests {
             // A task of an array without -o: 23.11 names slurm-26.out, which does not exist.
             "24~0~26~0~FAILED~main~1~0~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~1797000100~1797000128~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~/work/%A_%a.err~arr~",
             "9~N/A~9~0~RUNNING~gpu~1~0~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~1797000100~1797000700~0:0~acct~None~/work~/work/%N.out~/work/%N.out~x~",
+            // 26.05 names what is relative as it was given.
+            "31~N/A~31~0~COMPLETED~cpu~1~0~2~cpu=2~N/A~N/A~N/A~0:01~2:00~1797000000~1797000100~1797000101~0:0~acct~None~/work~slurm-%j.out~logs/%x.err~y~",
             "4~N/A~4~RUNNING~gpu~1~1~cpu=1~N/A~N/A~N/A~0:28~10:00~1797000000~N/A~N/A~0:0~acct~None~/work~/w~two",
             "lines~of one name~",
         ]);
         assert_eq!(odd, 2);
-        let [wait, group, task, silent] = &jobs[..] else {
+        let [wait, group, task, silent, short] = &jobs[..] else {
             panic!("{jobs:?}")
         };
+        let files = [&short.output, &short.errors].map(|f| f.as_deref());
+        assert_eq!(
+            files,
+            [Some("/work/slurm-31.out"), Some("/work/logs/y.err")]
+        );
         assert_eq!(
             (wait.gpus, wait.limit, wait.tasks()),
             (Some(2), Some(93_600), 1)
