@@ -1315,13 +1315,14 @@ test("the overview shows each project with what was last said, what is at work, 
   const counts = { running: 1, done: 3, failed: 0, commands_failed: 1 };
   const last = { kind: "assistant", text: "**All** tests\npass.", at: 5 };
   const known = [{ id: "p1", name: "shop", waiting: 2, used_at: 9 }, { id: "p4", name: "BioColony", waiting: 0 }];
+  const command = (id, at) => ({ id, project_id: "p1", action: "job", status: "running", task: "$(cat x) | tee", at });
   const work = { id: "r9", project_id: "p4", action: "delegate", status: "running", task: "Fix the parser", activity: "Reads parser.rs", provider: "codex", model: "sol", at: 1 };
   const job = { id: "m1", project_id: "p1", machine: "hub", live: true, phase: "running", job: "77", task: "--partition=gpu --job-name=fold-7 train.sh", line: "m1 on hub: job 77", started_at: 1, seen_at: 2 };
   const quota = [{ login: "codex", window: "weekly", last_used: 90, last_at: 1, resets_at: 9e9 }];
   answer = (path) => (path === "/sessions" ? { ...chat.sessions, sessions: [{ ...chat.sessions.sessions[0], last }, { ...chat.sessions.sessions[0], id: "s2", name: null, project_id: null, state: "asking" }] }
     : path === "/jobs" ? { jobs: [job, { ...job, id: "m2", live: false }] } : path.startsWith("/usage") ? { summary: { quota } } : path === "/machines" ? { machines: [] }
     : path === "/inbox" ? { items: [waiting("command_failed", "r8", 4), waiting("patch_review", "r7", 3)], total: 2, decisions: 1 }
-    : { read_only: false, counts, inbox_total: 2, projects: known, live: [work] });
+    : { read_only: false, counts, inbox_total: 2, projects: known, live: [command("c1", 9), work, command("c2", 5)] });
   forget();
   const view = overview();
   const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
@@ -1335,10 +1336,13 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.match(page.find("card")[0].textContent, /^SHshop.*2 decisions$/);
   assert.deepEqual(page.find("wait").map((n) => n["data-key"]), ["patch_review r7"], "only what is to be decided needs somebody");
   assert.equal(page.find("names")[0].textContent, "BCBioColony");
-  assert.match(page.textContent, /1 at work, 2 decisions for you3 done and 1 failed/);
-  assert.match(page.find("at")[0].textContent, /^BCFix the parsersolReads parser\.rs/);
+  assert.match(page.textContent, /2 decisions for you, 1 at work3 done and 1 failed/);
+  const [agent, commands, ...more] = page.find("at");
+  assert.match(agent.textContent, /^BCFix the parsersolReads parser\.rs/);
+  assert.match(commands.textContent, /^SHshop2 commands/, "the text of a command says little to a person");
+  assert.equal(more.length, 0);
   assert.deepEqual(page.find("job").map((j) => j.find("what")[0].textContent), ["fold-7"], "only what still runs there, by the name it was given");
-  assert.match(page.find("plan")[0].textContent, /^codex weekly10% left/);
+  assert.match(page.find("login")[0].textContent, /^codexread .+ agoweekly10%in /);
   assert.match(show().textContent, /A Pi process \(PID 4343\) does not answer\./);
   assert.match(show().textContent, /other is not reachable from here: type \/reload in it/);
 });
@@ -1400,8 +1404,8 @@ test("the GPUs of this computer are shown as they are used, and nothing where th
 
 test("the overview shows each machine that OMS may use, and what of a cluster is out of service", async () => {
   const { overview } = await import(new URL("views.js", ui));
-  const one = (name, state, off) => ({ name, state, off, looked_at: 5, last: null, tailscale: { state: "online" } });
-  const machines = [one("lab", "unknown", ["partition old is closed", "n4 is down (gpu, 2 GPUs)"]), one("small", "available", []), one("closed", "disabled", [])];
+  const one = (name, state, off, gpus) => ({ name, state, off, gpus, looked_at: 5, last: null, tailscale: { state: "online" } });
+  const machines = [one("lab", "unknown", ["partition old is closed", "n4 is down (gpu, 2 GPUs)"], [{ kind: "nvidia_geforce_rtx_4070", free: 3 }, { kind: "a100", free: 0 }]), one("small", "available", []), one("closed", "disabled", [])];
   answer = (path) => (path === "/gpu" ? { state: "none" } : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines }
     : path.startsWith("/usage") ? { summary: { quota: [] } } : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
   forget();
@@ -1409,7 +1413,8 @@ test("the overview shows each machine that OMS may use, and what of a cluster is
   const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
   await until("the machines", () => show().find("machine").length === 2);
   const page = show();
-  assert.match(page.find("off")[0].textContent, /^partition old is closed; n4 is down \(gpu, 2 GPUs\), .+ ago$/);
+  assert.match(page.find("off")[0].textContent, /^partition old is closed; n4 is down \(gpu, 2 GPUs\)$/);
+  assert.match(page.find("machine")[0].textContent, /^labGPUs free: 3 × rtx 4070partition/);
   assert.equal(page.find("off").length, 1);
   assert.match(page.textContent, /lab.*small.*1 machine not in use\./);
 });
@@ -1434,18 +1439,19 @@ test("the overview leads with every saved plan and a week of worker usage, even 
     const draw = () => { begin(); const node = new Node(); node.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return node; };
     await until("quota", () => draw().textContent.includes("Remaining quota unknown: other"));
     const page = draw();
-    assert.equal(page.find("plan").length, readings.length);
-    assert.ok(page.textContent.indexOf("Plan limits") < page.textContent.indexOf("Projects"));
-    assert.match(page.textContent, /at least 1,250.*at least 50.*at least 250/);
+    assert.equal(page.find("window").length, readings.length);
+    assert.ok(page.textContent.indexOf("Left in your plans") < page.textContent.indexOf("Projects"));
+    assert.match(page.textContent, /2 worker runs: tokens in at least 1,250, of them from the cache at least 250, out at least 50/);
     assert.deepEqual(asked.filter((p) => p.startsWith("/usage")), ["/usage?days=7&by=provider&plans=1"]);
     if (readings.length) {
-      const [small, reset, stale, none] = page.find("plan");
-      assert.match(small.textContent, /<1% left/);
+      assert.deepEqual(page.find("login").map((n) => n.find("window").length), [2, 1, 1]);
+      const [small, reset, stale, none] = page.find("window");
+      assert.match(small.textContent, /^weekly<1%in /);
       for (const unknown of [reset, stale]) {
         assert.match(unknown.textContent, /unknown/);
         assert.ok(!unknown.querySelector("progress"));
       }
-      assert.match(none.textContent, /0% left.*old reading/);
+      assert.match(none.textContent, /^weekly0%in /);
     } else assert.match(page.textContent, /No plan readings.*oms status/);
   }
 });

@@ -611,6 +611,9 @@ fn machine_row(
         "looked_at": kept.as_ref().map(|k| k.observed_at).filter(|at| *at > 0),
         "hardware": kept.as_ref().and_then(|k| Some(k.value.as_ref()?.brief())),
         "off": kept.as_ref().and_then(|k| Some(k.value.as_ref()?.off())).unwrap_or_default(),
+        "gpus": kept.as_ref().and_then(|k| k.value.as_ref()).map(|f| {
+            f.gpus().iter().map(|(kind, free)| json!({"kind": kind, "free": free})).collect::<Vec<_>>()
+        }),
         "note": m.notes,
     });
     if let Some(wanted) = &m.tailscale {

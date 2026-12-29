@@ -110,7 +110,8 @@ export function short(n) {
   if (typeof n !== "number") return "unknown";
   if (n < 10_000) return count(n);
   if (n < 999_500) return `${Math.round(n / 1000)}k`;
-  return `${(n / 1e6).toFixed(n < 99_500_000 ? 1 : 0)}M`;
+  if (n < 999_500_000) return `${(n / 1e6).toFixed(n < 99_500_000 ? 1 : 0)}M`;
+  return `${(n / 1e9).toFixed(1)}B`;
 }
 
 export function span(secs) {

@@ -311,21 +311,29 @@ export function projectRow(p) {
   });
 }
 
-/// How much of a plan is left, as its provider last said it.
-export function plan(q) {
+/// What is left of a plan, as its provider last said it: nothing where that is not known.
+function remains(q) {
   const valid = Number.isFinite(q.last_used) && q.last_used >= 0 && !(q.valid_until <= now());
   const left = valid ? Math.max(0, 100 - q.last_used) : null;
   const reset = typeof q.resets_at === "number" ? q.resets_at : null;
   // What was said before the window began anew says nothing of this one.
   const over = reset !== null && reset <= now();
-  const percent = left > 0 && left < 1 ? "<1" : Math.floor(left);
-  return h("div.plan", { "data-key": `${q.login} ${q.window}` },
-    h("span.name", null, h("b", null, q.login), ` ${q.window}`), h("span.num", null, over ? "reset · unknown" : left === null ? "unknown" : `${percent}% left`),
-    !over && left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": `${q.login} ${q.window}, left` }),
-    h("span.meta", null,
-      h("span", null, reset === null ? "no reset known" : `${over ? "reset" : "resets"} ${age(reset)} \u00b7 ${stamp(reset).slice(0, 16)}`),
-      h("span", null, "read ", when(q.last_at)), q.kept && h("span.tag", null, "old reading")));
+  return { over, reset, left: over ? null : left, words: over ? "reset, now unknown" : left === null ? "unknown" : `${left > 0 && left < 1 ? "<1" : Math.floor(left)}% left` };
 }
+const gauge = (q, left) => left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": `${q.login} ${q.window}, left` });
+
+/// A reading as old as this says when it was made.
+const STALE = 1800;
+/// The plans of one login, a line each. The one with the least left comes first.
+function login(name, plans) {
+  const all = plans.map((q) => ({ q, ...remains(q) })).sort((a, b) => (a.left ?? 101) - (b.left ?? 101));
+  const oldest = Math.min(...plans.map((q) => q.last_at));
+  return h("article.login", { "data-key": name }, h("h3", null, name, now() - oldest > STALE && h("span.age", null, "read ", when(oldest))),
+    all.map(({ q, over, reset, left, words }) => h("div.window", { "data-key": q.window, title: reset === null ? "no reset known" : `${over ? "reset" : "resets"} ${stamp(reset).slice(0, 16)}` },
+      h("span.name", null, q.window), gauge(q, left) || h("span"), h("span.num", null, words.replace(" left", "")), h("span.age", null, reset !== null && !over && age(reset)))));
+}
+
+export const logins = (all) => h("div.logins", null, [...new Set(all.map((q) => q.login))].map((name) => login(name, all.filter((q) => q.login === name))));
 
 export function tokens(u) {
   if (!u) return null;

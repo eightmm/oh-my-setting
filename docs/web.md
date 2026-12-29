@@ -23,18 +23,23 @@ oms web stop                    # agents and commands go on
 One runs at a time. It reads the settings when it starts; after a change, or an update of
 OMS, start it again. To keep it when you close the terminal, run it inside tmux.
 
-## Plan limits on Overview
+## What Overview shows
 
-The first section shows the remaining percentage for each reported plan window, the reset in
-local time, and when OMS last read it. These are saved observations, not a guarantee that a
-request will run. A window that reset is unknown, not full. A reading without a reset expires
-after an hour. A login that reports no usable limits is named without a fabricated balance.
+First what waits for you, then how much is left in each plan: a card for each login, a line for
+each of its windows, with the time until it resets. A card says when it was read once that is
+over half an hour ago. These are saved observations, not a guarantee that a request will run. A
+window that reset is unknown, not full. A reading without a reset expires after an hour. A login
+that reports no usable limits is named without a fabricated balance.
 
 Opening the page does not contact providers. `oms status` on the host asks the installed CLIs;
 the page rereads saved data within a minute. The server uses the logins configured at startup.
 Overview uses the latest saved plan or a newer recorded reading. **Usage** shows the recorded
 changes over the selected period. The seven-day totals count ended worker runs, not the whole
 Pi conversation. Cache reads are included in input, not added to it.
+
+Under it stand the decisions, the projects, and what is at work: agents by their task, commands
+as a number for each project. A machine shows its free GPUs and what is out of service there,
+as of the last look; `oms machines NAME` looks again.
 
 ## Logging in
 
