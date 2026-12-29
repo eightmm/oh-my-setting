@@ -29,6 +29,8 @@ for (const { sent } of kept.values()) for (const m of sent) {
   m.after = 0;
   if (m.state === "sending") Object.assign(m, { state: "unsure", doubt: true });
 }
+/// Pictures on their way to a box, also while its conversation is not on the page.
+const adding = new Map();
 /// Looks at what is known of messages, numbered as they begin.
 let looks = 0;
 
@@ -129,8 +131,9 @@ export class Box {
     this.arrived = false;
     this.idle = false;
     this.sees = undefined; // whether pictures can be given, null where Pi is too old for it
-    this.adding = 0;
   }
+
+  get adding() { return adding.get(this.key) ?? 0; }
 
   get r() { return record(this.key); }
   get way() { return this.r.sent.find((m) => flying.has(m.id)); }
@@ -203,18 +206,20 @@ export class Box {
       Object.assign(m, { state: "unsure", looked: true, why });
       return;
     }
-    this.back(m);
+    const room = this.back(m);
     const same = this.r.draft === m.text && (this.r.pictures?.length ?? 0) === (m.pictures?.length ?? 0);
-    Object.assign(this.r, { id: fresh || !same ? null : m.id, said: `Not sent: ${sentence(why)}.` });
+    Object.assign(this.r, { id: fresh || !same ? null : m.id, said: `Not sent: ${sentence(why)}.${room}` });
   }
 
-  /// Its text goes back into the box, as a new message.
+  /// Its text goes back into the box, as a new message. Gives a sentence on what found no room.
   back(m) {
     const { r } = this;
     this.aside(m);
     r.draft = r.draft.trim() ? join(m.text, r.draft) : m.text;
-    if (m.pictures) r.pictures = [...m.pictures, ...(r.pictures ?? [])].slice(0, PICTURES);
+    const pictures = [...(m.pictures ?? []), ...(r.pictures ?? [])];
+    r.pictures = pictures.slice(0, PICTURES);
     r.id = null;
+    return pictures.length > PICTURES ? ` ${pictures.length - PICTURES} of the pictures found no room: at most ${PICTURES} go with one message.` : "";
   }
 
   /// Takes pictures that were pasted, chosen or taken with the camera.
@@ -227,7 +232,7 @@ export class Box {
     const room = PICTURES - (r.pictures?.length ?? 0) - this.adding;
     const now = all.slice(0, Math.max(0, room));
     r.said = now.length < all.length ? `At most ${PICTURES} pictures go with one message.` : null;
-    this.adding += now.length;
+    adding.set(this.key, this.adding + now.length);
     this.draw();
     // One after the other: a phone has little memory.
     for (const f of now) {
@@ -236,7 +241,7 @@ export class Box {
         r.pictures = [...(r.pictures ?? []), { id, width, height }];
         r.id = null;
       } catch (e) { r.said = `The picture was not added: ${sentence(e.message)}.`; }
-      this.adding--;
+      adding.set(this.key, this.adding - 1);
       if (kept.get(this.key) === r) keep(this.key);
       this.draw();
     }
@@ -278,7 +283,7 @@ export class Box {
         note(tone, text),
         (offer || DONE.includes(m.state) || !this.twice) && m.state !== "sending" && h("div.tools", null,
           offer === "again" && button("Send again", () => this.send(m), off || this.way),
-          offer === "back" && button("Back into the box", act(() => this.back(m)), this.way),
+          offer === "back" && button("Back into the box", act(() => { r.said = this.back(m).trim() || null; }), this.way),
           button(offer ? "Put aside" : "Close", act(() => this.aside(m)))));
     });
   }
@@ -293,7 +298,14 @@ export class Box {
     const long = size > LONGEST && `This is ${count(size)} bytes. At most ${count(LONGEST)} go at once.`;
     const none = pictures?.length > 0 && !text.trim() && "Say what Pi should do with it.";
     return h("div.write", { "data-key": `box ${this.key}`, class: sees ? "sees" : null },
-      added(pictures, !way && ((p) => { r.pictures = r.pictures.filter((o) => o !== p); r.id = null; keep(this.key); this.draw(); })),
+      added(pictures, !way && ((p, e) => {
+        r.pictures = r.pictures.filter((o) => o !== p);
+        r.id = null;
+        keep(this.key);
+        this.draw();
+        // The button is gone: by the keyboard one goes on in the box.
+        if (!e.detail) this.el.focus();
+      })),
       sees && h("label.add", { title: "Add pictures" }, h("span", { "aria-hidden": "true" }, "+"),
         h("input", { type: "file", accept: "image/*", multiple: true, "aria-label": "Add pictures", disabled: Boolean(way),
           onchange: (e) => { const all = [...e.target.files]; e.target.value = ""; this.add(all); } })),

@@ -819,6 +819,11 @@ const PARTS = {
     };
     ok("a click opens the picture", (await opened('.pictures a[href*="/shown/"]')) === "200,image/png,inline");
     ok("and the PDF", (await opened('.named a:has-text("paper.pdf")')) === "200,application/pdf,inline");
+    // The same file made anew is another picture.
+    writeFileSync(join(one, "chart one.png"), await page.screenshot({ clip: { x: 0, y: 0, width: 200, height: 100 } }));
+    pi.say("assistant", "Again: `chart one.png`.");
+    await t.says("Again:");
+    ok("a picture that was made anew is seen as it is now", (await seen()).join() === "600,600,200", await seen());
     // A picture as the clipboard of a browser has it.
     const paste = (width, height, words) => page.evaluate(async ([w, h, words]) => {
       const c = Object.assign(document.createElement("canvas"), { width: w, height: h });
@@ -848,7 +853,9 @@ const PARTS = {
     await t.until("they survive a reload", async () => (await added.count()) === 2);
     ok("nothing is sent without words", (await page.locator('.write button:text-is("Send")').getAttribute("aria-disabled")) === "true");
     await t.look("pictures");
-    await page.click('.write button[aria-label="Take picture 1 away"]');
+    await page.focus('.write button[aria-label="Take picture 1 away"]');
+    await page.keyboard.press("Enter");
+    ok("by the keyboard one goes on in the box", await page.evaluate(() => document.activeElement.tagName) === "TEXTAREA");
     await t.until("one can be taken away", async () => (await added.count()) === 1);
     await page.fill(".write textarea", "What is on it?");
     await page.click('.write button:text-is("Send")');
@@ -858,7 +865,20 @@ const PARTS = {
     const kept = readFileSync(join(home.state, "web/pictures", sent.pictures[0]));
     ok("without the place where it was taken", kept[0] === 0xff && !kept.includes("GPS") && !kept.includes("Exif"));
     ok("the box is empty again", (await added.count()) === 0);
-    pi.now("delivered");
+    // One that is on its way holds up what is written meanwhile, also from another page.
+    await page.route("**/api/v1/pictures", async (r) => { await sleep(1500); await r.continue(); });
+    await paste(20, 20);
+    await t.go("#/inbox");
+    await t.go("#/session/s-open");
+    await page.fill(".write textarea", "With it");
+    ok("nothing goes without its picture", (await page.locator('.write button:text-is("Send")').getAttribute("aria-disabled")) === "true" && /Adding the picture/.test(await t.main()), await t.main());
+    await t.until("then it is there", async () => (await added.count()) === 1);
+    await page.unroute("**/api/v1/pictures");
+    for (let n = 2; n <= 6; n++) { await paste(20, 20); await t.until(`${n} pictures`, async () => (await added.count()) === n); }
+    pi.now("lost", "Pi went on");
+    await t.says("Not delivered");
+    await page.click('button:text-is("Back into the box")');
+    await t.says("1 of the pictures found no room");
     pi.put({ pictures: false });
     await t.until("no picture for a model that sees none", async () => (await page.locator(".write input[type=file]").count()) === 0);
     await paste(20, 20);

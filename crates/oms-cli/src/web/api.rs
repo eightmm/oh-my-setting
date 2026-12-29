@@ -24,6 +24,7 @@ use oms_core::{
     remote::{self, facts::Facts},
     rpc, scrub,
     store::{PAGE, plain_id},
+    types::Mode,
     usage,
 };
 use serde_json::{Value, json};
@@ -272,13 +273,17 @@ async fn read(
                 let report = scrub::head(&text, REPORT);
                 let own = now.as_ref().and_then(|n| n.registry.of(&run));
                 let dir = Path::new(&run.cwd);
-                let root = own.and_then(|own| own.root.as_deref()).unwrap_or(dir);
-                let files = server.shown.named(report, dir, root);
+                let root = own.and_then(|own| own.root.as_deref());
+                // What it wrote elsewhere is not what stands under that name here.
+                let applied = run.applied_at.is_some() && !run.partially_applied;
+                let here = run.remote.is_none() && (run.mode != Mode::Write || applied);
+                let root = root.filter(|_| here);
+                let files = root.map(|root| server.shown.named(report, dir, root));
                 Ok(json!({
                     "run": rpc::view(&run),
                     "project_id": now.and_then(|n| n.of(&run)),
                     "report": report,
-                    "files": files,
+                    "files": files.unwrap_or_default(),
                     "report_cut": text.len() - report.len(),
                 }))
             })

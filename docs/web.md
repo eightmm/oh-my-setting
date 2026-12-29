@@ -97,7 +97,8 @@ A message can bring up to 6 pictures: paste them into the box, or choose or take
 browser draws each anew, at most 2,000 pixels a side, so the place where a phone took it does not go
 along. Pi gives them to the model of the conversation; if that sees no pictures, or the Pi is older
 than this, the message is refused and not sent without them. They are kept in `web/pictures/` for a
-week, the last 200, as one that did not arrive may be sent again.
+week, the last 200, as one that did not arrive may be sent again; older ones go when `oms web`
+starts or the next one comes.
 
 The page asks before each of these but a message and the end of a turn, once, and sends it once. The buttons are on the page of the
 run, or of the machine, those for a patch above the patch itself. Before the question for a patch
@@ -114,7 +115,7 @@ It starts and retries no agent: ask for that in a conversation. An action goes o
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
 15 seconds for one, but not for another machine.
 
-Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
+Every action but the adding of a picture leaves two lines in `web/actions.jsonl` of the state directory, one before and one
 after: when, which login (by a name that opens nothing), what, for which run, machine, project or
 conversation, and what came of it, `unknown` where it may have been done. Of a message it has the id and the length,
 never the text. A look at what a patch would do is not among them, though it counts for the limits. Where
@@ -247,7 +248,8 @@ The same goes for the files of a project on this computer that a conversation or
 as `plots/loss.png`: up to 12 of a text are shown below it, and a click opens one. The page gets a
 name for each that OMS made up, and never says a path. A file outside the project, also one that a
 link in it leads to, one whose name often holds keys, and one that is not what its bytes should say
-gets none.
+gets none, nor does any where OMS knows no project. A report of a run names files only if they are
+here: not for one on another machine, nor for a patch that was not applied.
 
 ## Notices
 
@@ -292,7 +294,7 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
 16 logins are kept, here and through Tailscale together: one more ends the oldest. 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
 and 8 agents or conversations that are followed at once; more get "busy". Of connections without a login
 the oldest ends when a 49th comes, here and through Tailscale each. 4 actions are under way at
-once and 30 begin within a minute, and 4 downloads run at once; pictures wait for their turn. A picture that is sent has up to 4 MiB. A report is cut after 256 KiB, and
+once and 30 begin within a minute, and 4 downloads run at once; pictures wait for their turn. A picture that is sent has up to 3 MiB. A report is cut after 256 KiB, and
 of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 `oms result ID --patch` print all of it.
 

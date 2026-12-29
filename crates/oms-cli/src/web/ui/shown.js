@@ -6,19 +6,21 @@ import { send } from "./api.js";
 const BASE = "/api/v1";
 /// The longest side of a picture that is sent. No model looks at more of it.
 const SIDE = 2000;
-/// From this size on a drawing is sent as a photo.
+/// From this size on a drawing is sent as a photo, and the most that the server takes.
 const HEAVY = 1.5 * 1024 * 1024;
+const LARGEST = 3 * 1024 * 1024;
 /// Pictures of one message.
 export const MOST = 6;
 /// Files at the one line of some steps.
 const FEW = 4;
 
 const KINDS = { picture: "Picture", pdf: "PDF" };
+const at = (f) => `${BASE}/shown/${f.id}?at=${f.at}`;
 const open = (href, ...body) => h("a", { href, target: "_blank", rel: "noopener" }, ...body);
 const bytes = (n) => `${short(n)}B`;
 
 /// A file by its name; one that no browser shows is saved.
-export const chip = (f) => open(`${BASE}/shown/${f.id}`, h("b", null, f.name), " ", h("span.quiet", null, `${KINDS[f.kind] ?? "File"}, ${bytes(f.size)}`));
+export const chip = (f) => open(at(f), h("b", null, f.name), " ", h("span.quiet", null, `${KINDS[f.kind] ?? "File"}, ${bytes(f.size)}`));
 export const chips = (files) => h("div.named", null, files.slice(0, FEW).map(chip), files.length > FEW && h("span.quiet", null, `and ${count(files.length - FEW)} more`));
 
 const image = (src, alt, f) => open(src, h("img", { src, alt, loading: "lazy", width: f?.width, height: f?.height }));
@@ -29,7 +31,7 @@ export function named(files) {
   const pictures = files.filter((f) => f.kind === "picture");
   const others = files.filter((f) => f.kind !== "picture");
   return [
-    pictures.length > 0 && h("div.pictures", null, pictures.map((f) => h("figure", null, image(`${BASE}/shown/${f.id}`, `The picture ${f.name}`, f), h("figcaption", null, f.name)))),
+    pictures.length > 0 && h("div.pictures", null, pictures.map((f) => h("figure", null, image(at(f), `The picture ${f.name}`, f), h("figcaption", null, f.name)))),
     others.length > 0 && h("div.named", null, others.map(chip))];
 }
 
@@ -40,7 +42,7 @@ export const held = (session, e) => h("div.pictures", null, Array.from({ length:
 /// Those that wait in the box or were sent from it.
 export const added = (pictures, away) => pictures?.length > 0 && h("div.added", null, pictures.map((p, n) =>
   h("figure", { "data-key": p.id }, image(`${BASE}/pictures/${p.id}`, `Picture ${n + 1} to send`, p),
-    away && h("button", { type: "button", "aria-label": `Take picture ${n + 1} away`, onclick: () => away(p) }, "\u00d7"))));
+    away && h("button", { type: "button", "aria-label": `Take picture ${n + 1} away`, onclick: (e) => away(p, e) }, "\u00d7"))));
 
 /// Gives a picture of the user to OMS, drawn anew: smaller, and without the place where a phone took
 /// it.
@@ -51,7 +53,7 @@ export async function give(file) {
   const to = document.createElement("canvas");
   [to.width, to.height] = [from.width, from.height].map((n) => Math.max(1, Math.round(n * by)));
   const pen = to.getContext("2d");
-  const drawn = (type) => new Promise((done, not) => to.toBlob((b) => (b ? done(b) : not(new Error("the browser could not draw it"))), type, 0.88));
+  const drawn = (type, quality) => new Promise((done, not) => to.toBlob((b) => (b ? done(b) : not(new Error("the browser could not draw it"))), type, quality));
   pen.drawImage(from, 0, 0, to.width, to.height);
   let out = file.type === "image/jpeg" ? null : await drawn("image/png");
   if (!out || out.size > HEAVY) {
@@ -59,7 +61,10 @@ export async function give(file) {
     pen.globalCompositeOperation = "destination-over";
     pen.fillStyle = "#fff";
     pen.fillRect(0, 0, to.width, to.height);
-    out = await drawn("image/jpeg");
+    for (const quality of [0.88, 0.7, 0.4]) {
+      out = await drawn("image/jpeg", quality);
+      if (out.size <= LARGEST) break;
+    }
   }
   from.close();
   return send("/pictures", out);

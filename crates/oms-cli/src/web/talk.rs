@@ -814,22 +814,20 @@ async fn once<T: DeserializeOwned>(
         pids.sort();
         let pids: Vec<_> = pids.iter().map(ToString::to_string).collect();
         let pids = pids.join(" and ");
-        return Ok(refused(&format!(
-            "this conversation is open in two Pi processes (PID {pids}); close one"
-        )));
+        let why = format!("this conversation is open in two Pi processes (PID {pids}); close one");
+        return Ok(kept_back(request, &why));
     }
     let (met, mut io) = open.swap_remove(0);
     let pid = met.pid;
     if request.get("pictures").is_some() {
-        match met.pictures {
-            Some(true) => {}
-            // It would give its model the words alone.
-            None => {
-                return Ok(refused(
-                    "this Pi takes no pictures yet; type /reload in its terminal",
-                ));
-            }
-            Some(false) => return Ok(refused("the model of this conversation sees no pictures")),
+        // It would give its model the words alone.
+        let why = match met.pictures {
+            Some(true) => None,
+            None => Some("this Pi takes no pictures yet; type /reload in its terminal"),
+            Some(false) => Some("the model of this conversation sees no pictures"),
+        };
+        if let Some(why) = why {
+            return Ok(kept_back(request, why));
         }
     }
     let answer = match ask(&mut io, request, within).await {
@@ -862,6 +860,14 @@ async fn once<T: DeserializeOwned>(
     })
 }
 
+/// Not given to Pi now. An earlier try may have arrived all the same.
+fn kept_back(request: &Value, why: &str) -> (StatusCode, Value) {
+    match request.get("first").is_some() {
+        true => (StatusCode::OK, json!({"result": "unknown", "why": why})),
+        false => refused(why),
+    }
+}
+
 fn refused(why: &str) -> (StatusCode, Value) {
     let body = json!({"result": "refused", "why": why});
     (StatusCode::CONFLICT, body)
@@ -882,7 +888,8 @@ pub async fn send(server: &Server, session: &str, message: &Message) -> Done {
     }
     if let Some(pictures) = &message.pictures {
         if !pictures.iter().all(|p| server.shown.holds(p)) {
-            return Ok(refused("a picture is no longer here; add it again"));
+            let why = "a picture is no longer here; add it again";
+            return Ok(kept_back(&request, why));
         }
         request["pictures"] = json!(pictures);
     }
@@ -1045,15 +1052,18 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
         let project = now
             .as_ref()
             .and_then(|n| n.registry.owner(dir, oms_core::now()));
-        let root = project.and_then(|p| p.root.as_deref()).unwrap_or(dir);
-        for entry in &mut page.entries {
+        // Where OMS knows no project, all of a home could count as one.
+        let root = project.and_then(|p| p.root.as_deref());
+        for entry in page.entries.iter_mut().filter(|_| root.is_some()) {
             let args = entry.calls.iter().flatten().map(|c| &c.args);
             let text: Vec<_> = [&entry.text]
                 .into_iter()
                 .chain(args)
                 .map(|t| &**t)
                 .collect();
-            entry.files = server.shown.named(&text.join("\n"), dir, root);
+            entry.files = server
+                .shown
+                .named(&text.join("\n"), dir, root.unwrap_or(dir));
         }
         Ok(json!({
             "session": said.row(twice, own.get(&*said.cwd), &terminals),

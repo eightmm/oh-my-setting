@@ -60,6 +60,8 @@ async function open(work: (r: {
 	core: Any;
 	/** What Pi was given with `sendUserMessage`. */
 	given: Any[];
+	/** Pi's own settings. */
+	settings: Any;
 	emit(event: string, data?: object): Promise<Any>;
 }) => Promise<void>, entries = sample(), before: (path: string) => void = () => {}): Promise<void> {
 	const home = mkdtempSync(join(tmpdir(), "oms-chat-"));
@@ -85,12 +87,13 @@ async function open(work: (r: {
 	const host = { session: () => SESSION, barred: async () => undefined as string | undefined, busy: () => false };
 	const given: Any[] = [];
 	const core: Any = { started: false, call: async () => assert.fail("nothing starts a core") };
-	const api = { on: (event: string, handler: Any) => void (handlers[event] ??= []).push(handler), sendUserMessage: (text: string, how: object) => given.push([text, how]) };
+	const settings: Any = {};
+	const api = { getSettings: () => settings, on: (event: string, handler: Any) => void (handlers[event] ??= []).push(handler), sendUserMessage: (text: string, how: object) => given.push([text, how]) };
 	chat(api as unknown as ExtensionAPI, core, host);
 	try {
 		before(path);
 		await emit("session_start", { reason: "startup" });
-		await work({ path, ctx, host, core, given, emit });
+		await work({ path, ctx, host, core, given, settings, emit });
 	} finally {
 		await emit("session_shutdown", { reason: "quit" });
 		assert.equal(existsSync(path), false, "its own file goes with it");
@@ -455,7 +458,7 @@ test("a message is lost only if it cannot be in the conversation", async () => {
 });
 
 test("pictures go with their words to a model that sees them, and those of an entry can be read", async () => {
-	await open(async ({ path, ctx, given }) => {
+	await open(async ({ path, ctx, given, settings, emit }) => {
 		const dir = join(stateRoot(), "web", "pictures");
 		mkdirSync(dir, { recursive: true });
 		const name = `${id(1)}.png`;
@@ -472,7 +475,16 @@ test("pictures go with their words to a model that sees them, and those of an en
 		ctx.model = { ...model, input: ["text"] };
 		assert.equal((await look(path)).pictures, false);
 		assert.deepEqual(await send(3, [name]), { v: 1, state: "refused", why: "qwen4 sees no pictures" });
+		ctx.model = model;
+		settings.images = { blockImages: true };
+		assert.equal((await look(path)).pictures, false, "Pi would send the words alone");
+		assert.equal((await send(3, [name])).state, "refused");
+		delete settings.images;
 		assert.equal(given.length, 1);
+		// Pi says in the words that it made the picture smaller.
+		await emit("input", { source: "extension", text: "look 1" });
+		const stored = await emit("message_end", { message: { role: "user", content: [{ type: "text", text: "look 1\n\n[Image: original 3000x3000, displayed at 2000x2000.]" }, image] } });
+		assert.equal(stored.message.omsId, id(1));
 
 		ctx.sessionManager.add("p1", said({ role: "user", content: [{ type: "text", text: "see" }, image] }));
 		assert.equal((await ask(path, { op: "talk", limit: 1 })).entries[0].images, 1);

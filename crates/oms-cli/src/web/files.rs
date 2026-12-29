@@ -171,8 +171,13 @@ pub async fn send(
         })
     });
     let body = opened.await?;
-    let place = server.downloads.clone().try_acquire_owned();
-    let place = place.map_err(|_| Refusal::busy(&format!("{DOWNLOADS} downloads run already")))?;
+    let place = match shown {
+        true => server.shown.turn().await?,
+        false => {
+            let place = server.downloads.clone().try_acquire_owned();
+            place.map_err(|_| Refusal::busy(&format!("{DOWNLOADS} downloads run already")))?
+        }
+    };
     reply(place, body, headers, empty)
 }
 

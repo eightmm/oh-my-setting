@@ -336,7 +336,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			asks,
 			turn: self.turn,
 			model: model ? cut(`${model.provider}/${model.id}`, KIB).text : null,
-			pictures: model?.input.includes("image") ?? false,
+			pictures: sees(model),
 			sent: mine().slice(-TOLD).map(({ id, state, why, queued, entry }) => ({ id, state, why, queued, entry })),
 		};
 		const all = JSON.stringify([now, sessionManager.getLeafId()]);
@@ -362,6 +362,10 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	const isId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
 	const isText = (text: unknown): text is string => typeof text === "string" && text !== "" && Buffer.byteLength(text) <= TEXT;
 
+	/** Also not if the user told Pi to keep pictures from every model: it then sends the words alone. */
+	const sees = (model: ExtensionContext["model"]): boolean => Boolean(model?.input.includes("image")) && !pi.getSettings().images?.blockImages;
+	/** Pi adds a note to the words of a picture that it made smaller. */
+	const is = (m: Sent, text: string): boolean => m.text === text || Boolean(m.pictures?.length && text.startsWith(`${m.text}\n\n[Image`));
 	const arePictures = (all: unknown): all is string[] => Array.isArray(all) && all.length <= PICTURES && all.every((name) => typeof name === "string" && PICTURE.test(name));
 
 	/** One picture of an entry: a line with its size, then its bytes. */
@@ -381,7 +385,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		const say = (state: Sent["state"] | "refused", why: string | null = null) => ({ v: 1, state, why });
 		look(ctx);
 		const known = self.sent.find((m) => m.id === id);
-		if (known) return known.text === text && `${known.pictures}` === `${pictures}` ? say(known.state, known.why) : say("refused", "other words were sent with this id");
+		if (known) return known.text === text && `${known.pictures ?? []}` === `${pictures}` ? say(known.state, known.why) : say("refused", "other words were sent with this id");
 		if (stored(ctx, id)) return say("delivered");
 		// Another process got it first. It may have written it after this one had read the file.
 		// If it did not, it may still have it, unless this one began later. A clock can stand
@@ -401,7 +405,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			: barred ? barred
 			: waiting.length >= WAITING ? `${WAITING} messages wait already`
 			: waiting.some((m) => m.text === text) ? "the same words wait already"
-			: pictures.length && !ctx.model.input.includes("image") ? `${cut(ctx.model.id, 100).text} sees no pictures`
+			: pictures.length && !sees(ctx.model) ? `${cut(ctx.model.id, 100).text} sees no pictures`
 			: undefined;
 		if (refused) return say("refused", refused);
 		let images: { type: "image"; data: string; mimeType: string }[];
@@ -601,7 +605,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		// An extension loaded later held the message until Pi had left the session. Nothing can stop
 		// that run any more, so it is not begun: Pi waits nowhere for a prompt that an extension gave
 		// it. For one that was typed it does, and would read no other.
-		const m = event.messageType === "user" ? mine().find((m) => m.passed !== undefined && m.seen === undefined && m.text === event.prompt) : undefined;
+		const m = event.messageType === "user" ? mine().find((m) => m.passed !== undefined && m.seen === undefined && is(m, event.prompt)) : undefined;
 		if (m && (await over()) && m.state === "lost") await new Promise(() => {});
 		if (!here) return;
 		self.turn++;
@@ -625,7 +629,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		self.rev++;
 		if (message.role !== "user") return undefined;
 		const text = words(message.content);
-		const same = mine().filter((m) => m.passed !== undefined && m.seen === undefined && m.state !== "lost" && m.text === text);
+		const same = mine().filter((m) => m.passed !== undefined && m.seen === undefined && m.state !== "lost" && is(m, text));
 		const m = same.find((m) => m.state === "handed") ?? same[0];
 		if (!m) {
 			if (others > 0) others--;
