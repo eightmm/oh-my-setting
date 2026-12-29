@@ -861,5 +861,5 @@ export type Notice =
 	| { method: "schedule.fired"; params: { schedule: Schedule; fire: Fire } };
 
 export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);
-/** It wrote something that nobody took, by a verdict or by applying it. */
-export const undecided = (run: Run): boolean => !!run.patch && !run.verdict && !run.applied_at;
+/** It wrote something that nobody took, by a verdict or by applying it. What a check left behind is no patch for anybody. */
+export const undecided = (run: Run): boolean => !!run.patch && !run.of && !isLive(run) && !run.verdict && !run.applied_at;
