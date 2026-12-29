@@ -22,7 +22,7 @@ const STATES = {
   verification_failed: ["check failed", "cross"], patch_review: ["patch to review", "diamond"],
   agent_failed: ["agent failed", "cross"], command_failed: ["command failed", "cross"],
   usage_reset: ["waits for usage reset", "ring"], goal_paused: ["goal paused", "diamond"],
-  connection_lost: ["connection lost", "bang"], collection_partial: ["files missing", "bang"],
+  question: ["asks you", "diamond"], connection_lost: ["connection lost", "bang"], collection_partial: ["files missing", "bang"],
 };
 const TONES = { half: "live", ring: "still", disc: "good", cross: "bad", bang: "warn", diamond: "warn", dash: "still", query: "still" };
 
@@ -137,12 +137,15 @@ export function runRow(run) {
     h("span.age.num", null, when(run.finished_at ?? run.created_at)));
 }
 
+/// Whether it waits for a yes or no. That cannot be put aside as seen.
+export const decides = (item) => ["patch_review", "verification_failed", "goal_paused", "question"].includes(item.kind);
+
 export function waitingRow(item, named = true) {
   const where = item.run ? to.run(item.run) : item.project_id ? to.project(item.project_id) : null;
   return h(where ? "a.row.wait" : "div.row.wait", { class: named ? "" : "alone", href: where, "data-key": `${item.kind} ${item.run || item.project_id || item.project}` },
     state(item.kind),
     named && h("span.name", null, known(item.project)),
-    h("span.what", null, item.next),
+    h("span.what", null, item.next, item.why && item.why !== item.kind && item.why !== "unknown" && h("span.quiet", null, ` (${item.why.replaceAll("_", " ")})`)),
     h("code.id", null, item.run),
     h("span.age.num", null, when(item.at)));
 }

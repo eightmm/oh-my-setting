@@ -61,7 +61,7 @@ const until = async (what, done) => {
 const ui = new URL("../crates/oms-cli/src/web/ui/", import.meta.url);
 const { markdown } = await import(new URL("md.js", ui));
 const { Output } = await import(new URL("lines.js", ui));
-const { project } = await import(new URL("views.js", ui));
+const { inbox, project } = await import(new URL("views.js", ui));
 const { runView } = await import(new URL("run.js", ui));
 const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
@@ -532,6 +532,31 @@ test("a project in which Pi is open says how to reach it", async () => {
     for (const closed of [undefined, { now: null }, { now: { sessions: [] } }]) assert.equal(mobile(closed), null);
     assert.deepEqual(asked, []);
   }
+});
+
+test("the inbox is filtered, and what is only told can be put aside", async () => {
+  const items = [{ kind: "patch_review", project: "one", run: "r1", next: "review patch", at: 5 },
+    { kind: "agent_failed", project: "two", run: "r2", next: "inspect failure", why: "quota_exhausted", at: 4 }];
+  answer = () => ({ items, total: items.length, read_only: false });
+  forget();
+  const view = inbox(() => {});
+  const draw = () => {
+    const page = new Node();
+    begin();
+    page.append(...view.render().flat(9).filter((n) => n instanceof Node));
+    settle();
+    return page;
+  };
+  const rows = () => draw().find("wait").map((r) => r["data-key"]);
+  await until("both", () => rows().length === 2);
+  assert.match(draw().textContent, /inspect failure \(quota exhausted\)/);
+  button(draw(), "Mark 1 as seen").onclick();
+  assert.match(draw().textContent, /review patch.*Seen in this browser.*inspect failure/s);
+  assert.equal(button(draw(), "Mark 1 as seen"), undefined, "a decision cannot be put aside");
+  items[1] = { ...items[1], at: 6 };
+  refreshShown();
+  await until("it failed again", () => !/Seen in this browser/.test(draw().textContent));
+  stored.delete("oms-seen");
 });
 
 test("notices are off until they are asked for, and a phone is sent elsewhere", async () => {

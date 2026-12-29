@@ -151,6 +151,10 @@ and a download breaks off if it changes meanwhile.
 
 ## Notices
 
+The inbox shows one project if you choose it, and the kind of a failure where OMS knows one.
+"Mark as seen" puts aside what only tells you something, in this browser and until it changes;
+the number beside the menu still counts it. What wants a decision stays where it is.
+
 The inbox has a setting for notices of your desktop's browser, which are off at first:
 decisions, failures too, or also every other end of a run. They come only while a page of OMS is
 open, which can be hidden, and tell of what has changed since. Each is told once and says

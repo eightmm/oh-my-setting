@@ -3,8 +3,8 @@
 import { clean, h } from "./dom.js";
 import { live, note, to } from "./parts.js";
 
-const DECISIONS = ["patch_review", "goal_paused"];
-const FAILURES = ["verification_failed", "agent_failed", "command_failed", "timed_out", "interrupted", "usage_reset", "collection_partial"];
+const DECISIONS = ["patch_review", "goal_paused", "question"];
+const FAILURES = ["verification_failed", "agent_failed", "command_failed", "timed_out", "interrupted", "orphaned", "connection_lost", "usage_reset", "collection_partial"];
 const LEVELS = {
   off: ["off", []],
   decisions: ["decisions", DECISIONS],
@@ -22,6 +22,19 @@ export function level() {
 export function keep(name) {
   try { localStorage.setItem("oms-notices", name); } catch { /* then there are none */ }
 }
+/// What this browser was told to put aside: it is only looked at, and nothing is decided by it.
+export function seen() {
+  try { return new Set(JSON.parse(localStorage.getItem("oms-seen"))); } catch { return new Set(); }
+}
+export function putBack(keys) {
+  try { localStorage.setItem("oms-seen", JSON.stringify([...keys])); } catch { /* then it stays where it is */ }
+}
+/// Only what still waits is remembered, so the list stays as short as the inbox.
+export function putAside(keys, items) {
+  const there = new Set(items.map(aside));
+  putBack([...keys].filter((k) => there.has(k)));
+}
+export const aside = (item) => `${key(item)} ${item.at}`;
 export const on = () => level() !== "off" && globalThis.Notification?.permission === "granted";
 
 let before = null; // the last inbox: its data, the keys in it, whether it was cut, and of when
@@ -29,7 +42,7 @@ let refused = null; // why there can be none
 const working = new Set();
 let over = new Map(); // ended since the last inbox
 
-const key = (item) => `${item.kind} ${item.run || item.project_id || item.project}`;
+export const key = (item) => `${item.kind} ${item.run || item.project_id || item.project}`;
 
 /// It can be read on a locked screen: a project and what to do, and never a task or a path.
 function show(text, tag, address) {

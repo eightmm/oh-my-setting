@@ -2,8 +2,8 @@
 import { age, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { experiments } from "./bench.js";
-import { setting } from "./notices.js";
-import { choice, empty, facts, flags, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
+import { aside, putAside, seen, setting } from "./notices.js";
+import { choice, decides, empty, facts, flags, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
 
 const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "patches to decide", "patch to decide"],
   ["failed", "agents failed in 24 h", "agent failed in 24 h"], ["commands_failed", "commands failed in 24 h", "command failed in 24 h"],
@@ -11,6 +11,8 @@ const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "pat
 
 const TOP = 8;
 
+/// What was not put aside. What wants a decision always counts.
+const fresh = (items, before = seen()) => items.filter((i) => decides(i) || !before.has(aside(i)));
 const waitingList = (items) => h("div.rows", null, items.map((i) => waitingRow(i)));
 
 /// Search, filter and order of a list of projects, kept while the page is open.
@@ -59,7 +61,7 @@ export function overview(draw) {
         h("dl.counts", null, COUNTS.map(([name, many, one]) => h("div", { class: d.counts[name] ? "" : "none" },
           h("dt", null, d.counts[name] === 1 && one ? one : many), h("dd", null, count(d.counts[name]))))),
         d.inbox_total ? section("Needs you first", h("a", { href: "#/inbox" }, `All ${count(d.inbox_total)}`),
-          part(use("/inbox"), (i) => waitingList(i.items.slice(0, TOP)))) : section("Needs you first", null, empty("Nothing waits for you.")),
+          part(use("/inbox"), (i) => (fresh(i.items).length ? waitingList(fresh(i.items).slice(0, TOP)) : empty("You have seen all of it.")))) : section("Needs you first", null, empty("Nothing waits for you.")),
         section("Projects", null, list(d.projects, NONE())),
       ])];
     },
@@ -67,15 +69,30 @@ export function overview(draw) {
 }
 
 export function inbox(draw) {
+  let only = "";
   return {
     title: () => "Inbox",
     render() {
       const r = use("/inbox");
-      return [title("Inbox", taken(r.data)), setting(draw), part(r, (d) => (d.items.length ? [
-        reads() && h("p.note.quiet", null, "This page is read-only. Decide on a patch or answer a run in Pi: /oms opens the Agent Hub."),
-        waitingList(d.items),
-        d.total > d.items.length && empty(`The first ${count(d.items.length)} of ${count(d.total)}.`),
-      ] : empty("Nothing waits for you.")))];
+      return [title("Inbox", taken(r.data)), setting(draw), part(r, (d) => {
+        if (!d.items.length) return empty("Nothing waits for you.");
+        const names = [...new Set(d.items.map((i) => i.project))].sort();
+        const here = names.includes(only) ? d.items.filter((i) => i.project === only) : d.items;
+        const now = fresh(here);
+        const old = here.filter((i) => !now.includes(i));
+        const news = now.filter((i) => !decides(i));
+        const put = (keys) => { putAside(keys, d.items); draw(); };
+        return [
+          reads() && h("p.note.quiet", null, "This page is read-only. Decide on a patch or answer a run in Pi: /oms opens the Agent Hub."),
+          h("div.tools", null,
+            names.length > 1 && h("label", null, "Project ", h("select", { onchange: (e) => { only = e.target.value; draw(); } },
+              h("option", { value: "", selected: !names.includes(only) }, "all"), names.map((n) => h("option", { value: n, selected: n === only }, n)))),
+            news.length > 0 && h("button", { type: "button", onclick: () => put(new Set([...seen(), ...news.map(aside)])) }, `Mark ${count(news.length)} as seen`)),
+          now.length ? waitingList(now) : empty("Nothing new here."),
+          old.length > 0 && section("Seen in this browser", h("button", { type: "button", onclick: () => put(new Set([...seen()].filter((k) => !old.some((i) => aside(i) === k)))) }, "Show as new"), waitingList(old)),
+          d.total > d.items.length && empty(`The first ${count(d.items.length)} of ${count(d.total)}.`),
+        ];
+      })];
     },
   };
 }

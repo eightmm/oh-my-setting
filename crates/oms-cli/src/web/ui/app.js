@@ -78,11 +78,12 @@ async function login(code) {
   trouble = null;
   draw();
   try {
-    const [chosen, level] = [theme(), notices.level()];
+    const [chosen, level, put] = [theme(), notices.level(), notices.seen()];
     await post("/login", { code: code.trim() });
     // The login clears what the browser kept.
     setTheme(chosen);
     notices.keep(level);
+    notices.putBack(put);
     session = "in";
   } catch (e) {
     trouble = e.message;

@@ -3,19 +3,20 @@
 //! appears. Only the user says that a directory is a moved project: nothing here is
 //! guessed, and no two projects become one.
 use super::{
-    ABANDONED, Counts, DAY, GITFILE, Place, Project, Session, ago, clean, common, find, gather,
-    goals, key, matter, seconds, waits,
+    ABANDONED, Counts, DAY, GITFILE, Place, Project, Session, ago, clean, common, failed, find,
+    gather, goals, key, matter, seconds, waits,
 };
 use crate::{
     config::{Config, Paths},
     goal::State,
-    remote,
+    machines, remote,
     runs::{lock, orphaned},
     scrub,
     store::{Store, write_atomic},
-    types::{Action, Failure, FailureKind, Result, RunRecord},
+    types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -1296,6 +1297,8 @@ pub struct Waiting {
     /// None for a goal.
     pub run: Option<String>,
     pub next: &'static str,
+    /// The kind of its failure, where one is known.
+    pub why: Option<Value>,
     pub at: i64,
     pub line: String,
 }
@@ -1309,7 +1312,8 @@ pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usi
         orphaned(&mut run);
         let recent = run.finished_at.is_some_and(|at| at >= now - DAY);
         let urgent = matter(&run, recent).filter(|(priority, ..)| *priority <= 3);
-        let Some((priority, kind, next)) = urgent.or_else(|| away(store, &run, recent)) else {
+        let quiet = || asks(&run, recent).or_else(|| away(store, &run, recent));
+        let Some((priority, kind, next)) = urgent.or_else(quiet) else {
             continue;
         };
         let at = run.finished_at.unwrap_or(run.created_at);
@@ -1325,6 +1329,7 @@ pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usi
                 project: own.map_or_else(elsewhere, Entry::shown),
                 kind,
                 line: format!("{} · {}", line(next, at), run.id),
+                why: why(&run),
                 run: Some(run.id),
                 next,
                 at,
@@ -1345,6 +1350,7 @@ pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usi
                 kind: "goal_paused",
                 run: None,
                 next,
+                why: None,
                 at,
                 line: line(next, at),
             },
@@ -1355,9 +1361,43 @@ pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usi
     (all.into_iter().take(INBOX).map(|(_, w)| w).collect(), total)
 }
 
-/// What only a remote job can need: its results are not all here.
+/// What failed, by the kind that OMS gave it: a name of ours and none of the worker's words.
+fn why(run: &RunRecord) -> Option<Value> {
+    if !failed(run.status) {
+        return None;
+    }
+    let cause = run.failure_cause.as_ref();
+    let cause = cause.and_then(|c| serde_json::to_value(c.cause).ok());
+    cause.or_else(|| serde_json::to_value(run.error.as_ref()?.kind).ok())
+}
+
+/// A run that nobody works on any more, or one that ended with a question to the user.
+fn asks(run: &RunRecord, recent: bool) -> Option<(u8, &'static str, &'static str)> {
+    if run.status == RunStatus::Orphaned {
+        return Some((
+            2,
+            "orphaned",
+            "open Pi or run `oms agents`, which settles it",
+        ));
+    }
+    let question = run.notes.as_ref()?.question.as_ref()?;
+    let open = question.needs_user && question.answered_by.is_none() && !run.decided();
+    (open && recent).then_some((1, "question", "answer it in Pi"))
+}
+
+/// What only a remote job can need: its results are not all here, or its machine has not
+/// let us in since the job was last seen. That says nothing about the job.
 fn away(store: &Store, run: &RunRecord, recent: bool) -> Option<(u8, &'static str, &'static str)> {
     let job = run.remote.as_deref()?;
+    if run.status.is_live() {
+        let last = machines::last(store, &job.machine)?;
+        let shut = matches!(
+            last.state,
+            machines::State::Unreachable | machines::State::LoginRequired
+        );
+        let next = "its state is as last seen; check the machine";
+        return (shut && last.at > job.seen_at).then_some((3, "connection_lost", next));
+    }
     let owed = recent && !job.results.is_empty() && remote::collection(store, job).is_none();
     owed.then_some((3, "collection_partial", "check collected files"))
 }
@@ -1385,7 +1425,7 @@ pub fn runs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Mode, RunStatus};
+    use crate::types::Mode;
     use serde_json::json;
     use std::{os::unix::fs::MetadataExt, time::Instant};
 
@@ -1807,6 +1847,27 @@ mod tests {
         );
         run(42, Succeeded, Action::Remote, &job("ended0", now, &[]));
         run(41, Failed, Action::Remote, &job("ended1", now, &["out/*"]));
+        run(40, Running, Action::Ask, &|_| ());
+        let asking = |answered: Option<&str>| {
+            serde_json::from_value(json!({"question":
+                {"id": "q", "text": "SECRET", "needs_user": true, "answered_by": answered}}))
+            .unwrap()
+        };
+        run(39, Succeeded, Action::Ask, &|r| {
+            r.notes = Some(asking(None))
+        });
+        run(38, Succeeded, Action::Ask, &|r| {
+            r.notes = Some(asking(Some("r1")))
+        });
+        run(37, Failed, Action::Ask, &|r| {
+            r.error = Some(Failure::new(FailureKind::QuotaExhausted, "SECRET"))
+        });
+        run(36, Starting, Action::Remote, &|r| {
+            job("running", now - 9, &[])(r);
+            r.remote.as_mut().unwrap().machine = "shut".into();
+        });
+        let shut = json!({"at": now - 5, "state": "unreachable", "detail": "SECRET"});
+        fs::write(store.machines().join("shut"), shut.to_string()).unwrap();
         let goal = json!({"cwd": repo, "state": "paused", "until": null, "objective": "SECRET"});
         fs::write(store.cache().join("goal-1"), goal.to_string()).unwrap();
         let known = discover(&store, &[], now).unwrap();
@@ -1820,17 +1881,23 @@ mod tests {
             [
                 ("goal_paused", "-"),
                 ("verification_failed", "r2"),
+                ("question", "r17"),
                 ("patch_review", "r1"),
+                ("agent_failed", "r19"),
+                ("orphaned", "r16"),
                 ("command_failed", "r15"),
                 ("interrupted", "r7"),
                 ("timed_out", "r6"),
                 ("command_failed", "r5"),
                 ("agent_failed", "r4"),
+                ("connection_lost", "r20"),
                 ("collection_partial", "r13"),
                 ("usage_reset", "r9"),
             ]
         );
         assert_eq!(total, all.len());
+        let why = all.iter().find(|w| w.run.as_deref() == Some("r19"));
+        assert_eq!(why.unwrap().why, Some(json!("quota_exhausted")));
         let own = &known.owner(&repo, now).unwrap().id;
         assert!(
             all.iter()
@@ -1840,7 +1907,7 @@ mod tests {
             all.iter()
                 .filter(|w| w.project == "far" && w.project_id.is_some())
                 .count(),
-            2
+            3
         );
         assert!(!serde_json::to_string(&all).unwrap().contains("SECRET"));
         let rows = board(&store, &known, "/", Vec::new(), now);
