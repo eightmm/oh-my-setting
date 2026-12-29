@@ -96,7 +96,8 @@ it looks at what would change, and says what speaks against it, such as a check 
 says so and does not try again: the action may have been carried out.
 
 A message goes only to the Pi process that has said, on the same connection, that the conversation
-is open in it. If two have it open, neither gets it. "Pi does not answer" means that nothing was
+is open in it. If two that answer have it open,
+neither gets it; one that does not answer is not counted. "Pi does not answer" means that nothing was
 sent; "it is not known whether" that Pi had the message and did not say what it did with it.
 Sending the same one again is safe, as Pi knows it by its id.
 
@@ -159,8 +160,9 @@ Every login sees the conversations, also one that only reads. Keys that OMS reco
 out. One of no known form, as that of your own gateway, it knows only if its variable
 ([`key_env`](providers.md#several-accounts)) is set where you start `oms web`, which then names those that are not.
 
-An open conversation is followed: new words appear after 1 to 2 seconds, and a Pi is asked only
-while a page follows one.
+An open conversation is followed: new words appear after 1 to 2 seconds. For that every open Pi is
+asked once a second which conversation it has, and only while a page follows one. The overview,
+opening a conversation and each action ask once.
 
 There is no terminal in the browser, and what Pi asks in a dialog is answered in its terminal; the
 page shows the question.

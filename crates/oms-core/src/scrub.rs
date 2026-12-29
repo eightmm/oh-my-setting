@@ -139,12 +139,16 @@ pub fn visible(text: &str, lines: bool) -> String {
         c.is_control()
             || matches!(
                 c,
-                '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{2028}' | '\u{2029}' | '\u{feff}'
+                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                    | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
             )
             || ('\u{200b}'..='\u{200f}').contains(&c)
             || ('\u{202a}'..='\u{202e}').contains(&c)
             || ('\u{2060}'..='\u{2069}').contains(&c)
+            || ('\u{fff9}'..='\u{fffb}').contains(&c)
             || ('\u{e0000}'..='\u{e007f}').contains(&c)
+            // An emoji needs only the selectors below U+FE10.
+            || ('\u{e0100}'..='\u{e01ef}').contains(&c)
     };
     let one = |c: char| match c {
         '\n' if lines => Some('\n'),

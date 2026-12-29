@@ -35,11 +35,9 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
-/// Sockets asked at most, the newest, and of the names in their directory.
+/// Pi processes that are there, at most, and names in their directory.
 const SOCKETS: usize = 256;
 const NAMES: usize = 4096;
-/// Conversations in a list.
-const LISTED: usize = 64;
 /// Connections of one look at once, and looks.
 const AT_ONCE: usize = 64;
 const LOOKS: usize = 4;
@@ -272,10 +270,20 @@ fn words(text: &str) -> Result<String, Refusal> {
     if text.len() > WORDS {
         return Err(Refusal::bad("the text is longer than 16 KiB"));
     }
-    // Emoji are joined by this one.
-    let hidden =
-        |c: &char| *c != '\u{200d}' && scrub::visible(c.encode_utf8(&mut [0; 4]), true).is_empty();
-    if let Some(c) = text.chars().find(hidden) {
+    // Emoji are joined by one hidden character, and one may choose how the character before it
+    // looks. More of them in a row would say something that nobody sees.
+    let mut before = None;
+    let mut hidden = |c: &char| {
+        let last = before.replace(*c);
+        match c {
+            '\u{200d}' => false,
+            '\u{fe00}'..='\u{fe0f}' => {
+                last.is_none_or(|l| matches!(l, '\u{200d}' | '\u{fe00}'..='\u{fe0f}'))
+            }
+            c => scrub::visible(c.encode_utf8(&mut [0; 4]), true).is_empty(),
+        }
+    };
+    if let Some(c) = text.chars().find(|c| hidden(c)) {
         let c = u32::from(c);
         return Err(Refusal::bad(format!(
             "the text holds a control or invisible character (U+{c:04X})"
@@ -440,7 +448,7 @@ impl Page {
             // Half a key is not known as one, and the other half may be on its way.
             let word = live
                 .text
-                .trim_end_matches(|c: char| !c.is_whitespace())
+                .trim_end_matches(|c: char| c.is_ascii_graphic())
                 .len();
             live.text.truncate(word);
             part(&mut live.text, &mut live.cut, true);
@@ -535,7 +543,6 @@ fn sockets(dir: &Path) -> Vec<(u32, PathBuf)> {
     let all = fs::read_dir(dir).into_iter().flatten().take(NAMES);
     let mut all: Vec<_> = all.filter_map(|e| one(e.ok()?)).collect();
     all.sort_by_key(|(at, pid, _)| Reverse((*at, *pid)));
-    all.truncate(SOCKETS);
     all.into_iter().map(|(_, pid, path)| (pid, path)).collect()
 }
 
@@ -563,7 +570,7 @@ impl Talk {
         let mut asked = JoinSet::new();
         let mut met = BTreeMap::new();
         loop {
-            while asked.len() < AT_ONCE
+            while asked.len() < AT_ONCE.min(SOCKETS - met.len())
                 && let Some((n, (pid, path))) = left.next()
             {
                 let want = want.map(ToString::to_string);
@@ -837,7 +844,7 @@ pub async fn list(server: &Arc<Server>, query: &Query<'_>) -> Result<Value, Refu
         let places = open.iter().map(|s| s.cwd.as_str());
         let places = places.chain(others.iter().map(|t| t.directory.as_str()));
         let own = owners(now.as_ref().map(|n| &n.registry), places);
-        let rows = open.iter().take(LISTED).map(|said| {
+        let rows = open.iter().map(|said| {
             let same = open.iter().filter(|s| s.session == said.session).count();
             said.row(same > 1, own.get(said.cwd.as_str()), &terminals)
         });
@@ -874,8 +881,7 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
     let (met, mut io) = open.swap_remove(0);
     let pid = met.pid;
     let Asked::Answer(answer) = ask(&mut io, &request, TALK).await else {
-        let secs = TALK.as_secs();
-        let why = format!("Pi (PID {pid}) did not answer in {secs} s");
+        let why = format!("Pi (PID {pid}) did not answer");
         return Err(unheard(&why));
     };
     let terminals = match met.pane {

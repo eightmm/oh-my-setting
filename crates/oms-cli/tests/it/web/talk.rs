@@ -308,7 +308,7 @@ fn what_pi_says_is_shown_without_keys_and_with_all_its_lines() {
         json!({"name": format!("about {key}"), "why": key, "asks": {"kind": "select",
             "title": format!("{} sk-ant-a1B2", "x ".repeat(506))}}),
     );
-    let live = json!({"text": format!("2B2\nnext {key} then\npassword: hunt"), "cut": 9});
+    let live = json!({"text": format!("2B2\nnext {key} then\n日本語の答え。hunt"), "cut": 9});
     let tools = json!([{"id": "c2", "name": "bash", "args": format!("command: echo {key}")}]);
     let more = json!({"entries": entries, "live": live, "tools": tools, "extra": key});
     let _pi = Pi::open(&rig, said, move |said, _| Some(talked(said, more.clone())));
@@ -334,7 +334,7 @@ fn what_pi_says_is_shown_without_keys_and_with_all_its_lines() {
     );
     assert_eq!(
         body["live"],
-        json!({"text": "next [redacted] then\npassword: ", "cut": 13})
+        json!({"text": "next [redacted] then\n日本語の答え。", "cut": 13})
     );
     assert_eq!(body["tools"][0]["args"], "command: echo [redacted]");
     // Only its owner can say which keys of no known form there are.
@@ -433,6 +433,11 @@ fn a_pi_that_says_nothing_or_nonsense_costs_a_moment_and_holds_up_nobody() {
     assert!(much.load(SeqCst) < 1024 * 1024, "{much:?}");
     let shown = web.read(&format!("/sessions/{S1}"));
     assert_eq!(shown["entries"].as_array().unwrap().len(), 7);
+    // What Pis that crashed since have left takes no place.
+    for pid in 1000..1300 {
+        drop(UnixListener::bind(full.with_file_name(format!("{pid}.sock"))).unwrap());
+    }
+    assert_eq!(web.get(&format!("/api/v1/sessions/{S1}")).status, 200);
     // It may be the one, and nobody can tell.
     let (status, kind, why) = web.get(&format!("/api/v1/sessions/{S2}")).refused();
     assert_eq!((status, kind.as_str()), (503, "silent"), "{why}");
@@ -464,7 +469,7 @@ fn an_answer_that_is_none_is_given_up_and_other_pages_do_not_wait() {
         assert!(began.elapsed() < Duration::from_secs(2), "others waited");
         never.join().unwrap()
     });
-    let why = "Pi (PID 40) did not answer in 3 s";
+    let why = "Pi (PID 40) did not answer";
     assert_eq!((never.0, &*never.1, &*never.2), (503, "silent", why));
     assert!((3..9).contains(&never.3.as_secs()), "{:?}", never.3);
 
@@ -768,6 +773,10 @@ fn nothing_that_hides_or_runs_something_gets_to_pi() {
         ("a\u{202e}b", &hidden("202E")),
         ("a\u{200b}b", &hidden("200B")),
         ("a\u{e0041}b", &hidden("E0041")),
+        ("a\u{e0141}b", &hidden("E0141")),
+        ("a\u{3164}b", &hidden("3164")),
+        ("a\u{fe0f}\u{fe01}", &hidden("FE01")),
+        ("a\u{200d}\u{fe01}", &hidden("FE01")),
         ("a\0b", &hidden("0000")),
         ("", "the text is empty"),
         (" \n\t\u{200d}", "the text is empty"),
@@ -828,7 +837,7 @@ fn nothing_that_hides_or_runs_something_gets_to_pi() {
     assert!(!rig.home.join(ACTIONS).exists());
 
     // What is only unusual gets there as it is, and an instruction may begin as it likes.
-    let text = "é\t👩\u{200d}💻 \"$(x)\"\r\n/quit";
+    let text = "é\t❤\u{fe0f}\u{200d}🔥 👩\u{200d}💻 \"$(x)\"\r\n/quit";
     assert_eq!(post(&web, &send, &with(json!({"text": text}))).status, 200);
     assert_eq!(pi.heard()[0]["text"], text.replace('\r', ""));
     let long = "\"".repeat(16 * 1024);
