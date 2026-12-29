@@ -8819,6 +8819,7 @@ fn remote_request_keys_reconcile_a_lost_submission_once_and_still_check_the_hold
         rig.git(&["rev-parse", "HEAD^{tree}"]).trim()
     );
     assert!(receipt["state"].is_string());
+    assert_eq!(receipt["told"], true, "{receipt}");
     let mut changed = words;
     changed[8] = "b.sh";
     assert!(err(&rig.cli(&changed)).contains("different work"));

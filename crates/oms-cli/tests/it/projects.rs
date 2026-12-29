@@ -572,7 +572,9 @@ fn a_goal_goes_along_with_its_project_out_of_another_one() {
             f["until"] = json!(oms_core::now() - 60);
         }
     });
-    let goal = json!({"cwd": inner, "state": "paused", "until": null, "objective": "x"});
+    let goal = json!({"cwd": inner, "state": "paused", "until": null, "objective": "x",
+        "id": "g", "ci": false, "items": [], "turns": 0, "max_turns": 9, "tokens": 0,
+        "idle": 0, "same": 0, "check_secs": 1, "checks": [], "started_at": 1});
     rig.put(&format!("{STATE}/cache/goal-1"), &goal.to_string());
     let rows = list(&rig);
     for (dir, waiting) in [(&moved, 1), (&outer, 0)] {

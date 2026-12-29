@@ -1562,6 +1562,15 @@ fn report(run: &RunRecord, text: &str) {
     {
         say!("{scope}\nFile list: oms result {} --files 1", run.id);
     }
+    for tried in &run.attempts {
+        let model = tried.model.as_deref().map(|m| format!("/{m}"));
+        let model = model.unwrap_or_default();
+        say!(
+            "tried first: {}{model}: {}",
+            tried.provider,
+            tried.error.message
+        );
+    }
     say!("{}", if text.is_empty() { &run.summary } else { text });
     if let Some(patch) = &run.patch {
         say!(

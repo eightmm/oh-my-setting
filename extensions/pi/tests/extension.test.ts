@@ -1928,6 +1928,7 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await until("the result: the user stopped it, so this session hears of it", () => r.notes.some((n) => n.startsWith("You stopped the turn: ")));
 	assert.equal(r.messages.length, 0);
 	await r.emit("before_agent_start", { messageType: "user", prompt: "go on" });
+	await r.emit("agent_start");
 	assert.equal(r.messages.length, 1);
 	await hand();
 	r.ctx.sessionManager.getSessionFile = () => "/x/old.jsonl";

@@ -3,7 +3,7 @@
 //! no Git, no SSH and no model, so it can be asked for often.
 use crate::{
     bench,
-    goal::State,
+    goal::{self, State},
     remote,
     runs::orphaned,
     store::Store,
@@ -52,6 +52,17 @@ pub struct Counts {
     pub done: u32,
     /// Write runs whose patch waits for the user's decision.
     pub patches: u32,
+}
+
+impl Counts {
+    pub fn add(&mut self, more: &Counts) {
+        self.running += more.running;
+        self.waiting += more.waiting;
+        self.failed += more.failed;
+        self.commands_failed += more.commands_failed;
+        self.done += more.done;
+        self.patches += more.patches;
+    }
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -340,13 +351,6 @@ pub fn keep(cwd: &str, runs: &mut Vec<RunRecord>) {
 }
 
 #[derive(Deserialize)]
-struct Aim {
-    cwd: String,
-    state: State,
-    until: Option<i64>,
-}
-
-#[derive(Deserialize)]
 struct Changes {
     root: PathBuf,
     entries: Vec<At>,
@@ -485,7 +489,7 @@ fn gather(
             ids.push(run.id.clone());
         }
     }
-    for (aim, touched) in goals(store) {
+    for (aim, touched) in goal::all(store) {
         let g = all.entry(scope(Path::new(&aim.cwd), touched)).or_default();
         match aim.state {
             State::Active => g.goals.active += 1,
@@ -550,7 +554,7 @@ fn gather(
         };
         let away = all.remove(&name).unwrap_or_default();
         let g = all.entry(local.clone()).or_default();
-        merge(&mut g.counts, &away.counts);
+        g.counts.add(&away.counts);
         g.actions.extend(away.actions);
         rank(&mut g.actions);
         g.ids.live.extend(away.ids.live);
@@ -676,33 +680,6 @@ fn count(c: &mut Counts, run: &RunRecord, recent: bool) {
     if waits(run) {
         c.patches += 1;
     }
-}
-
-fn merge(into: &mut Counts, from: &Counts) {
-    into.running += from.running;
-    into.waiting += from.waiting;
-    into.failed += from.failed;
-    into.commands_failed += from.commands_failed;
-    into.done += from.done;
-    into.patches += from.patches;
-}
-
-/// The goals that sessions keep, as far as they can be read, and when each was last
-/// touched.
-fn goals(store: &Store) -> Vec<(Aim, i64)> {
-    let Ok(all) = fs::read_dir(store.cache()) else {
-        return Vec::new();
-    };
-    let all = all.filter_map(|e| e.ok());
-    let mine = all.filter(|e| e.file_name().to_string_lossy().starts_with("goal-"));
-    // While one is saved its next version lies beside it, with an extension.
-    let mine = mine.filter(|e| e.path().extension().is_none());
-    let read = |e: fs::DirEntry| {
-        let touched = seconds(e.metadata().ok()?.modified().ok()?);
-        let aim = serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?;
-        Some((aim, touched))
-    };
-    mine.filter_map(read).collect()
 }
 
 fn seconds(time: SystemTime) -> i64 {
@@ -923,9 +900,10 @@ mod tests {
         ] {
             save(r);
         }
+        const WHOLE: &str = r#""id":"g","ci":false,"items":[],"turns":0,"max_turns":9,"tokens":0,"idle":0,"same":0,"check_secs":1,"checks":[],"started_at":1"#;
         let goal = |cwd: &Path, state: &str| {
             format!(
-                r#"{{"cwd":"{}","state":"{state}","until":{},"objective":"SECRET GOAL"}}"#,
+                r#"{{"cwd":"{}","state":"{state}","until":{},"objective":"SECRET GOAL",{WHOLE}}}"#,
                 s(cwd),
                 now + 600
             )

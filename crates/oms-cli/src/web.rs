@@ -11,13 +11,14 @@ use oms_core::{
     config::{Config, Paths, Tailscale},
     machines, process, remote,
     runs::Manager,
+    store::write_atomic,
     types::{Failure, FailureKind, ProcessId, Result},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     fs,
-    io::{ErrorKind, Read, Write},
+    io::{ErrorKind, Read},
     net::Ipv4Addr,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -233,24 +234,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Replaces a file of this user alone; a reader sees the old or the new one.
-fn keep(path: &Path, bytes: &[u8]) -> Result<()> {
-    let new = path.with_extension(format!("new-{}", std::process::id()));
-    let mut options = fs::OpenOptions::new();
-    let written = options
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&new)
-        .and_then(|mut f| f.write_all(bytes))
-        .and_then(|()| fs::rename(&new, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&new);
-    }
-    Ok(written?)
-}
-
 async fn serve(web: Web, json: bool) -> Result<ExitCode> {
     if web.control && web.tailscale.is_none() && !login::acts(Door::Local) {
         return Err(Failure::invalid(
@@ -349,7 +332,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         let code = login::new_code(&dir, told, web.control)?;
         let write = |record: &Record| {
             let text = json!(record).to_string();
-            keep(&dir.join("server.json"), text.as_bytes())
+            write_atomic(&dir.join("server.json"), text.as_bytes())
         };
         let mut client = None;
         let mut why = None;

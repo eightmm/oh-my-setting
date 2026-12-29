@@ -1322,8 +1322,9 @@ run("only a successful Pi compaction bridges local goal state, once per projecte
 	await pending;
 	assert.deepEqual(await projected(), messages);
 	// Pi keeps all of an earlier summary, so an overgrown one is told its limits; a small one is Pi's alone.
-	for (const [size, told] of [[40_000, false], [40_001, true]] as const) {
-		const preparation = { previousSummary: "s".repeat(size), fileOps: { read: new Set(), written: new Set(), edited: new Set() } };
+	// With no new message Pi stores the earlier one as it stands, so nothing is added to it.
+	for (const [size, more, told] of [[40_000, [{}], false], [40_001, [{}], true], [40_001, [], false]] as const) {
+		const preparation = { messagesToSummarize: more, previousSummary: "s".repeat(size), fileOps: { read: new Set(), written: new Set(), edited: new Set() } };
 		await r.emit("session_before_compact", { preparation, branchEntries: [] });
 		assert.ok(preparation.previousSummary.startsWith("s".repeat(size)));
 		assert.equal(/\[Limits of this update[^]*Write at most 40000 [^]*the user's constraints/.test(preparation.previousSummary), told);
@@ -1336,7 +1337,7 @@ run("only a successful Pi compaction bridges local goal state, once per projecte
 	for (const [entry, trim] of [[original, true], [{ ...original, fromHook: true }, false],
 		[{ ...original, summary: "other branch" }, false], [{ ...original, details: { ...details, readFiles: [] } }, false]] as const) {
 		const fileOps = { read: new Set(["a.txt"]), edited: new Set(["b.txt"]), written: new Set() };
-		const preparation = { previousSummary: previous, fileOps };
+		const preparation = { messagesToSummarize: [{}], previousSummary: previous, fileOps };
 		await r.emit("session_before_compact", { preparation, branchEntries: [entry] });
 		if (trim) assert.equal(preparation.previousSummary, text);
 		else assert.ok(preparation.previousSummary.startsWith(previous));

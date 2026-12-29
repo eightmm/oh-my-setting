@@ -1,7 +1,7 @@
 //! Who may read, and who may act: a browser that was given a code of this user's terminal,
 //! by the cookie it got for it. Being on this computer or in the same network is no login.
-use super::{hex, keep, random};
-use oms_core::types::Result;
+use super::{hex, random};
+use oms_core::{store::write_atomic, types::Result};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -96,7 +96,7 @@ pub fn new_code(dir: &Path, local: bool, control: bool) -> Result<String> {
 }
 
 fn save(dir: &Path, code: &Code) -> Result<()> {
-    keep(
+    write_atomic(
         &dir.join("code"),
         serde_json::json!(code).to_string().as_bytes(),
     )
@@ -193,7 +193,7 @@ impl Logins {
     }
 
     fn write(&self, sessions: &[Session]) -> Result<()> {
-        keep(
+        write_atomic(
             &self.dir.join("logins.json"),
             serde_json::json!(sessions).to_string().as_bytes(),
         )

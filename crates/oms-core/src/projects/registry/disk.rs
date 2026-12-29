@@ -70,9 +70,14 @@ impl Spot {
 
     /// When its Git directory was made, if the file system tells.
     pub fn born(&self) -> Option<i64> {
-        let nanos: i64 = self.ident.as_ref()?.split(':').nth(2)?.parse().ok()?;
-        Some(nanos / 1_000_000_000)
+        born(self.ident.as_ref()?)
     }
+}
+
+/// When the directory with this identity was made, in seconds, if that is known.
+pub(super) fn born(ident: &str) -> Option<i64> {
+    let nanos: i64 = ident.split(':').nth(2)?.parse().ok()?;
+    Some(nanos / 1_000_000_000)
 }
 
 pub(super) fn look(path: &Path) -> Found {

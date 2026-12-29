@@ -343,7 +343,8 @@ function previousText({ preparation, branchEntries }: SessionBeforeCompactEvent,
 /** Pi asks to preserve all of the earlier summary, so in a long session it only grows. */
 function foldSummary(event: SessionBeforeCompactEvent): void {
 	const { preparation } = event;
-	if (!preparation.previousSummary || preparation.previousSummary.length <= SUMMARY) return;
+	// With nothing new Pi keeps the earlier summary as it stands, and a note would stay in it.
+	if (!preparation.previousSummary || preparation.previousSummary.length <= SUMMARY || !preparation.messagesToSummarize.length) return;
 	preparation.previousSummary = previousText(event, preparation.previousSummary);
 	const size = preparation.previousSummary.length;
 	if (size <= SUMMARY) return;
