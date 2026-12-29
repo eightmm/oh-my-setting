@@ -109,6 +109,7 @@ const RULE = /^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$/;
 const ROW = /^\s*\|/;
 /// What stands below the head of a table, and only there.
 const BELOW = /^[\s|:-]*-[\s|:-]*$/;
+const headed = (lines, i) => ROW.test(lines[i]) && lines[i + 1]?.includes("|") && BELOW.test(lines[i + 1]);
 const ITEM = /^(\s*)(?:[-*+]|(\d{1,4})[.)])\s+(.*)$/;
 const TASK = /^\[([ xX])\]\s+/;
 /// A formula of more lines, from the start of one.
@@ -221,9 +222,9 @@ function blocks(lines, links, deep) {
     } else if (RULE.test(line)) {
       flush();
       put(h("hr"));
-    } else if (ROW.test(line) && BELOW.test(lines[i + 1] ?? "")) {
+    } else if (headed(lines, i)) {
       flush();
-      const body = [line];
+      const body = [line, lines[++i]];
       while (i + 1 < lines.length && ROW.test(lines[i + 1])) body.push(lines[++i]);
       put(table(body, links));
     } else if (sign) {

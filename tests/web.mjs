@@ -155,6 +155,8 @@ test("a | in a formula or in code splits no cell, and columns stand as they say"
   const all = markdown("| $P(a|b)$ | n | c |\n|:--|--:|:-:|\n| `x|y` | \\(|q|\\) | $5 | 6$ |\n| a \\| b | **$\\|v\\|$** |\n");
   assert.deepEqual([of("th", all), of("td", all)].map((c) => c.map((n) => n.textContent)), [["$P(a|b)$", "n", "c"], ["x|y", "$|q|$", "$5", "a | b", "$\\|v\\|$", ""]]);
   assert.deepEqual(of("td", all).slice(0, 3).map((n) => n.className), ["", "right", "middle"]);
+  assert.equal(of("td", markdown("| a | b |\n---|---\n| 1 | 2 |")).length, 2);
+  assert.equal(markdown("| a |\n- b").textContent, "| a |\u2022b");
   assert.equal(markdown(`|a|\n|-|\n${"|b|\n".repeat(30)}`).find("tall").length, 1);
 });
 
