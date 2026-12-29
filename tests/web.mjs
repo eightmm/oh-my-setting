@@ -1318,6 +1318,42 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.match(show().textContent, /other is not reachable from here: type \/reload in it/);
 });
 
+test("the overview leads with every saved plan and a week of worker usage, even without trends", async () => {
+  const { overview } = await import(new URL("views.js", ui));
+  const { now } = await import(new URL("dom.js", ui));
+  const at = Math.floor(now());
+  const q = { login: "work", window: "weekly", last_at: at - 60, last_used: 99.75, resets_at: at + 3600 };
+  const plans = [q, { ...q, window: "5h", resets_at: at }, { ...q, login: "lab", last_used: 0, resets_at: null, valid_until: at - 1 },
+    { ...q, login: "else", last_used: 100, kept: true }];
+  const groups = [{ runs: 2, unmeasured: 1, input_tokens: 1250, output_tokens: 50, cached_tokens: 250, cache_read_input: 1250 }];
+  for (const readings of [plans, []]) {
+    forget();
+    const asked = [];
+    answer = (path) => {
+      asked.push(path);
+      if (path.startsWith("/usage")) return { plans: readings, unreported: ["other"], summary: { groups, quota: [{ ...q, login: "old" }] } };
+      return { projects: [], counts: { done: 0 }, machines: [], jobs: [], sessions: [], others: [], silent: [] };
+    };
+    const view = overview();
+    const draw = () => { begin(); const node = new Node(); node.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return node; };
+    await until("quota", () => draw().textContent.includes("Remaining quota unknown: other"));
+    const page = draw();
+    assert.equal(page.find("plan").length, readings.length);
+    assert.ok(page.textContent.indexOf("Plan limits") < page.textContent.indexOf("Projects"));
+    assert.match(page.textContent, /at least 1,250.*at least 50.*at least 250/);
+    assert.deepEqual(asked.filter((p) => p.startsWith("/usage")), ["/usage?days=7&by=provider&plans=1"]);
+    if (readings.length) {
+      const [small, reset, stale, none] = page.find("plan");
+      assert.match(small.textContent, /<1% left/);
+      for (const unknown of [reset, stale]) {
+        assert.match(unknown.textContent, /unknown/);
+        assert.ok(!unknown.querySelector("progress"));
+      }
+      assert.match(none.textContent, /0% left.*old reading/);
+    } else assert.match(page.textContent, /No plan readings.*oms status/);
+  }
+});
+
 /// The page of a run or of a project beside the sessions `open`, for a login that may act unless `read_only`.
 function beside(make, open, { run = null, post, read_only = false, patch = null, place = {} } = {}) {
   sent = [];

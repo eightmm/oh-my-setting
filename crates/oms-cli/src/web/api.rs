@@ -342,7 +342,8 @@ async fn read(
             reading(server, move |server| Ok(jobs(server, now.as_deref(), None))).await
         }
         ["usage"] => {
-            query.only(&["days", "by"])?;
+            query.only(&["days", "by", "plans"])?;
+            let plans = query.get("plans") == Some("1");
             let days: i64 = query.number("days")?.unwrap_or(7);
             if !(1..=90).contains(&days) {
                 return Err(Refusal::bad("`days` is 1 to 90"));
@@ -352,7 +353,12 @@ async fn read(
                 .map_err(|_| Refusal::bad("`by` is provider, login, model, route or action"))?;
             reading(server, move |server| {
                 let summary = usage::summary(&server.manager.store, days * projects::DAY, by);
-                Ok(json!({"summary": summary}))
+                if plans {
+                    let (plans, unreported) = usage::allowances(&server.manager, &summary.quota);
+                    Ok(json!({"summary": summary, "plans": plans, "unreported": unreported}))
+                } else {
+                    Ok(json!({"summary": summary}))
+                }
             })
             .await
         }

@@ -118,13 +118,17 @@ impl Manager {
         self.logins.iter().find(|(l, _)| l.id == id)
     }
 
+    /// The saved reading alone, without rebuilding model observations or probing a CLI.
+    pub(crate) fn saved_login(&self, login: &Login) -> Option<cache::Reading<Status>> {
+        let key = billing::probe_key(&self.cfg, login)?;
+        cache::peek(&self.store, &cache::name("provider", &[&key]))
+    }
+
     /// The last state a session of this user read for a login, without asking its CLI.
     /// Without one only the program is known, and `checked_at` is 0.
     pub fn kept_status(&self, id: &str) -> Option<Status> {
         let (login, _) = self.login(id)?;
-        let key = billing::probe_key(&self.cfg, login);
-        let name = key.map(|k| cache::name("provider", &[&k]));
-        let kept = name.and_then(|n| cache::peek::<Status>(&self.store, &n)?.value);
+        let kept = self.saved_login(login).and_then(|r| r.value);
         let mut status = kept.unwrap_or_else(|| Status {
             provider: login.kind.id().into(),
             program: login.kind.find(&self.cfg),

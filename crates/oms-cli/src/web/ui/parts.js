@@ -275,13 +275,18 @@ export function projectRow(p) {
 
 /// How much of a plan is left, as its provider last said it.
 export function plan(q) {
-  const left = typeof q.last_used === "number" ? Math.max(0, Math.min(100, 100 - q.last_used)) : null;
+  const valid = Number.isFinite(q.last_used) && q.last_used >= 0 && !(q.valid_until <= now());
+  const left = valid ? Math.max(0, 100 - q.last_used) : null;
+  const reset = typeof q.resets_at === "number" ? q.resets_at : null;
   // What was said before the window began anew says nothing of this one.
-  const over = q.resets_at && q.resets_at < now();
+  const over = reset !== null && reset <= now();
+  const percent = left > 0 && left < 1 ? "<1" : Math.floor(left);
   return h("div.plan", { "data-key": `${q.login} ${q.window}` },
-    h("span.name", null, h("b", null, q.login), ` ${q.window}`), h("span.num", null, over ? "began anew" : left === null ? "unknown" : `${Math.round(left)}% left`),
-    h("progress", { max: 100, value: over || left === null ? 0 : left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": `${q.login} ${q.window}, left` }),
-    h("span.meta", null, h("span", null, q.resets_at && !over ? `resets ${age(q.resets_at)}` : "no reset known"), h("span", null, "read ", when(q.last_at))));
+    h("span.name", null, h("b", null, q.login), ` ${q.window}`), h("span.num", null, over ? "reset · unknown" : left === null ? "unknown" : `${percent}% left`),
+    !over && left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": `${q.login} ${q.window}, left` }),
+    h("span.meta", null,
+      h("span", null, reset === null ? "no reset known" : `${over ? "reset" : "resets"} ${age(reset)} \u00b7 ${stamp(reset).slice(0, 16)}`),
+      h("span", null, "read ", when(q.last_at)), q.kept && h("span.tag", null, "old reading")));
 }
 
 export function tokens(u) {

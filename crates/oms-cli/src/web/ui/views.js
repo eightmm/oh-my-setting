@@ -109,6 +109,36 @@ function board(projects) {
   });
 }
 
+/// What the runs of all providers used together. What no run reported is unknown, not none.
+function spent(groups) {
+  const sum = (key) => groups.reduce((n, g) => n + (g[key] ?? 0), 0);
+  const runs = sum("runs");
+  const unmeasured = sum("unmeasured");
+  const amount = (n, partly) => Number.isSafeInteger(n) ? `${partly ? "at least " : ""}${count(n)}` : "unknown";
+  const tokens = (key, open) => (runs && unmeasured === runs ? "unknown" : amount(sum(key), unmeasured > 0 || groups.some((g) => g[open])));
+  const reported = groups.some((g) => typeof g.cached_tokens === "number");
+  const partly = unmeasured > 0 || sum("cache_read_input") < sum("input_tokens") || groups.some((g) => g.input_incomplete);
+  const cached = reported ? amount(sum("cached_tokens"), partly) : runs ? "unknown" : "0";
+  return facts([["Worker runs, 7 days", count(runs)], ["Input tokens", tokens("input_tokens", "input_incomplete")],
+    ["Output tokens", tokens("output_tokens", "output_incomplete")], ["Cache reads, part of input", cached]], "spent");
+}
+
+/// What is left of each plan and what a week used, above everything else on the main page.
+function remaining() {
+  return h("section.quota", { "data-key": "quota" },
+    h("div.title", null, h("h2", null, "Plan limits and usage"), h("a", { href: "#/usage" }, "Usage")),
+    part(use("/usage?days=7&by=provider&plans=1"), ({ summary: s, plans, unreported }) => {
+      const all = plans ?? s.quota ?? [];
+      const silent = unreported ?? [];
+      return [
+        all.length ? h("div.plans", null, all.map(plan))
+          : empty("No plan readings yet. Run ", h("code", null, "oms status"), " on the OMS host to check your providers."),
+        silent.length > 0 && empty(`Remaining quota unknown: ${silent.join(", ")}.`),
+        s.groups && spent(s.groups),
+      ];
+    }));
+}
+
 const HERE = ["available", "registered"];
 export function overview() {
   return {
@@ -124,6 +154,7 @@ export function overview() {
         return h("div.home", null,
           h("header", null, h("h1", { tabindex: "-1" }, standing(d)),
             h("p.quiet", null, h("span", null, `${count(c.done)} done and ${count(failed)} failed in 24 hours`), taken(d))),
+          remaining(),
           d.inbox_total > 0 && h("section.first", { "data-key": "first" }, h("div.title", null, h("h2", null, "Waits for you"), h("a", { href: "#/inbox" }, `All ${count(d.inbox_total)}`)),
             part(use("/inbox"), (i) => (fresh(i.items).length ? waitingList(fresh(i.items).slice(0, TOP)) : empty("You have seen all of it.")))),
           h("section.board", { "data-key": "board" }, h("div.title", null, h("h2", null, "Projects"), h("a", { href: "#/projects" }, `All ${count(d.projects.length)}`)), board(d.projects)),
@@ -134,7 +165,6 @@ export function overview() {
               const on = j.jobs.filter((x) => x.live);
               return on.length ? section("On other machines", h("a", { href: "#/jobs" }, "All jobs"), h("div.rows", null, on.slice(0, AT_WORK).map(jobRow))) : null;
             }),
-            part(use("/usage?days=7&by=provider"), ({ summary: s }) => (s.quota.length ? section("Plans", h("a", { href: "#/usage" }, "Usage"), h("div.plans", null, s.quota.map(plan))) : null)),
             part(use("/machines"), (m) => {
               const on = m.machines.filter((x) => HERE.includes(x.state));
               const off = m.machines.length - on.length;
