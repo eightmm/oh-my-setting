@@ -24,6 +24,9 @@ const OPEN_SECS: i64 = 24 * 3600;
 pub struct Patch {
     /// Counted over the whole patch, in its order; the first ones of very many.
     pub files: Vec<Changed>,
+    /// How many files it has after those.
+    #[serde(skip)]
+    pub more: usize,
     /// Not redacted: it has to show what would be applied.
     pub text: String,
     /// Bytes at the end that are not in `text`.
@@ -48,12 +51,14 @@ fn prefix(patch: &Path, limit: u64) -> Result<(String, u64)> {
     Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
 }
 
-async fn read(patch: &Path) -> Result<Patch> {
-    let (text, cut) = prefix(patch, MAX_TEXT)?;
+async fn read(patch: &Path, limit: u64) -> Result<Patch> {
+    let (text, cut) = prefix(patch, limit)?;
     let mut files = workspace::counts(patch).await?;
+    let more = files.len().saturating_sub(MAX_FILES);
     files.truncate(MAX_FILES);
     Ok(Patch {
         files,
+        more,
         text,
         cut,
         tree: None,
@@ -189,13 +194,18 @@ impl Api {
 
 impl Manager {
     pub async fn patch(&self, id: &str) -> Result<Patch> {
+        self.patch_up_to(id, MAX_TEXT).await
+    }
+
+    /// With more of its text, for who can go on reading.
+    pub async fn patch_up_to(&self, id: &str, limit: u64) -> Result<Patch> {
         let run = self.get(id)?;
         if run.patch.is_none() {
             return Err(crate::types::Failure::invalid(format!(
                 "run {id} has no patch"
             )));
         }
-        let mut patch = read(&self.store.patch(id)).await?;
+        let mut patch = read(&self.store.patch(id), limit).await?;
         patch.tree = run.patch_identity.map(|identity| identity.tree);
         Ok(patch)
     }

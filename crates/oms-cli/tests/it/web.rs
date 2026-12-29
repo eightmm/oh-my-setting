@@ -2541,6 +2541,124 @@ fn a_file_that_moved_is_applied_with_its_old_name() {
     assert_eq!(web.read("/inbox")["total"], 0, "nothing is left to decide");
 }
 
+/// The text of a file as a patch that adds it has it.
+fn added(name: &str, lines: &[String]) -> String {
+    let n = lines.len();
+    let head = format!("diff --git a/{name} b/{name}\nnew file mode 100644\n--- /dev/null\n");
+    let text: String = lines.iter().map(|l| format!("+{l}\n")).collect();
+    format!("{head}+++ b/{name}\n@@ -0,0 +1,{n} @@\n{text}")
+}
+
+#[test]
+fn a_long_patch_is_read_to_its_end_and_no_page_shows_half_a_key() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let how = json!({"action": "delegate", "mode": "write", "provider": "claude"});
+    let run = client.finish("FAKE=edit", how);
+    let id = run["id"].as_str().unwrap();
+    let change = rig.home.join(STATE).join("runs").join(id);
+    let change = change.join("change.patch");
+    let page = 512 * 1024;
+    let line = "all is well here, and it goes on".to_string();
+    let filler = |bytes: usize| vec![line.clone(); bytes / (line.len() + 2)];
+    // A private key lies across the first border, the name of a password and the word itself
+    // across the second, and one line is longer than a page.
+    let secret = "PRIVATE KEY-----";
+    let body = "MIIEowIBAAKCAQEA0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKL".to_string();
+    let mut lines = filler(page - 700);
+    lines.push(format!("-----BEGIN {secret}"));
+    lines.extend(vec![body.clone(); 40]);
+    lines.push(format!("-----END {secret}"));
+    let first = added("first", &lines);
+    let begins = first.find("-----BEGIN").unwrap();
+    assert!(begins < page && first.len() > page + 1000);
+    let mut lines = filler(page - 40);
+    lines.push("password:".into());
+    lines.push("Tr0ub4dor".into());
+    lines.push("x".repeat(page + 5000));
+    lines.push("the end".into());
+    let whole = first + &added("second", &lines) + &added("third", &filler(3000));
+    fs::write(&change, &whole).unwrap();
+
+    let web = Web::known(&rig);
+    let at = |offset: u64| web.read(&format!("/runs/{id}/patch?offset={offset}"));
+    let mut seen = String::new();
+    let (mut offset, mut pages) = (0, 0);
+    loop {
+        let got = at(offset);
+        let text = got["text"].as_str().unwrap();
+        assert!(
+            text.ends_with('\n') && !text.contains(&body[..20]),
+            "{offset}"
+        );
+        assert_eq!(
+            (&got["redacted"], &got["tree"]),
+            (&json!(true), &at(0)["tree"])
+        );
+        assert_eq!(got["files"].is_array(), offset == 0);
+        seen += text;
+        pages += 1;
+        let Some(next) = got["next"].as_u64() else {
+            assert_eq!(got["cut"], 0);
+            break;
+        };
+        assert_eq!(next, seen.len() as u64);
+        assert!(got["cut"].as_u64().unwrap() > 0);
+        offset = next;
+    }
+    assert!(pages >= 3, "{pages}");
+    assert!(seen.contains("+[redacted]") && seen.contains("+the end\n"));
+    // All else is there, once and in its order.
+    let kept = |text: &str| -> Vec<String> {
+        let lines = text
+            .lines()
+            .filter(|l| l.contains("well") || l.starts_with("diff"));
+        lines.map(Into::into).collect()
+    };
+    assert!(kept(&seen) == kept(&whole));
+    for wrong in ["7", "99999999", "-1", "x"] {
+        let got = web.get(&format!("/api/v1/runs/{id}/patch?offset={wrong}"));
+        assert_eq!((got.status, got.kind()), (400, "invalid_request".into()));
+    }
+
+    // Of a still longer one it says how much was never there to be read.
+    let huge = added("huge", &vec!["y".repeat(1022); 9 * 1024]);
+    fs::write(&change, &huge).unwrap();
+    let head = huge.find("+y").unwrap();
+    let last = head + (8 * 1024 * 1024 - head) / 1024 * 1024 - 1024;
+    let got = at(last as u64);
+    assert_eq!(got["text"].as_str().unwrap().len(), 1024);
+    let left = huge.len() - last - 1024;
+    assert_eq!((&got["next"], &got["cut"]), (&Value::Null, &json!(left)));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_patch_of_very_many_files_is_applied_whole_or_two_hundred_at_a_time() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=many", json!({}));
+    let web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    let shown = web.read(&format!("/runs/{id}/patch"));
+    let names = shown["files"].as_array().unwrap().iter();
+    let names: Vec<_> = names.map(|f| f["path"].as_str().unwrap()).collect();
+    assert_eq!((names.len(), &shown["more_files"]), (2000, &json!(100)));
+    let got = offer.send(&web, json!({"files": names[..201], "dry_run": true}));
+    assert_eq!((got.status, got.kind()), (400, "invalid_request".into()));
+    let got = offer.send(&web, json!({"files": names[..200]}));
+    assert_eq!(
+        (got.status, &got.json()["total"]),
+        (200, &json!(200)),
+        "{}",
+        got.body
+    );
+    assert_eq!(fs::read_dir(rig.repo.join("many")).unwrap().count(), 200);
+    // Without names it is all of them, also those that the page cannot name.
+    let got = offer.send(&web, json!({"dry_run": true}));
+    assert_eq!((got.status, &got.json()["total"]), (200, &json!(2100)));
+}
+
 /// A terminal would take all that follows such a character for its own.
 #[test]
 fn a_patch_hides_nothing_behind_control_characters() {

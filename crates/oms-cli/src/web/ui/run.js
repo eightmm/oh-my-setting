@@ -265,7 +265,10 @@ export function runView(id, asked, draw) {
         // Drawn again only when it is another patch, or folds and place would be lost.
         if (patch?.got.text !== got.text || patch.got.tree !== got.tree) {
           const chosen = new Set();
-          patch = { got, chosen, el: diff(got, chosen, draw), unpick: () => { patch = null; draw(); } };
+          // What is still not shown of it changes as the user reads on.
+          const mine = { ...got };
+          const more = (offset) => get(`${path}/patch?offset=${offset}`);
+          patch = { got: mine, chosen, el: diff(mine, more, draw, chosen), unpick: () => { patch = null; draw(); } };
           draw(); // what can be done with it is known now
         }
         if (patch.el.parentNode !== slot) slot.replaceChildren(patch.el);

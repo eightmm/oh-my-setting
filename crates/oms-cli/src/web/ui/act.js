@@ -34,7 +34,7 @@ function warnings(run, got, look) {
     !run.verified && !run.verify_pending && "No check was asked for.",
     run.status !== "succeeded" && "The run did not succeed: this is a partial patch.",
     look.left_out?.length && `Submodules are left out: ${names(look.left_out)}.`,
-    got.cut && `${count(got.cut)} bytes of the patch are not shown on this page.`,
+    got.cut && `${count(got.cut)} bytes of the patch are not shown on this page${got.next ? " yet" : ""}.`,
     got.redacted && "Keys in it are hidden on this page and will be written as they are.",
   ].filter(Boolean).map((text) => note("warn", text));
 }
@@ -102,7 +102,7 @@ export class Actions {
     const n = chosen?.size;
     const mine = got?.tree && !run.of;
     // All of them are asked for without names, however many.
-    const files = n === got?.files.length ? null : [...(chosen || [])];
+    const files = got && n === got.files.length + (got.more_files || 0) ? null : [...(chosen || [])];
     const apply = (files) => () => this.apply(run, shown, files, project);
     return [
       h("div.tools", null,

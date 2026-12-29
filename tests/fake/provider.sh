@@ -207,6 +207,7 @@ secret) begin; say "found $(cat "$HOME/secret")"; end "found $(cat "$HOME/secret
 firstline) begin; sed -i '1s/.*/first/' a.txt; say "edited"; end "edited" ;;
 lastline) begin; sed -i '$s/.*/last/' a.txt; say "edited"; end "edited" ;;
 edit) begin; echo "by $me" >"made-by-$me"; echo changed >a.txt; say "edited"; end "edited" ;;
+many) begin; mkdir many; (cd many && seq 2100 | split -l 1 -a 3 - f); say "made"; end "made" ;;
 moves) begin; mv a.txt b.txt; printf 'new\033]0;\nunseen\n' >c.txt; say "moved"; end "moved" ;;
 question|userquestion) begin; audience=technical; [ "$mode" != userquestion ] || audience=user
     text="Need a decision.\nCheck: claimed passed\nUnresolved: runtime\nLimit: no input\nNext: retry\nQuestion ($audience): use A or B?"

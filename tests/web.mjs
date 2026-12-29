@@ -9,15 +9,17 @@ class Node {
   dataset = {};
   style = {};
   isConnected = true;
-  append(...all) { this.childNodes.push(...all.map((n) => (n instanceof Node ? n : Object.assign(new Node(), { data: n })))); }
+  append(...all) { for (const n of all) this.appendChild(n instanceof Node ? n : Object.assign(new Node(), { data: n })); }
+  appendChild(n) { n.remove(); n.parentNode = this; this.childNodes.push(n); return n; }
   prepend(...all) { this.childNodes.unshift(...all); }
-  replaceChildren(...all) { this.childNodes = []; this.append(...all); }
-  remove() {}
+  replaceChildren(...all) { for (const n of this.childNodes) n.parentNode = null; this.childNodes = []; this.append(...all); }
+  remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter((n) => n !== this); this.parentNode = null; }
   showModal() { this.open = true; }
   close() { this.open = false; }
   setAttribute(name, value) { this[name] = value; }
   getBoundingClientRect() { return { top: 0 }; }
   get textContent() { return this.data ?? this.childNodes.map((n) => n.textContent).join(""); }
+  set textContent(text) { this.replaceChildren(text); }
   find(cls) { return this.className.split(" ").includes(cls) ? [this] : this.childNodes.flatMap((n) => n.find(cls)); }
 }
 const dialog = new Node();
@@ -34,7 +36,7 @@ Object.assign(globalThis, {
   Notification, matchMedia: (query) => ({ matches: query.includes("any-") ? !fingers : fingers }),
   localStorage: { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) },
   Node, innerHeight: 0, scrollY: 0, scrollTo() {}, requestAnimationFrame: setImmediate,
-  IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
+  IntersectionObserver: class { constructor(seen) { this.seen = seen; } observe(target) { this.seen([{ target, isIntersecting: true }]); } unobserve() {} disconnect() {} },
   document: { getElementById: () => dialog, createElement: (nodeName) => Object.assign(new Node(), { nodeName }), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
 });
 
@@ -64,6 +66,7 @@ const { Output } = await import(new URL("lines.js", ui));
 const { inbox, project } = await import(new URL("views.js", ui));
 const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
+const { diff } = await import(new URL("diff.js", ui));
 const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
 
@@ -423,7 +426,7 @@ function acting(run, post, { files = [{ path: "a.txt", added: 1, deleted: 1 }], 
     await until(word, () => button(draw(), word));
     button(draw(), word).onclick();
   };
-  return { draw, text, press, confirm: (word) => button(dialog, word).onclick() };
+  return { draw, slot, text, press, confirm: (word) => button(dialog, word).onclick() };
 }
 const buttons = (node) => (node.onclick ? [node.textContent] : node.childNodes.flatMap(buttons));
 const offered = (draw) => buttons(draw()).filter((b) => b.endsWith("\u2026"));
@@ -536,6 +539,63 @@ async function noticing(name, allowed = "granted") {
   await until("it is switched", () => drawn);
   assert.equal(target.value, allowed === "granted" ? name : "off");
 }
+test("a patch is read page by page, and an apply knows what was not shown", async () => {
+  const files = [{ path: "a", added: 3, deleted: 0 }, { path: "b", added: 1, deleted: 0 }, { path: "c", added: 1, deleted: 0 }];
+  const text = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1,3 @@\n+one\n+two\n";
+  const next = { 90: { text: "+diff --git a/x b/x\ndiff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n+bee\n", next: 190, cut: 60, tree: "t" }, 190: { text: "diff --git a/c b/c\n--- a/c\n+++ b/c\n@@ -1 +1 @@\n+sea\n", next: null, cut: 9, tree: "t" } };
+  const first = { files, more_files: 2, text, next: 90, cut: 160, tree: "t" };
+  let fail = true;
+  let heard = 0;
+  const got = { ...first };
+  const el = diff(got, async (offset) => { if (fail) throw new Error("no answer"); return next[offset]; }, () => { heard += 1; }, new Set());
+  const lines = () => el.find("file").map((f) => f.find("line").map((l) => `${l.childNodes[0]["data-now"] ?? ""}${l.textContent}`).slice(1).join("|"));
+  assert.deepEqual(lines(), ["1+one|2+two"]);
+  assert.match(el.textContent, /its last 160 bytes are not shown yet.*5 files.*b\+1 -0 not in the part shown.*and 2 files more\./s);
+  button(el, "Show more").onclick();
+  await until("it says so", () => /Could not load more: no answer\./.test(el.textContent));
+  assert.equal(got.cut, 160);
+  fail = false;
+  button(el, "Show more").onclick();
+  await until("the next page", () => got.cut === 60);
+  assert.doesNotMatch(el.textContent, /Could not load|b\+1 -0 not in/);
+  assert.deepEqual(lines(), ["1+one|2+two|3+diff --git a/x b/x", "1+bee"], "a line of the first file is no header");
+  button(el, "Show more").onclick();
+  await until("the last page", () => heard === 3);
+  assert.match(el.textContent, /its last 9 bytes are not shown here\. Read it whole.*The rest is not shown here\.$/s);
+  assert.equal(button(el, "Show more"), undefined);
+  assert.equal(el.find("file").length, 3);
+
+  // The question before an apply says it, until all was read.
+  const run = made(1, { mode: "write", patch: "/p" });
+  const { draw, slot, press } = acting(run, () => ({ result: "fits", total: 3, files, directory: "/r" }));
+  const plain = answer;
+  answer = (path, init) => (path.includes("/patch") ? (path.includes("offset") ? { ...next[190], cut: 0 } : { ...first, more_files: 0 }) : plain(path, init));
+  await press("Apply\u2026");
+  await until("the question", () => dialog.open);
+  assert.match(dialog.textContent, /160 bytes of the patch are not shown on this page yet\./);
+  dialog.open = false;
+  button(slot, "Show more").onclick();
+  await until("all of it", () => draw() && /That is all of it/.test(slot.textContent));
+  await press("Apply\u2026");
+  await until("the question again", () => dialog.open);
+  assert.doesNotMatch(dialog.textContent, /not shown/);
+});
+
+test("all that can be chosen is not all where the page cannot name every file", async () => {
+  const files = [{ path: "a", added: 1, deleted: 0 }, { path: "b", added: 1, deleted: 0 }];
+  const boxes = (node) => (node.nodeName === "input" ? [node] : node.childNodes.flatMap(boxes));
+  for (const [more_files, named] of [[2, ["a", "b"]], [0, undefined]]) {
+    const { draw, slot, press } = acting(made(1, { mode: "write", patch: "/p" }), () => ({ result: "fits", total: 2, files, directory: "/r" }));
+    const plain = answer;
+    answer = (path, init) => (path.endsWith("/patch") ? { files, more_files, text: "", next: null, cut: 0, tree: "t" } : plain(path, init));
+    await until("the boxes", () => draw() && boxes(slot).length === 2);
+    for (const box of boxes(slot)) box.onchange({ target: { checked: true } });
+    await press("Apply 2 chosen\u2026");
+    await until("it is sent", () => sent.length);
+    assert.deepEqual(sent[0].files, named, `${more_files} more`);
+  }
+});
+
 test("a machine is looked at only where that is allowed, and says what came of it", async () => {
   const lab = { name: "lab", state: "available", last: { at: 5, detail: null }, looked_at: 5, facts: ["CPU x: 8 cores, load 1 then"], failed: null, role: "ssh", scheduler: null, submit: null, until: null, data: null, note: null, jobs: [] };
   const open = (more, read_only = false) => {

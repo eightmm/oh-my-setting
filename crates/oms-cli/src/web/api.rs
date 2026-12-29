@@ -47,6 +47,10 @@ const MOST_EVENTS: usize = 1000;
 const MOST_JOBS: usize = 100;
 /// Of a report; the rest is in the terminal.
 const REPORT: usize = 256 * 1024;
+/// Of a patch at once.
+const PATCH_PAGE: usize = 512 * 1024;
+/// And in all: every page is made from the whole of this.
+const PATCH_READ: u64 = 8 * 1024 * 1024;
 
 /// What is sent and not read.
 pub fn posts(path: &str) -> bool {
@@ -279,22 +283,22 @@ async fn read(
             .await
         }
         ["runs", id, "patch"] => {
-            query.only(&[])?;
-            of_run(server, id, |server, id| {
+            query.only(&["offset"])?;
+            let offset = query.number("offset")?.unwrap_or(0);
+            of_run(server, id, move |server, id| {
                 if server.manager.get(id)?.patch.is_none() {
                     return Err(Refusal::missing(format!("run {id} has no patch")));
                 }
-                let patch = Handle::current().block_on(server.manager.patch(id))?;
-                // It is as the worker wrote it, and is applied so; here it is looked at.
-                let (text, redacted) = shown(&patch.text);
-                Ok(json!({
-                    "files": patch.files,
-                    "text": text,
-                    "cut": patch.cut,
-                    "redacted": redacted,
-                    // Names what is shown here to whoever applies it.
-                    "tree": patch.tree,
-                }))
+                let patch = server.manager.patch_up_to(id, PATCH_READ);
+                let patch = Handle::current().block_on(patch)?;
+                let mut said = diff_page(&patch.text, patch.cut, offset)?;
+                // Names what is shown here to whoever applies it.
+                said["tree"] = json!(patch.tree);
+                if offset == 0 {
+                    said["files"] = json!(patch.files);
+                    said["more_files"] = json!(patch.more);
+                }
+                Ok(said)
             })
             .await
         }
@@ -337,6 +341,27 @@ async fn read(
         }
         _ => Err(Refusal::missing("there is nothing here")),
     }
+}
+
+/// A diff from `offset` on, as somebody looks at it: `cut` counts what comes after it, `beyond`
+/// with it, which is not read here. Every page is taken from the whole of what is read, so no
+/// key is hidden in one page and half of it shown in the next.
+fn diff_page(raw: &str, beyond: u64, offset: usize) -> Result<Value, Refusal> {
+    let (all, redacted) = shown(raw);
+    let begins = offset == 0 || all.as_bytes().get(offset - 1) == Some(&b'\n');
+    let rest = all.get(offset..).filter(|_| begins);
+    let rest = rest.ok_or_else(|| Refusal::bad("no page of it begins at this `offset`"))?;
+    // To the end of a line, however long that is.
+    let after = rest.as_bytes().get(PATCH_PAGE..).unwrap_or_default();
+    let end = after.iter().position(|b| *b == b'\n');
+    let end = end.map_or(rest.len(), |at| PATCH_PAGE + at + 1);
+    let left = rest.len() - end;
+    Ok(json!({
+        "text": rest[..end],
+        "next": (left > 0).then_some(offset + end),
+        "cut": left as u64 + beyond,
+        "redacted": redacted,
+    }))
 }
 
 /// A patch as somebody decides on it, and whether keys were left out. Its control characters

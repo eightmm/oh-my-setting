@@ -196,7 +196,8 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
   `tailscale` set is therefore `unknown` where it would be available. Jobs there are as old as `seen_at` says.
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
-  unchanged, and is applied with them.
+  unchanged, and is applied with them. Of a long one "Show more" reads on. As long as something of
+  it is not shown, the question before you apply it says so. Up to 200 files can be chosen by name.
 - An open page is told of changes, about a second later. For a run that has ended and is not
   among the 2,000 that changed last it can take ten. Without a page the server reads nothing.
 
@@ -205,8 +206,9 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
 and 8 agents whose output is followed at once; more get "busy". Of connections without a login
 the oldest ends when a 13th comes, here and through Tailscale each. 4 actions are under way at
-once and 30 begin within a minute, and 4 downloads run at once, pictures included. A report is cut after 256 KiB and a patch after 512 KiB;
-`oms result ID` and `oms result ID --patch` print all of it.
+once and 30 begin within a minute, and 4 downloads run at once, pictures included. A report is cut after 256 KiB, and
+of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
+`oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
 the logins, the code, where the server runs, and the log of actions. Besides these it writes by
