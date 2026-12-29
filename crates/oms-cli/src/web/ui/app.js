@@ -1,10 +1,10 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
-import { apart, clean, h, morph, span, icon } from "./dom.js";
+import { apart, clean, h, icon, known, morph, some, span } from "./dom.js";
 import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
 import { change } from "./project.js";
-import { mark, note, title, to, tile } from "./parts.js";
+import { mark, note, openIn, state, tile, title, to } from "./parts.js";
 import * as box from "./box.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
@@ -151,6 +151,21 @@ function setTheme(name) {
   document.documentElement.dataset.theme = name;
 }
 
+/// The project that the page is about, also where it shows a conversation of it.
+const inside = () => (["project", "change"].includes(here[0]) ? here[1] : view.project?.());
+
+/// What the Pi of a project does, as the way into its conversation, and how many runs are at work.
+function doing(p) {
+  const all = openIn(p);
+  const of = ["asking", "working", "busy", "idle"].map((name) => all.filter((s) => s.state === name)).find((some) => some.length) ?? all;
+  const runs = p.now?.counts.running;
+  if (!all.length && !runs) return null;
+  return h("p", null,
+    all.length > 0 && h("a", { href: of.length === 1 ? to.session(of[0].id) : to.project(p.id), "aria-label": `${p.name}: Pi, ${known(of[0].state)}` },
+      of[0].state === "asking" ? mark("diamond", "asks you") : state(of[0].state), of.length > 1 && ` ${of.length}`),
+    runs > 0 && h("span.quiet", null, all.length ? some(runs, "run") : mark("half", some(runs, "run"))));
+}
+
 function frame() {
   const over = use("/overview").data;
   const on = `#/${here.slice(0, 1).join("")}`;
@@ -161,10 +176,11 @@ function frame() {
       h("nav.links", { "aria-label": "Main" }, LINKS.map(([href, text]) =>
         h("a", { href, "aria-current": href === on || href === `${on}s` ? "page" : null }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
           text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null))),
-      h("nav.projs", { "aria-label": "Projects" }, over?.projects.map((p) =>
-        h("a", { href: to.project(p.id), title: p.root, "data-key": p.id, "aria-current": ["project", "change"].includes(here[0]) && here[1] === p.id ? "page" : null },
-          tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, over.projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))), p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting)
-            : p.now?.counts.running ? h("i.shape.half.live", { role: "img", "aria-label": "running" }) : null))),
+      h("nav.projs", { "aria-label": "Projects" }, over?.projects.map((p) => h("div", { "data-key": p.id, class: p.id === inside() ? "here" : null },
+        h("a", { href: to.project(p.id), title: p.root, "aria-current": p.id !== inside() ? null : here[0] === "session" ? "true" : "page" },
+          tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, over.projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))),
+          p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting) : null),
+        doing(p)))),
       h("details.menu", null, h("summary", { "aria-label": "Settings" }, icon("more"), h("span", null, "Settings")),
         h("div.tail", null,
           h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
@@ -298,7 +314,7 @@ function step(by) {
 
 let went = 0; // when g was pressed
 addEventListener("keydown", (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || document.querySelector("dialog[open]") || !view || session === "out") return;
+  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || document.querySelector("dialog[open], :popover-open") || !view || session === "out") return;
   const field = e.target.closest?.("input, select, textarea");
   if (e.key === "Escape") {
     if (field) {
