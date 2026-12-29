@@ -665,7 +665,7 @@ fn call_off(store: &Store, run: &str) -> std::result::Result<(), String> {
 /// not have begun could not be told: it names that run, which needs a cancel of its own.
 pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Schedule> {
     // The book holds nothing of a remote run.
-    let ended = ch.op == Op::Delivered && ch.id.starts_with('m');
+    let ended = ch.op == Op::Delivered && ch.id.starts_with('m') && ch.due.is_some();
     if ended || matches!(ch.op, Op::Take(_)) {
         let record = remote::load(store, &ch.id)?;
         match &ch.op {

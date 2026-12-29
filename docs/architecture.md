@@ -1864,7 +1864,8 @@ ID as that of the schedule: it meets no limit, does not expire and is in no list
 core at a time. An `oms on` or `oms attach` of that session holds a shared lock on the file while it waits, and removes the file
 before it lets go once it has shown the end; the core tells only what it finds there under an exclusive lock. So one of the two
 tells it, and a client that died does not keep it back. `delivered` removes the file too, and `{"take": SESSION}` as `op` names another
-session in it, in place, as a client may hold it: a handoff does that. Pi puts ends that come within 400 ms into one message.
+session in it, in place, as a client may hold it: a handoff does that. Pi puts ends that come within 400 ms into one message, and those that come while the model works
+wait in OMS for the end of its turn, as Escape empties the queue of Pi. What the model attached in that turn is left out.
 
 Of schedules, only the originating session in the original directory receives automatic notices. `/new`
 and `/fork` do not inherit them. `/resume` there can recover pending notices. One core at a

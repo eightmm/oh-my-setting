@@ -3814,8 +3814,11 @@ fn in_session(rig: &mut Rig, session: &str) {
 }
 /// What a core of that session tells it now of a remote run, if anything new.
 fn told(rig: &Rig, core: &mut crate::rig::Client, session: &str) -> Option<Value> {
+    told_in(&rig.repo, core, session)
+}
+fn told_in(cwd: &Path, core: &mut crate::rig::Client, session: &str) -> Option<Value> {
     core.notices.clear();
-    let here = json!({"session": session, "cwd": rig.repo});
+    let here = json!({"session": session, "cwd": cwd});
     core.call("schedule.list", here).unwrap();
     core.drain(std::time::Duration::from_millis(700));
     let mut all = core.notices.iter();
@@ -3927,21 +3930,36 @@ fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
         news["fire"]["note"],
         "CANCELLED, and OMS knows of no stop by its user"
     );
-    let (by_user, ..) = submit(&same);
-    rig.cli(&["attach", &by_user, "--stop"]);
-    see(&by_user);
-    let news = told(&rig, &mut core, "s1").unwrap();
-    assert_eq!(
-        (&news["fire"]["run"], &news["fire"]["status"]),
-        (&json!(by_user), &json!("cancelled"))
-    );
-    read(&mut core, &news);
+    // Also when the connection broke before Slurm could say that it took the user's own.
+    for cut in [false, true] {
+        let (by_user, ..) = submit(&same);
+        if cut {
+            rig.put("far.cut", "5 1");
+        }
+        let stop = rig.cli(&["attach", &by_user, "--stop"]);
+        assert_eq!(
+            err(&stop).contains("may have been stopped"),
+            cut,
+            "{stop:?}"
+        );
+        see(&by_user);
+        let news = told(&rig, &mut core, "s1").unwrap();
+        assert_eq!(
+            (&news["fire"]["run"], &news["fire"]["status"]),
+            (&json!(by_user), &json!("cancelled"))
+        );
+        // Its ID alone is no receipt.
+        let bare = json!({"id": by_user, "op": "delivered"});
+        assert!(core.call("schedule.set", bare).is_err());
+        assert!(mark(&by_user).exists());
+        read(&mut core, &news);
+    }
 
     // The session that goes on with the work is told instead.
     let (taken, ..) = submit(&same);
     let take = json!({"id": taken, "op": {"take": "s2"}});
     core.call("schedule.set", take).unwrap();
-    set(&rig, "108", 1, "TIMEOUT");
+    set(&rig, "109", 1, "TIMEOUT");
     see(&taken);
     assert!(told(&rig, &mut core, "s1").is_none());
     let news = told(&rig, &mut core, "s2").unwrap();
@@ -3959,11 +3977,26 @@ fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
         run(&rig, &last)["remote"]["slurm"]["rows"][0]["reason"] == "Priority"
     });
     assert!(mark(&last).exists());
-    set(&rig, "109", 1, "COMPLETED");
+    set(&rig, "110", 1, "COMPLETED");
     let seen = wait.wait_with_output().unwrap();
     assert!(out(&seen).contains("COMPLETED"), "{seen:?}");
     assert!(!mark(&last).exists());
     assert!(told(&rig, &mut core, "s1").is_none());
+    // The same of a command, whose first client was killed.
+    let (mut on, command) = following(&rig, GO);
+    on.kill().unwrap();
+    on.wait().unwrap();
+    assert!(mark(&command).exists());
+    rig.put("far/go", "");
+    assert!(rig.cli(&["attach", &command]).status.success());
+    assert!(!mark(&command).exists());
+    // Nothing is promised of one that nobody asks for.
+    let (_, text, mut again) = submit(&same);
+    assert!(text.contains("is told of its end"), "{text}");
+    let follow = mark(&id(&again.output().unwrap())).with_extension("follow");
+    fs::remove_file(follow).unwrap();
+    let text = out(&again.output().unwrap());
+    assert!(text.contains("` waits for its end"), "{text}");
     // Nor is anybody told of one that is given up.
     assert!(mark(&taken).exists());
     assert!(rig.cli(&["attach", &taken, "--forget"]).status.success());
@@ -4018,11 +4051,18 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     // Its own client may be just fetching what it left, for a minute.
     assert_eq!(tick(&rig), 0);
     assert_eq!(timer(&rig), (1, true));
-    // Its session is told once they are here: only that one, by one core of the two.
+    // Its session is told once they are here: only that one, by one core of the two, also
+    // where it is open in two directories. Those that never come do not keep it for ever.
     let mark = rig.home.join(format!(".local/state/oms/remote/{id}.tell"));
+    ended_ago(&rig, &id, 601);
+    let mut late = rig.serve();
+    let news = told(&rig, &mut late, "s1").unwrap();
+    assert_eq!(news["fire"]["note"], Value::Null, "{news}");
+    // That core has gone over to another session.
+    assert!(told(&rig, &mut late, "s2").is_none());
+    ended_ago(&rig, &id, -601);
     let (mut second, mut first) = (rig.serve(), rig.serve());
     assert!(told(&rig, &mut second, "s1").is_none());
-    assert!(told(&rig, &mut rig.serve(), "s2").is_none());
     assert!(mark.exists());
     ended_ago(&rig, &id, 61);
     assert_eq!(tick(&rig), 1);
@@ -4035,8 +4075,8 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     assert_eq!(file(&all, &path)["level"], "checksum");
     assert_eq!(came(&all, &path), "ok\n");
     assert_eq!(run(&rig, &id)["exit_code"], 0);
-    assert!(told(&rig, &mut first, "s1").is_none());
     let next = told(&rig, &mut second, "s1").unwrap();
+    assert!(told_in(&rig.home, &mut first, "s1").is_none());
     let (schedule, fire) = (&next["schedule"], &next["fire"]);
     assert_eq!((&schedule["id"], &fire["run"]), (&json!(id), &json!(id)));
     assert_eq!(fire["status"], "succeeded");
@@ -4045,7 +4085,8 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     assert!(told(&rig, &mut second, "s1").is_none(), "once");
     // Pi died before it kept that, so the next one is told.
     drop(second);
-    assert_eq!(told(&rig, &mut first, "s1"), Some(next.clone()));
+    let again = told_in(&rig.home, &mut first, "s1").unwrap();
+    assert_eq!(&again["fire"], fire);
     let read = json!({"id": id, "op": "delivered", "due": fire["due"]});
     first.call("schedule.set", read).unwrap();
     drop(first);
@@ -8259,7 +8300,7 @@ fn a_running_core_does_not_probe_a_retargeted_machine_for_its_watches() {
 }
 
 fn launch_goal(rig: &Rig, server: &mut crate::rig::Client, cmd: &str) -> Value {
-    let request = json!({"command":cmd,"cwd":rig.repo,"session":"proof","env":{"HOME":rig.home,"PATH":format!("{}/bin:/usr/bin:/bin",rig.home.display())}});
+    let request = json!({"command":cmd,"cwd":rig.repo,"session":"proof","env":{"PI_SESSION_ID":"proof","PI_SESSION_FILE":"x","HOME":rig.home,"PATH":format!("{}/bin:/usr/bin:/bin",rig.home.display())}});
     let id = server.call("job.start", request).unwrap()["run"]["id"].take();
     let run = server.wait(id.as_str().unwrap());
     assert_eq!(run["status"], "succeeded", "{run}");
@@ -8546,6 +8587,12 @@ fn a_goal_rejects_unfinished_and_requeued_slurm_children() {
         .unwrap()
         .0;
     let id = format!("m{child}");
+    // The goal reads it, so its session is not told besides.
+    let told = |id: &str| {
+        let mark = format!(".local/state/oms/remote/{id}.tell");
+        rig.home.join(mark).exists()
+    };
+    assert!(!told(&id));
     assert!(server.call("goal.update", tick()).is_err());
     set(&rig, "101", 1, "COMPLETED");
     assert!(rig.cli(&["attach", &id]).status.success());
@@ -8565,6 +8612,11 @@ fn a_goal_rejects_unfinished_and_requeued_slurm_children() {
     assert_eq!(next["goal"]["items"][0]["verified"], false);
     assert_eq!(run(&rig, &id)["status"], "running");
     assert_eq!(rig.read("far/slurm/calls").matches("sbatch").count(), 1);
+    let mut own = rig.command();
+    own.args(["on", "lab", "--submit", "--", "--time=1:00:00", "own.sh"]);
+    own.env("PI_SESSION_ID", "proof")
+        .env("PI_SESSION_FILE", "x");
+    assert!(told(&crate::remote::id(&own.output().unwrap())));
 }
 
 #[test]
@@ -8680,7 +8732,8 @@ fn remote_request_keys_survive_restart_and_reject_changes_or_missing_evidence() 
 
 #[test]
 fn remote_request_keys_reconcile_a_lost_submission_once_and_still_check_the_hold() {
-    let rig = rig();
+    let mut rig = rig();
+    in_session(&mut rig, "s1");
     cluster(&rig);
     let words = [
         "on",
@@ -8725,9 +8778,16 @@ fn remote_request_keys_reconcile_a_lost_submission_once_and_still_check_the_hold
     over[4] = "test02";
     over[7] = "--time=5:00:00";
     rig.put("far/slurm/fail.squeue", "no answer\n");
-    assert!(!rig.cli(&over).status.success());
+    let told = |id: &str| {
+        let mark = format!(".local/state/oms/remote/{id}.tell");
+        rig.home.join(mark).exists()
+    };
+    let held = id(&rig.cli(&over));
+    assert!(told(&held));
     fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
     let denied = rig.cli(&over);
+    // That says that it never began, so it is no news.
+    assert!(!told(&held));
     assert!(!denied.status.success(), "{denied:?}");
     assert!(err(&denied).contains("max_hours"), "{denied:?}");
     let never = |words: &[&str], why: &str| {
@@ -8748,6 +8808,15 @@ fn remote_request_keys_reconcile_a_lost_submission_once_and_still_check_the_hold
     (wrong[4], wrong[6]) = ("test03", "--broken");
     assert!(!rig.cli(&wrong).status.success());
     never(&wrong, "sbatch: error: no such partition");
+    // Nor is it news after an attach that found it over the limits.
+    over[4] = "test04";
+    rig.put("far/slurm/fail.squeue", "no answer\n");
+    let held = id(&rig.cli(&over));
+    assert!(told(&held));
+    fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    let denied = rig.cli(&["attach", &held]);
+    assert!(err(&denied).contains("max_hours"), "{denied:?}");
+    assert!(!told(&held));
 }
 
 #[test]

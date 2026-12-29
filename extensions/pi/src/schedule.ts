@@ -235,8 +235,10 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 			}
 		}
 	}
-	pi.on("agent_settled", (_event, ctx) => {
+	pi.on("agent_settled", ({ aborted }, ctx) => {
 		reconcile(ctx);
+		// The user stopped this turn, so OMS starts none right after it.
+		if (!leaving()) flush(ctx, aborted);
 		// The turn may have started the first one, and a new core does not know the session yet.
 		if (abroad(ctx.sessionManager.getSessionId()).length) arrive(ctx);
 	});
@@ -247,8 +249,14 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 	pi.on("session_shutdown", (_event, ctx) => {
 		clearTimeout(soon);
 		// A session that a handoff goes on with is told instead.
-		if (ends.length && !leaving()) send(ends.splice(0), ctx, true);
+		if (!leaving()) flush(ctx, true);
 	});
+	/** What an attach has shown since is no news any more. */
+	function flush(ctx: ExtensionContext, quiet = false): void {
+		const left = ends.length ? abroad(ctx.sessionManager.getSessionId()) : [];
+		const news = ends.splice(0).filter(({ schedule }) => left.includes(schedule.id));
+		if (news.length) send(news, ctx, quiet);
+	}
 
 	function fired(one: Fired, ctx: ExtensionContext | undefined): void {
 		const { schedule, fire } = one;
@@ -264,10 +272,11 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 		if (!remote(schedule)) return send([one], ctx);
 		ends.push(one);
 		const due = () => {
-			if (leaving()) soon = setTimeout(due, TOGETHER_MS).unref();
+			// Not queued in Pi while the model works: Escape empties that queue.
+			if (leaving() || !ctx.isIdle()) soon = setTimeout(due, TOGETHER_MS).unref();
 			else {
 				soon = undefined;
-				send(ends.splice(0), ctx);
+				flush(ctx);
 			}
 		};
 		// One look often sees several ends, and each message would be a turn of its own.
@@ -295,10 +304,11 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 		const session = ctx.sessionManager.getSessionId();
 		const current = sessionGuard(session);
 		opened = 0; // What ended during the handoff is news here.
-		const all = await Promise.allSettled(runs.map((id) => core.call("schedule.set", { id, op: { take: session } })));
+		const failed: Error[] = [];
+		// One after the other: the core refuses more than 64 calls at once, and a sweep can be larger.
+		for (const id of runs) await core.call("schedule.set", { id, op: { take: session } }).catch((error: Error) => failed.push(error));
 		try { current(); } catch { return; }
-		const failed = all.find((one) => one.status === "rejected");
-		if (failed) ctx.ui.notify(`The end of a run on another computer may be told only to the earlier session: ${format.clean((failed.reason as Error).message)}`, "warning");
+		if (failed[0]) ctx.ui.notify(`The end of a run on another computer may be told only to the earlier session: ${format.clean(failed[0].message)}`, "warning");
 		arrive(ctx);
 	}
 

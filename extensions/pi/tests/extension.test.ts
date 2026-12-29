@@ -8,7 +8,7 @@ import { Core, findCore, kept, replaced, stateRoot } from "../src/core.ts";
 import { group, HANDED, report } from "../src/format.ts";
 import { PLANS } from "../src/main.ts";
 import { memory } from "../src/memory.ts";
-import { schedules } from "../src/schedule.ts";
+import { abroad, schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, DELIVERIES, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
 import { binary, body, finish, inHub, onCluster, rig, run, submit, until } from "./rig.ts";
@@ -1598,19 +1598,37 @@ run("the ends of runs elsewhere come once, together, to the session that started
 	await r.emit("agent_settled", { aborted: false });
 	await until("it is marked as told", () => !marks().length);
 
+	// Escape empties Pi's queue, so an end waits here for the turn's own, and one that was stopped is followed by none.
+	const [busy, seen] = [submit(r, "session-1"), submit(r, "session-1")];
+	r.ctx.isIdle = () => false;
+	finish(r, { [busy]: "104", [seen]: "105" });
+	await r.emit("agent_settled", { aborted: false });
+	await new Promise((next) => setTimeout(next, 1100));
+	assert.equal(told().length, 2);
+	// What the model attached in that turn, it knows.
+	spawnSync(binary, ["attach", seen], { cwd: r.repo, env: { ...process.env, PI_SESSION_ID: "session-1", PI_SESSION_FILE: "x" } });
+	r.ctx.isIdle = () => true;
+	await r.emit("agent_settled", { aborted: true });
+	assert.equal(told().length, 3);
+	assert.deepEqual(told()[2]?.options, { triggerTurn: false });
+	assert.deepEqual([busy, seen].map((id) => told()[2]?.message.content.includes(id)), [true, false]);
+	r.ctx.sessionManager.getBranch = () => [{ ...told()[2]!.message, type: "custom_message" }];
+	await r.emit("agent_settled", { aborted: false });
+	await until("it is marked as told as well", () => !marks().length);
+
 	// A stop by the user is no reason for a turn. A handoff takes along what still runs, and what ends meanwhile.
 	const [stopped, four, five] = [submit(r, "session-1"), submit(r, "session-1"), submit(r, "session-1")];
 	spawnSync(binary, ["attach", stopped, "--stop"], { cwd: r.repo });
-	finish(r, { [stopped]: "104" }, "CANCELLED");
+	finish(r, { [stopped]: "106" }, "CANCELLED");
 	await r.emit("agent_settled", { aborted: false });
-	await until("the stop", () => told().length === 3);
-	assert.match(told()[2]?.message.content, /It ended: cancelled/);
-	assert.deepEqual(told()[2]?.options, { triggerTurn: false });
-	r.ctx.sessionManager.getBranch = () => [{ ...told()[2]!.message, type: "custom_message" }];
+	await until("the stop", () => told().length === 4);
+	assert.match(told()[3]?.message.content, /It ended: cancelled/);
+	assert.deepEqual(told()[3]?.options, { triggerTurn: false });
+	r.ctx.sessionManager.getBranch = () => [{ ...told()[3]!.message, type: "custom_message" }];
 	await r.emit("agent_settled", { aborted: false });
 	await until("the stop is marked as told", () => marks().length === 2);
 	await r.tool("oms_handoff", { goal: "GOAL", next: "NEXT" });
-	finish(r, { [four]: "105" });
+	finish(r, { [four]: "107" });
 	await r.emit("agent_settled", { aborted: false });
 	let brief = "";
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
@@ -1626,13 +1644,13 @@ run("the ends of runs elsewhere come once, together, to the session that started
 	await r.command("handoff");
 	assert.match(brief, /Runs on other computers: m\w+, m\w+\. When one ends, a message says so here/);
 	for (const id of [four, five]) assert.ok(brief.includes(id));
-	await until("the end that the handoff took along", () => told().length === 4);
-	assert.match(told()[3]?.message.content, new RegExp(four));
-	assert.deepEqual(told()[3]?.options, { deliverAs: "followUp", triggerTurn: true });
-	finish(r, { [five]: "106" }, "TIMEOUT");
+	await until("the end that the handoff took along", () => told().length === 5);
+	assert.match(told()[4]?.message.content, new RegExp(four));
+	assert.deepEqual(told()[4]?.options, { deliverAs: "followUp", triggerTurn: true });
+	finish(r, { [five]: "108" }, "TIMEOUT");
 	await r.emit("agent_settled", { aborted: false });
-	await until("the end after it", () => told().length === 5);
-	assert.match(told()[4]?.message.content, new RegExp(`${five}[^]*It ended: failed`));
+	await until("the end after it", () => told().length === 6);
+	assert.match(told()[5]?.message.content, new RegExp(`${five}[^]*It ended: failed`));
 	calls.mock.restore();
 });
 
@@ -1738,6 +1756,17 @@ test("a failed delivery receipt is told in its own session, never in the one tha
 		here = false; // The second reply comes after /new.
 	}
 	assert.deepEqual(notes, ["Could not confirm delivery of s1. The schedule remains in the Agent Hub."]);
+});
+
+run("a handoff takes along the ends of more runs than the core answers at once", async (r) => {
+	onCluster(r);
+	const [one, notes] = [submit(r, "session-1"), [] as string[]];
+	const core = new Core({ onNotice() {}, onRecovered() {}, onLost() {}, command: binary });
+	const { take } = schedules({ on: () => {} } as never, core, () => true, () => true, () => false, () => () => {}, new Consent(new Map(), { session: () => "s", minutes: async () => 0, withdraw: () => {} }));
+	const ctx = { sessionManager: { getSessionId: () => "next" }, ui: { notify: (note: string) => notes.push(note) } };
+	await take(Array(200).fill(one), ctx as never);
+	await core.close();
+	assert.deepEqual([notes, abroad("next")], [[], [one]]);
 });
 
 test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {

@@ -216,7 +216,7 @@ pub struct Submitted {
     #[serde(default)]
     pub asked_at: Option<i64>,
     /// The user stopped it. Of a job on hold that is a wish, and from then on it is only
-    /// cancelled; of any other, Slurm took the cancel.
+    /// cancelled; of any other, Slurm took the cancel, or its answer to that was lost.
     #[serde(default)]
     pub stopping: bool,
 }
@@ -1418,7 +1418,11 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     if let Some(job) = record.slurm.as_ref().and_then(|s| s.job.clone()) {
         mine(&link, &record, &job).await?;
         let (contact, heard) = order(&link, &record, "scancel").await?;
-        ended(id, contact, heard)?;
+        let sent = match ended(id, contact, heard) {
+            Err(e) if e.kind != FailureKind::Interrupted => return Err(e),
+            // Its answer may be lost: an end after that is still no surprise to the user.
+            sent => sent,
+        };
         // Slurm can take its time to show it, and whoever reads the record is to know.
         let kept = load(store, id).and_then(|mut record| {
             if let Some(slurm) = &mut record.slurm {
@@ -1426,6 +1430,7 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
             }
             save(store, &record)
         });
+        sent?;
         kept.map_err(|e| unkept("Slurm took the cancel", &e))?;
         // Said as Slurm shows it after the cancel, not as it was before.
         let seen = look(&link, true, 0).await;
