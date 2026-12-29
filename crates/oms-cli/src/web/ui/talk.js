@@ -4,7 +4,7 @@ import { act, get, use } from "./api.js";
 import { button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
-import { choice, command, facts, mark, note, phone, project, reads, state, tell, tile, to } from "./parts.js";
+import { command, facts, mark, note, phone, project, reads, state, tell, tile, to } from "./parts.js";
 import { Box } from "./box.js";
 import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
@@ -363,14 +363,13 @@ export function talk(id, draw) {
       const got = await get(`${path}?limit=${apart && !newest ? 1 : PAGE}${from && !apart ? `&after=${encodeURIComponent(from)}` : ""}`);
       if (!closed) {
         const before = row?.state;
-        const first = !row;
         error = null;
         row = got.session;
         list.session = typeof row.pictures === "boolean" ? id : null;
         last = got;
-        if (box.boot !== row.boot || row.twice) { box.closeVoice(); side.close(); }
+        if (box.boot !== row.boot || row.twice) box.closeVoice();
         box.boot = row.boot;
-        if (first) { side.resume(); inPanel = side.open; }
+        if (!before) { side.resume(); inPanel = side.open; }
         box.of(row.project_id);
         coming.push({ got, from, newest });
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
@@ -497,16 +496,17 @@ export function talk(id, draw) {
       read === false && box.render({ label: "Message to Pi", hint: "Write to Pi", off: gone() || row.twice, when: () => (row.state === "working" ? when : "now"), sees: row.pictures ?? null, foot: standing() }));
   }
 
+  /// Overview is capped: presence, never a purported total. No history reads until opened.
+  const active = () => row?.project_id && use("/overview").data?.live?.some((r) => r.project_id === row.project_id && r.session === id && !command(r));
+
   /// Its name, and what else is known of it: beside the conversation where there is room, else for a press of the name.
   function head() {
     const p = project(row?.project_id);
     const name = row?.name || p?.name || "Conversation";
-    // Overview is capped: presence, never a purported total. No history reads until opened.
-    const active = row?.project_id && use("/overview").data?.live?.some((r) => r.project_id === row.project_id && r.session === id && !command(r));
     return h("div.top", { "data-key": "top" },
       h("div.title", null, tile(row?.project_id, p?.name), h("h1", { tabindex: "-1", title: name }, name),
         row && h("button.down", { type: "button", popovertarget: "about", "aria-label": "About this conversation" }, icon("down"))),
-      row && !side.open && side.tabs(active),
+      row && !side.open && side.tabs(active()),
       row && h("div.about", { id: "about", popover: "auto" }, facts([
         ["Project", row.project_id ? h("a", { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h("code", null, row.directory)],
         ["Model", known(row.model).split("/").at(-1)],
@@ -545,7 +545,8 @@ export function talk(id, draw) {
       const left = gone() && box.r.draft.trim() && box.r.project;
       // The parts below stay the same ones whatever comes and goes, or the box would lose the focus.
       const allowed = reads() === false && use("/overview").data?.terminal === true && !gone() && !row?.twice;
-      const aside = side.render(row?.project_id ?? null, allowed, id);
+      if (side.covers) box.closeVoice();
+      const aside = side.render(row?.project_id ?? null, allowed, id, active());
       return h("div", { class: side.open ? "with-console" : null, "data-key": `desk ${id}` },
         h("div.talk", { "data-key": `talk ${id}` },
         head(),
@@ -568,7 +569,8 @@ export function talk(id, draw) {
       side.drawn(main);
       if (inPanel !== side.open) {
         inPanel = side.open;
-        main.querySelector(inPanel ? '.console-head [aria-pressed="true"]' : `.top [data-tab="${side.tab}"]`)?.focus?.({ preventScroll: true });
+        // Words that were put into the box have the focus there.
+        if (inPanel || document.activeElement !== box.el) main.querySelector(inPanel ? '.console-head [aria-pressed="true"]' : `.top [data-tab="${side.tab}"]`)?.focus?.({ preventScroll: true });
       }
       if (place.follow) place.end();
       else held();

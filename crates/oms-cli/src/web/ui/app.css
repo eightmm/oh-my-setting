@@ -539,7 +539,9 @@ p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding
 .standing select { min-width: 0; min-height: 32px; padding: 2px 4px; border-color: transparent; background: none; color: var(--dim); font-size: 13px; text-overflow: ellipsis; }
 .standing > button { margin-left: auto; min-height: 36px; padding-inline: 12px; }
 .box > .standing { padding: 0 0 6px; }
-@media (max-width: 480px) { .write .standing:has(select) > .state { font-size: 0; gap: 0; } .standing select { flex: 0 1 auto; } }
+.standing > .state { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* While Pi works there is more than one line of a phone holds. */
+@media (max-width: 480px) { .bar:has(select) { flex-wrap: wrap; justify-content: flex-end; } .standing:has(select) { order: -1; flex: 1 0 100%; } .bar:has(select) .add { margin-right: auto; } }
 .newest { position: absolute; left: 50%; bottom: calc(100% + 2px); translate: -50%; display: flex; align-items: center; gap: 4px; min-height: 34px; border-radius: 17px; background: var(--sheet); font-size: 13px; box-shadow: 0 3px 14px rgb(12 24 32 / .14); }
 .newest .icon { width: 16px; height: 16px; }
 .write .word, .write .added, .write .voice { grid-column: 1 / -1; }
@@ -664,8 +666,6 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .talk > .top { position: fixed; inset: 0 0 auto; z-index: 4; height: var(--bar); margin: 0; padding: 0 78px 0 50px; }
   .talk .title > .tile { display: none; }
   .talk .title { gap: 4px; }
-  .agents { padding: 0 7px; gap: 4px; }
-  .agents .icon { display: none; }
   .talk { min-height: calc(100dvh - var(--bar) - var(--foot) - 40px); }
   .box { margin-bottom: -28px; padding-bottom: 10px; }
   .revise, .jump { min-height: 40px; }
@@ -738,7 +738,6 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
 @media (max-width: 350px) {
   .talk h1 { font-size: 13px; }
   .talk > .top { gap: 2px; padding-left: 44px; padding-right: 72px; }
-  .agents { padding-inline: 4px; }
 }
 
 /* A phone on its side has the width for two, and no height to lose. */
@@ -783,7 +782,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
 main:has(.console) { max-width: none; }
 .with-console { display: grid; grid-template-columns: minmax(0, 1fr) minmax(340px, 46%); gap: 24px; align-items: start; margin: -24px -32px -48px 0; }
 .with-console > * { min-width: 0; }
-.with-console > .talk { width: 100%; padding-top: 24px; min-height: calc(100dvh - 48px); } /* its auto margins would else shrink it to its words */
+.with-console > .talk { width: 100%; padding-block: 24px 48px; min-height: 100dvh; } /* its auto margins would else shrink it to its words */
 .console { position: sticky; top: 0; display: flex; flex-direction: column; height: 100dvh; background: var(--page); border-left: 1px solid var(--line); overflow: hidden; }
 .console-head { display: flex; align-items: center; gap: 2px; padding: 9px 10px; border-bottom: 1px solid var(--line); }
 .console-head .ways { margin-right: auto; background: none; padding: 0; min-width: 0; }
@@ -830,14 +829,15 @@ body:has(.console.expanded) { overflow: hidden; }
 
 @media (max-width: 1000px) {
   .with-console { display: block; margin: 0; }
-  .with-console > .talk { padding-top: 0; }
-  .with-console > .talk > :not(.top) { visibility: hidden; }
+  .with-console > .talk { padding-block: 0; }
+  /* What it covers takes no focus. */
+  .with-console > .talk, body:has(.console) #side-nav { visibility: hidden; }
   /* All of the window; Close leads back. */
   .console { position: fixed; inset: 0; z-index: 12; border: 0; padding: env(safe-area-inset-top) 0 env(safe-area-inset-bottom); }
   body:has(.console) { overflow: hidden; }
   .console .expand { display: none; }
   .programs button, .programs summary { min-height: 40px; }
-  .standing :is(select, button) { min-height: 40px; }
+  .standing :is(select, button), .newest { min-height: 40px; }
   /* A conversation has the window for itself: the ways to the other pages are in the list at the left. */
   :root:has([data-page^="session "]) { --foot: env(safe-area-inset-bottom, 0px); }
   [data-page^="session "] > .side > .links { display: none; }

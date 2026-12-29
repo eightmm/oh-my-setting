@@ -27,7 +27,7 @@ try {
   const was = JSON.parse(localStorage.getItem(KEY));
   if (TABS.some(([tab]) => tab === was?.tab)) kept = { open: was.open === true, tab: was.tab };
 } catch { /* not stored */ }
-function keep(more) {
+export function keepPanel(more) {
   kept = { ...kept, ...more };
   try { localStorage.setItem(KEY, JSON.stringify(kept)); } catch { /* until the page is closed */ }
 }
@@ -85,7 +85,7 @@ export class Console {
     this.tab = tab;
     this.before = null;
     this.look(null);
-    keep({ open: true, tab });
+    keepPanel({ open: true, tab });
     this.read();
   }
 
@@ -97,7 +97,7 @@ export class Console {
   /// `told` by the reader, or because the conversation is left.
   close(told) {
     if (this.open) document.removeEventListener("visibilitychange", this.heard);
-    if (told) keep({ open: false });
+    if (told) keepPanel({ open: false });
     this.open = this.expanded = false;
     this.run?.view.close();
     this.run = null;
@@ -114,7 +114,9 @@ export class Console {
   look(id, tab) {
     if (this.run?.id !== id) {
       this.run?.view.close();
-      this.run = id ? { id, view: runView(id, tab, this.draw) } : null;
+      this.left = this.run?.id;
+      const here = () => { if (this.covers) this.close(true); this.draw(); };
+      this.run = id ? { id, view: runView(id, tab, this.draw, here) } : null;
     } else this.run?.view.tab(tab);
     clearTimeout(this.timer);
     this.draw();
@@ -131,9 +133,12 @@ export class Console {
 
   event(name, e) { this.run?.view.event(name, e); }
 
+  /// Whether it is over the conversation and not beside it.
+  get covers() { return this.open && !wide.matches; }
+
   seen() {
     if (!visible()) { clearTimeout(this.timer); this.keys = ""; }
-    else if (!this.error) this.read();
+    else if (this.tab !== "terminal" || !this.error) this.read();
   }
 
   /// The next look, if there is something to look at. A failure ends it until the user asks.
@@ -165,10 +170,14 @@ export class Console {
 
   /// The terminal owns its DOM, including the IME textarea. Morph leaves this slot alone.
   drawn(main) {
-    if (this.run) {
-      const panel = main.querySelector(".console");
-      if (panel) this.run.view.drawn(panel);
-      if (this.placed !== this.run) { this.placed = this.run; panel?.querySelector(".console-body")?.scrollTo?.(0, 0); }
+    const panel = this.open && main.querySelector(".console-body");
+    if (panel && this.run) this.run.view.drawn(panel);
+    if (panel && this.placed !== this.run) {
+      // The focus goes along: to what was opened, or back to where it was opened from.
+      const at = panel.querySelector(this.run ? "h1" : `[data-key="${this.left}"]`);
+      if (at || !this.run) this.placed = this.run;
+      if (this.run) panel.scrollTo(0, 0);
+      at?.focus({ preventScroll: Boolean(this.run) });
     }
     if (!this.open || this.tab !== "terminal" || !this.pane || this.slot) return;
     const slot = main.querySelector('[data-slot="pty"]');
@@ -272,11 +281,13 @@ export class Console {
   }
 
   /// `project` is that of the conversation, or null; `allowed` whether this login may use a terminal.
-  render(project, allowed, session) {
-    if (project !== this.id || Boolean(allowed) !== this.allowed) {
+  render(project, allowed, session, active) {
+    if (project !== this.id) {
       this.before = null;
       this.run?.view.close();
       this.run = null;
+    }
+    if (project !== this.id || Boolean(allowed) !== this.allowed) {
       this.id = project;
       this.allowed = Boolean(allowed);
       this.forget();
@@ -286,7 +297,7 @@ export class Console {
     const expand = this.expanded ? "Restore" : "Expand";
     return h("div.console", { class: `${terminal ? "shell-panel" : ""}${this.expanded ? " expanded" : ""}`,
       role: "complementary", "aria-label": "Session tools", "data-key": "console" },
-      h("div.console-head", null, this.tabs(),
+      h("div.console-head", null, this.tabs(active),
         h("button.expand", { type: "button", title: expand, "aria-label": expand, onclick: () => {
           this.expanded = !this.expanded; this.draw(); this.display?.focus();
         } }, icon(this.expanded ? "restore" : "expand")),
@@ -356,7 +367,7 @@ export class Console {
     const list = (all) => (Array.isArray(all) ? all.map(known).join(", ") : "unknown");
     return [
       h("div.rows", null, here()),
-      error && !r && note("warn", `Could not read the resources: ${error.message}.`),
+      error && note("warn", `Could not read the resources: ${error.message}.${r ? " These numbers are from before." : ""}`),
       r && facts([["Load (1, 5, 15 min)", list(r.load)], ["Swap free", free(r.swap_free_mib, r.swap_mib)],
         ["Pressure", `CPU ${percent(r.cpu_pressure)}, I/O ${percent(r.io_pressure)}`]], "wide"),
       r?.project && section("Limits of the project", null, facts([

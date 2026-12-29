@@ -177,7 +177,8 @@ const DEAF = ["codex", "agy", "kiro"];
 /// How a run ended that can be asked for once more.
 const FAILED = ["failed", "timed_out", "interrupted"];
 
-export function runView(id, asked, draw) {
+/// `here` is called where the words went into the box of the conversation that this is read in.
+export function runView(id, asked, draw, here) {
   const path = `/runs/${encodeURIComponent(id)}`;
   const activity = new Activity(id, draw);
   const actions = new Actions(id, draw);
@@ -200,7 +201,11 @@ export function runView(id, asked, draw) {
   const asks = () => reads() === false && Boolean(listener() || (open() && opens(project(body.project_id))));
   /// Puts them into its box. The user sends them.
   function ask(words) {
-    const go = (s) => { write(s.id, words); location.hash = to.session(s.id); };
+    const go = (s) => {
+      write(s.id, words);
+      if (here && location.hash === to.session(s.id)) here();
+      else location.hash = to.session(s.id);
+    };
     const there = listener();
     if (there) go(there);
     else opening.ask(project(body.project_id), go, h("p", null, "These words then stand in its box, for you to send: ", h("code", null, words)));

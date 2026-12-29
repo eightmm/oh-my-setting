@@ -779,7 +779,7 @@ esac
     await page.locator('.top [data-tab="agents"]').click();
     await t.until("only this session's three subagents", async () => (await page.locator(".team a.row").count()) === 3);
     const panel = await t.text(".console");
-    ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
+    ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "reads a.txt", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
     await t.look("agents");
     await page.keyboard.press("Escape");
     await t.until("Escape returns to Agents", async () => !await page.locator(".console").count() && await page.locator('.top [data-tab="agents"]').evaluate((e) => document.activeElement === e));
@@ -794,7 +794,18 @@ esac
     await page.locator('.top [data-tab="agents"]').click();
     await page.locator('.team a.row[data-key="rfailed"]').click();
     await t.until("the run is read beside the conversation", async () => page.url().endsWith("/s-open") && (await t.text(".console")).includes("Open as a page"));
+    ok("the focus goes along to the run", await page.evaluate(() => document.activeElement.matches(".console h1")));
     await t.look("agent-in-panel");
+    // On a phone the panel is over the conversation: words for Pi lead back to its box.
+    await page.setViewportSize({ width: 360, height: 720 });
+    await page.locator('.console button:text-is("Follow up in Pi")').click();
+    await t.until("a follow-up is seen in the box at once", async () => !await page.locator(".console").count() && await draft.isVisible() && /Do not send[^]*Follow up on run rfailed/.test(await draft.inputValue()), 1000);
+    await page.locator('.top [data-tab="agents"]').click();
+    await page.locator('.team a.row[data-key="rfailed"]').click();
+    await page.locator('.console button:text-is("All agents")').click();
+    await t.until("the focus goes back to its row", () => page.evaluate(() => document.activeElement.dataset.key === "rfailed"));
+    ok("a phone shows how each ended", /check failed/.test(await t.text(".console")));
+    await page.locator('.team a.row[data-key="rfailed"]').click();
     await page.locator('.console a:text-is("Open as a page")').click();
     await t.until("a worker opens its run", async () => page.url().includes("#/run/rfailed"));
     return [home, f];
@@ -819,6 +830,11 @@ esac
     for (let i = 0; i < 40; i++) pi.say("assistant", `Line ${i} of a long talk.\n\nWith two parts.`);
     await t.says("Line 39 of");
     ok("the end is followed", (await t.gap()) < 5, await t.gap());
+    // Beside a long talk at its end, the panel stands whole in the window.
+    await page.locator('.top [data-tab="project"]').click();
+    const shut = await page.locator(".console .dismiss").boundingBox();
+    ok("the panel can be closed from there", shut.y >= 0 && (await t.gap()) < 5, JSON.stringify(shut));
+    await page.locator(".console .dismiss").click();
     // Somebody reads above, with something opened.
     await page.locator(".steps button").first().click();
     await page.locator(".call summary").first().click();

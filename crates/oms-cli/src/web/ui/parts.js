@@ -316,11 +316,12 @@ export const outcome = (run) => state(run.status === "succeeded" && run.verified
 export const command = (run) => run.action === "job" || run.action === "remote";
 
 export function runRow(run) {
-  const who = command(run) ? (run.remote ? `on ${run.remote.machine}` : "on this computer") : `${known(run.model || run.served_model)}`;
+  const who = command(run) ? (run.remote ? `on ${run.remote.machine}` : "on this computer") : `${known(run.model || run.served_model || run.provider)}`;
   const said = decision(run);
   return line("a.row.run", { href: to.run(run.id), "data-key": run.id }, {
     text: [run.name ? h("b", null, `${first(run.name)}: `) : "", first(run.task) || "no task text"],
-    meta: [known(run.action), who, took(run) ?? "not started", said && h("span.did", null, said)],
+    meta: [known(run.action), who, took(run) ?? "not started", said && h("span.did", null, said),
+      !command(run) && live(run) && run.activity && h("span.last", null, first(run.activity))],
     side: [outcome(run), h("span.age", null, when(run.finished_at ?? run.created_at))],
   });
 }

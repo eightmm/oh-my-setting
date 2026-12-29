@@ -7,6 +7,7 @@ import { formulas } from "./math.js";
 import { change } from "./project.js";
 import { mark, note, sidebar, title } from "./parts.js";
 import * as box from "./box.js";
+import { keepPanel } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
 import { runView } from "./run.js";
@@ -96,6 +97,7 @@ async function login(code) {
     notices.putBack(put);
     box.putBack();
     saveSide();
+    keepPanel();
     session = "in";
     applySide();
   } catch (e) {
