@@ -960,6 +960,83 @@ test("worker notices distinguish failure delivery from worker exit and later ver
 	assert.deepEqual(row("cancelled", {id: "r5", action: "job"}).receipt, {reply: 1, ms: 3930, via: "tool"});
 });
 
+test("matched foreground oms_agents launch records receipt immediately while background launch, replays and cancel-only do not", () => {
+	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
+	const worker = (id: string, status: Run["status"] = "succeeded") => trial.worker({
+		id, task: "private", started_at: 1, finished_at: 2, action: "ask", attempts: [], status,
+	} as unknown as Run, 0);
+	const start = (toolCallId: string, args: Record<string, unknown>, ms: number) =>
+		trial.observe({ type: "tool_execution_start", toolName: "oms_agents", toolCallId, args }, ms);
+	const end = (toolCallId: string, result: unknown, ms: number, isError = false) =>
+		trial.observe({ type: "tool_execution_end", toolName: "oms_agents", toolCallId, isError, result }, ms);
+	const details = (id: string, status: Run["status"], runId = id) =>
+		({ details: { id, state: status, next_actions: [], run: { id: runId, status } } });
+	const notice = (runs: unknown[], ms: number) =>
+		trial.observe({ type: "message_end", message: { role: "custom", customType: "oms-result", details: { runs } } }, ms);
+
+	// Matched successful foreground launch delivers the terminal run immediately without a result follow-up.
+	start("fg-ok", { action: "ask" }, 100);
+	end("fg-ok", details("r1", "succeeded"), 150);
+	assert.equal(worker("r1").requestedMs, 100);
+	assert.deepEqual(worker("r1").receipt, { reply: 0, ms: 150, via: "tool" });
+	assert.equal(worker("r1", "failed").receipt, null);
+	// Replaying a consumed foreground launch end neither overwrites nor fabricates another status receipt.
+	end("fg-ok", details("r1", "succeeded"), 160);
+	end("fg-ok", details("r1", "failed"), 170);
+	assert.deepEqual(worker("r1").receipt, { reply: 0, ms: 150, via: "tool" });
+	assert.equal(worker("r1", "failed").receipt, null);
+
+	// Errored, omitted-isError, backwards, mismatched-id, replayed, and unmatched launch ends do not fabricate receipt.
+	start("fg-err", { action: "ask" }, 200);
+	end("fg-err", details("r2", "succeeded"), 210, true);
+	end("fg-err", details("r2", "succeeded"), 215, false);
+	start("fg-omit", { action: "ask" }, 220);
+	trial.observe({ type: "tool_execution_end", toolName: "oms_agents", toolCallId: "fg-omit", result: details("r2", "succeeded") }, 230);
+	start("fg-back", { action: "ask" }, 240);
+	end("fg-back", details("r2", "succeeded"), 239);
+	start("fg-mismatch", { action: "ask" }, 250);
+	end("fg-mismatch", details("r9", "succeeded", "r2"), 260);
+	end("unmatched", details("r2", "succeeded"), 270);
+	assert.equal(worker("r2").receipt, null);
+
+	// Background launch still requires terminal result follow-up; replaying the launch end cannot fabricate receipt.
+	start("bg-res", { action: "delegate", background: true }, 300);
+	end("bg-res", details("r3", "running"), 310);
+	assert.equal(worker("r3").requestedMs, 300);
+	assert.equal(worker("r3", "running").receipt, null);
+	assert.equal(worker("r3").receipt, null);
+	end("bg-res", details("r3", "succeeded"), 320);
+	assert.equal(worker("r3").receipt, null, "replayed launch end must not fabricate receipt");
+	start("res-r3", { action: "result", id: "r3" }, 330);
+	end("res-r3", details("r3", "succeeded"), 340);
+	assert.deepEqual(worker("r3").receipt, { reply: 0, ms: 340, via: "tool" });
+	end("res-r3", details("r3", "failed"), 345);
+	assert.equal(worker("r3", "failed").receipt, null, "replayed result end must not fabricate receipt");
+
+	// Background launch without terminal run also waits for oms-result notice.
+	start("bg-notice", { action: "ask", background: true }, 400);
+	end("bg-notice", { details: { id: "r4", state: "running" } }, 410);
+	assert.equal(worker("r4").requestedMs, 400);
+	assert.equal(worker("r4").receipt, null);
+	end("bg-notice", details("r4", "succeeded"), 415);
+	assert.equal(worker("r4").receipt, null);
+	notice([{ id: "r4", status: "succeeded" }], 430);
+	assert.deepEqual(worker("r4").receipt, { reply: 0, ms: 430, via: "notice" });
+
+	// Cancel-only after background launch confirms cancellation without fabricating a result receipt.
+	start("bg-cancel", { action: "ask", background: true }, 500);
+	end("bg-cancel", details("r5", "running"), 510);
+	start("cancel-r5", { action: "cancel", id: "r5" }, 520);
+	end("cancel-r5", details("r5", "cancelled"), 530);
+	end("cancel-r5", details("r5", "cancelled"), 540);
+	end("bg-cancel", details("r5", "cancelled"), 545);
+	const cancelled = worker("r5", "cancelled");
+	assert.equal(cancelled.requestedMs, 500);
+	assert.equal(cancelled.cancelRequestedMs, 520);
+	assert.equal(cancelled.cancelConfirmedMs, 530);
+	assert.equal(cancelled.receipt, null, "cancel-only must not fabricate receipt");
+});
+
 test("only a confirmed budget refusal before any dispatch can close a trial without worker usage", () => {
 	const trial = new Trial(tasks[0]!);
 	const denied = (extra: Partial<Run>) => trial.worker({
