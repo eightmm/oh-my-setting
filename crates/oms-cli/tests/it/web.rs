@@ -4206,9 +4206,7 @@ fn a_stop_does_not_wait_for_a_look_at_a_machine() {
         assert_eq!(asked.join().unwrap(), (504, "timeout".into(), why.into()));
     });
     assert_eq!(web.child.wait().unwrap().code(), Some(0));
-    eventually("no ssh is left", || {
-        leftovers(|at| at.starts_with(&rig.home)).is_empty()
-    });
+    eventually("no ssh is left", || rig.quiet());
 }
 
 #[cfg(target_os = "linux")]
@@ -4233,9 +4231,7 @@ fn a_stop_does_not_wait_for_another_machine() {
         assert_eq!(asked.join().unwrap(), (504, "timeout".into(), why));
     });
     assert_eq!(web.child.wait().unwrap().code(), Some(0));
-    eventually("no ssh is left", || {
-        leftovers(|at| at.starts_with(&rig.home)).is_empty()
-    });
+    eventually("no ssh is left", || rig.quiet());
     assert!(!rig.read("far/slurm/calls").contains("scancel"));
 }
 

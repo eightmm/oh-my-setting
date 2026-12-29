@@ -3987,17 +3987,21 @@ and 0.2% with five, a change told after 0.8 s (n = 50). At 0a995de78, on a busie
 In headless Chromium 67 checks at the six sizes from 1920 x 1080 to 360 x 800, light and dark,
 found nothing wrong: every view, live output, a restart of the server, hostile text, and runs of
 fake providers. The same 67 checks passed in Firefox and in WebKit (Playwright 1.60,
-headless Linux builds, so not Safari itself). Not measured: a phone, and Tailscale Serve in between:
-Serve refused the web's Unix socket without root ("Serving a path or Unix socket requires root").
+headless Linux builds, so not Safari itself). Not measured: a phone.
 
+Tailscale Serve refused the web's Unix socket without root ("Serving a path or Unix socket requires root").
 Without root the client of the user serves instead ([evidence](evidence/web-serve.jsonl)). On a shared
 server with a `tailscaled` of the user's own, `oms web --tailscale` had port 443 in its settings
 while it ran and nothing after `oms web stop`. Another computer of the tailnet got the page, no data
 without a login, and 421 by any other name; that went over a second mapping without TLS, as the first
 request over TLS would have put the name of that server into the public list of certificates. On this
-computer, where Tailscale runs as root and no operator is set, the client was refused, no setting
+computer, where Tailscale runs as root and no operator was set, the client was refused, no setting
 changed, and OMS said so. What happens when OMS or the client is killed was tried with a stand-in for
 Tailscale only.
+
+Since then the user has used it on this computer through the real Serve. On the evening of 2026-12-29 the action
+log held, from the tailnet, at least 26 messages that Pi got, one verdict and one opening of a Pi that was there already, and
+no action without a known result. It does not say which device sent them, and looking at pages is not in it.
 
 ### Three projects with real sessions and workers
 
@@ -4030,7 +4034,8 @@ there; after a SIGKILL of a core all three projects answered. One trial of each.
 Once more with 0a995de78 (`docs/evidence/web-chat-live.jsonl`, the last lines): the main sent a job of
 eleven minutes away, had two other tasks done after 14 s and did not ask about the job. When it ended the
 main was told once and named the right checksum of the result by itself. Here it had put `oms attach ID` in
-the background, as the answer to the submission says; without that nobody tells it.
+the background, as the answer to the submission said then: that build told nobody without it. Since 550a807b3 the
+Pi session that started the run is told by itself.
 
 ### Browsers without a login at the same time
 
@@ -4038,7 +4043,7 @@ The server ends the oldest connection without a login when there are too many. T
 browser takes 6 at once, or up to 11 through a proxy that speaks HTTP/2 as Tailscale Serve does (a stand-in
 made for this). With two browsers behind it 1 of 144 openings stayed at "Loading" for ever, and with four
 direct ones 6 of 201. With the limit of 48 since 0a995de78 none did: 489 openings by four direct ones, and 123,
-233 and 402 by one, two and four behind the proxy. The real Serve was not tried.
+233 and 402 by one, two and four behind the proxy. This was not tried behind the real Serve.
 
 ### Talking to Pi from the page
 
@@ -4208,7 +4213,7 @@ and all 80 rows, and reported. That took 12 requests, 0.24 USD at list price. It
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),
 crossing a real plan limit, `useG1Credits: false` at 100%, a model rerouted by
 codex (its notice is parsed from a made-up example), the Hub over SSH, an SSH
-connection lost during a turn, edits in a large repository, real work in several projects at once,
+connection lost during a turn, edits in a large repository,
 more than two requests at once to a local model (the default of 4 is a choice), a change
 by an unasked worker that the main model then takes over, and rates over many tasks.
 
