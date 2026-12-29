@@ -1050,6 +1050,22 @@ esac
     await t.says("end", "a page with those is there");
     await t.until("those are shown as they were written", async () => (await page.locator(".entries > li:last-child .math > code").allInnerTexts()).join() === `$\\frac{$,$${deep}$`);
     ok("a formula opens nothing", (await count(".math a, .math img")) === 0);
+    // The first formulas of a page come above what is read, which does not move for them.
+    const [, other] = t.pis;
+    for (let i = 0; i < 20; i++) other.say("assistant", `Early ${i} with $\\frac{a}{b}$ and\n\n$$\\sum_{i=1}^n \\frac{x_i}{y_i}$$`);
+    for (let i = 0; i < 60; i++) other.say("assistant", `Later ${i}`);
+    const above = await Tab.open(browser, f.base, home.code());
+    await above.go("#/session/s-other");
+    await above.says("Later 59");
+    ok("nothing of them is there yet", (await above.page.locator(".math").count()) === 0);
+    await above.page.evaluate(() => scrollTo(0, 0));
+    const mark = above.page.locator('.entries li:has-text("Later 12")');
+    const place = async () => (await mark.boundingBox()).y;
+    await sleep(100);
+    const at = await place();
+    await above.page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Show earlier").click());
+    await above.until("they are drawn", async () => (await above.page.locator(".katex").count()) > 20);
+    ok("what is read stays in its place", Math.abs((await place()) - at) < 1.5, `${await place()} ${at}`);
     // Without the files the source is what there is.
     const bare = await Tab.open(browser, f.base, home.code());
     bare.quiet = true;

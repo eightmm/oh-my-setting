@@ -287,7 +287,7 @@ aside .facts dt { line-height: 18px; }
 .math { display: inline-flex; max-width: 100%; white-space: normal; word-break: normal; overflow-wrap: normal; }
 .math > .katex { overflow: auto hidden; padding: 2px 0; margin: -2px 0; font-size: 1.12em; font-family: KaTeX_Main, Pretendard, system-ui, "Apple SD Gothic Neo", "Noto Sans KR", sans-serif; }
 /* The shade at an edge is there as long as more of it is behind that edge: it stays while its cover scrolls. */
-.math.display { --shade: light-dark(rgb(18 34 43 / .16), rgb(0 0 0 / .55)); display: block; overflow: auto hidden; margin: 8px 0; padding: 6px 0;
+.math.display { --shade: light-dark(rgb(18 34 43 / .11), rgb(0 0 0 / .55)); display: block; overflow: auto hidden; margin: 8px 0; padding: 6px 0;
   background: linear-gradient(90deg, var(--page) 40%, transparent) left / 40px 100% no-repeat local, linear-gradient(270deg, var(--page) 40%, transparent) right / 40px 100% no-repeat local,
     linear-gradient(90deg, var(--shade), transparent) left / 12px 100% no-repeat scroll, linear-gradient(270deg, var(--shade), transparent) right / 12px 100% no-repeat scroll; }
 .math > .katex-display { margin: 0; }

@@ -13,5 +13,6 @@ The scripts and `fonts/*.woff2` are unchanged. From the style sheet the older fo
 taken out: each `,url(….woff) format("woff"),url(….ttf) format("truetype")`. It then has the SHA-256
 `326efc183b9ef9f2d1925176f7e22f24cebefe16900677a6e59a4096bb5b992f`.
 
-A new version: copy the same files, take the formats out, write its number and sums here, in
-`LICENSES.txt` and in `math.js`, and run `scripts/web-check.mjs`.
+A new version: copy the same files, take the formats out, write its number and sums here and
+in `LICENSES.txt`, and run `scripts/web-check.mjs`: `math.js` uses `__renderToDomTree`, which KaTeX
+does not promise to keep.
