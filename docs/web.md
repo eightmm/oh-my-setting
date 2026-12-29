@@ -9,7 +9,7 @@ that you gave for it can also [act](#letting-it-act).
 It is not part of a usual build:
 
 ```bash
-scripts/install.sh --pi --web   # say --web again at every update, or the command goes away
+scripts/install.sh --pi --web   # an update keeps it; without it again: --uninstall, then install
 oms web                         # runs until Ctrl-C and prints an address to log in with
 oms web --open                  # opens it in the browser of this computer as well; on macOS type the code
 oms web --port 8080             # instead of 7717

@@ -601,7 +601,7 @@ export default function oms(pi: ExtensionAPI): void {
 	function next(run: Run): Next[] {
 		if (isLive(run)) return [{ tool: "oms_agents", args: { action: "cancel", id: run.id }, why: "stop it" }];
 		const steps: Next[] = [];
-		if (undecided(run) && run.root && !run.of) steps.push({ tool: "oms_changes", args: { id: run.id }, why: "inspect its patch" });
+		if (undecided(run) && run.root) steps.push({ tool: "oms_changes", args: { id: run.id }, why: "inspect its patch" });
 		if (run.action !== "job" && !run.verdict) steps.push({ tool: "oms_agents", args: { action: "result", id: run.id }, why: "record your verdict" });
 		return steps;
 	}

@@ -976,12 +976,15 @@ impl Store {
             let saved = fs::metadata(self.dir(&r.id).join("run.json"));
             std::cmp::Reverse(saved.and_then(|m| m.modified()).ok())
         });
-        let (jobs, agents): (Vec<_>, Vec<_>) = runs.iter().partition(|r| r.action == Action::Job);
-        for run in jobs
-            .into_iter()
-            .skip(keep)
-            .chain(agents.into_iter().skip(keep))
-        {
+        // A patch that waits for the user is counted by itself: later runs must not take it
+        // away unseen, and those that nobody ever decides on must not pile up.
+        let kind = |r: &RunRecord| match r.action {
+            Action::Job => 0,
+            _ if r.undecided() => 1,
+            _ => 2,
+        };
+        let old = (0..3).flat_map(|n| runs.iter().filter(move |r| kind(r) == n).skip(keep));
+        for run in old {
             // Retrying batches hold a shared lock until their last use of the patch.
             let Ok(dir) = fs::File::open(self.dir(&run.id)) else {
                 continue;
@@ -1806,6 +1809,35 @@ mod tests {
         for (id, kept) in [("lb", true), ("la", false), ("ld", false), ("le", true)] {
             assert_eq!(store.load(id).is_ok(), kept, "{id}");
         }
+
+        // A patch that nobody decided on outlasts later runs, up to the same count of its
+        // own. One that was decided on, and what a check left behind, do not.
+        store.prune(0);
+        let patch = |id: &str, change: fn(&mut RunRecord)| {
+            let mut run = rb.clone();
+            (run.id, run.patch) = (id.into(), Some("change.patch".into()));
+            change(&mut run);
+            store.make_dir(id).unwrap();
+            store.save(&run).unwrap();
+            let file = fs::File::open(store.dir(id).join("run.json")).unwrap();
+            let at = std::time::Duration::from_secs(1_700_000_000 + id.as_bytes()[1] as u64);
+            file.set_modified(std::time::UNIX_EPOCH + at).unwrap();
+        };
+        patch("pa", |_| ());
+        patch("pb", |r| r.status = RunStatus::TimedOut);
+        patch("pc", |_| ());
+        patch("pd", |r| r.applied_at = Some(1));
+        patch("pe", |r| r.verdict = Some(crate::types::Verdict::Rejected));
+        patch("pf", |r| r.of = Some("pc".into()));
+        for id in ["pg", "ph"] {
+            patch(id, |r| r.patch = None);
+        }
+        store.prune(2);
+        let left: Vec<_> = ["pa", "pb", "pc", "pd", "pe", "pf", "pg", "ph"]
+            .into_iter()
+            .filter(|id| store.load(id).is_ok())
+            .collect();
+        assert_eq!(left, ["pb", "pc", "pg", "ph"]);
         fs::remove_dir_all(root).unwrap();
     }
 }
