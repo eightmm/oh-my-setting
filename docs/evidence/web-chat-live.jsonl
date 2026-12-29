@@ -27,3 +27,10 @@
 {"build": "0a995de78", "t": 82, "ok": true, "check": "refused: \"x\u202ey\""}
 {"build": "0a995de78", "t": 83, "ok": true, "check": "three sessions are still there"}
 {"build": "0a995de78", "t": 83, "ok": true, "check": "no error in the page"}
+{"build": "0a995de78", "what": "a Slurm job of 11 minutes, CPU", "other_tasks_done_after_s": 14, "ended": "succeeded", "after_s": 696, "answers_while_waiting": 0, "notices_of_its_end": 1, "answers_after": 2, "named_the_right_checksum_by_itself": true}
+{"build": "3980d8b8a, limit 12", "what": "openings without a login", "browsers": 4, "n": 201, "stuck": 6}
+{"build": "0a995de78, limit 48", "what": "openings without a login", "browsers": 4, "n": 489, "stuck": 0}
+{"build": "89b98302d, limit 12", "what": "the same behind an HTTP/2 proxy", "browsers": 2, "n": 144, "stuck": 1, "connections_at_once": 22}
+{"build": "0a995de78, limit 48", "what": "the same behind an HTTP/2 proxy", "browsers": 1, "n": 123, "stuck": 0, "connections_at_once": 11}
+{"build": "0a995de78, limit 48", "what": "the same behind an HTTP/2 proxy", "browsers": 2, "n": 233, "stuck": 0, "connections_at_once": 22}
+{"build": "0a995de78, limit 48", "what": "the same behind an HTTP/2 proxy", "browsers": 4, "n": 402, "stuck": 0, "connections_at_once": 44}

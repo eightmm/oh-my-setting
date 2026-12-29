@@ -3927,12 +3927,14 @@ Again at 869423843 against `main` at 932245838, each command of one build right 
 the other, in random order on one core, an empty home, n = 200 to 400 pairs: `--version` takes 0.62
 instead of 0.61 ms, `machines` 1.53 instead of 1.50, `projects` 0.87 instead of 0.84 and `agents`
 0.88 instead of 0.85. The median pair differs by 0.02 to 0.04 ms, 2.5 to 4%: slower, and within
-the goal of 5%. The binary grows from 15,034,568 to 15,804,808 bytes; the web adds 1.8 MB more
-where it is asked for.
+the goal of 5%. The last build, 19cebe795, was 0.03 to 0.06 ms faster than the same `main` in the same
+comparison: the sign changes from build to build, so no difference is shown. The binary grows from
+15,034,568 to 15,819,368 bytes; the web adds 1.8 MB more where it is asked for.
 
 The server at b625545d0, with conversations and all other pages, beside the long run below: an
 overview from an old snapshot p50 / p95 32 / 42 ms (n = 12), 20 MiB, 0.0% CPU without a page
-and 0.2% with five, a change told after 0.8 s (n = 50).
+and 0.2% with five, a change told after 0.8 s (n = 50). At 0a995de78, on a busier computer: 43 / 55 ms,
+20 MiB, 0.0% and 0.5%, 0.8 s, and with 50 runs at work and five pages 3.5% CPU and 23 MiB.
 
 In headless Chromium 67 checks at the six sizes from 1920 x 1080 to 360 x 800, light and dark,
 found nothing wrong: every view, live output, a restart of the server, hostile text, and runs of
@@ -3958,15 +3960,28 @@ to delegate: it was told to.
 For 75 minutes three Pi sessions with the local Qwen4 worked in three projects while a program asked
 for every page and followed two event streams (`docs/evidence/web-long-run.jsonl`, b625545d0). All 98
 messages from the page ran once. The program counted 97 answers as right; it read one too early.
-63,921 requests had no error, p50 0.8 ms, p95 7.3 ms, 50 ms at most. The server's memory went from
-17.1 to 18.5 MiB and stood still for the last 50 minutes, its open files from 21 to 15, and no process
-was left behind.
+63,921 requests had no error, p50 0.8 ms, p95 7.3 ms, 50 ms at most. The server was started anew after
+15 minutes. Of the new one the memory was 14.9 MiB after 5 minutes, 18.6 MiB after 15 and 18.5 MiB from
+then to the end; it had 18 files open, 15 at the end, and no process was left behind.
 
 Two Slurm jobs of eleven minutes on a real cluster (CPU, one after the other) ended with success. While
 the first ran, the main did two other tasks and did not ask about the job once. It got one notice at the
 end with the files fetched, and said nothing by itself until it was asked. The second went on after
 its Pi was closed. After a restart of the server the old login was refused and the sessions were
 there; after a SIGKILL of a core all three projects answered. One trial of each.
+
+Once more with 0a995de78 (`docs/evidence/web-chat-live.jsonl`, the last lines): the main sent a job of
+eleven minutes away, had two other tasks done after 14 s and did not ask about the job. When it ended the
+main was told once and named the right checksum of the result by itself. Here it had put `oms attach ID` in
+the background, as the answer to the submission says; without that nobody tells it.
+
+### Browsers without a login at the same time
+
+The server ends the oldest connection without a login when there are too many. The limit was 12, and one
+browser takes 6 at once, or up to 11 through a proxy that speaks HTTP/2 as Tailscale Serve does (a stand-in
+made for this). With two browsers behind it 1 of 144 openings stayed at "Loading" for ever, and with four
+direct ones 6 of 201. With the limit of 48 since 0a995de78 none did: 489 openings by four direct ones, and 123,
+233 and 402 by one, two and four behind the proxy. The real Serve was not tried.
 
 ### Talking to Pi from the page
 

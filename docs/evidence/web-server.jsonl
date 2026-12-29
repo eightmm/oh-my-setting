@@ -46,3 +46,19 @@
 {"build": "b625545d0", "case": "first page of 100 MiB", "path": "/api/v1/runs/rlive00/output?offset=0", "n": 100, "p50": 0.24, "p95": 0.31, "max": 0.43, "bytes": 66167, "projects": 30, "records": 1000, "load": 9.4}
 {"build": "b625545d0", "case": "50 runs at work, 5 pages", "seconds": 60, "cpu_percent": 2.84, "rss_mib": 22.2, "log_mib": 100, "events": [1611, 1611, 1611, 1611, 1611], "output_heard_p50_s": 0.15, "output_heard_p95_s": 0.17, "overview_p50": 26.67, "overview_p95": 34.94, "load": 6.2}
 {"build": "b625545d0", "case": "stop", "seconds": 0.0, "exit": 0, "load": 6.2}
+{"build": "0a995de78", "case": "first overview", "ms": 54.5, "load": 5.8}
+{"build": "0a995de78", "case": "overview, snapshot older than 2 s", "path": "/api/v1/overview", "n": 12, "p50": 43.11, "p95": 54.61, "max": 54.61, "bytes": 17611, "projects": 30, "records": 1000, "load": 4.5}
+{"build": "0a995de78", "case": "again at once", "path": "/api/v1/overview", "n": 100, "p50": 0.13, "p95": 0.26, "max": 0.28, "bytes": 17611, "projects": 30, "records": 1000, "load": 4.5}
+{"build": "0a995de78", "case": "again at once", "path": "/api/v1/inbox", "n": 100, "p50": 0.1, "p95": 0.31, "max": 0.76, "bytes": 64, "projects": 30, "records": 1000, "load": 4.5}
+{"build": "0a995de78", "case": "again at once", "path": "/api/v1/projects/pc76eed10/runs", "n": 100, "p50": 4.47, "p95": 5.52, "max": 21.14, "bytes": 1323, "projects": 30, "records": 1000, "load": 4.5}
+{"build": "0a995de78", "case": "again at once", "path": "/api/v1/machines", "n": 100, "p50": 0.05, "p95": 0.12, "max": 0.28, "bytes": 45, "projects": 30, "records": 1000, "load": 4.5}
+{"build": "0a995de78", "case": "again at once", "path": "/api/v1/jobs", "n": 100, "p50": 0.2, "p95": 0.38, "max": 0.44, "bytes": 28, "projects": 30, "records": 1000, "load": 4.5}
+{"build": "0a995de78", "case": "again at once", "path": "/api/v1/usage", "n": 100, "p50": 0.06, "p95": 0.07, "max": 0.22, "bytes": 598, "projects": 30, "records": 1000, "load": 4.5}
+{"build": "0a995de78", "case": "after requests", "rss_mib": 19.8, "load": 4.5}
+{"build": "0a995de78", "case": "idle", "pages": 0, "seconds": 60, "cpu_percent": 0.0, "rss_mib": 19.8, "calls": {}, "load": 3.6}
+{"build": "0a995de78", "case": "idle", "pages": 5, "seconds": 60, "cpu_percent": 0.483, "rss_mib": 20.1, "calls": {}, "load": 2.2}
+{"build": "0a995de78", "case": "change to event", "pages": 5, "n": 50, "expected": 50, "p50_s": 0.81, "p95_s": 0.81, "load": 3.0}
+{"build": "0a995de78", "case": "last page of 100 MiB", "path": "/api/v1/runs/rlive00/output", "n": 100, "p50": 0.14, "p95": 0.15, "max": 0.33, "bytes": 66224, "projects": 30, "records": 1000, "load": 2.9}
+{"build": "0a995de78", "case": "first page of 100 MiB", "path": "/api/v1/runs/rlive00/output?offset=0", "n": 100, "p50": 0.14, "p95": 0.16, "max": 0.35, "bytes": 66167, "projects": 30, "records": 1000, "load": 2.9}
+{"build": "0a995de78", "case": "50 runs at work, 5 pages", "seconds": 60, "cpu_percent": 3.54, "rss_mib": 23.3, "log_mib": 100, "events": [1611, 1611, 1611, 1611, 1611], "output_heard_p50_s": 0.17, "output_heard_p95_s": 0.18, "overview_p50": 30.43, "overview_p95": 56.82, "load": 8.5}
+{"build": "0a995de78", "case": "stop", "seconds": 0.0, "exit": 0, "load": 8.5}
