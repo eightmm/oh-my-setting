@@ -3851,6 +3851,11 @@ fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
             run(&rig, id)["status"] != "running"
         })
     };
+    let read = |core: &mut crate::rig::Client, news: &Value| {
+        let fire = &news["fire"];
+        let done = json!({"id": fire["run"], "op": "delivered", "due": fire["due"]});
+        core.call("schedule.set", done).unwrap();
+    };
     let mut core = rig.serve();
 
     // From a terminal, or in a session that Pi does not save, there is nobody to tell.
@@ -3886,8 +3891,7 @@ fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
         (&json!(first), &json!("succeeded"))
     );
     assert_eq!(news["schedule"]["do"]["text"], "lab: --time=1:00:00 job.sh");
-    let read = json!({"id": first, "op": "delivered", "due": news["fire"]["due"]});
-    core.call("schedule.set", read).unwrap();
+    read(&mut core, &news);
     assert!(!mark(&first).exists());
 
     // One that a client of this session saw end, or its repeated request, is no news.
@@ -3918,6 +3922,7 @@ fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
         (&news["fire"]["run"], &news["fire"]["status"]),
         (&json!(by_admin), &json!("failed"))
     );
+    read(&mut core, &news);
     assert_eq!(
         news["fire"]["note"],
         "CANCELLED, and OMS knows of no stop by its user"
@@ -3930,6 +3935,7 @@ fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
         (&news["fire"]["run"], &news["fire"]["status"]),
         (&json!(by_user), &json!("cancelled"))
     );
+    read(&mut core, &news);
 
     // The session that goes on with the work is told instead.
     let (taken, ..) = submit(&same);
@@ -3943,6 +3949,21 @@ fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
         (&news["fire"]["run"], &news["fire"]["status"]),
         (&json!(taken), &json!("failed"))
     );
+    // A client of the session that waits for the end tells it, and nobody else beside it.
+    let (last, ..) = submit(&same);
+    let mut wait = rig.command();
+    wait.args(["attach", &last, "--every", "1"]);
+    let wait = wait.stdout(std::process::Stdio::piped());
+    let wait = wait.stderr(std::process::Stdio::null()).spawn().unwrap();
+    eventually("it waits", || {
+        run(&rig, &last)["remote"]["slurm"]["rows"][0]["reason"] == "Priority"
+    });
+    assert!(mark(&last).exists());
+    set(&rig, "109", 1, "COMPLETED");
+    let seen = wait.wait_with_output().unwrap();
+    assert!(out(&seen).contains("COMPLETED"), "{seen:?}");
+    assert!(!mark(&last).exists());
+    assert!(told(&rig, &mut core, "s1").is_none());
     // Nor is anybody told of one that is given up.
     assert!(mark(&taken).exists());
     assert!(rig.cli(&["attach", &taken, "--forget"]).status.success());

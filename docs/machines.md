@@ -404,6 +404,7 @@ model reads it with your next one. If Pi is closed, the session is told when you
 that shows the end itself takes the place of the message; one that was killed, or failed before the end, does not. A handoff
 passes this on to the new session; `/new` and `/fork` do not. Nobody is told of a run from a terminal or from a Pi session that is not saved,
 nor of the check of a goal, which the goal reads itself, and not of a run that nobody asks for any more, as below.
+Without the timer it is an open Pi's own look at its project that sees the end.
 
 To end it:
 
