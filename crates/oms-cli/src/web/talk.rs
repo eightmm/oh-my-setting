@@ -644,6 +644,21 @@ impl Talk {
         }
     }
 
+    /// For archiving: only the greetings, not a word of the conversations.
+    pub async fn in_project(&self, known: &Registry, id: &str) -> Result<bool, Refusal> {
+        let now = oms_core::now();
+        for met in self.look(Keep::All).await? {
+            if let Met::Open(said, _) = met
+                && known
+                    .owner(Path::new(&said.cwd), now)
+                    .is_some_and(|e| e.id == id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// What was last said in each of these, by process. Only one in which something changed is
     /// asked again, and one that does not answer in time has nothing to show.
     async fn last(&self, open: Vec<(&Greeting, UnixStream)>) -> HashMap<u32, Last> {

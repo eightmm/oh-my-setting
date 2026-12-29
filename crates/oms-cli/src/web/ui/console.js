@@ -185,7 +185,7 @@ export class Console {
   }
 
   terminal() {
-    if (this.project === null) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
+    if (!this.project) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
     if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. Both the server and the login need --control --terminal.");
     const off = this.busy || Boolean(this.error);
     return [
@@ -194,7 +194,9 @@ export class Console {
         this.busy && note("quiet", "Sending\u2026"),
         this.error && [note("warn", this.error), this.pane && button("Read the screen again", () => this.read())]),
       this.pane ? [
-        h("div.quiet", { "data-key": "program" }, `Running: ${known(this.program)}`),
+        h("details", { "data-key": "program" }, h("summary", null, `Running: ${known(this.program)} · host access`),
+          h("p", null, "Close leaves it running. Quit the program before logout or attach on the host:"),
+          h("code", null, `tmux -L oms-web-${this.pane} attach`)),
         h("pre.console-screen", { tabindex: "0", role: "region", "aria-label": "Terminal screen", "data-key": "screen" }, this.screen),
         // Its key changes with the project, so that no words move from one to another.
         h("form.console-send", { "data-key": `send ${this.pane}`, onsubmit: (e) => { e.preventDefault(); if (this.draft && !off) this.input({ text: this.draft }); } },

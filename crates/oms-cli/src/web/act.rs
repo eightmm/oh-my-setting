@@ -19,7 +19,7 @@ use hyper::{
 use oms_core::{
     config::{Config, Paths},
     history, machines,
-    projects::registry::{self, Presence},
+    projects::registry::{self, Change, Presence, Row},
     remote, scrub,
     store::Store,
     types::{Action, Failure, FailureKind, RunRecord, RunStatus, Verdict},
@@ -84,6 +84,9 @@ pub enum Verb {
     Halt,
     Terminal,
     Open,
+    /// Out of the list of projects, and back into it.
+    Archive,
+    Unarchive,
 }
 
 /// The action that a path below `/api/v1/` stands for, and the run, machine, project or
@@ -94,11 +97,14 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
     }
     if let Some(rest) = path.strip_prefix("projects/") {
         let (id, verb) = rest.split_once('/')?;
-        return match verb {
-            "open" => Some((Verb::Open, id)),
-            "terminal" => Some((Verb::Terminal, id)),
-            _ => None,
+        let verb = match verb {
+            "terminal" => Verb::Terminal,
+            "open" => Verb::Open,
+            "archive" => Verb::Archive,
+            "unarchive" => Verb::Unarchive,
+            _ => return None,
         };
+        return Some((verb, id));
     }
     if let Some(rest) = path.strip_prefix("sessions/") {
         return match rest.split_once('/')? {
@@ -131,6 +137,8 @@ enum Act {
     Halt(talk::Turn),
     Terminal(console::Action),
     Open,
+    /// Whether it is to be left out of the list.
+    Archive(bool),
 }
 
 #[derive(Deserialize)]
@@ -185,6 +193,8 @@ impl Verb {
                 action.check()?;
                 Ok(Act::Terminal(action))
             }
+            Self::Archive => parse(body, "{}").map(|Nothing {}| Act::Archive(true)),
+            Self::Unarchive => parse(body, "{}").map(|Nothing {}| Act::Archive(false)),
             Self::Verdict => {
                 let form = "{\"verdict\": \"accepted\" or \"rejected\"}";
                 let said: Judged = parse(body, form)?;
@@ -242,6 +252,8 @@ impl Act {
             Self::Look => json!({"act": "look"}),
             Self::Open => json!({"act": "open"}),
             Self::Terminal(_) => json!({"act":"terminal"}),
+            Self::Archive(true) => json!({"act": "archive"}),
+            Self::Archive(false) => json!({"act": "unarchive"}),
             Self::Verdict(verdict) => json!({"act": "verdict", "verdict": verdict}),
             Self::Apply(apply) => {
                 let files = apply.files.as_ref().map(Vec::len);
@@ -291,7 +303,7 @@ pub async fn act(
             talk::known(id)?;
             "session"
         }
-        Act::Open | Act::Terminal(console::Action::Open { .. }) => {
+        Act::Open | Act::Archive(_) | Act::Terminal(console::Action::Open { .. }) => {
             project::project(server, id).await?;
             "project"
         }
@@ -503,6 +515,7 @@ async fn run(server: &Server, id: &str, act: &Act, login: &str) -> Done {
         Act::Send(what) => talk::send(server, id, what).await,
         Act::Halt(what) => talk::stop(server, id, what).await,
         Act::Open => open(server, id).await,
+        Act::Archive(yes) => archive(server, id, *yes).await,
     }
 }
 
@@ -601,6 +614,69 @@ async fn open(server: &Server, id: &str) -> Done {
     let (new, name) = done.map_err(refused)?;
     let result = if new { "opened" } else { "already" };
     Ok((StatusCode::OK, json!({"result": result, "terminal": name})))
+}
+
+/// Leaves a project out of the list or lists it again, as `oms projects archive` does: nothing
+/// is deleted or stopped. One that somebody is busy with is not left out.
+async fn archive(server: &Server, id: &str, yes: bool) -> Done {
+    let store = &server.manager.store;
+    let now = oms_core::now();
+    // As it is now: what the board shows may be old.
+    let sessions = session::sessions();
+    let known = registry::discover(store, &sessions, now).map_err(refused)?;
+    // By its id only: the core would also take a name or a directory.
+    let project = known.entries().find(|e| e.id == id);
+    let project = project.ok_or_else(|| Refusal::missing(format!("unknown project `{id}`")))?;
+    if project.archived == yes {
+        return Ok((StatusCode::OK, json!({"result": "already"})));
+    }
+    if yes {
+        let rows = registry::board(store, &known, "", sessions.clone(), now);
+        let row = rows
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| Refusal::missing("project no longer listed"))?;
+        let mut why = in_use(row);
+        if why.is_none() && server.consoles.active(id)? {
+            why = Some("a web terminal is open in it");
+        }
+        if why.is_none() && server.talk.in_project(&known, id).await? {
+            why = Some("Pi is open in it");
+        }
+        if let Some(why) = why {
+            let why = format!("{why}, so the project stays in the list");
+            return Err(Refusal::new(StatusCode::CONFLICT, "refused", why));
+        }
+    }
+    registry::change(
+        store,
+        &sessions,
+        id,
+        Path::new("/"),
+        Change::Archive(yes),
+        now,
+    )
+    .map_err(refused)?;
+    let result = if yes { "archived" } else { "restored" };
+    Ok((StatusCode::OK, json!({"result": result})))
+}
+
+/// Why a project is not to be left out of the list now.
+fn in_use(row: &Row) -> Option<&'static str> {
+    if row.pinned {
+        return Some("it is pinned");
+    }
+    if row.waiting > 0 {
+        return Some("something in it waits for you");
+    }
+    let now = row.now.as_ref()?;
+    if !now.sessions.is_empty() {
+        return Some("a terminal session is open in it");
+    }
+    if now.counts.running + now.counts.waiting > 0 {
+        return Some("work in it is running or queued");
+    }
+    (now.goals.active > 0 || now.goals.paused > 0).then_some("a goal in it is active or paused")
 }
 
 /// Ends a run on another machine, which is asked for it: only this and a look connect anywhere.

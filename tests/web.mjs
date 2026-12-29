@@ -1833,3 +1833,62 @@ test("without permission or a project no terminal is offered, and unknown resour
   assert.match(denied.view.render(null, true).textContent, /1, unknown, 3.*unknown of 2\.0 GiB.*unknown/);
   assert.deepEqual(sent, []);
 });
+
+test("a project is archived and restored only after a question, and not while it is in use", async () => {
+  const place = { id: "p1", name: "one", presence: "here", linked: 0, waiting: 0, archived: false };
+  let open = [];
+  let readOnly = false;
+  answer = (path, init) => {
+    if (init.method === "POST") {
+      place.archived = path.endsWith("/archive");
+      return { result: place.archived ? "archived" : "restored" };
+    }
+    if (path === "/overview") return { read_only: readOnly, projects: [] };
+    if (path === "/sessions") return { sessions: open, silent: [], others: [] };
+    if (path === "/inbox") return { items: [], total: 0 };
+    if (path === "/jobs") return { jobs: [] };
+    if (path.includes("/runs?")) return { runs: [], next: null };
+    if (path.endsWith("/benchmarks")) return { records: [], damaged_lines: 0, earlier: [] };
+    if (path.endsWith("/goals")) return { goals: [], total: 0 };
+    if (path.endsWith("/changes")) return { changes: [], total: 0 };
+    if (path.endsWith("/checkout")) return { checkout: null };
+    return { project: { ...place } };
+  };
+  forget();
+  sent = [];
+  const view = project("p1", () => {});
+  const draw = () => {
+    const page = new Node();
+    begin();
+    page.append(...view.render().flat(9).filter((n) => n instanceof Node));
+    settle();
+    return page;
+  };
+  const offered = async (word) => {
+    await until(word, () => button(draw(), word));
+    return button(draw(), word);
+  };
+
+  (await offered("Archive\u2026")).onclick();
+  assert.match(dialog.textContent, /Archive one\?.*No file or run is deleted and nothing is stopped/);
+  button(dialog, "Go back").onclick();
+  assert.deepEqual(sent, []);
+  (await offered("Archive\u2026")).onclick();
+  button(dialog, "Archive project").onclick();
+
+  (await offered("Restore to the list\u2026")).onclick();
+  assert.equal(sent.length, 1);
+  button(dialog, "Restore project").onclick();
+  await offered("Archive\u2026");
+  assert.deepEqual(sent.map((s) => [s.path, s.headers["X-OMS-Act"]]), [["/projects/p1/archive", "1"], ["/projects/p1/unarchive", "1"]]);
+
+  open = [{ id: "s", project_id: "p1", pid: 1, state: "idle", directory: "/work" }];
+  refreshShown();
+  await until("why not", () => /cannot be archived while a session is open in it/.test(draw().textContent));
+  assert.equal(button(draw(), "Archive\u2026"), undefined, "a button that is off does nothing");
+
+  readOnly = true;
+  refreshShown();
+  await until("nothing is offered", () => !/Project list/.test(draw().textContent));
+  view.close();
+});
