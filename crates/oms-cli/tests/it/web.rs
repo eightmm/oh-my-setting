@@ -772,12 +772,11 @@ fn without_root_the_users_own_client_serves_for_as_long_as_the_web_runs() {
     assert!(text(&stopped).contains("tailscale serve --https=8443 off"));
     serve["AllowFunnel"] = json!({"desk.t.example:8443": true});
     rig.put("serve.json", &serve.to_string());
-    let open = refused(&rig, &["--port", "0", "--tailscale"]);
-    assert!(
-        text(&open).contains("to the whole internet"),
-        "{}",
-        text(&open)
-    );
+    // By another port it would be as open.
+    for port in ["--tailscale", "--tailscale=10000"] {
+        let open = text(&refused(&rig, &["--port", "0", port]));
+        assert!(open.contains("to the whole internet"), "{open}");
+    }
 
     // Its client may not: the web runs, and says why and what else there is.
     rig.put("serve.json", "{}");

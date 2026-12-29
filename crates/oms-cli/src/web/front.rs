@@ -96,14 +96,16 @@ pub fn choose(taken: &[Taken], asked: Option<u16>, dir: &Path) -> Result<Way> {
     };
     let ports = || PORTS.into_iter().filter(|p| asked.is_none_or(|a| a == *p));
     let on = |port: u16| taken.iter().filter(move |t| t.port == port);
+    // Whichever port is asked for: all of them lead to the one socket.
+    let mut led = taken.iter().filter(|t| ours(t));
+    if let Some(open) = led.find(|led| on(led.port).any(|t| t.funnel)) {
+        return Err(Failure::invalid(format!(
+            "Tailscale Funnel opens port {} of this computer, and with it the login of the web, \
+             to the whole internet; end that first",
+            open.port
+        )));
+    }
     if let Some(port) = ports().find(|p| on(*p).any(ours)) {
-        if on(port).any(|t| t.funnel) {
-            return Err(Failure::invalid(format!(
-                "Tailscale Funnel opens port {port} of this computer, and with it the login of \
-                 the web, to the whole internet; end that first, or take another port with \
-                 --tailscale=PORT"
-            )));
-        }
         return Ok(Way::Stands(port));
     }
     let free = ports().find(|p| on(*p).next().is_none());
