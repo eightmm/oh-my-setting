@@ -4,7 +4,7 @@ import { act, get, use } from "./api.js";
 import { button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
-import { choice, mark, note, project, reads, state, tell, tile, title, to } from "./parts.js";
+import { choice, mark, note, phone, project, reads, state, tell, tile, title, to } from "./parts.js";
 import { Box } from "./box.js";
 import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
@@ -16,6 +16,8 @@ const FAR = 4;
 const HELD = 500;
 /// Without a stream, or while Pi does not answer, it is looked at this often.
 const EVERY = 5000;
+/// The dialogs of Pi that pi-mobile shows too: those of an extension's own making stay in the terminal.
+const MIRRORED = ["select", "confirm", "input"];
 
 const clock = (at) => {
   const all = stamp(at);
@@ -474,6 +476,7 @@ export function talk(id, draw) {
       help && h("div.tools", { "data-key": "commands" }, "Web only · not sent to Pi", [...commands].map(([word, run]) => button(word, run))),
       h("div", { "data-key": "why" },
         !gone() && row.asks && row.state === "asking" && note("warn", "Pi waits for an answer in its terminal: ", h("b", null, row.asks.title || row.asks.kind)),
+        !gone() && row.state === "asking" && MIRRORED.includes(row.asks?.kind) && [note("quiet", "It may be answered in pi-mobile too."), phone()],
         !gone() && row.state === "busy" && note("quiet", `Pi takes no message now: ${known(row.why)}.`),
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", "Open in two Pi processes; close one to write from here."),

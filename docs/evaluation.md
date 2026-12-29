@@ -4010,8 +4010,15 @@ were sent at the same time stayed in their own projects. The answer was on the p
 written, first after 0.3 s. Pi went on while the browser was closed, and a second browser of a
 phone's size had all of it. The same message id sent five more times gave one run. Stop ended the
 turn and its command, not Pi. Twenty seconds of looking at three conversations asked the model
-nothing: a counter of the model server says so. New words are on the page after one to two
+nothing: a counter of the model server says so. New words were on the page after one to two
 seconds, not within the one second that was the goal. One trial each.
+
+A Pi at work is now asked three times a second instead of once (the same file, the last lines). In the
+rig of the browser check, with a Pi made up for it, words of a Pi at work were in the page 0.30 s
+later at p95 where it had been 0.98 s, n = 24 each. The first words after an idle Pi did not change:
+0.95 s at most, n = 7 each. An idle Pi is still asked once a second. For a session in a terminal the
+page's reads also start `tmux list-sessions`, up to three a second while its words change: 1.7 ms of CPU
+each, the mean of 200 calls with one session.
 
 The browser check of the repository (`scripts/web-check.mjs`: conversations, questions, messages
 whose fate is unknown, a lost server, long texts, all states at six sizes, light and dark) passes in

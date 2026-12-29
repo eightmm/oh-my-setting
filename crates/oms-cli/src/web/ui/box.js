@@ -92,7 +92,7 @@ function said(m, idle) {
     case "returned": return ["warn", `Taken back into the terminal's input line; it may have been sent from there. ${AGAIN}`, "back"];
     case "lost": return ["bad", `Not delivered: ${sentence(m.why)}.`, "back"];
     case "unknown": return ["warn", `Not known whether it arrived${m.why ? `: ${sentence(m.why)}` : ""}. ${AGAIN}`, "back"];
-    case "unsure": return m.looked ? ["warn", `Not known whether it arrived. ${m.why ? `The last try was not sent: ${sentence(m.why)}. ` : ""}\u201cSend again\u201d cannot deliver it twice.`, "again"]
+    case "unsure": return m.looked ? ["warn", `Not known whether it arrived. ${m.why ? `The last try was not sent: ${sentence(m.why)}. ` : ""}\u201cSend again\u201d sends the same one, not a second.`, "again"]
       : ["quiet", "No answer came. Looking whether it arrived\u2026"];
     // Of a worker.
     case "queued": return ["quiet", "Kept for its prompt, which has not been sent yet."];
@@ -332,7 +332,8 @@ export class Box {
     const long = size > LONGEST && `This is ${count(size)} bytes. At most ${count(LONGEST)} go at once.`;
     const none = pictures?.length > 0 && !text.trim() && "Say what Pi should do with it.";
     if (off || way) this.closeVoice();
-    const voice = !off && !way && !this.pendingWords && this.voice;
+    const voice = !off && this.voice;
+    const waits = Boolean(way || this.pendingWords);
     return h("div.write", { "data-key": `box ${this.key}`, class: sees ? "sees" : null },
       added(pictures, !way && ((p, e) => {
         r.pictures = r.pictures.filter((o) => o !== p);
@@ -361,9 +362,9 @@ export class Box {
           e.preventDefault();
           if (!off) this.press(when());
         } }),
-      voice && voice.trigger(),
+      voice && voice.trigger(waits),
       h("button.main", { type: "button", "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null, onclick: () => { if (!off) this.press(when()); } }, name),
-      voice && voice.panel(),
+      voice && !waits && voice.panel(),
       h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding the picture\u2026") : none ? note("quiet", none) : null));
   }
 

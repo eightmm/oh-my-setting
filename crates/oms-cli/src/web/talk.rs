@@ -508,6 +508,8 @@ pub struct Seen {
     open: Vec<(String, u64)>,
     /// No Pi says that it has it, and one says nothing.
     silent: bool,
+    /// Its Pi is at work, so more will come soon.
+    pub works: bool,
 }
 
 /// A process that was asked who it is.
@@ -716,12 +718,18 @@ impl Talk {
         let met = self.look(Keep::None).await?;
         let of = |id: &String| {
             let of = met.iter().filter_map(|m| match m {
-                Met::Open(said, _) if said.session == *id => Some((said.boot.clone(), said.rev)),
+                Met::Open(said, _) if said.session == *id => Some(said),
                 _ => None,
             });
-            let open: Vec<_> = of.collect();
+            let works = of.clone().any(|said| said.state == State::Working);
+            let open: Vec<_> = of.map(|said| (said.boot.clone(), said.rev)).collect();
             let silent = open.is_empty() && met.iter().any(|m| matches!(m, Met::Silent(_)));
-            (id.clone(), Seen { open, silent })
+            let seen = Seen {
+                open,
+                silent,
+                works,
+            };
+            (id.clone(), seen)
         };
         Ok(ids.map(of).collect())
     }

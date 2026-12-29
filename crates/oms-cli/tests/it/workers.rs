@@ -2779,6 +2779,17 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
         json!({"provider": "claude", "mode": "write", "action": "delegate"}),
     );
     let first = c.run("FAKE=slow same claim", verify(json!({})));
+    // A run still working has no result to check yet.
+    let mut early = verify(json!({}));
+    early["of"] = json!(first);
+    let refused = c.try_run("x", early).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("has not ended"),
+        "{refused}"
+    );
     let mut second = verify(json!({}));
     second["of"] = other["id"].clone();
     let second = c.try_run("FAKE=slow same claim", second).unwrap();
@@ -2812,17 +2823,6 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
     let text = history["text"].as_str().unwrap();
     assert!(text.contains("token counts are partial"), "{text}");
     assert!(!text.contains("0 missing reports"), "{text}");
-    // A run still working has no result to check yet.
-    let mut early = verify(json!({}));
-    early["of"] = json!(first);
-    let refused = c.try_run("x", early).unwrap_err();
-    assert!(
-        refused["message"]
-            .as_str()
-            .unwrap()
-            .contains("has not ended"),
-        "{refused}"
-    );
     c.wait(second);
     let shown = rig.cli(&["status", "--usage", "--request", &root]);
     assert!(

@@ -41,7 +41,7 @@ class Home {
     const bin = join(this.dir, "bin");
     mkdirSync(bin);
     // Nothing else is on its PATH: no real provider, tmux, ssh or Tailscale can be reached.
-    for (const tool of ["git", "sh", "bash", "env", "cat", "grep", "head", "sed", "sleep", "true", "false", "mkdir", "dirname", "chmod", "ls", "tr", "cut", "awk", "cp", "rm", "mv", "seq"]) {
+    for (const tool of ["git", "sh", "bash", "env", "cat", "grep", "head", "sed", "sleep", "true", "false", "mkdir", "dirname", "chmod", "ls", "tr", "cut", "awk", "cp", "rm", "mv", "seq", "sort"]) {
       const at = ["/usr/bin", "/bin"].map((d) => join(d, tool)).find(existsSync);
       if (at) symlinkSync(at, join(bin, tool));
     }
@@ -379,7 +379,14 @@ const WORDS = { succeeded: "succeeded", failed: "failed", running: "running", qu
 const PARTS = {
   /// Every view, and that its words are those of the data.
   async views(browser) {
-    const { home, one, ids } = seeded();
+    const { home, one, two, ids } = seeded();
+    // A card at work, with a program that holds no reservation.
+    writeFileSync(join(home.dir, "bin/nvidia-smi"), `#!/bin/sh
+case $* in
+*query-gpu=uuid,name*) echo 'G1, NVIDIA RTX 6000 Ada Generation, 49140, 40960, 87, 550.1, 8000' ;;
+*query-compute-apps*) echo 'G1, 1, 40960' ;;
+esac
+`, { mode: 0o755 });
     const code = await home.up();
     const pis = [];
     const f = await front(home, pis);
@@ -417,6 +424,15 @@ const PARTS = {
     ok("those that cannot be shown", /PID 4343\) does not answer/.test(await t.main()), await t.main());
     // The server learns of these from tmux, which it does not have here.
     if (!opt.socket) ok("and those without the extension", /old is not reachable from here/.test(await t.main()), await t.main());
+    await t.says(/in use\s+40 GB used[^]*87% busy/, "how the GPU is used");
+    const asks = new Pi({ id: "s-asks", pid: 4244, name: "a question", project_id: all.find((p) => p.root === two).id, directory: two, state: "asking", asks: { kind: "confirm", title: "Run it?" } });
+    pis.push(asks);
+    f.join(asks);
+    await t.go("#/projects");
+    await t.until("the row of a project says that its Pi asks", async () => /qwen4[^]*Pi asks/.test(await t.text(`a.project[data-key="${asks.row.project_id}"]`)));
+    await t.look("projects-asking");
+    await t.go("#/");
+    await t.look("overview-asking");
     // A page on the way.
     await t.page.route("**/api/v1/usage*", async (r) => { await sleep(3000); await r.continue().catch(() => {}); });
     await t.page.evaluate(() => { location.hash = "#/usage"; });
@@ -650,12 +666,12 @@ const PARTS = {
     await t.until("it is in the conversation", async () => !(await page.locator(".mine").count()));
     const before = pi.got.length;
     await send("two", "drop");
-    await t.says("Not known whether it arrived. \u201cSend again\u201d cannot deliver it twice.");
+    await t.says("Not known whether it arrived. \u201cSend again\u201d sends the same one, not a second.");
     await shot("unsure");
     await sleep(2500);
     ok("it is not sent again by itself", pi.got.length === before + 1);
     await page.reload();
-    await t.says("\u201cSend again\u201d cannot deliver it twice.", "nor forgotten by a reload");
+    await t.says("\u201cSend again\u201d sends the same one, not a second.", "nor forgotten by a reload");
     ok("nor by a reload", pi.got.length === before + 1);
     await page.click(`button:text-is("Send again")`);
     await t.says("Pi has it.");
@@ -719,6 +735,9 @@ const PARTS = {
   async ask(browser) {
     const { home, one, ids } = seeded();
     home.copy(ids.failed, "rfail1", { session: "s-open" });
+    const { created_at } = home.record(ids.failed);
+    home.copy(ids.failed, "mlost1", { session: "s-open", action: "remote", status: "interrupted", error: { kind: "interrupted", message: "gone there without an exit code" }, remote: { id: "mlost1", machine: "lab", project: "shop",
+      place: "shop-0", command: "python train.py", started_at: created_at, seen_at: created_at, progress: { state: "lost" }, head: null, changed: 0, commit: null, changed_there: 0, directory: null, computer: null, slurm: null } });
     const code = await home.up();
     const pis = [];
     let made = null;
@@ -765,6 +784,10 @@ const PARTS = {
     await t.go("#/run/rfail1");
     await page.click('button:text-is("Ask Pi to try again")');
     await t.until("a failed run is asked for once more", async () => /Run rfail1 failed \(.+\)\. Look at why and try it again\.$/.test(await box.inputValue()));
+    await t.go("#/run/mlost1");
+    await t.look("remote-lost");
+    await page.click('button:text-is("Ask Pi what became of it")');
+    await t.until("one that was lost elsewhere is asked about", async () => /Run mlost1 on lab ended without a known result\. .*do not start it again before that is known\.$/.test(await box.inputValue()));
     ok("nothing was sent by itself", !pi.got.length);
     await t.go(`#/project/${project}`);
     ok("the project links it, and opens no second one", (await page.locator(".row.session").count()) === 1 && !(await page.locator('button:text-is("Open Pi here\u2026")').count()), await t.main());
@@ -776,7 +799,7 @@ const PARTS = {
     t.quiet = true;
     pi.next.push("drop");
     await page.keyboard.press("Control+Enter");
-    await t.says("Not known whether it arrived. \u201cSend again\u201d cannot deliver it twice.");
+    await t.says("Not known whether it arrived. \u201cSend again\u201d sends the same one, not a second.");
     t.quiet = false;
     await t.look("tell-unsure");
     await page.click('button:text-is("Send again")');
@@ -916,7 +939,7 @@ const PARTS = {
       // Pressed by a program that leaves the focus where it is, as Safari does.
       await box.click();
       await compose("\uae00");
-      await page.evaluate(() => document.querySelector(".write button").click());
+      await page.evaluate(() => document.querySelector(".write button.main").click());
       await t.until("also where a press leaves the focus", async () => pi.got.length === 2);
       ok("whole again", pi.got[1]?.text === "\uae00", JSON.stringify(pi.got));
       pi.now("delivered");
@@ -938,13 +961,17 @@ const PARTS = {
     ok("where the focus is can be seen", ring === "solid", ring);
     await page.evaluate(() => { document.querySelector("#said").textContent = ""; });
     await page.keyboard.type("by keys");
-    await page.keyboard.press("Tab");
-    ok("then the button", (await on()) === "BUTTON");
+    // Dictation stands before it where the browser has it.
+    const send = () => page.evaluate(() => document.activeElement.matches(".write button.main"));
+    for (let i = 0; i < 2 && !(await send()); i++) await page.keyboard.press("Tab");
+    ok("then the button", await send());
     await page.keyboard.press("Enter");
     await t.until("it is sent once", async () => pi.got.length === had + 1);
+    ok("the focus stays on it", await send());
     ok("it is said aloud", await t.until("aloud", async () => /Pi has it/.test(await page.locator("#said").textContent())), await page.locator("#said").textContent());
     await t.until("the next one can be written", async () => (await box.getAttribute("readonly")) === null);
-    await page.keyboard.press("Shift+Tab"); await page.keyboard.type("x"); await page.keyboard.press("Escape");
+    for (let i = 0; i < 2 && (await on()) !== "TEXTAREA"; i++) await page.keyboard.press("Shift+Tab");
+    await page.keyboard.type("x"); await page.keyboard.press("Escape");
     ok("Escape leaves the field and keeps the text", (await on()) !== "TEXTAREA" && (await box.inputValue()) === "x");
     const names = await page.evaluate(() => [...document.querySelectorAll("#main :is(button, a, textarea, select, input)")].filter((e) => !(e.getAttribute("aria-label") || e.textContent.trim())).length);
     ok("everything has a name", names === 0, names);

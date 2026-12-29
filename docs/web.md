@@ -132,7 +132,9 @@ neither gets it; one that does not answer is not counted. "Pi does not answer" m
 sent; "it is not known whether" that Pi had the message and did not say what it did with it.
 Sending the same one again is safe, as Pi knows it by its id.
 
-It starts and retries no agent: ask for that in a conversation. An action goes on to its end when
+It starts and retries no agent: ask for that in a conversation. The page of a run that failed,
+here or on another machine, puts the words for it into the box of Pi, and you send them. For one
+that ended there without a known result they ask what became of it first. An action goes on to its end when
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
 15 seconds for one, but not for another machine.
 
@@ -176,8 +178,8 @@ opens the login page to the internet.
 ## Conversations
 
 The overview shows each project that has a session of Pi open on this computer, a run at work or a
-decision for you, with the last thing that was said in it; the others stand below it by name. A
-conversation can be opened and read: what was said, which tools ran and the
+decision for you, with the last thing that was said in it, its model and whether Pi works or asks; the
+others stand below it by name. A conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
 newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
 shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
@@ -196,11 +198,15 @@ Every login sees the conversations, also one that only reads. Keys that OMS reco
 out. One of no known form, as that of your own gateway, it knows only if its variable
 ([`key_env`](providers.md#several-accounts)) is set where you start `oms web`, which then names those that are not.
 
-An open conversation is followed: new words appear after 1 to 2 seconds. For that every open Pi is
-asked once a second which conversation it has, and only while a page follows one. The overview,
-opening a conversation and each action ask once.
+An open conversation is followed: new words appear after about a third of a second while its Pi
+works, and up to about a second after it was idle, or a little later while some Pi does not answer.
+For that every open Pi is asked which conversation it has, three times a second while a followed one
+is at work and else once, and only while a page follows one. A page that names what is
+open, as the overview and the list of projects, asks every five seconds while it is in view; opening a
+conversation and each action ask once.
 
-What Pi asks in a dialog is still answered in its original terminal. The panel below is separate.
+What Pi asks in a dialog is still answered in its original terminal. The page shows the question
+and links to pi-mobile for plain choices, yes or no, or a line of text. The panel below is separate.
 
 ## Commands and the side panel
 
@@ -264,6 +270,13 @@ projects too**, open it, and choose **Restore to the list** to bring it back.
 The browser refuses to archive pinned projects or those with known active work,
 open sessions, decisions or unfinished goals. This is a check, not a lock against
 work starting later. Project names alone are never a reason to hide them.
+
+## GPUs of this computer
+
+The overview shows the NVIDIA GPUs of this computer and how they are used, with the time. While it is
+open and in view `nvidia-smi` is asked once a minute, for all pages together, and at most once in 15
+minutes where it fails or there is no card. No other machine is asked: those are shown as OMS last
+saw them.
 
 ## Goals
 
@@ -330,7 +343,11 @@ decisions, failures too, or also every other end of a run. They come only while 
 open, which can be hidden, and tell of what has changed since. Each is told once and says
 the project and what to do, never a task or a path, as it can be read on a locked screen.
 Nothing is sent to anybody for it. A phone's browser stops a hidden page: there use
-[pi-mobile](extensions.md), which has notices of its own.
+[pi-mobile](extensions.md), whose own notices, once you turn them on there, reach a locked phone,
+encrypted, through its push service. They cover the conversation, not the runs: that a turn of Pi
+of more than 20 seconds ended, or that Pi asks something, and none within 2 minutes after somebody typed
+at a Pi terminal here. None is sent for a run of `oms run`, a job elsewhere that no Pi waits for, a
+patch that waits or a login that is needed: for those look into the inbox.
 
 ## What it shows, and what not
 
@@ -369,7 +386,7 @@ of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
 the logins, the code, where the server runs, and the log of actions. Besides these it writes by
 itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
-something new, with `--tailscale` at its start what Tailscale said (`cache/tailnet.json` and its lock), and nothing of a conversation but the pictures that you add to one; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
+something new, with `--tailscale` at its start what Tailscale said (`cache/tailnet.json` and its lock), for the overview how the GPUs are used (`cache/local-gpu.json` and its lock), and nothing of a conversation but the pictures that you add to one; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
 of its repository and the list of changes. To log out every browser, stop it and delete
 `web/logins.json`.
 
@@ -400,7 +417,21 @@ whether the model sees any; a Pi without that field takes none.
 A message has an id that the page makes. Pi keeps it with the message in the conversation, so the
 same id is not delivered twice, also after Pi or the web was started again. If another Pi process
 got the message first, Pi looks for the id in the file of the conversation too, and says `unknown`
-if it cannot read that file. The id is not sent to a model. What became of a message:
+if it cannot read that file. The id is not sent to a model.
+
+Another extension of Pi can change the words of a message or drop its id. OMS then adds an entry
+`oms-web` to the conversation, which no model gets and the terminal does not show: it names the entry
+of the message, or says that nobody can. The same id sent again after a restart, or to another Pi, is
+then `delivered` or `unknown`, and Pi does not get it again. Two gaps stay:
+
+- Some are noted late: one that an extension took for itself when a page looks 10 to 60 seconds later
+  or when Pi leaves the conversation, and a changed one that had waited in Pi's queue, or came after a
+  typed prompt that was taken back, at the end of the turn. If Pi is killed before that, the same
+  message sent again is given to Pi once more.
+- One that only waited beside a changed one can be `unknown` until it arrives, and stays so if Pi quits
+  before.
+
+What became of a message:
 
 | State | Means |
 |---|---|
