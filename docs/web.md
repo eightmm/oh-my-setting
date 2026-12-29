@@ -383,16 +383,20 @@ work starting later. Project names alone are never a reason to hide them.
 Overview shows for each computer how much of its processors, memory and GPUs is in use.
 
 - **This computer** is read while the page is open. Its processors count as in use by the programs
-  that ran or waited in the last minute (the load), of a GPU by how busy it is. While the page is in
-  view `nvidia-smi` is asked once a minute, for all pages together, and at most once in 15 minutes
-  where it fails or there is no card.
+  that ran or waited in the last minute (the load). `GPU` says how busy a card is, `VRAM` how full
+  its memory is. While the page is in view `nvidia-smi` is asked once a minute, for all pages
+  together, and at most once in 15 minutes where it fails or there is no card.
 - **A cluster** counts what jobs were given on all nodes that take jobs. A node in several
-  partitions counts once. The numbers of its login node are on the page of the machine.
+  partitions counts once. Nothing is free of a node that is reserved, planned or powered down. The
+  memory is unknown where Slurm does not share it out. The numbers of its login node are on the page
+  of the machine. If its nodes could not be read, the row says why.
 - **Any other machine** counts its load, its memory and the GPUs that are not free.
 
 The machines are shown as OMS last saw them, with the time: no page asks them by itself. A login that
 may act can press **Look at the machines now**, which connects once to each of them, one after the
-other. After an update of OMS a cluster has no numbers until the next look.
+other. It goes on while you read another page, and stops at the first one that OMS refuses to look
+at, such as while it looks at one already. After an update of OMS a cluster has no numbers until the
+next look.
 
 ## Goals
 

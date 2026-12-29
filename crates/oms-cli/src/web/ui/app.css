@@ -248,7 +248,7 @@ input[type="search"] { width: 260px; }
 .window > .age { font-size: 12px; text-align: right; }
 .window > .num { font-weight: 650; }
 .meters { display: grid; gap: 3px; width: 100%; padding: 2px 0; }
-.meters > .window { grid-column: auto; grid-template-columns: 7ch minmax(40px, 1fr) 4.5ch 13ch; gap: 8px; padding: 0; }
+.meters > .window { grid-column: auto; grid-template-columns: 7ch minmax(20px, 1fr) 4.5ch 13ch; gap: 8px; padding: 0; }
 .meters > .window > .num { text-align: right; }
 .meters > .window > .of { font-size: 12px; color: var(--dim); overflow-wrap: anywhere; }
 .week { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 2px 24px; margin-top: 10px; color: var(--dim); font-size: 13px; }

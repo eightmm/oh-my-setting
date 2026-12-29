@@ -3,7 +3,7 @@ import { age, apart, count, h, icon, known, now, short, some, span, stamp, when 
 import { get, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button } from "./act.js";
 import { experiments } from "./bench.js";
-import { Computers } from "./computers.js";
+import { computers } from "./computers.js";
 import { Flow } from "./flow.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
@@ -176,7 +176,6 @@ function picture(flow, d) {
 export function overview(draw) {
   const flow = new Flow(draw);
   const today = new Today(draw);
-  const computers = new Computers(draw);
   return {
     title: () => "Overview",
     render() {
@@ -198,12 +197,12 @@ export function overview(draw) {
             part(waits, (i) => waitingList(i.items.filter(decides).slice(0, TOP)))),
           d.projects.length > 0 && [today.render(), h("section.where", { "data-key": "where" }, h("div.title", null, h("h2", null, "What runs where")), picture(flow, d))],
           h("div.beside", { "data-key": "beside" },
-            computers.render(clusters)),
+            computers(clusters, draw)),
           h("section.board", { "data-key": "board" }, h("div.title", null, h("h2", null, "Projects"), h("a", { href: "#/projects" }, `All ${count(d.projects.length)}`)), board(d.projects)));
       });
     },
     drawn: (main) => flow.drawn(main),
-    close: () => { today.close(); computers.close(); },
+    close: () => today.close(),
   };
 }
 

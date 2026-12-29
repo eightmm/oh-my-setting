@@ -832,17 +832,20 @@ pub fn nodes(text: &str) -> Nodes {
         let free_mb = memory
             .zip(number(allocated))
             .map(|(all, given)| all.saturating_sub(given));
-        if up && serves {
-            // Nothing of one that Slurm keeps for a job to come is free.
+        if up && (serves || (word == "reserved" && !state.ends_with(['*', '$']))) {
+            // Nothing of one that is kept for others or for a job to come, or that sleeps, is free.
             let free = |n: u64| if usable { n } else { 0 };
             let gpus = cards(gres).zip(cards(used)).and_then(|(all, used)| {
                 let sum = |of: BTreeMap<_, u64>| of.into_values().try_fold(0, u64::checked_add);
-                let all = sum(all)?;
-                Some((free(all.saturating_sub(sum(used)?)), all))
+                let (all, told) = (sum(all)?, !used.is_empty());
+                // Missing usage is not evidence of free GPUs.
+                (told || all == 0).then_some((free(all.saturating_sub(sum(used)?)), all))
             });
+            // Where Slurm does not share out memory, it says 0 of a node at work.
+            let kept = allocated != "0" || count(0) == Some(0);
             let room = Room {
                 cpus: count(1).map(free).zip(count(3)),
-                memory_mb: free_mb.map(free).zip(memory),
+                memory_mb: free_mb.filter(|_| kept).map(free).zip(memory),
                 gpus,
             };
             whole.insert(node, room);

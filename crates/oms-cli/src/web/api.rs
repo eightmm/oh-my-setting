@@ -683,6 +683,7 @@ fn machine_row(
             f.gpus().iter().map(|(kind, free)| json!({"kind": kind, "free": free})).collect::<Vec<_>>()
         }),
         "room": kept.as_ref().and_then(|k| Some(k.value.as_ref()?.room(m.scheduler.is_some()))),
+        "nodes_error": kept.as_ref().and_then(|k| k.value.as_ref()?.nodes_error.as_ref()),
         "note": m.notes,
     });
     if let Some(wanted) = &m.tailscale {
