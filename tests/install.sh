@@ -361,7 +361,6 @@ move() (
     cp -R extensions/pi/src extensions/pi/package.json "$share/oms-v2/pi/"
     sed -i 's/"oms-pi"/"oms-v2-pi"/' "$share/oms-v2/pi/package.json"
     echo old >"$share/oms-v2/pi/revision"
-    echo "{\"log\":\"$state/oms-v2/runs/r1/log\"}" >"$state/oms-v2/runs/r1/run.json"
     echo other >"$cfg/oms/other"
     echo 'tmux = false' >"$cfg/oms-v2/config.toml"
     echo notes >"$cfg/oms-v2/clusters.md"
@@ -372,6 +371,7 @@ move() (
         ln -s oms-v2 "$state/oms"
         ln -s "$share/oms-v2/pi" "$share/oms/pi"
         ln -s "$cfg/oms-v2/config.toml" "$cfg/oms/config.toml"
+        echo "{\"log\":\"$state/oms-v2/runs/r1/log\"}" >"$state/oms-v2/runs/r1/run.json"
     else
         # Two stores are never merged, and nothing moves.
         mkdir "$state/oms"
@@ -399,7 +399,7 @@ move() (
     grep -q "tmux -L oms-v2" <<<"$out"
     tmux -L oms kill-server
     until scripts/rename.sh --clean >/dev/null 2>&1; do sleep 0.1; done
-    [ "$(cat "$state/oms/runs/r1/run.json")" = "{\"log\":\"$state/oms/runs/r1/log\"}" ]
+    [ "$1" = former ] || [ "$(cat "$state/oms/runs/r1/run.json")" = "{\"log\":\"$state/oms/runs/r1/log\"}" ]
     refute grep -r oms-v2 "$HOME/.pi/agent/settings.json" "$state" "$cfg"
     [ -z "$(find "$HOME" -name '*oms-v2*')" ]
     scripts/rename.sh --clean | grep -q 'nothing has the old name'

@@ -48,7 +48,7 @@ if [ "$clean" = 1 ]; then
     fi
     # Copies of projects are not records: git keeps their paths, and corrects them itself.
     find "$state" -path "$state/worktrees" -prune -o -name '*.json' -type f -print0 |
-        xargs -0r grep -lZF "$state-v2/" | xargs -0r sed -i "s#$state-v2/#$state/#g"
+        { xargs -0r grep -lZF "$state-v2/" || true; } | xargs -0r sed -i "s#$state-v2/#$state/#g"
     for copy in "$state"/worktrees/*/; do
         [ ! -e "$copy/.git" ] || git -C "$copy" worktree repair >/dev/null
     done
