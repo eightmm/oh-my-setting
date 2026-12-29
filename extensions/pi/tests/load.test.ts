@@ -1444,7 +1444,7 @@ test("while Pi stops its turn it takes no message that nobody would answer", asy
 		await send(path, 1, "work");
 		await until("the tool", async () => (await ask(path, { op: "talk" })).tools.length === 1);
 		const { turn, boot } = await look(path);
-		assert.equal((await ask(path, { op: "stop", turn })).result, "asked");
+		assert.equal((await ask(path, { op: "stop", turn, boot })).result, "asked");
 		const stopping = { v: 1, state: "refused", why: "Pi is stopping its turn" };
 		assert.deepEqual([await send(path, 2, "do this instead"), await send(path, 3, "and then that", { when: "after" })], [stopping, stopping]);
 		assert.equal((await look(path)).state, "busy");
