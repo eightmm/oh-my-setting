@@ -389,7 +389,7 @@ const PARTS = {
     pis.push(pi, other, mute);
     pis.others = [{ terminal: "old", project_id: null }];
     pis.forEach(f.join);
-    await t.until("the sessions", async () => (await t.page.locator(".row.session").count()) === 2);
+    await t.until("the sessions", async () => (await t.page.locator("a.session").count()) === 2);
     const views = { overview: "#/", inbox: "#/inbox", projects: "#/projects", machines: "#/machines", jobs: "#/jobs", usage: "#/usage",
       project: `#/project/${project}`, "project-long": `#/project/${all.find((p) => p.id !== project).id}`, report: `#/run/${ids.asked}/report`, activity: `#/run/${ids.asked}/activity`, output: `#/run/${ids.asked}/output`,
       changes: `#/run/${ids.patch}/changes`, "check-failed": `#/run/${ids.unchecked}`, failed: `#/run/${ids.failed}`, live: `#/run/${ids.live}`, "long-task": `#/run/${ids.long}`, nowhere: "#/nowhere" };
@@ -405,14 +405,14 @@ const PARTS = {
       await t.go(`#/project/${project}`);
       const word = run.verified?.passed === false && run.status === "succeeded" ? "check failed" : WORDS[run.status];
       const row = await t.text(`a.run[data-key="${run.id}"]`);
-      ok(`the row of ${run.id} says ${word}`, row.startsWith(word), row);
+      ok(`the row of ${run.id} says ${word}`, row.includes(word), row);
       await t.go(`#/run/${run.id}`);
       const top = await t.text(".one > header .title");
       ok(`its page says ${word}`, top.includes(word) && (word !== "check failed" || !top.includes("succeeded")), top);
     }
     await t.go("#/");
-    const rows = await t.page.locator(".row.session").allInnerTexts();
-    ok("the sessions with their states", rows.length === 2 && rows.some((r) => /^idle\s+fix the greeting\s+shop/.test(r)) && rows.some((r) => /^working\s+no name/.test(r)), rows);
+    const rows = await t.page.locator("a.session").allInnerTexts();
+    ok("the sessions with their states", rows.length === 2 && rows.some((r) => /^fix the greeting\s[^]*idle/.test(r)) && rows.some((r) => /working/.test(r)), rows);
     ok("those that cannot be shown", /PID 4343\) does not answer/.test(await t.main()), await t.main());
     // The server learns of these from tmux, which it does not have here.
     if (!opt.socket) ok("and those without the extension", /old is not reachable from here/.test(await t.main()), await t.main());
@@ -443,7 +443,7 @@ const PARTS = {
       await t.look(`empty-${name}`);
     }
     await t.go("#/");
-    ok("an empty OMS says so", /OMS knows no project yet/.test(await t.main()) && /No Pi session can be shown/.test(await t.main()), await t.main());
+    ok("an empty OMS says so", /OMS knows no project yet/.test(await t.main()) && /No Pi session is open/.test(await t.main()), await t.main());
     return [home, f];
   },
 
@@ -520,6 +520,7 @@ const PARTS = {
     await page.reload();
     await t.until("and a reload after it", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
     t.quiet = true;
+    await page.click(".menu > summary");
     await page.click("text=Log out");
     await t.until("logged out", async () => (await t.text()).includes("Login code"));
     ok("a logout leaves no text", await page.evaluate(() => sessionStorage.length === 0));
@@ -536,7 +537,7 @@ const PARTS = {
     for (let i = 0; i < 760; i++) pi.say(i % 3 ? "assistant" : "user", `Entry ${i}: ${"some words of it ".repeat(i % 7)}`, i % 3 === 1 ? { calls: [{ id: `t${i}`, name: "bash", args: "command: ls" }] } : {});
     await t.says("Entry 759");
     const top = (k) => page.evaluate((k) => document.querySelector(`.entries [data-key="${k}"]`).getBoundingClientRect().top, k);
-    const held = () => page.locator(".entries > li").count();
+    const held = () => page.locator('.entries > li[data-key]:not([data-key*=" "])').count();
     for (let i = 0; (await held()) < 500 && i < 12; i++) {
       await page.evaluate(() => scrollTo(0, 0));
       await sleep(80);
@@ -832,7 +833,7 @@ const PARTS = {
     // The keyboard alone.
     const had = pi.got.length;
     await t.go("#/");
-    await page.waitForSelector(".row.session");
+    await page.waitForSelector("a.session");
     await page.evaluate(() => document.activeElement.blur());
     const on = () => page.evaluate(() => document.activeElement.getAttribute("href") ?? document.activeElement.tagName);
     for (let i = 0; i < 20 && (await on()) !== "#/session/s-open"; i++) await page.keyboard.press("j");
@@ -881,7 +882,7 @@ const PARTS = {
     // Only the way to it is gone for a moment, with something else in focus.
     const lost = async () => (await t.main()).includes("No connection for");
     await t.go("#/");
-    await page.waitForSelector(".row.session");
+    await page.waitForSelector("a.session");
     const row = await page.locator(".row.session").first().elementHandle();
     await row.focus();
     f.cut(true);

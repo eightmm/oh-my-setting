@@ -1277,7 +1277,7 @@ test("the overview shows each project with what was last said, what is at work, 
   const open = () => show().find("session").filter((n) => n.href);
   await until("the sessions", () => open().length === 2);
   const [one, two] = open();
-  assert.equal(one.textContent, "All tests pass.working");
+  assert.equal(one.textContent, "a talkAll tests pass.working");
   assert.equal(one.href, `#/session/${ID}`);
   assert.match(two.textContent, /\/work\/repo.*asks in its terminal/);
   const page = show();

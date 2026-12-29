@@ -337,7 +337,7 @@ p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding
 .box > .tools { margin-bottom: 6px; min-height: 28px; }
 .write { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px 8px; align-items: end; padding: 6px; background: var(--sheet); border: 1px solid var(--line); border-radius: 16px; }
 .write:focus-within { border-color: var(--accent); }
-.write textarea { border: 0; background: none; outline: none; }
+.write textarea { border: 0; background: none; border-radius: 10px; }
 .write button { border-radius: 11px; min-height: 38px; }
 .write .word { grid-column: 1 / -1; }
 .write .word:empty { display: none; }
@@ -366,6 +366,16 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
 
 @media (max-width: 1180px) {
+  /* A row of numbers becomes a small sheet of named ones. */
+  .sheet, .sheet :is(tbody, th, td) { display: block; }
+  .sheet { background: none; }
+  .sheet thead { display: none; }
+  .sheet tr { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 12px 14px; padding: 14px 16px; background: var(--sheet); border-radius: 14px; }
+  .sheet tr + tr { margin-top: 10px; }
+  .sheet :is(th, td) { border: 0; padding: 0; text-align: left !important; overflow-wrap: anywhere; }
+  .sheet tbody th { grid-column: 1 / -1; font-size: 17px; line-height: 24px; }
+  .sheet td:has(> :empty) { display: none; }
+  .sheet td::before { content: attr(data-head); display: block; color: var(--dim); font-size: 12px; line-height: 17px; }
   .home { grid-template-columns: minmax(0, 1fr); }
   .home > .beside { grid-column: 1; grid-row: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 0 24px; align-items: start; }
 }
@@ -394,24 +404,13 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .top:has(.about) { margin-top: -12px; padding: 4px 0 8px; }
   .talk { min-height: calc(100dvh - var(--bar) - var(--foot) - 40px); }
   .box { margin-bottom: -28px; padding-bottom: 10px; }
-  .revise { min-height: 36px; }
+  .revise, .jump { min-height: 40px; }
   .call summary { padding: 7px 0; }
   .one { display: block; }
   aside { position: static; max-height: none; margin: 12px 0; padding: 0; overflow: visible; }
   .unfold { display: flex; justify-content: space-between; gap: 10px; width: 100%; align-items: center; }
   aside .facts { display: none; margin-top: 8px; }
   aside.unfolded .facts { display: block; }
-
-  /* A row of numbers becomes a small sheet of named ones. */
-  .sheet, .sheet :is(tbody, th, td) { display: block; }
-  .sheet { background: none; }
-  .sheet thead { display: none; }
-  .sheet tr { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 12px 14px; padding: 14px 16px; background: var(--sheet); border-radius: 14px; }
-  .sheet tr + tr { margin-top: 10px; }
-  .sheet :is(th, td) { border: 0; padding: 0; text-align: left !important; overflow-wrap: anywhere; }
-  .sheet tbody th { grid-column: 1 / -1; font-size: 17px; line-height: 24px; }
-  .sheet td:has(> :empty) { display: none; }
-  .sheet td::before { content: attr(data-head); display: block; color: var(--dim); font-size: 12px; line-height: 17px; }
 }
 
 @media (max-width: 700px) {
@@ -431,8 +430,8 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .plans { grid-template-columns: minmax(0, 1fr); }
   .choice { flex-wrap: nowrap; overflow-x: auto; max-width: 100%; scrollbar-width: none; }
   .choice button { flex: none; }
-  .tools label:has(select) { flex: 1 1 100%; display: flex; align-items: center; gap: 10px; }
-  .tools select { flex: 1; min-width: 0; }
+  .tools label:has(select) { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+  .tools select { flex: 1; min-width: 0; max-width: 100%; }
   .entries > .user, .mine { max-width: 90%; }
   .tabs a { flex: 1; text-align: center; padding: 12px 4px; }
   .facts.wide { grid-template-columns: 1fr 1fr; }
@@ -444,7 +443,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .line { grid-template-columns: minmax(0, 1fr); padding: 0 8px; }
   .no { display: none; }
   .revising .hunk { grid-template-columns: minmax(0, 1fr) auto; padding-right: 0; align-items: center; }
-  .jump { min-height: 40px; padding: 8px 12px; }
+  .jump { padding: 8px 12px; }
   section > details > summary { padding: 8px 0; }
   .lines { padding: 8px; }
   .lines.code { padding: 0; }

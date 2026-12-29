@@ -76,7 +76,7 @@ function card(p, talks, silent) {
   return h("article.card", { "data-key": p.id },
     h("a.top", { href: to.project(p.id) }, tile(p.id, p.name), h("b", null, known(p.name)), h("span.age", null, p.used_at ? when(p.used_at) : null)),
     talks.map((s) => h("a.session", { href: to.session(s.id), "data-key": `${s.id} ${s.pid}`, title: s.directory },
-      h("span.last", null, s.last ? lastly(s) : s.name || "Open the conversation"),
+      s.name && h("b", null, s.name), (s.last || !s.name) && h("span.last", null, s.last ? lastly(s) : "Open the conversation"),
       state(s.state))),
     silent.map((o) => h("p.session.quiet", { "data-key": o.terminal }, `Terminal ${o.terminal} is not reachable from here: type /reload in it.`)),
     h("a.tally", { href: p.waiting ? "#/inbox" : to.project(p.id) },
@@ -104,6 +104,7 @@ function board(projects) {
       rest.length > 0 && h("div.calm", null, h("h3", null, busy.length ? "Quiet now" : "All quiet"), h("div.names", null, rest.map((p) =>
         h("a", { href: to.project(p.id), "data-key": p.id, title: p.root }, tile(p.id, p.name), h("span", null, known(p.name)))))),
       !projects.length && NONE(),
+      !d.sessions.length && !d.others.length && empty("No Pi session is open. ", h("code", null, "oms"), " in the directory of a project starts one."),
     ];
   });
 }
