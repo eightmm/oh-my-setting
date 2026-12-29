@@ -7,6 +7,7 @@ export const to = {
   change: (project, id) => `#/change/${encodeURIComponent(project)}/${encodeURIComponent(id)}`,
   machine: (name) => `#/machine/${encodeURIComponent(name)}`,
   project: (id) => `#/project/${encodeURIComponent(id)}`,
+  session: (id) => `#/session/${encodeURIComponent(id)}`,
   run: (id, tab) => `#/run/${encodeURIComponent(id)}${tab ? `/${tab}` : ""}`,
 };
 
@@ -22,6 +23,8 @@ const STATES = {
   expired: ["expired", "dash"], archived: ["not configured any more", "dash"],
   // Goals.
   active: ["active", "half"], paused: ["paused", "diamond"], met: ["met", "disc"], stopped: ["stopped", "dash"],
+  // Sessions of Pi.
+  idle: ["idle", "ring"], working: ["working", "half"], asking: ["asks in its terminal", "diamond"], busy: ["busy", "bang"],
   // What waits.
   verification_failed: ["check failed", "cross"], patch_review: ["patch to review", "diamond"],
   agent_failed: ["agent failed", "cross"], command_failed: ["command failed", "cross"],
@@ -43,6 +46,15 @@ export const live = (run) => ["queued", "waiting", "starting", "running", "orpha
 
 /// Whether this login may only look. As long as nobody has said, it is neither yes nor no.
 export const reads = () => use("/overview").data?.read_only;
+
+/// Says it to who hears the page, without a change to what is seen.
+export const tell = (text) => { document.getElementById("said").textContent = text; };
+
+/// What is known of a project; the overview leaves out archived ones.
+export function project(id) {
+  const at = (path) => use(path).data?.projects?.find((p) => p.id === id);
+  return id && (at("/overview") ?? at("/projects?all=1"));
+}
 
 export const note = (tone, ...text) => h("p", { class: `note ${tone}`, role: tone === "bad" ? "alert" : null }, text);
 
@@ -97,6 +109,13 @@ export const table = (label, heads, rows) =>
 export const jobTable = (jobs) => h("div.rows", null, jobs.map((j) => h("a.row.job", { href: to.run(j.id), "data-key": j.id },
   state(j.phase), h("span.name", null, j.machine), h("span.what", null, j.line), h("span.age.num", null, when(j.started_at)),
   h("span.seen.num", null, "seen ", when(j.seen_at)))));
+
+/// An open conversation of Pi, with the name of its project where the page does not say it.
+export const sessionRow = (s, where) => h("a.row.session", { class: where ? "" : "alone", href: to.session(s.id), "data-key": s.id },
+  state(s.state), h("span.name", null, h("b", null, s.name || "no name")), where && h("span.where", null, where),
+  h("span.who", null, known(s.model)), h("span.root", { title: s.directory }, h("bdi", null, s.terminal ? `terminal ${s.terminal}` : s.directory)));
+/// A session of OMS in tmux that does not answer to the web.
+export const unreached = (o) => h("p.note.quiet", { "data-key": o.terminal }, h("b", null, o.terminal), " is not reachable from here: type /reload in it, or open it with ", h("code", null, `oms --session ${o.terminal}`), ".");
 
 /// Where to talk to Pi itself, for a project in which it is open.
 export function mobile(project) {

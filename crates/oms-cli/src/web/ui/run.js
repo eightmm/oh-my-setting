@@ -2,7 +2,7 @@
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { stream } from "./live.js";
-import { command, decision, empty, facts, live, mobile, note, outcome, part, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
+import { command, decision, empty, facts, live, mobile, note, outcome, part, project, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, undecided } from "./act.js";
 import { markdown } from "./md.js";
 import { Output } from "./lines.js";
@@ -116,12 +116,6 @@ function happened(e) {
   return words(e.kind);
 }
 
-/// What is known of a project; the overview leaves out archived ones.
-function project(id) {
-  const at = (path) => use(path).data?.projects.find((p) => p.id === id);
-  return id && (at("/overview") ?? at("/projects?all=1"));
-}
-
 /// The event log, newest first. It is asked for what comes after the last one known.
 class Activity {
   constructor(id, changed) {
@@ -207,7 +201,7 @@ export function runView(id, asked, draw) {
     /// The output of a run that is at work, and to the end of it: only that can grow.
     watches() {
       watched ||= Boolean(body) && live(body.run);
-      return watched ? id : "";
+      return watched ? `run=${encodeURIComponent(id)}` : "";
     },
     /// Another part of the same run: what was read of it stays.
     tab(name) { asked = name; },

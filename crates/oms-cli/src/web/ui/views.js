@@ -4,7 +4,7 @@ import { get, use } from "./api.js";
 import { experiments } from "./bench.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
-import { choice, decides, empty, facts, flags, jobTable, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
+import { choice, decides, empty, facts, flags, jobTable, mobile, note, part, projectRow, reads, runRow, section, sessionRow, state, table, taken, title, to, unheard, unreached, waitingRow } from "./parts.js";
 
 const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "patches to decide", "patch to decide"],
   ["failed", "agents failed in 24 h", "agent failed in 24 h"], ["commands_failed", "commands failed in 24 h", "command failed in 24 h"],
@@ -52,6 +52,16 @@ function projectList(draw) {
 
 const NONE = () => empty("OMS knows no project yet. One appears here after the first run in it.");
 
+/// The conversations that are open in Pi, and those that cannot be shown.
+function sessions(projects) {
+  const where = (s) => projects.find((p) => p.id === s.project_id)?.name ?? s.directory;
+  return section("Pi sessions", null, part(use("/sessions"), (d) => [
+    d.sessions.length ? h("div.rows", null, d.sessions.map((s) => sessionRow(s, where(s)))) : empty("No Pi session can be shown here now."),
+    d.silent.map((s) => note("warn", `A Pi process (PID ${s.pid}) does not answer.`)),
+    d.others.map(unreached),
+  ]));
+}
+
 export function overview(draw) {
   const list = projectList(draw);
   return {
@@ -63,6 +73,7 @@ export function overview(draw) {
           h("dt", null, d.counts[name] === 1 && one ? one : many), h("dd", null, count(d.counts[name]))))),
         d.inbox_total ? section("Needs you first", h("a", { href: "#/inbox" }, `All ${count(d.inbox_total)}`),
           part(use("/inbox"), (i) => (fresh(i.items).length ? waitingList(fresh(i.items).slice(0, TOP)) : empty("You have seen all of it.")))) : section("Needs you first", null, empty("Nothing waits for you.")),
+        sessions(d.projects),
         section("Projects", null, list(d.projects, NONE())),
       ])];
     },

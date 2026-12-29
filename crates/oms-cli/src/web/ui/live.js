@@ -6,7 +6,7 @@ const AGAIN = 5000;
 export const stream = { state: "off" };
 let source = null;
 let timer = 0;
-let wanted = null; // the run whose output is watched, "" for none; null while no stream may be open
+let wanted = null; // what is watched, `run=ID` or `session=ID`, "" for nothing; null while no stream may be open
 let opened = null;
 let told = () => {};
 
@@ -30,7 +30,7 @@ function open() {
   close();
   opened = wanted;
   set("connecting");
-  const mine = new EventSource(`/api/v1/stream${wanted ? `?run=${encodeURIComponent(wanted)}` : ""}`);
+  const mine = new EventSource(`/api/v1/stream${wanted ? `?${wanted}` : ""}`);
   source = mine;
   mine.onopen = () => {
     set("open");
@@ -47,7 +47,7 @@ function open() {
       timer = setTimeout(open, AGAIN);
     }
   };
-  for (const name of ["run", "output", "gone", "reset"])
+  for (const name of ["run", "output", "gone", "talk", "sessions", "reset"])
     mine.addEventListener(name, (e) => {
       let data = {};
       try { data = JSON.parse(e.data) || {}; } catch { /* a hint that cannot be read is none */ }
@@ -55,9 +55,9 @@ function open() {
     });
 }
 
-/// `run` is the run to watch the output of. Null closes the stream: logged out or hidden.
-export function want(run) {
-  wanted = run;
+/// `what` is the run whose output, or the session whose conversation is watched. Null closes the stream: logged out or hidden.
+export function want(what) {
+  wanted = what;
   if (wanted === null) {
     close();
     set("off");
