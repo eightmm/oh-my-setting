@@ -416,6 +416,17 @@ esac
       ok(`${name} shows no failure`, !/Could not/.test(await t.main()), await t.main());
       await t.look(name);
     }
+    // The rail still has its count; the widest navigation leaves the run tabs usable.
+    await t.go(views.activity);
+    await t.page.setViewportSize({ width: 1001, height: 720 });
+    await t.page.locator(".side-resize").press("End");
+    ok("run tabs fit beside wide navigation", await t.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth
+      && document.querySelector(".tabs a:last-child").getBoundingClientRect().right <= innerWidth));
+    await t.page.locator(".side-toggle").click();
+    ok("the inbox count fits in the rail", await t.page.locator('.links .badge').evaluate((e) => e.getBoundingClientRect().right <= e.parentElement.getBoundingClientRect().right));
+    await t.page.locator(".side-toggle").click();
+    await t.page.locator(".side-resize").dblclick();
+    await t.page.setViewportSize({ width: 1440, height: 900 });
     t.quiet = true; // 404 is the answer
     await t.go("#/run/r0"); await t.look("run-unknown"); await t.go("#/project/p0"); await t.look("project-unknown");
     t.quiet = false;
