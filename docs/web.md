@@ -143,9 +143,10 @@ last checked: the page checks nothing anew. To set, resume or end a goal, use Pi
 ## Changes
 
 "Changes" are those that turns of Pi and patches made in the files of the project and of its linked
-worktrees, the last 50. One can be opened and read like a patch, with keys that OMS recognizes
-left out. Reading writes nothing: what is kept beyond its time ends when Pi next lists it.
-Git keeps the text of a change for about two weeks. To take one back, ask Pi.
+worktrees, the last 50. One can be opened and read like a patch, with
+[the same left out](#what-it-shows-and-what-not). Reading writes nothing: what is kept beyond its
+time ends when Pi next lists it. Git keeps the text of a change for about two weeks. To take one
+back, ask Pi.
 
 ## Experiments
 
@@ -203,8 +204,11 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
   `tailscale` set is therefore `unknown` where it would be available. Jobs there are as old as `seen_at` says.
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
-  unchanged, and is applied with them. Of a long one "Show more" reads on. As long as something of
-  it is not shown, the question before you apply it says so. Up to 200 files can be chosen by name.
+  unchanged, and is applied with them. Of files whose names often hold keys, such as `.env`, only
+  the names and the numbers of lines are shown. The page says so, also in the question before you
+  apply the patch; `oms result ID --patch` prints their text. Of a long one "Show more" reads on.
+  As long as something of it is not shown, the question before you apply it says so. Up to 200
+  files can be chosen by name.
 - An open page is told of changes, about a second later. For a run that has ended and is not
   among the 2,000 that changed last it can take ten. Without a page the server reads nothing.
 

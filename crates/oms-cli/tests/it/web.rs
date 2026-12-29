@@ -3089,6 +3089,10 @@ fn the_changes_of_a_project_are_shown_and_nothing_is_written_for_it() {
     let mut theirs = record(&rig, "r2", 5, RunStatus::Succeeded);
     theirs.cwd = other.display().to_string();
     save(&kept_runs, &theirs);
+    let mut plain = record(&rig, "r3", 5, RunStatus::Succeeded);
+    plain.cwd = rig.home.join("plain").display().to_string();
+    fs::create_dir(&plain.cwd).unwrap();
+    save(&kept_runs, &plain);
 
     let web = Web::known(&rig);
     let id = project(&web, &rig);
@@ -3189,17 +3193,104 @@ fn the_changes_of_a_project_are_shown_and_nothing_is_written_for_it() {
     );
     assert_eq!(web.get(&format!("/api/v1{}", path(&listed[0]))).status, 404);
 
-    // What is no longer there cannot be read.
+    // Outside Git there is nothing to list, and that is no failure.
+    let plain = web.read("/runs/r3")["project_id"].take();
+    let plain = web.read(&format!("/projects/{}/changes", plain.as_str().unwrap()));
+    assert_eq!(
+        (&plain["total"], &plain["changes"]),
+        (&json!(0), &json!([]))
+    );
+
+    // Whether Git still has them nobody can tell while the directory is away.
     fs::rename(&rig.repo, rig.home.join("away")).unwrap();
     assert_eq!(
         web.read(&format!("/projects/{id}/changes"))["changes"][0]["gone"],
-        true
+        Value::Null
     );
     let got = web.get(&format!("/api/v1{}", path(one)));
     assert_eq!(
         got.refused().2,
         "the directory of this project is not there now"
     );
+}
+
+#[test]
+fn what_a_private_file_holds_is_not_shown_and_its_name_is() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    rig.put("repo/LINK", "one\n");
+    let since = client.call("workspace.changes", json!({"cwd": rig.repo}));
+    rig.put("repo/.env", "DB_PASS=tr0ub4dor\nSTRIPE_KEY=whsec_abc\n");
+    rig.put("repo/sub/prod \t1.tfvars", "db_pw = \"tr0ub4dor\"\n");
+    rig.put("repo/zed", "zed\n");
+    fs::remove_file(rig.repo.join("LINK")).unwrap();
+    std::os::unix::fs::symlink("a.txt", rig.repo.join("LINK")).unwrap();
+    let turn = json!({"cwd": rig.repo, "since": since.unwrap()["tree"], "label": "turn"});
+    client.call("history.record", turn).unwrap();
+    let how = json!({"action": "delegate", "mode": "write", "provider": "claude"});
+    let run = client.finish("FAKE=edit", how);
+    let run = run["id"].as_str().unwrap();
+    // A secret that got another name, or had one, is one all the same.
+    let moved = "diff --git a/.env.local b/plain\nsimilarity index 50%\nrename from .env.local\n\
+        rename to plain\nindex 1111111..2222222 100644\n--- a/.env.local\n+++ b/plain\n\
+        @@ -1 +1 @@\n-A=tr0ub4dor\n+A=tr0ub4dor2\n";
+    let binary = "diff --git a/id_rsa b/id_rsa\nnew file mode 100644\nindex 0000000..3333333\n\
+        GIT binary patch\nliteral 9\nQcmZtr0ub4dor\n\nliteral 0\nHcmV?d00001\n\n";
+    let env = added(".env", &["A=tr0ub4dor".into(), "diff --git a/x b/x".into()]);
+    let patch = env + binary + moved + &added("zed", &["zed".into()]);
+    let at = rig.home.join(STATE).join("runs").join(run);
+    fs::write(at.join("change.patch"), patch).unwrap();
+
+    let web = Web::known(&rig);
+    let id = project(&web, &rig);
+    let change = web.read(&format!("/projects/{id}/changes"))["changes"][0]["id"].take();
+    let change = format!("/projects/{id}/changes/{}/patch", change.as_str().unwrap());
+    let odd = "sub/prod \t1.tfvars";
+    let (none, one, two) = (&Value::Null, &json!(1), &json!(2));
+    for (path, files, hidden) in [
+        (
+            change,
+            // One that changed its kind is taken away and made anew.
+            vec![
+                (".env", two),
+                ("LINK", &json!(0)),
+                ("LINK", one),
+                (odd, one),
+                ("zed", one),
+            ],
+            json!({"files": [".env", odd], "total": 2}),
+        ),
+        (
+            format!("/runs/{run}/patch"),
+            vec![
+                (".env", two),
+                ("id_rsa", none),
+                ("plain", one),
+                ("zed", one),
+            ],
+            json!({"files": [".env", "id_rsa", "plain"], "total": 3}),
+        ),
+    ] {
+        let got = web.read(&path);
+        let text = got["text"].as_str().unwrap();
+        assert!(!got.to_string().contains("tr0ub4dor"), "{text}");
+        assert!(
+            !text.contains("whsec") && text.ends_with("+zed\n"),
+            "{text}"
+        );
+        let named = got["files"].as_array().unwrap().iter();
+        let named: Vec<_> = named
+            .map(|f| (f["path"].as_str().unwrap(), &f["added"]))
+            .collect();
+        assert_eq!(named, files, "{path}");
+        // The page pairs the two by their order.
+        let blocks = text.lines().filter(|l| l.starts_with("diff --git "));
+        assert_eq!(blocks.count(), files.len(), "{text}");
+        assert_eq!(got["withheld"], hidden, "{path}");
+    }
+    // Pi, where the user reads and applies it, has it whole.
+    let whole = client.call("agent.patch", json!({"id": run})).unwrap();
+    assert!(whole["text"].as_str().unwrap().contains("tr0ub4dor"));
 }
 
 /// Asks for a look at a machine and gives what it says, without the clock.

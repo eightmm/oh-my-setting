@@ -238,7 +238,7 @@ pub async fn counts(patch: &Path) -> Result<Vec<Changed>> {
     Ok(numstat(&git(dir, &args, &env).await?).collect())
 }
 
-pub(crate) fn numstat(text: &str) -> impl Iterator<Item = Changed> {
+fn numstat(text: &str) -> impl Iterator<Item = Changed> {
     text.lines().map(|line| {
         let mut parts = line.splitn(3, '\t');
         let mut count = || parts.next().and_then(|n| n.parse().ok());

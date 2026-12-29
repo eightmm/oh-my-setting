@@ -1,6 +1,7 @@
 // What a login that may act can do, mostly to a run. Each action is asked for in a dialog, sent once,
 // and what came of it is said beside the buttons: whether it was done, the run itself shows.
 import { count, h, known, some } from "./dom.js";
+import { withheld } from "./diff.js";
 import { act, refresh } from "./api.js";
 import { command, live, note, to } from "./parts.js";
 
@@ -35,6 +36,7 @@ function warnings(run, got, look) {
     run.status !== "succeeded" && "The run did not succeed: this is a partial patch.",
     look.left_out?.length && `Submodules are left out: ${names(look.left_out)}.`,
     got.cut && `${count(got.cut)} bytes of the patch are not shown on this page${got.next ? " yet" : ""}.`,
+    withheld(got) && `${withheld(got)} It goes in as it is; oms result ${run.id} --patch prints it.`,
     got.redacted && "Keys in it are hidden on this page and will be written as they are.",
   ].filter(Boolean).map((text) => note("warn", text));
 }

@@ -72,9 +72,9 @@ const named = (c) => [c.files.join(", "), c.total > c.files.length && ` and ${co
 const source = (c) => c.of && (/^r/.test(c.of) ? h("a", { href: to.run(c.of) }, h("code", null, c.of)) : h("code", null, c.of));
 
 const changed = (id, root) => (c) => h("li", { "data-key": c.id },
-  c.gone ? what(c) : h("a", { href: to.change(id, c.id) }, what(c)),
+  c.gone !== false ? what(c) : h("a", { href: to.change(id, c.id) }, what(c)),
   h("div.quiet", null, DID[c.kind] || known(c.kind), c.of && [" of ", source(c)], ", ", when(c.at), ", ", some(c.total, "file"), c.total > 0 && [": ", named(c)],
-    c.directory !== root && [", in ", h("code", null, known(c.directory))], c.gone && ". Its text is gone"));
+    c.directory !== root && [", in ", h("code", null, known(c.directory))], c.gone ? ". Its text is gone" : c.gone === null && ". It cannot be read while the directory of the project is not there"));
 
 const FEW = 5;
 /// What turns and patches changed in the files. They are only shown: Pi takes one back.

@@ -237,15 +237,20 @@ test("the changes of a project are listed, and one is read", async () => {
   assert.match(draw().textContent, /1 beforeturn 2/);
   const links = (node) => [...(node.href?.startsWith("#/change") ? [node.href] : []), ...node.childNodes.flatMap(links)];
   assert.deepEqual(links(draw()), [6, 5, 4, 3, 2].map((n) => `#/change/p1/k-c${n}`));
+  // Nobody can look now: that says nothing of what Git still has.
+  const away = listed([made(1)], undefined, 0, [], [], [row(7, { gone: null })]);
+  await until("the change", () => /turn 7a turn of Pi/.test(away.draw().textContent));
+  assert.match(away.draw().textContent, /in \/linked\. It cannot be read while the directory of the project is not there/);
+  assert.deepEqual(links(away.draw()), []);
 
-  answer = () => ({ change: row(6, { left_out: [".env"] }), files: [{ path: "a", added: 1, deleted: 0 }, { path: "b", added: 1, deleted: 0 }], more_files: 0, text: "diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\n", next: null, cut: 0, redacted: true, tree: "t" });
+  answer = () => ({ change: row(6, { left_out: [".env"] }), files: [{ path: "a", added: 1, deleted: 0 }, { path: "b", added: 1, deleted: 0 }], more_files: 0, text: "diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\n", next: null, cut: 0, redacted: true, tree: "t", withheld: { files: [".env"], total: 1 } });
   const view = change("p1", "k-c6", () => {});
   const page = new Node();
   const slot = new Node();
   const show = () => { begin(); page.replaceChildren(...[view.render()].flat(9)); view.drawn({ querySelector: () => slot }); settle(); };
   await until("the change", () => { show(); return slot.childNodes.length; });
   assert.match(page.textContent, /turn 6.*To take it back, ask Pi\..*Not in it\.env.*Keys that OMS recognizes/);
-  assert.match(slot.textContent, /2 files.*\+x/s);
+  assert.match(slot.textContent, /^The text of \.env is not shown here: files with such names often hold keys\..*2 files.*\+x/s);
   assert.equal(slot.find("pick").length, 0, "nothing is chosen here");
 });
 
@@ -603,6 +608,14 @@ test("a patch is read page by page, and an apply knows what was not shown", asyn
   await press("Apply\u2026");
   await until("the question again", () => dialog.open);
   assert.doesNotMatch(dialog.textContent, /not shown/);
+
+  // What the page never shows is named there, with where it can be read.
+  const secret = acting(run, () => ({ result: "fits", total: 1, files: files.slice(0, 1), directory: "/r" }));
+  const other = answer;
+  answer = (path, init) => (path.endsWith("/patch") ? { ...first, cut: 0, next: null, withheld: { files: [".env", "a.pem"], total: 21 } } : other(path, init));
+  await secret.press("Apply\u2026");
+  await until("the question", () => dialog.open);
+  assert.match(dialog.textContent, /The text of \.env, a\.pem and 19 more is not shown here: files with such names often hold keys\. It goes in as it is; oms result r1 --patch prints it\./);
 });
 
 test("all that can be chosen is not all where the page cannot name every file", async () => {

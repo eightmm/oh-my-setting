@@ -111,8 +111,8 @@ pub async fn changes(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Resul
             let mut row = change_row(e);
             row["id"] = format!("{key}-{}", e.id).into();
             row["directory"] = json!(root);
-            // Where nobody can look nothing is to be read either.
-            row["gone"] = json!(e.gone || here.is_none());
+            // Unknown where nobody can look.
+            row["gone"] = json!(here.is_some().then_some(e.gone));
             row
         });
         Ok(json!({"changes": rows.collect::<Vec<_>>(), "total": total}))
@@ -164,7 +164,7 @@ pub async fn change(
                 "Git has cleaned up the files of this change; it keeps them for about two weeks",
             ));
         }
-        let diff = past::diff(&root, &one, PATCH_READ as usize);
+        let diff = past::diff(&root, &one, PATCH_READ);
         let mut said = patch_page(Handle::current().block_on(diff).map_err(refused)?, offset)?;
         if offset == 0 {
             said["change"] = change_row(&one);

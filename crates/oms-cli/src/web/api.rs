@@ -51,7 +51,7 @@ const REPORT: usize = 256 * 1024;
 /// Of a patch at once.
 const PATCH_PAGE: usize = 512 * 1024;
 /// And in all: every page is made from the whole of this.
-pub const PATCH_READ: u64 = 8 * 1024 * 1024;
+pub const PATCH_READ: usize = 8 * 1024 * 1024;
 
 /// What is sent and not read.
 pub fn posts(path: &str) -> bool {
@@ -294,9 +294,7 @@ async fn read(
                 if server.manager.get(id)?.patch.is_none() {
                     return Err(Refusal::missing(format!("run {id} has no patch")));
                 }
-                let patch = server.manager.patch_up_to(id, PATCH_READ);
-                let patch = Handle::current().block_on(patch)?;
-                patch_page(patch, offset)
+                patch_page(server.manager.patch_to_show(id, PATCH_READ)?, offset)
             })
             .await
         }
@@ -365,6 +363,7 @@ pub fn patch_page(patch: Patch, offset: usize) -> Result<Value, Refusal> {
     if offset == 0 {
         said["files"] = json!(patch.files);
         said["more_files"] = json!(patch.more);
+        said["withheld"] = json!(patch.withheld);
     }
     Ok(said)
 }
