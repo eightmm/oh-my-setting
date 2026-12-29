@@ -6,6 +6,7 @@ use oms_core::{
     process, scrub,
     types::{Failure, ProcessId, Result},
 };
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::Value;
 use std::{
     fs,
@@ -44,7 +45,6 @@ pub struct Taken {
 
 /// Ends a client, with all that a script in its place started.
 pub fn end(client: &ProcessId) {
-    use rustix::process::{Pid, Signal, kill_process_group};
     if let Some(leader) = Pid::from_raw(client.pid).filter(|_| process::is_alive(client)) {
         let _ = kill_process_group(leader, Signal::TERM);
     }
@@ -138,6 +138,17 @@ pub struct Running {
     child: Child,
     said: Arc<Mutex<Vec<u8>>>,
     since: Instant,
+}
+
+impl Drop for Running {
+    /// `child` alone would end only a script in its place, and not what that started.
+    fn drop(&mut self) {
+        // None once its end was seen: the number can be another's then.
+        let leader = self.child.id().and_then(|id| Pid::from_raw(id as i32));
+        if let Some(leader) = leader {
+            let _ = kill_process_group(leader, Signal::TERM);
+        }
+    }
 }
 
 impl Running {
@@ -270,10 +281,9 @@ impl Front {
         }
     }
 
-    /// Ends the client, and only then lets go of the port.
+    /// Lets go of the port only once the client has ended, as it does with its [`Running`].
     pub async fn end(self) {
         if let Some(id) = self.client() {
-            end(&id);
             let gone = async {
                 while process::is_alive(&id) || self.stands().await == Some(true) {
                     sleep(Duration::from_millis(100)).await;

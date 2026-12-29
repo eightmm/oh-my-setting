@@ -653,7 +653,9 @@ esac
 fn without_root_the_users_own_client_serves_for_as_long_as_the_web_runs() {
     let mut rig = Rig::new();
     let socket = in_tailnet(&mut rig);
-    rig.program("bin/tailscale", SERVES);
+    // The user's Tailscale can be a script that starts the real one: both have to end.
+    rig.program("bin/tailscale", "#!/bin/sh\n$HOME/bin/real \"$@\"\n");
+    rig.program("bin/real", SERVES);
     rig.put("serve.json", "{}");
     let alive = |pid: &str| Path::new("/proc").join(pid.trim()).join("exe").exists();
     let port = || {
@@ -674,6 +676,11 @@ fn without_root_the_users_own_client_serves_for_as_long_as_the_web_runs() {
             .matches("serve --https=443 http://127.0.0.1:")
             .count(),
         1
+    );
+    let record: Value = serde_json::from_str(&rig.read("s/oms/web/server.json")).unwrap();
+    assert_ne!(
+        record["front"]["pid"].to_string(),
+        rig.read("client").trim()
     );
     assert_eq!(ask(&web, "GET", "/", "", "").status, 200);
     let wrong = web.request("GET", "/", &format!("Host: {}\r\n", web.host()), "");
