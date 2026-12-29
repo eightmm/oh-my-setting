@@ -348,7 +348,7 @@ fn only_known_programs_start_and_no_session_of_before_is_reached() {
     let Some(desk) = Desk::new() else { return };
     let rig = &desk.rig;
     // Sessions that are not the web's: on the socket of `oms` sessions and on the usual one.
-    let sockets = ["oms-v2", "default"];
+    let sockets = ["oms", "default"];
     let shown = |socket: &str| {
         let out = desk.tmux(socket, &["capture-pane", "-p", "-t", "=decoy:"]);
         String::from_utf8_lossy(&out.stdout).into_owned()
