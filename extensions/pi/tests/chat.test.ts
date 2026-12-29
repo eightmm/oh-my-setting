@@ -327,12 +327,14 @@ test("time decides about a message only when nothing else can", async (t) => {
 		ahead = 10_500;
 		ctx.ui.getEditorText = () => "word    14";
 		assert.deepEqual(await states(), { 11: "unknown", 12: "unknown", 13: "handed", 14: "returned" }, "only what is in the input line was returned");
+		assert.deepEqual(notes(ctx.sessionManager), [{ id: id(11), entry: null }, { id: id(12), entry: null }]);
 		ctx.isIdle = () => false;
 		await emit("before_agent_start");
 		ahead = 59_000;
 		assert.equal((await states())[13], "handed");
 		ahead = 61_000;
 		assert.equal((await states())[13], "unknown", "nor does it keep its place while Pi works for long");
+		assert.deepEqual(notes(ctx.sessionManager).slice(2), [{ id: id(13), entry: null }]);
 		ctx.isIdle = () => true;
 		// It came after all.
 		await emit("input", { source: "extension", text: "word 13" });
@@ -544,11 +546,13 @@ test("a message that another extension changed is not given to Pi again by a new
 			await emit("input", input(1, order === "before" ? { text: "do 1, in short" } : {}));
 			if (order === "before") assert.deepEqual(await states(), ["unknown", "unknown"], "it could be either");
 			await taken(emit, ctx, "do 1, in short", "n1");
-			await emit("input", input(2));
-			// Before the model is asked.
+			await emit("input", input(2, { streamingBehavior: "followUp" }));
+			// Before the model is asked, also when another one waits.
+			ctx.hasPendingMessages = () => true;
 			await emit("context", { messages: [] });
 			assert.deepEqual(await states(), ["unknown", "handed"]);
 			assert.deepEqual(notes(entries)[0], { id: id(1), entry: null });
+			ctx.hasPendingMessages = () => false;
 			await taken(emit, ctx, "do 2", "n2");
 			assert.deepEqual(await states(), ["unknown", "delivered"]);
 		}, entries);

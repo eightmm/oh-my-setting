@@ -334,11 +334,12 @@ Another extension of Pi can change the words of a message or drop its id. OMS th
 of the message, or says that nobody can. The same id sent again after a restart, or to another Pi, is
 then `delivered` or `unknown`, and Pi does not get it again. Two gaps stay:
 
-- Some are noted late: one that an extension took for itself 10 to 60 seconds later or when Pi leaves
-  the conversation, and a changed one that had waited in Pi's queue, or came after a typed prompt that
-  was taken back, at the end of the turn. If Pi is killed before that, the same message sent again
-  is given to Pi once more.
-- One that only waited beside a changed one can be `unknown` after Pi has quit, though it never arrived.
+- Some are noted late: one that an extension took for itself when a page looks 10 to 60 seconds later
+  or when Pi leaves the conversation, and a changed one that had waited in Pi's queue, or came after a
+  typed prompt that was taken back, at the end of the turn. If Pi is killed before that, the same
+  message sent again is given to Pi once more.
+- One that only waited beside a changed one can be `unknown` until it arrives, and stays so if Pi quits
+  before.
 
 What became of a message:
 

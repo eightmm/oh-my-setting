@@ -325,11 +325,11 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 				continue;
 			} else if (m.passed === undefined) {
 				if (now - m.at > PASS_MS) unsure(m, TAKEN);
+			} else if (!m.queued && m.passed < changed) {
+				// Now, whatever else waits, and not when the turn ends: the model is asked next, and Pi may not live so long.
+				unsure(m, TAKEN);
 			} else if (ctx.hasPendingMessages()) {
 				m.gone = undefined;
-			} else if (!m.queued && m.passed < changed) {
-				// Now and not when the turn ends: the model is asked next, and Pi may not live so long.
-				unsure(m, TAKEN);
 			} else if (m.queued) {
 				if (!settled && now - (m.gone ??= now) < GONE_MS) continue;
 				if (flat(ctx.ui.getEditorText()).includes(flat(m.text))) set(m, "returned");
