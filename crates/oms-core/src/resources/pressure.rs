@@ -41,6 +41,16 @@ fn memory(text: &str, total: &str, free: &str) -> (Option<u64>, Option<u64>) {
     }
 }
 
+/// The processors of the host, which the load is of: this process may have fewer.
+fn threads() -> Option<u64> {
+    let text = kernel("/sys/devices/system/cpu/online")?;
+    text.trim().split(',').try_fold(0u64, |all, part| {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        let (first, last) = (first.parse::<u64>().ok()?, last.parse::<u64>().ok()?);
+        all.checked_add(last.checked_sub(first)?.checked_add(1)?)
+    })
+}
+
 /// Host measurements and this process's CPU count. No provider or external command.
 pub fn host() -> Value {
     let info = kernel("/proc/meminfo").unwrap_or_default();
@@ -55,7 +65,7 @@ pub fn host() -> Value {
             .ok()
             .filter(|n| n.is_finite() && *n >= 0.)
     });
-    json!({"cpus":std::thread::available_parallelism().ok(),"load":load,
+    json!({"cpus":std::thread::available_parallelism().ok(),"threads":threads(),"load":load,
         "memory_mib":memory_mib,"available_mib":available_mib,"swap_mib":swap_mib,"swap_free_mib":swap_free_mib,
         "cpu_pressure":pressure("/proc/pressure/cpu"),"io_pressure":pressure("/proc/pressure/io")})
 }

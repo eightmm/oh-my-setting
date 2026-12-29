@@ -1,14 +1,14 @@
 //! What a login that was given for it may do. Each action is a function of the core, runs off
 //! the loop to its end whether or not the browser is still there, and is kept in a log. The
 //! run's record is the truth about it, and not the reply. Some are for no run: to look at a
-//! machine now, to open Pi in a project, and to write to a conversation in Pi, which is asked
-//! for it (see `talk`).
+//! machine now, to open Pi in a project, to write to a conversation in Pi, which is asked
+//! for it (see `talk`), and to ask what to do next (see `today`).
 use super::console;
 use super::{
     Server, api,
     http::{Refusal, Reply, told},
     login::{Door, Known, acts},
-    project, talk,
+    project, talk, today,
 };
 use crate::session;
 use hyper::{
@@ -87,6 +87,7 @@ pub enum Verb {
     /// Out of the list of projects, and back into it.
     Archive,
     Unarchive,
+    Today,
 }
 
 /// The action that a path below `/api/v1/` stands for, and the run, machine, project or
@@ -139,6 +140,7 @@ enum Act {
     Open,
     /// Whether it is to be left out of the list.
     Archive(bool),
+    Today,
 }
 
 #[derive(Deserialize)]
@@ -188,6 +190,7 @@ impl Verb {
             Self::Stop => parse(body, "{}").map(|Nothing {}| Act::Stop),
             Self::Look => parse(body, "{}").map(|Nothing {}| Act::Look),
             Self::Open => parse(body, "{}").map(|Nothing {}| Act::Open),
+            Self::Today => parse(body, "{}").map(|Nothing {}| Act::Today),
             Self::Terminal => {
                 let action: console::Action = parse(body, "a terminal action")?;
                 action.check()?;
@@ -251,6 +254,7 @@ impl Act {
             Self::Stop => json!({"act": "stop"}),
             Self::Look => json!({"act": "look"}),
             Self::Open => json!({"act": "open"}),
+            Self::Today => json!({"act": "today"}),
             Self::Terminal(_) => json!({"act":"terminal"}),
             Self::Archive(true) => json!({"act": "archive"}),
             Self::Archive(false) => json!({"act": "unarchive"}),
@@ -291,6 +295,8 @@ pub async fn act(
     }
     let act = verb.read(&api::body(request, BODY).await?)?;
     let of = match act {
+        // It is for all projects.
+        Act::Today => None,
         Act::Look => {
             let name = id.to_string();
             // Only the configuration names a machine, never a page.
@@ -300,28 +306,28 @@ pub async fn act(
             if !known.await? {
                 return Err(Refusal::missing(format!("unknown machine `{id}`")));
             }
-            "machine"
+            Some("machine")
         }
         // Whether it is open is asked when something is sent to it, and not before.
         Act::Send(_) | Act::Halt(_) => {
             talk::known(id)?;
-            "session"
+            Some("session")
         }
         Act::Open | Act::Archive(_) | Act::Terminal(console::Action::Open { .. }) => {
             project::project(server, id).await?;
-            "project"
+            Some("project")
         }
         Act::Terminal(_)
             if id.len() == 9
                 && id.starts_with('p')
                 && id[1..].bytes().all(|c| c.is_ascii_hexdigit()) =>
         {
-            "project"
+            Some("project")
         }
         Act::Terminal(_) => return Err(Refusal::bad("expected a project id")),
         _ => {
             api::of_run(server, id, |_, _| Ok(Value::Null)).await?;
-            "run"
+            Some("run")
         }
     };
     let screen = matches!(act, Act::Terminal(console::Action::Screen { .. }));
@@ -337,7 +343,9 @@ pub async fn act(
     let mut line = act.line();
     line["login"] = known.name.clone().into();
     line["door"] = json!(door);
-    line[of] = id.into();
+    if let Some(of) = of {
+        line[of] = id.into();
+    }
     let (server, id) = (server.clone(), id.to_string());
     let work = tokio::task::spawn_blocking(move || {
         let run = || Handle::current().block_on(run(&server, &id, &act, &known));
@@ -438,6 +446,12 @@ impl Acts {
         }
     }
 
+    /// Once the server is to end.
+    pub async fn stopped(&self) {
+        // Its sender is here as long as this is.
+        let _ = self.stopping.subscribe().wait_for(|now| *now).await;
+    }
+
     /// Adds a line to the log.
     fn note(&self, line: &Value) -> std::io::Result<()> {
         let path = self.log.lock().unwrap_or_else(PoisonError::into_inner);
@@ -507,7 +521,7 @@ pub fn refused(e: Failure) -> Refusal {
     }
 }
 
-async fn run(server: &Server, id: &str, act: &Act, login: &Known) -> Done {
+async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
     match act {
         Act::Terminal(request) => server.consoles.run(server, login, id, request).await,
         Act::Cancel => cancel(server, id),
@@ -520,6 +534,7 @@ async fn run(server: &Server, id: &str, act: &Act, login: &Known) -> Done {
         Act::Halt(what) => talk::stop(server, id, what).await,
         Act::Open => open(server, id).await,
         Act::Archive(yes) => archive(server, id, *yes).await,
+        Act::Today => today::ask(server),
     }
 }
 
@@ -553,12 +568,11 @@ async fn answer<T>(
     most: Duration,
     ask: impl Future<Output = T>,
 ) -> Result<T, String> {
-    let mut stopping = server.acts.stopping.subscribe();
     tokio::select! {
         done = timeout(most, ask) => done.map_err(|_| {
             format!("{name} did not answer within {} s", most.as_secs())
         }),
-        _ = stopping.wait_for(|now| *now) => {
+        () = server.acts.stopped() => {
             Err(format!("the server stopped before {name} answered"))
         }
     }

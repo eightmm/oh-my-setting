@@ -6,7 +6,14 @@ use std::{path::Path, process::Command};
 fn main() {
     println!("cargo:rerun-if-env-changed=OMS_REVISION");
     let given = std::env::var("OMS_REVISION").ok().filter(|r| !r.is_empty());
-    let revision = given.or_else(git).unwrap_or_else(|| "unknown".into());
+    let revision = given.or_else(git).unwrap_or_else(|| {
+        // Git did not answer for a checkout that is one: a file that is never there makes the
+        // next build ask again, or it would stay unknown until the build folder is removed.
+        if Path::new("../../.git").exists() {
+            println!("cargo:rerun-if-changed=../../.git/asked-again");
+        }
+        "unknown".into()
+    });
     println!("cargo:rustc-env=OMS_REVISION={revision}");
 }
 

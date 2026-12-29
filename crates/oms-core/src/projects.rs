@@ -304,6 +304,13 @@ fn clean(path: &Path) -> PathBuf {
     out
 }
 
+/// Where `oms web` asks about all projects: that is the work of none and waits for nobody.
+/// A copy for a worker, beside it, is of its project.
+fn web(store: &Store) -> PathBuf {
+    let dir = store.cache().with_file_name("web");
+    dir.canonicalize().unwrap_or_else(|_| clean(&dir))
+}
+
 /// The project a run belongs to; a remote job's is known by its [`key`] alone.
 fn home(run: &RunRecord) -> Place {
     match &run.remote {
@@ -457,7 +464,11 @@ fn gather(
         .iter()
         .map(|r| (r.clone(), Gathered::default()))
         .collect();
+    let web = web(store);
     for mut run in store.recent(now - WEEK) {
+        if Path::new(&run.cwd).starts_with(&web) {
+            continue;
+        }
         orphaned(&mut run);
         let (root, worktree) = match run.remote.as_deref() {
             _ if let Some(registry) = registry => match registry.home(&run) {

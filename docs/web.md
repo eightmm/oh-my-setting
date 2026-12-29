@@ -2,7 +2,8 @@
 
 `oms web` shows the projects, open conversations with Pi, agents, patches, machines and usage of
 this computer in your browser, also on your phone. It only reads, unless you start it with `--control`: then a login
-that you gave for it can also [act](#letting-it-act).
+that you gave for it can also [act](#letting-it-act). It asks a model only when you press for it,
+under [Today](#today).
 
 ## Install and run
 
@@ -21,7 +22,7 @@ oms web stop                    # agents and commands go on
 ```
 
 One runs at a time. It reads the settings when it starts; after a change, or an update of
-OMS, start it again. To keep it when you close the terminal, run it inside tmux.
+OMS, start it again. Only a question of [Today](#today) reads them anew. To keep it when you close the terminal, run it inside tmux.
 
 ## What Overview shows
 
@@ -37,9 +38,50 @@ Overview uses the latest saved plan or a newer recorded reading. **Usage** shows
 changes over the selected period. The seven-day totals count ended worker runs, not the whole
 Pi conversation. Cache reads are included in input, not added to it.
 
-Under it stand the decisions, the projects, and what is at work: agents by their task, commands
-as a number for each project. A machine shows its free GPUs and what is out of service there,
-as of the last look; `oms machines NAME` looks again.
+Under it stand the decisions, Today, the picture of what runs where, and the projects. The first
+line also counts the conversations in which Pi asks you something or works. Beside
+them stands how much of each computer is in use, and what is out of service there.
+
+"What runs where" is made of the records that the page has anyway. Each project is a card with
+what it does. A line leads from each to its place: Pi, the login of an agent or the commands of
+this computer, or another machine. A solid line runs, a dashed one waits in a queue, a dotted one
+failed. Pointing at one side shows its lines. On a phone there are no lines: each row names its
+place, and only the places where something is wrong stand above. A job that failed stays for a day, until the project sends the next one there, or until you
+mark it as seen in the inbox of this browser. Projects where something failed or waits for you
+come first, the others and the places go by their names. At most 8 projects and 8 places are drawn,
+and the others counted. Machines that are down or out of service are the last to be left out, and
+are drawn also when nothing runs.
+
+## Today
+
+A press on "Today" asks one model once what to do next, over all projects. It proposes up to five
+things in order: first what waits for a decision, then what is broken, then the next step of a
+goal. An item opens the Pi conversation of its project with the proposed words in the box: of
+several the one that asks you something, else one that is idle. Another item of that project takes
+the place of words that you did not change. Where no Pi is open they wait on the page of the
+project: open Pi with them, copy them, or put them aside. You check and send them: OMS sends and
+starts nothing, and without a press asks nobody. Every login sees the last answer; to ask
+needs one that may [act](#letting-it-act).
+
+What the model gets is up to 24 KiB of short facts and no conversation: goals that are active or
+paused with what is still open, results and questions that wait, failures of the last day by what
+they were for, what is at work, whether an open Pi works, is idle or asks something, with the title
+of that question, and the machines that are out of service. That is of up to 40 projects that were used
+within 14 days or have something waiting, and that are at their place. Each gets the same share.
+Keys that OMS recognizes are left out.
+
+OMS chooses the model as for a `fast` read-only [`ask`](providers.md) that names none: one of your
+subscriptions, which it uses a little of, or a model of your own. It never pays for it, whatever
+the settings allow, and goes by them as they are at the press. **The facts of a project go to no provider that its
+[`.oms.toml`](providers.md#settings) denies**, there or in a folder where one of the facts comes
+from. Such a project is left out and named, as is one whose file cannot be read. A run that was
+`local-only` is told without its words, unless `[routing] preference` in your settings is
+`local-only`, so that this question stays here as well.
+
+One question runs at a time, for up to 120 seconds, and three minutes with a wait for a place or a
+second provider. `oms web stop` ends it. It is a run like others under `oms agents`, but belongs to
+no project and is never in the inbox. If it fails, or its answer cannot be read, the page says why
+and keeps the last good answer, also over a restart.
 
 ## Logging in
 
@@ -87,6 +129,7 @@ It can
   has the environment that `oms web` was started with, so start that in a terminal or in tmux and
   not as a service. If Pi asks something first, such as whether it may trust the folder, answer
   in its terminal: `oms --session NAME`. For a second session of a folder there is `oms --new`.
+- ask a model what to do [today](#today), over all projects. This uses a little of a plan.
 - instruct an agent at work that a conversation in Pi started, while that is open there.
 - cancel an agent or a command of this computer, one run at a time. That is a request: the
   run ends when its owner has stopped it. If the process that owned it is gone, its worker is
@@ -127,7 +170,7 @@ than this, the message is refused and not sent without them. They are kept in `w
 week, the last 200, as one that did not arrive may be sent again; older ones go when `oms web`
 starts or the next one comes.
 
-The page asks before each of these but a message and the end of a turn, once, and sends it once. The buttons are on the page of the
+The page asks before each of these but a message, the end of a turn and [Today](#today), once, and sends it once. The buttons are on the page of the
 run, or of the machine, those for a patch above the patch itself. Before the question for a patch
 it looks at what would change, and says what speaks against it, such as a check that failed. If no answer comes it
 says so and does not try again: the action may have been carried out.
@@ -138,7 +181,7 @@ neither gets it; one that does not answer is not counted. "Pi does not answer" m
 sent; "it is not known whether" that Pi had the message and did not say what it did with it.
 Sending the same one again is safe, as Pi knows it by its id.
 
-It starts and retries no agent: ask for that in a conversation. The page of a run that failed,
+But for the question of [Today](#today) it starts no agent, and it retries none: ask for that in a conversation. The page of a run that failed,
 here or on another machine, puts the words for it into the box of Pi, and you send them. For one
 that ended there without a known result they ask what became of it first. An action goes on to its end when
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
@@ -335,12 +378,25 @@ The browser refuses to archive pinned projects or those with known active work,
 open sessions, decisions or unfinished goals. This is a check, not a lock against
 work starting later. Project names alone are never a reason to hide them.
 
-## GPUs of this computer
+## Computers in use
 
-The overview shows the NVIDIA GPUs of this computer and how they are used, with the time. While it is
-open and in view `nvidia-smi` is asked once a minute, for all pages together, and at most once in 15
-minutes where it fails or there is no card. No other machine is asked: those are shown as OMS last
-saw them.
+Overview shows for each computer how much of its processors, memory and GPUs is in use.
+
+- **This computer** is read while the page is open. Its processors count as in use by the programs
+  that ran or waited in the last minute (the load). `GPU` says how busy a card is, `VRAM` how full
+  its memory is. While the page is in view `nvidia-smi` is asked once a minute, for all pages
+  together, and at most once in 15 minutes where it fails or there is no card.
+- **A cluster** counts what jobs were given on all nodes that take jobs. A node in several
+  partitions counts once. Nothing is free of a node that is reserved, planned or powered down. The
+  memory is unknown where Slurm does not share it out. The numbers of its login node are on the page
+  of the machine. If its nodes could not be read, the row says why.
+- **Any other machine** counts its load, its memory and the GPUs that are not free.
+
+The machines are shown as OMS last saw them, with the time: no page asks them by itself. A login that
+may act can press **Look at the machines now**, which connects once to each of them, one after the
+other. It goes on while you read another page, and stops at the first one that OMS refuses to look
+at, such as while it looks at one already. After an update of OMS a cluster has no numbers until the
+next look.
 
 ## Goals
 
@@ -455,7 +511,9 @@ of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 `oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
-the logins, the code, where the server runs, and the log of actions. Besides these it writes by
+the logins, the code, where the server runs, the log of actions, and of [Today](#today) the last
+answer (`today.json`) and the folder that its run works in (`today/`). The question is kept with its
+run, as every task is, and holds the facts that were told. Besides these it writes by
 itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
 something new, with `--tailscale` at its start what Tailscale said (`cache/tailnet.json` and its lock), for the overview how the GPUs are used (`cache/local-gpu.json` and its lock), and nothing of a conversation but the pictures that you add to one; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
 of its repository and the list of changes. To log out every browser, stop it and delete

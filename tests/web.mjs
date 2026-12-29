@@ -25,6 +25,8 @@ class Node {
   querySelector(what) { return this.childNodes.map((n) => (n.nodeName === what ? n : n.querySelector(what))).find(Boolean) ?? null; }
   querySelectorAll(what) { return what === ".math" ? this.find("math") : []; }
   focus() {}
+  /// A field of one column: a line of 20 for each of its text.
+  get scrollHeight() { return 20 * String(this.value ?? "").split("\n").length; }
   blur() { this.heard?.compositionend?.({}); }
   setSelectionRange() {}
   remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter((n) => n !== this); this.parentNode = null; }
@@ -59,7 +61,7 @@ storage(tab, "removeItem", (k) => { delete tab[k]; });
 Object.assign(globalThis, {
   Notification, matchMedia: (query) => ({ matches: query.includes("any-") ? !fingers : fingers }),
   localStorage: { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) },
-  sessionStorage: tab, addEventListener() {}, removeEventListener() {}, innerWidth: 1440,
+  getComputedStyle: () => ({ lineHeight: "20px", paddingTop: "0px", paddingBottom: "0px" }), sessionStorage: tab, addEventListener() {}, removeEventListener() {}, innerWidth: 1440,
   Node, innerHeight: 0, scrollY: 0, scrollTo() {}, requestAnimationFrame: setImmediate,
   IntersectionObserver: class { constructor(seen) { this.seen = seen; } observe(target) { this.seen([{ target, isIntersecting: true }]); } unobserve() {} disconnect() {} },
   document: { visibilityState: "visible", getElementById: (id) => (id === "said" ? said : dialog), createElement: (nodeName) => Object.assign(new Node(), { nodeName }), createElementNS: (_, nodeName) => Object.assign(new Node(), { nodeName }), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
@@ -97,7 +99,7 @@ const { talk } = await import(new URL("talk.js", ui));
 const { Console } = await import(new URL("console.js", ui));
 const boxes = await import(new URL("box.js", ui));
 const notices = await import(new URL("notices.js", ui));
-const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
+const { begin, forget, refresh, refreshShown, settle } = await import(new URL("api.js", ui));
 
 test("a table and a quote in a report look like one", () => {
   const all = markdown("| a | b |\n|---|:-:|\n| 1 \\| 2 | **x** |\n| 3 |\n\n> said\n> twice\n\n---\n| no table |\n");
@@ -1525,7 +1527,7 @@ test("a result whose call was on the page before joins it, and no more than 500 
 });
 
 test("a conversation that Pi left names the one that is open there now", async () => {
-  const { text, look, state, fail, view, type, press, mine, field } = await talking();
+  const { text, look, state, fail, view, draw, type, press, mine, field } = await talking();
   type("run it");
   press();
   await until("it is handed over", () => mine().length === 1);
@@ -1538,6 +1540,10 @@ test("a conversation that Pi left names the one that is open there now", async (
   assert.equal(field().value, "next");
   press();
   assert.equal(sent.length, 1);
+  // What was written goes to where Pi can be opened for it.
+  globalThis.location = { hash: "" };
+  button(draw(), "Take your words to the project").onclick();
+  assert.deepEqual([location.hash, draft(`project ${chat.sessions.sessions[0].project_id}`), draft(ID)], [`#/project/${chat.sessions.sessions[0].project_id}`, "next", ""]);
   view.close();
 });
 
@@ -1569,15 +1575,194 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.equal(page.find("names")[0].textContent, "BCBioColony");
   const ways = (node) => [...(node.href === "#/inbox" ? [node.textContent] : []), ...node.childNodes.flatMap(ways)];
   assert.deepEqual(ways(page), ["1 failed", "1 more to look at", "All 7", "2 decisions"]);
-  assert.match(page.textContent, /7 decisions for you, 1 at work3 done and 1 failed in 24 hours1 more to look at/);
-  const [agent, commands, ...more] = page.find("at");
-  assert.match(agent.textContent, /^BCFix the parsersolReads parser\.rs/);
-  assert.match(commands.textContent, /^SHshop2 commands/, "the text of a command says little to a person");
-  assert.equal(more.length, 0);
-  assert.deepEqual(page.find("job").map((j) => j.find("what")[0].textContent), ["fold-7"], "only what still runs there, by the name it was given");
+  assert.match(page.textContent, /7 decisions and 1 question for you, 2 at work3 done and 1 failed in 24 hours1 more to look at/);
+  assert.deepEqual(page.find("work").map((n) => [n.textContent.replace(/\d+[smhd]+( ago)?/, "AGE"), n.href]), [
+    ["Conversationasks you on Pi, this computerqwen4", "#/session/s2"],
+    ["Fix the parserrunningAGE on codex, this computerReads parser.rs", "#/run/r9"],
+    ["a talkworking on Pi, this computerqwen4", `#/session/${ID}`],
+    ["2 commandsrunningAGE on this computer", "#/project/p1"], // whose text says little to a person
+    ["fold-7runningAGE on hub", "#/run/m1"], // what still runs there, by the name it was given
+  ]);
   assert.match(page.find("login")[0].textContent, /^codexread .+ agoweekly10%in /);
   assert.match(show().textContent, /A Pi process \(PID 4343\) does not answer\./);
   assert.match(show().textContent, /other is not reachable from here: type \/reload in it/);
+});
+
+test("what runs where is grouped by project and place, what stopped first, and never without an end", async () => {
+  const { gather, wires } = await import(new URL("flow.js", ui));
+  const projects = [{ id: "p1", name: "shop" }, { id: "p2", name: "lab" }];
+  const run = (id, project_id, more) => ({ id, project_id, action: "delegate", provider: "codex", status: "running", task: `Do ${id}`, activity: "reads", at: 5, ...more });
+  const job = (id, more) => ({ id, project_id: "p2", machine: "hub", phase: "running", live: true, task: `--job-name=${id} x`, started_at: 5, seen_at: 90, ...more });
+  const talk = (id, project_id, state) => ({ id, pid: 1, project_id, state, directory: "/work/other", name: id, model: "a/b" });
+  const seen = (all) => all.projects.map((p) => [p.name, ...p.rows.map((r) => `${r.text} ${r.state} ${r.tone} at ${r.place}`), ...(p.more ? [`${p.more} more`] : [])]);
+  const at = 100;
+  // Remote work stands in both lists, and an idle Pi does nothing.
+  const all = gather({ projects, at,
+    live: [run("r1", "p1"), run("r2", "p1", { provider: "claude", status: "orphaned" }), run("c1", "p1", { action: "job", provider: null }), run("c2", "p1", { action: "job", provider: null, at: 3 }), run("m1", "p2", { action: "remote", provider: null })],
+    sessions: [talk("s1", "p2", "working"), talk("s2", "p1", "idle"), talk("s3", null, "asking")],
+    jobs: [job("m1"), job("m2", { phase: "queued", why: "waits: Resources" }), job("m3", { phase: "queued", started_at: 4 })],
+    machines: [{ name: "hub", state: "available", off: ["n1 is down"] }, { name: "far", state: "unreachable" }, { name: "whole", off: [] }, { name: "shut", state: "disabled", off: ["n3 is down"] }] });
+  assert.deepEqual(seen(all), [
+    ["other", "s3 asking warn at pi"],
+    ["shop", "Do r2 orphaned warn at login claude", "Do r1 running live at login codex", "2 commands running live at commands"],
+    ["lab", "s1 working live at pi", "m1 running live at machine hub", "2 jobs queued still at machine hub"],
+  ], "what waits for somebody first, and then by name");
+  const [commands, queued] = [all.projects[1].rows[2], all.projects[2].rows[2]];
+  assert.deepEqual([commands.n, commands.at, commands.href, queued.more, queued.href], [2, 3, "#/project/p1", "m2, m3", "#/project/p2"]);
+  assert.deepEqual(all.places.map((p) => [p.name, p.here, p.n, Boolean(p.partly), p.href]), [
+    ["Pi", true, 2, false, "#/projects"], ["Commands", true, 2, false, "#/projects"], ["claude", true, 1, false, "#/usage"], ["codex", true, 1, false, "#/usage"],
+    ["far", false, 0, false, "#/machine/far"], ["hub", false, 3, true, "#/machine/hub"]]);
+  assert.equal(all.places[4].down, "unreachable", "also where nothing leads to it");
+  // Each line begins at its row and ends at its place, and more of them are a thicker one.
+  const { height, lines } = wires(all);
+  assert.equal(lines.length, all.rows.length);
+  const ends = lines.map(({ d }) => d.match(/^M0 ([\d.]+)C.* 100 ([\d.]+)$/).slice(1).map(Number));
+  assert.ok(ends.every(([a, b], i) => a > 0 && b > 0 && a < height && b < height && (!i || a > ends[i - 1][0])), `${height}: ${ends}`);
+  assert.deepEqual(lines.map((l) => Number(l.width)), [2, 2, 2, 3, 2, 2, 3]);
+
+  // A job that failed is told until the next one, for a day, or until somebody has put it aside.
+  const failed = { phase: "failed", live: false, why: "exit 1", started_at: 6 };
+  const jobs = (all, more) => seen(gather({ projects, jobs: all, at, ...more })).flat();
+  assert.deepEqual(jobs([job("f1", failed), job("f0", { ...failed, started_at: 2 })]), ["lab", "f1 failed bad at machine hub"]);
+  assert.deepEqual(jobs([job("f1", { ...failed, phase: "unknown" })]), ["lab", "f1 lost warn at machine hub"]);
+  assert.deepEqual(jobs([job("m9", { started_at: 7 }), job("f1", failed)]), ["lab", "m9 running live at machine hub"]);
+  assert.deepEqual(jobs([job("ok", { phase: "succeeded", live: false, started_at: 7 }), job("f1", failed)]), []);
+  assert.deepEqual(jobs([job("f1", failed)], { at: 90 + 86_400 }), []);
+  assert.deepEqual(jobs([job("f1", failed)], { seen: new Set(["f1"]) }), []);
+  // Nobody knows whether it still runs where nobody can look.
+  const away = gather({ projects, jobs: [job("m1")], machines: [{ name: "hub", state: "unreachable", off: [] }], at });
+  assert.deepEqual([away.rows[0].tone, away.places[0].down], ["warn", "unreachable"]);
+
+  // Bounds: rows of a project, projects, places.
+  assert.deepEqual(seen(gather({ projects, live: ["a", "b", "c", "d", "e"].map((p) => run(p, "p1", { provider: p })), at }))[0].slice(-1), ["2 more"]);
+  assert.deepEqual(seen(gather({ projects, live: ["a", "b", "c", "d"].map((id) => run(id, "p1")), at })), [["shop", "4 agents running live at login codex"]]);
+  const many = Array.from({ length: 11 }, (_, i) => `x${i}`);
+  const wide = gather({ projects: many.map((id) => ({ id, name: id })), live: many.map((id) => run(id, id, { provider: id })), at });
+  assert.deepEqual([wide.projects.length, wide.hidden, wide.places.length], [8, { projects: 3, bad: 0, warn: 0 }, 8]);
+  // What stopped is in sight whatever runs, and so is its machine. All else stays where it is.
+  const nine = (projects, more) => gather({ projects: projects.map((id) => ({ id, name: id })), live: many.map((id) => run(id, id, { provider: id })), at, machines: [{ name: "zoo", state: "offline" }], ...more });
+  const broken = nine(many, { jobs: [job("f1", { ...failed, project_id: "x9", machine: "yard" })], sessions: [talk("s1", "x8", "asking")] });
+  assert.deepEqual([broken.projects.slice(0, 3).map((p) => p.key), broken.places.slice(-3).map((p) => p.name)], [["x9", "x8", "x0"], ["4 more", "yard", "zoo"]]);
+  assert.deepEqual(broken.rows.find((r) => r.id === "x9").on.name, "x9", "a row names its place also where that is only counted");
+  const order = (all) => [all.projects.map((p) => p.key), all.places.map((p) => p.key)];
+  assert.deepEqual(order(nine([...many].reverse())), order(nine(many)), "whichever was used last");
+  const all_broken = nine(many, { jobs: many.map((id) => job(`f${id}`, { ...failed, project_id: id, machine: id })) });
+  assert.deepEqual(all_broken.hidden, { projects: 3, bad: 3, warn: 0 });
+  const far = gather({ projects, jobs: many.slice(0, 9).map((m) => job(m, { machine: m, project_id: m })), machines: [], at });
+  assert.equal(far.places.length, 8);
+  const few = gather({ projects: [{ id: "p1", name: "a" }, { id: "p2", name: "b" }, { id: "p3", name: "c" }], live: many.slice(0, 9).map((m, i) => run(m, `p${1 + (i % 3)}`, { provider: m })), at });
+  assert.deepEqual([few.places.at(-1).name, few.rows.filter((r) => r.place === "rest").length], ["2 more", 2]);
+  assert.equal(gather({ projects, live: [run("r1", "p1", { action: "ask", provider: null })], at }).places[0].name, "unknown", "what nobody knows is no name");
+  const both = gather({ projects, live: ["p1", "p1", "p2", "p2"].map((p, i) => run(`c${i}`, p, { action: "job", provider: null })), at });
+  assert.equal(new Set(both.rows.map((r) => r.id)).size, 2, "two rows are never taken for one");
+  // Also with nothing at work, what is down is told. A machine that the user closed is not.
+  assert.deepEqual(gather({ machines: [{ name: "far", off: ["n2 is down"] }, { name: "gone", state: "login_required" }, { name: "whole", state: "available" }, { name: "shut", state: "disabled" }] }).places.map((p) => p.name), ["far", "gone"]);
+});
+
+test("what to do today is asked for by a press, once, and its words wait in the box of that project", async () => {
+  const { overview } = await import(new URL("views.js", ui));
+  boxes.drop();
+  globalThis.location = { hash: "" };
+  const item = (project_id, name) => ({ project_id, name, what: `Look at ${name}`, why: "It waits.", words: `Look at the patch of ${name}.` });
+  const items = [item("p1", "shop"), item("p2", "lab")];
+  const good = { state: "ready", run: "r1", asked_at: 1, at: 1, model: "claude/sonnet", items, message: null, left_out: [] };
+  const none = { ...good, state: "none", run: null, asked_at: null, at: null, model: null, items: [] };
+  let today = none;
+  let read_only = false;
+  let place = () => ({ result: "started" });
+  let talks = [session({ id: "twin", project_id: "p1", twice: true }), session({ id: "own", project_id: "p1" })];
+  answer = (path, init) => {
+    if (init.method === "POST") return place();
+    if (path === "/today") return today;
+    if (path === "/sessions" && !talks) return { status: 503, error: { kind: "busy", message: "no Pi answers" } };
+    return path === "/sessions" ? { sessions: talks, silent: [], others: [] }
+      : { read_only, projects: [{ id: "p1", name: "shop" }, { id: "p2", name: "lab" }], counts: { done: 0 }, machines: [], jobs: [], items: [], total: 0, summary: { quota: [] }, state: "none" };
+  };
+  let view;
+  const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+  const card = () => show().find("today")[0];
+  const open = async (now, words) => { view?.close(); today = now; forget(); sent = []; view = overview(() => {}); await until(`${words}`, () => words.test(card()?.textContent)); return card(); };
+  const asks = (node) => ["Suggest what to do", "Suggest again"].filter((b) => button(node, b));
+
+  assert.deepEqual(asks(await open(none, /^TodaySuggest what to doOne model reads a few facts of each project, once\.$/)), ["Suggest what to do"]);
+  assert.deepEqual(sent, [], "nothing is asked without a press");
+  today = { ...none, state: "working", run: "r1" };
+  button(card(), "Suggest what to do").onclick();
+  await until("it works", () => /Reading your projects/.test(card().textContent));
+  assert.deepEqual(sent.map((s) => [s.path, s.headers["X-OMS-Act"]]), [["/today", "1"]]);
+  assert.deepEqual(asks(card()), [], "one at a time");
+
+  // Another question leaves what was there.
+  assert.match((await open({ ...good, state: "working" }, /Reading your projects/)).textContent, /^Today1.*Look at shopshop It waits\.2.*From .+ ago, by claude\/sonnet\.$/);
+  const failed = await open({ ...good, state: "failed", message: "the limit is reached.", left_out: ["a", "b"] }, /No new suggestions/);
+  assert.match(failed.textContent, /^TodayNo new suggestions: the limit is reached\.1.*Look at lab.*Suggest again.*From .+ ago.* Not read, by their own rules: a, b\.$/);
+  assert.match((await open({ ...good, items: [] }, /Nothing/)).textContent, /Nothing to do was found\.Suggest againFrom .+ ago/);
+  assert.equal((await open({ ...good, items: Array.from({ length: 9 }, () => items[0]) }, /Look at/)).find("row").length, 5);
+  // A press that was refused says why, and is not made again.
+  place = () => ({ status: 503, error: { kind: "busy", message: "too much is asked" } });
+  await open(good, /Look at/);
+  button(card(), "Suggest again").onclick();
+  await until("why", () => /did not succeed: too much is asked\./.test(card().textContent));
+  assert.equal(sent.length, 1);
+
+  // A press of one puts its words where Pi is open once, and else on the page of the project.
+  sent = [];
+  await until("the sessions", () => card().find("row")[0].href === "#/session/own");
+  const [one, two] = card().find("row");
+  one.onclick();
+  assert.equal(draft("own"), "Look at the patch of shop.");
+  assert.equal(two.href, "#/project/p2");
+  two.onclick();
+  assert.deepEqual([draft("project p2"), sent], ["Look at the patch of lab.", []]);
+  // A look at another one leaves no pile, and takes nothing that the user wrote.
+  const own = (words) => { boxes.write("own", words, "p1"); return draft("own"); };
+  assert.deepEqual([own("Then this."), own("Look at the patch of shop.")], ["Then this.", "Look at the patch of shop."]);
+  boxes.write("own", "My words.");
+  assert.deepEqual([own("Then this."), own("My words."), own("And that.")].map((d) => d.split("\n\n").length), [3, 2, 3], draft("own"));
+  assert.match(draft("own"), /^Look at the patch of shop\.\n\nMy words\.\n\nAnd that\.$/);
+  // Of two conversations the one that asks is written to, or else one that waits for words, and the row names it.
+  const two_open = async (...states) => { talks = states.map((state, i) => session({ id: `s${i}`, project_id: "p1", state, name: i ? "the other" : null })); await open(good, /Look at/); await until("both", () => card().find("name")[0].textContent !== "shop"); const [row] = card().find("row"); return [row.href, row.find("name")[0].textContent]; };
+  assert.deepEqual(await two_open("working", "asking"), ["#/session/s1", "shop, in the other"]);
+  assert.deepEqual(await two_open("idle", "working"), ["#/session/s0", "shop, in a conversation without a name"]);
+  // Who hears the page is told that the list came, once.
+  await open({ ...good, state: "working" }, /Reading/);
+  today = good;
+  refresh("/today");
+  await until("the list", () => !/Reading/.test(card().textContent));
+  assert.equal(said.textContent, "2 suggestions.");
+  // Without all of its parts the picture does not say that nothing runs.
+  talks = null;
+  await open(good, /Look at/);
+  await until("why", () => /Could not load this: no Pi answers/.test(show().find("where")[0].textContent));
+  assert.doesNotMatch(show().textContent, /Nothing runs now/);
+  talks = [];
+  await open(good, /Look at/);
+  await until("all of it", () => /Nothing runs now\./.test(show().textContent));
+  // Who only reads sees the list and no button, and nothing where there is none.
+  read_only = true;
+  assert.deepEqual(asks(await open(good, /Look at/)), []);
+  assert.deepEqual(card().find("row").map((r) => r.href), ["#/project/p1", "#/project/p2"]);
+  today = none;
+  forget();
+  await until("the page", () => /What runs where/.test(show().textContent) && !card());
+  view.close();
+
+  const page = beside(() => project("p1", () => {}), []);
+  boxes.write("project p1", "Look at the patch of lab.");
+  await page.settled();
+  const [words] = page.draw().find("offer");
+  assert.match(words.textContent, /^Look at the patch of lab\.Open Pi with this\u2026CopyPut aside$/);
+  assert.ok(!button(page.draw(), "Open Pi here\u2026"), "one way to open it");
+  button(words, "Open Pi with this\u2026").onclick();
+  assert.match(dialog.textContent, /Open Pi in shop\?.*for you to send: Look at the patch of lab\./);
+  // One that was opened meanwhile can have them.
+  page.state.open = [session({ id: "new" })];
+  forget();
+  await page.settled();
+  button(page.draw(), "Put into the box of Pi").onclick();
+  assert.deepEqual([location.hash, draft("new"), draft("project p1"), sent], ["#/session/new", "Look at the patch of lab.", undefined, []]);
+  assert.equal(page.draw().find("offer").length, 0);
+  page.view.close();
 });
 
 test("overview omits empty work and zero counts, but keeps failed projects outside the idle list", async () => {
@@ -1634,32 +1819,72 @@ test("the row of a project tells what its Pi does, what waits and what failed", 
   }
 });
 
-test("the GPUs of this computer are shown as they are used, and nothing where there is none", async () => {
+test("each computer shows how much of its processors, memory and GPUs is in use, and what nobody knows", async () => {
   const { overview } = await import(new URL("views.js", ui));
-  let gpu;
-  answer = (path) => (path === "/gpu" ? gpu : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines: [] } : path === "/inbox" ? box([]) : path.startsWith("/usage") ? { summary: { quota: [] } }
-    : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
-  const cards = [{ name: "RTX 6000", usage: "in use, 40 GB used" }, { name: "RTX 6000", usage: "free" }];
-  for (const [said, words] of [
-    [{ state: "works", why: null, looked_at: 5, cards }, /GPUs hereas of .*RTX 6000in use40 GB usedRTX 6000free/],
-    [{ state: "works", why: "it broke", looked_at: 5, cards }, /RTX 6000free.*Not read again: it broke\./],
-    [{ state: "fails", why: "no answer in 15 s", looked_at: 5, cards: [] }, /Unknown, nvidia-smi fails: no answer in 15 s\./],
-    [{ state: "unknown", why: null, looked_at: 5, cards: [] }, /GPUs hereas of .*Unknown\./],
-    [{ status: 503, error: { kind: "busy", message: "the GPUs did not answer in 18 s" } }, /GPUs hereUnknown: the GPUs did not answer in 18 s\./],
-    [{ state: "none", why: null, looked_at: 5, cards: [] }, null],
-  ]) {
-    gpu = said;
-    asked = [];
-    forget();
-    const view = overview();
-    const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page.textContent; };
-    if (words) await until(`${words}`, () => words.test(show()));
-    else {
-      await until("it is asked", () => (show(), asked.includes("/gpu")));
-      await new Promise((r) => setTimeout(r, 20));
-      assert.doesNotMatch(show(), /GPUs/);
-    }
-  }
+  let [gpu, host, machines, read_only, looks, busy] = [{ state: "none" }, null, [], true, [], null];
+  answer = (path, init) => {
+    if (init.method === "POST") { looks.push(path); if (busy) return busy; return path.includes("far") ? { result: "no_answer", message: "timed out" } : { result: "looked" }; }
+    return path === "/gpu" ? gpu : path === "/resources" ? host : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines } : path === "/inbox" ? box([]) : path.startsWith("/usage") ? { summary: { quota: [] } }
+      : { read_only, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] };
+  };
+  let view;
+  const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+  const rows = () => show().find("machine").map((r) => r.textContent);
+  const open = async (words) => { view?.close(); forget(); view = overview(() => {}); await until(`${words}`, () => words.test(rows().join(" | "))); return rows(); };
+  const card = (more) => ({ name: "RTX 6000", usage: "in use, 40 GB used", busy_percent: 87, used_mb: 40_960, memory_mb: 49_152, ...more });
+  host = { cpus: 2, threads: 20, load: [11.65, 1, 1], memory_mib: 131_072, available_mib: 87_040 };
+  gpu = { state: "works", why: null, looked_at: 5, cards: [card()] };
+  assert.deepEqual(await open(/CPU58%.*GPU87%/), ["This computerCPU58%11.7 of 20Memory34%43 of 128 GBGPU87%busyVRAM83%40 of 48 GBRTX 6000"]);
+  gpu = { ...gpu, why: "it broke", cards: [card(), card({ busy_percent: null, used_mb: 0 })] };
+  assert.match((await open(/GPU 2/))[0], /GPU 187%busyVRAM 183%40 of 48 GBGPU 2unknownVRAM 20%0 of 48 GBGPU: Not read again: it broke\./);
+  // More waits than there are processors: it is full, not more than that.
+  host = { cpus: 4, load: [9, 1, 1], memory_mib: 131_072, available_mib: null };
+  gpu = { state: "fails", why: "no answer in 15 s", cards: [] };
+  assert.match((await open(/fails/))[0], /CPU100%9.0 of 4Memoryunknown.*GPU: nvidia-smi fails: no answer in 15 s\./);
+  gpu = { state: "none", why: null, cards: [] };
+  assert.doesNotMatch((await open(/CPU100%/))[0], /GPU/);
+  gpu = { status: 503, error: { kind: "busy", message: "the GPUs did not answer in 18 s" } };
+  assert.match((await open(/18 s/))[0], /GPU: the GPUs did not answer in 18 s\./);
+
+  const lab = (name, room, more) => ({ name, state: "available", last: { at: 5, state: "available" }, hardware: "24 cores", looked_at: 5, off: [], room, ...more });
+  machines = [lab("hub", { cpus: [62, 128], memory_mb: [307_200, 512_000], gpus: [2, 24] }, { off: ["n4 is down"] }), lab("plain", { cpus: [8, 8], memory_mb: null, gpus: [0, 0] }), lab("big", { cpus: null, memory_mb: [0, 4_194_304], gpus: null }),
+    lab("old", null), lab("mute", null, { scheduler: "slurm", nodes_error: "no controller" }), lab("far", null, { state: "unreachable", last: { at: 5, state: "unreachable" }, hardware: null, looked_at: null }), lab("shut", null, { state: "disabled" })];
+  const [, hub, plain, big, old, mute, far, ...none] = await open(/hub/);
+  assert.match(hub, /^hubCPU52%66 of 128Memory40%200 of 500 GBGPU92%22 of 24n4 is downas of /);
+  assert.match(plain, /^plainCPU0%0 of 8MemoryunknownGPUnoneas of /);
+  assert.match(big, /^bigCPUunknownMemory100%4\.0 of 4\.0 TBGPUunknownas of /);
+  assert.match(old, /^old24 coresas of /);
+  assert.match(mute, /^muteIts nodes are unknown: no controlleras of /);
+  assert.match(far, /^farOMS has not looked at it yet\.unreachable/);
+  assert.deepEqual(none, []);
+  assert.match(show().textContent, /1 machine not in use by OMS\./);
+  // Nothing connects by itself, and who only reads cannot make it.
+  assert.ok(!button(show(), "Look at the machines now\u2026"));
+  assert.deepEqual(looks, []);
+  read_only = false;
+  await open(/hub/);
+  button(show(), "Look at the machines now\u2026").onclick();
+  assert.match(dialog.textContent, /hub, plain, big, old, mute, far, one after the other/);
+  assert.deepEqual(looks, []);
+  button(dialog, "Look now").onclick();
+  await until("all were asked", () => looks.length === 6 && /No answer: timed out/.test(rows()[6]));
+  assert.deepEqual(looks, ["/machines/hub/look", "/machines/plain/look", "/machines/big/look", "/machines/old/look", "/machines/mute/look", "/machines/far/look"]);
+  assert.match(document.getElementById("said").textContent, /were asked; 1 did not answer\./);
+  // What is refused for one would be for all: it says so once. The reader may come and go meanwhile.
+  looks = [];
+  let go;
+  busy = new Promise((ok) => { go = () => ok({ status: 503, error: { kind: "busy", message: "OMS looks at a machine already" } }); });
+  button(show(), "Look at the machines now\u2026").onclick();
+  button(dialog, "Look now").onclick();
+  view.close();
+  view = overview(() => {});
+  await until("the page again", () => /Asking it now/.test(rows()[1]));
+  assert.ok(/Look at the machines now/.test(show().textContent) && !button(show(), "Look at the machines now\u2026"));
+  go();
+  await until("it stopped", () => /Stopped at hub: OMS looks at a machine already\./.test(show().textContent));
+  assert.deepEqual(looks, ["/machines/hub/look"]);
+  assert.doesNotMatch(show().textContent, /No answer/);
+  view.close();
 });
 
 test("the sidebar puts away only temporary projects where nothing goes on or waits", async () => {
@@ -1702,7 +1927,7 @@ test("the overview shows each machine that OMS may use, and what of a cluster is
   forget();
   const view = overview();
   const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
-  await until("the machines", () => show().find("machine").length === 2);
+  await until("the machines", () => show().find("machine").length === 3);
   const page = show();
   // At the top the first two, and in its row further down all of it.
   const [top, row, ...more] = page.find("off");
@@ -1711,8 +1936,8 @@ test("the overview shows each machine that OMS may use, and what of a cluster is
   assert.match(row.textContent, /^partition old is closed; n4 is down \(gpu, 2 GPUs\); n5 is down$/);
   assert.deepEqual(more, []);
   assert.ok(page.textContent.indexOf("lab: partition") < page.textContent.indexOf("Left in your plans"));
-  assert.match(page.find("machine")[0].textContent, /^labGPUs free: 3 × rtx 4070partition/);
-  assert.match(page.textContent, /lab.*small.*1 machine not in use\./);
+  assert.match(page.find("machine")[1].textContent, /^labNothing is known of it\.partition/);
+  assert.match(page.textContent, /lab.*small.*1 machine not in use by OMS\./);
 });
 
 test("the overview leads with every saved plan and a week of worker usage, even without trends", async () => {
@@ -1735,13 +1960,14 @@ test("the overview leads with every saved plan and a week of worker usage, even 
     const draw = () => { begin(); const node = new Node(); node.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return node; };
     await until("quota", () => draw().textContent.includes("Remaining quota unknown: other"));
     const page = draw();
-    assert.equal(page.find("window").length, readings.length);
+    const plan = (n) => n.find("login").flatMap((l) => l.find("window"));
+    assert.equal(plan(page).length, readings.length);
     assert.ok(page.textContent.indexOf("Left in your plans") < page.textContent.indexOf("Projects"));
     assert.match(page.textContent, /2 worker runs: tokens in at least 1,250, of them from the cache at least 250, out at least 50/);
     assert.deepEqual(asked.filter((p) => p.startsWith("/usage")), ["/usage?days=7&by=provider&plans=1"]);
     if (readings.length) {
       assert.deepEqual(page.find("login").map((n) => n.find("window").length), [2, 1, 1]);
-      const [small, reset, stale, none] = page.find("window");
+      const [small, reset, stale, none] = plan(page);
       assert.match(small.textContent, /^weekly<1%in /);
       for (const unknown of [reset, stale]) {
         assert.match(unknown.textContent, /unknown/);
@@ -1846,6 +2072,9 @@ test("Pi is asked about a run in its own conversation, or one of its project, an
     // What stood there before is not lost.
     boxes.write(to, "more");
     assert.ok(draft(to).startsWith(words.trim()) && draft(to).endsWith("more"), draft(to));
+    // Words that the user goes on from can come twice.
+    boxes.write(to, words);
+    assert.equal(draft(to).split(words.trim()).length, 3);
     view.close();
   }
   // Not where nothing can be done.

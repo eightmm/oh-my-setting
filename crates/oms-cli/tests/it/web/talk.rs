@@ -18,7 +18,7 @@ fn sample() -> Value {
 }
 
 /// What a Pi says of itself, with these fields instead of the sample's.
-fn greeting(rig: &Rig, pid: u32, more: Value) -> Value {
+pub(super) fn greeting(rig: &Rig, pid: u32, more: Value) -> Value {
     let mut said = sample()["greeting"]["working"].take();
     said["pid"] = pid.into();
     said["cwd"] = rig.repo.display().to_string().into();
@@ -39,7 +39,7 @@ fn talked(said: &Value, more: Value) -> String {
 }
 
 /// The socket of a Pi, served by a thread for each connection.
-struct Pi {
+pub(super) struct Pi {
     path: PathBuf,
     over: Arc<AtomicBool>,
     /// How often somebody came.
@@ -118,7 +118,7 @@ impl Pi {
     }
 
     /// One that has the sample's conversation to tell.
-    fn talks(rig: &Rig, said: Value) -> Self {
+    pub(super) fn talks(rig: &Rig, said: Value) -> Self {
         Self::open(rig, said, |said, _| Some(talked(said, json!({}))))
     }
 

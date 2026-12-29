@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// The page of `oms web` in a real browser: every view at six sizes, light and dark, and the
+// The page of `oms web` in a real browser: every view at seven sizes, light and dark, and the
 // conversation with a Pi of this script. Outside scripts/check.sh, as it needs a browser.
 //
 //   cargo build -p oms-cli --features web
@@ -327,8 +327,8 @@ class Tab {
     if (turns > 1) console.log(`     ${what}: ${turns} turns of the wheel`);
   }
   /// At every size, light and dark: nothing is too wide, cut off or too small to touch.
-  async look(name, before) {
-    for (const [width, height] of SIZES) {
+  async look(name, before, sizes = SIZES) {
+    for (const [width, height] of sizes) {
       await this.page.setViewportSize({ width, height });
       if (before) await before();
       for (const colorScheme of ["light", "dark"]) {
@@ -424,7 +424,7 @@ esac
     ok("those that cannot be shown", /PID 4343\) does not answer/.test(await t.main()), await t.main());
     // The server learns of these from tmux, which it does not have here.
     if (!opt.socket) ok("and those without the extension", /old is not reachable from here/.test(await t.main()), await t.main());
-    await t.says(/in use\s+40 GB used[^]*87% busy/, "how the GPU is used");
+    await t.says(/This computer\s+CPU\s+\d+%[^]*Memory\s+\d+%[^]*GPU\s+87%\s+busy\s+VRAM\s+83%\s+40 of 48 GB/, "how the GPU is used");
     const asks = new Pi({ id: "s-asks", pid: 4244, name: "a question", project_id: all.find((p) => p.root === two).id, directory: two, state: "asking", asks: { kind: "confirm", title: "Run it?" } });
     pis.push(asks);
     f.join(asks);
@@ -516,6 +516,195 @@ esac
     await t.page.evaluate(() => { location.hash = "#/usage"; });
     await t.page.click('button:text-is("30 days")');
     await t.says("Loading\u2026", "a page that is loaded says so");
+    return [home, f];
+  },
+
+  /// The main page: what to do today, and the picture of what runs where. The records are of this
+  /// script, as this OMS has no machine and asks no model.
+  async main(browser) {
+    const { home, one, two } = seeded();
+    const third = home.repo("notes");
+    home.oms(third, "run", "Tidy the notes", "--provider", "codex");
+    const code = await home.up();
+    const pis = [];
+    const f = await front(home, pis);
+    const t = await Tab.open(browser, f.base, code);
+    const { page } = t;
+    const known = (await t.api("/projects")).projects;
+    const id = (root) => known.find((p) => p.root === root).id;
+    const { pi } = talks(home, one, id(one));
+    pis.push(pi, new Pi({ id: "s-asks", pid: 4244, name: "a question", project_id: id(two), directory: two, state: "asking" }), new Pi({ id: "s-works", pid: 4245, name: "the notes", project_id: id(third), directory: third, state: "working", turn: 2 }));
+    pis.slice(1).forEach(f.join);
+    pi.row.state = "working";
+    const now = Math.floor(Date.now() / 1000);
+    const run = (name, project_id, more) => ({ id: name, project_id, action: "delegate", status: "running", provider: "claude", model: "a-model", task: `Do what ${name} is there for, and then ${"more of it ".repeat(6)}`, activity: "Reads src/parser.rs and all of its tests", at: now - 400, ...more });
+    const job = (name, phase, more) => ({ id: name, phase, machine: "a-cluster", project_id: id(two), job: "153832", live: true, task: `--job-name=${name} run.sh`, why: null, started_at: now - 9000, seen_at: now - 60, ...more });
+    const lab = (name, more) => ({ name, state: "available", last: { at: now - 900, state: "available" }, hardware: "24 cores", role: "slurm-login", off: [], looked_at: now - 900, gpus: [{ kind: "a100", free: 2 }], room: { cpus: [62, 128], memory_mb: [307_200, 512_000], gpus: [2, 24] }, ...more });
+    const command = { action: "job", provider: null, task: "make" };
+    let live = [run("tests", id(one)), run("review", id(one), { provider: "codex" }), run("docs", id(one), { provider: "agy" }), run("make1", id(third), command), run("make2", id(third), command), run("left", id(third), { provider: "a-second-account-of-agy", status: "orphaned" })];
+    let jobs = [job("fold", "running"), job("wait1", "queued", { why: "waits: QOSMaxGRESPerUser" }), job("wait2", "queued"), job("sweep", "running", { machine: "far-away", project_id: id(third) }), job("train", "failed", { live: false, project_id: id(one), why: "exit 1: out of memory" })];
+    const item = (project_id, name, what) => ({ project_id, name, what, why: "It waits since this morning, and two other things wait for it.", words: `${what}. Look first at what is there.` });
+    const items = [item(id(two), LONG, "Answer the question"), item(id(one), "shop", "Find out why the training ran out of memory, and send it again"), { ...item(id(third), "notes", "Tidy the rest"), words: `Tidy the rest. ${"Look first at what is there. ".repeat(30)}Then go on.` }];
+    const none = { state: "none", run: null, asked_at: null, at: null, model: null, items: [], message: null, left_out: [] };
+    const good = { ...none, state: "ready", run: "r1", asked_at: now - 400, at: now - 380, model: "claude/sonnet", items };
+    let today = none;
+    const asked = [];
+    // What the server itself says, before this script answers for it.
+    const first = await t.api("/today");
+    ok("the server has asked nobody, in the shape that is used here", first.state === "none" && Object.keys(none).every((k) => k in first), JSON.stringify(first));
+    await page.route("**/api/v1/today", (r) => {
+      if (r.request().method() !== "POST") return r.fulfill({ json: today });
+      asked.push([r.request().headers()["x-oms-act"], r.request().postData()]);
+      today = { ...today, state: "working" };
+      return r.fulfill({ json: { result: "started" } });
+    });
+    await page.route("**/api/v1/overview", async (r) => { const body = await (await r.fetch()).json(); await r.fulfill({ json: { ...body, live } }); });
+    await page.route("**/api/v1/jobs", (r) => r.fulfill({ json: { jobs } }));
+    await page.route("**/api/v1/machines", (r) => r.fulfill({ json: { local: null, machines: [lab("a-cluster", { off: ["n4 is down (gpu, 2 GPUs)"] }), lab("far-away", { state: "unreachable" }), lab("spare", { off: ["partition old is closed"] })] } }));
+    const sizes = [...SIZES, [320, 700]];
+    /// Every line begins at its row and ends at its place, at each size that has room for lines. On a phone
+    /// each row names its place instead, and of the places those are there where something is wrong.
+    const joined = async (what) => {
+      for (const [width, height] of sizes) {
+        await page.setViewportSize({ width, height });
+        if (width <= 700) {
+          const bad = await page.evaluate(() => {
+            const whole = (e) => e.checkVisibility() && e.clientHeight > 9 && e.getBoundingClientRect().right <= e.closest(".row").getBoundingClientRect().right;
+            return [...[...document.querySelectorAll(".flow .work")].filter((r) => !whole(r.querySelector(".spot")) || (r.matches(".bad") && r.querySelector(".last") && !whole(r.querySelector(".last")))).map((r) => r.textContent),
+              ...[...document.querySelectorAll(".place")].filter((p) => p.checkVisibility() !== p.matches(".ill")).map((p) => p.textContent),
+              document.querySelector(".wires").checkVisibility() && "lines"].filter(Boolean);
+          });
+          ok(`${what} at ${width}: each row says where, and only what is down stands above`, !bad.length, bad);
+          continue;
+        }
+        const off = await page.evaluate(() => {
+          const at = (e) => e.getBoundingClientRect();
+          const [rows, wires] = [[...document.querySelectorAll(".flow .work")], [...document.querySelectorAll(".wires a")]];
+          const places = [...document.querySelectorAll(".place")].map(at);
+          return !rows.length || rows.length !== wires.length ? ["a line is missing"] : wires.flatMap((a, i) => {
+            const wire = a.querySelector(".wire");
+            const m = wire.getScreenCTM();
+            const [from, to] = [0, wire.getTotalLength()].map((n) => { const p = wire.getPointAtLength(n); return [p.x * m.a + m.e, p.y * m.d + m.f]; });
+            const row = at(rows[i]);
+            return a.dataset.key === rows[i].dataset.key && Math.abs(from[0] - row.right) < 2 && Math.abs(from[1] - (row.top + row.bottom) / 2) < 2
+              && places.some((p) => Math.abs(to[0] - p.left) < 2 && to[1] > p.top && to[1] < p.bottom) ? [] : [`${a.dataset.key}: ${from} to ${to}`];
+          });
+        });
+        ok(`${what} at ${width}: each line joins its row and its place`, !off.length, off);
+      }
+      await page.setViewportSize({ width: 1440, height: 1600 });
+    };
+    const card = () => t.text(".today");
+    // The page is read anew, as after an event.
+    const shows = async (state, words) => { today = state; await page.reload(); await t.until(`today says ${words}`, async () => words.test(await card())); };
+
+    await shows(none, /Suggest what to do/);
+    await t.until("the picture", async () => (await page.locator(".flow .work").count()) === 10);
+    await t.look("main-none", null, sizes);
+    ok("nothing is asked without a press", !asked.length);
+    await page.focus('button:text-is("Suggest what to do")');
+    await page.keyboard.press("Enter");
+    await t.until("a press asks", async () => /Reading your projects/.test(await card()));
+    ok("once, as an action", JSON.stringify(asked) === '[["1","{}"]]', JSON.stringify(asked));
+    await t.look("main-working", null, sizes);
+    today = good;
+    await t.until("the answer comes by itself", async () => (await page.locator(".today .row").count()) === 3);
+    ok("the button that was pressed has the focus still", await page.evaluate(() => document.activeElement.matches(".today button")), await page.evaluate(() => document.activeElement.outerHTML.slice(0, 200)));
+    await t.look("main-ready", null, sizes);
+    await shows({ ...good, state: "failed", message: "claude: the usage limit is reached", left_out: ["shop", LONG] }, /No new suggestions: claude: the usage limit is reached\.[^]*Suggest again/);
+    ok("with the list from before", (await page.locator(".today .row").count()) === 3 && /From \dm ago/.test(await card()), await card());
+    await t.look("main-failed", null, sizes);
+
+    await joined("the picture");
+    const words = await t.text(".flow");
+    ok("what stopped is said in words", /train\s+failed/.test(words) && /owner gone/.test(words) && /far-away\s+unreachable/.test(words) && /spare\s+partly down/.test(words), words);
+    ok("two commands and two waiting jobs are one row each, and the rest of a project is a number", /2 commands/.test(words) && /2 jobs\s+queued/.test(words) && /and 2 more/.test(words), words);
+    const lit = () => page.evaluate(() => [...document.querySelectorAll(".flow.lit .work.on")].map((e) => e.dataset.key));
+    await page.hover('.place:has-text("a-cluster")');
+    await t.until("what leads to a place stands out", async () => (await lit()).length === 3);
+    ok("and nothing else fades but lines", await page.evaluate(() => [...document.querySelectorAll(".flow :is(.row, .place)")].every((e) => getComputedStyle(e).opacity === "1")));
+    await page.focus('.work[data-key="tests"]');
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Tab");
+    await t.until("and what the keyboard is at", async () => (await lit()).join() === "tests");
+    // A line that is there stays the same one while the page is drawn again.
+    await page.evaluate(() => { window.kept = document.querySelector('.wires [data-key="tests"] .wire'); });
+    live = live.filter((w) => w.id !== "left");
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await t.until("one that ended is gone", async () => (await page.locator(".flow .work").count()) === 9);
+    ok("the others were not made anew, and the focus stays", await page.evaluate(() => window.kept.isConnected && document.activeElement.dataset.key === "tests"));
+    await page.evaluate(() => document.activeElement.blur());
+    await page.mouse.move(2, 2);
+    const wire = await page.evaluate(() => { const e = document.querySelector('.wires [data-key="sweep"] .wire'); const p = e.getPointAtLength(e.getTotalLength() / 9); const m = e.getScreenCTM(); return [p.x * m.a + m.e, p.y * m.d + m.f]; });
+    t.quiet = true; // 404: this OMS has no such run
+    await page.mouse.click(...wire);
+    await t.until("a line leads to its page", async () => /#\/run\/sweep$/.test(page.url()) && /keeps no record/.test(await t.main()));
+    t.quiet = false;
+
+    // Back from there its row has the focus, and without a keyboard nothing stands out for that.
+    await page.mouse.move(2, 2);
+    await page.goBack();
+    await t.until("the row has the focus again", async () => page.evaluate(() => document.activeElement.dataset.key === "sweep"));
+    ok("and nothing is lit", !(await page.locator(".flow.lit").count()));
+
+    // The words of a proposal wait in the box of its Pi, for the user to send.
+    ok("the first line counts what Pi asks and does", /1 question for you,\s*\d+ at work/.test(await t.text(".home h1")), await t.text(".home h1"));
+    await page.click('.today .row:has-text("Tidy the rest")');
+    const box = page.locator(".write textarea");
+    await t.until("its conversation opens with the words", async () => /#\/session\/s-works$/.test(page.url()) && (await box.inputValue()) === items[2].words);
+    for (const [width, height] of sizes) {
+      await page.setViewportSize({ width, height });
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await t.until(`they are read from their beginning at ${width}, in up to half of the page`, () => box.evaluate((e) => e.scrollTop === 0 && e.clientHeight <= innerHeight / 2 && (e.clientHeight > innerHeight / 2 - 40 || e.scrollHeight <= e.clientHeight + 1)));
+    }
+    await t.look("main-words", null, sizes);
+    // That Pi is closed before they are sent.
+    pis.splice(2, 1);
+    t.quiet = true; // 404
+    await page.reload();
+    await t.until("the words outlive its conversation", async () => (await t.main()).includes("not open in any Pi") && (await t.main()).includes("Then go on."));
+    await t.look("main-left", null, sizes);
+    t.quiet = false;
+    await page.click('button:text-is("Take your words to the project")');
+    await t.until("and wait in its project", async () => (await t.text(".offer")).includes("Then go on."));
+    pis.splice(0, 1);
+    await t.go("#/");
+    await t.until("another Pi is gone", async () => (await page.locator('.today .row[href*="/project/"]').count()) === 2);
+    await page.click('.today .row:has-text("training")');
+    await t.until("without a Pi they are on the page of the project", async () => (await t.text(".offer")).includes("send it again. Look first"));
+    await t.look("main-offer", null, sizes);
+    await page.reload();
+    await t.until("also after a reload", async () => (await page.locator(".offer").count()) === 1);
+    ok("nothing was sent by itself", pis.every((p) => !p.got.length) && !pi.got.length && asked.length === 1);
+
+    // Few rows, and higher places than those: a long name with a state below it.
+    live = [run("asks", id(one), { provider: null })];
+    jobs = ["a-cluster", "far-away", LONG].map((machine, i) => job(`one${i}`, "running", { machine, project_id: id(one) }));
+    await page.unroute("**/api/v1/machines");
+    await page.route("**/api/v1/machines", (r) => r.fulfill({ json: { local: null, machines: [lab(LONG, { state: "login_required" }), lab(`b-${LONG}`, { off: ["n1 is down"] }), lab(`c-${LONG}`, { off: ["n1 is down"] }), lab(`d-${LONG}`, { off: ["n1 is down"] })] } }));
+    await t.go("#/");
+    await t.until("long names", async () => (await page.locator(".place").count()) === 8);
+    await joined("long names");
+    await t.look("main-long", null, sizes);
+
+    // Nothing at work is one line. Who only reads is offered no question.
+    [live, jobs] = [[], []];
+    pis.length = 0;
+    await page.reload();
+    await t.says("Nothing runs now.");
+    ok("and no picture, but the machines that are down", !(await page.locator(".flow").count()) && (await page.locator(".to.only .place.ill").count()) === 4);
+    await t.look("main-quiet", null, sizes);
+    t.quiet = true;
+    await t.login(home.code());
+    t.quiet = false;
+    today = good;
+    await page.reload();
+    await t.until("a login that only reads sees the list", async () => (await page.locator(".today .row").count()) === 3);
+    ok("and no button", !(await page.locator(".today button").count()));
+    today = none;
+    await page.reload();
+    await t.says("What runs where");
+    ok("nor an empty card", !(await page.locator(".today").count()));
     return [home, f];
   },
 
