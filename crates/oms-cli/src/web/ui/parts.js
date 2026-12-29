@@ -42,6 +42,11 @@ export function state(name) {
   return mark(shape, word);
 }
 
+/// The colour of a state, as the class that gives it.
+export const tone = (name) => TONES[STATES[name]?.[1] ?? "query"];
+
+/// OMS connects to none of these.
+export const CLOSED = ["disabled", "expired"];
 /// A disabled machine is only listed: OMS does not try it, so it is not called offline.
 export const omsState = (name) => (name === "disabled" ? h("span.quiet", null, "Inventory only") : state(name));
 
@@ -180,11 +185,11 @@ export function line(what, attrs, { lead, text, meta, side }) {
 }
 
 /// The name that a job was given, or else what it runs without the options before it.
-const jobName = (j) => /(?:^|\s)(?:--job-name[= ]|-J ?)([^\s-]\S*)/.exec(j.task ?? "")?.[1]
+export const jobName = (j) => /(?:^|\s)(?:--job-name[= ]|-J ?)([^\s-]\S*)/.exec(j.task ?? "")?.[1]
   || (first(j.task) || "").replace(/^(?:-\S+\s+)+/, "").replace(/^[-\u2026]\S*$/, "") || (j.job ? `Job ${j.job}` : j.id);
 const sentence = (text) => clean(text).replace(/^./u, (c) => c.toUpperCase());
 /// What OMS started on other machines, as it last heard, with the reason where one waits or failed.
-export const jobRow = (j) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
+const jobRow = (j) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
   lead: tile(j.project_id), text: h("b", null, jobName(j)),
   meta: [h("span.name", null, j.machine), j.job && !j.why?.includes(`job ${j.job}`) && `job ${j.job}`, h("span", null, "sent ", when(j.started_at)),
     j.live && h("span.seen", null, "seen ", when(j.seen_at)), j.why && h("span.why", null, sentence(j.why))],
@@ -238,7 +243,7 @@ export function phone() {
   });
 }
 
-const first = (text) => clean(text || "").trim().split("\n", 1)[0].slice(0, 300);
+export const first = (text) => clean(text || "").trim().split("\n", 1)[0].slice(0, 300);
 
 export function took(run) {
   if (typeof run.started_at !== "number") return null;
@@ -273,10 +278,10 @@ export function runRow(run) {
 }
 
 /// A run that is at work now, by what it does at this moment.
-export const liveRow = (r, name, named = true) => line("a.row.at", { class: named ? "" : "alone", href: to.run(r.id), "data-key": r.id }, {
-  lead: named && tile(r.project_id, name), text: command(r) ? h("code", null, first(r.task) || r.id) : first(r.task) || "no task text",
+export const liveRow = (r) => line("a.row.at.alone", { href: to.run(r.id), "data-key": r.id }, {
+  text: command(r) ? h("code", null, first(r.task) || r.id) : first(r.task) || "no task text",
   // The last line that a command printed says little without the others.
-  meta: command(r) ? named && known(name) : [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || known(r.status))],
+  meta: !command(r) && [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || known(r.status))],
   side: h("span.age", null, span(now() - r.at)),
 });
 

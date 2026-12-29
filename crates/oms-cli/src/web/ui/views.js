@@ -3,9 +3,11 @@ import { age, apart, count, h, icon, known, now, short, some, span, stamp, when 
 import { get, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button } from "./act.js";
 import { experiments } from "./bench.js";
+import { Flow } from "./flow.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
-import { broke, choice, decides, empty, facts, flags, fold, ill, jobRow, jobTable, lastly, line, liveRow, logins, mark, mobile, model, note, omsState, openIn, opens, part, projectRow, reads, runRow, section, sessionRow, stands, state, summary, table, taken, tile, title, to, troubles, unheard, unreached, waitingRow } from "./parts.js";
+import { CLOSED, broke, choice, decides, empty, facts, flags, fold, ill, jobTable, lastly, line, liveRow, logins, mark, mobile, model, note, omsState, openIn, opens, part, projectRow, reads, runRow, section, sessionRow, stands, state, summary, table, taken, tile, title, to, troubles, unheard, unreached, waitingRow } from "./parts.js";
+import { Today, offer } from "./today.js";
 
 const waitingList = (items) => h("div.rows", null, items.map((i) => waitingRow(i)));
 
@@ -59,8 +61,6 @@ const NONE = () => empty("OMS knows no project yet. One appears here after the f
 
 /// What waits is shown first, and only so much of it: the inbox has all.
 const TOP = 4;
-/// Runs at work that the overview names.
-const AT_WORK = 6;
 
 /// How it all stands, in words.
 function standing(d) {
@@ -155,20 +155,6 @@ function remaining() {
     }));
 }
 
-/// Agents by what they do. Commands say little by their text: how many of a project, and for how long.
-function atWork(work, name) {
-  const [agents, commands] = [work.filter((w) => w.provider), work.filter((w) => !w.provider)];
-  const rows = [...agents.map((w) => liveRow(w, name(w.project_id))), ...[...new Set(commands.map((w) => w.project_id))].map((id) => {
-    const all = commands.filter((w) => w.project_id === id);
-    const longest = span(now() - Math.min(...all.map((w) => w.at)));
-    return line("a.row.at", { href: to.project(id), "data-key": `commands ${id}` }, { lead: tile(id, name(id)), text: known(name(id)), meta: some(all.length, "command"), side: h("span.age", null, longest) });
-  })];
-  return section("At work", null, rows.length ? h("div.rows", null, rows.slice(0, AT_WORK)) : empty("No agent and no command runs."),
-    rows.length > AT_WORK && empty(`and ${count(rows.length - AT_WORK)} more, in their projects.`));
-}
-
-/// OMS connects to none of these.
-const CLOSED = ["disabled", "expired"];
 const usable = (d) => d.machines.filter((m) => !CLOSED.includes(m.state));
 
 /// What of each cluster is out of service, said at the top. The page of the machine names all of it.
@@ -184,15 +170,22 @@ function odd({ items, total }) {
   return n > 0 && h("a", { href: "#/inbox" }, `${total > items.length ? "at least " : ""}${count(n)} more to look at`);
 }
 
-export function overview() {
+/// What the picture is made of, once all of it was read or could not be.
+function picture(flow, d) {
+  const all = ["/sessions", "/jobs", "/machines"].map(use);
+  if (all.some((r) => !r.data && !r.error)) return part({}, null);
+  const [talks, work, clusters] = all.map((r) => r.data);
+  return [part(all[1], () => null), flow.render({ ...d, sessions: talks?.sessions, jobs: work?.jobs, machines: clusters?.machines, at: now(), seen: new Set([...seen()].map((k) => k.split(" ")[1])) })];
+}
+
+export function overview(draw) {
+  const flow = new Flow(draw);
+  const today = new Today(draw);
   return {
     title: () => "Overview",
     render() {
       const r = use("/overview");
       return part(r, (d) => {
-        const name = (id) => d.projects.find((p) => p.id === id)?.name;
-        // What runs on another machine has a place of its own.
-        const work = (d.live ?? []).filter((w) => w.action !== "remote");
         const c = d.counts;
         const failed = (c.failed || 0) + (c.commands_failed || 0);
         const waits = use("/inbox");
@@ -206,13 +199,9 @@ export function overview() {
           remaining(),
           d.inbox_total > 0 && h("section.first", { "data-key": "first" }, h("div.title", null, h("h2", null, "Needs you"), h("a", { href: "#/inbox" }, `All ${count(d.inbox_total)}`)),
             part(waits, (i) => waitingList(i.items.filter(decides).slice(0, TOP)))),
+          d.projects.length > 0 && [today.render(), h("section.where", { "data-key": "where" }, h("div.title", null, h("h2", null, "What runs where")), picture(flow, d))],
           h("div.beside", { "data-key": "beside" },
-            atWork(work, name),
             gpus(),
-            part(use("/jobs"), (j) => {
-              const on = j.jobs.filter((x) => x.live);
-              return on.length ? section("On other machines", h("a", { href: "#/jobs" }, "All jobs"), h("div.rows", null, on.slice(0, AT_WORK).map(jobRow))) : null;
-            }),
             part(clusters, (m) => {
               const on = usable(m);
               const off = m.machines.length - on.length;
@@ -222,6 +211,8 @@ export function overview() {
           h("section.board", { "data-key": "board" }, h("div.title", null, h("h2", null, "Projects"), h("a", { href: "#/projects" }, `All ${count(d.projects.length)}`)), board(d.projects)));
       });
     },
+    drawn: (main) => flow.drawn(main),
+    close: () => today.close(),
   };
 }
 
@@ -394,12 +385,14 @@ export function project(id, draw) {
     const known = new Set([...mine, ...old].map((s) => s.terminal));
     const rest = (p.now?.sessions ?? []).filter((s) => !known.has(s.name));
     const none = !mine.length && !old.length && !rest.length;
+    const words = offer(p, opening, draw);
     return [
+      words,
       mine.length > 0 && h("div.rows", null, mine.map((s) => sessionRow(s))),
       old.map(unreached),
       rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at), ". No Pi answers there."))),
       none && empty("None open."),
-      none && opens(p) && reads() === false && h("div.tools", null, button("Open Pi here\u2026", () => opening.ask(p, (s) => { location.hash = to.session(s.id); }), opening.busy)),
+      none && !words && opens(p) && reads() === false && h("div.tools", null, button("Open Pi here\u2026", () => opening.ask(p, (s) => { location.hash = to.session(s.id); }), opening.busy)),
       opening.told({}, "open"),
       mobile(p),
     ];
@@ -440,7 +433,7 @@ export function project(id, draw) {
             cut && mine.length < p.waiting && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
           ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
           talks(p),
-          runs.length > 0 && section("At work", null, h("div.rows", null, runs.map((w) => liveRow(w, null, false)))),
+          runs.length > 0 && section("At work", null, h("div.rows", null, runs.map((w) => liveRow(w)))),
           news.length > 0 && fold(`news ${id}`, false, [cut && "At least ", troubles(news)], h("div.rows", null, news.map((i) => waitingRow(i, false)))),
           goals(id, p.root),
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
