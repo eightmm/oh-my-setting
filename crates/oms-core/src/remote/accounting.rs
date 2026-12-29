@@ -542,7 +542,21 @@ pub(super) async fn vet(
                 .jobs
                 .iter()
                 .filter(|j| j.live() && ours.contains(&&j.id));
-            slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>())
+            let jobs: Vec<_> = jobs.collect();
+            let why = slurm::beyond(limits, &job, &jobs);
+            // One that waits on hold for the user may be all that stands against it.
+            let stuck = jobs.iter().find(|j| j.id != job && j.held());
+            let number = |r: &&Record| r.slurm.as_ref()?.job.clone();
+            let stuck = stuck.and_then(|j| all.iter().find(|r| number(r).as_ref() == Some(&j.id)));
+            match stuck.filter(|_| slurm::beyond(limits, &job, &rows).is_none()) {
+                Some(r) => why.map(|why| {
+                    let (id, job) = (&r.id, number(&r).unwrap_or_default());
+                    format!(
+                        "{why}; job {job} is on hold: `oms attach {id}` lets it go or says who can"
+                    )
+                }),
+                None => why,
+            }
         }
     };
     // Checking the queue can outlive the grant. Never use changed limits

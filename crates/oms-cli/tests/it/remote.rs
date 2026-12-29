@@ -4758,10 +4758,21 @@ fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
     round();
     fs::remove_file(&project).unwrap();
     set(&rig, &job, 2, "JobHeldUser");
+    ended_ago(&rig, &id, 100);
     round();
     assert_eq!((held(&id), calls(&format!("release {job}"))), (false, 0));
     // `attach` says who can let it go, which the user cannot where an operator holds it.
     let hint = format!("`scontrol release {job}` on lab lets it go");
+    // So does the schedule, and one that finds no room for that.
+    let (next, why) = followed(&rig, &id).unwrap();
+    assert!(next.is_some() && why.contains(&hint), "{why}");
+    let hours = "max_hours = 4";
+    rig.config(&config.replacen(hours, &format!("{hours}\nmax_jobs = 2"), 1));
+    let full = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "full.sh"]);
+    let full = err(&full);
+    let why = format!("max_jobs = 2; job {job} is on hold: `oms attach {id}`");
+    assert!(full.contains(&why), "{full}");
+    rig.config(&config);
     for (reason, last, his) in [
         ("JobHeldAdmin", "(JobHeldAdmin)", false),
         ("JobHeldUser", &*hint, true),
