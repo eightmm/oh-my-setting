@@ -119,7 +119,10 @@ pub fn account(id: &str, open: &Open, args: &[OsString]) -> Failure {
                 shell
                     .args(["--noprofile", "--norc", "-i"])
                     .env("HISTFILE", "/dev/null")
-                    .env("PS1", r"\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ ");
+                    .env(
+                        "PS1",
+                        r"\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ ",
+                    );
                 return launch((shell, cfg.resources));
             }
             oms_core::runs::Manager::open(None)?

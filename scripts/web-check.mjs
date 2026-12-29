@@ -1123,16 +1123,16 @@ esac
     ok("where the focus is can be seen", ring === "solid", ring);
     await page.evaluate(() => { document.querySelector("#said").textContent = ""; });
     await page.keyboard.type("by keys");
-    // Dictation stands before it where the browser has it.
+    // Dictation and its settings stand before Send where the browser supports them.
     const send = () => page.evaluate(() => document.activeElement.matches(".write button.main"));
-    for (let i = 0; i < 2 && !(await send()); i++) await page.keyboard.press("Tab");
+    for (let i = 0; i < 3 && !(await send()); i++) await page.keyboard.press("Tab");
     ok("then the button", await send());
     await page.keyboard.press("Enter");
     await t.until("it is sent once", async () => pi.got.length === had + 1);
     ok("the focus stays on it", await send());
     ok("it is said aloud", await t.until("aloud", async () => /Pi has it/.test(await page.locator("#said").textContent())), await page.locator("#said").textContent());
     await t.until("the next one can be written", async () => (await box.getAttribute("readonly")) === null);
-    for (let i = 0; i < 2 && (await on()) !== "TEXTAREA"; i++) await page.keyboard.press("Shift+Tab");
+    for (let i = 0; i < 3 && (await on()) !== "TEXTAREA"; i++) await page.keyboard.press("Shift+Tab");
     await page.keyboard.type("x"); await page.keyboard.press("Escape");
     ok("Escape leaves the field and keeps the text", (await on()) !== "TEXTAREA" && (await box.inputValue()) === "x");
     const names = await page.evaluate(() => [...document.querySelectorAll("#main :is(button, a, textarea, select, input)")].filter((e) => !(e.getAttribute("aria-label") || e.textContent.trim())).length);
@@ -1336,6 +1336,48 @@ esac
     await page.click(`button:text-is("Send again")`);
     await t.says("Pi has it.");
     ok("once", pi.got.length === 1 && pi.got[0].text === "half a thought", JSON.stringify(pi.got));
+    return [home, f];
+  },
+
+  async navigation(browser) {
+    const { home, f, t, pi } = await talking(browser);
+    const { page } = t;
+    const toggle = page.locator(".side-toggle");
+    const split = page.locator(".side-resize");
+    const width = () => page.locator("#side-nav").evaluate((e) => e.offsetWidth);
+    const draft = page.locator(".write textarea");
+    await draft.fill("내용을 유지합니다");
+    const start = await width();
+    await split.press("Home");
+    ok("narrow navigation", await width() === 200);
+    await split.press("ArrowRight");
+    ok("keyboard step", await width() === 216);
+    const drag = async (by) => {
+      const { x, y } = await split.boundingBox();
+      await page.mouse.move(x + 5, y + 100);
+      await page.mouse.down();
+      await page.mouse.move(x + 5 + by, y + 100, { steps: 4 });
+    };
+    await drag(90); await page.keyboard.press("Escape"); await page.mouse.up();
+    ok("Escape cancels drag", await width() === 216);
+    await drag(110); await page.mouse.up();
+    ok("drag widens navigation", await width() === 326);
+    await toggle.click();
+    ok("rail leaves navigation accessible", await width() <= 64 && await page.locator(".links a").first().isVisible() && !await split.isVisible());
+    await toggle.press("Enter");
+    ok("restores size and preserves draft", await width() === 326 && await draft.inputValue() === "내용을 유지합니다" && pi.got.length === 0);
+    await split.press("End");
+    await page.setViewportSize({ width: 1010, height: 768 });
+    await t.until("clamped to available space", async () => await width() === 323);
+    await page.setViewportSize({ width: 390, height: 844 });
+    await t.until("mobile switcher replaces desktop toggle", async () => !await toggle.isVisible() && await page.locator(".switcher").isVisible());
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await t.until("restores preferred width", async () => await width() === 400);
+    await page.reload();
+    await t.until("reloaded width", async () => await split.isVisible() && await width() === 400);
+    await split.dblclick();
+    ok("double click resets navigation", await width() === start);
+    ok("no terminal code loaded", !f.told.some(([, path]) => path.includes("/xterm/") || path === "/terminal.js"));
     return [home, f];
   },
 

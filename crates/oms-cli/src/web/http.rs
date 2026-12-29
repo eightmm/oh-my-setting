@@ -84,7 +84,11 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("/console.js", JS, include_bytes!("ui/console.js")),
     ("/terminal.js", JS, include_bytes!("ui/terminal.js")),
     ("/xterm/xterm.mjs", JS, include_bytes!("ui/xterm/xterm.mjs")),
-    ("/xterm/xterm.css", CSS, include_bytes!("ui/xterm/xterm.css")),
+    (
+        "/xterm/xterm.css",
+        CSS,
+        include_bytes!("ui/xterm/xterm.css"),
+    ),
     ("/xterm/LICENSE", TEXT, include_bytes!("ui/xterm/LICENSE")),
     (
         "/manifest.webmanifest",

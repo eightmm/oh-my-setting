@@ -87,7 +87,7 @@ async function login(code) {
   trouble = null;
   draw();
   try {
-    const [chosen, level, put, nav] = [theme(), notices.level(), notices.seen(), { ...side }];
+    const [chosen, level, put] = [theme(), notices.level(), notices.seen()];
     // The browser may empty its cache before it hands over the answer. Given up, the code is used and no login there.
     await post("/login", { code: code.trim() }, {}, LONG);
     // The login clears what the browser kept.
@@ -95,7 +95,6 @@ async function login(code) {
     notices.keep(level);
     notices.putBack(put);
     box.putBack();
-    side = nav;
     saveSide();
     session = "in";
     applySide();
@@ -166,55 +165,30 @@ const compact = matchMedia("(max-width: 1000px)");
 // ---- Desktop navigation collapse and resize
 
 const SIDE_KEY = "oms-side";
-const SIDE_MIN = 200;
-const SIDE_MAX = 400;
-const SIDE_RATIO = 0.32;
-const SIDE_DEFAULT = 260;
-const SIDE_STEP = 16;
-const SIDE_STEP_BIG = 48;
-
-function loadSide() {
-  try {
-    const raw = JSON.parse(localStorage.getItem(SIDE_KEY) || "null");
-    if (!raw || typeof raw !== "object") return { width: null, collapsed: false };
-    const width = typeof raw.width === "number" && Number.isFinite(raw.width) && raw.width > 0
-      ? Math.min(SIDE_MAX, Math.max(SIDE_MIN, Math.round(raw.width)))
-      : null;
-    return { width, collapsed: raw.collapsed === true };
-  } catch {
-    return { width: null, collapsed: false };
-  }
-}
-
-let side = loadSide();
+const side = { width: null, collapsed: false };
+try {
+  const saved = JSON.parse(localStorage.getItem(SIDE_KEY));
+  if (Number.isInteger(saved?.width) && saved.width >= 200 && saved.width <= 400) side.width = saved.width;
+  side.collapsed = saved?.collapsed === true;
+} catch { /* not stored */ }
 let drag = null;
 
 function saveSide() {
-  try {
-    localStorage.setItem(SIDE_KEY, JSON.stringify({ width: side.width, collapsed: side.collapsed }));
-  } catch { /* it then lasts until the page is closed */ }
+  try { localStorage.setItem(SIDE_KEY, JSON.stringify(side)); } catch { /* until the page is closed */ }
 }
 
-function sideBounds() {
-  const max = Math.max(SIDE_MIN, Math.min(SIDE_MAX, Math.floor(window.innerWidth * SIDE_RATIO)));
-  return [SIDE_MIN, max];
-}
-
-function clampSide(w) {
+const sideBounds = () => [200, Math.max(200, Math.min(400, Math.floor(innerWidth * .32)))];
+function clampSide(width) {
   const [min, max] = sideBounds();
-  return Math.min(max, Math.max(min, Math.round(w)));
+  return Math.min(max, Math.max(min, Math.round(width)));
 }
-
-function currentSideWidth() {
-  if (side.width !== null) return clampSide(side.width);
-  const measured = document.getElementById("side-nav")?.getBoundingClientRect().width;
-  return clampSide(measured && measured > 0 ? measured : SIDE_DEFAULT);
-}
+// No forced layout on live updates, even with many projects in the list.
+const currentSideWidth = () => clampSide(side.width ?? Math.max(232, Math.min(284, innerWidth * .19)));
 
 function applySide() {
   const style = document.documentElement.style;
   const active = session !== "out" && session !== "asking" && !compact.matches && !side.collapsed;
-  if (active && side.width !== null) style.setProperty("--side-w", `${clampSide(side.width)}px`);
+  if (active) style.setProperty("--side-w", `${currentSideWidth()}px`);
   else style.removeProperty("--side-w");
   const handle = root.querySelector(".side-resize");
   if (handle) {
@@ -227,23 +201,13 @@ function applySide() {
 
 function stopDrag(restore = false) {
   if (!drag) return;
-  const d = drag;
+  const { target, id, previous, controller } = drag;
   drag = null;
-  removeEventListener("pointermove", d.move);
-  removeEventListener("pointerup", d.up);
-  removeEventListener("pointercancel", d.cancel);
-  removeEventListener("blur", d.blur);
-  removeEventListener("keydown", d.key, true);
-  try {
-    if (d.target.hasPointerCapture?.(d.id)) d.target.releasePointerCapture(d.id);
-  } catch { /* element may be gone */ }
+  controller.abort();
+  if (target.hasPointerCapture(id)) target.releasePointerCapture(id);
   delete document.documentElement.dataset.sideResizing;
-  if (restore) {
-    side.width = d.prevW;
-    applySide();
-  } else if (side.width !== d.prevW) {
-    saveSide();
-  }
+  if (restore) { side.width = previous; applySide(); }
+  else if (side.width !== previous) saveSide();
 }
 
 function toggleSide() {
@@ -259,7 +223,7 @@ function onResizeKey(e) {
   if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || compact.matches || side.collapsed) return;
   const [min, max] = sideBounds();
   const cur = currentSideWidth();
-  const by = e.shiftKey ? SIDE_STEP_BIG : SIDE_STEP;
+  const by = e.shiftKey ? 48 : 16;
   let next = null;
   if (e.key === "ArrowLeft") next = clampSide(cur - by);
   else if (e.key === "ArrowRight") next = clampSide(cur + by);
@@ -278,33 +242,22 @@ root.addEventListener("pointerdown", (e) => {
   if (e.isPrimary === false || (e.pointerType === "mouse" && e.button !== 0)) return;
   stopDrag(false);
   e.preventDefault();
-  const startW = currentSideWidth();
-  const prevW = side.width;
-  const startX = e.clientX;
   const id = e.pointerId;
-  const move = (ev) => {
-    if (!drag || ev.pointerId !== id) return;
-    side.width = clampSide(startW + (ev.clientX - startX));
-    applySide();
-  };
-  const up = (ev) => { if (ev.pointerId === id) stopDrag(false); };
-  const cancel = (ev) => { if (ev.pointerId === id) stopDrag(false); };
-  const blur = () => stopDrag(false);
-  const key = (ev) => {
-    if (ev.key === "Escape") {
-      ev.preventDefault();
-      ev.stopPropagation();
-      stopDrag(true);
-    }
-  };
-  drag = { id, target: handle, prevW, move, up, cancel, blur, key };
+  const offset = currentSideWidth() - e.clientX;
+  const controller = new AbortController();
+  const { signal } = controller;
+  handle.setPointerCapture(id);
+  drag = { id, target: handle, previous: side.width, controller };
   document.documentElement.dataset.sideResizing = "true";
-  try { handle.setPointerCapture?.(id); } catch { /* synthetic event or unsupported */ }
-  addEventListener("pointermove", move);
-  addEventListener("pointerup", up);
-  addEventListener("pointercancel", cancel);
-  addEventListener("blur", blur);
-  addEventListener("keydown", key, true);
+  handle.addEventListener("pointermove", (ev) => {
+    if (ev.pointerId !== id) return;
+    side.width = clampSide(offset + ev.clientX);
+    applySide();
+  }, { signal });
+  for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) handle.addEventListener(name, (ev) => {
+    if (ev.pointerId === id) stopDrag(name === "pointercancel");
+  }, { signal });
+  addEventListener("blur", () => stopDrag(), { signal });
 });
 
 root.addEventListener("dblclick", (e) => {
@@ -518,6 +471,7 @@ function step(by) {
 
 let went = 0; // when g was pressed
 addEventListener("keydown", (e) => {
+  if (drag && e.key === "Escape") { e.preventDefault(); stopDrag(true); return; }
   if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || document.querySelector("dialog[open], :popover-open") || !view || session === "out") return;
   const field = e.target.closest?.("input, select, textarea");
   if (e.key === "Escape") {
