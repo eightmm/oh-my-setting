@@ -76,3 +76,7 @@
 {"bin": "final-web", "case": "empty", "args": ["machines"], "n": 3, "peak_rss_kib": [9388, 9532, 9616]}
 {"bin": "final-web", "case": "empty", "args": ["projects"], "n": 3, "peak_rss_kib": [8508, 8828, 9020]}
 {"bin": "final-web", "case": "empty", "args": ["agents"], "n": 3, "peak_rss_kib": [8752, 9060, 9296]}
+{"case": "in turns on one core", "main": "932245838", "new": "869423843", "args": ["--version"], "n": 400, "main_p50": 0.61, "new_p50": 0.62, "main_p95": 0.72, "new_p95": 0.72, "median_difference_ms": 0.016, "ci95": [0.014, 0.017], "load": 2.1}
+{"case": "in turns on one core", "main": "932245838", "new": "869423843", "args": ["machines"], "n": 200, "main_p50": 1.5, "new_p50": 1.53, "main_p95": 1.79, "new_p95": 1.9, "median_difference_ms": 0.037, "ci95": [0.023, 0.045], "load": 2.1}
+{"case": "in turns on one core", "main": "932245838", "new": "869423843", "args": ["projects"], "n": 200, "main_p50": 0.84, "new_p50": 0.87, "main_p95": 1.0, "new_p95": 1.03, "median_difference_ms": 0.034, "ci95": [0.031, 0.037], "load": 2.1}
+{"case": "in turns on one core", "main": "932245838", "new": "869423843", "args": ["agents"], "n": 200, "main_p50": 0.85, "new_p50": 0.88, "main_p95": 1.01, "new_p95": 1.03, "median_difference_ms": 0.027, "ci95": [0.021, 0.03], "load": 2.1}
