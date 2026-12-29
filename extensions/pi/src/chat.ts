@@ -93,6 +93,9 @@ interface Sent {
 /** The key that holds a message's id in the conversation, beside what Pi keeps of it. */
 const OMS_ID = "omsId";
 type Tagged = { [OMS_ID]?: string };
+/** An entry about a message that stands without its id in the conversation: which one it is, or null if nobody can say. */
+const NOTE = "oms-web";
+type Note = { id?: string; entry?: string | null };
 /** Where a message was given first, and how many seconds ago. */
 type First = { boot?: unknown; age?: unknown } | undefined;
 
@@ -229,22 +232,26 @@ export interface ChatHost {
 }
 
 /**
- * Whether the file of a conversation holds the message; undefined if nobody can say. It is read
- * in pieces, since it can be large and Pi goes on meanwhile, and only while somebody waits.
+ * Whether the file of a conversation holds the message; undefined if nobody can say, also where
+ * it is only noted. It is read in pieces, since it can be large and Pi goes on meanwhile, and only
+ * while somebody waits.
  */
 async function written(file: string | undefined, id: string, gone: () => boolean): Promise<boolean | undefined> {
 	if (!file) return false;
 	const key = Buffer.from(`"${OMS_ID}":"${id}"`);
+	const note = Buffer.from(`"customType":"${NOTE}","data":{"id":"${id}"`);
+	let noted = false;
 	let end = Buffer.alloc(0);
 	try {
 		for await (const chunk of createReadStream(file, { highWaterMark: KIB * KIB })) {
 			if (gone()) return undefined;
 			const part = Buffer.concat([end, chunk]);
 			if (part.includes(key)) return true;
+			noted ||= part.includes(note);
 			// The next piece can begin inside the key.
-			end = part.subarray(-key.length);
+			end = part.subarray(-note.length);
 		}
-		return false;
+		return noted ? undefined : false;
 	} catch (e) {
 		return (e as NodeJS.ErrnoException).code === "ENOENT" ? false : undefined;
 	}
@@ -276,9 +283,24 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		m.why = why;
 	};
 	const over = async () => host.session() !== session && (await left.promise) !== "reload";
-	/** The entry of a message: written with it, so it is there after a restart too. */
-	const stored = (ctx: ExtensionContext, id: string) =>
-		ctx.sessionManager.getEntries().findLast((e) => e.type === "message" && (e.message as Tagged)[OMS_ID] === id)?.id;
+	/** The entry of a message, written with it or noted, so it is there after a restart too; null if nobody can say. */
+	const stored = (ctx: ExtensionContext, id: string): string | null | undefined => {
+		const noted = (e: SessionEntry) => (e.type === "custom" && e.customType === NOTE ? (e.data as Note) : undefined);
+		const found = ctx.sessionManager.getEntries().findLast((e) => (e.type === "message" ? (e.message as Tagged)[OMS_ID] : noted(e)?.id) === id);
+		return found && (found.type === "message" ? found.id : (noted(found)?.entry ?? null));
+	};
+	/** Another extension had a hand in it, so the conversation does not hold its id. No model gets an entry of this kind. */
+	const note = (m: Sent) => {
+		try {
+			pi.appendEntry(NOTE, { id: m.id, entry: m.entry } satisfies Note);
+		} catch {
+			// The disk is full, or Pi leaves the session: without it only a restart forgets the message.
+		}
+	};
+	const unsure = (m: Sent, why: string) => {
+		set(m, "unknown", why);
+		note(m);
+	};
 
 	/** Looks what became of the messages that are not in the conversation yet. Without a page nobody asks, so no timer does. */
 	function look(ctx: ExtensionContext, settled = false): void {
@@ -291,22 +313,29 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			if (m.seen !== undefined) {
 				// Another extension can drop the id; the message is then the next one all the same.
 				const next = ctx.sessionManager.getEntries().slice(m.seen).find((e) => e.type === "message");
-				const same = next?.type === "message" && next.message.role === "user" && !(OMS_ID in next.message);
-				m.entry = stored(ctx, m.id) ?? (same ? next.id : null);
+				const same = next?.type === "message" && next.message.role === "user" && !(next.message as Tagged)[OMS_ID];
+				m.entry = stored(ctx, m.id) ?? null;
+				if (!m.entry && same) {
+					m.entry = next.id;
+					note(m);
+				}
 				if (m.entry) set(m, "delivered");
 				else if (settled) set(m, "lost", "Pi could not store it");
 			} else if (m.state !== "handed") {
 				continue;
 			} else if (m.passed === undefined) {
-				if (now - m.at > PASS_MS) set(m, "unknown", TAKEN);
+				if (now - m.at > PASS_MS) unsure(m, TAKEN);
+			} else if (!m.queued && m.passed < changed) {
+				// Now, whatever else waits, and not when the turn ends: the model is asked next, and Pi may not live so long.
+				unsure(m, TAKEN);
 			} else if (ctx.hasPendingMessages()) {
 				m.gone = undefined;
 			} else if (m.queued) {
 				if (!settled && now - (m.gone ??= now) < GONE_MS) continue;
 				if (flat(ctx.ui.getEditorText()).includes(flat(m.text))) set(m, "returned");
-				else set(m, "unknown", TAKEN);
+				else unsure(m, TAKEN);
 			} else if (settled || (idle && now - m.passed > BEGIN_MS)) {
-				set(m, "unknown", "Pi began nothing with it");
+				unsure(m, "Pi began nothing with it");
 			}
 		}
 	}
@@ -386,7 +415,8 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		look(ctx);
 		const known = self.sent.find((m) => m.id === id);
 		if (known) return known.text === text && `${known.pictures ?? []}` === `${pictures}` ? say(known.state, known.why) : say("refused", "other words were sent with this id");
-		if (stored(ctx, id)) return say("delivered");
+		const entry = stored(ctx, id);
+		if (entry !== undefined) return entry ? say("delivered") : say("unknown", TAKEN);
 		// Another process got it first. It may have written it after this one had read the file.
 		// If it did not, it may still have it, unless this one began later. A clock can stand
 		// still while the computer sleeps.
@@ -566,7 +596,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			for (const m of mine()) {
 				if (m.state !== "handed") continue;
 				// What did not pass, or passed before an unknown one was stored, may be in the conversation.
-				if (m.passed === undefined || m.passed < changed) set(m, "unknown", TAKEN);
+				if (m.passed === undefined || m.passed < changed) unsure(m, TAKEN);
 				else set(m, "lost", ELSEWHERE);
 			}
 		}
@@ -588,8 +618,11 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			}
 			m.passed = performance.now();
 			m.queued = event.streamingBehavior !== undefined;
+			if (m.state === "unknown") set(m, "handed");
 		} else {
 			others++;
+			// An extension loaded before OMS may have changed the words of one that has not passed.
+			if (here && event.source === "extension") for (const m of mine()) if (m.state === "handed" && m.passed === undefined) unsure(m, TAKEN);
 		}
 		if (!event.streamingBehavior) starting = true;
 		return undefined;

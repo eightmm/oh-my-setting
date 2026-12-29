@@ -159,7 +159,7 @@ export const jobTable = (jobs) => h("div.rows", null, jobs.map(jobRow));
 const gist = (text) => clean(text).replace(/\[([^\]\n]{1,200})\]\([^)\s]{1,500}\)/g, "$1").replace(/[*`#>|]+/g, "").replace(/\s+/g, " ").trim().slice(0, 220);
 /// What was last said, by whom.
 export const lastly = (s) => s.last && [s.last.kind === "user" && h("span.quiet", null, "You: "), gist(s.last.text)];
-const model = (s) => String(known(s.model)).split("/").at(-1);
+export const model = (s) => h("span", { title: known(s.model) }, String(known(s.model)).split("/").at(-1));
 
 /// An open conversation of Pi, with the name of its project where the page does not say it.
 export const sessionRow = (s, where) => line("a.row.session", { class: where ? "" : "alone", href: to.session(s.id), "data-key": `${s.id} ${s.pid}`, title: s.directory }, {
@@ -174,8 +174,8 @@ export const opens = (p) => p?.presence === "here" && !p.replaced;
 export const unreached = (o) => h("p.note.quiet", { "data-key": o.terminal }, h("b", null, o.terminal), " is not reachable from here: type /reload in it, or open it with ", h("code", null, `oms --session ${o.terminal}`), ".");
 
 /// Where to talk to Pi itself, for a project in which it is open.
-export function mobile(project) {
-  if (!project?.now?.sessions.length) return null;
+export const mobile = (project) => (project?.now?.sessions.length ? phone() : null);
+export function phone() {
   const said = (...text) => h("p.note.quiet", null, text);
   return part(use("/pi"), (pi) => {
     if (!pi.installed) return said("To talk to Pi from here, add pi-mobile: ", h("code", null, "scripts/install.sh --with mobile"), ", then /remote in Pi.");
@@ -245,13 +245,19 @@ export function waitingRow(item, named = true) {
 
 const PRESENCE = { gone: "directory gone", unreachable: "unreachable", unknown: "place unknown" };
 
+/// The conversations of Pi that are open in a project and, with a state, those that are in it.
+export const openIn = (p, state) => use("/sessions").data?.sessions.filter((s) => s.project_id === p.id && (!state || s.state === state)) ?? [];
+
 function standing(p) {
   const c = p.now?.counts;
   if (p.waiting) return mark("diamond", some(p.waiting, "decision"));
+  if (openIn(p, "asking").length) return mark("diamond", "Pi asks");
   if (c?.running) return mark("half", `${c.running} running`);
   if (c?.waiting) return mark("ring", `${c.waiting} waiting`);
+  if (openIn(p, "working").length) return mark("half", "Pi works");
   if (c && c.failed + c.commands_failed) return mark("cross", `${c.failed + c.commands_failed} failed`);
-  return mark("dash", "quiet");
+  // Until its Pi was asked, or where that failed, nobody knows.
+  return use("/sessions").data ? mark("dash", "quiet") : state("unknown");
 }
 
 /// Presence is told only where it is not the plain case.
@@ -268,7 +274,8 @@ export const summary = (p) => (p.now?.summary || "nothing within a week").split(
 export function projectRow(p) {
   return line("a.row.project", { href: to.project(p.id), "data-key": p.id }, {
     lead: tile(p.id, p.name), text: [h("b", null, known(p.name)), flags(p)],
-    meta: [h("span.root", { title: p.root }, h("bdi", null, p.root || "known only from remote work")), summary(p)],
+    meta: [h("span.root", { title: p.root }, h("bdi", null, p.root || "known only from remote work")),
+      [...new Map(openIn(p).map((s) => [s.model, model(s)])).values()], summary(p)],
     side: [standing(p), h("span.age", null, p.used_at ? when(p.used_at) : "unknown")],
   });
 }

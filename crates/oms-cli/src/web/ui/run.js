@@ -208,9 +208,13 @@ export function runView(id, asked, draw) {
   /// What Pi can be asked about a run that ended.
   function later(run) {
     if (live(run) || !asks()) return null;
+    const on = run.remote ? ` on ${run.remote.machine}` : "";
+    // Its work may be done, or go on: a second one could meet it.
+    const lost = run.action === "remote" && run.status === "interrupted";
     const all = [
       ["ask", "delegate"].includes(run.action) && button("Follow up in Pi", () => ask(`Follow up on run ${id}: `), opening.busy),
-      FAILED.includes(run.status) && run.action !== "remote" && button("Ask Pi to try again", () => ask(`Run ${id} failed (${words(run.error?.kind ?? run.status)}). Look at why and try it again.`), opening.busy),
+      lost && button("Ask Pi what became of it", () => ask(`Run ${id}${on} ended without a known result. Find out what became of it, and do not start it again before that is known.`), opening.busy),
+      FAILED.includes(run.status) && !lost && button("Ask Pi to try again", () => ask(`Run ${id}${on} failed (${words(run.error?.kind ?? run.status)}). Look at why and try it again.`), opening.busy),
     ].filter(Boolean);
     return [all.length > 0 && h("div.tools", null, all), opening.told({}, "open")];
   }

@@ -5,7 +5,7 @@ import { Opening, button } from "./act.js";
 import { experiments } from "./bench.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, putAside, seen, setting } from "./notices.js";
-import { choice, decides, empty, facts, flags, jobRow, jobTable, lastly, line, liveRow, mark, mobile, networkNote, note, omsState, opens, part, plan, projectRow, reads, runRow, section, sessionRow, state, summary, table, tailscale, taken, tile, title, to, unheard, unreached, waitingRow } from "./parts.js";
+import { choice, decides, empty, facts, flags, jobRow, jobTable, lastly, line, liveRow, mark, mobile, model, networkNote, note, omsState, openIn, opens, part, plan, projectRow, reads, runRow, section, sessionRow, state, summary, table, tailscale, taken, tile, title, to, unheard, unreached, waitingRow } from "./parts.js";
 
 /// What was not put aside. What wants a decision always counts.
 const fresh = (items, before = seen()) => items.filter((i) => decides(i) || !before.has(aside(i)));
@@ -26,8 +26,8 @@ function projectList(draw) {
   let only = "all";
   let by = "first";
   const FILTERS = {
-    all: ["All", () => true], waiting: ["Needs you", (p) => p.waiting > 0],
-    live: ["At work", (p) => p.now && p.now.counts.running + p.now.counts.waiting > 0],
+    all: ["All", () => true], waiting: ["Needs you", (p) => p.waiting > 0 || openIn(p, "asking").length > 0],
+    live: ["At work", (p) => (p.now && p.now.counts.running + p.now.counts.waiting > 0) || openIn(p, "working").length > 0],
     failed: ["Failed", (p) => p.now && p.now.counts.failed + p.now.counts.commands_failed > 0],
     away: ["Not here", (p) => p.presence !== "here" || p.replaced],
   };
@@ -77,7 +77,7 @@ function card(p, talks, silent) {
     h("a.top", { href: to.project(p.id) }, tile(p.id, p.name), h("b", null, known(p.name)), h("span.age", null, p.used_at ? when(p.used_at) : null)),
     talks.map((s) => h("a.session", { href: to.session(s.id), "data-key": `${s.id} ${s.pid}`, title: s.directory },
       s.name && h("b", null, s.name), (s.last || !s.name) && h("span.last", null, s.last ? lastly(s) : "Open the conversation"),
-      state(s.state))),
+      h("span.meta", null, state(s.state), model(s)))),
     silent.map((o) => h("p.session.quiet", { "data-key": o.terminal }, `Terminal ${o.terminal} is not reachable from here: type /reload in it.`)),
     h("a.tally", { href: p.waiting ? "#/inbox" : to.project(p.id) },
       p.waiting > 0 && mark("diamond", some(p.waiting, "decision")), c.running > 0 && mark("half", `${c.running} at work`),
@@ -107,6 +107,19 @@ function board(projects) {
       !d.sessions.length && !d.others.length && empty("No Pi session is open. ", h("code", null, "oms"), " in the directory of a project starts one."),
     ];
   });
+}
+
+/// Why there is no use to show, where there may be a card.
+const NO_USE = { no_tool: "There is an NVIDIA GPU, but no nvidia-smi", fails: "Unknown, nvidia-smi fails" };
+/// The cards of this computer as they are used now. Until that is known nothing holds a place for it.
+function gpus() {
+  const { data: d, error } = use("/gpu");
+  if (!d) return error && error.kind !== "network" && section("GPUs here", null, empty(`Unknown: ${error.message}.`));
+  if (d.state === "none") return null;
+  const row = (c, i) => line("div.row", { "data-key": i }, { lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, c.name), meta: c.usage.split(", ") });
+  return section("GPUs here", d.looked_at && h("span.quiet", null, "as of ", when(d.looked_at)), d.state === "works"
+    ? [h("div.rows", null, d.cards.map(row)), d.why && empty(`Not read again: ${d.why}.`)]
+    : empty([NO_USE[d.state] ?? "Unknown", d.why].filter(Boolean).join(": "), "."));
 }
 
 /// What the runs of all providers used together. What no run reported is unknown, not none.
@@ -161,6 +174,7 @@ export function overview() {
           h("div.beside", { "data-key": "beside" },
             section("At work", null, work.length ? h("div.rows", null, work.slice(0, AT_WORK).map((w) => liveRow(w, name(w.project_id)))) : empty("No agent and no command runs."),
               work.length > AT_WORK && empty(`and ${count(work.length - AT_WORK)} more, in their projects.`)),
+            gpus(),
             part(use("/jobs"), (j) => {
               const on = j.jobs.filter((x) => x.live);
               return on.length ? section("On other machines", h("a", { href: "#/jobs" }, "All jobs"), h("div.rows", null, on.slice(0, AT_WORK).map(jobRow))) : null;

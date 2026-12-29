@@ -899,6 +899,7 @@ async function talking({ post = () => chat.sent, read_only = false, now = {}, ke
     if (init.method === "POST") return post(JSON.parse(init.body), path);
     if (path === "/overview") return { read_only, projects: [{ id: "p1", name: "shop" }] };
     if (path === "/sessions") return { sessions: state.others ?? [], silent: [], others: [] };
+    if (path === "/pi") return { installed: true, answers: true, url: "https://pi.example/" };
     looks.push(path);
     if (fail) return typeof fail === "function" ? fail() : fail;
     const after = /after=([^&]+)/.exec(path)?.[1];
@@ -1025,7 +1026,7 @@ test("a message without an answer is looked for, and sent again only by the user
     const { type, press, text, field, mine, look, state, draw, view } = await talking({ post: (...a) => post(...a) });
     type("run it");
     press();
-    await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d cannot deliver it twice\./.test(mine()[0]));
+    await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d sends the same one, not a second\./.test(mine()[0]));
     assert.equal(field().value, "", "it is not a draft too");
     await look();
     await look();
@@ -1192,6 +1193,11 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   state.session = { ...state.session, state: "asking", asks: { kind: "confirm", title: "Run it?" } };
   await look();
   assert.match(text(), /Pi waits for an answer in its terminal: Run it\?/);
+  await until("where else it can be answered", () => /may be answered in pi-mobile too\..*lists all sessions/.test(text()));
+  state.session = { ...state.session, asks: { kind: "editor", title: "Write it" } };
+  await look();
+  assert.match(text(), /in its terminal: Write it/);
+  assert.doesNotMatch(text(), /pi-mobile|lists all sessions/, "not what pi-mobile does not show");
   type("not that one");
   press();
   await until("it can be written to then too", () => sent.length === 3);
@@ -1304,7 +1310,7 @@ test("the overview shows each project with what was last said, what is at work, 
   const open = () => show().find("session").filter((n) => n.href);
   await until("the sessions", () => open().length === 2);
   const [one, two] = open();
-  assert.equal(one.textContent, "a talkAll tests pass.working");
+  assert.equal(one.textContent, "a talkAll tests pass.workingqwen4");
   assert.equal(one.href, `#/session/${ID}`);
   assert.match(two.textContent, /\/work\/repo.*asks in its terminal/);
   const page = show();
@@ -1316,6 +1322,61 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.match(page.find("plan")[0].textContent, /^codex weekly10% left/);
   assert.match(show().textContent, /A Pi process \(PID 4343\) does not answer\./);
   assert.match(show().textContent, /other is not reachable from here: type \/reload in it/);
+});
+
+test("the row of a project tells what its Pi does and with which model", async () => {
+  const { projects } = await import(new URL("views.js", ui));
+  let open = [];
+  let waiting = 0;
+  const row = (id, waiting, failed) => ({ id, name: "shop", root: "/work/shop", presence: "here", waiting, now: { counts: { running: 0, waiting: 0, failed, commands_failed: 0 }, summary: "1 failed" } });
+  answer = (path) => (path !== "/sessions" ? { projects: [row("p1", waiting, 1), row("p2", 0, 0)] }
+    : open ? { sessions: open, silent: [], others: [] } : { status: 503, error: { kind: "busy", message: "too much is read already" } });
+  for (const [states, waits, words, counts] of [
+    [null, 0, /1 failed1 failed/, [0, 0]],
+    [[], 0, /1 failed1 failed/, [0, 0]],
+    [["idle"], 0, /qwen41 failed1 failed/, [0, 0]],
+    [["idle", "working"], 0, /qwen41 failedPi works/, [0, 1]],
+    [["working", "asking"], 0, /qwen41 failedPi asks/, [1, 1]],
+    [["asking"], 2, /qwen41 failed2 decisions/, [1, 0]],
+  ]) {
+    open = states?.map((state, i) => session({ id: `s${i}`, project_id: "p1", state }));
+    waiting = waits;
+    forget();
+    const view = projects(() => {});
+    const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
+    await until(`${states}`, () => words.test(show().find("project")[0]?.textContent));
+    assert.deepEqual(["Needs you", "At work"].map((w) => Number(show().find("choice")[0].childNodes.find((b) => b.textContent.startsWith(w)).textContent.slice(w.length))), counts, `${states}`);
+    // What the Pi of the other one does is not known without an answer.
+    await until("the other project", () => show().find("project")[1].textContent.endsWith(open ? "quietunknown" : "unknownunknown"));
+  }
+});
+
+test("the GPUs of this computer are shown as they are used, and nothing where there is none", async () => {
+  const { overview } = await import(new URL("views.js", ui));
+  let gpu;
+  answer = (path) => (path === "/gpu" ? gpu : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines: [] } : path.startsWith("/usage") ? { summary: { quota: [] } }
+    : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
+  const cards = [{ name: "RTX 6000", usage: "in use, 40 GB used" }, { name: "RTX 6000", usage: "free" }];
+  for (const [said, words] of [
+    [{ state: "works", why: null, looked_at: 5, cards }, /GPUs hereas of .*RTX 6000in use40 GB usedRTX 6000free/],
+    [{ state: "works", why: "it broke", looked_at: 5, cards }, /RTX 6000free.*Not read again: it broke\./],
+    [{ state: "fails", why: "no answer in 15 s", looked_at: 5, cards: [] }, /Unknown, nvidia-smi fails: no answer in 15 s\./],
+    [{ state: "unknown", why: null, looked_at: 5, cards: [] }, /GPUs hereas of .*Unknown\./],
+    [{ status: 503, error: { kind: "busy", message: "the GPUs did not answer in 18 s" } }, /GPUs hereUnknown: the GPUs did not answer in 18 s\./],
+    [{ state: "none", why: null, looked_at: 5, cards: [] }, null],
+  ]) {
+    gpu = said;
+    asked = [];
+    forget();
+    const view = overview();
+    const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page.textContent; };
+    if (words) await until(`${words}`, () => words.test(show()));
+    else {
+      await until("it is asked", () => (show(), asked.includes("/gpu")));
+      await new Promise((r) => setTimeout(r, 20));
+      assert.doesNotMatch(show(), /GPUs/);
+    }
+  }
 });
 
 test("the overview leads with every saved plan and a week of worker usage, even without trends", async () => {
@@ -1400,15 +1461,21 @@ const draft = (id) => JSON.parse(tab[`oms-box ${id}`] ?? "{}").draft;
 test("Pi is asked about a run in its own conversation, or one of its project, and the user sends the words", async () => {
   const [own, near, far] = [session({ id: "own", project_id: "p1" }), session({ id: "near" }), session({ id: "far", project_id: "p2" })];
   const failure = { status: "failed", error: { kind: "provider_crashed", message: "it broke" } };
+  const far_away = { action: "remote", remote: { machine: "lab" } };
+  const offers = ["Follow up in Pi", "Ask Pi to try again", "Ask Pi what became of it"];
   for (const [more, open, word, to, words] of [
     [{ session: "own" }, [far, near, own], "Follow up in Pi", "own", "Follow up on run r1: "],
     [{ session: "gone", action: "delegate" }, [far, near], "Follow up in Pi", "near", "Follow up on run r1: "],
     [{ session: "own", ...failure }, [own], "Ask Pi to try again", "own", "Run r1 failed (provider crashed). Look at why and try it again."],
+    // On another machine too, but not a second one beside a first that may be done or still there.
+    [{ session: "own", ...far_away, ...failure }, [own], "Ask Pi to try again", "own", "Run r1 on lab failed (provider crashed). Look at why and try it again."],
+    [{ session: "own", ...far_away, ...failure, status: "interrupted" }, [own], "Ask Pi what became of it", "own", "Run r1 on lab ended without a known result. Find out what became of it, and do not start it again before that is known."],
   ]) {
     const { view, draw, settled } = beside(() => runView("r1", "report", () => {}), open, { run: made(1, more) });
     await settled();
     const links = (node) => [...(node.href?.startsWith("#/session/") ? [node.href] : []), ...node.childNodes.flatMap(links)];
     assert.deepEqual(links(draw()), more.session === "own" ? ["#/session/own"] : [], "only one that is open is a link");
+    if (more.remote) assert.deepEqual(offers.filter((b) => button(draw(), b)), [word]);
     button(draw(), word).onclick();
     assert.deepEqual([location.hash, draft(to), sent], [`#/session/${to}`, words, []]);
     // What stood there before is not lost.
@@ -1417,10 +1484,10 @@ test("Pi is asked about a run in its own conversation, or one of its project, an
     view.close();
   }
   // Not where nothing can be done.
-  for (const [more, options] of [[{}, { read_only: true }], [{ status: "running" }, {}], [{ action: "remote", remote: { machine: "lab" }, ...failure }, {}], [{ status: "orphaned" }, {}]]) {
+  for (const [more, options] of [[{}, { read_only: true }], [{ status: "running" }, {}], [{ ...far_away }, {}], [{ ...far_away, ...failure }, { read_only: true }], [{ status: "orphaned" }, {}]]) {
     const { view, draw, settled } = beside(() => runView("r1", "report", () => {}), [own], { run: made(1, more), ...options });
     await settled();
-    assert.deepEqual(["Follow up in Pi", "Ask Pi to try again"].filter((b) => button(draw(), b)), [], JSON.stringify([more, options]));
+    assert.deepEqual(offers.filter((b) => button(draw(), b)), [], JSON.stringify([more, options]));
     view.close();
   }
 });
@@ -1484,7 +1551,7 @@ test("a running worker is told something, once, and only where it can take it", 
   const field = () => draw().querySelector("textarea");
   field().oninput({ target: { value: chat.tell.text } });
   button(draw(), "Tell it").onclick();
-  await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d cannot deliver it twice/.test(text()));
+  await until("it is not known", () => /Not known whether it arrived\. \u201cSend again\u201d sends the same one, not a second/.test(text()));
   assert.deepEqual(Object.keys(sent[0]).filter((k) => !["path", "headers"].includes(k)).sort(), Object.keys(chat.tell).sort());
   assert.equal(sent[0].path, "/runs/r1/tell");
   reply = chat.told;

@@ -1868,6 +1868,82 @@ fn five_pages_read_as_much_as_one() {
     assert_eq!(bytes_read(&web), before);
 }
 
+/// A card that answers once `go` is there, or fails as `fail` says.
+#[cfg(target_os = "linux")]
+const CARD: &str = r#"#!/bin/bash
+echo "$*" >>"$HOME/asked"
+for ((i = 0; i < 100; i++)); do [ ! -e "$HOME/go" ] || break; sleep 0.1; done
+[ ! -e "$HOME/fail" ] || { cat "$HOME/fail"; exit 9; }
+case $* in
+*query-gpu=uuid,name*) echo 'GPU-secret, RTX 6000, 49152, 40960, 87, 550.1, 8000' ;;
+*query-compute-apps*) echo 'GPU-secret, 1, 40960' ;;
+esac
+"#;
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_gpus_of_this_computer_are_read_once_for_all_pages() {
+    let rig = Rig::new();
+    rig.program("bin/nvidia-smi", CARD);
+    let questions = || {
+        let asked = fs::read_to_string(rig.home.join("asked")).unwrap_or_default();
+        asked.matches("query-gpu=uuid,name").count()
+    };
+    let older = |secs: i64| {
+        let name = format!("{STATE}/cache/local-gpu.json");
+        let mut kept: Value = serde_json::from_str(&rig.read(&name)).unwrap();
+        for (field, by) in [("observed_at", secs), ("tried_at", secs * 1000)] {
+            kept[field] = json!(kept[field].as_i64().unwrap() - by);
+        }
+        rig.put(&name, &kept.to_string());
+    };
+    // Also for a login that only reads.
+    let web = Web::known(&rig);
+    web.read("/overview");
+    assert_eq!(questions(), 0);
+    std::thread::scope(|s| {
+        // More than may read files at once.
+        let all: Vec<_> = (0..9).map(|_| s.spawn(|| web.read("/gpu"))).collect();
+        eventually("a question", || questions() == 1);
+        // A card that takes its time holds up nothing else.
+        let began = Instant::now();
+        web.read("/overview");
+        web.read("/machines");
+        assert!(began.elapsed().as_secs_f32() < 2.0);
+        assert!(!all.iter().any(|one| one.is_finished()));
+        rig.put("go", "");
+        for one in all {
+            let got = one.join().unwrap();
+            assert_eq!(
+                (&got["state"], &got["why"]),
+                (&json!("works"), &Value::Null)
+            );
+            let usage = "in use, 40 GB used, 7.8 GB can be reserved, 87% busy";
+            assert_eq!(got["cards"], json!([{"name": "RTX 6000", "usage": usage}]));
+            assert!(got["looked_at"].is_i64() && !got.to_string().contains("secret"));
+        }
+    });
+    web.read("/gpu");
+    assert_eq!(questions(), 1);
+
+    // One that fails says why, and is left alone for longer.
+    rig.put("fail", "cannot talk to the driver\n");
+    older(61);
+    let failed = |got: Value| {
+        let why = json!("cannot talk to the driver");
+        assert_eq!((&got["state"], &got["why"]), (&json!("fails"), &why));
+        assert_eq!(got["cards"], json!([]));
+    };
+    failed(web.read("/gpu"));
+    older(800);
+    fs::remove_file(rig.home.join("fail")).unwrap();
+    failed(web.read("/gpu"));
+    assert_eq!(questions(), 2);
+    older(101);
+    assert_eq!(web.read("/gpu")["state"], "works");
+    assert_eq!(questions(), 3);
+}
+
 #[test]
 fn a_page_hears_that_the_owner_of_a_run_died() {
     let rig = Rig::new();

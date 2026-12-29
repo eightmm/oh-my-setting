@@ -100,10 +100,11 @@ export class Voice {
     this.draw();
   }
 
-  trigger() {
+  /// Taken away while a message goes, it would take the focus of the button beside it along.
+  trigger(off) {
     return h("button.mic", { type: "button", class: this.rec ? "listening" : null, title: "Voice input",
-      "aria-label": "Voice input", "aria-expanded": String(!!this.open),
-      onclick: () => { if (this.open) this.close(); else this.open = true; this.draw(); } }, icon("mic"));
+      "aria-label": "Voice input", "aria-expanded": String(!!this.open), "aria-disabled": off ? "true" : null,
+      onclick: () => { if (off) return; if (this.open) this.close(); else this.open = true; this.draw(); } }, icon("mic"));
   }
 
   panel() {
