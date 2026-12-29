@@ -4188,6 +4188,21 @@ mains of six real projects started 207 agent runs, over half of them in OMS's ow
 So workers are used without being asked for and their patches mostly serve, if seldom as they
 are. What the main would have spent without them cannot be read from these records.
 
+### Four clusters and a request in plain words (2026-12-29)
+
+With the installed build f581f7348, on four real Slurm clusters, each of another version
+([rows](evidence/four-clusters.jsonl)): the CPU part of the compute fixture ran on one, its four
+CUDA kernels on three, and every result was within its bound. On the cluster with Slurm 19.05
+the first try failed, as the default `nvcc` there is 10.1 and knows no C++17; with CUDA 12.8
+loaded it passed. One job waited over ten minutes for a GPU.
+
+A new Pi was then asked in Korean to run a program to its end and fetch the results, not on this
+busy computer, and to write three lines of a README meanwhile. No machine, command or tool was
+named. The main looked at the machines, sent the job to a CPU cluster after 35 s, wrote the
+README and answered after 57 s. The job ran 4 minutes. One notice of its end came by itself after
+447 s, with no `oms attach` before it; the main then fetched the files, checked their SHA-256
+and all 80 rows, and reported. That took 12 requests, 0.24 USD at list price. It is one trial.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),

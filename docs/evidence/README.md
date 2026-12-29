@@ -659,6 +659,10 @@ in temporary projects. Four warmups then 40 samples per condition. Git and RPC
 arrays list distinct counts per invocation. Times are in milliseconds. The
 active goal and stop rule were checked on every projection; no model ran.
 
+[Four clusters](four-clusters.jsonl): `tests/fixtures/compute` through `oms on NAME --submit`, and one
+request in plain Korean to a new `pi --mode rpc`. Seconds count from the request; `whole_s`
+includes the queue. Names of machines are left out.
+
 [Summary edits](summary-edits.jsonl): one private session copied up to the entry before its
 6th, 36th and 51st compaction, with a new session id, then `/compact` over `pi --mode rpc` with
 only the OMS extension and an empty state folder. `pi` is the entry that the session already
