@@ -2455,6 +2455,150 @@ fn a_terminal_needs_control_server_and_link_opt_in_and_ends_on_restart() {
     assert_eq!(overview(&web), (json!(false), json!(false)));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn only_the_owner_named_by_serve_can_use_a_control_login_for_a_terminal() {
+    const OWNER: &str = "owner@example.test";
+    let mut rig = Rig::new();
+    let socket = in_tailnet(&mut rig);
+    rig.program(
+        "bin/tailscale",
+        r#"#!/bin/sh
+case "$*" in
+"serve status"*) cat "$HOME/serve.json" ;;
+status*) cat "$HOME/net.json" ;;
+*) exit 1 ;;
+esac
+"#,
+    );
+    let me = json!({"ID": "nMe", "DNSName": "desk.t.example.", "Online": true, "UserID": 42});
+    let net = json!({"BackendState": "Running", "Self": me, "Peer": {},
+        "CurrentTailnet": {"MagicDNSSuffix": "t.example", "MagicDNSEnabled": true},
+        "User": {"42": {"ID": 42, "LoginName": OWNER}}});
+    rig.put("net.json", &net.to_string());
+    let to = format!("unix:{}", socket.display());
+    let serve = json!({"TCP": {"443": {"HTTPS": true}},
+        "Web": {"desk.t.example:443": {"Handlers": {"/": {"Proxy": to}}}}});
+    rig.put("serve.json", &serve.to_string());
+
+    for required in ["--control", "--tailscale"] {
+        let out = refused(&rig, &["--owner-terminal", required]);
+        assert_eq!(out.status.code(), Some(2));
+    }
+    for other in ["--terminal", "--open"] {
+        let mut args = vec!["--port", "0", "--tailscale", "--control"];
+        args.extend(["--owner-terminal", other]);
+        let out = refused(&rig, &args);
+        let said = text(&out);
+        assert_eq!(out.status.code(), Some(2), "{said}");
+        assert!(said.contains("cannot be used with"), "{said}");
+    }
+
+    let start = |more: &[&str]| {
+        let mut web = Web::with(&rig, &[&["--tailscale", "--control"], more].concat());
+        web.door = Some(socket.clone());
+        web
+    };
+    let named = |login: &str| format!("Tailscale-User-Login: {login}\r\n");
+    let owner = named(OWNER);
+    // Whether the page is offered a terminal, and what a request for one gets. No project of
+    // this id exists, so no shell of this computer is ever opened.
+    let may = |web: &Web, identity: &str, allowed: bool| {
+        let got = web.send("GET", "/api/v1/overview", identity, "");
+        assert_eq!(got.status, 200, "{identity}: {}", got.body);
+        assert_eq!(got.json()["terminal"], allowed, "{identity}");
+        assert!(!got.body.contains(OWNER), "{}", got.body);
+        let open = json!({"action": "open", "program": "shell"});
+        let screen = json!({"action": "screen", "pane": "none"});
+        let asked = [
+            (open, "unknown project `p00000000`"),
+            (screen, "terminal not open here"),
+        ];
+        for (body, missing) in asked {
+            let path = "/api/v1/projects/p00000000/terminal";
+            let headers = web.ours() + identity;
+            let got = web.send("POST", path, &headers, &body.to_string());
+            assert!(!got.body.contains(OWNER), "{}", got.body);
+            if allowed {
+                let why = got.refused().2;
+                assert_eq!((got.status, why.as_str()), (404, missing), "{identity}");
+            } else {
+                assert_eq!(got.status, 403, "{identity}: {}", got.body);
+            }
+        }
+    };
+
+    // Without the policy neither who Tailscale names nor a control login is enough.
+    let mut web = start(&[]);
+    web.log_in();
+    let control = web.cookie.clone();
+    may(&web, &owner, false);
+    rig.cli(&["web", "stop"]);
+    drop(web);
+
+    // A cached network reading never grants terminal access.
+    let mut unknown = net.clone();
+    unknown["Self"]["Tags"] = json!(["tag:server"]);
+    rig.put("net.json", &unknown.to_string());
+    let fail = refused(&rig, &["--tailscale", "--control", "--owner-terminal"]);
+    assert_eq!(fail.status.code(), Some(1));
+    assert!(text(&fail).contains("verified personal owner"));
+    rig.put("net.json", &net.to_string());
+    // The login from before gets it with the policy, also after another restart.
+    for _ in 0..2 {
+        let mut web = start(&["--owner-terminal"]);
+        web.cookie = control.clone();
+        may(&web, &owner, true);
+        let other = named("other@example.test");
+        let wrong = [
+            String::new(),
+            named(""),
+            other.clone(),
+            named(&format!("{OWNER}.evil")),
+            named(&format!("{OWNER}, other@example.test")),
+            owner.repeat(2),
+            owner.clone() + &other,
+            other + &owner,
+        ];
+        for identity in &wrong {
+            may(&web, identity, false);
+        }
+        rig.cli(&["web", "stop"]);
+    }
+
+    let mut web = start(&["--owner-terminal"]);
+    let status = rig.json(&["web", "status"]);
+    assert_eq!(status["server"]["owner_terminal"], true);
+    assert!(!status.to_string().contains(OWNER));
+    assert!(
+        !rig.cli(&["web", "link", "--control", "--terminal"])
+            .status
+            .success()
+    );
+    // A login that only reads, through Tailscale.
+    let link = rig.json(&["web", "link"]);
+    web.code = link["code"].as_str().unwrap().into();
+    web.log_in();
+    may(&web, &owner, false);
+    // A control login at the port of this computer, where anyone can write that header.
+    let link = rig.json(&["web", "link", "--control"]);
+    web.code = link["code"].as_str().unwrap().into();
+    web.door = None;
+    web.cookie.clear();
+    web.log_in();
+    assert_eq!(web.read("/overview")["read_only"], false);
+    may(&web, &owner, false);
+
+    let status = text(&rig.cli(&["web", "status"]));
+    assert!(!status.contains(OWNER), "{status}");
+    let dir = socket.parent().unwrap();
+    for file in ["server.json", "logins.json", "../cache/tailnet.json"] {
+        assert!(!fs::read_to_string(dir.join(file)).unwrap().contains(OWNER));
+    }
+    let log = fs::read_to_string(dir.join("actions.jsonl")).unwrap_or_default();
+    assert!(!log.contains(OWNER));
+}
+
 /// Where nobody tells whose a connection to this computer is, only Tailscale's door acts.
 #[cfg(not(target_os = "linux"))]
 #[test]

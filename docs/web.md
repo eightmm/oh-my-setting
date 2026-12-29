@@ -258,8 +258,26 @@ oms web --control --terminal              # opt in at startup; do not use --open
 oms web link --control --terminal         # explicitly grant another login
 ```
 
-A normal control login cannot read or type into the panel. The extra grant expires in eight
-hours or at logout or server restart. This does not shorten the underlying control login.
+In this mode a normal control login cannot read or type into the panel. The extra grant
+expires in eight hours or at logout or server restart. This does not shorten the control login.
+
+For a personal, untagged Tailscale computer there is a **different** opt-in:
+
+```sh
+oms web --tailscale --control --owner-terminal
+oms web link --control        # only when you need a new control login
+```
+
+Use the HTTPS address through Tailscale Serve. A control login you already have there works
+on reload, including after a clean restart with the same option. There is no separate shell
+code or eight-hour timer. Logout, revocation or expiry of the web login ends access. On
+startup OMS checks the owner with the local Tailscale daemon. Each request must carry that
+exact login from Serve. Restart after changing the server's Tailscale account. No shell for
+read-only logins, other accounts, missing identity, or the local port, even with a control
+cookie. Do not put another proxy in front of this mode. Never share the login: **a lost or
+compromised device signed into both accounts can run commands as you**. To turn this off,
+restart without `--owner-terminal`.
+
 Choose Shell, Claude, Codex or AGY and confirm. The CLI shortcuts require a subscription
 reading from `oms status` within five minutes, project permission and overage off. The check
 is at launch, not continuous billing supervision. CLI settings can change during a session.

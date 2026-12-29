@@ -5,6 +5,7 @@ use super::{
     act::{self, Done},
     hex,
     http::Refusal,
+    login::Known,
     random, talk,
 };
 use hyper::StatusCode;
@@ -16,7 +17,7 @@ use oms_core::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{ffi::OsString, os::unix::fs::MetadataExt, path::Path, time::Duration};
+use std::{ffi::OsString, os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
 
 #[derive(Deserialize)]
@@ -75,7 +76,7 @@ pub struct Panes(Mutex<Vec<Pane>>);
 
 struct Pane {
     id: String,
-    login: String,
+    login: Arc<()>,
     project: String,
     program: String,
     server: ProcessId,
@@ -95,8 +96,8 @@ fn directory(root: &Path) -> Result<(u64, u64), Refusal> {
     Ok((meta.dev(), meta.ino()))
 }
 
-fn authorised(server: &Server, login: &str) -> Result<(), Refusal> {
-    if server.terminal && server.logins.terminal(login) {
+fn authorised(server: &Server, login: &Known) -> Result<(), Refusal> {
+    if server.terminal && server.logins.terminal(login, server.owner.is_some()) {
         Ok(())
     } else {
         Err(Refusal::new(
@@ -118,7 +119,13 @@ impl Panes {
             .any(|p| p.project == project && process::is_alive(&p.server)))
     }
 
-    pub async fn run(&self, server: &Server, login: &str, project: &str, action: &Action) -> Done {
+    pub async fn run(
+        &self,
+        server: &Server,
+        login: &Known,
+        project: &str,
+        action: &Action,
+    ) -> Done {
         // Serialize open, check and send. Never queue old keystrokes behind a stalled disk.
         let mut panes = self
             .0
@@ -127,7 +134,7 @@ impl Panes {
         authorised(server, login)?;
         panes.retain(|p| process::is_alive(&p.server));
         let ours = |p: &&mut Pane| {
-            p.login == login
+            Arc::ptr_eq(&p.login, &login.id)
                 && p.project == project
                 && match action {
                     Action::Open { program } => p.program == *program,
@@ -220,7 +227,7 @@ impl Panes {
 impl Pane {
     async fn open(
         server: &Server,
-        login: &str,
+        login: &Known,
         project: &str,
         program: &str,
     ) -> Result<Self, Refusal> {
@@ -280,7 +287,7 @@ impl Pane {
             .ok_or_else(|| conflict("the terminal did not stay open"))?;
         Ok(Self {
             id,
-            login: login.to_string(),
+            login: login.id.clone(),
             project: project.to_string(),
             program: program.to_string(),
             server,

@@ -186,7 +186,7 @@ export class Console {
 
   terminal() {
     if (!this.project) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
-    if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. Both the server and the login need --control --terminal.");
+    if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.");
     const off = this.busy || Boolean(this.error);
     return [
       h("div.tools", { "data-key": "open" }, PROGRAMS.map(([program, name]) => button(`${name}\u2026`, () => this.start(program, name), this.busy))),
