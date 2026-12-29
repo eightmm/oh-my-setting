@@ -1107,6 +1107,17 @@ fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
     );
     let goals = web.read(&format!("/projects/{theirs}/goals"));
     assert_eq!(goals["goals"][0]["state"], "paused", "{goals}");
+    // A new one does not wait for the next look at everything, a minute later.
+    let new = rig.home.join("new");
+    rig.git(&["clone", "-q", ".", new.to_str().unwrap()]);
+    let mut run = record(&rig, "r3", 0, RunStatus::Succeeded);
+    run.cwd = new.display().to_string();
+    save(&store, &run);
+    let began = Instant::now();
+    eventually("the new one is there", || {
+        names("/projects") == ["Second", "new"]
+    });
+    assert!(began.elapsed() < Duration::from_secs(20));
 }
 
 #[test]
@@ -2346,7 +2357,7 @@ fn a_patch_is_applied_once_as_it_was_shown() {
     let unknown = "`b.txt` is not among the files of this change";
     refused(json!({"files": ["b.txt"]}), "refused", unknown);
     let mine = "this run belongs to another project, or to one that OMS has not listed yet, which \
-                takes a minute or two; reload the page then";
+                takes some seconds; reload the page then";
     for project in [json!("p00000000"), Value::Null] {
         refused(json!({"project": project}), "refused", mine);
     }

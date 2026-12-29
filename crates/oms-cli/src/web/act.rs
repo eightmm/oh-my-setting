@@ -671,7 +671,7 @@ fn placed(
     let own = known.of(run).filter(|e| Some(&*e.id) == project);
     let own = own.ok_or_else(|| {
         let why = "this run belongs to another project, or to one that OMS has not listed yet, \
-                   which takes a minute or two; reload the page then";
+                   which takes some seconds; reload the page then";
         Refusal::new(StatusCode::CONFLICT, "refused", why)
     })?;
     // The project may have been listed only after a clone took its place: then its Git

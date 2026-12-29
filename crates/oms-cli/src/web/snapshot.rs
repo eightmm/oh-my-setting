@@ -5,11 +5,16 @@ use super::http::Refusal;
 use crate::session;
 use hyper::StatusCode;
 use oms_core::{
-    projects::registry::{self, Registry, Row, Waiting},
+    projects::{
+        Session,
+        registry::{self, Registry, Row, Waiting},
+    },
     store::Store,
     types::{Failure, RunRecord},
 };
 use std::{
+    collections::BTreeSet,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::SeqCst},
@@ -25,8 +30,27 @@ use tokio::{
 /// How long one is good for if nothing is known to have changed.
 const FRESH: Duration = Duration::from_secs(2);
 const WAIT: Duration = Duration::from_secs(3);
-/// New projects are looked for this often.
+/// Projects are looked for this often: in all records, for what is new, moved or renamed.
 const DISCOVER: Duration = Duration::from_secs(60);
+/// And this long after the last time, if something runs in none that is known.
+const SOON: Duration = Duration::from_secs(3);
+
+/// The last look for projects.
+struct Look {
+    began: Instant,
+    at: i64,
+    /// Where something runs that this look found no project for.
+    outside: BTreeSet<String>,
+}
+
+/// The directories of sessions, and of runs since then, that are in no project of the list.
+fn outside(store: &Store, registry: &Registry, all: &[Session], since: i64) -> BTreeSet<String> {
+    let runs = store.recent(since).into_iter();
+    let runs = runs.filter(|r| r.remote.is_none() && registry.of(r).is_none());
+    let of = |s: &&Session| registry.owner(Path::new(&s.directory), s.used_at).is_none();
+    let sessions = all.iter().filter(of).map(|s| s.directory.clone());
+    runs.map(|r| r.cwd).chain(sessions).collect()
+}
 
 pub struct Snapshot {
     pub at: i64,
@@ -150,7 +174,7 @@ fn work(
     to: &watch::Sender<State>,
     late: impl Fn(),
 ) {
-    let mut discovered = None;
+    let mut last = None;
     while asked.recv().is_ok() {
         let now = generation.load(SeqCst);
         // Asked for while the last one was worked out, which will do.
@@ -159,7 +183,7 @@ fn work(
         }
         let began = Instant::now();
         to.send_modify(|s| s.since = Some(began));
-        let read = read(store, &mut discovered, began, now);
+        let read = read(store, &mut last, began, now);
         let mut owed = None;
         to.send_modify(|s| {
             s.since = None;
@@ -179,19 +203,23 @@ fn work(
 
 fn read(
     store: &Store,
-    discovered: &mut Option<Instant>,
+    last: &mut Option<Look>,
     began: Instant,
     generation: u64,
 ) -> Result<Snapshot, Failure> {
     let at = oms_core::now();
     let sessions = session::sessions();
-    let registry = if discovered.is_none_or(|at| at.elapsed() >= DISCOVER) {
-        let found = registry::discover(store, &sessions, at)?;
-        *discovered = Some(began);
-        found
-    } else {
-        registry::load(store)?
-    };
+    let mut registry = registry::load(store)?;
+    let due = last.as_ref().is_none_or(|l| {
+        let since = l.began.elapsed();
+        let new = || !outside(store, &registry, &sessions, l.at).is_subset(&l.outside);
+        since >= DISCOVER || (since >= SOON && new())
+    });
+    if due {
+        registry = registry::discover(store, &sessions, at)?;
+        let outside = outside(store, &registry, &sessions, at - 60);
+        *last = Some(Look { began, at, outside });
+    }
     let rows = registry::board(store, &registry, "", sessions, at);
     let (inbox, inbox_total) = registry::inbox(store, &registry, at);
     Ok(Snapshot {

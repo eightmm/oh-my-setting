@@ -87,8 +87,8 @@ It can
   while one runs. After 120 seconds it is given up.
 
 A patch goes only where OMS knows the repository that it was made in: not into a clone at the
-same path, also after you moved the original. A project that is new to OMS takes a minute or two
-until then.
+same path, also after you moved the original. A project that is new to OMS takes a few
+seconds until then, and a new name or place a minute or two.
 
 The page asks before each of these but a message, once, and sends it once. The buttons are on the page of the
 run, or of the machine, those for a patch above the patch itself. Before the question for a patch
@@ -244,8 +244,8 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
 ## What it shows, and what not
 
 - Projects are those of `oms projects list --all`, with the names, pins and places they have
-  there; an archived one is shown on request. A new one, or a new name, takes a minute or two to
-  appear.
+  there; an archived one is shown on request. A new one appears within
+  seconds, and a new name takes a minute or two.
 - An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
 - Other machines are shown as OMS last saw them, with the time. The page of one has
   what OMS keeps of it, your limits for jobs there, and what OMS started there. Opening a page
