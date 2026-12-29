@@ -772,17 +772,17 @@ esac
     page.on("request", (req) => { if (req.url().includes("/runs?session=")) reads.push(req.url()); });
     await t.go("#/session/s-open");
     await t.says("Which file is it?");
-    await page.locator(".agents .signal").waitFor();
+    await page.locator(".top .ways .signal").waitFor();
     const draft = page.locator(".write textarea");
     await draft.fill("Do not send");
     ok("no agent history read before opening", !reads.length);
-    await page.locator(".top .agents").click();
-    await t.until("only this session's three subagents", async () => (await page.locator(".worker").count()) === 3);
+    await page.locator('.top [data-tab="agents"]').click();
+    await t.until("only this session's three subagents", async () => (await page.locator(".team a.row").count()) === 3);
     const panel = await t.text(".console");
     ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
     await t.look("agents");
     await page.keyboard.press("Escape");
-    await t.until("Escape returns to Agents", async () => !await page.locator(".console").count() && await page.locator(".top .agents").evaluate((e) => document.activeElement === e));
+    await t.until("Escape returns to Agents", async () => !await page.locator(".console").count() && await page.locator('.top [data-tab="agents"]').evaluate((e) => document.activeElement === e));
     ok("the draft survived the panel", await draft.inputValue() === "Do not send" && !pi.got.length);
     await page.setViewportSize({ width: 360, height: 720 });
     await page.locator(".switcher").click();
@@ -791,8 +791,11 @@ esac
     await page.locator(".switcher").click();
     await page.locator('.projs a[href="#/session/s-open"]').click();
     await t.until("the draft belongs to its own conversation", async () => await draft.inputValue() === "Do not send");
-    await page.locator(".top .agents").click();
-    await page.locator('.worker[data-key="rfailed"]').click();
+    await page.locator('.top [data-tab="agents"]').click();
+    await page.locator('.team a.row[data-key="rfailed"]').click();
+    await t.until("the run is read beside the conversation", async () => page.url().endsWith("/s-open") && (await t.text(".console")).includes("Open as a page"));
+    await t.look("agent-in-panel");
+    await page.locator('.console a:text-is("Open as a page")').click();
     await t.until("a worker opens its run", async () => page.url().includes("#/run/rfailed"));
     return [home, f];
   },
@@ -801,7 +804,7 @@ esac
     const { home, f, t, pi } = await talking(browser);
     await t.look("session");
     // Its head is one line; the rest is a press away.
-    ok("the session title stays concise beside Agents", (await t.text(".talk > .top h1")).trim() === "fix the greeting" && (await t.text(".top .agents")).trim() === "Agents", await t.text(".talk > .top"));
+    ok("the session title stays concise beside Agents", (await t.text(".talk > .top h1")).trim() === "fix the greeting" && (await t.text('.top [data-tab="agents"]')).trim() === "Agents", await t.text(".talk > .top"));
     await t.page.click(".talk .down");
     ok("and in which terminal it is, once pressed", /Model[^]*In a terminal/.test(await t.page.locator("#about:popover-open").innerText()));
     await t.page.keyboard.press("Escape");
@@ -970,7 +973,7 @@ esac
     ok("its state is in view", note > 60 && note <= edge + 1, `${note} ${edge}`);
     pi.now("delivered"); pi.now("begun");
     // While Pi works.
-    await page.click("text=When it is done");
+    await page.selectOption('[aria-label="When Pi reads it"]', "after");
     await send("then commit");
     await t.says("Pi has it and reads it when it is done.");
     await shot("queued");
@@ -1263,7 +1266,7 @@ esac
       await sleep(200);
       const place = await page.evaluate(() => {
         const at = (q) => document.querySelector(q).getBoundingClientRect();
-        return { top: at(".talk > .top").bottom, box: at(".box").top, end: at(".write textarea").bottom, foot: at(".links").top || innerHeight };
+        return { top: at(".talk > .top").bottom, box: at(".box").top, end: at(".write textarea").bottom, foot: innerHeight };
       });
       ok(`with a keyboard at ${width} what was said can be read beside the field`, place.box - place.top >= 66 && place.end <= place.foot, JSON.stringify(place));
     }
@@ -1272,8 +1275,8 @@ esac
     await t.until("the commands are listed above the keyboard", () => page.locator('.tools[data-key="commands"]').isVisible());
     // As low without one, such as a window beside others.
     await page.evaluate(() => document.activeElement.blur());
-    ok("a low window without a keyboard keeps its ways and what stands above the field", await page.locator(".links").isVisible() && await page.locator('.tools[data-key="standing"]').isVisible());
-    await page.click('.tools[data-key="standing"] button[aria-label="More commands"]');
+    ok("a low window without a keyboard keeps how Pi stands and the ways into the panel", await page.locator(".write .standing").isVisible() && await page.locator(".top .ways").isVisible());
+    await box.fill("");
     await page.setViewportSize({ width: 1440, height: 900 });
     if (opt.browser === "chromium") {
       const cdp = await t.context.newCDPSession(page);
@@ -1323,16 +1326,16 @@ esac
     ok("where the focus is can be seen", ring === "solid", ring);
     await page.evaluate(() => { document.querySelector("#said").textContent = ""; });
     await page.keyboard.type("by keys");
-    // Dictation and its settings stand before Send where the browser supports them.
+    // Pictures, when Pi reads it, Stop and dictation stand between the field and Send.
     const send = () => page.evaluate(() => document.activeElement.matches(".write button.main"));
-    for (let i = 0; i < 3 && !(await send()); i++) await page.keyboard.press("Tab");
+    for (let i = 0; i < 6 && !(await send()); i++) await page.keyboard.press("Tab");
     ok("then the button", await send());
     await page.keyboard.press("Enter");
     await t.until("it is sent once", async () => pi.got.length === had + 1);
     ok("the focus stays on it", await send());
     ok("it is said aloud", await t.until("aloud", async () => /Pi has it/.test(await page.locator("#said").textContent())), await page.locator("#said").textContent());
     await t.until("the next one can be written", async () => (await box.getAttribute("readonly")) === null);
-    for (let i = 0; i < 3 && (await on()) !== "TEXTAREA"; i++) await page.keyboard.press("Shift+Tab");
+    for (let i = 0; i < 6 && (await on()) !== "TEXTAREA"; i++) await page.keyboard.press("Shift+Tab");
     await page.keyboard.type("x"); await page.keyboard.press("Escape");
     ok("Escape leaves the field and keeps the text", (await on()) !== "TEXTAREA" && (await box.inputValue()) === "x");
     const names = await page.evaluate(() => [...document.querySelectorAll("#main :is(button, a, textarea, select, input)")].filter((e) => !(e.getAttribute("aria-label") || e.textContent.trim())).length);
@@ -1345,8 +1348,8 @@ esac
     await phone.page.keyboard.type("from the phone");
     await phone.page.locator('.write button:text-is("Send")').tap();
     await phone.says("Pi has it.");
-    const seen = await phone.page.evaluate(() => { const [b, n] = [".write textarea", ".links"].map((s) => document.querySelector(s).getBoundingClientRect()); return [b.bottom, n.top, innerHeight, parseFloat(getComputedStyle(document.querySelector("textarea")).fontSize)]; });
-    ok("the box stands above the bar, in letters that do not zoom", seen[0] <= seen[1] && seen[1] < seen[2] && seen[3] >= 16, seen);
+    const seen = await phone.page.evaluate(() => { const [b, n] = [".write", ".top .ways"].map((s) => document.querySelector(s).getBoundingClientRect()); return [n.bottom, b.top, b.bottom, innerHeight, parseFloat(getComputedStyle(document.querySelector("textarea")).fontSize)]; });
+    ok("the box is whole at the end of the window, in letters that do not zoom", seen[0] < seen[1] && seen[2] <= seen[3] && seen[4] >= 16, seen);
     if (opt.out) await phone.page.screenshot({ path: join(opt.out, "phone.png") });
     await phone.go("#/projects");
     if (opt.browser === "chromium") ok("a phone is not told of a key", !(await phone.page.getAttribute("input[type=search]", "placeholder")).includes("(/)"));
@@ -1602,7 +1605,7 @@ esac
       const draft = page.locator(".write textarea");
       await draft.fill("keep this draft");
 
-      await page.locator(".box").getByRole("button", { name: "Terminal", exact: true }).click();
+      await page.locator(".top").getByRole("button", { name: "Terminal", exact: true }).click();
       await page.locator(".console").getByRole("button", { name: "Shell" }).click();
       await page.getByRole("dialog").getByRole("button", { name: "Open terminal" }).click();
 

@@ -1369,7 +1369,9 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   button(draw(), "Stop").onclick();
   await until("it is told", () => text().includes("Pi was asked to stop."));
   assert.deepEqual([sent[0].path, sent[0].turn, sent[0].boot], [`/sessions/${ID}/stop`, chat.stop.turn, chat.stop.boot]);
-  button(draw(), "When it is done").onclick();
+  const reads = selects(draw()).find((n) => n["aria-label"] === "When Pi reads it");
+  assert.equal(reads.childNodes.length, 2);
+  reads.onchange({ target: { value: "after" } });
   type("then commit");
   press();
   await until("it is sent", () => sent.length === 2);
@@ -2430,6 +2432,7 @@ function panel(t, project = "p1", allowed = true) {
   answer = async (path) => {
     await state.slow?.promise;
     if (state.down) throw new TypeError("no server");
+    if (path === "/gpu") return { state: "none", cards: [] };
     if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
     if (["type", "resize"].includes(sent.at(-1)?.action)) state.seq++;
     return { result: "ok", pane: "%1", seq: state.seq, screen: state.screen, program: "shell", cols: 80, rows: 24, x: 1, y: 1 };
@@ -2540,16 +2543,44 @@ test("Agents uses just the visible session page, including on a read-only login"
   assert.equal(draw(), null);
   assert.deepEqual(asked, []);
   view.show("agents");
-  await until("the two agents", () => draw().find("worker").length === 2);
+  const runs = () => all(draw(), "a").map((a) => a.href).filter((href) => href?.startsWith("#/run/"));
+  await until("the two agents", () => runs().length === 3);
   const page = draw();
-  assert.deepEqual(page.find("worker").map((a) => a.href), ["#/run/r1", "#/run/r2"]);
-  assert.match(page.textContent, /Team · 2 agents.*running.*check failed/);
-  assert.doesNotMatch(page.textContent, /Another session|A command/);
-  all(page, "button").find((b) => b.textContent === "Earlier agents").onclick();
+  assert.deepEqual(runs(), ["#/run/r1", "#/run/r2", "#/run/r4"], "agents first, then what was only run");
+  assert.match(page.textContent, /Team · 2 agents.*running.*check failed.*Commands.*A command/);
+  assert.doesNotMatch(page.textContent, /Another session|could not be matched/);
+  all(page, "button").find((b) => b.textContent === "Earlier").onclick();
   await until("earlier page", () => draw().textContent.includes("cancelled"));
   view.close();
   assert.equal(draw(), null);
   assert.deepEqual(asked, [path, `${path}&before=1.r2`]);
+  assert.deepEqual(sent, []);
+});
+
+test("a run is read in the panel, beside the conversation, and one step back leads to the list", async (t) => {
+  forget();
+  const { view } = panel(t);
+  const run = made(1, { id: "r1", session: "s-1", status: "succeeded", provider: "sample", task: "Review" });
+  answer = (path) => (path.startsWith("/projects/p1/runs") ? { runs: [run], next: null } : path === "/runs/r1" ? { run, seq: 1 } : {});
+  const draw = () => { begin(); const node = view.render("p1", false, "s-1"); settle(); return node; };
+  view.show("agents");
+  const press = (href, more = {}) => {
+    let kept = true;
+    const a = { getAttribute: () => href, closest: () => a };
+    every_node(draw(), (n) => n.className === "inside")[0].onclick({ target: a, preventDefault: () => { kept = false; }, button: 0, ...more });
+    return kept;
+  };
+  await until("the run", () => /Review/.test(draw().textContent));
+  assert.equal(press("#/run/r1", { ctrlKey: true }), true, "another tab is the browser's");
+  assert.equal(press("#/project/p1"), true, "only runs are read here");
+  assert.equal(view.run, null);
+  assert.equal(press("#/run/r1"), false);
+  await until("it is read", () => /All agents.*Open as a page/.test(draw().textContent) && asked.includes("/runs/r1"));
+  view.back();
+  assert.equal(view.run, null);
+  assert.equal(view.open, true);
+  view.back();
+  assert.equal(draw(), null);
   assert.deepEqual(sent, []);
 });
 
@@ -2561,8 +2592,9 @@ test("without permission or a project no terminal is offered, and unknown resour
   denied.view.render(null, true);
   assert.match(denied.view.render(null, true).textContent, /no project/);
   denied.view.show("resources");
-  await until("read", () => denied.view.host);
-  assert.match(denied.view.render(null, true).textContent, /1, unknown, 3.*unknown of 2\.0 GiB.*unknown/);
+  const shown = () => { begin(); const { textContent } = denied.view.render(null, true); settle(); return textContent; };
+  await until("read", () => /1, unknown, 3/.test(shown()));
+  assert.match(shown(), /This computer.*Memory.*unknown.*Swap free.*unknown of unknown.*CPU unknown, I\/O unknown/);
   assert.deepEqual(sent, []);
 });
 

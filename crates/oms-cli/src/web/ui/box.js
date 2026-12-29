@@ -340,7 +340,7 @@ export class Box {
   }
 
   /// Nothing can be sent while it is `off`. `when` is asked at the moment of sending.
-  render({ label, hint, name = "Send", off = false, when = () => "now", sees }) {
+  render({ label, hint, name = "Send", off = false, when = () => "now", sees, foot }) {
     const { r, way } = this;
     this.sees = sees;
     const pictures = way && !way.doubt ? way.pictures : r.pictures;
@@ -360,9 +360,6 @@ export class Box {
         // The button is gone: by the keyboard one goes on in the box.
         if (!e.detail) this.el.focus();
       })),
-      sees && h("label.add", { title: "Add pictures" }, h("span", { "aria-hidden": "true" }, "+"),
-        h("input", { type: "file", accept: "image/*", multiple: true, "aria-label": "Add pictures", disabled: Boolean(way),
-          onchange: (e) => { const all = [...e.target.files]; e.target.value = ""; this.add(all); } })),
       h("textarea", { "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way), spellcheck: "false", "aria-keyshortcuts": "Control+Enter Meta+Enter",
         oninput: (e) => {
           const { r } = this;
@@ -379,8 +376,13 @@ export class Box {
           e.preventDefault();
           if (!off) this.press(when());
         } }),
-      voice && voice.trigger(waits),
-      h("button.main", { type: "button", "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null, onclick: () => { if (!off) this.press(when()); } }, name),
+      h("div.bar", null,
+        sees && h("label.add", { title: "Add pictures" }, h("span", { "aria-hidden": "true" }, "+"),
+          h("input", { type: "file", accept: "image/*", multiple: true, "aria-label": "Add pictures", disabled: Boolean(way),
+            onchange: (e) => { const all = [...e.target.files]; e.target.value = ""; this.add(all); } })),
+        foot || h("span.standing"),
+        voice && voice.trigger(waits),
+        h("button.main", { type: "button", "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null, onclick: () => { if (!off) this.press(when()); } }, name)),
       voice && !waits && voice.panel(),
       h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding the picture\u2026") : none ? note("quiet", none) : null));
   }

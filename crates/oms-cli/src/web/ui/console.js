@@ -1,11 +1,14 @@
-// The panel beside a conversation: its agents, a project terminal and the host's resources.
+// The panel beside a conversation: its agents, its project, a terminal there and this computer.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
 import { h, icon, known, some, when } from "./dom.js";
-import { get, post, use } from "./api.js";
+import { post, refresh, use } from "./api.js";
 import { ask, button } from "./act.js";
-import { command, facts, live, note, outcome, part, to } from "./parts.js";
+import { here } from "./computers.js";
+import { command, facts, live, note, part, project as projectOf, runRow, section, to } from "./parts.js";
+import { changes, checkout, goals } from "./project.js";
+import { runView } from "./run.js";
 
-const EVERY = 2000;
+const EVERY = 5000;
 const PROGRAMS = [["shell", "Shell"], ["claude", "Claude"], ["codex", "Codex"], ["agy", "AGY"]];
 const visible = () => document.visibilityState === "visible";
 const bytes = new TextEncoder();
@@ -16,43 +19,42 @@ const size = (mib) => (typeof mib !== "number" ? "unknown" : mib < 1024 ? `${mib
 const free = (left, all) => `${size(left)} of ${size(all)}`;
 const percent = (n) => (typeof n === "number" ? `${n}%` : "unknown");
 
-const TABS = [["agents", "Agents"], ["terminal", "Terminal"], ["resources", "Resources"]];
+const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"], ["resources", "Computer", "machines"]];
+/// Whether the panel stays open from one conversation to the next, in this browser, and where.
+const KEY = "oms-panel";
+let kept = { open: false, tab: "agents" };
+try {
+  const was = JSON.parse(localStorage.getItem(KEY));
+  if (TABS.some(([tab]) => tab === was?.tab)) kept = { open: was.open === true, tab: was.tab };
+} catch { /* not stored */ }
+function keep(more) {
+  kept = { ...kept, ...more };
+  try { localStorage.setItem(KEY, JSON.stringify(kept)); } catch { /* until the page is closed */ }
+}
+const wide = matchMedia("(min-width: 1001px)");
 
-// Team membership comes from the run, not its provider, timing or task text.
+// Team membership comes from the run, not its provider, timing or task text. Those that were sent alone stand in one list.
 function roster(runs) {
-  const teams = new Map();
-  for (const run of runs) {
-    const key = run.group ? `team ${run.group}` : run.id;
-    if (!teams.has(key)) teams.set(key, []);
-    teams.get(key).push(run);
-  }
-  const active = (team) => team.some(live);
-  return [...teams.values()].sort((a, b) => Number(active(b)) - Number(active(a))).map((team) => {
-    const { group, id } = team[0];
-    return h("div.team", { "data-key": group ? `team ${group}` : id },
-      group && h("h3", { title: group }, "Team · ", some(team.length, "agent")),
-      team.map((r) => h("a.worker", { href: to.run(r.id), "data-key": r.id },
-        h("div", null, h("b", null, r.provider || r.action || "Agent"), outcome(r)),
-        h("span.task", null, r.task || "No task text"),
-        h("div.quiet", null, h("span", null, r.model || r.action), when(r.created_at)),
-        live(r) && r.activity && h("span.activity", null, r.activity))));
-  });
+  const teams = Map.groupBy(runs, (run) => run.group ?? "");
+  const active = ([, team]) => team.some(live);
+  return [...teams].sort((a, b) => Number(active(b)) - Number(active(a))).map(([group, team]) => h("div.team", { "data-key": `team ${group}` },
+    group && h("h3", { title: group }, "Team \u00b7 ", some(team.length, "agent")),
+    h("div.rows", null, team.map(runRow))));
 }
 
 export class Console {
   constructor(draw) {
     this.draw = draw;
     this.open = false;
-    this.tab = "terminal";
+    this.tab = kept.tab;
+    this.run = null; // {id, view}: the run that is read in the panel
     this.epoch = 0; // what was asked before a reset is dropped
     this.timer = 0;
     this.flight = null;
-    this.project = null;
+    this.id = null;
     this.allowed = false;
     this.heard = () => this.seen();
     this.forget();
-    this.host = null;
-    this.failed = null;
   }
 
   forget() {
@@ -82,32 +84,67 @@ export class Console {
     this.open = true;
     this.tab = tab;
     this.before = null;
-    clearTimeout(this.timer);
-    this.draw();
+    this.look(null);
+    keep({ open: true, tab });
     this.read();
   }
 
-  close() {
-    if (this.open) document.removeEventListener("visibilitychange", this.heard);
-    this.open = this.expanded = false;
-    this.forget();
-    this.host = null;
-    this.failed = null;
+  /// As it was in the conversation before, where it does not cover this one.
+  resume() {
+    if (kept.open && wide.matches && !this.open) this.show(kept.tab);
   }
+
+  /// `told` by the reader, or because the conversation is left.
+  close(told) {
+    if (this.open) document.removeEventListener("visibilitychange", this.heard);
+    if (told) keep({ open: false });
+    this.open = this.expanded = false;
+    this.run?.view.close();
+    this.run = null;
+    this.forget();
+  }
+
+  /// One step back: from a run to the list, and from there out of the panel.
+  back() {
+    if (this.run) this.look(null);
+    else { this.close(true); this.draw(); }
+  }
+
+  /// Reads a run here and not instead of the conversation. Null goes back to the list.
+  look(id, tab) {
+    if (this.run?.id !== id) {
+      this.run?.view.close();
+      this.run = id ? { id, view: runView(id, tab, this.draw) } : null;
+    } else this.run?.view.tab(tab);
+    clearTimeout(this.timer);
+    this.draw();
+    this.schedule();
+  }
+
+  /// A press on a run or on a part of it.
+  follow(e) {
+    const [, id, tab] = /^#\/run\/([^/]+)(?:\/(\w+))?$/.exec(e.target.closest?.("a")?.getAttribute("href") ?? "") ?? [];
+    if (!id || e.ctrlKey || e.metaKey || e.shiftKey || e.button) return;
+    e.preventDefault();
+    this.look(decodeURIComponent(id), tab);
+  }
+
+  event(name, e) { this.run?.view.event(name, e); }
 
   seen() {
     if (!visible()) { clearTimeout(this.timer); this.keys = ""; }
-    else if (!(this.tab === "resources" ? this.failed : this.error)) this.read();
+    else if (!this.error) this.read();
   }
 
   /// The next look, if there is something to look at. A failure ends it until the user asks.
   schedule() {
     clearTimeout(this.timer);
-    if (!this.open || this.tab === "agents" || !visible() || this.flight) return;
-    const resources = this.tab === "resources";
-    if (resources ? this.failed : !this.pane || !this.allowed || this.error) return;
-    const delay = this.keys || this.size ? 20 : Math.min(1500, 85 * (1 + this.idle));
-    this.timer = setTimeout(() => this.read(), resources ? EVERY : delay);
+    if (!this.open || !visible() || this.flight) return;
+    if (this.tab !== "terminal") {
+      if (this.tab === "resources" || this.run) this.timer = setTimeout(() => this.read(), EVERY);
+    } else if (this.pane && this.allowed && !this.error) {
+      this.timer = setTimeout(() => this.read(), this.keys || this.size ? 20 : Math.min(1500, 85 * (1 + this.idle)));
+    }
   }
 
   /// One request at a time. `send` is called when its turn has come.
@@ -128,6 +165,11 @@ export class Console {
 
   /// The terminal owns its DOM, including the IME textarea. Morph leaves this slot alone.
   drawn(main) {
+    if (this.run) {
+      const panel = main.querySelector(".console");
+      if (panel) this.run.view.drawn(panel);
+      if (this.placed !== this.run) { this.placed = this.run; panel?.querySelector(".console-body")?.scrollTo?.(0, 0); }
+    }
     if (!this.open || this.tab !== "terminal" || !this.pane || this.slot) return;
     const slot = main.querySelector('[data-slot="pty"]');
     if (!slot) return;
@@ -159,12 +201,12 @@ export class Console {
   }
 
   read() {
-    if (!this.open || this.tab === "agents" || this.flight || this.busy || document.visibilityState !== "visible") return;
-    if (this.tab === "resources") {
-      const path = this.project ? `/resources?project=${encodeURIComponent(this.project)}` : "/resources";
-      return this.request(() => get(path),
-        (host) => { this.host = host; this.failed = null; this.draw(); },
-        (e) => { this.failed = e.message; this.draw(); });
+    if (!this.open || this.flight || this.busy || !visible()) return;
+    if (this.tab !== "terminal") {
+      if (this.tab === "resources") for (const path of ["/resources", this.limits()]) refresh(path);
+      // The page hears of the output of one thing at a time, and that is the conversation.
+      else if (this.run && live(use(`/runs/${encodeURIComponent(this.run.id)}`).data?.run ?? {})) this.run.view.event("output", { id: this.run.id });
+      return this.schedule();
     }
     if (!this.pane || !this.allowed) return;
     const { pane, seq } = this;
@@ -199,7 +241,7 @@ export class Console {
   }
 
   async say(value) {
-    const reply = await post(`/projects/${encodeURIComponent(this.project)}/terminal`, value, { "X-OMS-Act": "1" });
+    const reply = await post(`/projects/${encodeURIComponent(this.id)}/terminal`, value, { "X-OMS-Act": "1" });
     if (!reply || reply.result !== "ok" || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
         || (value.pane && value.pane !== reply.pane) || (value.program && value.program !== reply.program)) throw new Error("the answer of the server cannot be read");
     return reply;
@@ -216,7 +258,7 @@ export class Console {
   }
 
   async launch(program) {
-    if (this.busy || !this.allowed || !this.open || !this.project || this.tab !== "terminal") return;
+    if (this.busy || !this.allowed || !this.open || !this.id || this.tab !== "terminal") return;
     this.forget();
     const epoch = this.epoch;
     this.busy = true;
@@ -231,45 +273,56 @@ export class Console {
 
   /// `project` is that of the conversation, or null; `allowed` whether this login may use a terminal.
   render(project, allowed, session) {
-    if (project !== this.project || Boolean(allowed) !== this.allowed) {
-      this.host = this.failed = this.before = null;
-      this.project = project;
+    if (project !== this.id || Boolean(allowed) !== this.allowed) {
+      this.before = null;
+      this.run?.view.close();
+      this.run = null;
+      this.id = project;
       this.allowed = Boolean(allowed);
       this.forget();
     }
     if (!this.open) return null;
-    const tabs = TABS.map(([tab, text]) =>
-      h("button", { type: "button", "aria-pressed": String(tab === this.tab), onclick: () => this.show(tab) }, text));
     const terminal = this.tab === "terminal";
     const expand = this.expanded ? "Restore" : "Expand";
-    return h("div.console", { class: terminal ? `shell-panel${this.expanded ? " expanded" : ""}` : null,
+    return h("div.console", { class: `${terminal ? "shell-panel" : ""}${this.expanded ? " expanded" : ""}`,
       role: "complementary", "aria-label": "Session tools", "data-key": "console" },
-      h("div.console-head", null, h("div.choice", { role: "group", "aria-label": "Panel" }, tabs),
-        terminal && h("button.expand", { type: "button", title: expand, "aria-label": expand, onclick: () => {
+      h("div.console-head", null, this.tabs(),
+        h("button.expand", { type: "button", title: expand, "aria-label": expand, onclick: () => {
           this.expanded = !this.expanded; this.draw(); this.display?.focus();
         } }, icon(this.expanded ? "restore" : "expand")),
-        h("button.dismiss", { type: "button", title: "Close", "aria-label": "Close", onclick: () => { this.close(); this.draw(); } }, icon("close"))),
-      h("div.console-body", { "data-key": this.tab }, this.tab === "agents" ? this.agents(session) : this.tab === "terminal" ? this.terminal() : this.resources()));
+        h("button.dismiss", { type: "button", title: "Close", "aria-label": "Close", onclick: () => { this.close(true); this.draw(); } }, icon("close"))),
+      h("div.console-body", { "data-key": `${this.tab} ${this.run?.id ?? ""}` }, this[this.tab](session)));
+  }
+
+  /// The ways into the panel: in the head of the conversation, and in its own while it is open.
+  tabs(active) {
+    return h("div.choice.ways", { role: "group", "aria-label": "Panel" }, TABS.map(([tab, text, sign]) =>
+      h("button", { type: "button", "data-tab": tab, title: text, "aria-label": tab === "agents" && active ? `${text}, at work` : text, "aria-pressed": String(this.open && tab === this.tab),
+        onclick: () => this.show(tab) }, icon(sign ?? tab), h("span", null, text), tab === "agents" && active && h("i.signal"))));
   }
 
   /// Only the visible page joins the same live updates as project history. No pane polling here.
   agents(session) {
-    if (!this.project || !session) return note("quiet", "No project is linked to this conversation.");
-    const path = `/projects/${encodeURIComponent(this.project)}/runs?session=${encodeURIComponent(session)}`;
+    if (!this.id || !session) return note("quiet", "No project is linked to this conversation.");
+    if (this.run) return [
+      h("div.tools", null, button("All agents", () => this.look(null)), h("a", { href: to.run(this.run.id) }, "Open as a page")),
+      h("div.inside", { onclick: (e) => this.follow(e) }, this.run.view.render())];
+    const path = `/projects/${encodeURIComponent(this.id)}/runs?session=${encodeURIComponent(session)}`;
     const page = (before) => { this.before = before; this.draw(); };
     const older = this.before ? `&before=${encodeURIComponent(this.before)}` : "";
-    return [this.before && button("Latest agents", () => page(null)),
+    return [this.before && button("Latest", () => page(null)),
       part(use(path + older), ({ runs, next }) => {
-        const mine = runs.filter((r) => r.session === session && !command(r));
-        return [h("h2", null, this.before ? "Earlier agents" : "In this session"),
-          mine.length !== runs.length && note("warn", "Some records could not be matched to this session."),
-          runs.length ? roster(mine) : note("quiet", this.before ? "No earlier agents." : "No subagents yet. Delegated tasks will appear here."),
-          next && button("Earlier agents", () => page(next))];
+        const mine = runs.filter((r) => r.session === session);
+        const [agents, commands] = [mine.filter((r) => !command(r)), mine.filter(command)];
+        return h("div.inside", { onclick: (e) => this.follow(e) },
+          agents.length ? roster(agents) : note("quiet", this.before ? "No earlier agents." : "No subagents yet. Delegated tasks will appear here."),
+          commands.length > 0 && section("Commands", null, h("div.rows", null, commands.map(runRow))),
+          next && button("Earlier", () => page(next)));
       })];
   }
 
   terminal() {
-    if (!this.project) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
+    if (!this.id) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
     if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.");
     return [
       h("div.programs", { role: "group", "aria-label": "Programs", "data-key": "open" }, PROGRAMS.map(([program, name]) =>
@@ -288,27 +341,31 @@ export class Console {
     ];
   }
 
+  limits() { return this.id ? `/resources?project=${encodeURIComponent(this.id)}` : "/resources"; }
+
+  /// Its files in Git, its goals and what was changed: the same as on its page.
+  project() {
+    const p = projectOf(this.id);
+    if (!p) return note("quiet", "This conversation belongs to no project.");
+    const files = checkout(p);
+    return [files && facts([["Files", files]], "wide"), goals(p.id, p.root), changes(p.id, p.root), h("p", null, h("a", { href: to.project(p.id) }, "Open the project"))];
+  }
+
   resources() {
-    const r = this.host;
+    const { data: r, error } = use(this.limits());
+    const list = (all) => (Array.isArray(all) ? all.map(known).join(", ") : "unknown");
     return [
-      h("div", { role: "status", "data-key": "told" }, this.failed && [note("warn", `Could not read the resources: ${this.failed}.`), button("Try again", () => this.read())]),
-      r && h("b", null, "Host"),
-      r ? facts([
-        ["CPUs", known(r.cpus)],
-        ["Load (1, 5, 15 min)", Array.isArray(r.load) ? r.load.map(known).join(", ") : "unknown"],
-        ["Memory available", free(r.available_mib, r.memory_mib)],
-        ["Swap free", free(r.swap_free_mib, r.swap_mib)],
-        ["CPU pressure", percent(r.cpu_pressure)],
-        ["I/O pressure", percent(r.io_pressure)],
-      ]) : !this.failed && h("p.quiet", { role: "status" }, "Loading\u2026"),
-      r && this.project && [h("b", null, "Project limits"), r.project ? facts([
-        ["Scope", r.project.active == null ? "unknown" : r.project.active ? "active" : "idle"],
+      h("div.rows", null, here()),
+      error && !r && note("warn", `Could not read the resources: ${error.message}.`),
+      r && facts([["Load (1, 5, 15 min)", list(r.load)], ["Swap free", free(r.swap_free_mib, r.swap_mib)],
+        ["Pressure", `CPU ${percent(r.cpu_pressure)}, I/O ${percent(r.io_pressure)}`]], "wide"),
+      r?.project && section("Limits of the project", null, facts([
         ["Pool CPUs", known(r.project.pool_cpus)], ["Project CPUs", known(r.project.project_cpus)],
         ["CPU pressure", percent(r.project.cpu_pressure)],
         ["Memory / cap", free(r.project.memory_current_mib, r.project.memory_max_mib)],
         ["Swap / cap", free(r.project.swap_current_mib, r.project.swap_max_mib)],
         ["Tasks / cap", `${known(r.project.tasks_current)} of ${known(r.project.tasks_max)}`],
-      ]) : note("quiet", "No project scope found or the kernel limits are unavailable.")],
+      ], "wide")),
     ];
   }
 }
