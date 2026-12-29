@@ -3648,10 +3648,15 @@ fn a_verify_cannot_claim_independence_after_an_author_was_pruned() {
     rig.config("[limits]\nkeep_runs = 1\n");
     let mut c = rig.serve();
     let first = c.finish("FAKE=edit", json!({"provider":"codex","mode":"write"}));
+    // One that still waits for a decision is not pruned.
+    let no = json!({"id":first["id"],"verdict":"rejected"});
+    c.call("agent.verdict", no).unwrap();
     let more = c.finish(
         "FAKE=look",
         json!({"continue_run":first["id"],"provider":"claude"}),
     );
+    // The next patch waits now and is counted by itself; the first is an older run.
+    c.finish("FAKE=look", json!({"provider":"claude"}));
     eventually("first author was pruned", || {
         c.call("agent.get", json!({"id":first["id"]})).is_err()
     });
