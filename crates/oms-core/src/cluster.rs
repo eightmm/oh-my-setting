@@ -613,7 +613,6 @@ impl Overview {
 /// What a job would need, all of it on one computer.
 #[derive(Clone, Debug, Default)]
 pub struct Want {
-    pub local: bool,
     pub gpus: u64,
     pub gpu_type: Option<String>,
     /// Of each GPU.
@@ -1337,10 +1336,13 @@ fn preferred(fit: &mut Fit, choices: &[Want], mut test: impl FnMut(&mut Fit, &Wa
     }
 }
 
+/// The name of this computer in a comparison.
+const HERE: &str = "(local)";
+
 async fn local(store: &Store, choices: &[Want], ask: &Ask<'_>) -> Option<Fit> {
-    let want = choices.first().filter(|w| w.local)?;
+    let want = choices.first().filter(|_| ask.machine.is_none())?;
     let mut fit = Fit {
-        name: "(local)".into(),
+        name: HERE.into(),
         ..Fit::default()
     };
     let reading = facts::local(store, want.gpus > 0, ask.now);
@@ -1363,14 +1365,6 @@ async fn local(store: &Store, choices: &[Want], ask: &Ask<'_>) -> Option<Fit> {
         fit.data = 2;
     }
     fit.eligible = fit.verdict();
-    fit.timing = Some(Timing {
-        transfer_ms: Some(0),
-        collection_ms: Some(0),
-        transfer_secs: Some(0),
-        queue_secs: Some(0),
-        collection_secs: Some(0),
-        ..Timing::default()
-    });
     fit.notes
         .push("no code transfer, scheduler queue or collection; check local dependencies".into());
     Some(fit)
@@ -1528,19 +1522,12 @@ pub async fn fit(
         fit.eligible = fit.verdict();
     }
     for fit in all.iter_mut().filter(|f| f.why.is_empty()) {
-        if want.local {
-            fit.timing = Some(Timing::remote(
-                store,
-                cfg.machines[&fit.name].scheduler.is_some(),
-                None,
-            ));
-        }
         if let Some((project, objects)) = &here {
             let place = remote::place(project, objects);
             let (name, machine) = cfg.machines.get_key_value(&fit.name).expect("listed above");
             let there =
                 |r: &remote::Record| r.machine == *name && r.place == place && r.head.is_some();
-            let previous = if let Some(line) = &want.command {
+            fit.timing = if let Some(line) = &want.command {
                 let device = Link::new(store, name, machine).device();
                 let rules = cfg.results(project);
                 let matches = |r: &remote::Record| {
@@ -1589,9 +1576,6 @@ pub async fn fit(
                     false,
                 )
             };
-            if previous.is_some() {
-                fit.timing = previous;
-            }
             let uses = cfg.uses(project).filter(|(_, m)| *m == &fit.name);
             let uses: Vec<_> = uses.map(|(what, _)| what.as_str()).collect();
             if !uses.is_empty() {
@@ -2113,17 +2097,13 @@ impl Fit {
 pub fn verdicts(want: &Want, all: &[Fit]) -> Vec<String> {
     let job = want.job();
     let mut out = vec![match all.iter().all(|f| f.eligible == Some(false)) {
-        true => format!(
-            "No registered machine fits {job}, for the reasons below. This computer was not looked at:"
-        ),
+        true => format!("No computer looked at fits {job}, for the reasons below."),
         false => format!(
-            "Where {job} could go. Eligibility is potential capacity within OMS limits. What is free now does not guarantee an allocation or a start, and nothing is reserved. This computer was not looked at:"
+            "Where {job} could go. Eligibility is potential capacity within OMS limits. What is free now does not guarantee an allocation or a start, nothing is reserved, and earlier times do not predict a wait."
         ),
     }];
-    if want.local {
-        out[0] = format!(
-            "Where {job} could go, including this workstation. No resources reserved. Historical timings do not predict a queue start."
-        );
+    if !all.iter().any(|f| f.name == HERE) {
+        out[0] += " This computer was not looked at:";
     }
     if want.command.is_some() {
         out.push("History filtered by command and snapshot, not proof of identical resources or environment.".into());

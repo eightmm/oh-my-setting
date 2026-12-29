@@ -33,12 +33,26 @@ pub fn command(job: &Job<'_>) -> Command {
         Mode::Write => {
             args.extend(
                 [
-                    "--permission-mode", "acceptEdits", "--tools", "Read,Grep,Glob,Edit,Write,Bash",
-                    "--settings",
-                    r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#,
+                    "--permission-mode",
+                    "acceptEdits",
+                    "--tools",
+                    "Read,Grep,Glob,Edit,Write,Bash",
                 ]
                 .map(OsString::from),
             );
+            // Without the rule for Bash the CLI refuses each command that it cannot read
+            // itself, as one with a variable, though the sandbox holds it all the same.
+            let home = crate::sandbox::home();
+            let mut hidden = home.map(|h| crate::sandbox::logins(&h)).unwrap_or_default();
+            hidden.extend(Some(job.paths.state.join("web")).filter(|p| p.exists()));
+            let settings = serde_json::json!({
+                "permissions": {"allow": ["Bash"]},
+                "sandbox": {
+                    "enabled": true, "failIfUnavailable": true, "autoAllowBashIfSandboxed": true,
+                    "allowUnsandboxedCommands": false, "filesystem": {"denyRead": hidden},
+                },
+            });
+            args.extend(["--settings".into(), settings.to_string().into()]);
         }
     }
     if let Some(effort) = job.effort {

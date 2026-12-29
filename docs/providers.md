@@ -51,12 +51,16 @@ CLI; Pi's Anthropic login is not used as a worker. While its worker runs a
 command, the CLI's own sandbox holds an empty `config.lock` in the repository's Git
 folder (seen with 2.1.358), so `git push -u` and `git config` there say "could not lock
 config file" until that command ends. Try again then; do not delete the file.
+In a write run every shell command goes through that sandbox, which on Linux needs `bwrap` and
+`socat`: without them the run ends with the CLI's words. A command writes in the copy and in
+the CLI's temporary folder and has no network. It can read other files of yours, such as a Python
+environment, but not the logins of this computer (`~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.aws`,
+`~/.config/gh`, `~/.pi`, `~/.codex`, those of further accounts, `~/.config/oms`, OMS's page).
+The file tools stay in the copy.
 
 **Pi runs** inside a boundary from OMS, because it has none of its own: its
 working folder "does not prevent commands from accessing other paths". The
-boundary is an allowlist, the way Claude's headless worker cannot read outside
-its working folder (no one can approve that): what is not named does not exist
-for the worker.
+boundary is an allowlist: what is not named does not exist for the worker.
 
 - Every Pi run, read-only or write, loads `src/worker.ts` of the installed
   extension with `-e`; the other start options stay, and the Pi you use never
@@ -79,7 +83,7 @@ for the worker.
 - `sandbox_read` leaves out `/`, the home directory and its parents, `/tmp`,
   folders under `/run`, `/proc`, `/sys` and `/dev`, and any folder that holds
   or lies in a login (`~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.aws`,
-  `~/.config/gh`, `~/.pi`, `~/.codex`, `~/.claude`), even one named outright
+  `~/.config/gh`, `~/.pi`, `~/.codex`, `~/.claude`, `~/.config/oms`), even one named outright
   or reached through a link; Pi's status names each.
 - A `verify` command that failed says which folders Git ignores its copy lacks, at
   the top of the repository, where it started and in folders it names, such as a
@@ -1024,7 +1028,7 @@ operating cost. OMS may pick it unnamed through Pi when all of these hold:
   HUD, and OMS never starts or stops the server. The address OMS keeps and shows has
   no user name, password, query or fragment.
 - a run on it has succeeded before (`last_verified_at`) with the same endpoint,
-  model ID, Pi version, context window and effort settings. Name it once to
+  model ID, context window and effort settings; an update of Pi keeps it. Name it once to
   start or after a change. For loopback only, a `fast` read-only `ask` that
   itself sets `prefer-local` or `local-only` (`[routing] preference` alone does
   not count) can instead try a new model (task ≤4,096

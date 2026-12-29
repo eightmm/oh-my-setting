@@ -4582,7 +4582,8 @@ fn on_hold(rig: &Rig, from: &Path, words: &[&str]) -> (String, String, String) {
     rig.put("far/slurm/fail.squeue", "no answer\n");
     let mut on = rig.command();
     on.args(["on", "lab", "--submit"]);
-    let (options, words) = words.split_at(if words[0] == "--in" { 2 } else { 0 });
+    let options = ["--in", "--request-id"].contains(&words[0]);
+    let (options, words) = words.split_at(if options { 2 } else { 0 });
     let on = on.args(options).args(["--", "--time=1:00:00"]).args(words);
     let sent = on.current_dir(from).output().unwrap();
     fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
@@ -4867,7 +4868,7 @@ fn a_release_that_was_tried_is_repeated_only_for_the_user() {
 
     // It was let go, the answer to that was lost on the way, and it is on hold again: the user
     // did that, or Slurm did after a power loss there. Nobody can tell which.
-    let (id, job, there) = on_hold(&rig, &rig.repo, &["a.sh"]);
+    let (id, job, there) = on_hold(&rig, &rig.repo, &["--request-id", "a", "a.sh"]);
     let before = rig.read(&format!(".local/state/oms/runs/{id}/run.json"));
     round();
     assert_eq!(calls(&format!("release {job}")), 1);
@@ -4909,6 +4910,21 @@ fn a_release_that_was_tried_is_repeated_only_for_the_user() {
         says();
     }
     drop(server);
+    // Nor does the same request once more, whoever repeats it: it is no new wish.
+    let words = [
+        "on",
+        "lab",
+        "--submit",
+        "--request-id",
+        "a",
+        "--",
+        "--time=1:00:00",
+        "a.sh",
+    ];
+    let same = err(&rig.cli(&words));
+    assert!(same.contains(&format!("oms attach {id}")), "{same}");
+    assert!(held(&id));
+    assert_eq!(calls(&format!("release {job}")), 1);
     // The user asks for it: it goes.
     attached(&id, &job, 2);
 
@@ -6848,7 +6864,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     assert_eq!(fit["machines"][1]["eligible"], Value::Null);
     let text = fit["text"].as_str().unwrap();
     assert!(
-        text.starts_with("Where a job of 2 GPUs could go.") && text.lines().count() == 8,
+        text.starts_with("Where a job of 2 GPUs could go.") && text.lines().count() == 9,
         "{text}"
     );
     let mine = server
@@ -7034,6 +7050,7 @@ fn work_goes_where_its_data_and_room_are() {
     let all = all["machines"].as_array().unwrap();
     let order: Vec<_> = all
         .iter()
+        .filter(|m| m["name"] != "(local)")
         .map(|m| (m["name"].as_str().unwrap(), m["eligible"].as_bool()))
         .collect();
     let (yes, no) = (Some(true), Some(false));
@@ -7050,11 +7067,12 @@ fn work_goes_where_its_data_and_room_are() {
         ],
         "{all:#?}"
     );
-    assert_eq!(all[6]["why"], json!(["has casf@2020, not casf@2016"]));
+    let b = all.iter().find(|m| m["name"] == "b").unwrap();
+    assert_eq!(b["why"], json!(["has casf@2020, not casf@2016"]));
     let text = ask(&["--data", "casf@2016"]);
     assert!(
         text.starts_with("Where a job without GPUs on casf@2016 could go.")
-            && text.contains("This computer was not looked at"),
+            && !text.contains("was not looked at"),
         "{text}"
     );
     for (name, part) in [
@@ -7156,7 +7174,8 @@ fn work_goes_where_its_data_and_room_are() {
     );
     // One row for one machine; that none fits is said first; a name must be known.
     assert!(
-        many.starts_with("No registered machine fits a job of 1000000 CPUs")
+        many.starts_with("No computer looked at fits a job of 1000000 CPUs")
+            && many.contains("This computer was not looked at:")
             && many.lines().count() == 2,
         "{many}"
     );
@@ -7312,6 +7331,13 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     set(&rig, "101", 1, "RUNNING");
     assert_eq!(stage(&seen(&["storage"]), &first), "running");
     set(&rig, "101", 1, "COMPLETED");
+    // Its log, which Slurm puts there itself, is read by then as well.
+    let copy = used_by(&seen(&["storage"]), &first)["path"].clone();
+    let log = rig
+        .home
+        .join("far")
+        .join(copy.as_str().unwrap().trim_start_matches("~/"));
+    fs::write(log.join("slurm-101.out"), "the log\n").unwrap();
     assert!(rig.cli(&["attach", &first]).status.success());
     // Ended and read, it gives its copy to the next job of that code.
     let second = submit();
@@ -7320,7 +7346,17 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
         used_by(&all, &first)["path"],
         used_by(&all, &second)["path"]
     );
+    fs::remove_file(log.join("slurm-101.out")).unwrap();
+    // One with a name that the next job may use as well is a result, and keeps the copy.
     set(&rig, "102", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &second]).status.success());
+    fs::write(log.join("slurm-0.out"), "of its first task\n").unwrap();
+    let third = submit();
+    let all = seen(&["storage"]);
+    assert_ne!(used_by(&all, &first)["path"], used_by(&all, &third)["path"]);
+    fs::remove_file(log.join("slurm-0.out")).unwrap();
+    set(&rig, "103", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &third]).status.success());
     assert!(rig.cli(&["attach", &second]).status.success());
     // Requeued, it waits again: its copy stays.
     set(&rig, "101", 1, "PENDING");
@@ -7937,7 +7973,7 @@ fn placement_reports_observed_phases_only_for_the_matching_run_and_attempt() {
     assert!(started.status.success(), "{started:?}");
     let id = id(&started);
     let timing = || {
-        let all = rig.json(&["jobs", "--cpus", "1", "--local"]);
+        let all = rig.json(&["jobs", "--cpus", "1"]);
         all["machines"]
             .as_array()
             .unwrap()
@@ -7983,7 +8019,7 @@ fn placement_reports_observed_phases_only_for_the_matching_run_and_attempt() {
     let short = timing();
     assert_eq!(short["preparation_ms"], 0);
     assert_eq!(short["transfer_ms"], 1);
-    let text = rig.cli(&["jobs", "--cpus", "1", "--local"]);
+    let text = rig.cli(&["jobs", "--cpus", "1"]);
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(
         text.contains("prepare 0s (n=1), transfer 1ms (n=1)"),
@@ -8039,7 +8075,7 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
         id
     };
     let history = || {
-        let all = rig.json(&["jobs", "--cpus", "1", "--local"]);
+        let all = rig.json(&["jobs", "--cpus", "1"]);
         let fit = all["machines"]
             .as_array()
             .unwrap()
@@ -8091,7 +8127,7 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
         data["through_collection"]["range_ms"],
         json!([23000, 27000])
     );
-    let text = rig.cli(&["jobs", "--cpus", "1", "--local"]);
+    let text = rig.cli(&["jobs", "--cpus", "1"]);
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("phase sum 16s (n=3, 14-18s)"), "{text}");
     assert!(
@@ -8276,7 +8312,7 @@ fn timing_compares_result_rules_before_expanding_the_run_id() {
     let rig = rig();
     let config = rig.read(".config/oms/config.toml");
     let history = || {
-        let reply = rig.json(&["jobs", "--cpus", "1", "--local"]);
+        let reply = rig.json(&["jobs", "--cpus", "1"]);
         let machine = reply["machines"]
             .as_array()
             .unwrap()
@@ -8317,7 +8353,7 @@ fn timing_compares_result_rules_before_expanding_the_run_id() {
         } else {
             assert_eq!(data["transfer"]["range_secs"], json!([3, 7]));
             assert_eq!(data["collection"]["samples"], 3);
-            let text = rig.cli(&["jobs", "--cpus", "1", "--local"]);
+            let text = rig.cli(&["jobs", "--cpus", "1"]);
             let text = String::from_utf8(text.stdout).unwrap();
             assert!(text.contains("transfer 5s (n=3, 3-7s)"), "{text}");
             assert!(text.contains("not a prediction"), "{text}");
@@ -8326,16 +8362,14 @@ fn timing_compares_result_rules_before_expanding_the_run_id() {
 }
 
 #[test]
-fn the_workstation_is_an_optional_execution_candidate_without_ssh() {
+fn this_computer_is_compared_without_ssh_or_a_look_at_gpus_nobody_asked_for() {
     let rig = rig();
     rig.config("");
     rig.program("bin/nvidia-smi", r#"touch "$HOME/gpu-asked""#);
-    let local = rig.json(&["jobs", "--cpus", "1", "--local"]);
+    let local = rig.json(&["jobs", "--cpus", "1"]);
     let local = &local["machines"][0];
     assert_eq!(local["name"], "(local)", "{local}");
-    assert_eq!(local["timing"]["transfer_secs"], 0);
-    assert_eq!(local["timing"]["queue_secs"], 0);
-    assert!(local["timing"]["execution_secs"].is_null());
+    assert_eq!(local["eligible"], true, "{local}");
     assert!(!rig.home.join("ssh-calls").exists());
     assert!(!rig.home.join("gpu-asked").exists());
 }

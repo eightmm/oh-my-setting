@@ -418,6 +418,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				unlocked = theirs = false;
 				if (g) ctx.ui.notify(`Goal set: ${describe(g)}. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it.`, "info");
 			} else if (action === "update") {
+				const noted = goal?.state === "active";
 				if (goal?.state !== "paused" && !words) throw new Error("Give note: the progress.");
 				if (goal?.state === "paused") {
 					await resumeAfterReset(goal);
@@ -427,6 +428,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 					current();
 					await update({ op: "update", goal_id: target, progress: words });
 				}
+				// The rest of the goal is as the model had it before.
+				if (noted && goal?.state === "active") return { content: [{ type: "text", text: "Noted. OMS checks the goal when this turn has ended." }], details: {} };
 			} else if (action === "tick") {
 				if (item === undefined || !evidence) throw new Error("Give item and the evidence: what shows that it is done.");
 				// A command that still runs is waited for; Escape ends the wait.

@@ -77,7 +77,19 @@ const LOGINS: &[&str] = &[
     ".pi",
     ".codex",
     ".claude",
+    ".config/oms",
 ];
+
+/// The logins there are, for the sandbox of a CLI whose commands see the rest of the home
+/// directory. Of Claude's own folder only the file, as its commands need the others; so for
+/// a second account of it or of Codex.
+pub fn logins(home: &Path) -> Vec<PathBuf> {
+    let named = LOGINS.iter().filter(|l| **l != ".claude");
+    let folders = std::fs::read_dir(home).into_iter().flatten().flatten();
+    let files = folders.flat_map(|d| [".credentials.json", "auth.json"].map(|f| d.path().join(f)));
+    let all = named.map(|l| home.join(l)).chain(files);
+    all.filter(|p| p.exists()).collect()
+}
 
 /// Where a `sandbox_read` entry is: None if it names nothing; why not, if it
 /// would show the home directory whole, a login, or the host's live state.

@@ -292,22 +292,28 @@ and links to pi-mobile for plain choices, yes or no, or a line of text. The pane
 
 ## Commands and the side panel
 
-Use **More commands** (the three dots beside the terminal icon) or **/help** in a conversation. `/agents`, `/terminal` and `/resources` open the panel beside the chat
-(on a phone, over it). `/status`, `/projects`, `/usage`, `/machines` and `/jobs` open web views.
-Use Send or Ctrl+Enter. These exact commands stay in the browser. Other `/` and `!` lines are
+The head of a conversation has the ways into the panel beside it: **Agents**, **Project**,
+**Terminal** and **Computer** (on a phone one sign, and the others in the panel, which is over
+the conversation there). Where it stands beside the conversation it stays open from one to the next in this browser, and
+Escape goes one step back. **/help** lists the same as words, `/agents`, `/project`, `/terminal`
+and `/resources`, and `/status`, `/projects`, `/usage`, `/machines` and `/jobs` for the other
+pages. Use Send or Ctrl+Enter. These exact commands stay in the browser. Other `/` and `!` lines are
 not sent to Pi or a shell. The chat draft and the terminal input are separate.
 
-**Agents** opens the subagents of this conversation in this project. A dot means at least
-one appeared in the latest activity snapshot; without a dot there may still be more. The
-panel shows 50 runs per page, grouped by team within the page. Select a run to see its
-report, progress or changes. **Earlier agents** goes back; **Latest agents** returns to the
-newest page. This works for read-only logins too. It lists OMS runs with a matching session
-ID, not commands, unlabelled runs or work started inside another app's own terminal.
+**Agents** shows the subagents of this conversation in this project, and below them the commands
+that it ran by OMS. A dot means at least one appeared in the latest activity snapshot; without a
+dot there may still be more. There are 50 runs per page, grouped by team within the page. A run
+opens in the panel with its report, progress, changes and buttons; **Open as a page** gives it the
+window. **Earlier** goes back; **Latest** returns to the newest page. This works for read-only
+logins too. It lists OMS runs with a matching session ID, not unlabelled runs or work started
+inside another app's own terminal.
 
-**Resources** shows the host load, available memory, swap and pressure. On Linux with an
+**Project** shows the branch and changes in Git, the goals and what was changed, as the page of
+the project does.
+
+**Computer** shows this computer as the overview does, and its load, free swap and pressure. On Linux with an
 existing [project scope](usage.md#limit-compute-use) it also shows kernel counters and
-limits. The CPU count is what the server can use, not necessarily the size of the host.
-No reading means unknown, not zero. No other machine is contacted.
+limits. No reading means unknown, not zero. No other machine is contacted.
 
 **Terminal** is off by default. Only enable it for a person you trust with a full shell as
 your Unix user, on Linux with tmux. The initial directory is the project root, **not a

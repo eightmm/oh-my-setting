@@ -2434,7 +2434,15 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
     has(2, &[&run, "--tools Read,Grep,Glob "]);
     has(
         3,
-        &[&run, "Edit,Write,Bash", r#""sandbox":{"enabled":true"#],
+        // Any command, but in the sandbox, without the logins of this computer.
+        &[
+            &run,
+            "Edit,Write,Bash",
+            r#""allow":["Bash"]"#,
+            r#""allowUnsandboxedCommands":false"#,
+            r#""enabled":true,"failIfUnavailable":true"#,
+            r#"/.ssh""#,
+        ],
     );
     let probe = format!("claude {isolated}--no-session-persistence -p\n");
     assert!(rig.read("calls").contains(&probe));

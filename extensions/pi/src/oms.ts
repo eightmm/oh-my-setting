@@ -492,7 +492,9 @@ export default function oms(pi: ExtensionAPI): void {
 		if (tree) {
 			// A slow look must not hold the result back for long.
 			const late = new Promise<void>((done) => setTimeout(done, 2000).unref());
-			const look = during(run, tree).then((note) => void (note && ready.has(run.id) && notes.set(run.id, note)), () => {});
+			const { before, after } = run.workspace_observation ?? {};
+			const same = tree === before?.tree && tree === after?.tree;
+			const look = (same ? Promise.resolve(undefined) : during(run, tree)).then((note) => void (note && ready.has(run.id) && notes.set(run.id, note)), () => {});
 			looks.set(run.id, Promise.race([look, late]));
 		}
 		soon ??= setTimeout(due, TOGETHER_MS).unref();
@@ -561,6 +563,7 @@ export default function oms(pi: ExtensionAPI): void {
 	/** The model has read how this run ended, so no message needs to tell it. A session that takes over has not. */
 	function known(run: Run): void {
 		if (isLive(run) || passing.waiting) return;
+		if (run.remote && !run.remote.results?.length) scheduling.known(run.id);
 		// A terminal wait or result can arrive before the end notice. A new
 		// instruction after that reply is an explicit continuation, not queued.
 		if (live.has(run.id)) rememberEnd(run);
@@ -1239,7 +1242,7 @@ export default function oms(pi: ExtensionAPI): void {
 		pi.registerTool({ ...teamTool, exposure });
 		pi.registerTool({ ...scheduling.tool, exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
-		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere === true)] : [])] });
+		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere !== false)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
 		goal.declare();
 	}

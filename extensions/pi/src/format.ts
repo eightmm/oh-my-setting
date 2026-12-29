@@ -253,7 +253,7 @@ export const HANDED = "Go on with this work. An earlier session handed it over w
 /** What the core writes into a command's summary that is not all the command printed. */
 const PART = /left out|…$|were not read|incomplete command log|could not be read/m;
 /** What it writes where it cut the middle out of a worker's report. */
-const CUT = /\[… \d+ bytes omitted; read the full result …\]/;
+const CUT = /\n\[… \d+ bytes omitted; read the full result …\]/;
 
 /** What the main model sees of a finished run. The full report stays in the core. */
 export function report(run: Run): string {
@@ -267,7 +267,8 @@ export function report(run: Run): string {
 		: "";
 	const said = `${known}${hint}\n${run.error && run.exit_code === null ? "Partial output. " : ""}${quote(summary, run)}`;
 	if (run.focus) return `${said}\n${run.focus.folded} details folded. Read all via oms_agents result with id ${run.id}.`;
-	return run.action !== "job" && CUT.test(summary) ? `${said}\nThe report is cut in the middle; all of it: oms_agents result with id ${run.id}.` : said;
+	const cut = run.action === "job" ? -1 : clean(summary).search(CUT);
+	return cut < 0 ? said : `${said}\nThe report is cut in the middle; the rest: oms_agents result with id ${run.id}, offset ${cut}.`;
 }
 
 export function provider(p: Provider, notes = false): string {

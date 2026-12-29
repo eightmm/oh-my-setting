@@ -967,7 +967,7 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	const clusters = body(await r.tool("oms_machines", { about: "clusters" }));
 	assert.match(clusters, /^lab: ok, 1 waiting \(ended: last 24 h\)\n {2}lab 101 a job PENDING \(Priority\), gpu, 1 a100 GPU, OMS m\w+, log \S+slurm-101\.out$/);
 	const fit = body(await r.tool("oms_machines", { about: "clusters", gpus: 2, gpu_type: "a100" }));
-	assert.match(fit, /^No registered machine fits a job of 2 a100 GPUs, [^\n]*\n {2}lab: not eligible: OMS jobs there hold 1 GPUs, and max_gpus = 2$/);
+	assert.match(fit, /^No computer looked at fits a job of 2 a100 GPUs, [^\n]*\n {2}\(local\): [^\n]*\n {2}lab: not eligible: OMS jobs there hold 1 GPUs, and max_gpus = 2$/);
 	// Any need asks where; only the machine named, and by the project's own rules.
 	assert.match(body(await r.tool("oms_machines", { cpus: 8, machine: "lab" })), /^Where a job of 8 CPUs could go\. [^\n]*\n {2}lab: eligible; partition cpu: 16 of 16 CPUs idle/);
 	await assert.rejects(r.tool("oms_machines", { gpus: 1, machine: "labb" }), /no machine `labb`/);
@@ -1339,9 +1339,9 @@ run("the model writes only what changed in a summary, and Pi the whole one where
 		return { result: async () => ({ stopReason: "stop", usage: { output: 7 }, content: [{ type: "text", text: answer }], ...(typeof answer === "object" && answer) }) };
 	};
 	const stop = new AbortController();
-	const compact = async (says: any, entry: object = {}, previousSummary: string | undefined = text + lists) => {
+	const compact = async (says: any, entry: object = {}, previousSummary: string | undefined = text + lists, turn = [{ role: "user", content: "지금 요청", timestamp: 2 }]) => {
 		answer = says;
-		const preparation = { messagesToSummarize: [{ role: "user", content: "앞 부분", timestamp: 1 }], turnPrefixMessages: [{ role: "user", content: "지금 요청", timestamp: 2 }],
+		const preparation = { messagesToSummarize: [{ role: "user", content: "앞 부분", timestamp: 1 }], turnPrefixMessages: turn,
 			firstKeptEntryId: "k", tokensBefore: 9, previousSummary, fileOps: { read: new Set(["c.txt"]), written: new Set(), edited: new Set() } };
 		const result = await r.emit("session_before_compact", { preparation, signal: stop.signal,
 			branchEntries: [{ type: "compaction", id: "e", summary: previousSummary, details, fromHook: true, ...entry }] });
@@ -1375,14 +1375,19 @@ run("the model writes only what changed in a summary, and Pi the whole one where
 		["@@ 7\u20138\r\n- [x] both\r\n\r\n  @@ + 10\r\n- more\r\n", 6, 2, "- [x] both"],
 		[{ content: [{ type: "text", text: "@@ 7-8\n- [x] both" }, { type: "text", text: "@@ +10\n- more" }] }, 6, 2, "- [x] both"],
 		["@@ 8\n```\n@@ -1 +1 @@\n```\n@@ +10\n- more", 7, 1, "```", "@@ -1 +1 @@", "```"],
-	] as const) assert.equal((await compact(says, {}, text)).result.compaction.summary.split("\n\n<")[0], [...lines.toSpliced(from, count, ...fresh), "- more"].join("\n"));
+	] as const) assert.equal((await compact(says, {}, text, [])).result.compaction.summary.split("\n\n<")[0], [...lines.toSpliced(from, count, ...fresh), "- more"].join("\n"));
 	// Neither a heading within the constraints nor a range that runs on takes them away.
 	const own = ["## Constraints & Preferences", "### Git", "- never push", "```", "# note", "```", "- no network"];
 	for (const says of ["@@ 2-7", "@@ 1-9\n## Progress\n- [x] merged"]) {
-		const { result } = await compact(says, {}, [...own, "## Progress", "- [ ] merge"].join("\n"));
+		const { result } = await compact(says, {}, [...own, "## Progress", "- [ ] merge"].join("\n"), []);
 		assert.equal(result.compaction.summary.split("\n\n<")[0], [...own, "## Progress", says.length > 9 ? "- [x] merged" : "- [ ] merge"].join("\n"));
 	}
-	assert.equal((await compact("@@ 7\n- network for tests only", {}, own.join("\n"))).result.compaction.summary.split("\n\n<")[0], [...own.slice(0, 6), "- network for tests only"].join("\n"));
+	assert.equal((await compact("@@ 7\n- network for tests only", {}, own.join("\n"), [])).result.compaction.summary.split("\n\n<")[0], [...own.slice(0, 6), "- network for tests only"].join("\n"));
+	// What the user asked in the turn that is cut stands there, also where the model does not write it.
+	const last = async (says: string, before: string) => (await compact(says, {}, before)).result.compaction.summary.split("\n\n<")[0].split("## Current Request\n").slice(1);
+	assert.deepEqual(await last("@@ 7-8\n- [x] both", text), ["[User]: 지금 요청"]);
+	assert.deepEqual(await last("@@ 1\n## Goal", `${text}\n## Current Request\n- 옛 요청\n- half of it`), ["- 옛 요청\n- half of it\n[User]: 지금 요청"], "which is no reason to drop the one before");
+	assert.deepEqual(await last("@@ 1\n## Goal", `${text}\n## Current Request\n[User]: 지금 요청\n- half of it`), ["[User]: 지금 요청\n- half of it"]);
 	// One failure that passes is asked again.
 	r.notes.length = 0;
 	const real = r.ctx.modelRegistry.streamSimple;

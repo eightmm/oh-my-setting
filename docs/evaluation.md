@@ -4211,22 +4211,37 @@ times include the start and end of Pi. This is one session and one model with th
 whether later work goes as well from the shorter summary was not measured. Without a bound on
 the new text the model wrote whole sections again and took 251 and 260 s.
 
-### Workers in real use (2026-12-18 to 12-29)
+### Workers in real use (2026-12-19 to 12-29)
 
-Read from the run records of one installation; no model was asked for this. In twelve days the
-mains of six real projects started 207 agent runs, over half of them in OMS's own repository.
-205 succeeded and two hit their time limit (120 and 300 s). None fell back to another provider.
+Read from the records of one installation; no model was asked for this. Its ledger has 1,385
+agent runs since 12-19: Claude 651, Antigravity 376, local models 247, Codex 87, Kiro 24; 1,345
+succeeded, 30 hit their time limit, 591 gave a patch. Trials of models are among them. The
+table is of the 207 runs whose records were still kept, as OMS keeps about 200: these began on
+12-26, over half of them in OMS's own repository. An earlier version of this section took them
+for all of the time.
 
 | | |
 |---|---|
 | Runs that may write | 106, of which 105 gave a patch |
-| Verdict noted by the main | 71 of the 106: 16 accepted, 50 in part, 3 rejected, 2 superseded |
+| Verdict noted by the main | 71 of the 106: 16 accepted, 50 in part, 3 rejected, 2 superseded, nearly all by one session; in the whole ledger 62, 71, 16 and 67 |
 | Patch put in by OMS itself | 32; others were taken over by hand or not noted |
 | Median and 90th percentile of the time | Claude 71 and 153 s (115 runs), Antigravity 240 and 447 s (68), Codex 241 and 453 s (17), local Qwen4 5 and 76 s (7) |
 | Input read from the provider's cache | 85%, 89%, 96%, none known |
 
-So workers are used without being asked for and their patches mostly serve, if seldom as they
-are. What the main would have spent without them cannot be read from these records.
+So workers are used without being asked for. How often a patch serves as it is cannot be said:
+most sessions note no verdict. What the main would have spent without them cannot be read from these records.
+
+### Shell commands of Claude's write workers (2026-12-30)
+
+Of 49 kept write runs of Claude, about 34 told of a command that its CLI had refused, often one
+with a shell variable, and many left a test or build unrun for that. With the installed CLI
+2.1.358 the same commands were given to one small model under the old settings and the new ones,
+in a throwaway repository. Old: the loop with a variable was refused, and a command could read a
+made-up secret beside the copy and test that Codex's login was readable. New: the loop, a pipe
+and a unit test ran; the logins of Codex (two accounts), Pi, Claude, `gh` and OMS were hidden;
+the network was refused, as were writes beside the copy and in the home directory. Without
+`bwrap` and `socat` the CLI did not start. Files that are no login stay readable, as before.
+This says nothing yet of how much less work has to be done again.
 
 ### Four clusters and a request in plain words (2026-12-29)
 

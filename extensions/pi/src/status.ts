@@ -9,6 +9,7 @@ import { describe, inspect } from "./main.ts";
 import { type GitState, type Goal, type Hosted, isLive, type Methods, type Reading, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, undecided } from "./protocol.ts";
 import { imported } from "./compact.ts";
 import { savedCompaction } from "./usage.ts";
+import { abroad } from "./schedule.ts";
 import { OLD } from "./view.ts";
 
 export interface StatusHost {
@@ -250,7 +251,8 @@ async function compactState(core: StatusHost["core"], ctx: ExtensionContext, act
 	if (!facts) return;
 	const [{ goal }, patches] = facts;
 	const open = goal && goal.state !== "met";
-	if (!open && !active.length && !patches.length) return;
+	const elsewhere = abroad(session).slice(0, 10);
+	if (!open && !active.length && !patches.length && !elsewhere.length) return;
 	const left = deadline - performance.now();
 	const repo = left > 0 ? await within(left, early ?? workspace()) : undefined;
 	const lines = (tight: boolean) => [
@@ -258,6 +260,7 @@ async function compactState(core: StatusHost["core"], ctx: ExtensionContext, act
 		...(open ? aim(goal, tight) : []),
 		...(patches.length ? [`Pending patches: ${format.ids(patches)} (not approval)`] : []),
 		...active.slice(0, 10).map((r) => `  ${r.id} ${r.status} ${r.action}`),
+		...(elsewhere.length ? [`On other computers, end not told yet: ${elsewhere.join(", ")}`] : []),
 		`Workspace: ${oneLine(ctx.cwd, 180)}; ${oneLine(repo ?? "unknown", 240)}`,
 	].join("\n");
 	// Reserve two newlines. Shorten descriptions before dropping check,
@@ -698,7 +701,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		label: "OMS machines",
 		description:
 			"Read only. machines: hosts, runs, submit/bench help. clusters: Slurm jobs or resource fit. " +
-			"GPU types comma ordered; data SET@VERSION; local adds this host; build_cache: ignored file. command: exact line for snapshot history only, no secrets.",
+			"GPU types comma ordered; data SET@VERSION; build_cache: ignored file. command: exact line for snapshot history only, no secrets.",
 		outputSchema: Type.Object({
 			text: Type.String(),
 			machines: Type.Array(Type.Unknown()),
@@ -710,7 +713,6 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 			failed: Type.Optional(Type.Boolean()),
 			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
 			gpus: Type.Optional(Type.Integer({ minimum: 0 })),
-			local: Type.Optional(Type.Boolean()),
 			gpu_type: Type.Optional(Type.String()),
 			vram_gb: Type.Optional(Type.Integer({ minimum: 1 })),
 			build_cache: Type.Optional(Type.String()),

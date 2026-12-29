@@ -7,6 +7,7 @@ import { formulas } from "./math.js";
 import { change } from "./project.js";
 import { mark, note, sidebar, title } from "./parts.js";
 import * as box from "./box.js";
+import { keepPanel } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
 import { runView } from "./run.js";
@@ -96,6 +97,7 @@ async function login(code) {
     notices.putBack(put);
     box.putBack();
     saveSide();
+    keepPanel();
     session = "in";
     applySide();
   } catch (e) {
@@ -287,6 +289,15 @@ function frame() {
   const on = `#/${here.slice(0, 1).join("")}`;
   const collapsed = !compact.matches && side.collapsed;
   const [minW, maxW] = sideBounds();
+  const links = (what, attrs) => h(what, attrs, LINKS.map(([href, text]) =>
+    h("a", {
+      href,
+      "aria-current": href === on || href === `${on}s` ? "page" : null,
+      title: collapsed ? text : null,
+      "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${text}, ${over.inbox_total} waiting` : text) : null,
+    }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
+      text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null)));
+  if (compact.matches && here[0] === "session") projects.prepend(links("div.pages"));
   return [
     h("div.side", { id: "side-nav" },
       h("div.head", null,
@@ -303,14 +314,7 @@ function frame() {
           onclick: toggleSide,
         }, icon(side.collapsed ? "panelOpen" : "panelClose")),
         h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, "asked for once a minute"))),
-      h("nav.links", { "aria-label": "Main" }, LINKS.map(([href, text]) =>
-        h("a", {
-          href,
-          "aria-current": href === on || href === `${on}s` ? "page" : null,
-          title: collapsed ? text : null,
-          "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${text}, ${over.inbox_total} waiting` : text) : null,
-        }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
-          text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null))),
+      links("nav.links", { "aria-label": "Main" }),
       projects,
       h("details.menu", null, h("summary", { "aria-label": "Settings", title: collapsed ? "Settings" : null }, icon("more"), h("span", null, "Settings")),
         h("div.tail", null,

@@ -325,7 +325,8 @@ What you delete after the output was read does not come back by itself; `attach 
 
 Each run gets a copy of the code (`ROOT/.oms/NAME-…/trees`) for itself: one that a run has
 not finished with, whose output was not read here yet, whose named results are not
-all here, or that holds a changed file or a new one Git does not ignore, is never given to another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
+all here, or that holds a changed file or a new one Git does not ignore (Slurm's own
+`slurm-JOB.out` aside), is never given to another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
 `target/` or `__pycache__`, so builds go on where they stopped; the code is sent only once, and
 Git's objects are shared by all copies of a project, the files of each copy are not. As in any
 checkout, a later run of the same commit may overwrite results that the project writes to an
@@ -605,7 +606,6 @@ required step failed. It never excuses a failed batch script.
 oms jobs                            # every Slurm machine: what runs, waits, and ended in 24 h
 oms jobs --machine lab --failed --since 7d
 oms jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
-oms jobs --local --cpus 2           # compare the workstation too
 oms jobs --cpus 4 --build-cache build/CMakeCache.txt   # check the next remote copy
 oms jobs --gpus 2 --gpu-type "RTX 2080 Ti,A100"   # in order of preference
 oms jobs --cpus 16 --memory-gb 64 --data pdbbind@2020   # also your machines without Slurm
@@ -646,7 +646,7 @@ For placement, CPU totals and the smallest memory size describe only nodes that 
 the request, after per-node partition limits. The unrestricted inventory can be larger.
 A busy partition may still fit later.
 
-`oms jobs --local --cpus 4 --command 'python report.py'` (Pi `oms_machines`
+`oms jobs --cpus 4 --command 'python report.py'` (Pi `oms_machines`
 with `command`, JSON-RPC `machines.fit`) asks about the **same shell line** on
 the tree OMS would send from this subdirectory. It does not run or send the
 line. Use the literal stored spelling, including quoting. For a Slurm line
@@ -687,11 +687,10 @@ copy and never reads the marker contents. The JSON field `build_cache` is omitte
 when unknown. A hit is evidence of a prior build, not a guarantee that its outputs
 are current or that the next run will get the same copy.
 
-With `--local` (Pi `local: true`), the workstation joins the comparison using the same
-CPU and GPU probe. A CPU-only local comparison skips GPU inspection. Local dataset
-availability stays unknown. JSON includes `timing` with zero transfer, queue and collection
-for local execution. Each remote `timing.example` identifies the previous successful
-run used for the comparison. Phase times are observations, not an estimate or an
+Unless one machine is named, this computer joins the comparison as `(local)`, by the same
+CPU and GPU probe. A CPU-only comparison skips GPU inspection. Local dataset
+availability stays unknown. Where the project ran before, JSON includes `timing`: its
+`example` identifies the previous successful run used for the comparison. Phase times are observations, not an estimate or an
 end-to-end total. OMS measures snapshot preparation and the Git push here, and
 the last complete automatic result collection for that attempt (including retries
 within that call). A manual `attach --get` is not an automatic collection. The

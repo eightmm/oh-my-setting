@@ -4,7 +4,7 @@ import { act, get, use } from "./api.js";
 import { button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
-import { choice, command, facts, mark, note, phone, project, reads, state, tell, tile, to } from "./parts.js";
+import { command, facts, mark, note, phone, project, reads, state, tell, tile, to } from "./parts.js";
 import { Box } from "./box.js";
 import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
@@ -341,9 +341,9 @@ export function talk(id, draw) {
   const side = new Console(draw);
   let inPanel = false;
   let help = false;
-  const panel = (tab) => { help = false; box.closeVoice(); side.show(tab); };
+  const panel = (tab) => { help = false; side.show(tab); };
   const commands = new Map([
-    ["/agents", () => panel("agents")], ["/terminal", () => panel("terminal")], ["/resources", () => panel("resources")],
+    ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => panel("resources")],
     ["/status", () => { location.hash = "#/"; }],
     ...["usage", "jobs", "machines", "projects"].map((name) => [`/${name}`, () => { location.hash = `#/${name}`; }]),
   ]);
@@ -367,8 +367,9 @@ export function talk(id, draw) {
         row = got.session;
         list.session = typeof row.pictures === "boolean" ? id : null;
         last = got;
-        if (box.boot !== row.boot || row.twice) { box.closeVoice(); side.close(); }
+        if (box.boot !== row.boot || row.twice) box.closeVoice();
         box.boot = row.boot;
+        if (!before) { side.resume(); inPanel = side.open; }
         box.of(row.project_id);
         coming.push({ got, from, newest });
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
@@ -467,26 +468,22 @@ export function talk(id, draw) {
     return now && [" Pi went on to ", h("a", { href: to.session(now.id) }, now.name || "another conversation"), "."];
   }
 
-  /// What stands above the box, so that it is in view wherever the reader is.
+  /// How Pi stands, and what can be said of its turn: in the box, so that it is in view wherever the reader is.
   function standing() {
-    const works = row.state === "working";
-    const may = reads() === false && !gone() && !row.twice;
-    return h("div.tools", { "data-key": "standing" },
+    const works = row.state === "working" && reads() === false && !gone() && !row.twice;
+    return h("div.standing", { "data-key": "standing" },
       gone() ? mark("dash", "not open") : silent() ? mark("bang", "no answer") : state(row.state),
-      works && may && choice("When Pi reads it", [["now", "Now"], ["after", "When it is done"]], when, (v) => { when = v; draw(); }),
-      works && may && button("Stop", stop, stopping),
-      (apart || !place.follow) && button(fresh ? `Newest (${count(fresh)} more)` : "Newest", newest),
-      h("div.shortcuts", null,
-        h("button", { type: "button", "aria-label": "Terminal", title: "Terminal", onclick: () => panel("terminal") }, icon("terminal")),
-        h("button", { type: "button", "aria-label": "More commands", title: "More commands", "aria-expanded": String(help),
-          onclick: () => { help = !help; draw(); } }, icon("more"))));
+      works && h("select", { "aria-label": "When Pi reads it", onchange: (e) => { when = e.target.value; draw(); } },
+        [["now", "Now"], ["after", "When done"]].map(([value, text]) => h("option", { value, selected: value === when }, text))),
+      works && button("Stop", stop, stopping));
   }
 
   function writing() {
     const read = reads();
     if (read !== false || gone()) box.closeVoice();
     return h("div.box", { "data-key": `at ${id}` },
-      standing(),
+      (apart || !place.follow) && h("button.newest", { type: "button", "data-key": "newest", onclick: newest }, fresh ? `Newest (${count(fresh)} more)` : "Newest", icon("down")),
+      read !== false && standing(),
       help && h("div.tools.commands", { "data-key": "commands" }, h("span.quiet", null, "Web only · not sent to Pi"),
         [...commands].map(([word, run]) => button(word, () => { help = false; run(); }))),
       h("div", { "data-key": "why" },
@@ -496,22 +493,20 @@ export function talk(id, draw) {
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", "Open in two Pi processes; close one to write from here."),
         read && note("quiet", "This login only reads. ", h("code", null, "oms web link --control"), " prints one that may write.")),
-      read === false && box.render({ label: "Message to Pi", hint: "Write to Pi", off: gone() || row.twice, when: () => (row.state === "working" ? when : "now"), sees: row.pictures ?? null }));
+      read === false && box.render({ label: "Message to Pi", hint: "Write to Pi", off: gone() || row.twice, when: () => (row.state === "working" ? when : "now"), sees: row.pictures ?? null, foot: standing() }));
   }
+
+  /// Overview is capped: presence, never a purported total. No history reads until opened.
+  const active = () => row?.project_id && use("/overview").data?.live?.some((r) => r.project_id === row.project_id && r.session === id && !command(r));
 
   /// Its name, and what else is known of it: beside the conversation where there is room, else for a press of the name.
   function head() {
     const p = project(row?.project_id);
     const name = row?.name || p?.name || "Conversation";
-    // Overview is capped: presence, never a purported total. No history reads until opened.
-    const active = row?.project_id && use("/overview").data?.live?.some((r) => r.project_id === row.project_id && r.session === id && !command(r));
-    const showing = side.open && side.tab === "agents";
     return h("div.top", { "data-key": "top" },
       h("div.title", null, tile(row?.project_id, p?.name), h("h1", { tabindex: "-1", title: name }, name),
         row && h("button.down", { type: "button", popovertarget: "about", "aria-label": "About this conversation" }, icon("down"))),
-      row && h("button.agents", { type: "button", "aria-expanded": String(showing),
-        onclick: () => { if (showing) { side.close(); draw(); } else panel("agents"); } },
-        icon("agents"), "Agents", active && h("span.signal", { "aria-label": "Agents active", role: "img" })),
+      row && !side.open && side.tabs(active()),
       row && h("div.about", { id: "about", popover: "auto" }, facts([
         ["Project", row.project_id ? h("a", { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h("code", null, row.directory)],
         ["Model", known(row.model).split("/").at(-1)],
@@ -530,8 +525,7 @@ export function talk(id, draw) {
     dismiss() {
       if (help) { help = false; draw(); return true; }
       if (!side.open) return false;
-      side.close();
-      draw();
+      side.back();
       return true;
     },
     watches: () => `session=${encodeURIComponent(id)}`,
@@ -551,7 +545,8 @@ export function talk(id, draw) {
       const left = gone() && box.r.draft.trim() && box.r.project;
       // The parts below stay the same ones whatever comes and goes, or the box would lose the focus.
       const allowed = reads() === false && use("/overview").data?.terminal === true && !gone() && !row?.twice;
-      const aside = side.render(row?.project_id ?? null, allowed, id);
+      if (side.covers) box.closeVoice();
+      const aside = side.render(row?.project_id ?? null, allowed, id, active());
       return h("div", { class: side.open ? "with-console" : null, "data-key": `desk ${id}` },
         h("div.talk", { "data-key": `talk ${id}` },
         head(),
@@ -574,12 +569,14 @@ export function talk(id, draw) {
       side.drawn(main);
       if (inPanel !== side.open) {
         inPanel = side.open;
-        main.querySelector(inPanel ? '.console-head [aria-pressed="true"]' : '.top .agents')?.focus?.({ preventScroll: true });
+        // Words that were put into the box have the focus there.
+        if (inPanel || document.activeElement !== box.el) main.querySelector(inPanel ? '.console-head [aria-pressed="true"]' : `.top [data-tab="${side.tab}"]`)?.focus?.({ preventScroll: true });
       }
       if (place.follow) place.end();
       else held();
     },
     event(name, e) {
+      side.event(name, e);
       // A Pi that came or went may have had this conversation open too.
       if (name === "talk" ? e.id === id : name === "sessions") look();
     },

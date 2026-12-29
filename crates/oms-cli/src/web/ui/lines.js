@@ -258,9 +258,9 @@ export class Output {
     this.told = 0;
     const last = () => this.pages.at(-1)?.next ?? 0;
     if (last() >= end) return;
-    const root = document.documentElement;
-    const from = scrollY;
-    const follows = this.el.isConnected && root.scrollHeight - innerHeight - scrollY < 120;
+    const root = this.root();
+    const from = root.scrollTop;
+    const follows = this.el.isConnected && root.scrollHeight - root.clientHeight - from < 120;
     this.atEnd = false;
     this.error = null;
     this.poking = true;
@@ -276,18 +276,22 @@ export class Output {
     }
     this.changed();
     // Whoever went up meanwhile wants to read there.
-    if (follows && scrollY >= from) this.bottom();
+    if (follows && root.scrollTop >= from) this.bottom();
     if (!this.error) this.follow();
   }
+
+  /// What scrolls it: the page, or the panel beside a conversation.
+  root() { return this.el.closest?.(".console-body") ?? document.documentElement; }
 
   /// More than once, as what comes into view may be higher than it was taken for. Not again
   /// for somebody who has gone up since.
   bottom() {
+    const root = this.root();
     let at = 0;
     const down = () => {
-      if (scrollY < at) return;
-      scrollTo(0, document.documentElement.scrollHeight);
-      at = scrollY;
+      if (root.scrollTop < at) return;
+      root.scrollTop = root.scrollHeight;
+      at = root.scrollTop;
     };
     down();
     requestAnimationFrame(() => { down(); setTimeout(down, 60); });
