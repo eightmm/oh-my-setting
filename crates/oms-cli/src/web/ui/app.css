@@ -559,6 +559,19 @@ p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding
 }
 .box > .commands { gap: 5px; max-height: 25dvh; overflow: auto; }
 .box > .commands span { flex-basis: 100%; font-size: 12px; }
+.login-panel {
+  display: grid; gap: 8px; max-height: 40dvh; overflow: auto; overflow-wrap: anywhere;
+  margin-bottom: 8px; padding: 12px 14px; background: var(--sheet); border: 1px solid var(--line);
+  border-radius: 14px; font-size: 13px; line-height: 19px;
+}
+.login-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.login-head > .quiet { font-size: 12px; margin-right: auto; }
+.login-head > .dismiss { display: grid; place-items: center; width: 32px; min-height: 32px; padding: 0; border: none; background: transparent; color: var(--dim); margin-left: auto; }
+.login-head > .dismiss .icon { width: 18px; height: 18px; }
+.login-summary { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.login-steps { margin: 0; padding-left: 18px; display: grid; gap: 4px; }
+.login-note { font-size: 12px; line-height: 18px; }
+.login-panel > .tools { margin: 0; gap: 8px 12px; }
 .write .mic.listening { color: var(--sheet); background: var(--bad); }
 .voice { min-width: 0; padding: 0 4px; font-size: 13px; overflow-wrap: anywhere; }
 .voice .tools { flex-wrap: nowrap; margin: 0; gap: 8px; }
@@ -668,6 +681,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .talk .title { gap: 4px; }
   .talk { min-height: calc(100dvh - var(--bar) - var(--foot) - 40px); }
   .box { margin-bottom: -28px; padding-bottom: 10px; }
+  .login-head > .dismiss { width: 40px; min-height: 40px; }
   .revise, .jump { min-height: 40px; }
   .call summary { padding: 7px 0; min-height: 40px; }
   .steps button { min-height: 40px; }

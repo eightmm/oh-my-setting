@@ -250,7 +250,7 @@
     "refused": {
       "v": 1,
       "state": "refused",
-      "why": "no model is chosen; use /model in the terminal"
+      "why": "no model is chosen; use /login if needed, then /model in Pi's host terminal"
     },
     "stop": {
       "v": 1,
@@ -444,7 +444,7 @@
     },
     "refused": {
       "result": "refused",
-      "why": "no model is chosen; use /model in the terminal"
+      "why": "no model is chosen; use /login if needed, then /model in Pi's host terminal"
     },
     "elsewhere": {
       "result": "elsewhere",

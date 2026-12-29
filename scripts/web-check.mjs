@@ -207,7 +207,7 @@ function overSocket(pi, dir) {
   chmodSync(dir, 0o700);
   const at = join(dir, `${pi.row.pid}.sock`);
   const { id, name, pid, boot, directory, terminal, model } = pi.row;
-  const greeting = () => ({ v: 1, pid, boot, session: id, name, cwd: directory, pane: terminal && null, rev: pi.rev, state: pi.row.state, why: pi.row.why, asks: pi.row.asks, turn: pi.row.turn, model, pictures: pi.row.pictures, sent: pi.sent.slice(-32).map(({ text, ...s }) => s) });
+  const greeting = () => ({ v: 1, pid, boot, session: id, name, cwd: directory, pane: terminal && null, rev: pi.rev, state: pi.row.state, why: pi.row.why, asks: pi.row.asks, turn: pi.row.turn, model, auth: pi.row.auth, pictures: pi.row.pictures, sent: pi.sent.slice(-32).map(({ text, ...s }) => s) });
   const server = net.createServer((socket) => {
     socket.on("error", () => {});
     if (pi.silent) return;
@@ -218,7 +218,7 @@ function overSocket(pi, dir) {
       if (!read.includes("\n")) return;
       const ask = JSON.parse(read.split("\n", 1)[0]);
       if (ask.op === "picture") { socket.write(`${JSON.stringify({ v: 1, size: pi.picture.length })}\n`); return socket.end(pi.picture); }
-      const said = ask.op === "talk" ? { ...greeting(), ...pi.talk(ask), sent: greeting().sent } : ask.op === "send" ? pi.send(ask) : ask.op === "stop" ? pi.stop(ask) : pi.tell(ask);
+      const said = ask.op === "talk" ? { ...greeting(), ...pi.talk(ask), signins: pi.row.signins, sent: greeting().sent } : ask.op === "send" ? pi.send(ask) : ask.op === "stop" ? pi.stop(ask) : pi.tell(ask);
       if (said) socket.end(`${JSON.stringify({ v: 1, ...said })}\n`);
       else socket.destroy();
     });
@@ -907,6 +907,23 @@ esac
     await t.login(home.code("--control"));
     await t.go("#/session/s-open");
     await t.until("nor does the page know it", async () => (await box.inputValue()) === "");
+    pi.put({ auth: "missing", signins: ["openai-codex", "google-ai-ultra"] });
+    await box.fill("a draft");
+    await page.click('[aria-label="About this conversation"]');
+    await page.click('#about button:text-is("Sign in to Pi")');
+    ok("the account panel replaces the menu", await page.locator("#about:popover-open").count() === 0);
+    const login = page.locator(".login-panel");
+    await t.until("Pi reports a missing login", async () => (await login.textContent()).includes("Auth: missing"));
+    await login.locator("select").selectOption("google-ai-ultra");
+    pi.put({ auth: "oauth" });
+    await t.until("the method changes without touching the draft", async () => (await login.textContent()).includes("Auth: OAuth"));
+    ok("the chosen OAuth command stays local", (await login.textContent()).includes("Copy /login google-ai-ultra") && !pi.got.length && (await box.inputValue()) === "a draft");
+    if (opt.out) await page.screenshot({ path: join(opt.out, "pi-login.png") });
+    await login.locator("select").focus();
+    await page.keyboard.press("Escape");
+    ok("Escape first releases the chooser", await login.evaluate((e) => !e.contains(document.activeElement)));
+    await page.keyboard.press("Escape");
+    await t.until("Escape closes only the sign-in panel", async () => await login.count() === 0 && (await box.inputValue()) === "a draft");
     return [home, f];
   },
 
@@ -963,7 +980,7 @@ esac
     // Refused: the text stays, and goes with the same id.
     t.quiet = true; // a browser tells of the 409
     await send("run it again", "refuse");
-    await t.says("Not sent: no model is chosen; use /model in the terminal.");
+    await t.says(`Not sent: ${FIXTURE.http.refused.why}.`);
     ok("the text stays in the box", (await box.inputValue()) === "run it again");
     t.quiet = false;
     await shot("refused");

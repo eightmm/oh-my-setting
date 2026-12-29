@@ -308,6 +308,28 @@ window. **Earlier** goes back; **Latest** returns to the newest page. This works
 logins too. It lists OMS runs with a matching session ID, not unlabelled runs or work started
 inside another app's own terminal.
 
+**Pi sign-in.** Open the arrow next to the conversation title and choose **Sign in to Pi**, or type `/login`. This is separate from signing in to
+OMS or to a worker CLI. The current model's login method comes from Pi's local registry:
+OAuth, configured (some other method), missing or unknown. It is not a check with the
+provider, proof that a token still works or permission to spend money. An older Pi may
+need `/reload` in its original terminal to report it.
+
+1. Choose a provider, or leave **Choose in Pi**. The shortcuts are the native account
+   methods this Pi offers for plans OMS recognizes, not custom providers or API keys.
+   **Copy** copies only `/login` or `/login PROVIDER`. It doesn't send or run it.
+2. Enter it in **Pi's original terminal**, on the host or over SSH. For a session opened
+   by OMS, the panel shows how to reattach. Choose **Sign in with an account** if asked.
+   Open the provider page Pi gives you. If the browser is on another device, follow Pi's
+   instructions for a device code or return the redirect directly to Pi in that terminal.
+   Never put sign-in links, callback URLs, codes or keys into chat or the web Terminal.
+3. Choose the model with `/model` in Pi. The panel follows changes in this session. Use
+   `/logout` in Pi to remove a login there; logging out of OMS does not do so.
+
+Without an open session, use `pi auth login PROVIDER` in a host terminal. For example,
+`pi auth login openai-codex --no-browser` asks Pi for an alternative to opening the browser.
+For [another configured account](providers.md#several-accounts) use `oms cli ACCOUNT`
+and `/login` there instead. Pi stores and refreshes its own credentials.
+
 **Project** shows the branch and changes in Git, the goals and what was changed, as the page of
 the project does.
 

@@ -142,6 +142,8 @@ struct Greeting {
     model: Option<String>,
     /// Whether that model sees pictures; nothing from a Pi that cannot be given any.
     pictures: Option<bool>,
+    #[serde(default)]
+    auth: Value,
     sent: Vec<Sent>,
 }
 
@@ -203,6 +205,8 @@ struct Live {
 /// serde would keep all that it does not know yet to read them at once.
 #[derive(Deserialize)]
 struct Page {
+    #[serde(default)]
+    signins: Value,
     entries: Vec<Entry>,
     more: Option<String>,
     reset: bool,
@@ -437,7 +441,7 @@ impl Greeting {
             let own = terminals.iter().find(|t| t.pane == *pane);
             own.map(|t| &t.name)
         });
-        json!({
+        let mut row = json!({
             "id": self.session,
             "pid": self.pid,
             "boot": self.boot,
@@ -453,7 +457,11 @@ impl Greeting {
             "pictures": self.pictures,
             // Two processes write one conversation and do not hear of each other.
             "twice": twice,
-        })
+        });
+        if let Some(auth @ ("oauth" | "configured" | "missing")) = self.auth.as_str() {
+            row["auth"] = json!(auth);
+        }
+        row
     }
 }
 
@@ -1096,8 +1104,20 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
                 .shown
                 .named(&text.join("\n"), dir, root.unwrap_or(dir));
         }
+        let mut session = said.row(twice, own.get(&*said.cwd), &terminals);
+        // Only known IDs, never command text or a URL supplied by a socket.
+        let plans = oms_core::provider::pi::PLANS;
+        if !twice && let Some(ids) = page.signins.as_array().filter(|v| v.len() <= plans.len()) {
+            session["signins"] = json!(
+                plans
+                    .iter()
+                    .map(|p| p.0)
+                    .filter(|id| ids.iter().any(|v| v.as_str() == Some(id)))
+                    .collect::<Vec<_>>()
+            );
+        }
         Ok(json!({
-            "session": said.row(twice, own.get(&*said.cwd), &terminals),
+            "session": session,
             "entries": page.entries,
             "more": page.more,
             "reset": page.reset,

@@ -261,7 +261,7 @@ export class Console {
     const epoch = this.epoch;
     ask(`Open ${name} in a terminal?`, [
       h("p", null, "This page then acts with the shell authority of your user on the computer that runs OMS: what you send there runs."),
-      h("p", null, "Do not enter passwords, keys or other sensitive input."),
+      h("p", null, "Do not enter passwords, keys, login codes, callback URLs or other sensitive input. Use Pi’s own host or SSH terminal for /login."),
     ], "Open terminal", () => {
       if (epoch === this.epoch) this.launch(program);
     });

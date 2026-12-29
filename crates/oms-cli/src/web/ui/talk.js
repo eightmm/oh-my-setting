@@ -19,6 +19,8 @@ const HELD = 500;
 const EVERY = 5000;
 /// The dialogs of Pi that pi-mobile shows too: those of an extension's own making stay in the terminal.
 const MIRRORED = ["select", "confirm", "input"];
+const SAFE_TERMINAL = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const AUTH_SUMMARY = { oauth: "OAuth", configured: "configured", missing: "missing" };
 
 const clock = (at) => {
   const all = stamp(at);
@@ -341,13 +343,27 @@ export function talk(id, draw) {
   const side = new Console(draw);
   let inPanel = false;
   let help = false;
-  const panel = (tab) => { help = false; side.show(tab); };
+  let signIn = null;
+  const closeSignIn = () => { signIn = null; };
+  const openSignIn = () => { help = false; box.closeVoice(); signIn = { id: "" }; draw(); };
+  const panel = (tab) => { help = false; closeSignIn(); side.show(tab); };
   const commands = new Map([
     ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => panel("resources")],
+    ["/login", openSignIn],
     ["/status", () => { location.hash = "#/"; }],
     ...["usage", "jobs", "machines", "projects"].map((name) => [`/${name}`, () => { location.hash = `#/${name}`; }]),
   ]);
   box.command = (word) => word === "/help" ? () => { help = true; } : commands.get(word);
+
+  async function copyLogin(command) {
+    const request = signIn = { id: signIn.id };
+    let ok = false;
+    try { await navigator.clipboard.writeText(command); ok = true; } catch { /* Show the command for manual entry. */ }
+    if (closed || signIn !== request) return;
+    request.copied = ok;
+    tell(ok ? `Copied ${command}.` : `Clipboard unavailable. Type ${command} in Pi’s terminal.`);
+    draw();
+  }
 
   const gone = () => error?.status === 404;
   const silent = () => error?.status === 503 && error.told;
@@ -478,6 +494,35 @@ export function talk(id, draw) {
       works && button("Stop", stop, stopping));
   }
 
+  function loginPanel() {
+    const live = !error && !row.twice;
+    const provider = live && /^([^/]+)\/.+/.exec(row.model)?.[1];
+    const auth = provider && Object.hasOwn(AUTH_SUMMARY, row.auth) && AUTH_SUMMARY[row.auth];
+    const terminal = live && typeof row.terminal === "string" && SAFE_TERMINAL.test(row.terminal) && row.terminal;
+    const ids = live && Array.isArray(row.signins) ? row.signins.filter((id) => typeof id === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(id)) : [];
+    if (signIn.id && !ids.includes(signIn.id)) signIn = { id: "" };
+    const command = signIn.id ? `/login ${signIn.id}` : "/login";
+    return h("div.login-panel", { "data-key": "login-panel", role: "region", "aria-label": "Sign in to Pi" },
+      h("div.login-head", null,
+        h("b", null, "Sign in to Pi"),
+        h("span.quiet", null, "From Pi · not verified online"),
+        h("button.dismiss", { type: "button", title: "Close", "aria-label": "Close", onclick: () => { closeSignIn(); draw(); } }, icon("close"))),
+      h("div.login-summary", null,
+        h("span", null, h("span.quiet", null, "Provider: "), h("b", null, provider || "unknown")),
+        h("span", null, h("span.quiet", null, "Auth: "), h("b", null, auth || "unknown"))),
+      h("ol.login-steps", null,
+        h("li", null, "Open Pi’s own original host or SSH terminal (not the web Terminal)",
+          terminal ? [", e.g. ", h("code", null, `oms --session ${terminal}`)] : null, "."),
+        h("li", null, "Run ", h("code", null, command), ", choose ", h("b", null, "Sign in with an account"), " if asked, then ", h("code", null, "/model"), ".")),
+      h("div.tools", null,
+        ids.length > 0 && h("select", { "aria-label": "OAuth provider", onchange: (e) => { signIn = { id: e.target.value }; draw(); } },
+          h("option", { value: "", selected: !signIn.id }, "Choose in Pi"),
+          ids.map((id) => h("option", { "data-key": id, value: id, selected: id === signIn.id }, id))),
+        h("button", { type: "button", onclick: () => copyLogin(command) }, `${signIn.copied ? "Copied" : "Copy"} ${command}`),
+        signIn.copied === false && h("span.quiet", { role: "status" }, `Clipboard unavailable. Type ${command} in Pi’s terminal.`)),
+      h("p.quiet.login-note", null, "Do not paste login codes, tokens, or callback URLs here. Complete the browser or device sign-in directly with Pi."));
+  }
+
   function writing() {
     const read = reads();
     if (read !== false || gone()) box.closeVoice();
@@ -486,6 +531,7 @@ export function talk(id, draw) {
       read !== false && standing(),
       help && h("div.tools.commands", { "data-key": "commands" }, h("span.quiet", null, "Web only · not sent to Pi"),
         [...commands].map(([word, run]) => button(word, () => { help = false; run(); }))),
+      signIn && loginPanel(),
       h("div", { "data-key": "why" },
         !gone() && row.asks && row.state === "asking" && note("warn", "Pi waits for an answer in its terminal: ", h("b", null, row.asks.title || row.asks.kind)),
         !gone() && row.state === "asking" && MIRRORED.includes(row.asks?.kind) && [note("quiet", "It may be answered in pi-mobile too."), phone()],
@@ -510,7 +556,8 @@ export function talk(id, draw) {
       row && h("div.about", { id: "about", popover: "auto" }, facts([
         ["Project", row.project_id ? h("a", { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h("code", null, row.directory)],
         ["Model", known(row.model).split("/").at(-1)],
-        ["In a terminal", row.terminal ? h("code", null, `oms --session ${row.terminal}`) : "not one that OMS opened"]])));
+        ["In a terminal", row.terminal && SAFE_TERMINAL.test(row.terminal) ? h("code", null, `oms --session ${row.terminal}`) : "not one that OMS opened"],
+        ["Account", h("button", { type: "button", popovertarget: "about", popovertargetaction: "hide", onclick: openSignIn }, "Sign in to Pi")]])));
   }
 
   const timer = setInterval(() => {
@@ -524,6 +571,7 @@ export function talk(id, draw) {
     up: () => (row?.project_id ? to.project(row.project_id) : "#/"),
     dismiss() {
       if (help) { help = false; draw(); return true; }
+      if (signIn) { closeSignIn(); draw(); return true; }
       if (!side.open) return false;
       side.back();
       return true;
@@ -584,6 +632,7 @@ export function talk(id, draw) {
     close() {
       closed = true;
       clearInterval(timer);
+      closeSignIn();
       box.closeVoice();
       side.close();
       place.close();

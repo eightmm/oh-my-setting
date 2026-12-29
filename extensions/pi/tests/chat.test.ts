@@ -122,7 +122,8 @@ test("greeting and page are the samples the web reads", async () => {
 		await emit("before_agent_start");
 		const { sent: _sent, pane: _pane, ...working } = expected(samples.greeting.working);
 		const { pane, ...now } = known(await look(path));
-		assert.deepEqual([now, pane], [{ ...working, sent: [] }, null]);
+		// The stand-in's registry is that of an older Pi, so it cannot say how the model is logged in.
+		assert.deepEqual([now, pane], [{ ...working, sent: [], auth: null }, null]);
 		assert.equal((await look(path)).turn, first.turn + 1);
 
 		await emit("ui_prompt_start", { kind: "custom" });
@@ -143,8 +144,52 @@ test("greeting and page are the samples the web reads", async () => {
 		await emit("agent_settled");
 		ctx.isIdle = () => true;
 		[ctx.model, ctx.sessionManager.getSessionName] = [undefined, () => undefined];
-		assert.deepEqual(known(await look(path)), expected(samples.greeting.outside));
+		assert.deepEqual(known(await look(path)), { ...expected(samples.greeting.outside), auth: null });
 		assert.deepEqual([(await ask(path, { op: "talk" })).live, (await ask(path, { op: "talk" })).tools], [null, []]);
+	});
+});
+
+test("how the model is logged in is one of three words or nothing", async () => {
+	await open(async ({ path, ctx }) => {
+		const fails = () => assert.fail("secret-token");
+		const cases: [has: unknown, oauth: unknown, want: string | null][] = [
+			[() => true, () => true, "oauth"],
+			[() => true, () => false, "configured"],
+			[() => false, () => true, "missing"],
+			[() => false, undefined, "missing"],
+			[() => true, undefined, null],
+			[undefined, () => true, null],
+			[fails, () => true, null],
+			[() => true, fails, null],
+			[() => "secret-token", () => true, null],
+			[() => true, () => "secret-token", null],
+			[() => true, async () => true, null],
+		];
+		for (const [hasConfiguredAuth, isUsingOAuth, want] of cases) {
+			ctx.modelRegistry = { hasConfiguredAuth, isUsingOAuth };
+			const said = await look(path);
+			assert.deepEqual([said.auth, said.model], [want, "vllm/qwen4"], `${hasConfiguredAuth} ${isUsingOAuth}`);
+			assert.ok(!JSON.stringify(said).includes("secret-token"));
+		}
+		ctx.modelRegistry = { hasConfiguredAuth: () => true, isUsingOAuth: () => true };
+		const { rev, auth } = await ask(path, { op: "talk" });
+		assert.equal(auth, "oauth");
+		ctx.modelRegistry.isUsingOAuth = () => false;
+		assert.ok((await look(path)).rev > rev, "a page hears of the change");
+		ctx.model = undefined;
+		assert.equal((await look(path)).auth, null);
+		// Native account methods are offered even before the first model is chosen.
+		const login = () => assert.fail("must not start a login");
+		ctx.modelRegistry = {
+			getProvider(id: string) {
+				if (id === "xai") throw Error("not available");
+				return { auth: id === "meta" ? { apiKey: { login } } : { oauth: { login } } };
+			},
+			getRegisteredProviderConfig: (id: string) => id === "kimi-coding" ? {} : undefined,
+			getRegisteredNativeProvider: (id: string) => id === "github-copilot" ? {} : undefined,
+		};
+		assert.equal((await look(path)).signins, undefined);
+		assert.deepEqual((await ask(path, { op: "talk" })).signins, ["openai-codex", "google-ai-ultra"]);
 	});
 });
 
@@ -388,7 +433,7 @@ test("what Pi cannot take is refused with the reason, and a session that was lef
 		await refused(() => (ctx.isIdle = () => false), () => (ctx.isIdle = () => true), /^Pi compacts or summarises$/);
 		await refused(() => (ctx.signal = AbortSignal.abort()), () => (ctx.signal = undefined), /^Pi is stopping its turn$/);
 		await refused(() => (ctx.model = undefined), () => (ctx.model = model), new RegExp(`^${samples.answer.refused.why}$`));
-		await refused(() => (ctx.modelRegistry.hasConfiguredAuth = () => false), () => (ctx.modelRegistry.hasConfiguredAuth = () => true), /^vllm has no login; use \/login in the terminal$/);
+		await refused(() => (ctx.modelRegistry.hasConfiguredAuth = () => false), () => (ctx.modelRegistry.hasConfiguredAuth = () => true), /^vllm has no login; use \/login in Pi's own terminal on its host, not here$/);
 		await refused(() => (host.barred = async () => "OMS did not send this"), () => (host.barred = async () => undefined), /^OMS did not send this$/);
 		assert.equal(given.length, 1);
 		for (let n = 32; n < 39; n++) assert.equal((await send(n)).state, "handed");

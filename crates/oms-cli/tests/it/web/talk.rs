@@ -281,6 +281,56 @@ fn the_conversations_of_open_sessions_are_listed_and_shown() {
     }
 }
 
+#[test]
+fn only_the_three_words_for_a_login_reach_a_page() {
+    let rig = Rig::new();
+    // A Pi from before says nothing of it.
+    let pi = Pi::talks(&rig, greeting(&rig, 7, json!({})));
+    let web = Web::known(&rig);
+    let rows = || {
+        let mut list = web.read("/sessions");
+        let mut shown = web.read(&format!("/sessions/{S1}"));
+        [list["sessions"][0].take(), shown["session"].take()]
+    };
+    for row in rows() {
+        assert!(row.get("auth").is_none(), "{row}");
+    }
+    pi.said.lock().unwrap()["signins"] = json!([
+        "openai-codex",
+        "openai-codex",
+        "z; sh",
+        "https://invalid/",
+        "openai",
+        {}
+    ]);
+    let [list, shown] = rows();
+    assert!(list.get("signins").is_none());
+    assert_eq!(shown["signins"], json!(["openai-codex"]));
+    pi.said.lock().unwrap()["signins"] = json!(vec!["meta"; 100]);
+    assert!(rows()[1].get("signins").is_none());
+    for word in ["oauth", "configured", "missing"] {
+        pi.said.lock().unwrap()["auth"] = word.into();
+        for row in rows() {
+            assert_eq!(row["auth"], word);
+        }
+    }
+    for wrong in [
+        json!(null),
+        json!("OAuth"),
+        json!("secret-token"),
+        json!(true),
+        json!(["oauth"]),
+        json!({"oauth": null}),
+        json!({"token": "secret-token"}),
+    ] {
+        pi.said.lock().unwrap()["auth"] = wrong.clone();
+        for row in rows() {
+            assert_eq!(row["id"], S1, "{wrong}");
+            assert!(row.get("auth").is_none(), "{wrong}: {row}");
+        }
+    }
+}
+
 /// One entry as Pi tells it.
 fn entry(text: &str, cut: u64) -> Value {
     json!({"id": "e1", "at": 1, "kind": "tool", "text": text, "cut": cut, "images": 0})
@@ -962,7 +1012,7 @@ fn whether_a_message_got_there_is_said_only_when_it_is_known() {
         (
             14,
             secret,
-            json!({"result": "refused", "why": "password=[redacted]; use /model in the terminal"}),
+            json!({"result": "refused", "why": "password=[redacted]; use /login if needed, then /model in Pi's host terminal"}),
         ),
     ] {
         let _pi = pi(n, Some(&answer));

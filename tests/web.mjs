@@ -1176,7 +1176,7 @@ test("what Pi or OMS refused stays in the box and goes with the same id", async 
   type("run it");
   press();
   for (const [next, words] of [
-    [{ status: 503, error: { kind: "silent", message: "Pi does not answer" } }, "Not sent: no model is chosen; use /model in the terminal."],
+    [{ status: 503, error: { kind: "silent", message: "Pi does not answer" } }, `Not sent: ${chat.refused.why}.`],
     [{ status: 400, error: { kind: "bad_request", message: "Pi runs no commands from here" } }, "Not sent: Pi does not answer."],
     [{ status: 409, result: "elsewhere", was: null }, "Not sent: Pi runs no commands from here."],
     [chat.sent, "Not sent: another conversation is open there now."],
@@ -2411,13 +2411,148 @@ test("web commands stay in the conversation UI and never become a shell or a Pi 
   t.after(() => page.view.close());
   page.type("/help");
   page.press();
-  assert.match(page.text(), /Web only.*\/terminal.*\/resources/);
+  assert.match(page.text(), /Web only.*\/terminal.*\/resources.*\/login/);
   assert.equal(page.field().value, "");
-  for (const word of ["/terminal ls", "!whoami", "/unknown"]) {
+  for (const word of ["/terminal ls", "!whoami", "/unknown", "/login extra", "/login --foo", "!login", "/login\nmore"]) {
     page.type(word);
     page.press();
     assert.match(page.text(), /Not sent.*\/help/);
     assert.equal(page.field().value, word);
+    assert.deepEqual(classed(page.draw(), "login-panel"), []);
+  }
+  assert.deepEqual(sent, []);
+});
+
+test("/login opens a dismissible browser-only sign-in panel with live auth summary, safe terminal hint, copy and fallback", async (t) => {
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+    else delete globalThis.navigator;
+  });
+  let copied = [];
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async (text) => { copied.push(text); } } } });
+
+  const page = await talking({ now: { session: { ...chat.session.session, state: "idle", model: "anthropic/chat", auth: "oauth", terminal: "shop-1", signins: ["openai-codex", "meta", "--key", "not;valid"] } } });
+  t.after(() => page.view.close());
+  page.type("keep this draft");
+  // Opening account details keeps both the draft and its pictures.
+  const kept = JSON.parse(tab[`oms-box ${ID}`]);
+  tab[`oms-box ${ID}`] = JSON.stringify({ ...kept, pictures: [{ id: "pic1", width: 10, height: 10 }] });
+  const storedBefore = [...stored.keys()];
+
+  button(page.draw(), "Sign in to Pi").onclick();
+  const [loginNode] = classed(page.draw(), "login-panel");
+  assert.ok(loginNode, "sign-in panel opens");
+  assert.equal(every_node(loginNode, (n) => ["input", "textarea", "form"].includes(n.nodeName)).length, 0, "no inputs or forms");
+  assert.match(loginNode.textContent, /Provider: anthropic/);
+  assert.match(loginNode.textContent, /Auth: OAuth/);
+  assert.match(loginNode.textContent, /oms --session shop-1/);
+  assert.match(loginNode.textContent, /original host or SSH terminal \(not the web Terminal\)/);
+  assert.match(loginNode.textContent, /\/login.*Sign in with an account.*\/model/);
+  assert.match(loginNode.textContent, /Do not paste login codes, tokens, or callback URLs.*directly with Pi/);
+  assert.doesNotMatch(loginNode.textContent, /--key|not;valid|subscription|billing|plan|paid|free/i);
+  assert.equal(page.field().value, "keep this draft", "draft preserved");
+  assert.equal(JSON.parse(tab[`oms-box ${ID}`]).pictures.length, 1, "pictures preserved");
+  assert.deepEqual(copied, [], "clipboard untouched before explicit click");
+  assert.deepEqual([...stored.keys()], storedBefore, "no localStorage written");
+
+  // Explicit gesture copies exact '/login' literal.
+  button(loginNode, "Copy /login").onclick();
+  await until("copied", () => button(page.draw(), "Copied /login"));
+  assert.deepEqual(copied, ["/login"]);
+  assert.equal(said.textContent, "Copied /login.");
+
+  const pick = (value) => every_node(page.draw(), (n) => n["aria-label"] === "OAuth provider")[0].onchange({ target: { value } });
+  pick("openai-codex");
+  button(page.draw(), "Copy /login openai-codex").onclick();
+  await until("specific provider", () => button(page.draw(), "Copied /login openai-codex"));
+  assert.deepEqual(copied, ["/login", "/login openai-codex"]);
+  page.state.session.signins = ["meta"];
+  await page.look();
+  assert.doesNotMatch(classed(page.draw(), "login-panel")[0].textContent, /openai-codex/);
+  pick("--key");
+  // Clipboard rejection falls back gracefully.
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async () => { throw new Error("denied"); } } } });
+  button(page.draw(), "Copy /login").onclick();
+  await until("manual fallback on reject", () => /Clipboard unavailable\. Type \/login in Pi’s terminal\./.test(classed(page.draw(), "login-panel")[0].textContent));
+
+  // Missing clipboard API also falls back gracefully.
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: {} });
+  button(page.draw(), "Copy /login").onclick();
+  await until("manual fallback without clipboard", () => /Clipboard unavailable\. Type \/login in Pi’s terminal\./.test(classed(page.draw(), "login-panel")[0].textContent));
+
+  // Escape dismisses /help first if open, then the sign-in panel.
+  page.type("/help"); page.press();
+  assert.equal(classed(page.draw(), "commands").length, 1);
+  assert.equal(page.view.dismiss(), true);
+  assert.equal(classed(page.draw(), "commands").length, 0);
+  assert.equal(classed(page.draw(), "login-panel").length, 1);
+  assert.equal(page.view.dismiss(), true);
+  assert.equal(classed(page.draw(), "login-panel").length, 0);
+  assert.equal(page.view.dismiss(), false);
+
+  // Exact /login typed in the box opens the panel and clears the command without POSTing.
+  page.type("/login");
+  page.press();
+  assert.equal(classed(page.draw(), "login-panel").length, 1);
+  assert.equal(page.field().value, "");
+  every_node(classed(page.draw(), "login-panel")[0], (n) => n["aria-label"] === "Close")[0].onclick();
+  assert.equal(classed(page.draw(), "login-panel").length, 0);
+
+  // Read-only login can still open and dismiss the panel with zero POSTs.
+  const reader = await talking({ read_only: true, now: { session: { ...chat.session.session, state: "idle", model: "openai/gpt-5", auth: "configured", terminal: "ro_1" } } });
+  t.after(() => reader.view.close());
+  button(reader.draw(), "Sign in to Pi").onclick();
+  assert.match(classed(reader.draw(), "login-panel")[0].textContent, /Provider: openai.*Auth: configured.*oms --session ro_1/);
+  assert.equal(reader.view.dismiss(), true);
+  assert.equal(classed(reader.draw(), "login-panel").length, 0);
+  assert.deepEqual(sent, []);
+});
+
+test("/login panel reports unknown for missing, older or stale state and omits unsafe terminal slugs", async (t) => {
+  const page = await talking({ now: { session: { ...chat.session.session, state: "idle", model: "anthropic/claude", auth: "configured", terminal: "work_1" } } });
+  t.after(() => page.view.close());
+  page.type("/login");
+  page.press();
+  const text = () => classed(page.draw(), "login-panel")[0].textContent;
+
+  for (const [patch, expectProvider, expectAuth] of [
+    [{ model: "anthropic/claude", auth: "configured" }, "anthropic", "configured"],
+    [{ model: "anthropic/claude", auth: "missing" }, "anthropic", "missing"],
+    [{ model: "anthropic/claude", auth: null }, "anthropic", "unknown"],
+    [{ model: "anthropic/claude", auth: undefined }, "anthropic", "unknown"],
+    [{ model: "anthropic/claude", auth: "unexpected" }, "anthropic", "unknown"],
+    [{ model: null, auth: "oauth" }, "unknown", "unknown"],
+    [{ model: "qwen4", auth: "oauth" }, "unknown", "unknown"],
+    [{ model: "anthropic/claude", auth: "oauth", twice: true }, "unknown", "unknown"],
+  ]) {
+    const next = { ...page.state.session, twice: false, ...patch };
+    if (patch.auth === undefined) delete next.auth;
+    page.state.session = next;
+    await page.look();
+    assert.match(text(), new RegExp(`Provider: ${expectProvider}.*Auth: ${expectAuth}`), JSON.stringify(patch));
+  }
+
+  // Stale (503 silent and 404 gone) must show unknown and omit oms --session.
+  page.state.session = { ...page.state.session, twice: false, model: "anthropic/claude", auth: "oauth", terminal: "work_1" };
+  await page.look();
+  assert.match(text(), /Provider: anthropic.*Auth: OAuth.*oms --session work_1/);
+  for (const err of [{ status: 503, error: { kind: "silent", message: "Pi does not answer" } }, { status: 404, error: { kind: "not_open", message: "not open" } }]) {
+    page.fail(err);
+    await page.look();
+    assert.match(text(), /Provider: unknown.*Auth: unknown/);
+    assert.doesNotMatch(text(), /oms --session/);
+  }
+  page.fail(null);
+  page.state.session = { ...page.state.session, model: "openai-codex/gpt-5", auth: "oauth", terminal: "work_2" };
+  await page.look();
+  assert.match(text(), /Provider: openai-codex.*Auth: OAuth.*oms --session work_2/);
+
+  // Unsafe terminal slugs never appear in oms --session hints.
+  for (const bad of ["shop; id", "$(whoami)", "--exec=sh", "a/b", "a b", "x".repeat(65), null]) {
+    page.state.session = { ...page.state.session, terminal: bad };
+    await page.look();
+    assert.doesNotMatch(text(), /oms --session/, String(bad));
   }
   assert.deepEqual(sent, []);
 });
@@ -2448,7 +2583,7 @@ function panel(t, project = "p1", allowed = true) {
     page();
     view.show("terminal");
     press("Shell");
-    assert.match(dialog.textContent, /shell authority.*sensitive/);
+    assert.match(dialog.textContent, /shell authority.*login codes.*callback URLs.*sensitive.*host or SSH terminal for \/login/);
     assert.deepEqual(sent, []);
     dialog.find("main")[0].onclick();
     await until("it is open", () => view.pane && !view.flight);
