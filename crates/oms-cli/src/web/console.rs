@@ -1,5 +1,7 @@
 //! Only new, single-pane terminals. No browser-supplied paths, tmux addresses,
 //! command names or arguments. A line is stdin, never an argument or a format.
+mod frame;
+
 use super::{
     Server,
     act::{self, Done},
@@ -35,6 +37,21 @@ pub enum Action {
         text: Option<String>,
         key: Option<String>,
     },
+    View {
+        pane: String,
+    },
+    /// What a browser terminal sends for keys and pastes, byte for byte.
+    Type {
+        pane: String,
+        seq: u32,
+        data: String,
+    },
+    Resize {
+        pane: String,
+        seq: u32,
+        cols: u16,
+        rows: u16,
+    },
 }
 
 impl Action {
@@ -45,7 +62,17 @@ impl Action {
             {
                 Ok(())
             }
-            Self::Screen { .. } => Ok(()),
+            Self::Screen { .. } | Self::View { .. } => Ok(()),
+            Self::Type { data, .. } if (1..=4096).contains(&data.len()) && !data.contains('\0') => {
+                Ok(())
+            }
+            Self::Type { .. } => Err(Refusal::bad("type 1 to 4096 bytes without NUL")),
+            Self::Resize { cols, rows, .. }
+                if (20..=300).contains(cols) && (4..=100).contains(rows) =>
+            {
+                Ok(())
+            }
+            Self::Resize { .. } => Err(Refusal::bad("20 to 300 columns and 4 to 100 rows")),
             Self::Input {
                 text: Some(line),
                 key: None,
@@ -138,12 +165,16 @@ impl Panes {
                 && p.project == project
                 && match action {
                     Action::Open { program } => p.program == *program,
-                    Action::Screen { pane } | Action::Input { pane, .. } => p.id == *pane,
+                    Action::Screen { pane }
+                    | Action::Input { pane, .. }
+                    | Action::View { pane }
+                    | Action::Type { pane, .. }
+                    | Action::Resize { pane, .. } => p.id == *pane,
                 }
         };
         let pane = if let Some(pane) = panes.iter_mut().find(ours) {
             // Do not send input meant for a replacement checkout into the old process.
-            if !matches!(action, Action::Screen { .. }) {
+            if !matches!(action, Action::Screen { .. } | Action::View { .. }) {
                 let root = act::root(server, project)?;
                 let cfg = act::settings()?;
                 if directory(&root)? != pane.directory
@@ -177,54 +208,73 @@ impl Panes {
         };
         let mut args = vec![];
         let mut bytes = vec![];
-        let buffer;
-        if let Action::Input { seq, text, key, .. } = action {
-            if *seq != pane.seq {
-                return Err(conflict("the terminal has changed; read it again"));
+        let buffer = hex(&random::<16>()?);
+        let size;
+        match action {
+            Action::Input { seq, text, key, .. } => {
+                pane.consume(*seq)?;
+                if let Some(line) = text {
+                    bytes.extend_from_slice(line.as_bytes());
+                    args.extend(["load-buffer", "-b", &buffer, "-", ";"]);
+                    args.extend(["paste-buffer", "-dp", "-b", &buffer, "-t", "%0", ";"]);
+                }
+                let key = key.as_deref().unwrap_or("Enter");
+                args.extend(["send-keys", "-t", "%0", key, ";"]);
             }
-            // Consume even on a lost reply: resubmitting must not type twice.
-            pane.seq = seq
-                .checked_add(1)
-                .ok_or_else(|| conflict("too many inputs"))?;
-            if let Some(line) = text {
-                bytes.extend_from_slice(line.as_bytes());
-                buffer = hex(&random::<16>()?);
-                args.extend([
-                    "load-buffer",
-                    "-b",
-                    &buffer,
-                    "-",
-                    ";",
-                    "paste-buffer",
-                    "-dp",
-                    "-b",
-                    &buffer,
-                    "-t",
-                    "%0",
-                    ";",
-                ]);
+            // The data is only ever stdin. `-r` leaves line feeds as they are.
+            Action::Type { seq, data, .. } => {
+                pane.consume(*seq)?;
+                bytes.extend_from_slice(data.as_bytes());
+                args.extend(["load-buffer", "-b", &buffer, "-", ";"]);
+                args.extend(["paste-buffer", "-dr", "-b", &buffer, "-t", "%0", ";"]);
             }
-            args.extend([
-                "send-keys",
-                "-t",
-                "%0",
-                key.as_deref().unwrap_or("Enter"),
-                ";",
-            ]);
+            Action::Resize {
+                seq, cols, rows, ..
+            } => {
+                pane.consume(*seq)?;
+                size = [cols.to_string(), rows.to_string()];
+                args.extend(["resize-window", "-t", "%0", "-x", &size[0]]);
+                args.extend(["-y", &size[1], ";"]);
+            }
+            _ => {}
+        }
+        let framed = matches!(
+            action,
+            Action::View { .. } | Action::Type { .. } | Action::Resize { .. }
+        );
+        if framed {
+            args.extend(["display-message", "-p", "-t", "%0", frame::META, ";"]);
+            args.extend(["capture-pane", "-ep", "-t", "%0", ";"]);
         }
         args.extend(["capture-pane", "-pJ", "-t", "%0"]);
         authorised(server, login)?;
         let output = tmux(&pane.id, Path::new("/"), args, bytes, None).await?;
         authorised(server, login)?;
-        let screen = scrub::visible(&scrub::redact(output.trim_end()), true);
-        Ok((
-            StatusCode::OK,
-            json!({"result":"ok", "pane":pane.id,"program":pane.program,"seq":pane.seq,"screen":screen}),
-        ))
+        let mut said = if framed {
+            frame::frame(&output).ok_or_else(|| conflict("could not read the terminal"))?
+        } else {
+            json!({"screen": scrub::foreign(output.trim_end(), true)})
+        };
+        said["result"] = "ok".into();
+        said["pane"] = pane.id.as_str().into();
+        said["program"] = pane.program.as_str().into();
+        said["seq"] = pane.seq.into();
+        Ok((StatusCode::OK, said))
     }
 }
 
 impl Pane {
+    /// Takes the number before anything is sent, so that a lost reply cannot type twice.
+    fn consume(&mut self, seq: u32) -> Result<(), Refusal> {
+        if seq != self.seq {
+            return Err(conflict("the terminal has changed; read it again"));
+        }
+        self.seq = seq
+            .checked_add(1)
+            .ok_or_else(|| conflict("too many inputs"))?;
+        Ok(())
+    }
+
     async fn open(
         server: &Server,
         login: &Known,
@@ -255,7 +305,20 @@ impl Pane {
             .to_str()
             .ok_or_else(|| conflict("the OMS executable needs a UTF-8 path"))?;
         let id = hex(&random::<16>()?);
+        // Debian and the like have this entry; an older macOS has only the second.
+        let term = if cfg!(target_os = "macos") {
+            "screen-256color"
+        } else {
+            "tmux-256color"
+        };
         let mut args = vec![
+            "start-server",
+            ";",
+            "set-option",
+            "-g",
+            "default-terminal",
+            term,
+            ";",
             "new-session",
             "-dP",
             "-F",
@@ -337,7 +400,8 @@ async fn tmux(
         rx,
         |_| {},
         |part| {
-            if bytes.len() + part.len() > 64 * 1024 {
+            // More than the largest viewport with a colour in every cell.
+            if bytes.len() + part.len() > 4 * 1024 * 1024 {
                 return false;
             }
             bytes.extend_from_slice(part);

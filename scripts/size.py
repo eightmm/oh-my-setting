@@ -11,7 +11,7 @@ from pathlib import Path
 
 PRODUCT = ("core_rust", "cli_rust", "src_shell", "pi_ts", "web_ui")
 # Of others: counted, but in no sum.
-VENDORED = "crates/oms-cli/src/web/ui/katex/"
+VENDORED = ("crates/oms-cli/src/web/ui/katex/", "crates/oms-cli/src/web/ui/xterm/")
 CATEGORIES = PRODUCT + ("rust_tests", "external_tests", "docs", "evidence",
                         "build_scripts", "other", "vendored")
 BUILD_NAMES = {"Cargo.toml", "Cargo.lock", "build.rs", "rust-toolchain.toml",

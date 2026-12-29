@@ -34,7 +34,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const homes = [];
 class Home {
-  constructor() {
+  constructor({ terminal = false } = {}) {
     homes.push(this);
     // The names are short: the path of a socket may have 107 bytes.
     this.dir = mkdtempSync(join(tmpdir(), "oms-web-"));
@@ -45,8 +45,18 @@ class Home {
       const at = ["/usr/bin", "/bin"].map((d) => join(d, tool)).find(existsSync);
       if (at) symlinkSync(at, join(bin, tool));
     }
+    if (terminal) {
+      for (const at of ["/usr/bin/tmux", ["/usr/bin/stty", "/bin/stty"].find(existsSync)]) {
+        if (at && existsSync(at)) symlinkSync(at, join(bin, at.split("/").at(-1)));
+      }
+    }
     for (const provider of ["codex", "claude", "agy", "kiro-cli", "pi"]) symlinkSync(join(REPO, "tests/fake/provider.sh"), join(bin, provider));
     this.env = { HOME: this.dir, PATH: bin, LANG: "C", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", TMUX_TMPDIR: this.dir };
+    if (terminal) {
+      this.env.SHELL = ["/bin/bash", "/usr/bin/bash"].find(existsSync) ?? join(bin, "bash");
+      this.env.TERM = "xterm-256color";
+      this.env.LANG = "C.UTF-8";
+    }
     for (const [name, at] of Object.entries({ XDG_CONFIG_HOME: ".config", XDG_STATE_HOME: "state", XDG_DATA_HOME: ".local/share", XDG_CACHE_HOME: ".cache", XDG_RUNTIME_DIR: "runtime", TMPDIR: "tmp" })) {
       this.env[name] = join(this.dir, at);
       mkdirSync(this.env[name], { recursive: true, mode: 0o700 });
@@ -73,8 +83,8 @@ class Home {
     cpSync(join(this.state, "runs", from), at, { recursive: true });
     writeFileSync(join(at, "run.json"), JSON.stringify({ ...this.record(from), id, ...more }));
   }
-  async up() {
-    this.server = spawn(OMS, ["--json", "web", "--port", "0", "--control"], { cwd: this.dir, env: this.env, stdio: ["ignore", "pipe", "inherit"] });
+  async up(...more) {
+    this.server = spawn(OMS, ["--json", "web", "--port", "0", "--control", ...more], { cwd: this.dir, env: this.env, stdio: ["ignore", "pipe", "inherit"] });
     const line = await new Promise((ok, no) => { this.server.stdout.once("data", ok); this.server.once("exit", () => no(new Error("oms web ended at once"))); });
     const said = JSON.parse(line);
     this.port = Number(new URL(said.url).port);
@@ -1063,7 +1073,7 @@ esac
     // As low without one, such as a window beside others.
     await page.evaluate(() => document.activeElement.blur());
     ok("a low window without a keyboard keeps its ways and what stands above the field", await page.locator(".links").isVisible() && await page.locator('.tools[data-key="standing"]').isVisible());
-    await page.click('.tools[data-key="standing"] button:text-is("/help")');
+    await page.click('.tools[data-key="standing"] button[aria-label="More commands"]');
     await page.setViewportSize({ width: 1440, height: 900 });
     if (opt.browser === "chromium") {
       const cdp = await t.context.newCDPSession(page);
@@ -1328,14 +1338,181 @@ esac
     ok("once", pi.got.length === 1 && pi.got[0].text === "half a thought", JSON.stringify(pi.got));
     return [home, f];
   },
+
+  /// Interactive shell in xterm over an isolated private tmux on Linux.
+  async terminal(browser) {
+    const stty = ["/usr/bin/stty", "/bin/stty"].find(existsSync);
+    if (process.platform !== "linux" || !existsSync("/usr/bin/tmux") || !stty) {
+      console.log("     skipped: terminal needs Linux with /usr/bin/tmux and stty");
+      return [];
+    }
+    const wasSocket = opt.socket;
+    opt.socket = true;
+    const tracked = [];
+    let home, f;
+    try {
+      const got = await talking(browser, { terminal: true });
+      ({ home, f } = got);
+      const { t, pi } = got;
+      const { page } = t;
+      home.cleanup = () => { trackSockets(home, tracked); cleanTmux(home, tracked, "SIGKILL"); };
+
+      const draft = page.locator(".write textarea");
+      await draft.fill("keep this draft");
+
+      await page.locator(".box").getByRole("button", { name: "Terminal", exact: true }).click();
+      await page.locator(".console").getByRole("button", { name: "Shell" }).click();
+      await page.getByRole("dialog").getByRole("button", { name: "Open terminal" }).click();
+
+      const term = page.locator(".console .xterm");
+      const termInput = term.locator("textarea.xterm-helper-textarea");
+      const rows = term.locator(".xterm-rows");
+      await t.until("terminal opens with xterm", async () => (await termInput.count()) === 1 && (await rows.count()) === 1);
+      ok("no separate terminal input field", (await page.locator(".console .console-line, .console .console-send").count()) === 0
+        && (await page.locator(".console input, .console textarea:not(.xterm-helper-textarea)").count()) === 0);
+
+      const screen = async () => (await rows.innerText()).replaceAll("\u00a0", " ");
+      const focusTerm = async () => {
+        await term.click();
+        await t.until("terminal input is focused", async () => termInput.evaluate((e) => e === document.activeElement));
+      };
+      await focusTerm();
+
+      // Real Bash arithmetic, history recall, and Ctrl-C interruption.
+      await page.keyboard.type("n=1; echo $((6*7))");
+      await page.keyboard.press("Enter");
+      await t.until("real Bash prints arithmetic", async () => /(?:^|\n)42(?:\s|$)/.test(await screen()));
+      trackSockets(home, tracked);
+
+      await page.keyboard.type("n=$((n+1)); echo H$n");
+      await page.keyboard.press("Enter");
+      await t.until("history command runs once", async () => /(?:^|\n)H2(?:\s|$)/.test(await screen()));
+      await page.keyboard.press("ArrowUp");
+      await page.keyboard.press("Enter");
+      await t.until("ArrowUp recalls and runs history", async () => /(?:^|\n)H3(?:\s|$)/.test(await screen()));
+
+      await page.keyboard.type("sh -c 'echo WAIT; exec sleep 300'");
+      await page.keyboard.press("Enter");
+      await t.until("foreground child starts", async () => /(?:^|\n)WAIT(?:\s|$)/.test(await screen()));
+      await page.keyboard.press("Control+c");
+      await page.keyboard.type("echo $((8*9))");
+      await page.keyboard.press("Enter");
+      await t.until("Ctrl-C returns control to Bash", async () => /(?:^|\n)72(?:\s|$)/.test(await screen()));
+
+      // Full column height on desktop, Expand/Restore, and resize propagation via stty.
+      const desktop = await page.evaluate(() => {
+        const panel = document.querySelector(".console").getBoundingClientRect();
+        const box = document.querySelector(".console .xterm").getBoundingClientRect();
+        return { panelW: panel.width, panelH: panel.height, termW: box.width, termH: box.height, vh: innerHeight };
+      });
+      ok("terminal fills desktop column height", desktop.termH > desktop.vh * 0.55 && desktop.panelH > desktop.vh * 0.75, JSON.stringify(desktop));
+
+      const sttySize = async (tag) => {
+        await page.keyboard.type(`echo ${tag}:$(stty size)`);
+        await page.keyboard.press("Enter");
+        let size = null;
+        const re = new RegExp(`${tag}:(\\d+)\\s+(\\d+)`);
+        await t.until(`stty size (${tag})`, async () => {
+          const m = re.exec(await screen());
+          if (m) size = [Number(m[1]), Number(m[2])];
+          return Boolean(size);
+        });
+        return size;
+      };
+      const s1 = await sttySize("S1");
+
+      const consoleEl = page.locator(".console");
+      await consoleEl.getByRole("button", { name: "Expand" }).click();
+      const restore = consoleEl.getByRole("button", { name: "Restore" });
+      await t.until("Expand switches to Restore and widens panel", async () => (await restore.count()) === 1
+        && (await consoleEl.evaluate((e) => e.getBoundingClientRect().width)) > desktop.panelW + 80);
+      await sleep(250);
+      await focusTerm();
+      const s2 = await sttySize("S2");
+      ok("Expand propagates wider cols via stty", Boolean(s1 && s2 && s2[1] > s1[1]), `${s1} -> ${s2}`);
+
+      await restore.click();
+      const expand = consoleEl.getByRole("button", { name: "Expand" });
+      await t.until("Restore switches back to Expand", async () => (await expand.count()) === 1
+        && Math.abs((await consoleEl.evaluate((e) => e.getBoundingClientRect().width)) - desktop.panelW) < 40);
+      await sleep(250);
+      await focusTerm();
+      const s3 = await sttySize("S3");
+      ok("Restore propagates narrower cols via stty", Boolean(s2 && s3 && s3[1] < s2[1]), `${s2} -> ${s3}`);
+
+      await page.setViewportSize({ width: 1100, height: 650 });
+      await t.until("terminal shrinks with viewport", async () => (await term.boundingBox())?.height < desktop.termH - 100);
+      await sleep(250);
+      await focusTerm();
+      const s4 = await sttySize("S4");
+      ok("viewport resize propagates via stty", Boolean(s3 && s4 && s4[0] < s3[0]), `${s3} -> ${s4}`);
+
+      ok("conversation draft is unaffected", (await draft.inputValue()) === "keep this draft" && !pi.got.length);
+
+      await page.keyboard.type("exit");
+      await page.keyboard.press("Enter");
+      await t.until("private terminal process exits", async () => tracked.length > 0 && tracked.every(({ pid, started }) => procStart(pid) !== started));
+    } finally {
+      opt.socket = wasSocket;
+      if (home) {
+        trackSockets(home, tracked);
+        cleanTmux(home, tracked, "SIGTERM");
+        if (tracked.some(({ pid, started }) => procStart(pid) === started)) {
+          await sleep(150);
+          cleanTmux(home, tracked, "SIGKILL");
+        }
+      }
+    }
+    return [home, f];
+  },
 };
 
+const procStart = (pid) => {
+  try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1).split(" ")[19] ?? null; }
+  catch { return null; }
+};
+const killIfSame = (pid, started, sig = "SIGTERM") => {
+  if (pid > 1 && started && procStart(pid) === started) {
+    try { process.kill(pid, sig); } catch {}
+  }
+};
+function tmuxSockets(home) {
+  const found = [];
+  const root = home.env.TMUX_TMPDIR;
+  let dirs = [];
+  try { dirs = readdirSync(root).filter((d) => d.startsWith("tmux-")); } catch { return found; }
+  for (const d of dirs) {
+    const at = join(root, d);
+    try { for (const name of readdirSync(at)) found.push(join(at, name)); } catch {}
+  }
+  return found;
+}
+function trackSockets(home, tracked) {
+  const tmux = join(home.env.PATH, "tmux");
+  for (const sock of tmuxSockets(home)) {
+    if (tracked.some((p) => p.sock === sock)) continue;
+    try {
+      const pid = Number(execFileSync(tmux, ["-S", sock, "display-message", "-p", "#{pid}"], { env: home.env, timeout: 3000, stdio: ["ignore", "pipe", "ignore"] }).toString().trim());
+      const started = Number.isInteger(pid) && pid > 1 ? procStart(pid) : null;
+      if (started) tracked.push({ sock, pid, started });
+    } catch {}
+  }
+}
+function cleanTmux(home, tracked, sig) {
+  const tmux = join(home.env.PATH, "tmux");
+  for (const { sock, pid, started } of tracked) {
+    if (procStart(pid) !== started) continue;
+    try { execFileSync(tmux, ["-S", sock, "kill-server"], { env: home.env, timeout: 3000, stdio: "ignore" }); } catch {}
+    killIfSame(pid, started, sig);
+  }
+}
+
 /// A page that shows an open conversation, for a login that may write.
-async function talking(browser) {
-  const home = new Home();
+async function talking(browser, { terminal = false } = {}) {
+  const home = new Home({ terminal });
   const one = home.repo("shop");
   home.oms(one, "run", "Review the parser", "--provider", "codex");
-  const code = await home.up();
+  const code = await home.up(...(terminal ? ["--terminal"] : []));
   const pis = [];
   const f = await front(home, pis);
   const t = await Tab.open(browser, f.base, code);
@@ -1373,13 +1550,13 @@ async function run(names) {
 
 if (asked.length === 1) {
   // A run that is broken off, or fails half way, leaves nothing running.
-  process.on("exit", () => { for (const h of homes) { h.server?.kill("SIGKILL"); rmSync(h.dir, { recursive: true, force: true }); } });
+  process.on("exit", () => { for (const h of homes) { h.cleanup?.(); h.server?.kill("SIGKILL"); rmSync(h.dir, { recursive: true, force: true }); } });
   for (const s of ["SIGINT", "SIGTERM"]) process.on(s, () => process.exit(1));
   await run(asked);
   process.exit(bad.length ? 1 : 0);
 }
 // Each part by itself: a slow one holds up no other.
-const parts = asked.length ? asked : Object.keys(PARTS);
+const parts = asked.length ? asked : Object.keys(PARTS).filter((p) => p !== "terminal");
 const codes = await Promise.all(parts.map((name) => new Promise((done) =>
   spawn(process.execPath, [fileURLToPath(import.meta.url), ...process.argv.slice(2).filter((a) => !asked.includes(a)), name], { stdio: "inherit" }).once("exit", done))));
 process.exit(codes.some(Boolean) ? 1 : 0);

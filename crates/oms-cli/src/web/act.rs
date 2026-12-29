@@ -62,6 +62,7 @@ const LOG: u64 = 1024 * 1024;
 pub struct Acts {
     places: Arc<Semaphore>,
     recent: Mutex<VecDeque<Instant>>,
+    keys: Mutex<VecDeque<Instant>>,
     stopping: watch::Sender<bool>,
     /// One machine is looked at at a time.
     look: Semaphore,
@@ -324,7 +325,8 @@ pub async fn act(
             "run"
         }
     };
-    let screen = matches!(act, Act::Terminal(console::Action::Screen { .. }));
+    use console::Action::{Resize, Screen, Type, View};
+    let screen = matches!(act, Act::Terminal(Screen { .. } | View { .. }));
     let place = if screen {
         server
             .reads
@@ -332,7 +334,8 @@ pub async fn act(
             .try_acquire_owned()
             .map_err(|_| Refusal::busy("too many reads"))?
     } else {
-        server.acts.begin()?
+        let typing = matches!(act, Act::Terminal(Type { .. } | Resize { .. }));
+        server.acts.begin(typing)?
     };
     let mut line = act.line();
     line["login"] = known.name.clone().into();
@@ -365,7 +368,7 @@ pub fn begin(
     headers: &HeaderMap,
 ) -> Result<OwnedSemaphorePermit, Refusal> {
     allowed(server, door, known, headers)?;
-    server.acts.begin()
+    server.acts.begin(false)
 }
 
 /// Whether this request may act. That it comes from no other page is known only if it says
@@ -399,6 +402,7 @@ impl Acts {
         Self {
             places: Arc::new(Semaphore::new(PLACES as usize)),
             recent: Mutex::default(),
+            keys: Mutex::default(),
             stopping: watch::Sender::default(),
             look: Semaphore::new(1),
             open: Arc::new(Semaphore::new(1)),
@@ -406,19 +410,30 @@ impl Acts {
         }
     }
 
-    fn begin(&self) -> Result<OwnedSemaphorePermit, Refusal> {
+    fn begin(&self, typing: bool) -> Result<OwnedSemaphorePermit, Refusal> {
         if *self.stopping.borrow() {
             return Err(Refusal::busy("the server stops"));
         }
-        let mut recent = self.recent.lock().unwrap_or_else(PoisonError::into_inner);
-        while recent.front().is_some_and(|at| at.elapsed() >= MINUTE) {
+        // Interactive input is batched at the keyboard, not one action per command.
+        // Opening a new pane still uses the ordinary admission and audit path.
+        let (queue, period, limit) = if typing {
+            (&self.keys, Duration::from_secs(1), 60)
+        } else {
+            (&self.recent, MINUTE, MOST)
+        };
+        let mut recent = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        while recent.front().is_some_and(|at| at.elapsed() >= period) {
             recent.pop_front();
         }
-        if recent.len() == MOST {
+        if recent.len() >= limit {
             return Err(Refusal::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many",
-                format!("more than {MOST} actions within a minute; wait a little"),
+                if typing {
+                    "too many terminal inputs; check the screen before continuing".to_string()
+                } else {
+                    format!("more than {MOST} actions within a minute; wait a little")
+                },
             ));
         }
         let place = self.places.clone().try_acquire_owned();

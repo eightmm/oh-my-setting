@@ -1960,6 +1960,7 @@ class Recognition {
 const every_node = (node, is) => [...(is(node) ? [node] : []), ...node.childNodes.flatMap((n) => every_node(n, is))];
 const mics = (node) => every_node(node, (n) => n["aria-label"] === "Voice input");
 const selects = (node) => every_node(node, (n) => n.nodeName === "select");
+const classed = (node, name) => every_node(node, (n) => n.className?.split(" ").includes(name));
 /// A page is secure and has this recognition under `name`, or none with `name` null.
 function hearing(t, name = "SpeechRecognition") {
   Recognition.made = [];
@@ -1991,12 +1992,19 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
   test(`voice input with ${name} starts on one tap, adds final words once and sends nothing`, async (t) => {
     const { draw, field, tap, running } = await dictating(t, name);
     const panel = draw();
-    const [select] = selects(panel);
+    assert.deepEqual(classed(panel, "voice"), [], "no row below the box before a tap");
+    const [mic] = mics(panel);
+    assert.match(mic.title, /audio may go to a speech service/i);
+    assert.match(mic["aria-description"], /audio may go to a speech service/i);
+    const [more] = classed(panel, "mic-more");
+    const [settings] = classed(panel, "voice-settings");
+    assert.deepEqual([more.type, more["aria-label"], more.popovertarget, settings.popover], ["button", "Voice settings", settings.id, "auto"]);
+    assert.match(settings.textContent, /audio may go to a speech service/i);
+    const [select] = selects(settings);
     assert.ok(select, "a language can be chosen");
     const options = every_node(select, (n) => n.nodeName === "option");
     const chosen = options.find((o) => o.selected !== undefined && o.selected !== false)?.value ?? select.value ?? options[0]?.value;
     assert.equal(chosen, "ko-KR");
-    assert.match(panel.textContent, /privacy|audio|speech (service|recognition)/i);
     for (const word of ["Start", "Stop", "Cancel"]) assert.equal(button(panel, word), undefined, word);
     await quiet();
     assert.equal(Recognition.made.length, 0, "nothing listens before the tap");
@@ -2005,6 +2013,8 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
     assert.equal(running().length, 1, "it listens within the tap itself");
     assert.ok(mics(draw())[0].className.split(" ").includes("listening"));
     assert.ok(button(draw(), "Cancel"));
+    assert.match(classed(draw(), "voice")[0].textContent, /Listening/);
+    assert.doesNotMatch(classed(draw(), "voice")[0].textContent, /speech service|한국어/);
     const [heard] = running();
     assert.deepEqual([heard.started, heard.lang], [1, "ko-KR"]);
     heard.emit("start");
@@ -2025,6 +2035,7 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
     assert.match(field().value, /^typed\s+\uc548\ub155\ud558\uc138\uc694\s+\ubc18\uac11\uc2b5\ub2c8\ub2e4$/);
     assert.equal(draft(ID), field().value, "the words are kept like typed ones");
     assert.equal(running().length, 1, "it does not start again by itself");
+    assert.deepEqual(classed(draw(), "voice"), [], "the row is gone when the words are in");
     assert.deepEqual(sent, []);
   });
 
@@ -2078,6 +2089,8 @@ test("a denied microphone is reported without the service text and a new attempt
   first.emit("error", { error: "not-allowed", message: "private diagnostic" });
   assert.match(page.text(), /Microphone access denied/);
   assert.doesNotMatch(page.text(), /private diagnostic/);
+  page.press("Dismiss");
+  assert.deepEqual(classed(page.draw(), "voice"), []);
   page.tap();
   late({ results: [Object.assign([{ transcript: "late" }], { isFinal: true })] });
   const second = page.running()[1];
@@ -2157,6 +2170,7 @@ test("a browser without speech recognition keeps the box, and nothing there can 
   mic.onclick();
   assert.match(draw().textContent, /not available.*keyboard/i);
   assert.deepEqual(selects(draw()), []);
+  assert.deepEqual(classed(draw(), "mic-more"), []);
   await quiet();
   assert.deepEqual([(draw(), field().value), sent], ["typed", []]);
 });
@@ -2188,7 +2202,8 @@ function panel(t, project = "p1", allowed = true) {
     await state.slow?.promise;
     if (state.down) throw new TypeError("no server");
     if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
-    return { pane: "%1", seq: state.seq, screen: state.screen, program: "shell" };
+    if (["type", "resize"].includes(sent.at(-1)?.action)) state.seq++;
+    return { pane: "%1", seq: state.seq, screen: state.screen, program: "shell", cols: 80, rows: 24, x: 1, y: 1 };
   };
   sent = [];
   asked = [];
@@ -2200,58 +2215,57 @@ function panel(t, project = "p1", allowed = true) {
   const open = async () => {
     page();
     view.show("terminal");
-    press("Shell\u2026");
+    press("Shell");
     assert.match(dialog.textContent, /shell authority.*sensitive/);
     assert.deepEqual(sent, []);
     dialog.find("main")[0].onclick();
     await until("it is open", () => view.pane && !view.flight);
   };
-  const type = (text) => all(page(), "input")[0].oninput({ target: { value: text } });
-  const submit = () => all(page(), "form")[0].onsubmit({ preventDefault() {} });
-  return { view, state, page, all, press, open, type, submit, hide: () => { document.visibilityState = "hidden"; listener(); } };
+  return { view, state, page, all, press, open, type: (data) => view.type(data), hide: () => { document.visibilityState = "hidden"; listener(); } };
 }
 
-test("a terminal is opened after a question, shown as text, and sent to only by the user", async (t) => {
-  const { view, state, page, press, open, type, submit, all } = panel(t);
+test("a terminal is opened only after a question; resize and key batches have distinct sequences", async (t) => {
+  const { view, state, page, open, type, all } = panel(t);
   assert.equal(page(), null);
   await open();
-  assert.equal(all(page(), "pre")[0].textContent, "$ red <b>");
-  state.seq = 4;
-  view.seq = 4;
-  type("ls");
+  assert.equal(all(page(), "input").length, 0);
+  view.size = { cols: 110, rows: 30 };
   state.slow = Promise.withResolvers();
-  submit();
-  submit();
-  press("C-c");
+  const first = view.read();
+  type("l"); type("s"); type("한");
   state.slow.resolve();
-  await until("answered", () => !view.busy);
-  press("Up");
-  await until("answered", () => !view.busy);
+  await first;
+  await view.read();
+  type("\x1b[A"); type("\r");
+  await view.read();
   assert.deepEqual(sent.map(({ path, headers, ...body }) => body), [
     { action: "open", program: "shell" },
-    { action: "input", text: "ls", pane: "%1", seq: 4 },
-    { action: "input", key: "Up", pane: "%1", seq: 4 },
+    { action: "resize", cols: 110, rows: 30, pane: "%1", seq: 0 },
+    { action: "type", data: "ls한", pane: "%1", seq: 1 },
+    { action: "type", data: "\x1b[A\r", pane: "%1", seq: 2 },
   ]);
   assert.equal(sent[0].path, "/projects/p1/terminal");
-  assert.equal(view.draft, "");
+  assert.equal(view.keys, "");
+  state.screen = "\x1b[6n";
+  await view.read();
+  assert.match(view.error, /Invalid terminal frame/);
 });
 
-test("an input without an answer keeps the words and is not sent again", async (t) => {
-  const { view, state, page, press, open, type, submit } = panel(t);
+test("an input without an answer is discarded and is not sent again", async (t) => {
+  const { view, state, page, press, open, type } = panel(t);
   await open();
   type("make");
   state.down = true;
-  submit();
+  await view.read();
   await until("it failed", () => view.error);
   assert.match(page().textContent, /may or may not have reached/);
-  assert.equal(view.draft, "make");
-  submit();
-  press("Enter");
+  assert.equal(view.keys, "");
+  type("\r");
   assert.equal(sent.length, 2);
   state.down = false;
   press("Read the screen again");
   await until("read", () => !view.error);
-  assert.deepEqual(sent.map((s) => s.action), ["open", "input", "screen"]);
+  assert.deepEqual(sent.map((s) => s.action), ["open", "type", "view"]);
 });
 
 test("a panel asks nothing while hidden or closed, and close forgets the terminal", async (t) => {
@@ -2262,7 +2276,7 @@ test("a panel asks nothing while hidden or closed, and close forgets the termina
   const before = sent.length;
   await new Promise((r) => setTimeout(r, 2100));
   view.close();
-  assert.deepEqual([sent.length, view.draft, view.pane, page()], [before, "", null, null]);
+  assert.deepEqual([sent.length, view.keys, view.pane, page()], [before, "", null, null]);
 });
 
 test("Agents uses just the visible session page, including on a read-only login", async (t) => {

@@ -473,9 +473,11 @@ export function talk(id, draw) {
       gone() ? mark("dash", "not open") : silent() ? mark("bang", "no answer") : state(row.state),
       works && may && choice("When Pi reads it", [["now", "Now"], ["after", "When it is done"]], when, (v) => { when = v; draw(); }),
       works && may && button("Stop", stop, stopping),
-      button("Terminal", () => panel("terminal")), button("Resources", () => panel("resources")),
-      button("/help", () => { help = !help; draw(); }),
-      (apart || !place.follow) && button(fresh ? `Newest (${count(fresh)} more)` : "Newest", newest));
+      (apart || !place.follow) && button(fresh ? `Newest (${count(fresh)} more)` : "Newest", newest),
+      h("div.shortcuts", null,
+        h("button", { type: "button", "aria-label": "Terminal", title: "Terminal", onclick: () => panel("terminal") }, icon("terminal")),
+        h("button", { type: "button", "aria-label": "More commands", title: "More commands", "aria-expanded": String(help),
+          onclick: () => { help = !help; draw(); } }, icon("more"))));
   }
 
   function writing() {
@@ -483,7 +485,8 @@ export function talk(id, draw) {
     if (read !== false || gone()) box.closeVoice();
     return h("div.box", { "data-key": `at ${id}` },
       standing(),
-      help && h("div.tools", { "data-key": "commands" }, "Web only · not sent to Pi", [...commands].map(([word, run]) => button(word, run))),
+      help && h("div.tools.commands", { "data-key": "commands" }, h("span.quiet", null, "Web only · not sent to Pi"),
+        [...commands].map(([word, run]) => button(word, () => { help = false; run(); }))),
       h("div", { "data-key": "why" },
         !gone() && row.asks && row.state === "asking" && note("warn", "Pi waits for an answer in its terminal: ", h("b", null, row.asks.title || row.asks.kind)),
         !gone() && row.state === "asking" && MIRRORED.includes(row.asks?.kind) && [note("quiet", "It may be answered in pi-mobile too."), phone()],
@@ -523,6 +526,7 @@ export function talk(id, draw) {
     project: () => row?.project_id,
     up: () => (row?.project_id ? to.project(row.project_id) : "#/"),
     dismiss() {
+      if (help) { help = false; draw(); return true; }
       if (!side.open) return false;
       side.close();
       draw();
@@ -563,6 +567,7 @@ export function talk(id, draw) {
       const at = main.querySelector('[data-slot="talk"]');
       if (at && slot.parentNode !== at) at.replaceChildren(slot);
       if (row) box.drawn(main);
+      side.drawn(main);
       if (inPanel !== side.open) {
         inPanel = side.open;
         main.querySelector(inPanel ? '.console-head [aria-pressed="true"]' : '.top .agents')?.focus?.({ preventScroll: true });

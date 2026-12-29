@@ -87,7 +87,7 @@ async function login(code) {
   trouble = null;
   draw();
   try {
-    const [chosen, level, put] = [theme(), notices.level(), notices.seen()];
+    const [chosen, level, put, nav] = [theme(), notices.level(), notices.seen(), { ...side }];
     // The browser may empty its cache before it hands over the answer. Given up, the code is used and no login there.
     await post("/login", { code: code.trim() }, {}, LONG);
     // The login clears what the browser kept.
@@ -95,7 +95,10 @@ async function login(code) {
     notices.keep(level);
     notices.putBack(put);
     box.putBack();
+    side = nav;
+    saveSide();
     session = "in";
+    applySide();
   } catch (e) {
     trouble = e.message;
     // A used link in a browser that is logged in already does no harm.
@@ -116,8 +119,10 @@ async function logout() {
 }
 
 function leave() {
+  stopDrag(false);
   if (session === "out") return;
   session = "out";
+  applySide();
   want(null);
   view?.close?.();
   view = null;
@@ -157,28 +162,223 @@ function setTheme(name) {
 const inside = () => (["project", "change"].includes(here[0]) ? here[1] : view.project?.());
 
 const compact = matchMedia("(max-width: 1000px)");
-compact.addEventListener("change", () => draw());
+
+// ---- Desktop navigation collapse and resize
+
+const SIDE_KEY = "oms-side";
+const SIDE_MIN = 200;
+const SIDE_MAX = 400;
+const SIDE_RATIO = 0.32;
+const SIDE_DEFAULT = 260;
+const SIDE_STEP = 16;
+const SIDE_STEP_BIG = 48;
+
+function loadSide() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SIDE_KEY) || "null");
+    if (!raw || typeof raw !== "object") return { width: null, collapsed: false };
+    const width = typeof raw.width === "number" && Number.isFinite(raw.width) && raw.width > 0
+      ? Math.min(SIDE_MAX, Math.max(SIDE_MIN, Math.round(raw.width)))
+      : null;
+    return { width, collapsed: raw.collapsed === true };
+  } catch {
+    return { width: null, collapsed: false };
+  }
+}
+
+let side = loadSide();
+let drag = null;
+
+function saveSide() {
+  try {
+    localStorage.setItem(SIDE_KEY, JSON.stringify({ width: side.width, collapsed: side.collapsed }));
+  } catch { /* it then lasts until the page is closed */ }
+}
+
+function sideBounds() {
+  const max = Math.max(SIDE_MIN, Math.min(SIDE_MAX, Math.floor(window.innerWidth * SIDE_RATIO)));
+  return [SIDE_MIN, max];
+}
+
+function clampSide(w) {
+  const [min, max] = sideBounds();
+  return Math.min(max, Math.max(min, Math.round(w)));
+}
+
+function currentSideWidth() {
+  if (side.width !== null) return clampSide(side.width);
+  const measured = document.getElementById("side-nav")?.getBoundingClientRect().width;
+  return clampSide(measured && measured > 0 ? measured : SIDE_DEFAULT);
+}
+
+function applySide() {
+  const style = document.documentElement.style;
+  const active = session !== "out" && session !== "asking" && !compact.matches && !side.collapsed;
+  if (active && side.width !== null) style.setProperty("--side-w", `${clampSide(side.width)}px`);
+  else style.removeProperty("--side-w");
+  const handle = root.querySelector(".side-resize");
+  if (handle) {
+    const [min, max] = sideBounds();
+    handle.setAttribute("aria-valuemin", String(min));
+    handle.setAttribute("aria-valuemax", String(max));
+    handle.setAttribute("aria-valuenow", String(currentSideWidth()));
+  }
+}
+
+function stopDrag(restore = false) {
+  if (!drag) return;
+  const d = drag;
+  drag = null;
+  removeEventListener("pointermove", d.move);
+  removeEventListener("pointerup", d.up);
+  removeEventListener("pointercancel", d.cancel);
+  removeEventListener("blur", d.blur);
+  removeEventListener("keydown", d.key, true);
+  try {
+    if (d.target.hasPointerCapture?.(d.id)) d.target.releasePointerCapture(d.id);
+  } catch { /* element may be gone */ }
+  delete document.documentElement.dataset.sideResizing;
+  if (restore) {
+    side.width = d.prevW;
+    applySide();
+  } else if (side.width !== d.prevW) {
+    saveSide();
+  }
+}
+
+function toggleSide() {
+  if (compact.matches) return;
+  stopDrag(false);
+  side.collapsed = !side.collapsed;
+  saveSide();
+  applySide();
+  draw(true);
+}
+
+function onResizeKey(e) {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || compact.matches || side.collapsed) return;
+  const [min, max] = sideBounds();
+  const cur = currentSideWidth();
+  const by = e.shiftKey ? SIDE_STEP_BIG : SIDE_STEP;
+  let next = null;
+  if (e.key === "ArrowLeft") next = clampSide(cur - by);
+  else if (e.key === "ArrowRight") next = clampSide(cur + by);
+  else if (e.key === "Home") next = min;
+  else if (e.key === "End") next = max;
+  if (next === null) return;
+  e.preventDefault();
+  side.width = next;
+  applySide();
+  saveSide();
+}
+
+root.addEventListener("pointerdown", (e) => {
+  const handle = e.target.closest?.(".side-resize");
+  if (!handle || session === "out" || session === "asking" || compact.matches || side.collapsed) return;
+  if (e.isPrimary === false || (e.pointerType === "mouse" && e.button !== 0)) return;
+  stopDrag(false);
+  e.preventDefault();
+  const startW = currentSideWidth();
+  const prevW = side.width;
+  const startX = e.clientX;
+  const id = e.pointerId;
+  const move = (ev) => {
+    if (!drag || ev.pointerId !== id) return;
+    side.width = clampSide(startW + (ev.clientX - startX));
+    applySide();
+  };
+  const up = (ev) => { if (ev.pointerId === id) stopDrag(false); };
+  const cancel = (ev) => { if (ev.pointerId === id) stopDrag(false); };
+  const blur = () => stopDrag(false);
+  const key = (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      ev.stopPropagation();
+      stopDrag(true);
+    }
+  };
+  drag = { id, target: handle, prevW, move, up, cancel, blur, key };
+  document.documentElement.dataset.sideResizing = "true";
+  try { handle.setPointerCapture?.(id); } catch { /* synthetic event or unsupported */ }
+  addEventListener("pointermove", move);
+  addEventListener("pointerup", up);
+  addEventListener("pointercancel", cancel);
+  addEventListener("blur", blur);
+  addEventListener("keydown", key, true);
+});
+
+root.addEventListener("dblclick", (e) => {
+  if (!e.target.closest?.(".side-resize") || session === "out" || session === "asking" || compact.matches || side.collapsed) return;
+  stopDrag(false);
+  side.width = null;
+  applySide();
+  saveSide();
+  said.textContent = "Navigation width reset.";
+});
+
+compact.addEventListener("change", () => {
+  stopDrag(false);
+  applySide();
+  draw(true);
+});
+addEventListener("resize", () => {
+  stopDrag(false);
+  applySide();
+});
+
 function frame() {
   const over = use("/overview").data;
   const projects = sidebar(over?.projects, inside(), here[0] === "session", here[0] === "session" ? here[1] : null);
   projects.id = "switcher";
   if (compact.matches) projects.setAttribute("popover", "auto");
   const on = `#/${here.slice(0, 1).join("")}`;
+  const collapsed = !compact.matches && side.collapsed;
+  const [minW, maxW] = sideBounds();
   return [
-    h("div.side", null,
-      h("div.head", null, h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": "Projects and sessions" }, icon("sessions")),
+    h("div.side", { id: "side-nav" },
+      h("div.head", null,
+        h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": "Projects and sessions" }, icon("sessions")),
         h("a.brand", { href: "#/" }, "OMS"),
+        h("button.side-toggle", {
+          type: "button",
+          "data-key": "side-toggle",
+          hidden: compact.matches,
+          "aria-expanded": String(!side.collapsed),
+          "aria-controls": "side-nav",
+          "aria-label": side.collapsed ? "Expand navigation" : "Collapse navigation",
+          title: side.collapsed ? "Expand navigation" : "Collapse navigation",
+          onclick: toggleSide,
+        }, icon(side.collapsed ? "panelOpen" : "panelClose")),
         h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, "asked for once a minute"))),
       h("nav.links", { "aria-label": "Main" }, LINKS.map(([href, text]) =>
-        h("a", { href, "aria-current": href === on || href === `${on}s` ? "page" : null }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
+        h("a", {
+          href,
+          "aria-current": href === on || href === `${on}s` ? "page" : null,
+          title: collapsed ? text : null,
+          "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${text}, ${over.inbox_total} waiting` : text) : null,
+        }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
           text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null))),
       projects,
-      h("details.menu", null, h("summary", { "aria-label": "Settings" }, icon("more"), h("span", null, "Settings")),
+      h("details.menu", null, h("summary", { "aria-label": "Settings", title: collapsed ? "Settings" : null }, icon("more"), h("span", null, "Settings")),
         h("div.tail", null,
           h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
             [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, word)))),
           h("button.help", { type: "button", onclick: help }, "Keys"),
-          h("button", { type: "button", onclick: logout }, "Log out")))),
+          h("button", { type: "button", onclick: logout }, "Log out"))),
+      h("div.side-resize", {
+        "data-key": "side-resize",
+        role: "separator",
+        "aria-orientation": "vertical",
+        "aria-label": "Resize navigation",
+        "aria-controls": "side-nav",
+        "aria-valuemin": String(minW),
+        "aria-valuemax": String(maxW),
+        "aria-valuenow": String(currentSideWidth()),
+        tabindex: "0",
+        title: "Drag to resize, double-click to reset",
+        hidden: compact.matches || side.collapsed,
+        onkeydown: onResizeKey,
+      })),
     // Its place stays, or what follows would be drawn anew and a field in it lose the focus.
     h("main", { id: "main" }, h("div", { "data-key": "lost" }, net.lost && note("bad", `No connection for ${span(Date.now() / 1000 - net.lost)}. What you see is from before; it is refreshed when the server answers.`)),
       view.render()),
@@ -195,6 +395,8 @@ function draw(at) {
   clearTimeout(due);
   due = 0;
   if (session === "asking" || session === "out") {
+    stopDrag(false);
+    applySide();
     morph(root, h("div", { id: "app" }, door()));
     document.title = "OMS login";
     return;
@@ -204,7 +406,7 @@ function draw(at) {
   const listed = focus?.closest?.(".projs div[data-key]")?.dataset.key;
   begin();
   // The address says what is there: a view may not draw over another one.
-  morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" ") }, frame()));
+  morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" "), "data-side": !compact.matches && side.collapsed ? "collapsed" : null }, frame()));
   const main = document.getElementById("main");
   formulas(main, draw, view.eye?.());
   view.drawn?.(main);
@@ -273,7 +475,7 @@ document.addEventListener("click", (e) => {
   const menu = document.querySelector(".menu[open]");
   if (menu && (!menu.contains(e.target) || e.target.closest("button"))) menu.open = false;
 });
-addEventListener("pagehide", () => want(null));
+addEventListener("pagehide", () => { stopDrag(false); want(null); });
 addEventListener("pageshow", (e) => { if (e.persisted) watch(); });
 const looked = () => seen() && session === "in";
 setInterval(() => {
@@ -354,4 +556,5 @@ listen(() => {
   draw();
 }, leave);
 setTheme(theme());
+applySide();
 route();

@@ -1,13 +1,16 @@
 // The panel beside a conversation: its agents, a project terminal and the host's resources.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
-import { h, known, some, when } from "./dom.js";
+import { h, icon, known, some, when } from "./dom.js";
 import { get, post, use } from "./api.js";
 import { ask, button } from "./act.js";
 import { command, facts, live, note, outcome, part, to } from "./parts.js";
 
 const EVERY = 2000;
-const PROGRAMS = [["shell", "Shell"], ["claude", "Claude"], ["codex", "Codex"], ["agy", "agy"]];
-const KEYS = ["Enter", "Escape", "Up", "Down", "Left", "Right", "Tab", "C-c"];
+const PROGRAMS = [["shell", "Shell"], ["claude", "Claude"], ["codex", "Codex"], ["agy", "AGY"]];
+const visible = () => document.visibilityState === "visible";
+const bytes = new TextEncoder();
+const validFrame = (r) => [r.x, r.y, r.cols, r.rows].every(Number.isSafeInteger) && r.x >= 0 && r.y >= 0 && r.x < r.cols && r.y < r.rows
+  && r.cols <= 300 && r.rows <= 100 && !/[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]|\x1b(?!\[[0-9;:]{0,64}m)/.test(r.screen);
 
 const size = (mib) => (typeof mib !== "number" ? "unknown" : mib < 1024 ? `${mib} MiB` : `${(mib / 1024).toFixed(1)} GiB`);
 const free = (left, all) => `${size(left)} of ${size(all)}`;
@@ -57,14 +60,22 @@ export class Console {
     this.pane = null;
     this.program = null;
     this.seq = 0;
-    this.screen = "";
-    this.draft = ""; // only ever here: never stored
-    this.busy = false; // from a click to its answer
-    this.error = null; // nothing more is sent until the screen was read again
+    this.unmount();
+    this.busy = false;
+    this.error = null;
+  }
+
+  unmount() {
+    this.display?.dispose();
+    this.display = this.slot = this.size = this.frame = null;
+    this.keys = "";
+    this.idle = 0;
+    clearTimeout(this.timer);
   }
 
   show(tab) {
     if (!this.open) document.addEventListener("visibilitychange", this.heard);
+    if (tab !== this.tab) this.unmount();
     this.open = true;
     this.tab = tab;
     this.before = null;
@@ -75,31 +86,32 @@ export class Console {
 
   close() {
     if (this.open) document.removeEventListener("visibilitychange", this.heard);
-    this.open = false;
-    clearTimeout(this.timer);
+    this.open = this.expanded = false;
     this.forget();
     this.host = null;
     this.failed = null;
   }
 
   seen() {
-    if (document.visibilityState !== "visible") clearTimeout(this.timer);
+    if (!visible()) { clearTimeout(this.timer); this.keys = ""; }
     else if (!(this.tab === "resources" ? this.failed : this.error)) this.read();
   }
 
   /// The next look, if there is something to look at. A failure ends it until the user asks.
   schedule() {
     clearTimeout(this.timer);
-    if (!this.open || this.tab === "agents" || document.visibilityState !== "visible") return;
-    const wanted = this.tab === "resources" ? !this.failed : this.pane && this.allowed && !this.error;
-    if (wanted) this.timer = setTimeout(() => this.read(), EVERY);
+    if (!this.open || this.tab === "agents" || !visible() || this.flight) return;
+    const resources = this.tab === "resources";
+    if (resources ? this.failed : !this.pane || !this.allowed || this.error) return;
+    const delay = this.keys || this.size ? 20 : Math.min(1500, 85 * (1 + this.idle));
+    this.timer = setTimeout(() => this.read(), resources ? EVERY : delay);
   }
 
   /// One request at a time. `send` is called when its turn has come.
   async request(send, took, failed) {
     const epoch = this.epoch;
-    while (this.flight) await this.flight;
-    if (epoch !== this.epoch) return;
+    if (this.flight) await this.flight;
+    if (epoch !== this.epoch || this.flight) return;
     clearTimeout(this.timer);
     this.flight = Promise.resolve().then(() => epoch === this.epoch && document.visibilityState === "visible" ? send() : null).then((value) => [value], (error) => [null, error]);
     const [value, error] = await this.flight;
@@ -111,15 +123,36 @@ export class Console {
     this.schedule();
   }
 
-  /// Draws at once, and stays at the end of the screen only if the reader was there.
-  redraw() {
-    const old = document.querySelector(".console-screen");
-    const follow = !old || old.scrollHeight - old.scrollTop - old.clientHeight < 8;
-    this.draw(true);
-    const screen = document.querySelector(".console-screen");
-    if (screen && follow) screen.scrollTop = screen.scrollHeight;
-    const line = document.querySelector(".console-line");
-    if (line && line.value !== this.draft) line.value = this.draft;
+  /// The terminal owns its DOM, including the IME textarea. Morph leaves this slot alone.
+  drawn(main) {
+    if (!this.open || this.tab !== "terminal" || !this.pane || this.slot) return;
+    const slot = main.querySelector('[data-slot="pty"]');
+    if (!slot) return;
+    this.slot = slot;
+    import("./terminal.js").then(({ mount }) => {
+      if (slot !== this.slot || !slot.isConnected) return;
+      this.display = mount(slot, (data) => this.type(data), (cols, rows) => {
+        if (this.frame?.cols === cols && this.frame?.rows === rows) return;
+        this.size = { cols, rows };
+        this.schedule();
+      }, (message) => this.warn(message));
+      if (this.frame) this.display.paint(this.frame);
+    }).catch(() => { if (slot === this.slot) this.warn("Could not load the terminal. Close and reopen the panel."); });
+  }
+
+  warn(message) {
+    this.error = message;
+    this.keys = "";
+    clearTimeout(this.timer);
+    this.draw();
+  }
+
+  type(data) {
+    if (!data || !this.pane || this.error || this.busy || !this.allowed || !visible() || this.tab !== "terminal") return;
+    if (data.includes("\0") || bytes.encode(this.keys + data).length > 4096) return this.warn("Input too long or invalid. Unsent keys were discarded.");
+    this.keys += data;
+    this.idle = 0;
+    if (this.keys === data) this.schedule();
   }
 
   read() {
@@ -127,13 +160,34 @@ export class Console {
     if (this.tab === "resources") {
       const path = this.project ? `/resources?project=${encodeURIComponent(this.project)}` : "/resources";
       return this.request(() => get(path),
-        (host) => { this.host = host; this.failed = null; this.redraw(); },
-        (e) => { this.failed = e.message; this.redraw(); });
+        (host) => { this.host = host; this.failed = null; this.draw(); },
+        (e) => { this.failed = e.message; this.draw(); });
     }
     if (!this.pane || !this.allowed) return;
-    return this.request(() => this.say({ action: "screen", pane: this.pane }),
-      (reply) => this.took(reply),
-      (e) => { this.error = `The screen could not be read: ${e.message}.`; this.redraw(); });
+    const { pane, seq } = this;
+    let value = { action: "view", pane };
+    if (!this.error && this.size) {
+      value = { action: "resize", pane, seq, ...this.size };
+      this.size = null;
+    } else if (!this.error && this.keys) {
+      value = { action: "type", pane, seq, data: this.keys };
+      this.keys = ""; // consumed even if the response never comes
+    }
+    const writing = value.action !== "view";
+    const retry = this.error;
+    return this.request(() => this.say(value), (reply) => {
+      if (this.tab !== "terminal") return;
+      if (!validFrame(reply) || reply.program !== this.program) return this.warn("Invalid terminal frame.");
+      if (!retry && reply.seq !== seq + Number(writing)) return this.warn("The terminal changed elsewhere. Check it before typing.");
+      this.seq = reply.seq;
+      this.frame = reply;
+      const changed = this.display?.paint(reply);
+      this.idle = changed || writing ? 0 : Math.min(17, this.idle + 1);
+      if (retry) { this.error = null; this.draw(); this.display?.focus(); }
+    }, (e) => {
+      if (e.status === 404) { this.forget(); this.warn("The terminal ended. Choose a program to start another."); }
+      else this.warn(`${e.message}. ${writing ? "Input may or may not have reached the terminal. " : ""}Check the screen before continuing.`);
+    });
   }
 
   async say(value) {
@@ -143,53 +197,28 @@ export class Console {
     return reply;
   }
 
-  took(reply) {
-    const same = !this.error && reply.screen === this.screen && reply.pane === this.pane && reply.program === this.program;
-    this.pane = reply.pane;
-    this.seq = reply.seq;
-    this.screen = reply.screen;
-    this.program = reply.program;
-    this.error = null;
-    // An unchanged screen is left alone, with what is selected in it.
-    if (!same) this.redraw();
-  }
-
   start(program, name) {
     const epoch = this.epoch;
     ask(`Open ${name} in a terminal?`, [
       h("p", null, "This page then acts with the shell authority of your user on the computer that runs OMS: what you send there runs."),
       h("p", null, "Do not enter passwords, keys or other sensitive input."),
     ], "Open terminal", () => {
-      if (epoch === this.epoch) this.act({ action: "open", program }, (e) => `The terminal may not have opened: ${e.message}.`);
+      if (epoch === this.epoch) this.launch(program);
     });
   }
 
-  /// Sent once. What became of it without an answer is for the user to look up on the screen.
-  async act(value, trouble) {
+  async launch(program) {
     if (this.busy || !this.allowed || !this.open || !this.project || this.tab !== "terminal") return;
-    const opening = value.action === "open";
-    if (opening) this.error = null;
-    else if (!this.pane || this.error) return;
+    this.forget();
     const epoch = this.epoch;
-    const { pane, seq } = this;
     this.busy = true;
     this.draw();
-    await this.request(
-      // A look that failed meanwhile holds it back.
-      () => (!opening && this.error ? null : this.say(opening ? value : { ...value, pane, seq })),
-      (reply) => {
-        this.busy = false;
-        if (reply.pane !== pane || (value.text !== undefined && value.text === this.draft)) this.draft = "";
-        this.error = null;
-        this.screen = null; // drawn anew
-        this.took(reply);
-      },
-      (e) => { this.busy = false; this.error = trouble(e); this.redraw(); });
-    if (epoch === this.epoch && this.busy) { this.busy = false; this.redraw(); }
-  }
-
-  input(part) {
-    return this.act({ action: "input", ...part }, (e) => `${e.message}. The input may or may not have reached the terminal: look at the screen before you send it again.`);
+    await this.request(() => this.say({ action: "open", program }), (reply) => {
+      this.pane = reply.pane;
+      this.seq = reply.seq;
+      this.program = program;
+    }, (e) => this.warn(`The terminal may not have opened: ${e.message}.`));
+    if (epoch === this.epoch) { this.busy = false; this.draw(); }
   }
 
   /// `project` is that of the conversation, or null; `allowed` whether this login may use a terminal.
@@ -203,9 +232,15 @@ export class Console {
     if (!this.open) return null;
     const tabs = TABS.map(([tab, text]) =>
       h("button", { type: "button", "aria-pressed": String(tab === this.tab), onclick: () => this.show(tab) }, text));
-    return h("div.console", { role: "complementary", "aria-label": "Session tools", "data-key": "console" },
+    const terminal = this.tab === "terminal";
+    const expand = this.expanded ? "Restore" : "Expand";
+    return h("div.console", { class: terminal ? `shell-panel${this.expanded ? " expanded" : ""}` : null,
+      role: "complementary", "aria-label": "Session tools", "data-key": "console" },
       h("div.console-head", null, h("div.choice", { role: "group", "aria-label": "Panel" }, tabs),
-        button("Close", () => { this.close(); this.draw(); })),
+        terminal && h("button.expand", { type: "button", title: expand, "aria-label": expand, onclick: () => {
+          this.expanded = !this.expanded; this.draw(); this.display?.focus();
+        } }, icon(this.expanded ? "restore" : "expand")),
+        h("button.dismiss", { type: "button", title: "Close", "aria-label": "Close", onclick: () => { this.close(); this.draw(); } }, icon("close"))),
       h("div.console-body", { "data-key": this.tab }, this.tab === "agents" ? this.agents(session) : this.tab === "terminal" ? this.terminal() : this.resources()));
   }
 
@@ -228,23 +263,20 @@ export class Console {
   terminal() {
     if (!this.project) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
     if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.");
-    const off = this.busy || Boolean(this.error);
     return [
-      h("div.tools", { "data-key": "open" }, PROGRAMS.map(([program, name]) => button(`${name}\u2026`, () => this.start(program, name), this.busy))),
-      h("div", { role: "status", "data-key": "told" },
-        this.busy && note("quiet", "Sending\u2026"),
-        this.error && [note("warn", this.error), this.pane && button("Read the screen again", () => this.read())]),
-      this.pane ? [
-        h("details", { "data-key": "program" }, h("summary", null, `Running: ${known(this.program)} · host access`),
-          h("p", null, "Close leaves it running. Quit the program before logout or attach on the host:"),
-          h("code", null, `tmux -L oms-web-${this.pane} attach`)),
-        h("pre.console-screen", { tabindex: "0", role: "region", "aria-label": "Terminal screen", "data-key": "screen" }, this.screen),
-        // Its key changes with the project, so that no words move from one to another.
-        h("form.console-send", { "data-key": `send ${this.pane}`, onsubmit: (e) => { e.preventDefault(); if (this.draft && !off) this.input({ text: this.draft }); } },
-          h("input.console-line", { "aria-label": "Line for the terminal", value: this.draft, maxlength: 4000, autocomplete: "off", autocapitalize: "off", autocorrect: "off", spellcheck: "false", oninput: (e) => { this.draft = e.target.value; } }),
-          h("button", { type: "submit", "aria-disabled": off ? "true" : null }, "Send")),
-        h("div.tools.console-keys", { "data-key": "keys" }, KEYS.map((key) => button(key, () => this.input({ key }), off))),
-      ] : h("p.quiet", { "data-key": "none" }, "No terminal is open here. Opening one asks first."),
+      h("div.programs", { role: "group", "aria-label": "Programs", "data-key": "open" }, PROGRAMS.map(([program, name]) =>
+        h("button", { type: "button", disabled: this.busy, "aria-pressed": String(this.program === program), onclick: () => {
+          if (this.program === program && !this.error) this.display?.focus();
+          else this.start(program, name);
+        } }, name)),
+        this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": "About this terminal" }, icon("more")),
+          h("div", null, h("p", null, "Full host access. Closing leaves the program running. Exit before logout or attach on the host:"),
+            h("code", null, `tmux -L oms-web-${this.pane} attach`)))),
+      this.error && h("div.tty-error", { role: "alert", "data-key": "told" }, this.error,
+        this.pane && button("Read the screen again", () => this.read())),
+      this.pane ? h("div.term-view", { "data-key": this.pane, "data-slot": "pty", role: "region", "aria-label": "Terminal screen",
+        onkeydown: (event) => event.stopPropagation() })
+        : h("div.term-welcome", { "data-key": "none" }, icon("terminal"), this.busy ? "Opening…" : "Choose a program above"),
     ];
   }
 

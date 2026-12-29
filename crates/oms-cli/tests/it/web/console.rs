@@ -470,6 +470,361 @@ exec "$HOME/probe/$name" "$@"
     assert_eq!(rig.read("calls"), before);
 }
 
+/// What a PTY view/type/resize action says.
+struct PtyView {
+    id: String,
+    seq: u64,
+    screen: String,
+    cols: u64,
+    rows: u64,
+}
+
+fn assert_sgr_only(screen: &str) {
+    assert!(!screen.contains('\x07'), "BEL in screen: {screen:?}");
+    let bytes = screen.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            assert!(
+                i + 1 < bytes.len() && bytes[i + 1] == b'[',
+                "non-CSI escape in screen: {screen:?}"
+            );
+            i += 2;
+            while i < bytes.len() && matches!(bytes[i], b'0'..=b'9' | b';' | b':') {
+                i += 1;
+            }
+            assert!(
+                i < bytes.len() && bytes[i] == b'm',
+                "non-SGR CSI in screen: {screen:?}"
+            );
+        }
+        i += 1;
+    }
+}
+
+fn strip_sgr(screen: &str) -> String {
+    let mut out = String::with_capacity(screen.len());
+    let mut chars = screen.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            while let Some(&p) = chars.peek() {
+                chars.next();
+                if p == 'm' {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn pty_view_reply(got: &Got) -> PtyView {
+    assert_eq!(got.status, 200, "{}", got.body);
+    let body = got.json();
+    assert_eq!(body["result"], "ok", "{body}");
+    assert_eq!(body["program"], "shell", "{body}");
+    let str_field = |k: &str| {
+        body[k]
+            .as_str()
+            .unwrap_or_else(|| panic!("{k}: {body}"))
+            .to_string()
+    };
+    let num_field = |k: &str| body[k].as_u64().unwrap_or_else(|| panic!("{k}: {body}"));
+    for flag in ["cursor", "application", "bracketed", "alternate"] {
+        assert!(body[flag].is_boolean(), "{flag}: {body}");
+    }
+    let id = str_field("pane");
+    assert!(!id.is_empty(), "{body}");
+    let screen = str_field("screen");
+    assert_sgr_only(&screen);
+    let cols = num_field("cols");
+    let rows = num_field("rows");
+    let x = num_field("x");
+    let y = num_field("y");
+    assert!(cols > 0 && rows > 0, "{body}");
+    assert!(x <= cols && y < rows, "{body}");
+    PtyView {
+        id,
+        seq: num_field("seq"),
+        screen,
+        cols,
+        rows,
+    }
+}
+
+fn view_raw(web: &Web, project: &str, id: &str) -> Got {
+    terminal(web, project, &json!({"action": "view", "pane": id}))
+}
+
+fn view(web: &Web, project: &str, id: &str) -> PtyView {
+    pty_view_reply(&view_raw(web, project, id))
+}
+
+fn pty_type_raw(web: &Web, project: &str, id: &str, seq: u64, data: &str) -> Got {
+    let body = json!({"action": "type", "pane": id, "seq": seq, "data": data});
+    terminal(web, project, &body)
+}
+
+fn pty_type(web: &Web, project: &str, at: &mut PtyView, data: &str) -> PtyView {
+    let now = pty_view_reply(&pty_type_raw(web, project, &at.id, at.seq, data));
+    assert_eq!((&now.id, now.seq), (&at.id, at.seq + 1));
+    at.seq = now.seq;
+    at.cols = now.cols;
+    at.rows = now.rows;
+    now
+}
+
+fn pty_resize_raw(web: &Web, project: &str, id: &str, seq: u64, cols: u64, rows: u64) -> Got {
+    let body = json!({"action": "resize", "pane": id, "seq": seq, "cols": cols, "rows": rows});
+    terminal(web, project, &body)
+}
+
+fn pty_resize(web: &Web, project: &str, at: &mut PtyView, cols: u64, rows: u64) -> PtyView {
+    let now = pty_view_reply(&pty_resize_raw(web, project, &at.id, at.seq, cols, rows));
+    assert_eq!((&now.id, now.seq), (&at.id, at.seq + 1));
+    assert_eq!((now.cols, now.rows), (cols, rows));
+    at.seq = now.seq;
+    at.cols = now.cols;
+    at.rows = now.rows;
+    now
+}
+
+/// Polls `view` until a line (ignoring SGR escapes) equals `line`, returning the raw screen.
+fn shows_view(web: &Web, project: &str, id: &str, line: &str) -> String {
+    let mut seen = String::new();
+    let until = Instant::now() + WAIT;
+    loop {
+        if strip_sgr(&seen).lines().any(|l| l.trim_end() == line) {
+            return seen;
+        }
+        assert!(Instant::now() < until, "no line {line:?} in:\n{seen}");
+        std::thread::sleep(Duration::from_millis(100));
+        seen = view(web, project, id).screen;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pty_view_type_resize_and_privacy() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    let web = terminals(rig);
+    let project = project(&web, rig);
+    let opened = open(&web, &project);
+
+    let mut at = view(&web, &project, &opened.id);
+    assert_eq!((&at.id, at.seq), (&opened.id, opened.seq));
+    assert_eq!(
+        view(&web, &project, &at.id).seq,
+        at.seq,
+        "view does not consume seq"
+    );
+
+    // `type` does not implicitly submit; only an explicit CR executes the command.
+    let marker = rig.home.join("no-submit");
+    pty_type(&web, &project, &mut at, "touch \"$HOME/no-submit\"");
+    eventually("typed command appears without submitting", || {
+        strip_sgr(&view(&web, &project, &at.id).screen).contains("no-submit")
+    });
+    assert!(!marker.exists(), "type must not implicitly press Enter");
+    pty_type(&web, &project, &mut at, "\r");
+    eventually("CR submits the command", || marker.exists());
+
+    // tmux coalesces rapid SIGWINCHs. Inspect the actual slave before typing a command.
+    let socket = format!("oms-web-{}", at.id);
+    let tty = desk.tmux(&socket, &["display-message", "-p", "#{pane_tty}"]);
+    let tty = String::from_utf8(tty.stdout).unwrap();
+    assert!(tty.trim().starts_with("/dev/pts/"));
+    let resized = |size: &str| {
+        eventually("PTY has the new dimensions", || {
+            Command::new("stty")
+                .args(["-F", tty.trim(), "size"])
+                .output()
+                .is_ok_and(|o| o.status.success() && o.stdout == size.as_bytes())
+        });
+    };
+    pty_resize(&web, &project, &mut at, 100, 32);
+    resized("32 100\n");
+    let after_resize = view(&web, &project, &at.id);
+    assert_eq!(after_resize.seq, at.seq);
+    assert_eq!((after_resize.cols, after_resize.rows), (100, 32));
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "printf '<sz:%s>\\n' \"$(stty size)\"\r",
+    );
+    shows_view(&web, &project, &at.id, "<sz:32 100>");
+
+    pty_resize(&web, &project, &mut at, 64, 18);
+    resized("18 64\n");
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "printf '<sz2:%s>\\n' \"$(stty size)\"\r",
+    );
+    shows_view(&web, &project, &at.id, "<sz2:18 64>");
+
+    // Direct UTF-8 bytes, raw Ctrl-C, and raw escape sequence (Up arrow).
+    pty_type(&web, &project, &mut at, "printf '<%s>\\n' '자물쇠-café'\r");
+    shows_view(&web, &project, &at.id, "<자물쇠-café>");
+
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "sh -c 'printf \"<%s>\\n\" hold; exec sleep 300'\r",
+    );
+    shows_view(&web, &project, &at.id, "<hold>");
+    pty_type(&web, &project, &mut at, "\x03");
+    pty_type(&web, &project, &mut at, "printf '<%s>\\n' after-ctrl-c\r");
+    shows_view(&web, &project, &at.id, "<after-ctrl-c>");
+    pty_type(&web, &project, &mut at, "clear\r");
+    eventually("screen cleared", || {
+        !strip_sgr(&view(&web, &project, &at.id).screen).contains("<after-ctrl-c>")
+    });
+    pty_type(&web, &project, &mut at, "\x1b[A\x1b[A\r");
+    shows_view(&web, &project, &at.id, "<after-ctrl-c>");
+
+    // ANSI SGR color is preserved; OSC and DCS escapes are never returned.
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "printf '\\033[31m<RED_SECRET>\\033[0m\\033]0;OSC_%s\\007\\033PDCS_%s\\033\\\\\\n' SECRET SECRET\r",
+    );
+    let colored = shows_view(&web, &project, &at.id, "<RED_SECRET>");
+    assert_sgr_only(&colored);
+    assert!(
+        colored.contains("31m<RED_SECRET>"),
+        "expected ANSI SGR in screen:\n{colored:?}"
+    );
+    for forbidden in ["OSC_SECRET", "DCS_SECRET"] {
+        assert!(!colored.contains(forbidden), "{colored:?}");
+    }
+
+    // Seq replay and future seq are denied for both type and resize.
+    let stale = at.seq - 1;
+    let future = at.seq + 1;
+    for seq in [stale, future] {
+        denied(
+            &pty_type_raw(&web, &project, &at.id, seq, "printf '<%s>\\n' replay\r"),
+            "<replay>",
+        );
+        denied(
+            &pty_resize_raw(&web, &project, &at.id, seq, 80, 24),
+            "<RED_SECRET>",
+        );
+    }
+
+    // Invalid type inputs (empty, >4096 bytes, NUL, missing data) and resize bounds.
+    let too_long = "a".repeat(4097);
+    for body in [
+        json!({"action": "type", "pane": at.id, "seq": at.seq, "data": ""}),
+        json!({"action": "type", "pane": at.id, "seq": at.seq, "data": too_long}),
+        json!({"action": "type", "pane": at.id, "seq": at.seq, "data": "hi\0there"}),
+        json!({"action": "type", "pane": at.id, "seq": at.seq, "data": "\0"}),
+        json!({"action": "type", "pane": at.id, "seq": at.seq}),
+    ] {
+        let got = terminal(&web, &project, &body);
+        assert_eq!(got.status, 400, "{body}: {}", got.body);
+    }
+    for (cols, rows) in [(19, 24), (301, 24), (80, 3), (80, 101), (0, 0)] {
+        let got = pty_resize_raw(&web, &project, &at.id, at.seq, cols, rows);
+        assert_eq!(got.status, 400, "{cols}x{rows}: {}", got.body);
+    }
+    let after_invalid = view(&web, &project, &at.id);
+    assert_eq!(
+        after_invalid.seq, at.seq,
+        "invalid requests do not consume seq"
+    );
+    assert_eq!((after_invalid.cols, after_invalid.rows), (64, 18));
+
+    // Neither typed commands nor screen output are persisted under state/audit.
+    let state = rig.home.join(STATE);
+    for secret in [
+        "자물쇠",
+        "<RED_SECRET>",
+        "OSC_SECRET",
+        "DCS_SECRET",
+        "after-ctrl-c",
+        "no-submit",
+        "sleep 300",
+    ] {
+        kept_nowhere(&state, secret);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pty_type_allows_more_than_thirty_batches_and_enforces_owner() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    let web = terminals(rig);
+    let project = project(&web, rig);
+    let opened = open(&web, &project);
+    let mut mine = view(&web, &project, &opened.id);
+
+    // >30 successive type batches on a single login succeed without hitting the action limit.
+    let start_seq = mine.seq;
+    pty_type(&web, &project, &mut mine, "printf '<batch:");
+    for _ in 0..33 {
+        pty_type(&web, &project, &mut mine, ".");
+    }
+    pty_type(&web, &project, &mut mine, ">\\n'\r");
+    assert_eq!(mine.seq, start_seq + 35);
+    let secret = "<batch:.................................>";
+    shows_view(&web, &project, &mine.id, secret);
+
+    // Another terminal login cannot view, type into, or resize this pane.
+    let other = another(rig, &web, &["--control", "--terminal"]);
+    let assert_other_denied = || {
+        denied(&view_raw(&other, &project, &mine.id), secret);
+        denied(
+            &pty_type_raw(&other, &project, &mine.id, mine.seq, "echo spy\r"),
+            secret,
+        );
+        denied(
+            &pty_resize_raw(&other, &project, &mine.id, mine.seq, 50, 20),
+            secret,
+        );
+    };
+    assert_other_denied();
+    let theirs = open(&other, &project);
+    assert_ne!(theirs.id, mine.id);
+    assert!(!view(&other, &project, &theirs.id).screen.contains(secret));
+    assert_other_denied();
+
+    let still = view(&web, &project, &mine.id);
+    assert_eq!(still.seq, mine.seq);
+    assert_eq!((still.cols, still.rows), (mine.cols, mine.rows));
+    assert!(
+        !strip_sgr(&still.screen).contains("spy"),
+        "{}",
+        still.screen
+    );
+
+    // Logins without terminal permission get 403; unauthenticated gets 401.
+    for flags in [&["--control"][..], &[]] {
+        let less = another(rig, &web, flags);
+        for got in [
+            view_raw(&less, &project, &mine.id),
+            pty_type_raw(&less, &project, &mine.id, mine.seq, "x"),
+            pty_resize_raw(&less, &project, &mine.id, mine.seq, 80, 24),
+        ] {
+            assert_eq!(got.status, 403, "{flags:?}: {}", got.body);
+            assert!(!got.body.contains(secret), "{}", got.body);
+        }
+    }
+    let mut anon = another(rig, &web, &[]);
+    anon.cookie.clear();
+    assert_eq!(view_raw(&anon, &project, &mine.id).status, 401);
+}
+
 /// Numbers, or null where a fact is unknown.
 #[test]
 fn resources_are_numbers_or_unknown() {
