@@ -197,7 +197,7 @@ function overSocket(pi, dir) {
   chmodSync(dir, 0o700);
   const at = join(dir, `${pi.row.pid}.sock`);
   const { id, name, pid, boot, directory, terminal, model } = pi.row;
-  const greeting = () => ({ v: 1, pid, boot, session: id, name, cwd: directory, pane: terminal && null, rev: pi.rev, state: pi.row.state, why: pi.row.why, asks: pi.row.asks, turn: pi.row.turn, model, sent: pi.sent.slice(-32).map(({ text, ...s }) => s) });
+  const greeting = () => ({ v: 1, pid, boot, session: id, name, cwd: directory, pane: terminal && null, rev: pi.rev, state: pi.row.state, why: pi.row.why, asks: pi.row.asks, turn: pi.row.turn, model, pictures: pi.row.pictures, sent: pi.sent.slice(-32).map(({ text, ...s }) => s) });
   const server = net.createServer((socket) => {
     socket.on("error", () => {});
     if (pi.silent) return;
@@ -207,6 +207,7 @@ function overSocket(pi, dir) {
       read += more;
       if (!read.includes("\n")) return;
       const ask = JSON.parse(read.split("\n", 1)[0]);
+      if (ask.op === "picture") { socket.write(`${JSON.stringify({ v: 1, size: pi.picture.length })}\n`); return socket.end(pi.picture); }
       const said = ask.op === "talk" ? { ...greeting(), ...pi.talk(ask), sent: greeting().sent } : ask.op === "send" ? pi.send(ask) : ask.op === "stop" ? pi.stop(ask) : pi.tell(ask);
       if (said) socket.end(`${JSON.stringify({ v: 1, ...said })}\n`);
       else socket.destroy();
@@ -795,6 +796,76 @@ const PARTS = {
   },
 
   /// Syllables that are composed, the keyboard alone, and a finger.
+  /// Pictures and PDFs: what a text names, what a conversation holds, and what the user adds.
+  async pictures(browser) {
+    opt.socket = true; // the server looks for the files, which no stand-in for it does
+    const { home, f, t, pi, one } = await talking(browser);
+    const { page } = t;
+    const chart = await page.screenshot({ clip: { x: 0, y: 0, width: 600, height: 400 } });
+    writeFileSync(join(one, "chart one.png"), chart);
+    writeFileSync(join(one, "paper.pdf"), opt.browser === "chromium" ? await page.pdf() : "%PDF-1.4\n%%EOF\n");
+    pi.picture = chart;
+    pi.say("assistant", "I made `chart one.png` and [the paper](paper.pdf).");
+    pi.say("user", "Like this one?", { images: 1 });
+    await t.says("Like this one?");
+    const seen = () => page.evaluate(async () => { const all = [...document.querySelectorAll(".pictures img")]; for (const i of all) i.scrollIntoView(); await Promise.all(all.map((i) => i.decode().catch(() => {}))); return all.map((i) => i.naturalWidth); });
+    ok("a picture that a text names is seen, and one that the conversation holds", (await seen()).join() === "600,600", await seen());
+    const opened = async (what) => {
+      const [tab] = await Promise.all([t.context.waitForEvent("page"), page.click(what)]);
+      const href = await page.locator(what).evaluate((e) => (e.closest("a") ?? e).href);
+      await tab.close();
+      const got = await page.evaluate(async (u) => { const r = await fetch(u); return [r.status, r.headers.get("content-type"), r.headers.get("content-disposition").split(";")[0]]; }, href);
+      return got.join();
+    };
+    ok("a click opens the picture", (await opened('.pictures a[href*="/shown/"]')) === "200,image/png,inline");
+    ok("and the PDF", (await opened('.named a:has-text("paper.pdf")')) === "200,application/pdf,inline");
+    // A picture as the clipboard of a browser has it.
+    const paste = (width, height, words) => page.evaluate(async ([w, h, words]) => {
+      const c = Object.assign(document.createElement("canvas"), { width: w, height: h });
+      const pen = c.getContext("2d");
+      pen.fillStyle = "#08637a"; pen.fillRect(0, 0, w, h); pen.fillStyle = "#fff"; pen.fillRect(w / 4, h / 4, w / 2, h / 2);
+      const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+      const data = new DataTransfer();
+      data.items.add(new File([blob], "image.png", { type: "image/png" }));
+      if (words) data.setData("text/plain", words);
+      const box = document.querySelector(".write textarea");
+      box.focus();
+      return box.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+    }, [width, height, words]);
+    const added = page.locator(".write .added img");
+    await paste(3000, 1500);
+    await t.until("a picture that is pasted is added", async () => (await added.count()) === 1);
+    await added.first().evaluate((i) => i.decode());
+    ok("and made as small as a model looks at", (await added.first().evaluate((i) => `${i.naturalWidth} ${i.naturalHeight}`)) === "2000 1000");
+    ok("words that come with a picture of them stay words", await paste(10, 10, "a table"));
+    // A photo that says where it was taken.
+    const photo = Buffer.from(await page.evaluate(() => new Promise((r) => { const c = Object.assign(document.createElement("canvas"), { width: 80, height: 60 }); c.getContext("2d").fillRect(0, 0, 9, 9); c.toBlob(async (b) => r([...new Uint8Array(await b.arrayBuffer())]), "image/jpeg"); })));
+    const place = Buffer.from("Exif\0\0MM\0*\0\0\0\x08\0\0GPS here");
+    const marked = Buffer.concat([photo.subarray(0, 2), Buffer.from([0xff, 0xe1, 0, place.length + 2]), place, photo.subarray(2)]);
+    await page.setInputFiles(".write input[type=file]", { name: "photo.jpg", mimeType: "image/jpeg", buffer: marked });
+    await t.until("and one that is chosen", async () => (await added.count()) === 2);
+    await page.reload();
+    await t.until("they survive a reload", async () => (await added.count()) === 2);
+    ok("nothing is sent without words", (await page.locator('.write button:text-is("Send")').getAttribute("aria-disabled")) === "true");
+    await t.look("pictures");
+    await page.click('.write button[aria-label="Take picture 1 away"]');
+    await t.until("one can be taken away", async () => (await added.count()) === 1);
+    await page.fill(".write textarea", "What is on it?");
+    await page.click('.write button:text-is("Send")');
+    await t.says("Pi has it.");
+    const [sent] = pi.got;
+    ok("it goes with the words, once", pi.got.length === 1 && sent.text === "What is on it?" && sent.pictures?.length === 1, JSON.stringify(pi.got));
+    const kept = readFileSync(join(home.state, "web/pictures", sent.pictures[0]));
+    ok("without the place where it was taken", kept[0] === 0xff && !kept.includes("GPS") && !kept.includes("Exif"));
+    ok("the box is empty again", (await added.count()) === 0);
+    pi.now("delivered");
+    pi.put({ pictures: false });
+    await t.until("no picture for a model that sees none", async () => (await page.locator(".write input[type=file]").count()) === 0);
+    await paste(20, 20);
+    await t.says("sees no pictures");
+    return [home, f];
+  },
+
   async typing(browser) {
     const { home, f, t, pi } = await talking(browser);
     const { page } = t;

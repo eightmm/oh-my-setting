@@ -4188,6 +4188,7 @@ fn a_picture_is_shown_as_what_its_bytes_are_and_nothing_else_is() {
         ("page.png", b"<script>x</script>".to_vec()),
         ("plot.svg", b"<svg onload='x'/>".to_vec()),
         (".env.png", png(5)),
+        ("paper", b"%PDF-1.7 x".to_vec()),
     ] {
         fs::write(rig.home.join("far/made").join(name), bytes).unwrap();
     }
@@ -4212,7 +4213,7 @@ fn a_picture_is_shown_as_what_its_bytes_are_and_nothing_else_is() {
     assert_eq!((got.status, &got.bytes), (200, &png(5)));
     for header in [
         "content-type: image/png\r\n",
-        "content-disposition: attachment;",
+        "content-disposition: inline;",
         "x-content-type-options: nosniff\r\n",
         "content-security-policy: default-src 'none'",
     ] {
@@ -4236,7 +4237,11 @@ fn a_picture_is_shown_as_what_its_bytes_are_and_nothing_else_is() {
         (&json!(true), &json!(true))
     );
     assert_eq!(files.preview("out/plot.svg")["text"], "<svg onload='x'/>");
-    let other = "this is no picture that the page shows";
+    assert_eq!(files.preview("out/paper")["pdf"], true);
+    let paper = picture("out/paper");
+    assert!(paper.head.contains("content-type: application/pdf\r\n"));
+    assert_eq!((paper.status, &*paper.body), (200, "%PDF-1.7 x"));
+    let other = "this is no picture that the page shows, and no PDF";
     for from in ["out/huge.png", "out/page.png", "out/plot.svg"] {
         assert_eq!(
             picture(from).refused(),

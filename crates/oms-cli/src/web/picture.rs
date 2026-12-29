@@ -1,5 +1,4 @@
-//! What a file that came from another machine is, if it is a picture that the page may show:
-//! by its first bytes and never by its name. An SVG is none: it can hold a script.
+//! What a file is, if it is a picture that the page may show or a PDF: by its first bytes and never by its name. An SVG is none: it can hold a script.
 use std::io::{self, Read, Seek, SeekFrom};
 
 /// A larger one is only downloaded.
@@ -18,7 +17,30 @@ pub enum Kind {
     },
     /// Or one that does not say how large it is.
     TooLarge,
+    /// The browser shows it in its own viewer, apart from the page.
+    Pdf,
 }
+
+impl Kind {
+    pub fn word(&self) -> &'static str {
+        match self {
+            Self::Picture { .. } => "picture",
+            Self::TooLarge => "file",
+            Self::Pdf => "pdf",
+        }
+    }
+    /// As what its bytes are sent. A page among them would act here with our login.
+    pub fn mime(&self) -> &'static str {
+        match self {
+            Self::Picture { mime, .. } => mime,
+            Self::TooLarge => FILE,
+            Self::Pdf => "application/pdf",
+        }
+    }
+}
+
+/// What a browser only saves.
+pub const FILE: &str = "application/octet-stream";
 
 /// None for anything else. Reads a little from the beginning on, and leaves off anywhere.
 pub fn kind(file: &mut (impl Read + Seek), size: u64) -> io::Result<Option<Kind>> {
@@ -31,6 +53,8 @@ pub fn kind(file: &mut (impl Read + Seek), size: u64) -> io::Result<Option<Kind>
         ("image/jpeg", jpeg(file)?)
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
         ("image/webp", webp(&head))
+    } else if head.starts_with(b"%PDF-") {
+        return Ok(Some(Kind::Pdf));
     } else {
         return Ok(None);
     };

@@ -9,6 +9,7 @@ import { markdown } from "./md.js";
 import { Output } from "./lines.js";
 import { diff } from "./diff.js";
 import { Files } from "./files.js";
+import { named } from "./shown.js";
 
 const TABS = [["report", "Report"], ["activity", "Activity"], ["output", "Output"], ["changes", "Changes"], ["files", "Files"]];
 const words = (name) => (name ? String(name).replaceAll("_", " ") : "unknown");
@@ -98,7 +99,7 @@ function report(body) {
   return [
     notes?.question && note("warn", notes.question.needs_user ? "It asks you: " : "It asks: ", notes.question.text,
       notes.question.answered_by ? " (answered)" : ""),
-    text ? markdown(text) : empty(live(run) ? "No report yet: it comes when the run ends." : command(run)
+    text ? [markdown(text), named(body.files)] : empty(live(run) ? "No report yet: it comes when the run ends." : command(run)
       ? "A command writes no report. See its output." : "This run left no report."),
     body.report_cut ? note("warn", "The report is longer than what is shown here. Read it whole in Pi.") : null,
     run.handoff && section("What it had done", null, markdown(run.handoff)),

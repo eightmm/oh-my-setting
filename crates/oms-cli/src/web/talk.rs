@@ -7,7 +7,8 @@ use super::{
     act::Done,
     api::{Query, reading, shown},
     files::whole,
-    http::Refusal,
+    http::{Refusal, Reply},
+    shown,
 };
 use crate::session::{self, Terminal};
 use hyper::StatusCode;
@@ -28,7 +29,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
     sync::Semaphore,
     task::JoinSet,
@@ -49,6 +50,9 @@ const TALK: Duration = Duration::from_secs(3);
 const SEND: Duration = Duration::from_secs(10);
 /// Bytes of what the user writes, so that it fits a request with all that JSON adds.
 const WORDS: usize = 16 * 1024;
+/// Pictures of one message, and bytes of one that a conversation holds.
+const PICTURES: usize = 6;
+const PICTURE: u64 = 8 * 1024 * 1024;
 const PLACE_WAIT: Duration = Duration::from_secs(3);
 const TERMINALS: Duration = Duration::from_secs(1);
 /// Bytes of a greeting and of an answer.
@@ -74,9 +78,12 @@ pub struct Talk {
     looks: Arc<Semaphore>,
     /// tmux is asked by one at a time: if it hangs, one thread does.
     terminals: Arc<Semaphore>,
-    /// The last words of each open conversation, by process: of which boot and revision.
-    said: Mutex<HashMap<u32, (String, u64, Option<Last>)>>,
+    /// The last words of each open conversation, by process.
+    said: Mutex<HashMap<u32, Heard>>,
 }
+
+/// Of which boot and revision, and the last words then.
+type Heard = (String, u64, Option<Last>);
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -133,6 +140,8 @@ struct Greeting {
     asks: Option<Asks>,
     turn: u64,
     model: Option<String>,
+    /// Whether that model sees pictures; nothing from a Pi that cannot be given any.
+    pictures: Option<bool>,
     sent: Vec<Sent>,
 }
 
@@ -178,6 +187,9 @@ struct Entry {
     tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed: Option<bool>,
+    /// The pictures and PDFs of the project that it names. OMS looks for them, not Pi.
+    #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
+    files: Vec<Value>,
 }
 
 /// The end of the answer that is being written.
@@ -239,6 +251,8 @@ pub struct Message {
     when: When,
     /// Of one that is sent again: the process that may have had it, and how long ago.
     first: Option<First>,
+    /// The names that they were given when the page sent them.
+    pictures: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -326,7 +340,9 @@ impl Message {
     /// None if it is none; refused if it is one that Pi must not get.
     pub fn read(mut self) -> Result<Option<Self>, Refusal> {
         let known = self.first.as_ref().is_none_or(|f| digits(&f.boot, 8));
-        if !digits(&self.id, 32) || !known {
+        let few = |all: &Vec<String>| (1..=PICTURES).contains(&all.len());
+        let sound = |all: &Vec<String>| few(all) && all.iter().all(|p| shown::plain(p));
+        if !digits(&self.id, 32) || !known || !self.pictures.as_ref().is_none_or(sound) {
             return Ok(None);
         }
         self.text = words(&self.text)?;
@@ -434,6 +450,7 @@ impl Greeting {
             "asks": self.asks,
             "turn": self.turn,
             "model": self.model,
+            "pictures": self.pictures,
             // Two processes write one conversation and do not hear of each other.
             "twice": twice,
         })
@@ -803,6 +820,18 @@ async fn once<T: DeserializeOwned>(
     }
     let (met, mut io) = open.swap_remove(0);
     let pid = met.pid;
+    if request.get("pictures").is_some() {
+        match met.pictures {
+            Some(true) => {}
+            // It would give its model the words alone.
+            None => {
+                return Ok(refused(
+                    "this Pi takes no pictures yet; type /reload in its terminal",
+                ));
+            }
+            Some(false) => return Ok(refused("the model of this conversation sees no pictures")),
+        }
+    }
     let answer = match ask(&mut io, request, within).await {
         Asked::Answer(answer) => answer,
         Asked::Unsent => return Err(unheard(&format!("Pi (PID {pid}) does not read"))),
@@ -850,6 +879,12 @@ pub async fn send(server: &Server, session: &str, message: &Message) -> Done {
     });
     if let Some(first) = &message.first {
         request["first"] = json!(first);
+    }
+    if let Some(pictures) = &message.pictures {
+        if !pictures.iter().all(|p| server.shown.holds(p)) {
+            return Ok(refused("a picture is no longer here; add it again"));
+        }
+        request["pictures"] = json!(pictures);
     }
     once(server, session, &request, SEND, |mut taken: Taken| {
         some(&mut taken.why, NAME);
@@ -993,7 +1028,7 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
         None => server.board.get().await.ok(),
     };
     let id = id.to_string();
-    reading(server, move |_| {
+    reading(server, move |server| {
         if let Ok(Refused { error, .. }) = serde_json::from_slice(&answer) {
             let why = clean(&error.message, NAME);
             return Err(match &*error.kind {
@@ -1002,10 +1037,24 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
             });
         }
         let said = Greeting::read(&answer).filter(|s| s.session == id && s.boot == met.boot);
-        let (Some(said), Some(page)) = (said, Page::read(&answer, limit)) else {
+        let (Some(said), Some(mut page)) = (said, Page::read(&answer, limit)) else {
             return Err(odd(pid));
         };
         let own = owners(now.as_ref().map(|n| &n.registry), [&*said.cwd].into_iter());
+        let dir = Path::new(&said.cwd);
+        let project = now
+            .as_ref()
+            .and_then(|n| n.registry.owner(dir, oms_core::now()));
+        let root = project.and_then(|p| p.root.as_deref()).unwrap_or(dir);
+        for entry in &mut page.entries {
+            let args = entry.calls.iter().flatten().map(|c| &c.args);
+            let text: Vec<_> = [&entry.text]
+                .into_iter()
+                .chain(args)
+                .map(|t| &**t)
+                .collect();
+            entry.files = server.shown.named(&text.join("\n"), dir, root);
+        }
         Ok(json!({
             "session": said.row(twice, own.get(&*said.cwd), &terminals),
             "entries": page.entries,
@@ -1017,4 +1066,45 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
         }))
     })
     .await
+}
+
+/// A picture that an entry of a conversation holds.
+pub async fn picture(
+    server: &Arc<Server>,
+    id: &str,
+    query: &Query<'_>,
+    empty: bool,
+) -> Result<Reply, Refusal> {
+    query.only(&["entry", "n"])?;
+    let entry = query.need("entry")?;
+    let n: u32 = query.number("n")?.unwrap_or(0);
+    if entry.len() > ID {
+        return Err(Refusal::bad("`entry` is no entry"));
+    }
+    let request = json!({"v": 1, "op": "picture", "session": id, "entry": entry, "n": n});
+    let _turn = server.shown.turn().await?;
+    let (mut open, _) = server.talk.find(id).await?;
+    let (_, mut io) = open.swap_remove(0);
+    let got = timeout(TALK, async {
+        io.write_all(format!("{request}\n").as_bytes()).await.ok()?;
+        let mut io = BufReader::new(io.take(LINE as u64 + PICTURE));
+        let mut line = Vec::new();
+        (&mut io)
+            .take(LINE as u64)
+            .read_until(b'\n', &mut line)
+            .await
+            .ok()?;
+        let Held { size } = serde_json::from_slice(&line).ok()?;
+        let mut bytes = vec![0; usize::try_from(size).ok().filter(|_| size <= PICTURE)?];
+        io.read_exact(&mut bytes).await.ok()?;
+        Some(bytes)
+    });
+    let bytes = got.await.ok().flatten();
+    shown::whole(bytes, empty).ok_or_else(|| Refusal::missing("Pi gave no such picture"))
+}
+
+/// What stands before the bytes of a picture.
+#[derive(Deserialize)]
+struct Held {
+    size: u64,
 }

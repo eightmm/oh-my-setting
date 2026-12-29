@@ -1195,8 +1195,9 @@ test("the conversation is shown as text, with a call and its result in one place
   draw();
   assert.ok(slot.find("call")[0] === call && call.open, "what is there stays the same node");
   const links = (node) => [...(node.href ? [node.href] : []), ...node.childNodes.flatMap(links)];
-  assert.deepEqual(links(slot), [link]);
-  assert.match(slot.textContent, /\[x\]\(javascript:alert\(1\)\) <b>no<\/b> javascript:\/\/x\/%0aalert\(1\) file:\/\/\/etc\/x1 picture, not shown here\..*of a later Pi/s);
+  const picture = `/api/v1/sessions/${ID}/picture?entry=e8&n=0`;
+  assert.deepEqual(links(slot), [link, picture]);
+  assert.match(slot.textContent, /\[x\]\(javascript:alert\(1\)\) <b>no<\/b> javascript:\/\/x\/%0aalert\(1\) file:\/\/\/etc\/x.*of a later Pi/s);
   assert.doesNotMatch(text(), /undefined|writes/);
   view.close();
 });

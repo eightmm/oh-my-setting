@@ -6,6 +6,7 @@ import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { choice, mark, note, project, reads, state, tell, tile, title, to } from "./parts.js";
 import { Box } from "./box.js";
+import { chips, held, named } from "./shown.js";
 
 const PAGE = 50;
 /// Pages that are asked for by themselves until one has something that was said.
@@ -22,7 +23,7 @@ const clock = (at) => {
 const first = (text) => clean(text).trim().split("\n", 1)[0].slice(0, 200);
 const more = (e) => [
   e.cut > 0 && h("p.quiet", null, `${count(e.cut)} bytes more are not shown here.`),
-  e.images > 0 && h("p.quiet", null, `${some(e.images, "picture")}, not shown here.`)];
+  e.images > 0 && (e.session ? held(e.session, e) : h("p.quiet", null, `${some(e.images, "picture")}, not shown here.`))];
 const code = (text, label) => h("pre", { tabindex: "0", role: "region", "aria-label": label }, text);
 
 /// One call of a tool, to which its result comes later.
@@ -41,7 +42,7 @@ class Call {
     return true;
   }
   fill(e) {
-    Object.assign(this, { now: false, failed: Boolean(e.failed) });
+    Object.assign(this, { now: false, failed: Boolean(e.failed), files: e.files });
     this.at.replaceChildren(mark(...(e.failed ? ["cross", "failed"] : ["disc", "done"])));
     this.out.replaceChildren(...result(e));
   }
@@ -78,7 +79,8 @@ class Steps {
     this.args = h("span.args");
     this.at = h("span.at");
     this.button = h("button", { type: "button", onclick: () => { this.open = !this.open; this.show(); } }, this.did, this.args, this.at);
-    this.el = h("li.steps", null, this.button);
+    this.files = h("div");
+    this.el = h("li.steps", null, this.button, this.files);
   }
   take(steps) {
     this.steps = steps;
@@ -89,6 +91,12 @@ class Steps {
     this.did.textContent = only ? only.name : tally(steps);
     this.args.textContent = works || only ? (works || only).line : steps.length === 1 && !calls.length ? first(steps[0].e.text) : "";
     this.at.replaceChildren(...(works ? [mark("half", "running")] : failed ? [mark("cross", calls.length > 1 ? `${count(failed)} failed` : "failed")] : []));
+    const files = new Map(steps.flatMap((s) => [...(s.files ?? []), ...s.calls.flatMap((c) => c.files ?? [])]).map((f) => [f.id, f]));
+    const ids = [...files.keys()].join();
+    if (ids !== this.ids) {
+      this.ids = ids;
+      this.files.replaceChildren(...(ids ? [chips([...files.values()])] : []));
+    }
     this.show();
   }
   show() {
@@ -103,6 +111,7 @@ class Steps {
 class Entries {
   constructor() {
     this.heads = new Set(); // the lines of steps
+    this.session = null; // the conversation that is asked for its pictures, where Pi can give them
     this.el = h("ol.entries");
     this.clear();
   }
@@ -121,6 +130,7 @@ class Entries {
   get last() { return [...this.items.keys()].at(-1); }
 
   make(e, calls) {
+    e.session = this.session;
     const item = { e, parts: [], calls: [], said: null };
     if (e.kind === "tool") {
       const call = calls.get(e.call);
@@ -134,14 +144,15 @@ class Entries {
     for (const c of item.calls) calls.set(c.id, c);
     item.said = h("p.quiet");
     if (e.web) this.sent.add(e.web);
-    const part = (step, ...body) => item.parts.push({ e, step, calls: step ? item.calls : [], head: null,
+    const told = e.kind === "assistant" && e.text;
+    const part = (step, ...body) => item.parts.push({ e, step, files: told ? [] : e.files, calls: step ? item.calls : [], head: null,
       el: h("li", { class: step ? `${e.kind} step` : e.kind, "data-key": [e.id, item.parts.length || null].filter(Boolean).join(" ") }, body) });
     const who = (name) => h("p.who", null, h("b", null, name), " ", clock(e.at));
     const long = e.text.trim().includes("\n") || e.text.length > 160;
     const kinds = {
-      user: () => part(false, who("You"), e.text && h("p.words", null, e.text), more(e), item.said),
+      user: () => part(false, who("You"), e.text && h("p.words", null, e.text), more(e), named(e.files), item.said),
       assistant: () => {
-        if (e.text || e.images) part(false, who("Pi"), e.text && markdown(e.text, true), more(e));
+        if (e.text || e.images) part(false, who("Pi"), e.text && markdown(e.text, true), more(e), told && named(e.files));
         if (item.calls.length) part(true, item.calls.map((c) => c.el));
         if (e.error) part(false, h("p.note", { class: e.error === "stopped" ? "warn" : "bad" }, e.error === "stopped" ? "Stopped." : e.error));
       },
@@ -334,6 +345,7 @@ export function talk(id, draw) {
         const before = row?.state;
         error = null;
         row = got.session;
+        list.session = typeof row.pictures === "boolean" ? id : null;
         last = got;
         box.boot = row.boot;
         coming.push({ got, from, newest });
@@ -451,7 +463,7 @@ export function talk(id, draw) {
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", "Open in two Pi processes; close one to write from here."),
         read && note("quiet", "This login only reads. ", h("code", null, "oms web link --control"), " prints one that may write.")),
-      read === false && box.render({ label: "Message to Pi", hint: "Write to Pi", off: gone() || row.twice, when: () => (row.state === "working" ? when : "now") }));
+      read === false && box.render({ label: "Message to Pi", hint: "Write to Pi", off: gone() || row.twice, when: () => (row.state === "working" ? when : "now"), sees: row.pictures ?? null }));
   }
 
   function head() {

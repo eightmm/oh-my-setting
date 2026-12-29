@@ -4,7 +4,7 @@ use super::{
     Server, act, bench, files,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
-    pi, project,
+    pi, project, shown,
     snapshot::Snapshot,
     tail::Subject,
     talk,
@@ -40,6 +40,8 @@ const V1: &str = "/api/v1/";
 /// The most that a login is.
 const LOGIN: usize = 1024;
 const BODY_WAIT: Duration = Duration::from_secs(5);
+/// For a picture from a phone that is out of doors.
+pub const PICTURE_WAIT: Duration = Duration::from_secs(60);
 /// How long a request waits for one of the few places to read, and then for its files.
 const PLACE_WAIT: Duration = Duration::from_secs(3);
 const READ_WAIT: Duration = Duration::from_secs(15);
@@ -58,7 +60,7 @@ pub const PATCH_READ: usize = 8 * 1024 * 1024;
 /// What is sent and not read.
 pub fn posts(path: &str) -> bool {
     let path = path.strip_prefix(V1);
-    path.is_some_and(|p| matches!(p, "login" | "logout") || act::verb(p).is_some())
+    path.is_some_and(|p| matches!(p, "login" | "logout" | "pictures") || act::verb(p).is_some())
 }
 
 pub async fn route(
@@ -97,6 +99,9 @@ pub async fn route(
         reply.headers_mut().insert("clear-site-data", kept);
         return Ok(reply);
     }
+    if path == "pictures" {
+        return shown::take(server, door, &known, request).await;
+    }
     if let Some((verb, id)) = act::verb(path) {
         return act::act(server, door, known, verb, id, request).await;
     }
@@ -110,6 +115,9 @@ pub async fn route(
             let shown = what == "picture";
             return files::send(server, id, &query, request.headers(), empty, shown).await;
         }
+        ["shown", id] => return shown::send(server, id, &query, request.headers(), empty).await,
+        ["pictures", id] => return shown::pending(server, id, empty).await,
+        ["sessions", id, "picture"] => return talk::picture(server, id, &query, empty).await,
         ["projects", id, "benchmarks.csv"] => return bench::csv(server, id, &query).await,
         _ => {}
     }
@@ -268,10 +276,15 @@ async fn read(
                 let run = server.manager.get(id)?;
                 let text = server.manager.store.result(id)?;
                 let report = scrub::head(&text, REPORT);
+                let own = now.as_ref().and_then(|n| n.registry.of(&run));
+                let dir = Path::new(&run.cwd);
+                let root = own.and_then(|own| own.root.as_deref()).unwrap_or(dir);
+                let files = server.shown.named(report, dir, root);
                 Ok(json!({
                     "run": rpc::view(&run),
                     "project_id": now.and_then(|n| n.of(&run)),
                     "report": report,
+                    "files": files,
                     "report_cut": text.len() - report.len(),
                 }))
             })
@@ -616,19 +629,37 @@ fn jobs(server: &Server, now: Option<&Snapshot>, on: Option<&str>) -> Value {
 
 /// What a request brings, which must say that it is JSON.
 pub async fn body(request: Request<Incoming>, most: usize) -> Result<Bytes, Refusal> {
+    sent(request, most, "application/json", BODY_WAIT).await
+}
+
+/// The same for what is of a type that begins so.
+pub async fn sent(
+    request: Request<Incoming>,
+    most: usize,
+    of: &str,
+    wait: Duration,
+) -> Result<Bytes, Refusal> {
     let kind = request.headers().get(header::CONTENT_TYPE);
     let kind = kind.and_then(|k| k.to_str().ok()?.split(';').next());
-    // A form of another page cannot send this one.
-    if !kind.is_some_and(|k| k.trim().eq_ignore_ascii_case("application/json")) {
+    let kind = kind.unwrap_or_default().trim().to_ascii_lowercase();
+    // A form of another page cannot send either.
+    if !kind.starts_with(of) {
         return Err(Refusal::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "not_json",
-            "send application/json",
+            if of.ends_with('/') {
+                "no_picture"
+            } else {
+                "not_json"
+            },
+            format!(
+                "send {of}{}",
+                if of.ends_with('/') { "\u{2026}" } else { "" }
+            ),
         ));
     }
     let body = Limited::new(request.into_body(), most).collect();
-    let body = timeout(BODY_WAIT, body).await.map_err(|_| {
-        let late = "the request did not come in 5 s";
+    let body = timeout(wait, body).await.map_err(|_| {
+        let late = format!("the request did not come in {} s", wait.as_secs());
         Refusal::new(StatusCode::REQUEST_TIMEOUT, "timeout", late)
     })?;
     let body = body.map_err(|e| match e.is::<LengthLimitError>() {

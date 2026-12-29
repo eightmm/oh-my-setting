@@ -14,6 +14,7 @@
       "asks": null,
       "turn": 3,
       "model": "vllm/qwen4",
+      "pictures": true,
       "sent": [
         {
           "id": "0123456789abcdef0123456789abcdef",
@@ -41,6 +42,7 @@
       },
       "turn": 3,
       "model": "vllm/qwen4",
+      "pictures": true,
       "sent": []
     },
     "busy": {
@@ -57,6 +59,7 @@
       "asks": null,
       "turn": 3,
       "model": "vllm/qwen4",
+      "pictures": true,
       "sent": []
     },
     "outside": {
@@ -73,6 +76,7 @@
       "asks": null,
       "turn": 3,
       "model": null,
+      "pictures": false,
       "sent": []
     }
   },
@@ -142,6 +146,7 @@
       "asks": null,
       "turn": 3,
       "model": "vllm/qwen4",
+      "pictures": true,
       "sent": [
         {
           "id": "0123456789abcdef0123456789abcdef",
@@ -291,6 +296,7 @@
           "asks": null,
           "turn": 3,
           "model": "vllm/qwen4",
+          "pictures": true,
           "twice": false
         }
       ],
@@ -320,6 +326,7 @@
         "asks": null,
         "turn": 3,
         "model": "vllm/qwen4",
+        "pictures": true,
         "twice": false
       },
       "entries": [

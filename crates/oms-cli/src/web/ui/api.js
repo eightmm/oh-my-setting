@@ -54,6 +54,8 @@ async function ask(path, init, wait = WAIT) {
 export const get = (path) => ask(path);
 export const post = (path, value, more, wait) =>
   ask(path, { method: "POST", headers: { "Content-Type": "application/json", ...more }, body: JSON.stringify(value) }, wait);
+/// Bytes as they are, which on a phone may take long.
+export const send = (path, blob) => ask(path, { method: "POST", headers: { "Content-Type": blob.type, "X-OMS-Act": "1" }, body: blob }, 70_000);
 /// Something done to a run. It is never sent again by itself, whatever came of it.
 export const act = (path, value) => post(path, value, { "X-OMS-Act": "1" }, LONG);
 
