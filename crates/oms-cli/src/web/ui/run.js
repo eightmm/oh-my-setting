@@ -2,7 +2,7 @@
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { stream } from "./live.js";
-import { command, decision, empty, facts, live, mobile, note, part, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
+import { command, decision, empty, facts, live, mobile, note, outcome, part, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, undecided } from "./act.js";
 import { markdown } from "./md.js";
 import { Output } from "./lines.js";
@@ -224,7 +224,7 @@ export function runView(id, asked, draw) {
         const now = tab();
         return h("div.one", null,
           h("header", null,
-            title(run.name || `${words(run.action)}`, state(run.status), !live(run) && decision(run) && h("span.tag", { class: run.applied_at || run.verdict ? "" : "warn" }, decision(run))),
+            title(run.name || `${words(run.action)}`, outcome(run), !live(run) && decision(run) && h("span.tag", { class: run.applied_at || run.verdict ? "" : "warn" }, decision(run))),
             h("p.task", null, run.task || "no task text"),
             run.error && note("bad", h("b", null, words(run.error.kind)), ": ", run.error.message,
               run.error.resets_at ? ` Resets ${age(run.error.resets_at)}.` : ""),

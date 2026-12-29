@@ -200,6 +200,14 @@ test("an older run that ends is shown as it is then", async () => {
   assert.match(row(), /patch not decided1m 0s/);
 });
 
+test("a run whose check failed does not look like a success", async () => {
+  const { draw } = listed([made(2, { verified: { passed: false, exit_code: 1, command: "make" } }), made(1, { verified: { passed: true, exit_code: 0, command: "make" } })]);
+  await until("both", () => draw().find("run").length === 2);
+  const [failed, passed] = draw().find("run").map((r) => r.textContent);
+  assert.match(failed, /^check failed/);
+  assert.match(passed, /^succeeded/);
+});
+
 test("a project says when the inbox does not list all that waits there", async () => {
   const items = [{ kind: "patch_review", project_id: "p1", run: "r1", next: "review patch", at: 1 }];
   const { draw } = listed([made(1)], { items, total: 5 }, 5);

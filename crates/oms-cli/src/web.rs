@@ -424,7 +424,8 @@ fn explain(dir: &Path, record: &Record, pi: Option<&pi::Served>) {
     let to = remote::sh(&format!("unix:{}", dir.join("serve.sock").display()));
     let (client, port) = (&record.client, record.tailnet_port);
     say!(
-        "\nTailscale passes your devices on to it after you run this once:\n  \
+        "\nTailscale passes your devices on to it after you run this once, with sudo unless your \
+         tailscaled runs as you:\n  \
          {client} serve --bg --https={port} {to}\nIt takes the place of what port {port} serves \
          now, which `{client} serve status` shows."
     );

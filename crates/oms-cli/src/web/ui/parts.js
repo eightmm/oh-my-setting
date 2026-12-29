@@ -120,13 +120,16 @@ export function decision(run) {
   return !run.patch ? null : run.status === "succeeded" ? "patch not decided" : "partial patch";
 }
 
+/// A run that ended well while its check did not is no success to look at.
+export const outcome = (run) => state(run.status === "succeeded" && run.verified && !run.verified.passed ? "verification_failed" : run.status);
+
 /// Not an agent, but a command here or on another machine.
 export const command = (run) => run.action === "job" || run.action === "remote";
 
 export function runRow(run) {
   const who = command(run) ? (run.remote ? `on ${run.remote.machine}` : "on this computer") : `${known(run.model || run.served_model)}`;
   return h("a.row.run", { href: to.run(run.id), "data-key": run.id },
-    state(run.status),
+    outcome(run),
     h("span.what", null, h("b", null, known(run.action)), " ", run.name ? `${first(run.name)}: ` : "", first(run.task) || "no task text"),
     h("span.who", null, who),
     h("span.did", null, decision(run)),
