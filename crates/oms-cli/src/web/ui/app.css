@@ -181,7 +181,10 @@ a.row:hover, button.row:hover { background: var(--raise) !important; }
 .row b { font-weight: 650; }
 .meta { display: flex; flex-wrap: wrap; gap: 0 14px; color: var(--dim); font-size: 13px; line-height: 19px; }
 .meta > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
-.meta > .last { flex: 0 1 100%; }
+.meta > .last, .meta > .off { flex: 0 1 100%; }
+.meta > .off { color: var(--warn); white-space: normal; }
+.meta > .what { flex: 0 1 100%; white-space: normal; }
+.beside .machine { align-items: start; }
 .row .what code { font-size: 12.5px; }
 .row .side { all: unset; flex: none; display: flex; flex-direction: column; align-items: flex-end; font-size: 13px; line-height: 19px; }
 .row .tag { margin-left: 8px; }
@@ -473,7 +476,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .row > .tile { grid-row: 1 / span 2; align-self: start; margin-top: 2px; }
   .row > :is(.body, .side) { grid-column: 2; }
   .row .side { flex-direction: row; gap: 14px; }
-  .beside .row, .row.machine, .row.job { display: flex; }
+  .beside .row, .row.job { display: flex; }
   .run, .alone { grid-template-columns: minmax(0, 1fr); }
   .run > :is(.body, .side), .alone > :is(.body, .side) { grid-column: 1; }
   .row .root { display: none; }
