@@ -2057,6 +2057,8 @@ reassignment remain fixture tests.
 v08 (`right` is its strict check) and two larger tasks, `ask` and `write` (`right` is answers or hidden
 tests). `main_usd` is the main's tokens at list prices, not a bill. No fake provider is in it.
 
+### Replaying list prices
+
 `natural-price.csv` has the tokens of the 30 trials on 2d94178a66a2, one row for each main
 and worker, with the catalogue entry used for each and its cost. `price.py` holds no price: it reads
 the catalogue of the Pi that is installed in `extensions/pi`, checks the tokens against
