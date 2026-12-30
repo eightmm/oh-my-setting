@@ -1770,7 +1770,9 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     );
     // When a task kind is requested, only exact comparable evidence drives speed.
     let typed_speed = |kind: &str, secs| samples(secs, Some(kind));
-    let resolve_kind = |kind: &str, profile: Option<&str>| {
+    // One warm controller must not retain evidence across requests or kinds.
+    let mut server = rig.serve();
+    let mut resolve_kind = |kind: &str, profile: Option<&str>, scope: Option<&str>| {
         let mut req = json!({
             "action":"ask", "task":"compare", "cwd":rig.repo,
             "requirements":{"task_kind":kind}, "details":true
@@ -1778,13 +1780,29 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
         if let Some(p) = profile {
             req["profile"] = json!(p);
         }
-        rig.serve().call("route.resolve", req).unwrap()
+        let plan = server.call("route.resolve", req).unwrap();
+        let first = plan["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rank"] == 1)
+            .unwrap();
+        assert_eq!(plan["choices"][0]["provider"], first["provider"]);
+        assert_eq!(plan["choices"][0]["model"]["id"], first["model"]);
+        if let Some(scope) = scope {
+            assert_eq!(first["evidence_28d"]["scope"], scope, "{kind} {first}");
+        } else {
+            // Deep selected a different model. Its sibling's history must not follow it.
+            assert_ne!(first["model"], initial[0]["model"]["id"]);
+            assert!(first["evidence_28d"].is_null(), "{first}");
+        }
+        plan
     };
     // Unrelated slow history does not demote peers for a different task kind,
     // whether the requested kind has no history or exact comparable peers.
     let unrelated_slow = typed_speed("documentation", 15);
     rig.put(ledger, &unrelated_slow);
-    let no_exact = resolve_kind("analysis", None);
+    let no_exact = resolve_kind("analysis", None, Some("action_mode"));
     assert_eq!(no_exact["choices"][0]["provider"], "codex", "{no_exact}");
     assert!(!no_exact["choices"].to_string().contains("speed:"));
     let mut mixed = typed_speed("analysis", 3);
@@ -1799,12 +1817,12 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
         mixed.push_str(&format!("{row}\n{rated}\n"));
     }
     rig.put(ledger, &mixed);
-    let insulated = resolve_kind("analysis", None);
+    let insulated = resolve_kind("analysis", None, Some("exact"));
     assert_eq!(insulated["choices"][0]["provider"], "codex", "{insulated}");
     assert!(!insulated["choices"].to_string().contains("speed:"));
     // Related (non-exact) samples also do not demote by speed.
     rig.put(ledger, &typed_speed("debugging", 15));
-    let related_speed = resolve_kind("bug-fix", None);
+    let related_speed = resolve_kind("bug-fix", None, Some("related"));
     assert_eq!(
         related_speed["choices"][0]["provider"], "codex",
         "{related_speed}"
@@ -1812,7 +1830,7 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     assert!(!related_speed["choices"].to_string().contains("speed:"));
     // Exact comparable evidence does demote the slower peer, except on deep profile.
     rig.put(ledger, &typed_speed("analysis", 15));
-    let exact_speed = resolve_kind("analysis", None);
+    let exact_speed = resolve_kind("analysis", None, Some("exact"));
     assert_eq!(
         exact_speed["choices"][0]["provider"], "claude",
         "{exact_speed}"
@@ -1822,7 +1840,8 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
         why.contains("usually 15s for analysis") && why.contains("against 3s"),
         "{why}"
     );
-    let deep_speed = resolve_kind("analysis", Some("deep"));
+    let deep_speed = resolve_kind("analysis", Some("deep"), None);
+    drop(server);
     assert_eq!(
         deep_speed["choices"][0]["provider"], "codex",
         "{deep_speed}"

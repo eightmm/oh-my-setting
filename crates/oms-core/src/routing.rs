@@ -462,12 +462,8 @@ pub(crate) fn plan(
             && !want.resume
     });
     let kind = want.requirements.task_kind.as_deref();
-    let seen = history
-        .map(|recent| std::cell::LazyCell::new(move || crate::usage::evidence(recent, kind)));
-    if let Some(data) = seen
-        .as_ref()
-        .filter(|_| kind.is_some() || pref == Preference::QualityFirst)
-    {
+    if let Some(recent) = history.filter(|_| kind.is_some() || pref == Preference::QualityFirst) {
+        let data = recent.evidence();
         // Never score a new route as a failure, or compare per-category evidence
         // with broader history. Keep a recent outage and author diversity ahead.
         let sample = |c: &Choice| data.get(&c.route_key());
@@ -513,12 +509,12 @@ pub(crate) fn plan(
                 )
             })
         });
-    } else if let Some(scores) = seen.as_ref() {
+    } else if let Some(recent) = history {
         for tied in ranked
             .chunk_by_mut(|a, b| a.0 == b.0)
             .filter(|t| t.len() > 1)
         {
-            let score = |c: &Choice| Some(&scores.get(&c.route_key())?.adopted);
+            let score = |c: &Choice| Some(&recent.evidence().get(&c.route_key())?.adopted);
             for (_, _, c) in tied.iter_mut() {
                 let Some(s) = score(c) else { continue };
                 let Some(band) = s.routing_band() else {
@@ -632,9 +628,9 @@ pub(crate) fn plan(
         }
     }
     if peers > 1 && want.profile != Profile::Deep {
-        let quick = seen
-            .as_ref()
-            .map_or(peers, |seen| slow_last(&mut choices[..peers], seen, kind));
+        let quick = history.map_or(peers, |recent| {
+            slow_last(&mut choices[..peers], recent.evidence(), kind)
+        });
         prefer_headroom(&mut choices[..quick], statuses);
     }
     let others = cut.into_iter().map(|c| Excluded {
@@ -2499,7 +2495,7 @@ mod tests {
             let (cfg, project) = (Config::default(), Project::default());
             super::plan(w, &ids, &s, &cfg, &project, &|_| false, Some(recent)).unwrap()
         };
-        let fresh = || Recent::new(&store, w.action, w.mode);
+        let fresh = || Recent::new(&store, w.action, w.mode, None);
         let first = over(&w, &fresh());
         assert_eq!(ids(&first), ["codex", "claude"]);
 
@@ -2554,7 +2550,7 @@ mod tests {
         // Ranked once, the view no longer needs the ledger; another request does.
         std::fs::remove_file(store.usage().join("runs.jsonl")).unwrap();
         assert_eq!(ids(&over(&w, &recent)), ["claude", "codex"]);
-        let (costs, evidence) = (usage::costs(&recent), usage::evidence(&recent, None));
+        let (costs, evidence) = (usage::costs(&recent), recent.evidence());
         for (choice, yes) in first.choices.iter().zip([0, 8]) {
             let key = choice.route_key();
             assert!(costs[&key].starts_with("28d: n=8"), "{}", costs[&key]);
@@ -2584,7 +2580,8 @@ mod tests {
             usage::ran(&store, &run, "claude");
             usage::judged(&store, &run.id, Verdict::Rejected);
         }
-        let seen = usage::evidence(&fresh(), None);
+        let snapshot = fresh();
+        let seen = snapshot.evidence();
         assert!(seen.values().all(|e| e.adopted.of == 0));
         assert_eq!(seen[&plain].runs, 1);
         for (id, name) in [
@@ -2597,7 +2594,8 @@ mod tests {
             usage::ran(&store, &run, "claude");
             usage::judged(&store, id, Verdict::Accepted);
         }
-        let seen = &usage::evidence(&fresh(), None)[&large];
+        let snapshot = fresh();
+        let seen = &snapshot.evidence()[&large];
         assert_eq!((seen.succeeded, seen.unconfirmed_selections), (11, 10));
         assert_eq!((seen.adopted.of, seen.adopted.yes), (1, 1));
         assert_eq!(seen.partial_or_replaced.of, 1);
@@ -2606,7 +2604,7 @@ mod tests {
         usage::ran(&store, &run, "claude");
         usage::judged(&store, &run.id, Verdict::Rejected);
         let other = (plain.0, "claude-sonnet-8-1".into(), None);
-        assert_eq!(usage::evidence(&fresh(), None)[&other].adopted.of, 1);
+        assert_eq!(fresh().evidence()[&other].adopted.of, 1);
         assert!(
             !std::fs::read_to_string(store.usage().join("runs.jsonl"))
                 .unwrap()

@@ -855,16 +855,26 @@ pub(crate) struct Recent {
     action: Action,
     mode: Mode,
     runs: std::sync::OnceLock<Vec<Observation>>,
+    kind: Option<String>,
+    scores: std::sync::OnceLock<HashMap<RouteKey, Evidence>>,
 }
 
 impl Recent {
-    pub(crate) fn new(store: &Store, action: Action, mode: Mode) -> Self {
+    pub(crate) fn new(store: &Store, action: Action, mode: Mode, kind: Option<String>) -> Self {
         Self {
             store: store.clone(),
             action,
             mode,
             runs: std::sync::OnceLock::new(),
+            kind,
+            scores: std::sync::OnceLock::new(),
         }
+    }
+
+    /// The ranking and its explanation use the same snapshot and task scope.
+    pub(crate) fn evidence(&self) -> &HashMap<RouteKey, Evidence> {
+        self.scores
+            .get_or_init(|| evidence(self, self.kind.as_deref()))
     }
 
     /// Reads the ledger now, away from the async threads.
@@ -1085,7 +1095,7 @@ const ENOUGH: u32 = 8;
 
 /// Each route on its own: the narrowest scope with enough judgments, else all recent
 /// runs of the action and mode, however few.
-pub(crate) fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<RouteKey, Evidence> {
+fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<RouteKey, Evidence> {
     let wanted = task_kind.filter(|s| category(s)).map(|s| (s, family(s)));
     // Exact, related, all: a run counts in its own scope and the wider ones.
     let mut routes: HashMap<RouteKey, [Observations; 3]> = HashMap::new();
@@ -1405,7 +1415,7 @@ mod tests {
     use crate::types::Failure;
 
     fn costs(store: &Store, action: Action, mode: Mode) -> RouteCosts {
-        super::costs(&Recent::new(store, action, mode))
+        super::costs(&Recent::new(store, action, mode, None))
     }
 
     fn evidence(
@@ -1414,7 +1424,7 @@ mod tests {
         mode: Mode,
         task_kind: Option<&str>,
     ) -> HashMap<RouteKey, Evidence> {
-        super::evidence(&Recent::new(store, action, mode), task_kind)
+        super::evidence(&Recent::new(store, action, mode, None), task_kind)
     }
 
     #[test]
@@ -1725,7 +1735,7 @@ mod tests {
         let mut reversed = run.clone();
         reversed.created_at = now + 10;
         add(&reversed, "broad", "bugfix", no);
-        let recent = Recent::new(&store, Action::Delegate, Mode::Write);
+        let recent = Recent::new(&store, Action::Delegate, Mode::Write, None);
         assert_eq!(
             super::evidence(&recent, None)[&("broad".into(), "model".into(), None)].adopted,
             Share { of: 2, yes: 1 }
