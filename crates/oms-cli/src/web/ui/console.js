@@ -1,15 +1,16 @@
 // The panel beside a conversation: its agents, its project, a terminal there and this computer.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
-import { h, icon, known, some, when } from "./dom.js";
-import { post, refresh, use } from "./api.js";
-import { ask, button } from "./act.js";
+import { h, icon, known, some } from "./dom.js";
+import { post, use } from "./api.js";
+import { button } from "./act.js";
 import { here } from "./computers.js";
 import { command, facts, live, note, part, project as projectOf, runRow, section, to } from "./parts.js";
 import { changes, checkout, goals } from "./project.js";
 import { runView } from "./run.js";
 
 const EVERY = 5000;
-const PROGRAMS = [["shell", "Shell"], ["claude", "Claude"], ["codex", "Codex"], ["agy", "AGY"]];
+const MAX_SHELLS = 12;
+const TERMINAL_NOTE = "Runs with your host shell authority. Do not enter passwords, keys, login codes or callback URLs; use the host or SSH terminal for /login.";
 const visible = () => document.visibilityState === "visible";
 const bytes = new TextEncoder();
 const validFrame = (r) => [r.x, r.y, r.cols, r.rows].every(Number.isSafeInteger) && r.x >= 0 && r.y >= 0 && r.x < r.cols && r.y < r.rows
@@ -19,17 +20,37 @@ const size = (mib) => (typeof mib !== "number" ? "unknown" : mib < 1024 ? `${mib
 const free = (left, all) => `${size(left)} of ${size(all)}`;
 const percent = (n) => (typeof n === "number" ? `${n}%` : "unknown");
 
-const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"], ["resources", "Computer", "machines"]];
-/// Whether the panel stays open from one conversation to the next, in this browser, and where.
-const KEY = "oms-panel";
-let kept = { open: false, tab: "agents" };
-try {
-  const was = JSON.parse(localStorage.getItem(KEY));
-  if (TABS.some(([tab]) => tab === was?.tab)) kept = { open: was.open === true, tab: was.tab };
-} catch { /* not stored */ }
-export function keepPanel(more) {
-  kept = { ...kept, ...more };
-  try { localStorage.setItem(KEY, JSON.stringify(kept)); } catch { /* until the page is closed */ }
+const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"]];
+/// Store only the last 100 project choices, never a pane, run, session or terminal contents.
+const KEY = "oms-panels";
+const MOST = 100;
+let kept = new Map();
+let unsaved = false; // what could not be written is newer than what is stored
+const validId = (id) => typeof id === "string" && id.length > 0 && id.length <= 128;
+function takePanels() {
+  if (unsaved) return;
+  try {
+    const raw = localStorage.getItem(KEY);
+    const was = raw && raw.length <= 100000 ? JSON.parse(raw) : [];
+    if (Array.isArray(was)) kept = new Map(was.slice(-MOST)
+      .filter((e) => Array.isArray(e) && validId(e[0]) && TABS.some(([tab]) => tab === e[2]))
+      .map(([id, open, tab]) => [id, { open: open === true, tab }]));
+  } catch { /* not stored */ }
+}
+takePanels();
+/// Without a project it only writes again what is held, as after a login.
+export function keepPanel(project, panel) {
+  if (panel) {
+    if (!validId(project)) return;
+    takePanels(); // another page of this browser may have written
+    kept.delete(project);
+    kept.set(project, panel);
+    if (kept.size > MOST) kept.delete(kept.keys().next().value);
+  }
+  try {
+    localStorage.setItem(KEY, JSON.stringify([...kept].map(([id, { open, tab }]) => [id, open, tab])));
+    unsaved = false;
+  } catch { unsaved = true; }
 }
 const wide = matchMedia("(min-width: 1001px)");
 
@@ -46,7 +67,8 @@ export class Console {
   constructor(draw) {
     this.draw = draw;
     this.open = false;
-    this.tab = kept.tab;
+    this.tab = "agents";
+    this.chose = false; // opened or closed by the reader while no project was known
     this.run = null; // {id, view}: the run that is read in the panel
     this.epoch = 0; // what was asked before a reset is dropped
     this.timer = 0;
@@ -57,10 +79,10 @@ export class Console {
     this.forget();
   }
 
-  forget() {
+  forget(shells = null) {
     this.epoch++;
     this.pane = null;
-    this.program = null;
+    this.shells = shells;
     this.seq = 0;
     this.unmount();
     this.busy = false;
@@ -70,12 +92,13 @@ export class Console {
   unmount() {
     this.display?.dispose();
     this.display = this.slot = this.size = this.frame = null;
+    this.clip = this.hint = null;
     this.keys = "";
     this.idle = 0;
     clearTimeout(this.timer);
   }
 
-  show(tab) {
+  show(tab, restore = false) {
     if (!this.open) document.addEventListener("visibilitychange", this.heard);
     if (tab !== this.tab) {
       this.unmount();
@@ -85,19 +108,37 @@ export class Console {
     this.tab = tab;
     this.before = null;
     this.look(null);
-    keepPanel({ open: true, tab });
+    this.chose = !this.id;
+    if (!restore) keepPanel(this.id, { open: true, tab });
     this.read();
   }
 
-  /// As it was in the conversation before, where it does not cover this one.
-  resume() {
-    if (kept.open && wide.matches && !this.open) this.show(kept.tab);
+  /// The project of the conversation, which may come late or change. The panel is then as it was left for
+  /// that project, where it does not cover the conversation. True if it was another one.
+  of(project) {
+    if (project === this.id) return false;
+    const chosen = this.chose; // keep an explicit choice made before the project arrived
+    if (!chosen) this.close();
+    this.id = project;
+    this.before = null;
+    this.chose = false;
+    if (chosen) this.read();
+    else {
+      takePanels();
+      const was = kept.get(project);
+      this.tab = was?.tab ?? "agents";
+      if (was?.open && wide.matches) this.show(was.tab, true);
+    }
+    return true;
   }
 
   /// `told` by the reader, or because the conversation is left.
   close(told) {
     if (this.open) document.removeEventListener("visibilitychange", this.heard);
-    if (told) keepPanel({ open: false });
+    if (told) {
+      this.chose = !this.id;
+      keepPanel(this.id, { open: false, tab: this.tab });
+    }
     this.open = this.expanded = false;
     this.run?.view.close();
     this.run = null;
@@ -115,7 +156,7 @@ export class Console {
     if (this.run?.id !== id) {
       this.run?.view.close();
       this.left = this.run?.id;
-      const here = () => { if (this.covers) this.close(true); this.expanded = false; this.draw(); };
+      const here = () => { if (this.covers) this.close(); this.expanded = false; this.draw(); };
       this.run = id ? { id, view: runView(id, tab, this.draw, here) } : null;
     } else this.run?.view.tab(tab);
     clearTimeout(this.timer);
@@ -138,7 +179,7 @@ export class Console {
   get covers() { return this.open && !wide.matches; }
 
   seen() {
-    if (!visible()) { clearTimeout(this.timer); this.keys = ""; }
+    if (!visible()) { clearTimeout(this.timer); this.keys = ""; this.clip = null; }
     else if (this.tab !== "terminal" || !this.error) this.read();
   }
 
@@ -147,7 +188,7 @@ export class Console {
     clearTimeout(this.timer);
     if (!this.open || !visible() || this.flight) return;
     if (this.tab !== "terminal") {
-      if (this.tab === "resources" || this.run) this.timer = setTimeout(() => this.read(), EVERY);
+      if (this.run) this.timer = setTimeout(() => this.read(), EVERY);
     } else if (this.pane && this.allowed && !this.error) {
       this.timer = setTimeout(() => this.read(), this.keys || this.size ? 20 : Math.min(1500, 85 * (1 + this.idle)));
     }
@@ -180,42 +221,72 @@ export class Console {
       if (this.run) panel.scrollTo(0, 0);
       at?.focus({ preventScroll: Boolean(this.run) });
     }
-    if (!this.open || this.tab !== "terminal" || !this.pane || this.slot) return;
+    if (!this.open || this.tab !== "terminal" || !this.allowed || !this.id || this.slot) return;
+    if (!this.pane) {
+      if (!this.shells && !this.busy && !this.error && visible()) this.shell();
+      return;
+    }
+    panel?.querySelector('.shells [aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
     const slot = main.querySelector('[data-slot="pty"]');
     if (!slot) return;
     this.slot = slot;
     import("./terminal.js").then(({ mount }) => {
       if (slot !== this.slot || !slot.isConnected) return;
-      this.display = mount(slot, (data) => this.type(data), (cols, rows) => {
+      this.display = mount(slot, (data, paste) => this.type(data, paste), (cols, rows) => {
         if (this.frame?.cols === cols && this.frame?.rows === rows && !this.flight) { this.size = null; return; }
         this.size = { cols, rows };
         this.schedule();
-      }, (message) => this.warn(message));
+      }, (message) => this.pasteHint(message));
       if (this.frame) this.display.paint(this.frame);
     }).catch(() => { if (slot === this.slot) this.warn("Could not load the terminal. Close and reopen the panel."); });
   }
 
+  pasteHint(message) {
+    this.clip = null;
+    this.hint = message;
+    this.draw();
+  }
+
+  async paste() {
+    if (!this.display || this.clip || this.error || !visible()) return;
+    this.display.focus();
+    const ticket = this.clip = {};
+    let text;
+    try { text = await navigator.clipboard.readText(); } catch { /* native paste still works */ }
+    // Typing, hiding, switching programs or losing access cancels a pending permission prompt.
+    if (ticket !== this.clip) return;
+    this.clip = null;
+    if (!visible() || !this.slot.contains(document.activeElement)) return;
+    if (text === undefined) this.pasteHint("Clipboard unavailable. Use Ctrl+V, ⌘V or your device’s Paste command.");
+    else this.display.paste(text);
+  }
+
   warn(message) {
+    this.clip = this.hint = null;
     this.error = message;
     this.keys = "";
     clearTimeout(this.timer);
     this.draw();
   }
 
-  type(data) {
+  type(data, paste = false) {
     if (!data || !this.pane || this.error || this.busy || !this.allowed || !visible() || this.tab !== "terminal") return;
-    if (data.length > 4096 || data.includes("\0") || bytes.encode(this.keys + data).length > 4096) return this.warn("Input too long or invalid. Unsent keys were discarded.");
+    this.clip = null;
+    if (data.length > 4096 || data.includes("\0") || bytes.encode(this.keys + data).length > 4096) {
+      if (paste) return this.pasteHint("Paste exceeds the 4,096-byte input limit. Nothing pasted.");
+      return this.warn("Input too long or invalid. Unsent keys were discarded.");
+    }
+    if (this.hint) this.pasteHint(null);
     this.keys += data;
     this.idle = 0;
     if (this.keys === data) this.schedule();
+    return true;
   }
 
   read() {
     if (!this.open || this.flight || this.busy || !visible()) return;
     if (this.tab !== "terminal") {
-      if (this.tab === "resources") for (const path of ["/resources", this.limits()]) refresh(path);
-      // The page hears of the output of one thing at a time, and that is the conversation.
-      else if (this.run && live(use(`/runs/${encodeURIComponent(this.run.id)}`).data?.run ?? {})) this.run.view.event("output", { id: this.run.id });
+      if (this.run && live(use(`/runs/${encodeURIComponent(this.run.id)}`).data?.run ?? {})) this.run.view.event("output", { id: this.run.id });
       return this.schedule();
     }
     if (!this.pane || !this.allowed) return;
@@ -233,7 +304,7 @@ export class Console {
     const writing = value.action !== "view";
     const retry = this.error;
     return this.request(() => this.say(value), (reply) => {
-      if (!validFrame(reply) || reply.program !== this.program) return this.warn("Invalid terminal frame.");
+      if (!validFrame(reply) || reply.program !== "shell") return this.warn("Invalid terminal frame.");
       if (!retry && reply.seq !== seq + Number(writing)) return this.warn("The terminal changed elsewhere. Check it before typing.");
       this.seq = reply.seq;
       if (this.tab !== "terminal" || !visible()) return;
@@ -242,9 +313,12 @@ export class Console {
       this.idle = changed || writing ? 0 : Math.min(17, this.idle + 1);
       if (retry) { this.error = null; this.draw(); this.display?.focus(); }
     }, (e) => {
-      if (e.status === 403 || e.status === 404) {
+      if (e.status === 404) {
+        this.forget(); // Refresh the live shell list, never replace an exited process automatically.
+        this.draw();
+      } else if (e.status === 403) {
         this.forget();
-        this.warn(e.status === 403 ? "Terminal access is no longer available." : "The terminal ended. Choose a program to start another.");
+        this.warn("Terminal access is no longer available.");
       }
       else this.warn(`${e.message}. ${writing ? "Input may or may not have reached the terminal. " : ""}Check the screen before continuing.`);
     });
@@ -252,44 +326,44 @@ export class Console {
 
   async say(value) {
     const reply = await post(`/projects/${encodeURIComponent(this.id)}/terminal`, value, { "X-OMS-Act": "1" });
-    if (!reply || reply.result !== "ok" || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
-        || (value.pane && value.pane !== reply.pane) || (value.program && value.program !== reply.program)) throw new Error("the answer of the server cannot be read");
+    if (value.action === "shells") {
+      const rows = reply?.shells;
+      if (reply?.result !== "ok" || !Array.isArray(rows) || rows.length > MAX_SHELLS || !rows.every((r, i) =>
+        Number.isInteger(r?.slot) && r.slot > (rows[i - 1]?.slot ?? 0) && r.slot <= MAX_SHELLS && /^[a-f0-9]{32}$/.test(r.pane))) throw new Error("Invalid shell list");
+      return rows;
+    }
+    if (!reply || reply.result !== "ok" || reply.program !== "shell" || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
+        || (value.pane && value.pane !== reply.pane)) throw new Error("the answer of the server cannot be read");
     return reply;
   }
 
-  start(program, name) {
-    const epoch = this.epoch;
-    ask(`Open ${name} in a terminal?`, [
-      h("p", null, "This page then acts with the shell authority of your user on the computer that runs OMS: what you send there runs."),
-      h("p", null, "Do not enter passwords, keys, login codes, callback URLs or other sensitive input. Use Pi’s own host or SSH terminal for /login."),
-    ], "Open terminal", () => {
-      if (epoch === this.epoch) this.launch(program);
-    });
-  }
-
-  async launch(program) {
-    if (this.busy || !this.allowed || !this.open || !this.id || this.tab !== "terminal") return;
-    this.forget();
+  /// No slot: list only. A tab selects a specific live pane, never a replacement in its slot.
+  async shell(slot, pane) {
+    if (this.busy || !this.allowed || !this.open || !this.id || this.tab !== "terminal" || !visible()) return;
+    if (pane && pane === this.pane && !this.error) return this.display?.focus();
+    this.forget(this.shells);
     const epoch = this.epoch;
     this.busy = true;
-    this.draw(true);
-    await this.request(() => this.say({ action: "open", program }), (reply) => {
+    this.draw();
+    const value = !slot ? { action: "shells" } : pane ? { action: "view", pane } : { action: "open", program: "shell", slot };
+    await this.request(() => this.say(value), (reply) => {
+      if (!slot) { this.shells = reply; return; }
+      if (pane && !validFrame(reply)) return this.warn("Invalid terminal frame.");
+      if (!pane) this.shells = [...(this.shells ?? []), { slot, pane: reply.pane }].sort((a, b) => a.slot - b.slot);
       this.pane = reply.pane;
       this.seq = reply.seq;
-      this.program = program;
-    }, (e) => this.warn(`The terminal may not have opened: ${e.message}.`));
-    if (epoch === this.epoch) { this.busy = false; this.draw(); }
+      if (pane) this.frame = reply;
+    }, (e) => {
+      if (e.status === 404 && pane) this.forget();
+      else { this.shells = null; this.warn(`Could not access shells: ${e.message}.`); }
+    });
+    if (epoch === this.epoch) this.busy = false;
+    this.draw();
   }
 
-  /// `project` is that of the conversation, or null; `allowed` whether this login may use a terminal.
-  render(project, allowed, session, active) {
-    if (project !== this.id) {
-      this.before = null;
-      this.run?.view.close();
-      this.run = null;
-    }
-    if (project !== this.id || Boolean(allowed) !== this.allowed) {
-      this.id = project;
+  /// `allowed` is whether this login may use a terminal.
+  render(allowed, session, active) {
+    if (Boolean(allowed) !== this.allowed) {
       this.allowed = Boolean(allowed);
       this.forget();
     }
@@ -336,24 +410,33 @@ export class Console {
   terminal() {
     if (!this.id) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
     if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.");
+    const shells = this.shells ?? [];
+    const free = shells.findIndex((row, i) => row.slot !== i + 1);
+    const next = (free < 0 ? shells.length : free) + 1;
     return [
-      h("div.programs", { role: "group", "aria-label": "Programs", "data-key": "open" }, PROGRAMS.map(([program, name]) =>
-        h("button", { type: "button", disabled: this.busy, "aria-pressed": String(this.program === program), onclick: () => {
-          if (this.program === program && !this.error) this.display?.focus();
-          else this.start(program, name);
-        } }, name)),
+      h("div.programs", { role: "group", "aria-label": "Shells", "data-key": "open" },
+        h("div.shells", null, (shells.length ? shells : [{ slot: 1 }]).map(({ slot, pane }) =>
+          h("button", { type: "button", "data-key": `shell-${slot}`, disabled: this.busy || !this.shells,
+            "aria-pressed": String(Boolean(pane && this.pane === pane)), onclick: () => this.shell(slot, pane) },
+            slot === 1 && shells.length < 2 ? "Shell" : `Shell ${slot}`))),
+        shells.length > 0 && h("button.new-shell", { type: "button", title: "New shell", "aria-label": "New shell",
+          disabled: this.busy || next > MAX_SHELLS, onclick: () => this.shell(next) }, "+"),
+        this.pane && h("button.paste", { type: "button", title: "Paste text", "aria-label": "Paste text", disabled: Boolean(this.error), onclick: () => this.paste() }, icon("paste")),
         this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": "About this terminal" }, icon("more")),
-          h("div", null, h("p", null, "Full host access. Closing leaves the program running. Exit before logout or attach on the host:"),
+          h("div", null, h("p", null, TERMINAL_NOTE),
+            h("p", null, "Closing leaves the program running. Exit before logout or attach on the host:"),
             h("code", null, `tmux -L oms-web-${this.pane} attach`)))),
+      this.hint && h("div.tty-error", { role: "status", "data-key": "hint" }, this.hint),
       this.error && h("div.tty-error", { role: "alert", "data-key": "told" }, this.error,
-        this.pane && button("Read the screen again", () => this.read())),
+        this.pane ? button("Read the screen again", () => this.read()) : button("Refresh shells", () => this.shell())),
       this.pane ? h("div.term-view", { "data-key": this.pane, "data-slot": "pty", role: "region", "aria-label": "Terminal screen",
         onkeydown: (event) => event.stopPropagation() })
-        : h("div.term-welcome", { "data-key": "none" }, icon("terminal"), this.busy ? "Opening…" : "Choose a program above"),
+        : h("div.term-welcome", { "data-key": "none" }, icon("terminal"),
+            this.busy ? "Connecting…" : shells.length ? "Choose a shell above" : "Click Shell to start",
+            h("p.quiet", null, "Full access as your user on this computer."),
+            h("details", null, h("summary", null, "Shell access and sign-in"), h("p", null, TERMINAL_NOTE))),
     ];
   }
-
-  limits() { return this.id ? `/resources?project=${encodeURIComponent(this.id)}` : "/resources"; }
 
   /// Its files in Git, its goals and what was changed: the same as on its page.
   project() {
@@ -362,22 +445,25 @@ export class Console {
     const files = checkout(p);
     return [files && facts([["Files", files]], "wide"), goals(p.id, p.root), changes(p.id, p.root), h("p", null, h("a", { href: to.project(p.id) }, "Open the project"))];
   }
+}
 
-  resources() {
-    const { data: r, error } = use(this.limits());
-    const list = (all) => (Array.isArray(all) ? all.map(known).join(", ") : "unknown");
-    return [
-      h("div.rows", null, here()),
-      error && note("warn", `Could not read the resources: ${error.message}.${r ? " These numbers are from before." : ""}`),
-      r && facts([["Load (1, 5, 15 min)", list(r.load)], ["Swap free", free(r.swap_free_mib, r.swap_mib)],
-        ["Pressure", `CPU ${percent(r.cpu_pressure)}, I/O ${percent(r.io_pressure)}`]], "wide"),
-      r?.project && section("Limits of the project", null, facts([
-        ["Pool CPUs", known(r.project.pool_cpus)], ["Project CPUs", known(r.project.project_cpus)],
-        ["CPU pressure", percent(r.project.cpu_pressure)],
-        ["Memory / cap", free(r.project.memory_current_mib, r.project.memory_max_mib)],
-        ["Swap / cap", free(r.project.swap_current_mib, r.project.swap_max_mib)],
-        ["Tasks / cap", `${known(r.project.tasks_current)} of ${known(r.project.tasks_max)}`],
-      ], "wide")),
-    ];
-  }
+/// The sidebar popover uses a single host reading, including project limits when available.
+export function resources(project) {
+  const reading = use(project ? `/resources?project=${encodeURIComponent(project)}` : "/resources");
+  const { data: r, error } = reading;
+  const list = (all) => (Array.isArray(all) ? all.map(known).join(", ") : "unknown");
+  return [
+    here(reading),
+    error && note("warn", `Could not read the resources: ${error.message}.${r ? " These numbers are from before." : ""}`),
+    r && facts([["Load (1, 5, 15 min)", list(r.load)], ["Swap free", free(r.swap_free_mib, r.swap_mib)],
+      ["Pressure", `CPU ${percent(r.cpu_pressure)}, I/O ${percent(r.io_pressure)}`]]),
+    r?.project && section("Project limits", null, facts([
+      ["Pool CPUs", known(r.project.pool_cpus)], ["Project CPUs", known(r.project.project_cpus)],
+      ["CPU pressure", percent(r.project.cpu_pressure)],
+      ["Memory / cap", free(r.project.memory_current_mib, r.project.memory_max_mib)],
+      ["Swap / cap", free(r.project.swap_current_mib, r.project.swap_max_mib)],
+      ["Tasks / cap", `${known(r.project.tasks_current)} of ${known(r.project.tasks_max)}`],
+    ])),
+    project && r && !r.project && h("p.quiet", null, "No project limits reported."),
+  ];
 }

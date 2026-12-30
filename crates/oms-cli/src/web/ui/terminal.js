@@ -1,5 +1,5 @@
 // The tmux PTY owns the screen. xterm supplies the keyboard, IME, selection and cell layout.
-// Load it only for an authorised, open pane. No clipboard, link or title integration.
+// Load it only for an authorised, open pane. No clipboard, link or title control from the PTY.
 import { Terminal } from "./xterm/xterm.mjs";
 
 const styles = new Promise((resolve, reject) => {
@@ -30,19 +30,36 @@ export function mount(host, send, resize, warn) {
   };
   const observer = new ResizeObserver(fit);
   observer.observe(host);
-  // Never run pasted lines as separate commands. Enter is a separate, deliberate key.
-  const paste = (e) => {
+  let last, disposed = false;
+  // One guard for native paste and the caller's Paste button. Refused text is never cut or partly sent.
+  // Trailing line breaks are dropped: Enter is a separate, deliberate key.
+  const paste = (value) => {
+    if (disposed) return;
+    if (!value) return warn("No plain text to paste.");
+    if (value.length > 8192) return warn("Paste up to 4,096 bytes. Nothing pasted.");
+    const text = value.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
+    if (!text || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(text)) return warn("Empty text or control characters. Nothing pasted.");
+    // Use the latest frame, not xterm's asynchronously painted mode. tmux checks again at delivery.
+    if (last?.bracketed === true) send(`\x1b[200~${text}\x1b[201~`, true);
+    else if (/[\t\n]/.test(text)) {
+      // Older tmux cannot report paste mode. Never send Enter or request tab completion.
+      if (send(text.replace(/[\t\n]/g, " "), true)) warn("Line breaks and tabs became spaces. Review before pressing Enter.");
+    } else send(text, true);
+  };
+  const pasted = (e) => {
     e.preventDefault();
     e.stopImmediatePropagation();
-    const text = e.clipboardData?.getData("text/plain") ?? "";
-    if (/[\x00-\x1f\x7f-\x9f]/.test(text)) warn("Paste a single line without control characters. Nothing pasted.");
-    else if (text) term.paste(text);
+    paste(e.clipboardData?.getData("text/plain"));
   };
-  host.addEventListener("paste", paste, true);
+  host.addEventListener("paste", pasted, true);
+  // Leave paste shortcuts to the browser: xterm would send Ctrl+V and cancel the paste event.
+  term.attachCustomKeyEventHandler((e) => e.altKey || !(
+    ((e.code === "KeyV" || e.key === "v" || e.key === "V") && (e.ctrlKey || e.metaKey))
+    || (e.key === "Insert" && e.shiftKey && !e.ctrlKey && !e.metaKey)));
   term.onData(send);
   term.focus();
-  let last;
   return {
+    paste,
     paint(frame) {
       const { cols, rows, screen, x, y, cursor, application, bracketed } = frame;
       if (last && last.screen === screen && last.cols === cols && last.rows === rows && last.x === x && last.y === y
@@ -57,8 +74,9 @@ export function mount(host, send, resize, warn) {
     },
     focus: () => term.focus(),
     dispose() {
+      disposed = true;
       observer.disconnect();
-      host.removeEventListener("paste", paste, true);
+      host.removeEventListener("paste", pasted, true);
       term.dispose();
       host.replaceChildren();
     },

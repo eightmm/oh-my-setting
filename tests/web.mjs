@@ -96,7 +96,7 @@ const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
 const { diff } = await import(new URL("diff.js", ui));
 const { talk } = await import(new URL("talk.js", ui));
-const { Console } = await import(new URL("console.js", ui));
+const { Console, resources } = await import(new URL("console.js", ui));
 const boxes = await import(new URL("box.js", ui));
 const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refresh, refreshShown, settle } = await import(new URL("api.js", ui));
@@ -2570,31 +2570,107 @@ function panel(t, project = "p1", allowed = true) {
     if (path === "/gpu") return { state: "none", cards: [] };
     if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
     if (["type", "resize"].includes(sent.at(-1)?.action)) state.seq++;
-    return { result: "ok", pane: "%1", seq: state.seq, screen: state.screen, program: "shell", cols: 80, rows: 24, x: 1, y: 1 };
+    const req = sent.at(-1);
+    if (req?.action === "shells") return { result: "ok", shells: state.shells ?? [] };
+    return { result: "ok", pane: req?.pane ?? `%${req?.slot}`, seq: state.seq, screen: state.screen, program: "shell", cols: 80, rows: 24, x: 1, y: 1 };
   };
   sent = [];
   asked = [];
+  dialog.replaceChildren();
+  dialog.open = false;
   const view = new Console(() => {});
   t.after(() => { view.close(); delete document.addEventListener; delete document.removeEventListener; delete document.querySelector; document.visibilityState = "visible"; });
-  const page = () => view.render(project, allowed);
+  view.of(project);
+  const page = () => view.render(allowed);
   const all = (node, name) => [...(node.nodeName === name ? [node] : []), ...node.childNodes.flatMap((n) => all(n, name))];
   const press = (text) => all(page(), "button").find((b) => b.textContent === text).onclick?.(); // one that is off has none
   const open = async () => {
     page();
     view.show("terminal");
+    view.shells = []; // list already received
+    assert.deepEqual(sent, [], "opening the tab never auto-launches");
+    assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs.*host or SSH terminal for \/login/);
     press("Shell");
-    assert.match(dialog.textContent, /shell authority.*login codes.*callback URLs.*sensitive.*host or SSH terminal for \/login/);
-    assert.deepEqual(sent, []);
-    dialog.find("main")[0].onclick();
-    await until("it is open", () => view.pane && !view.flight);
+    assert.equal(dialog.open, false);
+    assert.equal(dialog.textContent, "");
+    await until("it is open", () => view.pane && !view.busy);
   };
   return { view, state, page, all, press, open, type: (data) => view.type(data), hide: () => { document.visibilityState = "hidden"; listener(); } };
 }
 
-test("a terminal is opened only after a question; resize and key batches have distinct sequences", async (t) => {
-  const { view, state, page, open, type, all } = panel(t);
+test("desktop panel choices belong to a project, not a login, session or a terminal process", async (t) => {
+  const old = globalThis.matchMedia;
+  const storage = globalThis.localStorage;
+  const wide = { matches: true };
+  t.after(() => { globalThis.matchMedia = old; globalThis.localStorage = storage; stored.delete("oms-panels"); stored.delete("oms-panel"); });
+  globalThis.matchMedia = () => wide;
+  stored.set("oms-panel", JSON.stringify({ open: true, tab: "terminal" }));
+  stored.set("oms-panels", JSON.stringify([["a", true, "unknown"], ["b", "true", "project"], null]));
+  const { Console: Desktop } = await import(new URL("console.js?desktop", ui));
+  panel(t, null);
+  const view = new Desktop(() => {});
+  view.of("a");
+  assert.equal(view.open, false, "neither the old global choice nor malformed storage is restored");
+  view.show("terminal");
+  view.pane = "private-pane";
+  view.keys = "private-input";
+  view.of("b");
+  assert.deepEqual([view.open, view.pane, view.keys], [false, null, ""]);
+  view.show("project");
+  view.close(true);
+  view.of("a");
+  assert.deepEqual([view.open, view.tab, view.pane], [true, "terminal", null]);
+  assert.doesNotMatch(stored.get("oms-panels"), /private/);
+  view.close();
+  const next = new Desktop(() => {});
+  next.of("a");
+  assert.deepEqual([next.open, next.tab], [true, "terminal"], "navigation did not save a dismissal");
+  next.of("b");
+  assert.deepEqual([next.open, next.tab], [false, "project"]);
+  wide.matches = false;
+  next.of("a");
+  assert.equal(next.open, false, "a restored panel never covers the conversation on a phone");
+  next.of(null);
+  next.show("agents");
+  wide.matches = true;
+  next.of("a");
+  assert.deepEqual([next.open, next.tab], [true, "agents"], "explicit choice before a late project wins");
+  assert.deepEqual(sent, [], "restoring a terminal never launches a program");
+  globalThis.localStorage = { getItem() { throw Error(); }, setItem() { throw Error(); } };
+  next.show("project");
+  next.of("b");
+  next.of("a");
+  assert.deepEqual([next.open, next.tab], [true, "project"]);
+  next.close();
+});
+
+test("a terminal opens on one click without a modal, avoids duplicate launch, and keeps distinct sequences", async (t) => {
+  const { view, state, page, press, type, all } = panel(t);
   assert.equal(page(), null);
-  await open();
+  page();
+  view.show("terminal");
+  assert.deepEqual(sent, [], "showing the panel never auto-launches");
+  view.shells = [];
+  assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs.*host or SSH terminal for \/login/);
+  state.slow = Promise.withResolvers();
+  press("Shell");
+  assert.equal(dialog.open, false);
+  assert.equal(dialog.textContent, "");
+  assert.equal(view.busy, true);
+  const programs = all(page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent));
+  assert.deepEqual(programs.map((b) => b.textContent), ["Shell"]);
+  assert.ok(programs[0].hasAttribute("disabled"));
+  press("Shell");
+  await view.shell(2);
+  state.slow.resolve();
+  state.slow = null;
+  await until("it is open", () => view.pane && !view.flight && !view.busy);
+  let focused = 0;
+  view.display = { focus: () => { focused++; }, paint: () => false, dispose: () => {} };
+  press("Shell");
+  assert.equal(focused, 1);
+  assert.equal(sent.length, 1);
+  assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs/);
   assert.equal(all(page(), "input").length, 0);
   view.size = { cols: 110, rows: 30 };
   state.slow = Promise.withResolvers();
@@ -2606,7 +2682,7 @@ test("a terminal is opened only after a question; resize and key batches have di
   type("\x1b[A"); type("\r");
   await view.read();
   assert.deepEqual(sent.map(({ path, headers, ...body }) => body), [
-    { action: "open", program: "shell" },
+    { action: "open", program: "shell", slot: 1 },
     { action: "resize", cols: 110, rows: 30, pane: "%1", seq: 0 },
     { action: "type", data: "ls한", pane: "%1", seq: 1 },
     { action: "type", data: "\x1b[A\r", pane: "%1", seq: 2 },
@@ -2619,6 +2695,69 @@ test("a terminal is opened only after a question; resize and key batches have di
   state.screen = "\x1b[6n";
   await view.read();
   assert.match(view.error, /Invalid terminal frame/);
+});
+
+test("shell tabs list only, switch by pane id and drop unflushed input before opening another", async (t) => {
+  const { view, state, page, press } = panel(t);
+  const pane = "a".repeat(32);
+  state.shells = [{ slot: 1, pane }, { slot: 3, pane: "b".repeat(32) }];
+  page();
+  view.show("terminal");
+  await view.shell();
+  assert.deepEqual(sent.map((s) => s.action), ["shells"]);
+  assert.equal(view.pane, null);
+  press("Shell 1");
+  await until("shell one", () => view.pane === pane && !view.busy);
+  view.type("discard");
+  press("+");
+  await until("new shell", () => view.pane === "%2" && !view.busy);
+  assert.equal(view.keys, "");
+  assert.deepEqual(view.shells.map((s) => s.slot), [1, 2, 3]);
+  press("Shell 1");
+  await until("first shell again", () => view.pane === pane && !view.busy);
+  assert.deepEqual(sent.slice(1).map(({ path, headers, ...body }) => body), [
+    { action: "view", pane }, { action: "open", program: "shell", slot: 2 }, { action: "view", pane },
+  ]);
+  view.of("other");
+  assert.deepEqual([view.pane, view.shells, view.keys], [null, null, ""]);
+});
+
+test("clipboard reads require a click and cannot arrive after typing, hiding or switching panels", async (t) => {
+  const { view, page, all, open, hide } = panel(t);
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else delete globalThis.navigator;
+  });
+  let reads = 0;
+  const pending = Promise.withResolvers();
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: {
+    readText: () => { reads++; return pending.promise; },
+  } } });
+  await open();
+  const received = [];
+  view.display = { focus() {}, paste: (value) => received.push(value), dispose() {} };
+  view.slot = { contains: () => true };
+  const paste = () => all(page(), "button").find((b) => b["aria-label"] === "Paste text").onclick();
+  assert.equal(reads, 0);
+  const first = paste();
+  await paste();
+  assert.equal(reads, 1, "a pending read is not repeated");
+  view.type("ok");
+  view.type("한".repeat(1400), true);
+  assert.equal(view.keys, "ok");
+  assert.match(view.hint, /Nothing pasted/);
+  assert.equal(view.error, null);
+  const second = paste();
+  hide();
+  document.visibilityState = "visible";
+  const third = paste();
+  view.show("agents");
+  pending.resolve("late text");
+  await Promise.all([first, second, third]);
+  assert.deepEqual(received, []);
+  assert.equal(reads, 3);
+  assert.equal(sent.length, 1);
 });
 
 test("an input without an answer is discarded and is not sent again", async (t) => {
@@ -2647,7 +2786,7 @@ test("changing panels drops unsent keys and stale views cannot revive a revoked 
   state.slow = Promise.withResolvers();
   view.show("terminal");
   const reading = view.flight;
-  view.render("p1", false);
+  view.render(false);
   state.slow.resolve();
   await reading;
   assert.deepEqual([view.pane, view.frame, view.keys], [null, null, ""]);
@@ -2674,7 +2813,7 @@ test("Agents uses just the visible session page, including on a read-only login"
     { ...run, id: "r1" }, { ...run, id: "r2", status: "succeeded", verified: { passed: false } },
     { ...run, id: "r3", session: "s-10", task: "Another session" }, { ...run, id: "r4", action: "remote", task: "A command" },
   ], next: "1.r2" } : { runs: [{ ...run, id: "r5", status: "cancelled" }], next: null };
-  const draw = () => { begin(); const node = view.render("p1", false, "s-1"); settle(); return node; };
+  const draw = () => { begin(); const node = view.render(false, "s-1"); settle(); return node; };
   assert.equal(draw(), null);
   assert.deepEqual(asked, []);
   view.show("agents");
@@ -2697,7 +2836,7 @@ test("a run is read in the panel, beside the conversation, and one step back lea
   const { view } = panel(t);
   const run = made(1, { id: "r1", session: "s-1", status: "succeeded", provider: "sample", task: "Review" });
   answer = (path) => (path.startsWith("/projects/p1/runs") ? { runs: [run], next: null } : path === "/runs/r1" ? { run, seq: 1 } : {});
-  const draw = () => { begin(); const node = view.render("p1", false, "s-1"); settle(); return node; };
+  const draw = () => { begin(); const node = view.render(false, "s-1"); settle(); return node; };
   view.show("agents");
   const press = (href, more = {}) => {
     let kept = true;
@@ -2724,10 +2863,17 @@ test("without permission or a project no terminal is offered, and unknown resour
   denied.page();
   denied.view.show("terminal");
   assert.match(denied.page().textContent, /no permission/);
-  denied.view.render(null, true);
-  assert.match(denied.view.render(null, true).textContent, /no project/);
-  denied.view.show("resources");
-  const shown = () => { begin(); const { textContent } = denied.view.render(null, true); settle(); return textContent; };
+  assert.deepEqual(denied.all(denied.page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent)), []);
+  await denied.view.shell(1);
+  await denied.view.shell();
+  assert.equal(dialog.open, false);
+  denied.view.of(null);
+  denied.view.show("terminal");
+  assert.match(denied.view.render(true).textContent, /no project/);
+  await denied.view.shell(1);
+  denied.view.show("agents");
+  await denied.view.shell(1);
+  const shown = () => { begin(); const textContent = resources(null).filter(Boolean).map((n) => n.textContent).join(" "); settle(); return textContent; };
   await until("read", () => /1, unknown, 3/.test(shown()));
   assert.match(shown(), /This computer.*Memory.*unknown.*Swap free.*unknown of unknown.*CPU unknown, I\/O unknown/);
   assert.deepEqual(sent, []);

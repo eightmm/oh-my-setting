@@ -348,7 +348,7 @@ export function talk(id, draw) {
   const openSignIn = () => { help = false; box.closeVoice(); signIn = { id: "" }; draw(); };
   const panel = (tab) => { help = false; closeSignIn(); side.show(tab); };
   const commands = new Map([
-    ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => panel("resources")],
+    ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => { help = false; closeSignIn(); document.getElementById("computer")?.showPopover(); }],
     ["/login", openSignIn],
     ["/status", () => { location.hash = "#/"; }],
     ...["usage", "jobs", "machines", "projects"].map((name) => [`/${name}`, () => { location.hash = `#/${name}`; }]),
@@ -385,7 +385,7 @@ export function talk(id, draw) {
         last = got;
         if (box.boot !== row.boot || row.twice) box.closeVoice();
         box.boot = row.boot;
-        if (!before) { side.resume(); inPanel = side.open; }
+        if (side.of(row.project_id ?? null)) inPanel = side.open;
         box.of(row.project_id);
         coming.push({ got, from, newest });
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
@@ -594,7 +594,7 @@ export function talk(id, draw) {
       // The parts below stay the same ones whatever comes and goes, or the box would lose the focus.
       const allowed = reads() === false && use("/overview").data?.terminal === true && !gone() && !row?.twice;
       if (side.covers) box.closeVoice();
-      const aside = side.render(row?.project_id ?? null, allowed, id, active());
+      const aside = side.render(allowed, id, active());
       return h("div", { class: side.open ? "with-console" : null, "data-key": `desk ${id}` },
         h("div.talk", { "data-key": `talk ${id}` },
         head(),

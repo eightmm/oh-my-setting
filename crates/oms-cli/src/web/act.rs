@@ -331,8 +331,8 @@ pub async fn act(
             Some("run")
         }
     };
-    use console::Action::{Resize, Screen, Type, View};
-    let screen = matches!(act, Act::Terminal(Screen { .. } | View { .. }));
+    use console::Action::{Resize, Screen, Shells, Type, View};
+    let screen = matches!(act, Act::Terminal(Shells {} | Screen { .. } | View { .. }));
     let place = if screen {
         server
             .reads

@@ -292,10 +292,11 @@ and links to pi-mobile for plain choices, yes or no, or a line of text. The pane
 
 ## Commands and the side panel
 
-The head of a conversation has the ways into the panel beside it: **Agents**, **Project**,
-**Terminal** and **Computer** (on a phone one sign, and the others in the panel, which is over
-the conversation there). Where it stands beside the conversation it stays open from one to the next in this browser, and
-Escape goes one step back. **/help** lists the same as words, `/agents`, `/project`, `/terminal`
+The conversation header opens **Agents**, **Project** or **Terminal**. On a phone, tap
+Agents to see all the tabs. On desktop, this browser remembers whether the panel is open and
+which tab you chose **for each project**. Sessions in one project share that choice. Closing
+it in another project leaves the first one alone. Restoring the Terminal tab does not launch
+a program. On a phone, open the panel when you need it. Escape goes one step back. **/help** lists the same as words, `/agents`, `/project`, `/terminal`
 and `/resources`, and `/status`, `/projects`, `/usage`, `/machines` and `/jobs` for the other
 pages. Use Send or Ctrl+Enter. These exact commands stay in the browser. Other `/` and `!` lines are
 not sent to Pi or a shell. The chat draft and the terminal input are separate.
@@ -333,7 +334,9 @@ and `/login` there instead. Pi stores and refreshes its own credentials.
 **Project** shows the branch and changes in Git, the goals and what was changed, as the page of
 the project does.
 
-**Computer** shows this computer as the overview does, and its load, free swap and pressure. On Linux with an
+Click **Computer** at the top of the left sidebar or use `/resources` to see a small popover
+without switching tabs. Press Escape or click outside to close it. It shows the computer as
+the overview does, and its load, free swap and pressure. On Linux with an
 existing [project scope](usage.md#limit-compute-use) it also shows kernel counters and
 limits. No reading means unknown, not zero. No other machine is contacted.
 
@@ -366,14 +369,20 @@ cookie. Do not put another proxy in front of this mode. Never share the login: *
 compromised device signed into both accounts can run commands as you**. To turn this off,
 restart without `--owner-terminal`.
 
-Choose Shell, Claude, Codex or AGY and confirm. The CLI shortcuts require a subscription
-reading from `oms status` within five minutes, project permission and overage off. The check
-is at launch, not continuous billing supervision. CLI settings can change during a session.
-A shell can itself start other programs. Never enter passwords, keys or login codes here.
+Click **Shell** to start, then **+** for another independent shell in this project. Switch
+with the numbered tabs. Opening the panel alone only lists your existing shells; it does not
+start a program or read a screen. Type the name of a CLI in the shell to run it yourself.
+A program started this way uses its own permissions, account and billing settings, **not**
+OMS worker checks. Never enter passwords, keys or login codes here.
 Redaction cannot recognize every secret or recover what is off screen.
 
 Type directly in the terminal. Enter, arrows, Tab, Escape and Ctrl+C go to the program, not
-Pi. Paste one line at a time without control characters (4,096 bytes per batch). **Expand**
+Pi. Use your browser’s Paste shortcut (Ctrl+V or ⌘V) or the clipboard button. Only the
+button requests clipboard read access; the browser may ask for permission. Paste drops
+trailing line breaks and never adds Enter. If tmux cannot confirm bracketed paste mode
+(including tmux 3.4), line breaks and tabs become spaces and a notice appears. Check the
+line before pressing Enter. Other control characters and oversized pastes are refused, not
+truncated (4,096 UTF-8 bytes per batch including any paste delimiters). **Expand**
 fills the window; **Restore** returns to the side. On phones it fills the screen from the start.
 Resizing also resizes the host PTY (20–300 columns, 4–100 rows). Bash starts without user
 startup files. The screen is a refreshed tmux viewport, not a byte stream: there is no host
@@ -385,8 +394,9 @@ IME and rendering, loaded only once a terminal opens. `python3 scripts/vendor-xt
 reproduces it from the pinned npm archive, using CSSOM instead of inline styles for the strict
 content security policy. The browser does not fetch scripts or fonts from a CDN.
 
-Closing the panel leaves the work running. Reopen the same program in
-the same project and login to resume it. Each uses a separate tmux server, never one of your
+Closing the panel leaves the work running. Select the same shell in the same project and
+login to resume it. Type `exit` at the shell prompt to remove its tab. Each shell uses a
+separate tmux server, never one of your
 existing sessions. Use `exit` or the CLI's quit command **before logging out**. The host can
 still attach with the command shown in the panel; later logins cannot reclaim it from the web.
 Up to 12 live terminals per web server. Shell history is not written to disk by default; the

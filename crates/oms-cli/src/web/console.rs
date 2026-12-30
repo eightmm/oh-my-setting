@@ -1,4 +1,4 @@
-//! Only new, single-pane terminals. No browser-supplied paths, tmux addresses,
+//! Only new terminals, each a single pane. No browser-supplied paths, tmux addresses,
 //! command names or arguments. A line is stdin, never an argument or a format.
 mod frame;
 
@@ -17,7 +17,7 @@ use oms_core::{
     resources, scrub,
     types::ProcessId,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use std::{ffi::OsString, os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
@@ -27,7 +27,12 @@ use tokio::sync::{Mutex, watch};
 pub enum Action {
     Open {
         program: String,
+        /// Which of the shells, 1 to 12; none is the first. A `null` is not none.
+        #[serde(default, deserialize_with = "given")]
+        slot: Option<u8>,
     },
+    /// The shells that this login has open in the project.
+    Shells {},
     Screen {
         pane: String,
     },
@@ -54,15 +59,23 @@ pub enum Action {
     },
 }
 
+fn given<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u8>, D::Error> {
+    u8::deserialize(from).map(Some)
+}
+
 impl Action {
     pub fn check(&self) -> Result<(), Refusal> {
         match self {
-            Self::Open { program }
-                if matches!(program.as_str(), "shell" | "claude" | "codex" | "agy") =>
+            Self::Open { program, slot }
+                if match program.as_str() {
+                    "shell" => slot.is_none_or(|n| (1..=12).contains(&n)),
+                    "claude" | "codex" | "agy" => slot.is_none(),
+                    _ => false,
+                } =>
             {
                 Ok(())
             }
-            Self::Screen { .. } | Self::View { .. } => Ok(()),
+            Self::Shells {} | Self::Screen { .. } | Self::View { .. } => Ok(()),
             Self::Type { data, .. } if (1..=4096).contains(&data.len()) && !data.contains('\0') => {
                 Ok(())
             }
@@ -92,7 +105,8 @@ impl Action {
                 Ok(())
             }
             _ => Err(Refusal::bad(
-                "choose a program, one visible line up to 4000 bytes, or one terminal key",
+                "choose a program (only a shell has a slot, 1 to 12), one visible line up to \
+                 4000 bytes, or one terminal key",
             )),
         }
     }
@@ -106,6 +120,7 @@ struct Pane {
     login: Arc<()>,
     project: String,
     program: String,
+    slot: u8,
     server: ProcessId,
     directory: (u64, u64),
     limits: Option<String>,
@@ -160,11 +175,26 @@ impl Panes {
             .map_err(|_| Refusal::busy("another terminal request is under way"))?;
         authorised(server, login)?;
         panes.retain(|p| process::is_alive(&p.server));
+        let mine = |p: &Pane| Arc::ptr_eq(&p.login, &login.id) && p.project == project;
+        if matches!(action, Action::Shells {}) {
+            let mut shells: Vec<&Pane> = panes
+                .iter()
+                .filter(|p| mine(p) && p.program == "shell")
+                .collect();
+            shells.sort_by_key(|p| p.slot);
+            let shells: Vec<_> = shells
+                .iter()
+                .map(|p| json!({"pane": p.id, "slot": p.slot}))
+                .collect();
+            return Ok((StatusCode::OK, json!({"result": "ok", "shells": shells})));
+        }
         let ours = |p: &&mut Pane| {
-            Arc::ptr_eq(&p.login, &login.id)
-                && p.project == project
+            mine(p)
                 && match action {
-                    Action::Open { program } => p.program == *program,
+                    Action::Open { program, slot } => {
+                        p.program == *program && p.slot == slot.unwrap_or(1)
+                    }
+                    Action::Shells {} => false,
                     Action::Screen { pane }
                     | Action::Input { pane, .. }
                     | Action::View { pane }
@@ -194,7 +224,7 @@ impl Panes {
             }
             pane
         } else {
-            let Action::Open { program } = action else {
+            let Action::Open { program, slot } = action else {
                 return Err(Refusal::missing("terminal not open here"));
             };
             if panes.len() >= 12 {
@@ -202,7 +232,8 @@ impl Panes {
                     "12 terminals are open; exit one of them first",
                 ));
             }
-            let pane = Pane::open(server, login, project, program).await?;
+            let slot = slot.unwrap_or(1);
+            let pane = Pane::open(server, login, project, program, slot).await?;
             panes.push(pane);
             panes.last_mut().unwrap()
         };
@@ -210,6 +241,8 @@ impl Panes {
         let mut bytes = vec![];
         let buffer = hex(&random::<16>()?);
         let size;
+        let paste;
+        let refuse;
         match action {
             Action::Input { seq, text, key, .. } => {
                 pane.consume(*seq)?;
@@ -226,7 +259,25 @@ impl Panes {
                 pane.consume(*seq)?;
                 bytes.extend_from_slice(data.as_bytes());
                 args.extend(["load-buffer", "-b", &buffer, "-", ";"]);
-                args.extend(["paste-buffer", "-dr", "-b", &buffer, "-t", "%0", ";"]);
+                if data.contains("\x1b[200~") {
+                    // The foreground program may have changed since the browser's last frame.
+                    // Never deliver a wrapped paste as ordinary keystrokes (possibly Enter).
+                    paste = format!("paste-buffer -dr -b {buffer} -t %0");
+                    refuse =
+                        format!("delete-buffer -b {buffer} ; display-message -p paste-refused");
+                    args.extend([
+                        "if-shell",
+                        "-F",
+                        "-t",
+                        "%0",
+                        "#{bracket_paste_flag}",
+                        &paste,
+                        &refuse,
+                        ";",
+                    ]);
+                } else {
+                    args.extend(["paste-buffer", "-dr", "-b", &buffer, "-t", "%0", ";"]);
+                }
             }
             Action::Resize {
                 seq, cols, rows, ..
@@ -251,6 +302,9 @@ impl Panes {
         let output = tmux(&pane.id, Path::new("/"), args, bytes, None).await?;
         authorised(server, login)?;
         let mut said = if framed {
+            if output.starts_with("paste-refused\n") {
+                return Err(conflict("paste mode changed; nothing pasted"));
+            }
             frame::frame(&output).ok_or_else(|| conflict("could not read the terminal"))?
         } else {
             json!({"screen": scrub::foreign(output.trim_end(), true)})
@@ -280,6 +334,7 @@ impl Pane {
         login: &Known,
         project: &str,
         program: &str,
+        slot: u8,
     ) -> Result<Self, Refusal> {
         let root = act::root(server, project)?;
         let directory = directory(&root)?;
@@ -353,6 +408,7 @@ impl Pane {
             login: login.id.clone(),
             project: project.to_string(),
             program: program.to_string(),
+            slot,
             server,
             directory,
             limits: expected,

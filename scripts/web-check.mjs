@@ -300,7 +300,10 @@ class Tab {
     // WebKit names a key of the viewport that it does not know, and refuses the style that
     // Playwright itself adds for a picture.
     const known = (text) => opt.browser === "webkit" && (/"interactive-widget" not recognized/.test(text) || (opt.out && /^Refused to apply a stylesheet/.test(text)));
-    t.page.on("console", (m) => { if (m.type() === "error" && !t.quiet && !known(m.text())) ok("nothing in the console", false, `${m.text()} ${m.location().url}`); });
+    t.page.on("console", (m) => {
+      if (t.exiting && m.location().url.endsWith("/terminal") && /\b404\b/.test(m.text())) return; // view after exit
+      if (m.type() === "error" && !t.quiet && !known(m.text())) ok("nothing in the console", false, `${m.text()} ${m.location().url}`);
+    });
     if (code) await t.login(code);
     return t;
   }
@@ -819,7 +822,7 @@ esac
 
   async chat(browser) {
     const { home, f, t, pi } = await talking(browser);
-    await t.look("session");
+    await t.look("session", null, [...SIZES, [320, 740], [338, 740], [374, 740], [375, 740]]);
     // Its head is one line; the rest is a press away.
     ok("the session title stays concise beside Agents", (await t.text(".talk > .top h1")).trim() === "fix the greeting" && (await t.text('.top [data-tab="agents"]')).trim() === "Agents", await t.text(".talk > .top"));
     await t.page.click(".talk .down");
@@ -1623,6 +1626,70 @@ esac
     return [home, f];
   },
 
+  /// One browser, two projects and three conversations. A restored panel must not start a shell.
+  async panel(browser) {
+    const home = new Home();
+    const [one, two] = [home.repo("alpha"), home.repo("beta")];
+    for (const root of [one, two]) home.oms(root, "run", "Check the project", "--provider", "codex");
+    const terminalOn = process.platform === "linux";
+    const code = await home.up(...(terminalOn ? ["--terminal"] : []));
+    const pis = [];
+    const f = await front(home, pis);
+    const t = await Tab.open(browser, f.base, code);
+    const { page } = t;
+    let starts = 0;
+    page.on("request", (req) => {
+      if (/\/projects\/[^/]+\/terminal$/.test(new URL(req.url()).pathname) && req.postDataJSON()?.action !== "shells") starts++;
+    });
+    const all = (await t.api("/projects")).projects;
+    const ids = ["s-a1", "s-a2", "s-b1"];
+    for (const [i, directory] of [one, one, two].entries()) {
+      const project_id = all.find((p) => p.root === directory).id;
+      const pi = new Pi({ id: ids[i], pid: 4242 + i, boot: `a1b2c3d${i}`, name: ids[i], directory, project_id });
+      pi.say("user", `Question ${i}`);
+      pis.push(pi);
+    }
+    pis.forEach(f.join);
+    const visit = async (i, tab, reload = false) => {
+      if (reload) await page.reload();
+      else await t.go(`#/session/${ids[i]}`);
+      await t.says(`Question ${i}`);
+      await t.until(`${ids[i]}: ${tab || "closed"}`, async () => tab
+        ? page.locator(`.console-head [aria-pressed=true][data-tab=${tab}]`).isVisible()
+        : !(await page.locator(".console").count()) && page.locator('.top [data-tab="terminal"]').isVisible());
+      if (terminalOn && tab === "terminal") await page.locator(".console .programs").waitFor();
+    };
+    await visit(0, null);
+    await page.locator('.top [data-tab="terminal"]').click();
+    await visit(1, "terminal");
+    const computer = page.getByRole("button", { name: "Computer", exact: true });
+    const popup = page.locator("#computer:popover-open");
+    await computer.click();
+    await t.until("Computer is a popover, not a fourth panel tab", async () => (await popup.innerText()).includes("Swap free")
+      && !(await page.locator('[data-tab="resources"]').count()) && (await page.locator('.console-head [data-tab="terminal"][aria-pressed=true]').count()) === 1);
+    await page.keyboard.press("Escape");
+    await t.until("Escape closes only the computer popover", async () => !await popup.count() && await page.locator(".console").isVisible());
+    await visit(2, null);
+    await page.setViewportSize({ width: 360, height: 740 });
+    await computer.click();
+    await t.until("phone popover fits and the draft remains accessible", async () => popup.evaluate((e) => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth));
+    await page.locator(".write textarea").click();
+    await t.until("outside click dismisses computer", async () => !await popup.count() && !await page.locator(".console").count());
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.locator('.top [data-tab="project"]').click();
+    await page.locator(".console .dismiss").click();
+    await visit(0, "terminal");
+    await visit(0, "terminal", true);
+    await visit(2, null);
+    await visit(1, "terminal");
+    await page.locator('.console-head [data-tab="agents"]').click();
+    await visit(0, "agents");
+    await page.keyboard.press("Escape");
+    await visit(1, null);
+    ok("no automatic terminal launch or assets", !starts && !f.told.some(([, path]) => path.includes("/xterm/") || path === "/terminal.js"));
+    return [home, f];
+  },
+
   /// Interactive shell in xterm over an isolated private tmux on Linux.
   async terminal(browser) {
     const stty = ["/usr/bin/stty", "/bin/stty"].find(existsSync);
@@ -1645,8 +1712,10 @@ esac
       await draft.fill("keep this draft");
 
       await page.locator(".top").getByRole("button", { name: "Terminal", exact: true }).click();
-      await page.locator(".console").getByRole("button", { name: "Shell" }).click();
-      await page.getByRole("dialog").getByRole("button", { name: "Open terminal" }).click();
+      const programs = page.locator(".console .programs");
+      ok("no provider launch buttons", !(await programs.getByRole("button", { name: /Claude|Codex|AGY/ }).count()));
+      await programs.getByRole("button", { name: "Shell", exact: true }).click();
+      ok("Shell opens on one click", !(await page.getByRole("dialog").count()));
 
       const term = page.locator(".console .xterm");
       const termInput = term.locator("textarea.xterm-helper-textarea");
@@ -1661,6 +1730,45 @@ esac
         await t.until("terminal input is focused", async () => termInput.evaluate((e) => e === document.activeElement));
       };
       await focusTerm();
+
+      // Synthetic clipboard only; the real browser, tmux and Bash handle the text.
+      const paste = (value) => termInput.evaluate((el, text) => {
+        const data = new DataTransfer();
+        data.setData("text/plain", text);
+        el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      }, value);
+      const shortcut = await termInput.evaluate((el) => [
+        { key: "v", code: "KeyV", ctrlKey: true }, { key: "V", code: "KeyV", ctrlKey: true, shiftKey: true },
+        { key: "v", code: "KeyV", metaKey: true }, { key: "Insert", code: "Insert", shiftKey: true },
+      ].every((key) => el.dispatchEvent(new KeyboardEvent("keydown", { ...key, bubbles: true, cancelable: true }))));
+      ok("terminal leaves paste shortcuts to browser", shortcut);
+      await paste("echo 붙여넣기$((30+1))\r\n");
+      await t.until("trailing CRLF stripped", async () => (await screen()).includes("붙여넣기$"));
+      ok("no duplicate or implicit submit", (await screen()).split("붙여넣기").length === 2);
+      await page.keyboard.press("Enter");
+      await t.until("Enter submits pasted text", async () => (await screen()).includes("붙여넣기31"));
+      const hint = page.locator(".programs + [role=status]");
+      await paste("\x1b[201~echo BAD");
+      await t.until("escape injection refused", async () => (await hint.textContent()).includes("control"));
+      await paste("한".repeat(1400));
+      await t.until("too many UTF-8 bytes refused", async () => (await hint.textContent()).includes("4,096"));
+      await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true,
+        value: { readText: async () => "echo FIRST$((4+3));\r\necho SECOND$((5+3))\n" } }));
+      const pasteButton = page.locator(".console").getByRole("button", { name: "Paste text" });
+      await pasteButton.click();
+      await t.until("Paste button inserts both lines", async () => (await screen()).replace(/\s/g, "").includes("SECOND$"));
+      ok("paste waits for Enter and recovers from rejection", !/FIRST7|SECOND8|BAD/.test(await screen())
+        && (!(await hint.count()) || (await hint.textContent()).includes("became spaces")));
+      await page.keyboard.press("Enter");
+      await t.until("multiline submits on Enter", async () => (await screen()).includes("SECOND8"));
+      ok("both commands intact", (await screen()).includes("FIRST7"));
+      await page.evaluate(() => { navigator.clipboard.readText = async () => { throw new Error("denied"); }; });
+      await pasteButton.click();
+      await t.until("clipboard denial still permits native paste", async () => (await hint.textContent()).includes("Ctrl+V"));
+      await paste("echo FALLBACK$((1+2))");
+      await t.until("native paste after denial", async () => (await screen()).includes("FALLBACK$"));
+      await page.keyboard.press("Enter");
+      await t.until("terminal keeps focus", async () => (await screen()).includes("FALLBACK3"));
 
       // Real Bash arithmetic, history recall, and Ctrl-C interruption.
       await page.keyboard.type("n=1; echo $((6*7))");
@@ -1682,6 +1790,36 @@ esac
       await page.keyboard.type("echo $((8*9))");
       await page.keyboard.press("Enter");
       await t.until("Ctrl-C returns control to Bash", async () => /(?:^|\n)72(?:\s|$)/.test(await screen()));
+
+      // Two independent real tmux servers. Closing the panel must not close or recreate either one.
+      const newShell = programs.getByRole("button", { name: "New shell" });
+      const shell = (n) => programs.getByRole("button", { name: `Shell ${n}`, exact: true });
+      await newShell.click();
+      await t.until("second shell selected", async () => await shell(2).getAttribute("aria-pressed") === "true" && await termInput.count() === 1);
+      await focusTerm();
+      await page.keyboard.type("echo SHELL${n:-empty}");
+      await page.keyboard.press("Enter");
+      await t.until("second shell has independent variables", async () => (await screen()).includes("SHELLempty"));
+      trackSockets(home, tracked);
+      ok("two private servers", tracked.length === 2);
+      await page.locator(".console .dismiss").click();
+      await page.locator('.top [data-tab="terminal"]').click();
+      await shell(1).waitFor();
+      ok("reopening lists both without connecting", (await shell(2).count()) === 1 && !(await term.count()));
+      await shell(2).click();
+      await t.until("second screen is still there", async () => (await screen()).includes("SHELLempty"));
+      await focusTerm();
+      t.exiting = true;
+      await page.keyboard.type("exit");
+      await page.keyboard.press("Enter");
+      await t.until("dead tab is gone", async () => !(await shell(2).count()) && (await programs.getByRole("button", { name: "Shell", exact: true }).isEnabled()));
+      t.exiting = false;
+      await programs.getByRole("button", { name: "Shell", exact: true }).click();
+      await t.until("first screen restored", async () => (await screen()).includes("H3") && !(await screen()).includes("SHELLempty"));
+      await focusTerm();
+      await page.keyboard.type("echo KEEP$n");
+      await page.keyboard.press("Enter");
+      await t.until("first shell state survives", async () => /(?:^|\n)KEEP3(?:\s|$)/.test(await screen()));
 
       // Full column height on desktop, Expand/Restore, and resize propagation via stty.
       const desktop = await page.evaluate(() => {
@@ -1733,6 +1871,7 @@ esac
 
       ok("conversation draft is unaffected", (await draft.inputValue()) === "keep this draft" && !pi.got.length);
 
+      t.exiting = true;
       await page.keyboard.type("exit");
       await page.keyboard.press("Enter");
       await t.until("private terminal process exits", async () => tracked.length > 0 && tracked.every(({ pid, started }) => procStart(pid) !== started));
