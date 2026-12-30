@@ -139,6 +139,7 @@ export class Box {
     this.rows = 1;
     this.fitted = null; // the text and the room that `rows` is of
     this.composing = false;
+    this.sendClick = -Infinity;
     this.told = null; // of what it was said aloud last
     this.arrived = false;
     this.idle = false;
@@ -349,7 +350,7 @@ export class Box {
   }
 
   /// Nothing can be sent while it is `off`. `when` is asked at the moment of sending.
-  render({ label, hint, name = "Send", off = false, when = () => "now", sees, foot }) {
+  render({ label, hint, name = "Send", off = false, when = () => "now", sees, foot, actions }) {
     const { r, way } = this;
     this.sees = sees;
     const pictures = way && !way.doubt ? way.pictures : r.pictures;
@@ -369,6 +370,12 @@ export class Box {
       e.currentTarget.classList.toggle("dropping", canAdd && e.type !== "drop");
       if (canAdd && e.type === "drop") this.add(e.dataTransfer.files);
     };
+    const send = h("button.main", { type: "button", "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null,
+      onclick: (e) => {
+        if (off) return;
+        if (e?.detail) this.sendClick = performance.now();
+        this.press(when());
+      } }, name);
     // Fixed wrappers keep the field in place, including while the IME is active.
     return h("div.write", { "data-key": `box ${this.key}`, class: sees ? "sees" : null,
       ondragover: drop, ondrop: drop, ondragleave: (e) => {
@@ -416,7 +423,7 @@ export class Box {
           } }),
         foot,
         voice && voice.trigger(waits),
-        h("button.main", { type: "button", "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null, onclick: () => { if (!off) this.press(when()); } }, name)),
+        actions && !off ? actions(send) : send),
       voice && !waits && voice.panel(),
       h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding attachment\u2026") : none ? note("quiet", none) : null));
   }

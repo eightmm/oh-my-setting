@@ -596,11 +596,22 @@ p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding
 .write .standing { flex: none; min-height: 40px; max-width: 42%; padding-inline: 4px 8px; }
 @media (max-width: 600px) {
   .write .standing:has(.ring) { display: none; }
-  .write .bar { flex-wrap: wrap; }
-  .write .standing { order: -1; flex-basis: 100%; max-width: 100%; }
+  .write .standing { padding-inline: 2px; }
+  .write .standing .state > span { position: absolute; clip-path: inset(50%); }
 }
-.standing select { min-width: 0; min-height: 32px; padding: 2px 4px; border-color: transparent; background: none; color: var(--dim); font-size: 13px; text-overflow: ellipsis; }
-.standing > button { margin-left: auto; min-height: 36px; padding-inline: 12px; }
+.delivery { display: flex; align-items: center; flex: none; }
+.delivery .main { border-radius: 11px 0 0 11px; min-width: 58px; padding-inline: 9px; }
+.delivery button.delivery-more { display: grid; place-items: center; width: 27px; border-radius: 0 11px 11px 0; padding: 0; border: 0; border-left: 1px solid var(--page); background: var(--accent); color: var(--page); }
+.delivery .delivery-more:hover { background: var(--ink); }
+.delivery-more .icon { width: 17px; height: 17px; }
+.delivery.later .delivery-more { background: var(--ink); }
+.delivery .stop:not(.main) { margin-top: 10px; width: 100%; color: var(--bad); }
+.delivery-options { inset: auto 16px calc(var(--foot) + 76px) auto; width: min(258px, 90vw); max-height: calc(100dvh - 88px); margin: 0; padding: 14px; border-radius: 14px; border: 1px solid var(--line); color: var(--ink); background: var(--sheet); box-shadow: 0 6px 30px rgb(0 0 0 / .16); font-size: 13px; }
+.delivery-options select { display: block; margin: 6px 0; width: 100%; color: var(--ink); }
+@supports (position-area: top) {
+  .write:has(.delivery) { anchor-name: --delivery; }
+  .delivery-options { position-anchor: --delivery; position-area: top span-left; inset: auto; margin-bottom: 8px; }
+}
 .box > .standing { padding: 0 0 6px; }
 .standing > .state { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .newest { position: absolute; left: 50%; bottom: calc(100% + 2px); translate: -50%; display: flex; align-items: center; gap: 4px; min-height: 34px; border-radius: 17px; background: var(--sheet); font-size: 13px; box-shadow: 0 3px 14px rgb(12 24 32 / .14); }
@@ -1031,7 +1042,7 @@ body:has(.console.expanded) { overflow: hidden; }
   .programs button, .programs summary { min-height: 40px; }
   .programs select { min-height: 36px; font-size: 16px; }
   .slash > .commands { max-height: clamp(72px, 35dvh, 190px); }
-  .standing :is(select, button), .newest { min-height: 40px; }
+  .newest { min-height: 40px; }
   /* A conversation has the window for itself: the ways to the other pages are in the list at the left. */
   :root:has([data-page^="session "]) { --foot: env(safe-area-inset-bottom, 0px); }
   [data-page^="session "] > .side > .links { display: none; }

@@ -497,6 +497,10 @@ export function talk(id, draw) {
       const got = await get(`${path}?limit=${apart && !newest ? 1 : PAGE}${from && !apart ? `&after=${encodeURIComponent(from)}` : ""}`);
       if (!closed) {
         const before = row?.state;
+        if (row?.turn !== got.session.turn || row?.boot !== got.session.boot || got.session.state !== "working") {
+          when = "now";
+          stopping = null;
+        }
         error = null;
         row = got.session;
         list.session = typeof row.pictures === "boolean" ? id : null;
@@ -507,7 +511,6 @@ export function talk(id, draw) {
         box.of(row.project_id);
         coming.push({ got, from, newest });
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
-        if (stopping && row.turn !== stopping.turn || row.state !== "working") stopping = null;
         if (before && before !== row.state) tell({ idle: "Pi is done.", working: "Pi works.", asking: "Pi waits for an answer in its terminal." }[row.state] ?? `Pi is ${row.state}.`);
       }
     } catch (e) {
@@ -603,16 +606,19 @@ export function talk(id, draw) {
         : h("p.call", { "data-key": t.id }, mark("half", "running"), " ", h("b", null, t.name)))));
   }
 
-  async function stop() {
-    const { turn, boot } = row;
-    stopping = { turn, tone: "quiet", text: "Asking Pi to stop\u2026" };
+  async function stop({ turn, boot }) {
+    if (closed || stopping || row.state !== "working" || row.turn !== turn || row.boot !== boot || row.twice || gone() || reads() !== false) return;
+    const request = { turn, tone: "quiet", text: "Asking Pi to stop\u2026" };
+    stopping = request;
     draw();
     try {
       const { result, why } = await act(`${path}/stop`, { turn, boot });
+      if (closed || stopping !== request) return;
       stopping = result === "asked" ? { turn, tone: "quiet", text: "Pi was asked to stop." }
         : result === "ended" ? { turn, tone: "quiet", text: "That turn had ended already." }
         : { turn, tone: "warn", text: `It was not stopped: ${why ?? "another conversation is open there now"}.` };
     } catch (e) {
+      if (closed || stopping !== request) return;
       stopping = { turn, tone: "warn", text: e.told && e.status !== 504 ? `It was not stopped: ${e.message}.` : "No answer came. Pi may have been asked to stop." };
     }
     draw();
@@ -633,12 +639,35 @@ export function talk(id, draw) {
 
   /// How Pi stands, and what can be said of its turn: in the box, so that it is in view wherever the reader is.
   function standing() {
-    const works = row.state === "working" && reads() === false && !gone() && !row.twice;
     return h("div.standing", { "data-key": "standing" },
-      gone() ? mark("dash", "not open") : silent() ? mark("bang", "no answer") : state(row.state),
-      works && h("select", { "aria-label": "When Pi reads it", onchange: (e) => { when = e.target.value; draw(); } },
-        [["now", "Now"], ["after", "When done"]].map(([value, text]) => h("option", { value, selected: value === when }, text))),
-      works && button("Stop", stop, stopping));
+      gone() ? mark("dash", "not open") : silent() ? mark("bang", "no answer") : state(row.state));
+  }
+
+  // Stop is a deliberate button press, never the meaning of Enter in the text field.
+  function actions(send) {
+    if (row.state !== "working") return send;
+    const current = row;
+    const empty = () => !box.text().trim() && !box.r.pictures?.length && !box.way && !box.adding && !box.dictating && !box.composing;
+    const primary = empty();
+    const end = h(primary ? "button.main.stop" : "button.stop", {
+      type: "button", "data-key": `stop ${row.boot} ${row.turn}`, "aria-disabled": stopping ? "true" : null,
+      title: "Stop the current response and keep the draft", onclick: (event) => {
+        // The second click of a double-click on Send must not stop the reply it just requested.
+        if (primary && (!empty() || event?.detail > 1 || (event?.detail && performance.now() - box.sendClick < 500))) return;
+        event?.currentTarget?.closest("[popover]")?.hidePopover();
+        stop(current);
+      },
+    }, primary ? "Stop" : "Stop current response");
+    const after = when === "after";
+    return h("div.delivery", { "data-key": "delivery", class: after ? "later" : null }, primary ? end : send,
+      h("button.delivery-more", { type: "button", popovertarget: "delivery-options", "aria-label": "Message options",
+        title: after ? "Send after this response" : "Message options" }, icon("down")),
+      h("div.delivery-options", { id: "delivery-options", popover: "auto", role: "dialog", "aria-label": "Message timing" },
+        h("label", null, "When to send", h("select", { "aria-label": "When Pi reads it", onchange: (e) => { when = e.target.value; draw(); } },
+          h("option", { value: "now", selected: !after }, "After this step"),
+          h("option", { value: "after", selected: after }, "After this response"))),
+        h("p.quiet", null, after ? "Queue a follow-up without changing the current response." : "Guide the current response after Pi finishes this step."),
+        !primary && end));
   }
 
   function loginPanel() {
@@ -689,7 +718,7 @@ export function talk(id, draw) {
         read && note("quiet", "This login only reads. ", h("code", null, "oms web link --control"), " prints one that may write.")),
       // No height of its own: the list lies over what stands above the field.
       read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && suggestions()),
-      read === false && box.render({ label: "Message to Pi", hint: "Write to Pi", off: gone() || row.twice, when: () => (row.state === "working" ? when : "now"), sees: row.pictures ?? null, foot: standing() }));
+      read === false && box.render({ label: "Message to Pi", hint: "Write to Pi", off: gone() || row.twice, when: () => (row.state === "working" ? when : "now"), actions, name: row.state === "working" && when === "after" ? "Queue" : "Send", sees: row.pictures ?? null, foot: standing() }));
   }
 
   /// Overview is capped: presence, never a purported total. No history reads until opened.

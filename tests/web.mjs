@@ -1367,6 +1367,14 @@ test("messages that are not settled do not grow without an end", async () => {
 test("a turn is stopped by its number, and a message waits for its end if the user says so", async () => {
   let stopped = null;
   const { text, draw, type, press, view, state, look } = await talking({ now: { session: chat.session.session }, post: (_, path) => (path.endsWith("/stop") ? stopped : chat.sent) });
+  const stale = button(draw(), "Stop");
+  assert.equal(button(draw(), "Send"), undefined);
+  press();
+  type("keep this");
+  stale.onclick();
+  assert.deepEqual(sent, [], "neither an empty Enter nor a stale Stop button stops Pi");
+  assert.ok(button(draw(), "Send") && button(draw(), "Stop current response"));
+  type("");
   for (const [answered, words] of [[{ status: 409, result: "refused", why: "this conversation is open in two Pi processes" }, "It was not stopped: this conversation is open in two Pi processes."],
     [{ status: 409, result: "elsewhere", was: null }, "It was not stopped: another conversation is open there now."]]) {
     stopped = answered;
@@ -1385,6 +1393,7 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   assert.equal(reads.childNodes.length, 2);
   reads.onchange({ target: { value: "after" } });
   type("then commit");
+  assert.ok(button(draw(), "Queue"));
   press();
   await until("it is sent", () => sent.length === 2);
   assert.equal(sent[1].when, "after");
@@ -1401,6 +1410,16 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   await until("it can be written to then too", () => sent.length === 3);
   assert.equal(sent[2].when, "now", "the choice is for a turn that goes on");
   assert.doesNotMatch(text(), /asked to stop/);
+  state.session = { ...chat.session.session, turn: chat.stop.turn + 1 };
+  await look();
+  stale.onclick();
+  assert.equal(sent.length, 3, "a previous turn's Stop cannot target this one");
+  type("new turn");
+  button(draw(), "Send").onclick({ detail: 1 });
+  await until("the primary is Stop again", () => button(draw(), "Stop"));
+  button(draw(), "Stop").onclick({ detail: 1 });
+  assert.equal(sent.length, 4, "a second pointer click on Send cannot stop the reply");
+  assert.equal(sent[3].when, "now");
   view.close();
 });
 

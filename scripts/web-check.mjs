@@ -1106,6 +1106,13 @@ esac
     const { home, f, t, pi, pis } = await talking(browser);
     const { page } = t;
     const box = page.locator(".write textarea");
+    const primary = page.locator(".write .bar button.main");
+    const options = page.locator('button[aria-label="Message options"]');
+    const timing = page.locator('select[aria-label="When Pi reads it"]');
+    const optionsPopover = page.locator(':popover-open:has(select[aria-label="When Pi reads it"])');
+    let stops = 0;
+    const stopPi = pi.stop.bind(pi);
+    pi.stop = (ask) => { stops += 1; return stopPi(ask); };
     const send = async (text, how) => { if (how) pi.next.push(how); await box.fill(text); await page.keyboard.press("Enter"); };
     const buttons = () => page.locator(".mine button").allInnerTexts();
     const shot = (name) => t.look(`state-${name}`);
@@ -1120,6 +1127,7 @@ esac
     await t.says("Pi has it.");
     ok("under the same id, without a word of a first try", pi.got[0].id === pi.got[1].id && !pi.got[1].first && pi.got[1].when === "now", JSON.stringify(pi.got));
     ok("the box is empty again", (await box.inputValue()) === "");
+    ok("no timing dropdown is visible while idle", !(await timing.isVisible()));
     await shot("handed");
     pi.put({ state: "working", turn: 3 });
     pi.now("delivered");
@@ -1144,8 +1152,32 @@ esac
     ok("its state is in view", note > 60 && note <= edge + 1, `${note} ${edge}`);
     pi.now("delivered"); pi.now("begun");
     // While Pi works.
-    await page.selectOption('[aria-label="When Pi reads it"]', "after");
-    await send("then commit");
+    await t.until("primary button is Stop while working and empty", async () => (await primary.innerText()).trim() === "Stop" && (await primary.getAttribute("aria-disabled")) !== "true");
+    ok("no timing dropdown is visible before opening Message options", !(await timing.isVisible()));
+    const [stopsBeforeEnter, gotBeforeEnter] = [stops, pi.got.length];
+    await box.focus();
+    await page.keyboard.press("Enter");
+    ok("Enter on empty textarea does not stop or send", stops === stopsBeforeEnter && pi.got.length === gotBeforeEnter && !(await t.main()).includes("Pi was asked to stop."));
+    await box.fill("draft while working");
+    await t.until("typing text switches primary button to Send", async () => (await primary.innerText()).trim() === "Send" && (await primary.getAttribute("aria-disabled")) !== "true");
+    await box.fill("");
+    await t.until("clearing text switches primary button back to Stop", async () => (await primary.innerText()).trim() === "Stop" && (await primary.getAttribute("aria-disabled")) !== "true");
+    const gotBeforePrimaryStop = pi.got.length;
+    await primary.click();
+    await t.says("Pi was asked to stop.");
+    ok("clicking Stop on empty draft stops without sending", stops === stopsBeforeEnter + 1 && pi.got.length === gotBeforePrimaryStop && (await box.inputValue()) === "");
+    pi.put({ state: "working", turn: 4 });
+    await t.until("a new turn clears the stopping note", async () => !(await t.main()).includes("Pi was asked to stop."));
+    await options.click();
+    await t.until("Message options opens a native popover", async () => (await optionsPopover.count()) === 1 && await timing.isVisible());
+    ok("timing select offers now and after", (await timing.locator('option[value="now"]').count()) === 1 && (await timing.locator('option[value="after"]').count()) === 1);
+    ok("Stop current response is absent without a draft", !(await optionsPopover.locator('button:text-is("Stop current response")').isVisible()));
+    await timing.selectOption("after");
+    await page.keyboard.press("Escape");
+    await t.until("Escape closes Message options and hides timing select", async () => !(await optionsPopover.count()) && !(await timing.isVisible()) && /#\/session\/s-open$/.test(page.url()));
+    await box.fill("then commit");
+    await t.until("the queued choice is visible on the primary action", async () => await primary.innerText() === "Queue");
+    await page.keyboard.press("Enter");
     await t.says("Pi has it and reads it when it is done.");
     await shot("queued");
     ok("as it was chosen", pi.got.at(-1).when === "after");
@@ -1204,8 +1236,18 @@ esac
     await t.says("Pi takes no message now: a handoff is under way."); await shot("busy");
     pi.put({ state: "working", why: null, turn: 9 }); pi.live = { text: "The tests run ", cut: 40_000 }; pi.tools = FIXTURE.http.session.tools; pi.touch();
     await t.says("tests run"); await shot("working");
-    await page.click('button:text-is("Stop")');
-    await t.says("Pi was asked to stop."); await shot("stopping");
+    await t.until("primary button stays Send while working with a draft", async () => (await primary.innerText()).trim() === "Send" && (await primary.getAttribute("aria-disabled")) !== "true");
+    ok("no timing dropdown is visible with a draft until opened", !(await timing.isVisible()));
+    await options.click();
+    await t.until("Message options opens with a draft", async () => (await optionsPopover.count()) === 1 && await timing.isVisible());
+    const stopDraft = optionsPopover.locator('button:text-is("Stop current response")');
+    ok("Stop current response is shown when a draft is present", await stopDraft.isVisible());
+    const [stopsBeforeDraftStop, gotBeforeDraftStop] = [stops, pi.got.length];
+    await stopDraft.click();
+    await t.says("Pi was asked to stop.");
+    ok("Stop current response stops without sending or clearing draft", stops === stopsBeforeDraftStop + 1 && pi.got.length === gotBeforeDraftStop && (await box.inputValue()) === "still there?");
+    ok("Message options closes after stopping", !(await optionsPopover.count()) && !(await timing.isVisible()));
+    await shot("stopping");
     pi.live = null; pi.tools = []; pi.put({ state: "idle", twice: true });
     const twin = new Pi({ ...pi.row, pid: 4299 }); // the server finds it out by itself
     if (opt.socket) f.join(twin);
@@ -1224,9 +1266,9 @@ esac
       await t.go("#/session/s-open");
       await t.says("Open in two Pi processes; close one to write from here.");
     }
-    const [off, plain] = await page.evaluate(() => [".write button", ":root"].map((s) => getComputedStyle(document.querySelector(s))).map((c) => [c.backgroundColor, c.getPropertyValue("--accent")])).then(([a, b]) => [a[0], b[1]]);
+    const [off, plain] = await page.evaluate(() => [".write .bar button.main", ":root"].map((s) => getComputedStyle(document.querySelector(s))).map((c) => [c.backgroundColor, c.getPropertyValue("--accent")])).then(([a, b]) => [a[0], b[1]]);
     ok("and the button looks so", off !== await page.evaluate((c) => { const e = document.body.appendChild(document.createElement("i")); e.style.color = c; const v = getComputedStyle(e).color; e.remove(); return v; }, plain), off);
-    ok("nothing can be sent then", (await page.locator(".write button").getAttribute("aria-disabled")) === "true"); await shot("twice");
+    ok("nothing can be sent then", (await primary.getAttribute("aria-disabled")) === "true"); await shot("twice");
     // It goes on to another conversation.
     twin.leave?.();
     if (!opt.socket) pi.put({ twice: false });
@@ -1245,7 +1287,7 @@ esac
     pi.closed = false; next.leave?.(); f.join(pi);
     await t.go("#/session/s-open");
     await t.says("This login only reads. oms web link --control prints one that may write.");
-    ok("and has no box", !(await box.count()) && !(await page.locator('button:text-is("Stop")').count())); await shot("reads");
+    ok("and has no box", !(await box.count()) && !(await page.locator('button:text-is("Stop")').count()) && !(await options.count()) && !(await timing.isVisible())); await shot("reads");
     return [home, f];
   },
 
@@ -1555,7 +1597,7 @@ esac
     ok("where the focus is can be seen", ring === "solid", ring);
     await page.evaluate(() => { document.querySelector("#said").textContent = ""; });
     await page.keyboard.type("by keys");
-    // Pictures, when Pi reads it, Stop and dictation stand between the field and Send.
+    // The microphone and its settings stand between the field and Send.
     const send = () => page.evaluate(() => document.activeElement.matches(".write button.main"));
     for (let i = 0; i < 6 && !(await send()); i++) await page.keyboard.press("Tab");
     ok("then the button", await send());

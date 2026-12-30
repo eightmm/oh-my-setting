@@ -300,6 +300,12 @@ is at work and else once, and only while a page follows one. A page that names w
 open, as the overview and the list of projects, asks every five seconds while it is in view; opening a
 conversation and each action ask once.
 
+While Pi works, the empty message box shows **Stop** instead of **Send**. Typing brings
+**Send** back. Enter in the box never stops Pi. The arrow beside the button opens **Message
+options**. Choose **After this step** (the default) to guide the current response, or **After
+this response** to queue a follow-up. The send button then reads **Queue** until the turn ends. With a draft,
+**Stop current response** in that menu stops Pi without sending or discarding your text.
+
 What Pi asks in a dialog is still answered in its original terminal. The page shows the question
 and links to pi-mobile for plain choices, yes or no, or a line of text. The panel below is separate.
 
