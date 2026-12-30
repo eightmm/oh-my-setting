@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, bench, blocking, cluster, github, goal, machines, memory,
+    PROTOCOL_VERSION, VERSION, blocking, cluster, github, goal, machines, memory,
     process::Lines,
     projects, remote,
     runs::{Manager, Notice, Report, Task},
@@ -60,7 +60,6 @@ pub const METHODS: &[&str] = &[
     "memory.recall",
     "memory.save",
     "memory.forget",
-    "bench.recent",
     "schedule.set",
     "schedule.list",
     "shutdown",
@@ -1007,14 +1006,6 @@ impl Server {
             "goal.update" => {
                 let (goal, next) = goal::update(manager, parse(params)?).await?;
                 json!({"goal": goal, "next": next})
-            }
-            "bench.recent" => {
-                let p: Place = parse(params)?;
-                let Ok((_, key)) = bench::project(Path::new(&p.cwd)).await else {
-                    return Ok(json!({"text": ""}));
-                };
-                let all = bench::load(&manager.store, &key);
-                json!({"text": bench::recent(&all, crate::now(), 5).join("\n")})
             }
             "memory.recall" | "memory.save" | "memory.forget" => {
                 memory_call(manager, method, params).await?

@@ -767,34 +767,10 @@ fn a_fetched_result_is_never_replaced_by_that_of_another_run() {
     assert_eq!(file(&all, "out/m.json")["provisional"], true);
     write("m.json", "of the first");
     assert_eq!(came(&get(&["out"]).1, "out/m.json"), "of the first");
-    // A number of the run is of its last file, also by the path of the copy that came before.
-    let (_, all) = get(&["out"]);
-    let copy = Path::new(all["path"].as_str().unwrap()).join("out/m.json");
-    let result = r#"{"acc": 0.9}"#;
-    // One that is on the node itself, and gone with the job.
-    let (node, link) = (rig.home.join("node.json"), format!("out/{first}.json"));
-    fs::write(&node, r#"{"acc": 0.1}"#).unwrap();
-    symlink(&node, there.join(format!("{first}.json"))).unwrap();
-    assert_eq!(file(&get(&[&link]).1, &link)["provisional"], true);
-    fs::remove_file(&node).unwrap();
+    let result = "of its end";
     write("m.json", result);
     set(&rig, "101", 1, "COMPLETED");
     assert!(rig.cli(&["attach", &first]).status.success());
-    let copy = copy.to_str().unwrap();
-    let read = |file: &str| {
-        rig.cli(&[
-            "bench", "acc", "--metric", "acc", "--from", &first, "--meta", file,
-        ])
-    };
-    let gone = read(&link);
-    assert!(
-        !gone.status.success() && err(&gone).contains("a link that leads nowhere"),
-        "{gone:?}"
-    );
-    fs::remove_file(there.join(format!("{first}.json"))).unwrap();
-    let read = read(copy);
-    assert!(err(&read).contains("nobody can tell that"), "{read:?}");
-    assert_eq!(fs::read_to_string(copy).unwrap(), result);
     let (_, all) = get(&["out"]);
     assert_eq!(file(&all, "out/m.json")["provisional"], false);
 
@@ -2999,7 +2975,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     eventually("it runs", || job()["state"] == "RUNNING");
     assert_eq!(times(), [json!(2_000_000_000), Value::Null]);
     assert_eq!(job()["rows"][0]["gpus"], 1);
-    // The kind too, which a benchmark compares.
+    // The kind too.
     assert_eq!(job()["rows"][0]["gpu_type"], "a100");
     let mut server = rig.serve();
     let shown = json!({"cwd": rig.repo, "refresh": true});
@@ -3055,13 +3031,6 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let shown = server.call("machines.status", shown).unwrap();
     assert_eq!(shown["work"], json!([]));
     drop(server);
-    let mut read = rig.command();
-    read.args(["bench", "speed", "--metric", "epoch", "--from", id]);
-    let read = read.current_dir(&twin).output().unwrap();
-    assert!(
-        err(&read).contains("belongs to another repository, repo"),
-        "{read:?}"
-    );
     // The cluster does not answer, and later has forgotten the job.
     rig.put(
         "far/slurm/fail.squeue",
@@ -3142,53 +3111,6 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         "{more:?}"
     );
 
-    // A number from a job that went well, with the code it ran on. The queue's login
-    // node and waiting time are no part of it.
-    let sent = rig.cli(&[
-        "on",
-        "lab",
-        "--submit",
-        "--",
-        "--gpus=2",
-        "--time=1:00:00",
-        "b.sh",
-    ]);
-    let text = out(&sent);
-    let id = text.split("attach ").nth(1).unwrap();
-    let id = id.split('`').next().unwrap();
-    let file = rig.home.join("far/slurm/102");
-    let tree = fs::read_to_string(file).unwrap();
-    let log = Path::new(tree.lines().nth(5).unwrap()).join("slurm-102.out");
-    fs::write(log, "throughput: 12.5\n").unwrap();
-    set(&rig, "102", 1, "COMPLETED");
-    let bench = ["bench", "speed", "--metric", "throughput", "--from", id];
-    let read = rig.cli(&bench);
-    assert!(
-        read.status.success() && err(&read).contains("speed 12.5 at"),
-        "{read:?}"
-    );
-    let kept = rig.json(&["bench", "speed"]);
-    let kept = &kept[0];
-    let of_job = (
-        &kept["job"],
-        &kept["gpus"],
-        &kept["secs"],
-        &kept["computer"],
-    );
-    let want = (json!("102"), json!(2), json!(5), Value::Null);
-    assert_eq!(of_job, (&want.0, &want.1, &want.2, &want.3), "{kept}");
-    // The kind of GPU is the job's allocation's; what the user says wins and is checked.
-    assert_eq!(kept["gpu_type"], json!("a100"), "{kept}");
-    let said = rig.cli(&[&bench[..], &["--set", "gpu_model=H100"]].concat());
-    assert!(
-        err(&said).contains("[gpu_model H100 was given; Slurm gave the job a100]"),
-        "{said:?}"
-    );
-    assert_eq!(
-        rig.json(&["bench", "speed"])[0]["conditions"]["gpu_model"],
-        "H100"
-    );
-
     // Accounting finally settles the same submission after three unknown
     // readings. Attaching must not resubmit it or mistake it for a rerun.
     let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "c.sh"]);
@@ -3205,23 +3127,23 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
     // Its node is lost: the queue has forgotten it, and the accounting says for ever that it
     // runs. A job submitted meanwhile is neither let go for that nor cancelled.
-    set(&rig, "103", 1, "RUNNING");
-    rig.put("far/slurm/103.gone", "");
-    rig.put("far/slurm/103.bare", "");
+    set(&rig, "102", 1, "RUNNING");
+    rig.put("far/slurm/102.gone", "");
+    rig.put("far/slurm/102.bare", "");
     let next = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "d.sh"]);
     let said = err(&next);
     assert!(
         !next.status.success()
-            && said.contains("stays on hold: job 103 is RUNNING only in the accounting, and may"),
+            && said.contains("stays on hold: job 102 is RUNNING only in the accounting, and may"),
         "{said}"
     );
-    assert_eq!((calls("release 104"), calls("scancel 104")), (0, 0));
+    assert_eq!((calls("release 103"), calls("scancel 103")), (0, 0));
     // Looks a moment apart are one.
     let unsure = || kept()["remote"]["slurm"]["unsure"].take();
     assert_eq!(unsure(), 1);
     for n in ["e.sh", "f.sh"] {
         let more = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", n]);
-        assert!(err(&more).contains("stays on hold: job 103 is"), "{more:?}");
+        assert!(err(&more).contains("stays on hold: job 102 is"), "{more:?}");
         rig.cli(&["attach", &self::id(&more), "--stop"]);
     }
     assert_eq!(
@@ -3250,37 +3172,37 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let wait = wait.args(["attach", next.split('`').next().unwrap(), "--every", "1"]);
     let mut wait = wait.spawn().unwrap();
     // The call is noted before it has done its work on the file that is set next.
-    let reason = || rig.read("far/slurm/104").lines().nth(1).map(String::from);
+    let reason = || rig.read("far/slurm/103").lines().nth(1).map(String::from);
     eventually("it is released", || reason().as_deref() == Some("Priority"));
-    assert_eq!(calls("release 104"), 1);
-    set(&rig, "104", 1, "COMPLETED");
+    assert_eq!(calls("release 103"), 1);
+    set(&rig, "103", 1, "COMPLETED");
     assert!(wait.wait().unwrap().success());
     let submissions = || calls("sbatch");
     let before = submissions();
-    let job = rig.read("far/slurm/103");
+    let job = rig.read("far/slurm/102");
     let submitted = job.lines().nth(7).unwrap();
-    set(&rig, "103", 1, "FAILED");
-    set(&rig, "103", 5, "3:0");
+    set(&rig, "102", 1, "FAILED");
+    set(&rig, "102", 5, "3:0");
     set(
         &rig,
-        "103",
+        "102",
         8,
         &(submitted.parse::<i64>().unwrap() - 1).to_string(),
     );
     let old = rig.cli(&["attach", id]);
     assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{old:?}");
-    set(&rig, "103", 8, "Unknown");
+    set(&rig, "102", 8, "Unknown");
     let unknown = rig.cli(&["attach", id]);
     assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{unknown:?}");
-    set(&rig, "103", 8, submitted);
-    set(&rig, "103", 6, "/another/job");
+    set(&rig, "102", 8, submitted);
+    set(&rig, "102", 6, "/another/job");
     let other = rig.cli(&["attach", id]);
     assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{other:?}");
-    set(&rig, "103", 6, job.lines().nth(5).unwrap());
+    set(&rig, "102", 6, job.lines().nth(5).unwrap());
     let found = rig.cli(&["attach", id]);
     assert_eq!(found.status.code(), Some(3), "{found:?}");
     assert!(
-        out(&found).ends_with(&format!("[{id}: job 103 on lab: FAILED]\n")),
+        out(&found).ends_with(&format!("[{id}: job 102 on lab: FAILED]\n")),
         "{found:?}"
     );
     assert!(err(&found).contains("now reports the missing result"));
@@ -5606,7 +5528,7 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
         String::from_utf8_lossy(&moved.stderr).contains("HEAD changed"),
         "{moved:?}"
     );
-    assert!(!current(), "same problem in benchmark history");
+    assert!(!current(), "same problem in the history");
     assert_eq!(rig.read("moved-to").lines().count(), 3);
     fs::remove_file(rig.repo.join(".env")).unwrap();
     fs::remove_file(rig.home.join("bin/git")).unwrap();
@@ -7608,10 +7530,11 @@ fn an_array_ends_only_with_the_last_run_of_every_task() {
     let forgotten = |task: &str| rig.put(&format!("far/slurm/{task}.gone"), "");
     let asked = |program: &str| rig.read("far/slurm/calls").matches(program).count();
     let state = || rig.json(&["machines"])["running"][0]["slurm"]["state"].clone();
-    // Asks Slurm once, and gets no number from a job that has not ended.
+    // Asks Slurm once, and hears of no end.
     let look = || {
-        let looked = rig.cli(&["bench", "speed", "--metric", "speed", "--from", &array]);
-        assert!(err(&looked).contains("has not ended"), "{looked:?}");
+        let looked = rig.cli(&["attach", &array, "--get", "none"]);
+        assert!(err(&looked).contains("may still write"), "{looked:?}");
+        assert_eq!(rig.json(&["machines"])["running"][0]["id"], array);
     };
     look();
     assert_eq!(state(), "2 RUNNING");
@@ -7704,7 +7627,7 @@ fn a_late_answer_from_before_a_requeue_ends_no_job() {
     );
     rig.put("far/pause", "");
     let mut look = rig.command();
-    look.args(["bench", "speed", "--metric", "speed", "--from", &other]);
+    look.args(["attach", &other, "--get", "none"]);
     look.stderr(std::process::Stdio::piped());
     let look = look.spawn().unwrap();
     eventually("squeue has answered", || {
@@ -7719,7 +7642,7 @@ fn a_late_answer_from_before_a_requeue_ends_no_job() {
     assert!(rig.cli(&["jobs", "--machine", "lab"]).status.success());
     rig.put("far/go", "");
     let response = look.wait_with_output().unwrap();
-    assert!(err(&response).contains("has not ended"), "{response:?}");
+    assert!(err(&response).contains("may still write"), "{response:?}");
     let twin = err(&submit("a.sh"));
     let same = format!("the same job was submitted as {first}");
     assert!(twin.contains(&same), "{twin}");

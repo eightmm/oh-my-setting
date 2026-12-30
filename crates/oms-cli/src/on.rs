@@ -1,7 +1,6 @@
 //! `oms on`, `attach` and `machines`: work on the user's other computers.
 use crate::Command;
 use oms_core::{
-    bench,
     config::{Config, Paths, Project, Tailscale},
     machines,
     remote::{self, Asked, Event, Progress, Record, facts},
@@ -425,11 +424,11 @@ async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
     let (running, more) = (live.len(), ended.len().saturating_sub(EARLIER));
     let rows = live.into_iter().chain(ended.into_iter().take(EARLIER));
     let mut rows: Vec<_> = rows.map(|r| machines::row(store, r, &all)).collect();
-    // As with a benchmark: whether it is of the files that are here now.
+    // Whether it is of the files that are here now.
     let clean = |r: &&Record| own(r) && r.changed_there == 0;
     let commits = rows.iter().map(|r| r.record).filter(clean);
     let commits: Vec<_> = commits.filter_map(|r| r.commit.as_deref()).collect();
-    let same = bench::matching(cwd, store, &commits).await;
+    let same = remote::matching(cwd, store, &commits).await;
     for row in rows.iter_mut().filter(|r| clean(&r.record)) {
         if row
             .record

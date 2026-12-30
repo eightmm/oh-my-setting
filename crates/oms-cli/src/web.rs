@@ -33,7 +33,6 @@ use tokio::{
 
 mod act;
 mod api;
-mod bench;
 mod console;
 mod files;
 mod front;
