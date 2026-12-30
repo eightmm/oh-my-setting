@@ -121,7 +121,8 @@ class Steps {
 
 /// The entries of a conversation, oldest first. Each is made once: what the reader opened stays open.
 class Entries {
-  constructor() {
+  constructor(preview) {
+    this.preview = preview;
     this.heads = new Set(); // the lines of steps
     this.session = null; // the conversation that is asked for its pictures, where Pi can give them
     this.el = h("ol.entries");
@@ -164,7 +165,13 @@ class Entries {
     const kinds = {
       user: () => part(false, who("You"), e.text && h("p.words", null, e.text), more(e), named(e.files), item.said),
       assistant: () => {
-        if (e.text || e.images) part(false, who("Pi"), e.text && markdown(e.text, true), more(e), told && named(e.files));
+        const report = (f) => f.kind === "html" || f.kind === "csv";
+        const link = (href, label) => {
+          const file = e.files?.find((f) => report(f) && href === `sandbox:/mnt/data/${f.name}`);
+          return file && h("button.preview", { type: "button", title: file.name, onclick: () => this.preview(file) },
+            label, h("span", null, file.kind.toUpperCase()));
+        };
+        if (e.text || e.images) part(false, who("Pi"), e.text && markdown(e.text, link), more(e), told && named(e.files?.filter((f) => !report(f))));
         if (item.calls.length) part(true, item.calls.map((c) => c.el));
         if (e.error) part(false, h("p.note", { class: e.error === "stopped" ? "warn" : "bad" }, e.error === "stopped" ? "Stopped." : e.error));
       },
@@ -326,7 +333,8 @@ class Place {
 
 export function talk(id, draw) {
   const path = `/sessions/${encodeURIComponent(id)}`;
-  const list = new Entries();
+  const side = new Console(draw);
+  const list = new Entries((file) => side.preview(file));
   const now = h("div.now"); // what is written and done at this moment
   const slot = h("div", null, list.el, now);
   const place = new Place(list.el, draw, older);
@@ -348,7 +356,6 @@ export function talk(id, draw) {
   let stopping = null; // {turn, tone, text}
   let held = null;
   const box = new Box(id, `${path}/send`, draw, { twice: true, look: () => look(), goes: () => newest() });
-  const side = new Console(draw);
   side.resized = () => { if (place.follow) place.end(); };
   let inPanel = false;
   const opening = new Opening(id, draw);
@@ -671,6 +678,7 @@ export function talk(id, draw) {
       read !== false && standing(),
       resume && sessions(),
       (opening.busy || opening.said) && opening.told({}, "open"),
+      side.notice && note("warn", side.notice, " ", button("Dismiss", () => { side.notice = null; draw(); })),
       signIn && loginPanel(),
       h("div", { "data-key": "why" },
         !gone() && row.asks && row.state === "asking" && note("warn", "Pi waits for an answer in its terminal: ", h("b", null, row.asks.title || row.asks.kind)),

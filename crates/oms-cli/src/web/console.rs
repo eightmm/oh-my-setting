@@ -138,7 +138,7 @@ fn directory(root: &Path) -> Result<(u64, u64), Refusal> {
     Ok((meta.dev(), meta.ino()))
 }
 
-fn authorised(server: &Server, login: &Known) -> Result<(), Refusal> {
+pub(super) fn authorised(server: &Server, login: &Known) -> Result<(), Refusal> {
     if server.terminal && server.logins.terminal(login, server.owner.is_some()) {
         Ok(())
     } else {

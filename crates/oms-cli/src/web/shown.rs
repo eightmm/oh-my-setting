@@ -1,6 +1,9 @@
 //! Pictures and PDFs for a page: those of a project that a text names, and those that a
 //! conversation holds or is to get. A page says no path. It asks by the name that a file was given
 //! here when the text was shown, and a file outside the project is given none.
+//!
+//! The one exception: an HTML or CSV report that an answer links in `/mnt/data` may be read as
+//! text by a login that has the terminal.
 use super::{
     Server, act,
     api::{self, Query, reading},
@@ -17,13 +20,14 @@ use hyper::{
 };
 use oms_core::{store::write_atomic, types::Failure, workspace};
 use rustix::fs::{self as at, Mode, OFlags};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, Metadata},
-    io::{Cursor, ErrorKind, Write},
+    io::{Cursor, ErrorKind, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
@@ -50,6 +54,10 @@ const DAYS: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Bytes of another file for a conversation, and how many are kept, for as long.
 const ATTACHMENT: usize = 8 * 1024 * 1024;
 const ATTACHMENTS: usize = 64;
+/// Where the reports are that an answer may link, the bytes of one, and of a name of one.
+const REPORTS: &str = "/mnt/data";
+const REPORT: u64 = 2 * 1024 * 1024;
+const REPORT_NAME: usize = 200;
 
 pub struct Shown {
     names: Mutex<Names>,
@@ -61,6 +69,9 @@ pub struct Shown {
     /// Other files have no download endpoint. Serialize eviction and creation.
     attached: PathBuf,
     saving: Mutex<()>,
+    /// Apart from `names`: no other endpoint knows a report.
+    reports: Mutex<Names>,
+    reported: PathBuf,
 }
 
 #[derive(Default)]
@@ -75,6 +86,118 @@ struct Names {
 struct Place {
     root: PathBuf,
     path: PathBuf,
+}
+
+impl Names {
+    fn give(&mut self, place: Place) -> Option<String> {
+        if let Some(name) = self.of.get(&place) {
+            return Some(name.clone());
+        }
+        let name = hex(&random::<16>().ok()?);
+        if self.old.len() >= NAMES
+            && let Some(old) = self.old.pop_front()
+            && let Some(place) = self.by.remove(&old)
+        {
+            self.of.remove(&place);
+        }
+        self.old.push_back(name.clone());
+        self.of.insert(place.clone(), name.clone());
+        self.by.insert(name.clone(), place);
+        Some(name)
+    }
+}
+
+/// The kind of a report by its name, if that is a plain one: nothing hidden, no directory,
+/// nothing that is encoded or may be private.
+fn report_kind(name: &str) -> Option<&'static str> {
+    let sign = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
+    let (stem, kind) = name.rsplit_once('.')?;
+    let kind = ["html", "csv"].into_iter().find(|k| *k == kind)?;
+    (!stem.is_empty()
+        && name.len() <= REPORT_NAME
+        && !name.starts_with('.')
+        && name.chars().all(sign)
+        && !workspace::is_private(name)
+        && !workspace::is_private(stem))
+    .then_some(kind)
+}
+
+/// The names of the reports that a text links, once each.
+fn links(text: &str) -> Vec<(&str, &'static str)> {
+    let mut all: Vec<(&str, &str)> = Vec::new();
+    for after in text.split("](sandbox:/mnt/data/").skip(1) {
+        let end = after.bytes().take(REPORT_NAME + 1).position(|b| b == b')');
+        let Some(name) = end.map(|end| &after[..end]) else {
+            continue;
+        };
+        let Some(kind) = report_kind(name) else {
+            continue;
+        };
+        if !all.iter().any(|(had, _)| *had == name) {
+            all.push((name, kind));
+        }
+        if all.len() == GIVEN {
+            break;
+        }
+    }
+    all
+}
+
+/// The text of a report. No link is followed anywhere on the way to it, and it must be a file of
+/// this user that has no other name. It is given whole or not at all.
+fn report_text(place: &Place) -> Result<String, Refusal> {
+    let gone = || Refusal::missing("this report cannot be shown");
+    let large = || {
+        let why = "the report is larger than 2 MiB";
+        Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", why)
+    };
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let dir = flags | OFlags::DIRECTORY;
+    let mut fd = at::open("/", dir, Mode::empty()).map_err(|_| gone())?;
+    for part in place.root.components() {
+        match part {
+            Component::RootDir => {}
+            Component::Normal(part) => {
+                fd = at::openat(&fd, part, dir, Mode::empty()).map_err(|_| gone())?;
+            }
+            _ => return Err(gone()),
+        }
+    }
+    let fd = at::openat(&fd, &place.path, flags, Mode::empty()).map_err(|_| gone())?;
+    let mut file = File::from(fd);
+    let meta = file.metadata().map_err(|_| gone())?;
+    let me = rustix::process::getuid().as_raw();
+    if !meta.is_file() || meta.uid() != me || meta.nlink() != 1 {
+        return Err(gone());
+    }
+    if meta.len() > REPORT {
+        return Err(large());
+    }
+    let mut bytes = Vec::new();
+    let read = (&mut file).take(REPORT + 1).read_to_end(&mut bytes);
+    read.map_err(|_| gone())?;
+    let now = file.metadata().map_err(|_| gone())?;
+    let of = |m: &Metadata| {
+        (
+            m.len(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    };
+    if of(&now) != of(&meta) || bytes.len() as u64 != meta.len() {
+        return Err(Refusal::busy("the report is being written; try again"));
+    }
+    let text =
+        String::from_utf8(bytes).map_err(|_| Refusal::bad("the report is not UTF-8 text"))?;
+    if text.contains('\0') || oms_core::scrub::redact(&text) != text {
+        return Err(Refusal::bad(
+            "this report may contain private or binary data",
+        ));
+    }
+    Ok(text)
 }
 
 /// What in a text may be the name of such a file, once each. With a quote or a bracket around it
@@ -150,6 +273,8 @@ impl Shown {
             dir: dir.join("pictures"),
             attached: dir.join("attachments"),
             saving: Mutex::new(()),
+            reports: Mutex::default(),
+            reported: REPORTS.into(),
         };
         let _ = clear(&shown.dir, PICTURES, plain);
         let _ = clear(&shown.attached, ATTACHMENTS, attachment_name);
@@ -166,20 +291,39 @@ impl Shown {
 
     fn name(&self, place: Place) -> Option<String> {
         let mut names = self.names.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(name) = names.of.get(&place) {
-            return Some(name.clone());
+        names.give(place)
+    }
+
+    /// The reports that an answer links, each with a name here. No file is looked at.
+    pub fn linked(&self, text: &str) -> Vec<Value> {
+        let linked = links(text);
+        if linked.is_empty() {
+            return Vec::new();
         }
-        let name = hex(&random::<16>().ok()?);
-        if names.old.len() >= NAMES
-            && let Some(old) = names.old.pop_front()
-            && let Some(place) = names.by.remove(&old)
-        {
-            names.of.remove(&place);
-        }
-        names.old.push_back(name.clone());
-        names.of.insert(place.clone(), name.clone());
-        names.by.insert(name.clone(), place);
-        Some(name)
+        let mut reports = self.reports.lock().unwrap_or_else(|e| e.into_inner());
+        linked
+            .into_iter()
+            .filter_map(|(name, kind)| {
+                let (root, path) = (self.reported.clone(), name.into());
+                let id = reports.give(Place { root, path })?;
+                Some(json!({"kind": kind, "id": id, "name": name}))
+            })
+            .collect()
+    }
+
+    /// The report that has this name here, as it is now.
+    fn report(&self, id: &str) -> Result<Value, Refusal> {
+        let place = {
+            let reports = self.reports.lock().unwrap_or_else(|e| e.into_inner());
+            reports.by.get(id).cloned()
+        };
+        let gone =
+            || Refusal::missing("this report is not known here any more; load the page again");
+        let place = place.ok_or_else(gone)?;
+        let name = place.path.to_str().ok_or_else(gone)?;
+        let kind = report_kind(name).ok_or_else(gone)?;
+        let text = report_text(&place)?;
+        Ok(json!({"name": name, "kind": kind, "text": text}))
     }
 
     /// The pictures and PDFs of the project at `root` that a text from `dir` names. It reads the
@@ -392,6 +536,30 @@ pub async fn send(
     files::reply(turn, body.await?, headers, empty)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Asked {
+    id: String,
+}
+
+/// The text of a report, for who may act and has the terminal.
+pub async fn report(
+    server: &Arc<Server>,
+    door: Door,
+    known: &Known,
+    request: Request<Incoming>,
+) -> Result<Reply, Refusal> {
+    let _place = act::begin(server, door, known, request.headers())?;
+    super::console::authorised(server, known)?;
+    let body = api::body(request, 256).await?;
+    let Ok(Asked { id }) = serde_json::from_slice(&body) else {
+        return Err(Refusal::bad("expected {\"id\": ID}"));
+    };
+    let said = reading(server, move |server| server.shown.report(&id)).await?;
+    super::console::authorised(server, known)?;
+    Ok(told(StatusCode::OK, said))
+}
+
 /// A picture for a conversation, as the page that sent it shows it.
 pub async fn pending(server: &Arc<Server>, id: &str, empty: bool) -> Result<Reply, Refusal> {
     let id = id.to_string();
@@ -446,7 +614,88 @@ pub async fn attach(
 
 #[cfg(test)]
 mod tests {
-    use super::names;
+    use super::{REPORT, Shown, hex, links, names, random};
+    use std::{fs, os::unix::fs::symlink, path::PathBuf};
+
+    /// A directory of its own, by its real place.
+    fn temp() -> PathBuf {
+        let name = format!("oms-report-{}", hex(&random::<8>().unwrap()));
+        let dir = std::env::temp_dir().join(name);
+        fs::create_dir(&dir).unwrap();
+        dir.canonicalize().unwrap()
+    }
+
+    #[test]
+    fn only_plain_links_name_reports() {
+        let text = "[a](sandbox:/mnt/data/a.html) [b](sandbox:/mnt/data/\u{d45c}_1-b.csv) \
+            [again](sandbox:/mnt/data/a.html) /mnt/data/bare.csv [x](/mnt/data/x.csv) \
+            [h](sandbox:/mnt/data/.h.csv) [d](sandbox:/mnt/data/d/e.csv) \
+            [u](sandbox:/mnt/data/../e.csv) [p](sandbox:/mnt/data/a%2eb.csv) \
+            [s](sandbox:/mnt/data/a b.csv) [t](sandbox:/mnt/data/a.pdf) \
+            [c](sandbox:/mnt/data/a.CSV) [k](sandbox:/mnt/data/secrets.csv) \
+            [q](sandbox:/mnt/data/a.csv?x) [n](sandbox:/mnt/data/.csv) \
+            [o](sandbox:/mnt/data/open.csv";
+        assert_eq!(
+            links(text),
+            [("a.html", "html"), ("\u{d45c}_1-b.csv", "csv")]
+        );
+        let long = format!("[l](sandbox:/mnt/data/{}.csv)", "a".repeat(300));
+        assert!(links(&long).is_empty());
+    }
+
+    #[test]
+    fn a_report_is_read_whole_or_not_at_all() {
+        let dir = temp();
+        let root = dir.join("data");
+        fs::create_dir(&root).unwrap();
+        let mut shown = Shown::new(&dir);
+        shown.reported = root.clone();
+        let id = |shown: &Shown, name: &str| {
+            let all = shown.linked(&format!("[r](sandbox:/mnt/data/{name})"));
+            all[0]["id"].as_str().unwrap().to_string()
+        };
+        // It has a name before there is a file, which is not looked at then.
+        let a = id(&shown, "a.csv");
+        assert!(shown.report(&a).is_err());
+        fs::write(root.join("a.csv"), "x,y\n").unwrap();
+        assert_eq!(shown.report(&a).ok().unwrap()["text"], "x,y\n");
+        assert_eq!(id(&shown, "a.csv"), a);
+        // The other endpoints do not know it.
+        assert!(shown.names.lock().unwrap().by.is_empty());
+        assert!(shown.report("0").is_err());
+
+        symlink(root.join("a.csv"), root.join("link.csv")).unwrap();
+        fs::create_dir(root.join("dir.csv")).unwrap();
+        fs::write(root.join("bytes.csv"), [0xff]).unwrap();
+        fs::write(root.join("binary.csv"), [0]).unwrap();
+        fs::write(
+            root.join("private.html"),
+            "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
+        )
+        .unwrap();
+        fs::write(root.join("large.csv"), vec![b'a'; REPORT as usize + 1]).unwrap();
+        for name in [
+            "link.csv",
+            "dir.csv",
+            "bytes.csv",
+            "binary.csv",
+            "private.html",
+            "large.csv",
+            "none.csv",
+        ] {
+            assert!(shown.report(&id(&shown, name)).is_err(), "{name}");
+        }
+        fs::hard_link(root.join("a.csv"), root.join("other.csv")).unwrap();
+        assert!(shown.report(&a).is_err());
+        fs::remove_file(root.join("other.csv")).unwrap();
+        assert!(shown.report(&a).is_ok());
+
+        // Nor through a link on the way.
+        symlink(&root, dir.join("way")).unwrap();
+        shown.reported = dir.join("way");
+        assert!(shown.report(&id(&shown, "a.csv")).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn names_are_found_in_words_quotes_and_links() {

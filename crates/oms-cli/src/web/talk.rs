@@ -189,9 +189,19 @@ struct Entry {
     tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed: Option<bool>,
-    /// The pictures and PDFs of the project that it names. OMS looks for them, not Pi.
+    /// The pictures and PDFs of the project that it names, and the reports that an answer links.
+    /// OMS looks for them, not Pi.
     #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
     files: Vec<Value>,
+}
+
+impl Entry {
+    /// Adds the reports that it links, if it is an answer.
+    fn link(&mut self, shown: &shown::Shown) {
+        if matches!(self.kind, Kind::Assistant) {
+            self.files.extend(shown.linked(&self.text));
+        }
+    }
 }
 
 /// The end of the answer that is being written.
@@ -1149,6 +1159,7 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
             entry.files = server
                 .shown
                 .named(&text.join("\n"), dir, root.unwrap_or(dir));
+            entry.link(&server.shown);
         }
         let mut session = said.row(twice, own.get(&*said.cwd), &terminals);
         // Only known IDs, never command text or a URL supplied by a socket.
@@ -1214,4 +1225,30 @@ pub async fn picture(
 #[derive(Deserialize)]
 struct Held {
     size: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Entry, shown::Shown};
+    use serde_json::json;
+    use std::path::Path;
+
+    #[test]
+    fn only_an_answer_links_reports() {
+        let shown = Shown::new(Path::new("/nonexistent"));
+        for (kind, many) in [("assistant", 1), ("user", 0), ("tool", 0)] {
+            let entry = json!({
+                "id": "a",
+                "at": 0,
+                "kind": kind,
+                "cut": 0,
+                "images": 0,
+                "text": "[r](sandbox:/mnt/data/r.html)",
+                "files": [{"kind": "html", "id": "forged"}],
+            });
+            let mut entry: Entry = serde_json::from_value(entry).unwrap();
+            entry.link(&shown);
+            assert_eq!(entry.files.len(), many, "{kind}");
+        }
+    }
 }

@@ -552,6 +552,29 @@ link in it leads to, one whose name often holds keys, and one that is not what i
 gets none, nor does any where OMS knows no project. A report of a run names files only if they are
 here: not for one on another machine, nor for a patch that was not applied.
 
+### HTML and CSV in the viewer
+
+In a registered project's conversation, click a report link in a Pi answer, for example
+`[Overview](sandbox:/mnt/data/overview.html)` or `[Rows](sandbox:/mnt/data/results.csv)`.
+**Viewer** opens beside the conversation. Open up to six reports in tabs, expand the panel,
+scroll wide tables sideways and close each file with its own **×**. Switching tabs keeps the
+snapshot. Close and reopen the file to read it again. Closing the panel, changing conversations
+or losing access clears the previews. They are not stored in browser storage or sent to Pi.
+
+These files are **outside the project**. Reading one requires a login with web terminal access
+on that request, but does not start a shell. The server recognizes up to 12 links per answer.
+Only a click requests the file (`POST /api/v1/report` with a server-issued ID, not a path).
+It must be on this web host directly in `/mnt/data`, owned by this user, regular, with no
+symlink or extra hard link. Use letters, digits, dots, hyphens and underscores in a non-hidden
+name up to 200 bytes, ending in `.html` or `.csv`. No remote fetch, subdirectories or URL
+encoding. Do not link sensitive data: name and secret checks cannot identify every secret.
+A report is read as UTF-8, up to 2 MiB, and rejected rather than truncated if too large.
+
+HTML is a static text and table preview in the site's style, not a live page. Scripts, external
+resources, original styles, links and forms are not enabled. CSV uses the first row as headings;
+quoted line breaks are supported and formulas stay text. Very large tables and deeply nested
+reports may not fit the viewer's element limits.
+
 ## Notices
 
 The inbox begins with what wants a decision: a patch that nobody has decided on, also one whose
@@ -606,7 +629,7 @@ patch that waits or a login that is needed: for those look into the inbox.
 16 logins are kept, here and through Tailscale together: one more ends the oldest. 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
 and 8 agents or conversations that are followed at once; more get "busy". Of connections without a login
 the oldest ends when a 49th comes, here and through Tailscale each. 4 actions are under way at
-once and 30 begin within a minute, and 4 downloads run at once; pictures wait for their turn. A picture that is sent has up to 3 MiB. A report is cut after 256 KiB, and
+once and 30 begin within a minute, and 4 downloads run at once; pictures wait for their turn. A picture that is sent has up to 3 MiB. A worker's text report is cut after 256 KiB, and
 of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 `oms result ID --patch` print all of it.
 

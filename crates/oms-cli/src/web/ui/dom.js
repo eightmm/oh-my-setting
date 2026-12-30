@@ -1,5 +1,5 @@
-// Building and updating the page. Every string from the server passes `clean` here, and
-// becomes a text node or a plain attribute: there is no innerHTML in this folder.
+// Building and updating the page. Server strings pass `clean` here and become text nodes
+// or plain attributes. Even static reports are rebuilt, never inserted as HTML into this page.
 
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[ -/]*[0-~]/g;
 // What `scrub::visible` in the core drops, shown here instead: it could hide words or turn them round.
@@ -42,6 +42,7 @@ const ICONS = {
   home: "M4 11l8-7 8 7v9h-5v-6H9v6H4z",
   inbox: "M4 13l3-8h10l3 8v6H4zM4 13h5l1 3h4l1-3h5",
   projects: "M3 6h6l2 2h10v11H3z",
+  file: "M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h5",
   machines: "M4 4h16v7H4zM4 13h16v7H4zM7.5 7.5h.01M7.5 16.5h.01",
   clusters: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
   plans: "M11 4a8.5 8.5 0 1 0 9 9h-9zM15 2a7 7 0 0 1 7 7h-7z",

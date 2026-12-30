@@ -541,6 +541,8 @@ h3:has(.fold) { display: contents; }
 .entries, .now, .console:not(.shell-panel) .console-body { font-size: calc(1rem * var(--scale)); line-height: 1.5; }
 .entries { list-style: none; }
 .talk .report { max-width: none; }
+.report .preview { display: inline-flex; vertical-align: middle; align-items: center; gap: 8px; max-width: 100%; margin: 3px 0; padding: 4px 9px; text-align: left; color: var(--accent); font-size: .92em; font-weight: 550; overflow-wrap: anywhere; white-space: normal; }
+.preview > span { flex: none; padding: 2px 5px; border-radius: 4px; background: var(--press); color: var(--dim); letter-spacing: .03em; font-size: 11px; }
 .entries > li, .now > * { padding: 8px 0; }
 .talk .assistant :is(.listing, .listing pre, .math.display) { --under: var(--raise); background-color: var(--raise); }
 .entries > [hidden] { display: none; }
@@ -617,7 +619,7 @@ p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding
   .voice-settings { position-anchor: --voice; position-area: top span-left; inset: auto; margin-bottom: 8px; }
 }
 .slash { position: relative; height: 0; }
-.slash > .commands { position: absolute; left: 0; bottom: 6px; width: min(100%, 340px); z-index: 3; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; margin: 0; max-height: max(84px, min(204px, 35dvh)); overflow: hidden auto; overscroll-behavior: contain; padding: 4px; background: var(--sheet); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 3px 14px rgb(12 24 32 / .14); }
+.slash > .commands { position: absolute; left: 0; bottom: 6px; width: min(100%, 340px); z-index: 3; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; margin: 0; max-height: clamp(72px, 35dvh, 200px); overflow: hidden auto; overscroll-behavior: contain; padding: 4px; background: var(--sheet); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 3px 14px rgb(12 24 32 / .14); }
 .slash > .commands > * { flex: none; }
 .commands span { padding: 0 8px; font-size: 12px; line-height: 20px; }
 .commands button { border: 0; text-align: left; }
@@ -905,6 +907,39 @@ main:has(.console) { max-width: none; }
 }
 .console-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; padding: 14px 16px 24px; overflow: auto; }
 .console-body > .tools { margin: 0; justify-content: space-between; }
+/* Reports belong to this conversation, not to the shell or its keyboard. */
+@container (max-width: 475px) {
+  .console-head .ways:has([data-tab=viewer]) .icon { display: none; }
+  .console-head .ways:has([data-tab=viewer]) button { padding-inline: 6px; }
+}
+@container (max-width: 350px) {
+  .console-head .ways:has([data-tab=viewer]) button:not([aria-pressed=true]) span { display: none; }
+  .console-head .ways:has([data-tab=viewer]) button:not([aria-pressed=true]) .icon { display: block; }
+  .console-head .ways:has([data-tab=viewer]) button { min-width: 36px; }
+}
+.console-body:has(> .documents) { gap: 0; padding: 0; overflow: hidden; }
+.documents { display: flex; flex: none; gap: 4px; padding: 6px 12px; overflow-x: auto; scrollbar-width: thin; border-bottom: 1px solid var(--line); }
+.documents > div { display: flex; flex: none; align-items: center; border-radius: 8px; }
+.documents > div:has([aria-pressed=true]) { background: var(--press); color: var(--accent); }
+.documents button { padding: 3px 7px; background: transparent; border: 0; font-size: 13px; }
+.documents button:first-child { max-width: min(205px, 55vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.documents .icon { width: 15px; height: 15px; vertical-align: middle; }
+.report-slot { flex: 1; min-height: 0; }
+.document { height: 100%; overflow: auto; overscroll-behavior: contain; padding: 16px; overflow-wrap: anywhere; }
+.document:focus-visible { outline-offset: -3px; }
+.report-content { line-height: 1.6; font-size: .94em; }
+.report-content :is(h2, h3, h4, p, pre, ul, ol, details, .report-table) { margin: 0 0 12px; }
+.report-content :is(ul, ol) { padding-left: 1.4em; }
+.report-content pre { white-space: pre-wrap; }
+.console .report-content h2 { font-size: 1.22em; line-height: 1.35; }
+.report-content .report-table { overflow: auto; border: 1px solid var(--line); border-radius: 9px; }
+.report-content table { width: max-content; min-width: 100%; font-size: .93em; font-variant-numeric: tabular-nums; }
+.report-content :is(td, th) { padding: 7px 10px; max-width: 34ch; white-space: pre-wrap; }
+.report-content th { background: var(--press); color: var(--ink); font-size: 1em; }
+.report-content tbody tr:hover { background: var(--raise); }
+.report-content.csv .report-table { max-height: 100%; }
+.report-content.csv { height: 100%; }
+.report-content.csv th { position: sticky; top: 0; }
 .console-body section { margin-top: 18px; }
 .console-body > section:first-child { margin-top: 0; }
 .console-body h2 { font-size: 14px; }
@@ -995,6 +1030,7 @@ body:has(.console.expanded) { overflow: hidden; }
   .console .expand { display: none; }
   .programs button, .programs summary { min-height: 40px; }
   .programs select { min-height: 36px; font-size: 16px; }
+  .slash > .commands { max-height: clamp(72px, 35dvh, 190px); }
   .standing :is(select, button), .newest { min-height: 40px; }
   /* A conversation has the window for itself: the ways to the other pages are in the list at the left. */
   :root:has([data-page^="session "]) { --foot: env(safe-area-inset-bottom, 0px); }

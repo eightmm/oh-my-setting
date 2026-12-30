@@ -64,7 +64,10 @@ pub const PATCH_READ: usize = 8 * 1024 * 1024;
 pub fn posts(path: &str) -> bool {
     let path = path.strip_prefix(V1);
     path.is_some_and(|p| {
-        matches!(p, "login" | "logout" | "pictures" | "attachments") || act::verb(p).is_some()
+        matches!(
+            p,
+            "login" | "logout" | "pictures" | "attachments" | "report"
+        ) || act::verb(p).is_some()
     })
 }
 
@@ -111,6 +114,9 @@ pub async fn route(
     }
     if path == "attachments" {
         return shown::attach(server, door, &known, request).await;
+    }
+    if path == "report" {
+        return shown::report(server, door, &known, request).await;
     }
     if let Some((verb, id)) = act::verb(path).or(today.then_some((act::Verb::Today, ""))) {
         return act::act(server, door, known, verb, id, request).await;

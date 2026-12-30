@@ -2124,6 +2124,44 @@ esac
 
       const draft = page.locator(".write textarea");
       await draft.fill("keep this draft");
+      // Real Pi socket and report receipts; synthetic responses only, never read a host report.
+      const reports = [
+        { name: "overview.html", kind: "html", text: '<style>body{display:none}</style><h1>Overview</h1><p style="color:red">Static</p><script>throw Error()</script><a href="/probe">Plain</a><img src="/probe"><iframe src="/probe"></iframe><table><tr><td>Cell</td></tr></table>' },
+        { name: "results.csv", kind: "csv", text: '\uFEFFName,Value,Note\r\n"Sample, A",42,"line one\nline ""two"""\r\n=1+2,<b>x</b>,\r\n' },
+      ];
+      const requests = [];
+      let probes = 0;
+      await page.route("**/probe", (route) => { probes++; return route.abort(); });
+      await page.route("**/api/v1/report", async (route) => {
+        const req = route.request();
+        requests.push([req.method(), req.headers()["x-oms-act"], req.postDataJSON()]);
+        return route.fulfill({ json: reports[requests.length - 1] ?? {} });
+      });
+      pi.say("assistant", "[Overview](sandbox:/mnt/data/overview.html) · [Results](sandbox:/mnt/data/results.csv) · [Outside](sandbox:/mnt/data/../no.csv)");
+      const links = page.locator(".entries button.preview");
+      await t.until("two report links, neither prefetched", async () => await links.count() === 2 && !requests.length);
+      await links.first().click();
+      const content = page.locator(".report-content");
+      await content.locator("td").waitFor();
+      ok("HTML is static and has no links, styles or requests", (await content.innerText()).includes("Static")
+        && !(await content.locator("style,script,a,img,iframe,[style]").count()) && !probes);
+      await links.last().click();
+      await page.locator(".report-content.csv").waitFor();
+      const cells = await content.locator("td").allTextContents();
+      ok("CSV quotes, line breaks, empty cells and formulas stay text", JSON.stringify(cells) === JSON.stringify(["Sample, A", "42", 'line one\nline "two"', "=1+2", "<b>x</b>", ""]), JSON.stringify(cells));
+      await page.setViewportSize({ width: 320, height: 440 });
+      await page.locator('.documents button:text-is("overview.html")').click();
+      await page.locator(".report-content.html").waitFor();
+      ok("viewer fits a phone with all four controls", await page.locator(".console-head").evaluate((el) =>
+        el.scrollWidth <= el.clientWidth && el.querySelectorAll("[data-tab]").length === 4
+        && [...el.querySelectorAll("[data-tab]")].every((b) => b.offsetWidth && b.getBoundingClientRect().right <= el.querySelector(".dismiss").getBoundingClientRect().left)));
+      await page.getByRole("button", { name: "Close overview.html" }).click();
+      await page.locator(".report-content.csv").waitFor();
+      await page.getByRole("button", { name: "Close results.csv" }).click();
+      await t.until("closing the last report returns to the draft", async () => !(await page.locator(".console").count()) && await draft.inputValue() === "keep this draft");
+      ok("only two opaque requests, no send", requests.length === 2 && requests.every(([method, header, body]) => method === "POST"
+        && header === "1" && Object.keys(body).join() === "id" && /^[a-f0-9]{32}$/.test(body.id)) && requests[0][2].id !== requests[1][2].id && !pi.got.length && !probes);
+      await page.setViewportSize({ width: 1440, height: 900 });
 
       const list = Promise.withResolvers();
       const actions = [];

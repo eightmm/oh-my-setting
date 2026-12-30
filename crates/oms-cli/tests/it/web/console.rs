@@ -313,10 +313,23 @@ fn a_pane_is_of_its_login_and_only_a_terminal_login_has_one() {
     assert_eq!(after.seq, mine.seq);
     assert!(!after.screen.contains("spy"), "{}", after.screen);
 
+    // Host reports need the same grant and an opaque server-issued id, never a path.
+    let report = |who: &Web, headers: &str| {
+        who.send("POST", "/api/v1/report", headers, r#"{"id":"unknown"}"#)
+    };
+    assert_eq!(web.get("/api/v1/report").status, 405);
+    assert_eq!(report(&web, &web.ours()).status, 404);
+    let path = r#"{"id":"unknown","path":"/mnt/data/a.csv"}"#;
+    assert_eq!(
+        web.send("POST", "/api/v1/report", &web.ours(), path).status,
+        400
+    );
+
     // Logins that may not have a terminal: one that acts and one that only reads.
     let ask = json!({"action": "open", "program": "shell"});
     for flags in [&["--control"][..], &[]] {
         let less = another(rig, &web, flags);
+        assert_eq!(report(&less, &less.ours()).status, 403);
         for body in [&ask, &look] {
             let got = terminal(&less, &project, body);
             assert_eq!(got.status, 403, "{flags:?}: {}", got.body);
@@ -333,6 +346,7 @@ fn a_pane_is_of_its_login_and_only_a_terminal_login_has_one() {
         format!("{origin}{kind}"),
         format!("Origin: http://127.0.0.1:1\r\n{ACTS}"),
     ] {
+        assert_eq!(report(&web, &headers).status, 403);
         let got = web.send("POST", &path, &headers, &look.to_string());
         assert_eq!(got.status, 403, "{headers}: {}", got.body);
         assert!(!got.body.contains(secret), "{}", got.body);
@@ -340,6 +354,7 @@ fn a_pane_is_of_its_login_and_only_a_terminal_login_has_one() {
     let mut none = another(rig, &web, &[]);
     none.cookie.clear();
     assert_eq!(terminal(&none, &project, &look).status, 401);
+    assert_eq!(report(&none, &none.ours()).status, 401);
 }
 
 #[cfg(target_os = "linux")]

@@ -76,6 +76,9 @@ export class Console {
     this.draw = draw;
     this.open = false;
     this.tab = "agents";
+    this.reports = [];
+    this.pending = 0;
+    this.notice = null;
     this.chose = false; // opened or closed by the reader while no project was known
     this.run = null; // {id, view}: the run that is read in the panel
     this.epoch = 0; // what was asked before a reset is dropped
@@ -116,12 +119,13 @@ export class Console {
       this.unmount();
       this.expanded = false;
     }
+    if (tab === "viewer" && this.tab !== tab) this.previous = this.tab;
     this.open = true;
     this.tab = tab;
     this.before = null;
     this.look(null);
     this.chose = !this.id;
-    if (!restore) keepPanel(this.id, { open: true, tab });
+    if (!restore && tab !== "viewer") keepPanel(this.id, { open: true, tab });
     this.read();
   }
 
@@ -148,6 +152,7 @@ export class Console {
 
   /// `told` by the reader, or because the conversation is left.
   close(told) {
+    this.clearReports();
     if (this.open) document.removeEventListener("visibilitychange", this.heard);
     if (told) {
       this.chose = !this.id;
@@ -165,7 +170,7 @@ export class Console {
 
   choose(width) {
     if (!validId(this.id)) this.loose = width;
-    else keepPanel(this.id, { open: true, tab: this.tab, width });
+    else keepPanel(this.id, { open: true, tab: this.tab === "viewer" ? this.previous : this.tab, width });
   }
 
   /// The least and the most that the panel may take of the workspace. Where that is tight, both sides give.
@@ -358,6 +363,14 @@ export class Console {
     this.split(this.open ? main.querySelector(".with-console") : null);
     const panel = this.open && main.querySelector(".console-body");
     if (panel && this.run) this.run.view.drawn(panel);
+    if (panel && this.tab === "viewer") {
+      const slot = panel.querySelector('[data-slot="report"]');
+      if (slot && slot.firstChild !== this.selected.page) {
+        slot.replaceChildren(this.selected.page);
+        panel.querySelector('.documents [aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+        this.selected.page.scrollTop = this.selected.top ?? 0;
+      }
+    }
     if (panel && this.placed !== this.run) {
       // The focus goes along: to what was opened, or back to where it was opened from.
       const at = panel.querySelector(this.run ? "h1" : `[data-key="${this.left}"]`);
@@ -525,6 +538,7 @@ export class Console {
   render(allowed, session, active) {
     if (Boolean(allowed) !== this.allowed) {
       this.allowed = Boolean(allowed);
+      this.clearReports();
       this.forget();
     }
     if (!this.open) return null;
@@ -545,9 +559,62 @@ export class Console {
 
   /// The ways into the panel: in the head of the conversation, and in its own while it is open.
   tabs(active) {
-    return h("div.choice.ways", { role: "group", "aria-label": "Panel" }, TABS.map(([tab, text, sign]) =>
+    const tabs = this.reports.length ? [...TABS, ["viewer", "Viewer", "file"]] : TABS;
+    return h("div.choice.ways", { role: "group", "aria-label": "Panel" }, tabs.map(([tab, text, sign]) =>
       h("button", { type: "button", "data-tab": tab, title: text, "aria-label": tab === "agents" && active ? `${text}, at work` : text, "aria-pressed": String(this.open && tab === this.tab),
         onclick: () => this.show(tab) }, icon(sign ?? tab), h("span", null, text), tab === "agents" && active && h("i.signal"))));
+  }
+
+  // Only in this conversation. No paths, file contents or viewer tabs in browser storage.
+  clearReports() {
+    if (this.tab === "viewer") this.tab = this.previous;
+    this.reports = [];
+    this.selected = this.notice = null;
+  }
+
+  async preview(file) {
+    const warn = (message) => { this.notice = message; this.draw(); };
+    this.notice = null;
+    if (!this.allowed || !this.id) return warn("Viewing host reports requires terminal access for this login.");
+    let doc = this.reports.find((r) => r.id === file.id);
+    if (!doc) {
+      if (this.reports.length >= 6 || this.pending >= 6) return warn("Close a report or wait for one to finish loading.");
+      doc = { id: file.id, name: file.name, page: h("article.document", { tabindex: "0", "aria-label": file.name }) };
+      doc.page.onscroll = () => { if (doc.page.isConnected) doc.top = doc.page.scrollTop; };
+      this.reports.push(doc);
+    }
+    this.selected = doc;
+    this.show("viewer");
+    if (doc.page.firstChild) return;
+    doc.page.append(note("quiet", "Loading…"));
+    this.pending++;
+    try {
+      const [{ report }, data] = await Promise.all([import("./report.js"), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
+      if (!this.reports.includes(doc)) return;
+      if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error("Unexpected report response.");
+      doc.page.replaceChildren(report(data.kind, data.text));
+    } catch (error) {
+      if (!this.reports.includes(doc)) return;
+      doc.page.replaceChildren(note("bad", "Cannot preview this file: ", error.message),
+        button("Retry", () => { doc.page.replaceChildren(); this.preview(file); }));
+    } finally { this.pending--; }
+  }
+
+  drop(doc) {
+    this.reports = this.reports.filter((r) => r !== doc);
+    if (!this.reports.length) this.back();
+    else {
+      if (this.selected === doc) this.selected = this.reports.at(-1);
+      this.draw();
+    }
+  }
+
+  viewer() {
+    return [h("div.documents", { role: "group", "aria-label": "Open reports" }, this.reports.map((doc) =>
+      h("div", { "data-key": doc.id }, h("button", { type: "button", title: doc.name, "aria-pressed": String(doc === this.selected),
+        onclick: () => { this.selected = doc; this.draw(); } }, doc.name),
+      h("button", { type: "button", "aria-label": `Close ${doc.name}`, onclick: () => this.drop(doc) }, icon("close"))))),
+    h("div.report-slot", { "data-slot": "report" })];
   }
 
   /// Only the visible page joins the same live updates as project history. No pane polling here.
