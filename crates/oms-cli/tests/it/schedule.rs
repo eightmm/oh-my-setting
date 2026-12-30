@@ -30,11 +30,12 @@ fn old_lost_fire(rig: &Rig, id: &str) {
 }
 
 #[test]
-fn one_time_reminders_of_a_session_end_after_twenty_in_a_day() {
+fn one_time_schedules_of_a_session_end_after_twenty_in_a_day() {
     let rig = Rig::new();
+    rig.put("no-systemd", "");
     let mut c = rig.serve();
     let remind = |session: &str| json!({"session": session, "cwd": cwd(&rig), "in_minutes": 30, "remind": "look again"});
-    for at in 0..20 {
+    for at in 0..19 {
         let set = c.call("schedule.set", remind("s1")).unwrap();
         // One that has fired still counts: a reminder can set the next.
         if at == 9 {
@@ -47,6 +48,10 @@ fn one_time_reminders_of_a_session_end_after_twenty_in_a_day() {
         }
         assert_eq!(set["needs_approval"], false);
     }
+    // An agent counts as a reminder does: each may start the next.
+    let agent = |session: &str| json!({"session": session, "cwd": cwd(&rig), "in_minutes": 30, "task": "look again"});
+    c.call("schedule.set", agent("s1")).unwrap();
+    assert!(c.call("schedule.set", agent("s1")).is_err());
     let error = c.call("schedule.set", remind("s1")).unwrap_err();
     assert_eq!(error["data"]["kind"], "limit_reached", "{error}");
     assert!(error["message"].as_str().unwrap().contains("tell the user"));
@@ -208,6 +213,21 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
             .contains("another schedule")
     );
     yes["digest"] = shown["digest"].clone();
+    for (key, changed) in [
+        ("task", json!("different task")),
+        ("session", json!("s2")),
+        ("cwd", json!(rig.home)),
+        ("provider", json!("claude")),
+        ("approved", json!(false)),
+    ] {
+        let mut other = yes.clone();
+        other[key] = changed;
+        assert!(c.call("schedule.set", other).is_err(), "{key}");
+    }
+    let mut stranger = rig.serve();
+    assert!(stranger.call("schedule.set", yes.clone()).is_err());
+    drop(stranger);
+    assert!(rig.schedules().is_empty());
     let id = c.call("schedule.set", yes.clone()).unwrap()["schedule"]["id"]
         .as_str()
         .unwrap()
