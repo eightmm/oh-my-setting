@@ -77,6 +77,24 @@ impl Drop for Desk {
     }
 }
 
+/// A process that stands still until this is dropped, also by a failing test: nothing else
+/// could end a tmux server that does not answer.
+struct Stopped(String);
+
+impl Stopped {
+    fn new(pid: &str) -> Self {
+        let sent = Command::new("kill").args(["-STOP", pid]).status();
+        assert!(sent.unwrap().success());
+        Self(pid.into())
+    }
+}
+
+impl Drop for Stopped {
+    fn drop(&mut self) {
+        let _ = Command::new("kill").args(["-CONT", &self.0]).status();
+    }
+}
+
 /// A server with terminals, and a login that may use them.
 fn terminals(rig: &Rig) -> Web {
     let mut web = Web::with(rig, &["--control", "--terminal"]);
@@ -124,7 +142,7 @@ fn pane(got: &Got) -> Pane {
     Pane {
         id: said("pane"),
         seq: body["seq"].as_u64().unwrap_or_else(|| panic!("{body}")),
-        screen: said("screen"),
+        screen: strip_sgr(&said("screen")),
     }
 }
 
@@ -134,15 +152,23 @@ fn open(web: &Web, project: &str) -> Pane {
 }
 
 fn screen(web: &Web, project: &str, id: &str) -> Pane {
-    let body = json!({"action": "screen", "pane": id});
+    let body = json!({"action": "view", "pane": id});
     pane(&terminal(web, project, &body))
 }
 
 /// `what` is `{"text": ...}` or `{"key": ...}`.
 fn input(web: &Web, project: &str, id: &str, seq: u64, what: Value) -> Got {
-    let mut body = json!({"action": "input", "pane": id, "seq": seq});
-    let all = body.as_object_mut().unwrap();
-    all.extend(what.as_object().unwrap().clone());
+    let data = match (what["text"].as_str(), what["key"].as_str()) {
+        (Some(line), None) => format!("{line}\r"),
+        (None, Some("Up")) => "\x1b[A".into(),
+        (None, Some("Down")) => "\x1b[B".into(),
+        (None, Some("Right")) => "\x1b[C".into(),
+        (None, Some("Left")) => "\x1b[D".into(),
+        (None, Some("Enter")) => "\r".into(),
+        (None, Some("C-c")) => "\x03".into(),
+        _ => panic!("{what}"),
+    };
+    let body = json!({"action": "type", "pane": id, "seq": seq, "data": data});
     terminal(web, project, &body)
 }
 
@@ -217,16 +243,6 @@ fn a_shell_takes_each_line_once_and_nothing_typed_is_logged() {
         let twice = json!({"text": "printf '<%s>\\n' twice"});
         denied(&input(&web, &project, &at.id, seq, twice), "<twice>");
     }
-    for what in [
-        json!({"text": "printf '<%s>\\n' two\nprintf '<%s>\\n' lines"}),
-        json!({"key": "C-d"}),
-        json!({"key": "printf"}),
-        json!({"text": "x", "key": "Enter"}),
-        json!({}),
-    ] {
-        let got = input(&web, &project, &at.id, at.seq, what.clone());
-        assert_eq!(got.status, 400, "{what}: {}", got.body);
-    }
     assert_eq!(screen(&web, &project, &at.id).seq, at.seq, "none counted");
 
     // Keys. What the child prints shows that it is there to be interrupted.
@@ -241,9 +257,7 @@ fn a_shell_takes_each_line_once_and_nothing_typed_is_logged() {
         json!({"text": "printf '<%s>\\n' after"}),
     );
     let seen = shows(&web, &project, &at.id, "<after>");
-    for never in ["<twice>", "<two>", "<lines>"] {
-        assert!(!seen.contains(never), "{seen}");
-    }
+    assert!(!seen.contains("<twice>"), "{seen}");
     // A line from the history runs again.
     typed(&web, &project, &mut at, json!({"text": "clear"}));
     for key in ["Up", "Up", "Enter"] {
@@ -257,7 +271,7 @@ fn a_shell_takes_each_line_once_and_nothing_typed_is_logged() {
     // The shell ends; what is opened then is a new one.
     typed(&web, &project, &mut at, json!({"text": "exit"}));
     eventually("the old pane is gone", || {
-        terminal(&web, &project, &json!({"action":"screen", "pane":at.id})).status == 404
+        terminal(&web, &project, &json!({"action":"view", "pane":at.id})).status == 404
     });
     let mut new = open(&web, &project);
     assert_ne!(at.id, new.id);
@@ -296,7 +310,7 @@ fn a_pane_is_of_its_login_and_only_a_terminal_login_has_one() {
 
     let other = another(rig, &web, &["--control", "--terminal"]);
     let spy = json!({"text": "printf '<%s>\\n' spy"});
-    let look = json!({"action": "screen", "pane": mine.id});
+    let look = json!({"action": "view", "pane": mine.id});
     // Before the other one has a pane of its own.
     denied(&terminal(&other, &project, &look), secret);
     denied(
@@ -377,7 +391,7 @@ fn only_known_programs_start_and_no_session_of_before_is_reached() {
     let web = terminals(rig);
     let project = project(&web, rig);
     for id in ["%0", "0", "decoy", "=decoy:", "decoy:0.0", "@0", "$0", ""] {
-        let look = json!({"action": "screen", "pane": id});
+        let look = json!({"action": "view", "pane": id});
         denied(&terminal(&web, &project, &look), "SENTINEL");
         let intrude = json!({"text": "intruder"});
         denied(&input(&web, &project, id, 0, intrude), "SENTINEL");
@@ -474,7 +488,7 @@ exec "$HOME/probe/$name" "$@"
         }
         let closed = Instant::now() + WAIT;
         loop {
-            let got = terminal(&web, &id, &json!({"action":"screen","pane":pane}));
+            let got = terminal(&web, &id, &json!({"action":"view","pane":pane}));
             assert_eq!(got.status, 200, "{name}: {}", got.body);
             if got.json()["screen"]
                 .as_str()
@@ -917,10 +931,42 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
     let before = log();
     assert_eq!(shells(&web, &id), all);
     assert_eq!(log(), before);
+    let said = before.clone().unwrap();
+    assert_eq!(
+        said.matches(r#""what":"open""#).count(),
+        said.lines().count()
+    );
 
     let line = json!({"text": "printf '<%s>\\n' in-second"});
     typed(&web, &id, &mut second, line);
     shows(&web, &id, &second.id, "<in-second>");
+    assert_eq!(log(), before, "nor is what is typed");
+
+    // A terminal that does not answer refuses what comes meanwhile, and holds up no other.
+    let socket = format!("oms-web-{}", last.id);
+    let server = text(&desk.tmux(&socket, &["display-message", "-p", "#{pid}"]));
+    let until = Instant::now() + WAIT;
+    loop {
+        let stopped = Stopped::new(server.trim());
+        let (both, waited) = std::thread::scope(|scope| {
+            let look = || view_raw(&web, &id, &last.id).status;
+            let both = [scope.spawn(look), scope.spawn(look)];
+            eventually("one of two waits for tmux and the other is refused", || {
+                both.iter().any(|b| b.is_finished())
+            });
+            typed(&web, &id, &mut second, json!({"key": "Enter"}));
+            let waited = both.iter().any(|b| !b.is_finished());
+            drop(stopped);
+            (both.map(|b| b.join().unwrap()), waited)
+        });
+        // On a busy host tmux may have been given up before that.
+        if both.contains(&504) && Instant::now() < until {
+            continue;
+        }
+        assert!(waited, "none was waiting");
+        assert!(both.contains(&503) && both.contains(&200), "{both:?}");
+        break;
+    }
     all["shells"][1]["seq"] = json!(second.seq);
     let untouched = screen(&web, &id, &first.id);
     assert_eq!(untouched.seq, first.seq);
