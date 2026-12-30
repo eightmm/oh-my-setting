@@ -4444,6 +4444,26 @@ per plan, not once for quality and again across categories for speed. Run
 `cargo test -p oms-cli --test it only_recent_judged_work_breaks_an_otherwise_equal_route`.
 This is a routing regression test, not a measured speedup on live providers.
 
+Release builds with `web`, `068d1305` → `28a05f170`, on one workstation:
+19,973,216 → 19,973,408 bytes. Rust source +8 lines and Pi source +10,
+no dependency change. `scripts/route-bench.py`'s `fixture`, `process` and
+`seed` with three allowed fallbacks, fake providers, two warm servers,
+`ask` with `subscription-only`, 24 observations per arm per row, alternating
+which went first. Same provider order on every pair in this timing fixture.
+Cold starts used a new process, not a cold filesystem. Times in ms:
+
+| Operation | Mean before → after | Median | p95 (nearest rank) | Max |
+|---|---:|---:|---:|---:|
+| `--json agents`, empty | 1.825 → 1.908 | 1.835 → 1.981 | 2.037 → 2.245 | 2.286 → 2.349 |
+| `route.resolve`, empty | .306 → .325 | .331 → .344 | .371 → .425 | .384 → .427 |
+| Same with category | .335 → .329 | .348 → .339 | .400 → .414 | .464 → .419 |
+| `route.resolve`, 10k plain rows | 11.385 → 11.824 | 10.945 → 10.512 | 13.953 → 16.951 | 15.690 → 17.362 |
+| Same with category | 11.452 → 11.204 | 10.796 → 10.808 | 15.473 → 15.522 | 15.544 → 16.277 |
+
+Sampled server peak RSS was 39,227,392 → 38,420,480 bytes. The small
+sample shows worse tail times on some paths, including 21% higher p95 on
+the unlabelled large fixture. No general speed or memory win is claimed.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),
