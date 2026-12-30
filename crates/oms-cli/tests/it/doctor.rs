@@ -644,27 +644,6 @@ fn a_command_that_waits_for_the_stop_signal_ends_its_own_way() {
         assert!(!alive(&worker), "{signal}: the worker is left");
         assert_eq!(the_run(&rig).unwrap()["status"], "cancelled", "{signal}");
     }
-    // What `bench` measures goes with it.
-    let rig = Rig::new();
-    let mut bench = rig.command();
-    bench
-        .args([
-            "bench",
-            "speed",
-            "--metric",
-            "rate",
-            "--",
-            "echo $$ >pid; exec sleep 77",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let bench = bench.spawn().unwrap();
-    let measured = || fs::read_to_string(rig.repo.join("pid")).unwrap_or_default();
-    eventually("the command runs", || !measured().is_empty());
-    send("-TERM", bench.id());
-    let out = bench.wait_with_output().unwrap();
-    assert_eq!(out.status.code(), Some(130));
-    eventually("the command is gone", || !alive(&measured()));
 }
 
 #[test]

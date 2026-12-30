@@ -826,7 +826,7 @@ model: the session's goal (its objective, state, turns and last check), that non
 why it cannot be read; the goal, what is left and the next step
 of the last handoff brief on this branch; the repository and its uncommitted files, GitHub's last answer
 for the commit, this session's running, failed and finished agents and jobs (a few of each),
-patches and paid approvals that wait for the user, and the last record of each benchmark.
+and patches and paid approvals that wait for the user.
 The full recap is on demand. During Pi's pre-compaction hook OMS collects
 only candidate run IDs from the branch Pi is summarizing. It discards them
 on a failed compaction, model or branch change, and checks the parent entry
@@ -1273,14 +1273,8 @@ up to three ids of live and of failed runs; a goal paused and untouched for two 
 longer waits for the user;
 never a task, a goal's text or what a run said.
 
-For the first five rows only, `bench 2h ago` gives the age of the newest start
-found in the last 16 KiB of that project's benchmark file within the past week.
-It says nothing about success or performance. The lookup uses the main worktree's
-canonical `.git` directory, never just its name. Missing or ambiguous keys and
-unreadable records give no hint. This neither changes the order nor lists projects
-solely because they ran a benchmark. On explicit request `oms_status`
-with `about: "projects"` gives the model anonymous counts and activity ages for up to 50
-projects. Names, paths, run IDs and sessions stay in the Hub. Enter in the tab lists that project's runs (`agent.list` with `cwd`). The HUD
+On explicit request `oms_status` with `about: "projects"` gives the model anonymous
+counts and activity ages for up to 50 projects. Names, paths, run IDs and sessions stay in the Hub. Enter in the tab lists that project's runs (`agent.list` with `cwd`). The HUD
 asks once a minute, as it reads Git.
 
 ### Which project a run belongs to
@@ -1322,7 +1316,7 @@ kept whole but not listed, and is back when the first one is relinked elsewhere.
 go along only if both were the same Git directory. A mistaken relink can be put right as long
 as nothing ran at the wrong place, or that place has a project of its own. After a move by copy
 and delete, as to another disk, that cannot be told from a relink to a copy, so it is not
-refused; relink back undoes it. Notes, change history, benchmarks, schedules,
+refused; relink back undoes it. Notes, change history, schedules,
 `[projects.NAME]` settings and the copies on machines do not follow a move, and an old patch
 is still bound to its checkout.
 
@@ -1540,8 +1534,7 @@ the last answers of GitHub, of clusters and of provider logins, `remote/` what a
  attaches it under others and dropped with its record or once the run is settled. Without it no tick asks for the run, nor
  while a client that follows a command holds its lock. Beside it `ID.tell` names the Pi session that started the run
  (`PI_SESSION_ID`, only with `PI_SESSION_FILE`), until that session was told of the end; `machines/` how the last
- connection to each went, `web/` the logins of [`oms web`](web.md), the log of what they did and the last answer about [today](web.md#today), `bench/` one file per project with the last 1000 measured numbers
-and the code each came from. There is no database and no other copy of this data.
+ connection to each went, `web/` the logins of [`oms web`](web.md), the log of what they did and the last answer about [today](web.md#today). There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.
 
 `projects.json` holds the projects with the id, name, pin and places of each
@@ -1739,10 +1732,7 @@ for one GPU (`gpu:NAME:KIND`) or available subscription quota
 apart within ten minutes. A failed reading resets confirmation. Active watches
 check the shared status caches at most once every two minutes and expire within
 seven days. The same book and lock keep confirmation across sessions.
-`regression:BENCH:METRIC` waits for two new measurements worse than the last
-one before registration, using the project's benchmark records. Both must have
-a known kind, the same seed if given, and comparable conditions. These events
-only send reminders. They provide no reservation or authority to start a job.
+These events only send reminders. They provide no reservation or authority to start a job.
 
 For `after_run`, `after_condition` defaults to `completed` for any terminal outcome.
 Use `succeeded`, `failed` (including timeout), or `cancelled` to require that outcome.
@@ -1888,8 +1878,7 @@ be read, the schedule is cancelled all the same, and the reply is an error that 
 it may still start until it is cancelled by its run ID. `oms schedule`
 prints them as JSON, with the remote runs that are followed under `remote`; `oms schedule cancel ID` ends one.
 
-Not yet: shell commands as actions, and "GPU free", "machine back" and benchmark-regression
-triggers, which need readings OMS does not keep.
+Not yet: shell commands as actions.
 
 ## Tools and packages
 
@@ -1982,7 +1971,6 @@ type `/reload` once they have finished.
 | `memory.recall` | `cwd`, `query` (only the notes it matches) or `prefer` (those it matches first, then the rest; an older core ignores it), `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, `assessments` by returned ID (absent on older cores), and a `text` line for each that fits |
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (inherits scope, kind and key when omitted); optional `related_run` with `session` | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
-| `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
 | `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`), or for a remote run `{"take": SESSION}` | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries; optional `note` if saved but launch failed |
 | `schedule.list` | `session`, `cwd` (from then on the core tells that session of fires), `all`; or `id` | `schedules` that have not ended or have news, with their last 5 fires, or the one named with all; the `timer` |
 | `shutdown` | | cancels what runs, then exits |

@@ -1,7 +1,7 @@
 //! What is answered under `/api/v1`, as JSON: readings of the core, a login, and the
 //! actions of `act`.
 use super::{
-    Server, act, bench, files,
+    Server, act, files,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
     pi, project, shown,
@@ -134,7 +134,6 @@ pub async fn route(
         ["shown", id] => return shown::send(server, id, &query, request.headers(), empty).await,
         ["pictures", id] => return shown::pending(server, id, empty).await,
         ["sessions", id, "picture"] => return talk::picture(server, id, &query, empty).await,
-        ["projects", id, "benchmarks.csv"] => return bench::csv(server, id, &query).await,
         _ => {}
     }
     let body = read(server, door, &known, path, query).await?;
@@ -301,8 +300,6 @@ async fn read(
             project::change(server, id, change, &query).await
         }
         ["projects", id, "goals"] => project::goals(server, id, &query).await,
-        ["projects", id, "benchmarks"] => bench::list(server, id, &query).await,
-        ["projects", id, "compare"] => bench::compare(server, id, &query).await,
         ["runs", id] => {
             query.only(&[])?;
             // Without it the run is shown all the same.

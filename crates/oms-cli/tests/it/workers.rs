@@ -205,7 +205,6 @@ fn every_method_and_notification_keeps_its_contract() {
         ("goal.update", json!({"session": "s1", "op": "clear"})),
         ("memory.recall", json!({"cwd": cwd})),
         ("memory.forget", note),
-        ("bench.recent", json!({"cwd": cwd})),
         ("schedule.list", json!({"session": "s1", "cwd": cwd})),
         ("schedule.list", scheduled),
         ("projects.overview", json!({"cwd": cwd})),

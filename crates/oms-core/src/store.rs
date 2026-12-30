@@ -173,7 +173,6 @@ impl Store {
             "cache",
             "machines",
             "remote",
-            "bench",
             "memory",
             "groups",
             "schedules",
@@ -822,11 +821,6 @@ impl Store {
     /// Commands that were started on other machines.
     pub(crate) fn remote(&self) -> PathBuf {
         self.root.join("remote")
-    }
-
-    /// The measured numbers of each project.
-    pub(crate) fn bench(&self) -> PathBuf {
-        self.root.join("bench")
     }
 
     /// The notes the user asked to keep.

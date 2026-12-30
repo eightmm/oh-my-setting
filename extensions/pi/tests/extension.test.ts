@@ -1219,17 +1219,16 @@ run("the context report counts Pi's skills and names the costliest the model is 
 	assert.deepEqual(await report(), ["Skills: unknown until the next prompt."]);
 });
 
-run("a recap gathers the brief, the work, the files and the benchmarks without asking a model", async (r) => {
+run("a recap gathers the brief, the work, and the files without asking a model", async (r) => {
 	await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true });
 	await r.tool("oms_agents", { action: "ask", task: "FAKE=crash" }).catch(() => {});
 	writeFileSync(join(r.repo, "new.txt"), "x");
-	execFileSync(binary, ["bench", "speed", "--metric", "ms", "--", "echo ms: 4"], { cwd: r.repo, stdio: "ignore" });
 	const brief = `${HANDED}; its conversation is not here.\n\nGoal: port the parser\n\nDone: half\n\nNext: the tests`;
 	r.ctx.sessionManager.buildSessionProjection = () => ({ messages: [{ role: "user", content: brief, timestamp: 1 }] });
 	const providers = r.calls().length;
 	const text = body(await r.tool("oms_status", { about: "recap" }));
 	assert.match(text, /^No goal is set\.\nFrom the last handoff brief:\n {2}Goal: port the parser\n {2}Next: the tests\nRepository: [^\n]*1 untracked\nFiles not committed: new\.txt\n/);
-	assert.match(text, /Failed, newest first:\n {2}r\w+ failed ask [^]*Finished, newest first:\n {2}r\w+ succeeded delegate [^]*\[patch waits for a decision\]\nPatches waiting for the user's decision: r\w+\nBenchmarks of this project:\n {2}speed: 1 runs, last \d+s ago 4 ms \w{8}\+1 file local/);
+	assert.match(text, /Failed, newest first:\n {2}r\w+ failed ask [^]*Finished, newest first:\n {2}r\w+ succeeded delegate [^]*\[patch waits for a decision\]\nPatches waiting for the user's decision: r\w+$/);
 	assert.doesNotMatch(text, /Done: half|Goal \(/, "only what is left");
 	assert.equal(r.calls().length, providers, "no agent was started");
 });
@@ -1835,7 +1834,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 			if (method === "machines.status") return { machines: [], work: [] };
 			if (method === "goal.get" && unread) throw new Error("its file cannot be read");
 			if (method === "goal.get") return { goal: { objective: "ship the parser", state: "active", turns: 3, max_turns: 20, checks: [{ at: 1, said: "two tests fail", passed: false }] } };
-			if (method.startsWith("workspace.") || method === "bench.recent") throw new Error("not here");
+			if (method.startsWith("workspace.")) throw new Error("not here");
 			return { name: null };
 		},
 	};

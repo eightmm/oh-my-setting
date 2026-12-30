@@ -1,5 +1,4 @@
 //! The real binary against fake provider CLIs.
-mod bench;
 mod billing;
 mod doctor;
 mod github;

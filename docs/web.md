@@ -570,21 +570,6 @@ worktrees, the last 50. One can be opened and read like a patch, with
 time ends when Pi next lists it. Git keeps the text of a change for about two weeks. To take one
 back, ask Pi.
 
-## Experiments
-
-The page of a project lists what [`oms bench`](machines.md#comparing-runs) measured in it: the
-values, data, seed, commit, machine and GPU, and below "Details" the conditions, the command and, of a run on another
-machine, how long each phase took. What was not recorded is `unknown`. A measurement that failed
-or lacks one of its numbers is marked as such. The search finds names, runs, machines, commits, data
-and seeds.
-
-Choose a baseline and a candidate of one benchmark to compare them, or some of each with different
-seeds and how many must match. OMS decides as `oms bench NAME --baseline … --candidate …` does: any
-loss counts, and what was measured under other conditions "cannot be compared". A tolerance or a
-target is only for the command. "Save as CSV" and "Save as JSON" hold all that is kept, at most the
-last 1000 numbers. The numbers from before a project moved are not among them; the page then names
-the command that shows them.
-
 ## Fetched files
 
 "Files" of a run on another machine lists what [came of it](machines.md#running-something-there) to this

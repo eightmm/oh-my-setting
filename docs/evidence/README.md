@@ -1827,7 +1827,8 @@ returned `incomparable`, including a CPU mismatch. Equal results on this
 input are not evidence of a speedup. This is an opt-in report from the
 program, not automatic attestation of the full software environment.
 
-To repeat on Linux/x86, copy just `measure.sh` (executable) and a `.gitignore`
+`oms bench` was removed after `cfffe4ba493a`; the comparison below needs that build or an
+earlier one. To repeat on Linux/x86, copy just `measure.sh` (executable) and a `.gitignore`
 containing `/out/` into a new repository. Commit those two files. From that
 repository, verify `git rev-parse 'HEAD^{tree}'` and the program digest before
 submitting. Use **only** an approved CPU partition on a registered machine.

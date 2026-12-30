@@ -792,38 +792,6 @@ fn the_cards_that_the_environment_names_limit_the_choice() {
 }
 
 #[test]
-fn a_benchmark_does_not_count_what_it_waited() {
-    let rig = rig(ONE);
-    let a = computes(&rig, "a", "gpus=1", 0);
-    let line = "oms bench speed --metric ms -- 'echo ms = 1'";
-    let b = here(&rig, "b", "gpus=1", line);
-    eventually("it waits", || claim(&rig, "b").starts_with("waits "));
-    std::thread::sleep(std::time::Duration::from_millis(2100));
-    go(&rig, "a");
-    assert_eq!(done(a).0, 0);
-    let (code, said) = done(b);
-    assert_eq!(code, 0, "{said}");
-    let line = ["bench", "speed", "--metric", "ms", "--", "oms", "reserve"];
-    let other = rig.cli(
-        &[
-            &line[..],
-            &["--require", "gpus=1", "--", "gpu", "never", "0"],
-        ]
-        .concat(),
-    );
-    assert!(!other.status.success() && text(&other).contains("put oms reserve before oms bench"));
-    assert!(!begun(&rig, "never"));
-    let rows = rig.json(&["bench", "speed"]);
-    let rows = rows.as_array().unwrap();
-    assert_eq!(
-        (rows.len(), &rows[0]["command"]),
-        (1, &json!("echo ms = 1")),
-        "{rows:?}"
-    );
-    assert!(rows[0]["secs"].as_i64().unwrap() < 2, "{rows:?}");
-}
-
-#[test]
 fn places_of_earlier_boots_go_after_a_year() {
     let rig = rig(ONE);
     let a = computes(&rig, "a", "gpus=1", 0);
