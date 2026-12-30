@@ -212,6 +212,8 @@ If the snapshot of a completed copy is lost, OMS stops before launching another 
 The follow-up inherits the requested `verify` command even when the worker stopped
 before the check ran. Supply a new command with `--verify` to replace it or if OMS
 could only keep a redacted copy. The worker sees the end of a failed check's output.
+With the same provider and model it also works at the same effort, unless the request
+names an effort or a profile.
 Claude and Codex go on in their conversation (tried with 2.1.352 and
 0.178.0: a killed session resumed in another folder of the repository and kept what
 it knew; `codex exec resume` starts its commands in the old folder unless `--cd` names

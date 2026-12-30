@@ -4311,6 +4311,56 @@ only what holds in the present mode. Asked again, with seeds of 51 s, the main l
 nothing, ended its turn, was told of the end after 199 s, fetched the file, checked it and
 answered at 212 s. It is one trial before and one after.
 
+### Would knowing the difficulty beforehand help? (2026-12-30)
+
+The question was whether OMS should judge each task first, with OpenAI's Decisions API or the
+local model, and choose the worker by that. Installed build 43df6f83747f, real models, each named
+([rows](evidence/adaptive-routing.jsonl)). An answer is *right* if what it finally says is right,
+or its files are; whether it has just the form that the task asked for is in the rows as `strict`.
+
+| Right, median time | 60 small tasks, may write | 23 small questions (`ask`) | 20 hard questions on this repository |
+|---|---|---|---|
+| Local Qwen4, low effort | 106/112, 13 s | | |
+| Local Qwen4, medium | 116/120, 10 s | 66/69, 8 s | 58/60, 27 s |
+| GPT-6 Luna, low | 51/62, 20 s | | |
+| GPT-6.2 Sol, medium | 61/62, 22 s | 46/46, 17 s | 39/40, 31 s |
+| Claude Sonnet, medium | 62/62, 14 s | 46/46, 14 s | 40/40, 26 s |
+| Gemini Neon, medium | | | 40/40, 55 s |
+
+**The tier can be told from the text.** On 40 made-up requests whose tier two readers agreed on,
+the local model without thinking was exact on 39, the Decisions API on 35 and the length of the
+text on 12. The API gave the same tier in all four rounds. 220 calls: no error, one refusal, 369 ms
+in the middle, 1.4 s at the 99th percentile, 85,850 tokens, below 0.01 USD.
+
+**But nothing better follows from it.** Neither judge foresaw where a small model would fail. Of
+the ten wrong results of Qwen4 and the eleven of Luna, the tier was no higher than for the right ones
+(area under the curve 0.29 to 0.59, where 0.5 is chance), and "would a small model do" gave 0.44 to
+0.55. Luna failed on tasks that everybody calls light. And the default models at medium effort
+missed one of 124, which leaves little to win by sending work up.
+
+So OMS asks nobody before it chooses, and has no client for that API. Two smaller changes were tried
+and dropped as well. The local model first for every plain question: over both kinds of question it
+was right in 124 of 129, the models of the plans in 211 of 212 (p = 0.03), more than the two
+points that had been set as the limit beforehand. It also wrote its answer in another form than
+asked in 26 of 69 small questions, the plans' models in 4 of 92. Medium instead of low effort for the local
+model's `fast` work: no sure difference (p = 0.5). `fast` stays on the local model, which did better
+there than the small model of a plan.
+
+These are short tasks with an answer that can be checked. Long work, where a failure costs more,
+may differ. The 60 tasks and their checks are in `extensions/pi/tests`. The strict check failed
+right answers for the closing lines that OMS itself asks workers to write, so every failure of every
+model was read again under one rule, by a reader who knew which model it was.
+
+**The main's own choice, on 5eb4d74638.** Three plain requests, native Pi once and OMS twice; nothing
+in them speaks of workers. All nine results behaved as asked. OMS gave work away only in v08, three
+packages, both times to Codex and to Claude, with accounts that nobody had named. That took 136 and
+155 s against 153 s, and 125,730 and 176,530 input tokens of the main against 46,553 (with the
+workers 286,131 and 320,806), most of them cached, so
+**delegation was again no gain** on a task of this size. In one of the two the
+check of a new test against the original fault was killed, so what that test catches is unknown and
+the run is marked failed. A whole test run on the final files was seen only for native Pi in v08,
+so no OMS run here counts as passed.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),
