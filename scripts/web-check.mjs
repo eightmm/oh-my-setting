@@ -1382,7 +1382,8 @@ esac
     pi.touch();
     await t.says("Not delivered");
     await page.click('button:text-is("Back into the box")');
-    await t.says("1 of the pictures found no room");
+    await t.says("1 of the attachments found no room: at most 6 go with one message.");
+    ok("the six attachments that fit are still present", (await added.count()) === 6);
     pi.put({ pictures: false });
     await t.until("no picture for a model that sees none", async () => !(await page.locator(".write.sees").count()));
     await page.click('.write button[aria-label="Take picture 1 away"]');

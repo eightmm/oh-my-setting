@@ -118,7 +118,7 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 #clusters .row { display: flex; padding: 10px; justify-content: space-between; overflow-wrap: anywhere; }
 #clusters .tile { display: none; }
 #clusters summary { color: var(--dim); cursor: pointer; }
-#clusters .meters .window { grid-template-columns: 6ch minmax(16px, 1fr) 4ch 12ch; gap: 6px; }
+#clusters .meters .window { grid-template-columns: 7ch minmax(16px, 1fr) 4ch 12ch; gap: 7px; }
 #plans .logins { padding: 0; gap: 8px; }
 #plans .login { grid-template-columns: minmax(0, 1fr); padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; box-shadow: none; }
 #plans .login h3 { grid-row: auto; flex-direction: row; justify-content: space-between; }
@@ -179,6 +179,7 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .menu > summary .icon { stroke-width: 2.6; }
 .tail { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 9; display: grid; gap: 10px; width: 216px; padding: 14px; background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 10px 30px rgb(8 28 38 / .18); }
 .tail { max-height: calc(100dvh - 70px); overflow-y: auto; }
+.tail label:first-child { display: grid; grid-template-columns: 1fr; }
 .tail label { display: grid; grid-template-columns: minmax(0, 1fr) 84px; align-items: center; gap: 4px; color: var(--dim); font-size: 13px; }
 .tail select { color: var(--ink); width: 100%; }
 
