@@ -765,10 +765,16 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .lines.code { padding: 0; }
 }
 
-@media (max-width: 350px) {
+@media (max-width: 374px) {
+  /* Badge the computer button instead of taking another column beside the title. */
+  [data-page^="session "] .head .link { left: 74px; right: auto; top: 4px; pointer-events: none; }
   .side-computer { width: 36px; }
+  .talk h1 { font-size: 14px; }
+  .talk .down { width: 34px; padding: 6px; }
+  .talk > .top { gap: 8px; padding-left: 86px; padding-right: 53px; }
+}
+@media (max-width: 337px) {
   .talk h1 { font-size: 13px; }
-  .talk > .top { gap: 2px; padding-left: 84px; padding-right: 72px; }
 }
 
 /* A phone on its side has the width for two, and no height to lose. */

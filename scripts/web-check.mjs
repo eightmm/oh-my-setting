@@ -822,7 +822,7 @@ esac
 
   async chat(browser) {
     const { home, f, t, pi } = await talking(browser);
-    await t.look("session");
+    await t.look("session", null, [...SIZES, [320, 740], [338, 740], [374, 740], [375, 740]]);
     // Its head is one line; the rest is a press away.
     ok("the session title stays concise beside Agents", (await t.text(".talk > .top h1")).trim() === "fix the greeting" && (await t.text('.top [data-tab="agents"]')).trim() === "Agents", await t.text(".talk > .top"));
     await t.page.click(".talk .down");
