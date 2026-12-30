@@ -817,8 +817,10 @@ be observed:
    fallback budget, put one behind the rest whose worker usually takes at least **twice as
    long** as the fastest one's: the median of its successes of this action and mode in 28
    days, without the wait for a place and without runs that another plan was tried for
-   first. It takes eight of them to be called slow or fast. These runs mix tasks of every
-   size, so a smaller gap is ignored. On the same 20 questions about this repository
+   first. It takes eight of them to be called slow or fast. With `task_kind`, both medians
+   must also be for that exact category, with at least eight judgments each. A related
+   category or an action-wide average cannot stand in. Even one category mixes tasks of
+   different sizes, so a smaller gap is ignored. On the same 20 questions about this repository
    Gemini Neon took 55 s, Sonnet 26 s and Sol 31 s, and all were right in at least 39 of
    40 (2026-12-30). `history = false` turns this off.
 7. Among those of them that are not slow, move those with at least **20 percentage points more left**

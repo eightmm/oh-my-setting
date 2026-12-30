@@ -1734,7 +1734,7 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     assert_eq!(preview("other")["choices"][0]["provider"], "codex");
     // Equal plans: one that takes several times as long comes second, and one a little
     // slower does not.
-    let slower = |secs: i64| {
+    let samples = |secs: i64, kind: Option<&str>| {
         let mut all = String::new();
         for line in original.lines() {
             let mut row: Value = serde_json::from_str(line).unwrap();
@@ -1746,12 +1746,18 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
                 // reports now: not which model served it.
                 row["created"] = json!(now - secs - 60);
                 row["started"] = json!(now - secs);
-                row["unconfirmed_selection"] = row["model"].take();
+                if kind.is_none() {
+                    row["unconfirmed_selection"] = row["model"].take();
+                }
+            }
+            if row["row"] == "run" && kind.is_some() {
+                row["task_kind"] = json!(kind);
             }
             all.push_str(&format!("{row}\n"));
         }
         all
     };
+    let slower = |secs| samples(secs, None);
     rig.put(ledger, &slower(5));
     assert_eq!(plan()[0]["provider"], "codex");
     rig.put(ledger, &slower(15));
@@ -1762,6 +1768,66 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
         why.contains("usually 15s") && why.contains("against 3s"),
         "{why}"
     );
+    // When a task kind is requested, only exact comparable evidence drives speed.
+    let typed_speed = |kind: &str, secs| samples(secs, Some(kind));
+    let resolve_kind = |kind: &str, profile: Option<&str>| {
+        let mut req = json!({
+            "action":"ask", "task":"compare", "cwd":rig.repo,
+            "requirements":{"task_kind":kind}, "details":true
+        });
+        if let Some(p) = profile {
+            req["profile"] = json!(p);
+        }
+        rig.serve().call("route.resolve", req).unwrap()
+    };
+    // Unrelated slow history does not demote peers for a different task kind,
+    // whether the requested kind has no history or exact comparable peers.
+    let unrelated_slow = typed_speed("documentation", 15);
+    rig.put(ledger, &unrelated_slow);
+    let no_exact = resolve_kind("analysis", None);
+    assert_eq!(no_exact["choices"][0]["provider"], "codex", "{no_exact}");
+    assert!(!no_exact["choices"].to_string().contains("speed:"));
+    let mut mixed = typed_speed("analysis", 3);
+    for k in 0..9 {
+        let id = format!("extra{k}");
+        let row = json!({"row":"run","id":id,"provider":"codex","login":"codex",
+            "model":initial[0]["model"]["id"],"action":"ask","mode":"read_only",
+            "task_kind":"documentation","status":"succeeded",
+            "created":now - 90,"started":now - 30,"finished":now,
+            "fallbacks":0,"patch":false,"input_tokens":0,"output_tokens":0});
+        let rated = json!({"row":"verdict","id":id,"verdict":"accepted","at":now});
+        mixed.push_str(&format!("{row}\n{rated}\n"));
+    }
+    rig.put(ledger, &mixed);
+    let insulated = resolve_kind("analysis", None);
+    assert_eq!(insulated["choices"][0]["provider"], "codex", "{insulated}");
+    assert!(!insulated["choices"].to_string().contains("speed:"));
+    // Related (non-exact) samples also do not demote by speed.
+    rig.put(ledger, &typed_speed("debugging", 15));
+    let related_speed = resolve_kind("bug-fix", None);
+    assert_eq!(
+        related_speed["choices"][0]["provider"], "codex",
+        "{related_speed}"
+    );
+    assert!(!related_speed["choices"].to_string().contains("speed:"));
+    // Exact comparable evidence does demote the slower peer, except on deep profile.
+    rig.put(ledger, &typed_speed("analysis", 15));
+    let exact_speed = resolve_kind("analysis", None);
+    assert_eq!(
+        exact_speed["choices"][0]["provider"], "claude",
+        "{exact_speed}"
+    );
+    let why = exact_speed["choices"][1]["reasons"].to_string();
+    assert!(
+        why.contains("usually 15s for analysis") && why.contains("against 3s"),
+        "{why}"
+    );
+    let deep_speed = resolve_kind("analysis", Some("deep"));
+    assert_eq!(
+        deep_speed["choices"][0]["provider"], "codex",
+        "{deep_speed}"
+    );
+    assert!(!deep_speed["choices"].to_string().contains("speed:"));
     // What is left counts among those that are not slow, whoever came first.
     let agy = slower(15).replace("\"codex\"", "\"agy\"");
     let agy = agy.replace(

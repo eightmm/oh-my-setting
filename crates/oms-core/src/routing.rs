@@ -457,11 +457,13 @@ pub(crate) fn plan(
             && want.model.is_none()
             && !want.resume
     });
-    if let Some(recent) = history
-        .filter(|_| want.requirements.task_kind.is_some() || pref == Preference::QualityFirst)
+    let kind = want.requirements.task_kind.as_deref();
+    let seen = history
+        .map(|recent| std::cell::LazyCell::new(move || crate::usage::evidence(recent, kind)));
+    if let Some(data) = seen
+        .as_ref()
+        .filter(|_| kind.is_some() || pref == Preference::QualityFirst)
     {
-        let kind = want.requirements.task_kind.as_deref();
-        let data = crate::usage::evidence(recent, kind);
         // Never score a new route as a failure, or compare per-category evidence
         // with broader history. Keep a recent outage and author diversity ahead.
         let sample = |c: &Choice| data.get(&c.route_key());
@@ -507,8 +509,7 @@ pub(crate) fn plan(
                 )
             })
         });
-    } else if let Some(recent) = history {
-        let scores = std::cell::LazyCell::new(|| crate::usage::evidence(recent, None));
+    } else if let Some(scores) = seen.as_ref() {
         for tied in ranked
             .chunk_by_mut(|a, b| a.0 == b.0)
             .filter(|t| t.len() > 1)
@@ -627,9 +628,9 @@ pub(crate) fn plan(
         }
     }
     if peers > 1 && want.profile != Profile::Deep {
-        let quick = history.map_or(peers, |recent| {
-            slow_last(&mut choices[..peers], &crate::usage::evidence(recent, None))
-        });
+        let quick = seen
+            .as_ref()
+            .map_or(peers, |seen| slow_last(&mut choices[..peers], seen, kind));
         prefer_headroom(&mut choices[..quick], statuses);
     }
     let others = cut.into_iter().map(|c| Excluded {
@@ -714,18 +715,25 @@ type Seen = std::collections::HashMap<crate::usage::RouteKey, crate::usage::Evid
 /// Puts a peer that usually takes at least twice as long as the fastest one behind the
 /// rest, and says how many are not. The ledger mixes tasks of every size, so a smaller
 /// gap says nothing, and a route with few successes is not called slow.
-fn slow_last(peers: &mut [Choice], seen: &Seen) -> usize {
-    let secs = |c: &Choice| seen.get(&c.route_key())?.usual_secs;
+fn slow_last(peers: &mut [Choice], seen: &Seen, kind: Option<&str>) -> usize {
+    let secs = |c: &Choice| {
+        let e = seen.get(&c.route_key())?;
+        if kind.is_some() && !e.exact {
+            return None;
+        }
+        e.usual_secs
+    };
     let Some(fastest) = peers.iter().filter_map(secs).min() else {
         return peers.len();
     };
     let slow = |c: &Choice| secs(c).filter(|s| *s >= 2 * fastest.max(1));
     peers.sort_by_key(|c| slow(c).is_some());
     let quick = peers.partition_point(|c| slow(c).is_none());
+    let scope = kind.unwrap_or("this action and mode");
     for c in &mut peers[quick..] {
         let s = secs(c).unwrap_or_default();
         c.reasons.push(format!(
-            "speed: usually {s}s for this action and mode in 28 days, against {fastest}s \
+            "speed: usually {s}s for {scope} in 28 days, against {fastest}s \
              for the fastest equal plan"
         ));
     }
