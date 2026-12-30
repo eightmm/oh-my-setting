@@ -874,10 +874,16 @@ export default function oms(pi: ExtensionAPI): void {
 
 	async function gathered(id: string, how: { wait?: boolean; cancel?: boolean }) {
 		const report: GroupReport = await core.call("agent.group", { id, ...how });
-		if (report.group.status !== "running" && groups.delete(id)) forget(id);
+		const content = format.group(report);
+		if (report.group.status !== "running" && !passing.waiting) {
+			if (groups.delete(id)) forget(id);
+			// The end notice may already have moved this group to the turn queue.
+			const pending = reports.findIndex(r => r.details.group.id === id);
+			if (pending >= 0) reports.splice(pending, 1);
+		}
 		const batch = report.group.combined;
 		const steps = batch?.patch ? [{ tool: "oms_changes", args: { id }, why: "inspect the combined patch" }] : [];
-		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
+		return { ...text(content), details: { id, state: report.group.status, next_actions: steps } };
 	}
 
 	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh, recent: usage.recent });
