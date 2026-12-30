@@ -1861,7 +1861,6 @@ fn a_review_gets_the_diff_and_another_vendor() {
         json!({"action": "review", "provider": "codex"}),
     );
     fs::write(rig.repo.join("a.txt"), "later\n").unwrap();
-    std::thread::sleep(Duration::from_millis(1100));
     rig.put("open", "");
     c.wait(&blocker);
     assert_eq!(c.wait(&id)["status"], "succeeded");

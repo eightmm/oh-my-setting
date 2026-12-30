@@ -26,7 +26,7 @@ impl Manager {
         &self,
         id: &str,
         // With whether the caller named the model, and the review diff as admission read it.
-        (mut req, named, mut read): (RunRequest, bool, Option<(workspace::Review, Instant)>),
+        (mut req, named, mut read): (RunRequest, bool, Option<workspace::Review>),
         mut resume: Option<String>,
         after: Option<watch::Receiver<bool>>,
         mut cancelled: watch::Receiver<bool>,
@@ -38,6 +38,7 @@ impl Manager {
         };
         let finish = |run, status, error| self.ended(run, status, error);
         let stop = Failure::new(FailureKind::Cancelled, "cancelled on request");
+        let first_in_line = after.is_none();
         // It takes no place while it waits: the run it waits for may need one.
         if let (Some(mut done), Some(first)) = (after, req.continue_run.clone()) {
             // A cancel from another process leaves only a marker, so look for it.
@@ -100,17 +101,21 @@ impl Manager {
             }
         };
         'admit: loop {
-            let Some(mut permit) = place(&mut cancelled).await else {
+            // The working tree may change during any wait, however short.
+            let free = self.slots.try_acquire().ok().filter(|_| first_in_line);
+            let at_once = free.is_some();
+            let gone = || *cancelled.borrow() || self.store.cancel_requested(id);
+            let permit = match free {
+                Some(permit) => (!gone()).then_some(permit),
+                None => place(&mut cancelled).await,
+            };
+            let Some(mut permit) = permit else {
                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
             };
             let placed = Instant::now();
             let review = req.action == Action::Review;
-            // A fixed range stays as it was. The working tree is read again after a wait.
-            let still = |at: &Instant| at.elapsed() < Duration::from_secs(1);
-            let known = read
-                .take()
-                .filter(|(input, at)| input.pinned.is_some() || still(at));
-            let input = if let Some((input, _)) = known {
+            let known = read.take().filter(|r| r.pinned.is_some() || at_once);
+            let input = if let Some(input) = known {
                 Ok(input)
             } else if review {
                 workspace::review_input(Path::new(&req.cwd), req.base.as_deref()).await
