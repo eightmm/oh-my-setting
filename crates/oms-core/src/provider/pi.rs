@@ -172,10 +172,7 @@ pub fn events(row: &Value) -> Vec<Event> {
                 format!("{provider}/{model}")
             };
             let mut out = vec![Event::Served(served)];
-            let parts = message.get("content").and_then(Value::as_array);
-            let body: String = parts
-                .into_iter()
-                .flatten()
+            let body: String = rows(message, "/content")
                 .filter(|p| text(p, "type") == "text")
                 .map(|p| text(p, "text"))
                 .collect();

@@ -7,6 +7,7 @@ mod lifecycle;
 use crate::{
     cache::{self, Reading},
     process::{self, Spec},
+    provider::rows,
     scrub,
     store::Store,
     types::{Failure, FailureKind, Result},
@@ -656,14 +657,9 @@ pub async fn gh(cwd: &Path, args: &[&str]) -> Result<String> {
         ("GH_PAGER", "cat"),
     ]);
     let (code, out, err) = process::capture(Spec {
-        program: "gh".into(),
-        args: args.iter().map(Into::into).collect(),
         env,
-        merged: false,
         cwd: cwd.into(),
-        stdin: Vec::new(),
-        hold_stdin: false,
-        timeout: Duration::from_secs(30),
+        ..Spec::helper("gh", args, Duration::from_secs(30))
     })
     .await?;
     if code == 0 {
@@ -693,11 +689,6 @@ pub async fn gh(cwd: &Path, args: &[&str]) -> Result<String> {
 
 fn words<'a>(row: &'a Value, path: &str) -> Option<&'a str> {
     row.pointer(path)?.as_str().filter(|s| !s.is_empty())
-}
-
-fn rows<'a>(row: &'a Value, path: &str) -> impl Iterator<Item = &'a Value> {
-    let found = row.pointer(path).and_then(Value::as_array);
-    found.into_iter().flatten()
 }
 
 /// `due` is what was known to be required before, and then what is required now.

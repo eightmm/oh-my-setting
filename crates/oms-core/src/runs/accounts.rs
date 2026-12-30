@@ -374,7 +374,7 @@ impl Manager {
         let ask = ask || self.notices.is_none();
         let key = billing::probe_key(&self.cfg, login);
         let name = key.map(|k| cache::name("provider", &[&k]));
-        let started = Instant::now();
+        let (started, clock) = (Instant::now(), crate::millis());
         let shared = match &name {
             // Waiting for another session's reading counts too; a moment more lets a
             // probe of our own that ran out say so in the cache first.
@@ -393,9 +393,13 @@ impl Manager {
         let mut status = match shared {
             Ok(mut got) if got.error.is_none() && got.value.is_some() => {
                 let mut status = got.value.take().expect("checked");
-                status.read = Instant::now()
-                    .checked_sub(got.tried_ago())
-                    .map(|at| at.min(started));
+                // The cache keeps whole milliseconds, by which a reading made here would
+                // look older than this call, and a run would read its login twice.
+                status.read = if got.tried_at >= clock {
+                    Some(started)
+                } else {
+                    Instant::now().checked_sub(got.tried_ago())
+                };
                 return status;
             }
             // It did not answer, now or a moment ago: no new reading.

@@ -611,7 +611,8 @@ impl Overview {
 }
 
 /// What a job would need, all of it on one computer.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Want {
     pub gpus: u64,
     pub gpu_type: Option<String>,
