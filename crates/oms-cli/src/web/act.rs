@@ -344,8 +344,11 @@ pub async fn act(
             Some("run")
         }
     };
-    use console::Action::{Resize, Screen, Shells, Type, View};
-    let screen = matches!(act, Act::Terminal(Shells {} | Screen { .. } | View { .. }));
+    use console::Action::{History, Resize, Screen, Scroll, Shells, Type, View};
+    let screen = matches!(
+        act,
+        Act::Terminal(Shells {} | Screen { .. } | View { .. } | History { .. })
+    );
     let place = if screen {
         server
             .reads
@@ -353,7 +356,10 @@ pub async fn act(
             .try_acquire_owned()
             .map_err(|_| Refusal::busy("too many reads"))?
     } else {
-        let typing = matches!(act, Act::Terminal(Type { .. } | Resize { .. }));
+        let typing = matches!(
+            act,
+            Act::Terminal(Type { .. } | Resize { .. } | Scroll { .. })
+        );
         server.acts.begin(typing)?
     };
     let mut line = act.line();

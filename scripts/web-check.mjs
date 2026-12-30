@@ -117,7 +117,7 @@ function seeded() {
   // At work, and owned by this script, which lives.
   const mine = readFileSync(`/proc/${process.pid}/stat`, "utf8").split(") ").at(-1).split(" ")[19];
   ids.live = "rlive1";
-  home.copy(ids.asked, ids.live, { status: "running", action: "delegate", provider: "claude", task: "Write the tests", session: "s-open", finished_at: null, created_at: Math.floor(Date.now() / 1000), started_at: Math.floor(Date.now() / 1000), activity: "reads a.txt", summary: "", owner: { pid: process.pid, started: mine } });
+  home.copy(ids.asked, ids.live, { status: "running", action: "delegate", provider: "claude", model: "test-writer", served_model: null, task: "Write the tests", session: "s-open", finished_at: null, created_at: Math.floor(Date.now() / 1000), started_at: Math.floor(Date.now() / 1000), activity: "reads a.txt", summary: "", owner: { pid: process.pid, started: mine } });
   return { home, one, two, ids };
 }
 
@@ -764,8 +764,8 @@ esac
   async agents(browser) {
     const { home, one, ids } = seeded();
     const group = "gtest";
-    home.copy(ids.failed, "rfailed", { session: "s-open", task: "Check imports", group });
-    home.copy(ids.unchecked, "rverify", { session: "s-open", task: "Check build", group });
+    home.copy(ids.failed, "rfailed", { session: "s-open", task: "Check imports", group, provider: "codex", model: "review-fast", served_model: null });
+    home.copy(ids.unchecked, "rverify", { session: "s-open", task: "Check build", group, provider: "agy", model: "build-auto", served_model: "build-model-extended-context", effort: "medium" });
     home.copy(ids.asked, "rhidden", { session: "s-other", task: "A different session" });
     const code = await home.up();
     const pis = [];
@@ -828,6 +828,12 @@ esac
     await t.until("only this session's three subagents", async () => (await page.locator(".team a.row").count()) === 3);
     const panel = await t.text(".console");
     ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "reads a.txt", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
+    const agent = (id) => page.locator(`.team a.row[data-key="${id}"]`);
+    const reported = await agent("rverify").innerText();
+    ok("the same row identifies provider and both models", ["agy", "build-auto", "build-model-extended-context"].every((v) => reported.includes(v)), reported);
+    const selected = await agent("rfailed").innerText();
+    ok("the selected model stays with its own provider", selected.includes("codex") && selected.includes("review-fast (selected)") && !selected.includes("build-model"), selected);
+    ok("the reported model is clearly distinguished", reported.includes("build-model-extended-context (reported)") && reported.includes("Selected: build-auto"), reported);
     await t.look("agents");
     for (const width of [320, 1040, 1440]) {
       await page.setViewportSize({ width, height: 740 });
@@ -839,6 +845,7 @@ esac
           && head.scrollWidth <= head.clientWidth;
       });
       ok(`the panel tabs have room for their names at ${width}`, visible);
+      ok(`model names fit the panel at ${width}`, await agent("rverify").locator(".agent-model").evaluate((el) => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1));
     }
     await page.locator('.console [data-tab="project"]').click();
     await t.until("Project shows the current checkout and project link", async () => (await t.text(".console-body")).includes("nothing changed")
@@ -2385,6 +2392,34 @@ esac
       await page.keyboard.type("echo KEEP$n");
       await page.keyboard.press("Enter");
       await t.until("first shell state survives", async () => /(?:^|\n)KEEP3(?:\s|$)/.test(await screen()));
+
+      // History is fetched once, on demand, without sending arrow keys to Bash.
+      await page.keyboard.type("printf 'row-%03d\\n' {1..180}");
+      await page.keyboard.press("Enter");
+      await t.until("output has left the viewport", async () => (await screen()).includes("row-180") && !(await screen()).includes("row-001"));
+      const history = page.locator('[data-slot="history"]');
+      const wheel = async (lines) => term.evaluate((el, deltaY) => {
+        const r = el.getBoundingClientRect();
+        return !el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, cancelable: true, deltaMode: 1, deltaY, clientX: r.x + 44, clientY: r.y + 25 }));
+      }, lines);
+      calls.length = 0;
+      ok("the terminal takes the wheel", await wheel(-3));
+      await t.until("wheel opens earlier output", async () => await history.count() && await history.evaluate((el) => el.textContent.includes("row-001") && el.scrollTop > 0 && el.scrollTop + el.clientHeight < el.scrollHeight));
+      ok("no keys or page navigation", calls.includes("history") && !calls.includes("type") && !calls.includes("scroll") && !pi.got.length, calls.join());
+      await page.keyboard.press("Escape");
+      await t.until("Escape returns to live", async () => !(await history.count()) && await termInput.evaluate((el) => el === document.activeElement));
+      await page.keyboard.press("Shift+PageUp");
+      await t.until("keyboard opens scrollback", async () => await history.count() && (await history.textContent()).includes("row-180"));
+      await history.evaluate((el) => { el.scrollTop = el.scrollHeight; });
+      await t.until("bottom returns to live", async () => !(await history.count()));
+      // An isolated full-screen reader requests SGR mouse events, as terminal UIs do.
+      await page.keyboard.type(String.raw`stty raw -echo; printf '\033[?1049h\033[?1000h\033[?1006hREADY-%s\r\n' wheel; IFS= read -rt 20 -d M ev; printf '\033[?1006l\033[?1000l\033[?1049l'; stty sane; printf 'button-%s\n' ` + '"${ev:3:2}"');
+      await page.keyboard.press("Enter");
+      await t.until("application ready", async () => (await screen()).includes("READY-wheel"));
+      calls.length = 0;
+      await wheel(-1);
+      await t.until("wheel up reaches the application once", async () => (await screen()).includes("button-64"));
+      ok("application scroll does not ask for shell history", calls.filter((a) => a === "scroll").length === 1 && !calls.includes("history"), calls.join());
 
       // Full column height on desktop, Expand/Restore, and resize propagation via stty.
       const desktop = await page.evaluate(() => {

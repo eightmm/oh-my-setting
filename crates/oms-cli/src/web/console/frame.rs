@@ -6,7 +6,8 @@ use serde_json::{Value, json};
 /// Size, cursor and modes. A format that this tmux does not know is empty, which reads as off.
 pub const META: &str = concat!(
     "#{pane_width},#{pane_height},#{cursor_x},#{cursor_y},#{cursor_flag},",
-    "#{keypad_cursor_flag},#{bracket_paste_flag},#{alternate_on}",
+    "#{keypad_cursor_flag},#{bracket_paste_flag},#{alternate_on},",
+    "#{mouse_any_flag},#{mouse_sgr_flag}",
 );
 
 /// A coloured viewport beyond this goes as plain text.
@@ -16,8 +17,20 @@ const COLOURED: usize = 768 * 1024;
 /// then `capture-pane -pJ`. All are of one tmux command list, so of one moment.
 pub fn frame(out: &str) -> Option<Value> {
     let (header, captures) = out.split_once('\n')?;
-    let meta: Vec<_> = header.splitn(9, ',').collect();
-    let [cols, rows, x, y, cursor, application, bracketed, alternate] = meta[..] else {
+    let meta: Vec<_> = header.splitn(11, ',').collect();
+    let [
+        cols,
+        rows,
+        x,
+        y,
+        cursor,
+        application,
+        bracketed,
+        alternate,
+        any,
+        sgr,
+    ] = meta[..]
+    else {
         return None;
     };
     let (cols, rows): (usize, usize) = (cols.parse().ok()?, rows.parse().ok()?);
@@ -55,6 +68,7 @@ pub fn frame(out: &str) -> Option<Value> {
         "application": application == "1",
         "bracketed": bracketed == "1",
         "alternate": alternate == "1",
+        "mouse": any == "1" && sgr == "1",
     }))
 }
 
@@ -130,7 +144,7 @@ mod tests {
 
     fn of(coloured: &str, joined: &str) -> Value {
         let rows = coloured.split('\n').count();
-        let out = format!("20,{rows},20,9,1,1,,0\n{coloured}\n{joined}\n");
+        let out = format!("20,{rows},20,9,1,1,,0,1,\n{coloured}\n{joined}\n");
         frame(&out).unwrap()
     }
 
@@ -150,6 +164,7 @@ mod tests {
         assert_eq!(got["cursor"], true);
         assert_eq!(got["application"], true);
         assert_eq!(got["bracketed"], false);
+        assert_eq!(got["mouse"], false, "an unknown flag is off");
     }
 
     #[test]
@@ -176,8 +191,11 @@ mod tests {
         let got = of("\x1b[31mone", "one two");
         assert_eq!(got["screen"], "one two");
         assert_eq!(got["cursor"], false);
-        assert_eq!(frame("20,2,0,0,1,0,0,0\nshort").unwrap()["cursor"], false);
-        assert!(frame("301,1,0,0,1,0,0,0\nwide\nwide").is_none());
+        assert_eq!(
+            frame("20,2,0,0,1,0,0,0,0,0\nshort").unwrap()["cursor"],
+            false
+        );
+        assert!(frame("301,1,0,0,1,0,0,0,0,0\nwide\nwide").is_none());
         assert!(frame("no meta").is_none());
     }
 }

@@ -107,6 +107,8 @@ export class Console {
     this.display = this.slot = this.size = this.frame = null;
     this.chooseFirst = false;
     this.clip = this.hint = null;
+    this.past = this.wheel = null;
+    this.focusLive = false;
     this.keys = "";
     this.idle = 0;
     clearTimeout(this.timer);
@@ -331,7 +333,13 @@ export class Console {
   get covers() { return this.open && !wide.matches; }
 
   seen() {
-    if (!visible()) { clearTimeout(this.timer); this.keys = ""; this.clip = null; this.chooseFirst = false; }
+    if (!visible()) {
+      clearTimeout(this.timer);
+      this.keys = "";
+      this.clip = this.wheel = null;
+      this.chooseFirst = false;
+      if (this.past) { this.past = null; this.draw(); }
+    }
     else if (this.tab !== "terminal" || !this.error) this.read();
   }
 
@@ -341,8 +349,9 @@ export class Console {
     if (!this.open || !visible() || this.flight) return;
     if (this.tab !== "terminal") {
       if (this.run) this.timer = setTimeout(() => this.read(), EVERY);
-    } else if (this.pane && this.allowed && !this.error) {
-      this.timer = setTimeout(() => this.read(), this.keys || this.size ? 20 : Math.min(1500, 85 * (1 + this.idle)));
+    } else if (this.pane && this.allowed && !this.error && !this.past) {
+      const delay = this.keys || this.size ? 20 : this.wheel ? (this.frame?.mouse ? 30 : 90) : Math.min(1500, 85 * (1 + this.idle));
+      this.timer = setTimeout(() => this.read(), delay);
     }
   }
 
@@ -382,7 +391,25 @@ export class Console {
       if (this.run) panel.scrollTo(0, 0);
       at?.focus({ preventScroll: Boolean(this.run) });
     }
-    if (!this.open || this.tab !== "terminal" || !this.allowed || !this.id || this.slot) return;
+    if (!this.open || this.tab !== "terminal" || !this.allowed || !this.id) return;
+    if (this.past?.text !== undefined) {
+      const el = panel?.querySelector('[data-slot="history"]');
+      if (el && this.past.el !== el) {
+        this.past.el = el;
+        el.textContent = this.past.text;
+        el.focus({ preventScroll: true });
+        const bottom = el.scrollHeight - el.clientHeight;
+        el.scrollTop = Math.max(0, bottom - this.past.lines * parseFloat(getComputedStyle(el).lineHeight));
+        el.onscroll = () => {
+          if (el === this.past?.el && el.scrollTop > 0 && el.scrollTop + el.clientHeight >= el.scrollHeight - 1) this.resume();
+        };
+      }
+    }
+    if (this.focusLive) {
+      this.focusLive = false;
+      if (visible()) this.display?.focus();
+    }
+    if (this.slot) return;
     if (!this.pane) {
       if (!this.shells && !this.busy && !this.error && visible()) this.shell();
       return;
@@ -398,9 +425,46 @@ export class Console {
         if (this.frame?.cols === cols && this.frame?.rows === rows && !this.flight) { this.size = null; return; }
         this.size = { cols, rows };
         this.schedule();
-      }, (message) => this.pasteHint(message));
+      }, (message) => this.pasteHint(message), (lines, x, y) => this.scroll(lines, x, y));
       if (this.frame) this.display.paint(this.frame);
     }).catch(() => { if (slot === this.slot) this.warn("Could not load the terminal. Close and reopen the panel."); });
+  }
+
+  // The live screen is a snapshot, not an append-only stream. Read tmux history only on demand.
+  async scroll(lines, x, y) {
+    if (!this.frame || this.error || this.busy || !this.allowed || !visible() || this.tab !== "terminal") return;
+    if (this.frame.mouse || this.frame.alternate) {
+      // Batch trackpad bursts without resetting the timer for every pixel.
+      const pending = this.wheel?.lines ?? 0;
+      const total = Math.max(-12, Math.min(12, pending + lines));
+      this.wheel = total ? { lines: total, x, y } : null;
+      if (!pending) this.schedule();
+      return;
+    }
+    if (lines >= 0 || this.past || this.keys || this.clip) return;
+    const pane = this.pane;
+    const past = { lines: -lines };
+    this.past = past;
+    this.draw();
+    await this.request(async () => {
+      if (this.past !== past || this.error) return;
+      const reply = await this.say({ action: "history", pane });
+      if (reply?.result !== "ok" || reply.pane !== pane || typeof reply.history !== "string" || reply.history.length > 1048576) throw new Error("Invalid shell history");
+      return reply;
+    }, (r) => { past.text = r.history; }, (e) => {
+      if (this.past === past) this.pasteHint(`Could not read earlier output: ${e.message}.`);
+    });
+    if (this.past !== past) return;
+    if (past.text === undefined) this.past = null;
+    this.draw();
+    this.schedule();
+  }
+
+  resume() {
+    this.past = null;
+    this.focusLive = true; // Only after the next draw removes inert from the terminal.
+    this.draw();
+    this.read();
   }
 
   pasteHint(message) {
@@ -410,7 +474,7 @@ export class Console {
   }
 
   async paste() {
-    if (!this.display || this.clip || this.error || !visible()) return;
+    if (!this.display || this.clip || this.error || this.past || !visible()) return;
     this.display.focus();
     const ticket = this.clip = {};
     let text;
@@ -424,7 +488,7 @@ export class Console {
   }
 
   warn(message) {
-    this.clip = this.hint = null;
+    this.clip = this.hint = this.wheel = this.past = null;
     this.error = message;
     this.keys = "";
     clearTimeout(this.timer);
@@ -432,7 +496,7 @@ export class Console {
   }
 
   type(data, paste = false) {
-    if (!data || !this.pane || this.error || this.busy || !this.allowed || !visible() || this.tab !== "terminal") return;
+    if (!data || !this.pane || this.error || this.busy || this.past || !this.allowed || !visible() || this.tab !== "terminal") return;
     this.clip = null;
     if (data.length > 4096 || data.includes("\0") || bytes.encode(this.keys + data).length > 4096) {
       if (paste) return this.pasteHint("Paste exceeds the 4,096-byte input limit. Nothing pasted.");
@@ -451,7 +515,7 @@ export class Console {
       if (this.run && live(use(`/runs/${encodeURIComponent(this.run.id)}`).data?.run ?? {})) this.run.view.event("output", { id: this.run.id });
       return this.schedule();
     }
-    if (!this.pane || !this.allowed) return;
+    if (!this.pane || !this.allowed || this.past) return;
     const current = this.shells.find((s) => s.pane === this.pane);
     const { pane, seq } = current;
     let value = { action: "view", pane };
@@ -463,6 +527,9 @@ export class Console {
       const end = this.keys.indexOf("\x03") + 1 || this.keys.length;
       value = { action: "type", pane, seq, data: this.keys.slice(0, end) };
       this.keys = this.keys.slice(end); // consumed even if the response never comes
+    } else if (!this.error && this.wheel) {
+      if (this.frame?.mouse || this.frame?.alternate) value = { action: "scroll", pane, seq, ...this.wheel };
+      this.wheel = null;
     }
     const writing = value.action !== "view";
     const retry = this.error;
@@ -489,6 +556,7 @@ export class Console {
 
   async say(value) {
     const reply = await post(`/projects/${encodeURIComponent(this.id)}/terminal`, value, { "X-OMS-Act": "1" });
+    if (value.action === "history") return reply;
     if (value.action === "shells") {
       const rows = reply?.shells;
       if (reply?.result !== "ok" || !Array.isArray(rows) || rows.length > MAX_SHELLS || !rows.every((r, i) =>
@@ -715,7 +783,7 @@ export class Console {
         shells.length > 0 && h("button.new-shell", { type: "button", title: "New shell", "aria-label": "New shell",
           disabled: this.busy || next > MAX_SHELLS, onclick: () => this.shell(next) }, "+"),
         textSize("terminal", "Shell text size", this.draw),
-        this.pane && h("button.paste", { type: "button", title: "Paste text", "aria-label": "Paste text", disabled: Boolean(this.error), onclick: () => this.paste() }, icon("paste")),
+        this.pane && h("button.paste", { type: "button", title: "Paste text", "aria-label": "Paste text", disabled: Boolean(this.error || this.past), onclick: () => this.paste() }, icon("paste")),
         this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": "About this terminal" }, icon("more")),
           h("div", null, h("p", null, TERMINAL_NOTE),
             h("p", null, "Closing the panel leaves shells running. The × on a shell tab ends that shell. Exit before logout or attach on the host:"),
@@ -723,7 +791,13 @@ export class Console {
       this.hint && h("div.tty-error", { role: "status", "data-key": "hint" }, this.hint),
       this.error && h("div.tty-error", { role: "alert", "data-key": "told" }, this.error,
         this.pane ? button("Read the screen again", () => this.read()) : button("Refresh shells", () => this.shell())),
-      this.pane ? h("div.term-view", { "data-key": this.pane, "data-slot": "pty", role: "region", "aria-label": "Terminal screen",
+      this.past && h("div.term-past", { "data-key": "history", onkeydown: (e) => {
+        e.stopPropagation();
+        if (e.key === "Escape" || e.key === "End") { e.preventDefault(); this.resume(); }
+      } }, h("div", null, this.past.text === undefined ? "Loading earlier output…" : "Earlier output · read only",
+        button("Back to live", () => this.resume())),
+      h("pre", { tabindex: "0", "aria-label": "Terminal history", "data-slot": "history" })),
+      this.pane ? h("div.term-view", { "data-key": this.pane, "data-slot": "pty", role: "region", "aria-label": "Terminal screen", inert: Boolean(this.past),
         onkeydown: (event) => event.stopPropagation() })
         : h("div.term-welcome", { "data-key": "none" }, icon("terminal"),
             connecting ? h("span", { role: "status" }, "Connecting…") : shells.length ? "Choose a shell above"

@@ -978,6 +978,10 @@ main:has(.console) { max-width: none; }
 .console :is(.team, .panel-top ~ section) .row > .body { flex: none; }
 .console .team .row:has(> .side > .state > :is(.half, .ring)) { box-shadow: inset 3px 0 var(--accent); }
 .console .row .meta { margin-top: 3px; }
+.row .meta .agent-model, .one header .agent-model { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; color: var(--ink); }
+.agent-model .agent-provider { color: var(--accent); }
+.agent-model .agent-selected { display: block; }
+.one header .agent-model { display: block; font-size: .92em; margin-top: 6px; }
 .console-body :is(.row .meta, .row .side, .facts dt, .team h3, .panel-top > :not(h2)) { font-size: calc(13px * var(--scale, 1)); line-height: 1.46; }
 .console-body :is(.panel-top h2, .inside h1) { font-size: calc(17px * var(--scale, 1)); line-height: 1.42; }
 .console .goal { padding: 12px 14px; }
@@ -1023,7 +1027,12 @@ main:has(.console) { max-width: none; }
 .term-welcome .icon { width: 32px; height: 32px; color: var(--accent); }
 .tty-error { padding: 8px 12px; background: var(--sheet); color: #ffd186; }
 .term-view { flex: 1; min-height: 0; min-width: 0; margin: 9px; overflow: hidden; }
-.term-view .xterm { height: 100%; }
+.term-view[inert] { display: none; }
+.term-past { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+.term-past > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 10px; font-size: 13px; background: var(--sheet); color: var(--dim); }
+.term-past button { color: var(--accent); border: 0; white-space: nowrap; }
+.term-past pre { margin: 0; padding: 9px; flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; white-space: pre-wrap; overflow-wrap: anywhere; font: calc(14px * var(--terminal-scale, 1)) / 1.12 var(--mono); }
+.term-view .xterm { height: 100%; overscroll-behavior: contain; }
 .term-view .xterm .xterm-viewport { background-color: #111317; }
 .term-view textarea { padding: 0; min-height: 0; border: 0; }
 .console.expanded { position: fixed; inset: 0; z-index: 12; }

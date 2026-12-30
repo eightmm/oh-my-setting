@@ -339,7 +339,9 @@ commands or other Pi-only actions use Pi's original terminal. The chat never for
 `/` or `!` lines or injects keystrokes into a shell.
 
 **Agents** shows the subagents of this conversation in this project, with active agents first
-within each team. A dot means at least one appeared in the latest activity snapshot; without a
+within each team. Each agent shows the provider and model, distinguishing the selected model
+from the one the provider reports serving. A selection alone does not confirm what ran.
+A dot means at least one appeared in the latest activity snapshot; without a
 dot there may still be more. There are 50 runs per page, grouped by team within the page. A run
 opens in the panel with its report, progress, changes and buttons; **Open as a page** gives it the
 window. **Earlier** goes back; **Latest** returns to the newest page. This works for read-only
@@ -445,8 +447,15 @@ line before pressing Enter. Other control characters and oversized pastes are re
 truncated (4,096 UTF-8 bytes per batch including any paste delimiters). **Expand**
 fills the window; **Restore** returns to the side. On phones it fills the screen from the start.
 Resizing also resizes the host PTY (20–300 columns, 4–100 rows). Bash starts without user
-startup files. The screen is a refreshed tmux viewport, not a byte stream: there is no host
-scrollback or mouse forwarding. A redacted frame can lose colour and cursor position.
+startup files. The screen is a refreshed tmux viewport, not a byte stream. A redacted frame
+can lose colour and cursor position.
+
+Scroll up, swipe down or press **Shift+Page Up** to read earlier shell output. This fetches a
+read-only snapshot (up to 1,000 rows above the screen, 1 MiB total), not a recording. The shell
+keeps running. Scroll to the bottom, press Escape or End, or choose **Back to live** to type again.
+In a program that requests SGR mouse events, the wheel scrolls the program instead. On an alternate
+screen without mouse tracking, a gesture sends Page Up or Page Down. Whether that scrolls depends
+on the program. There is no extra history for a program that just redraws its screen.
 After an uncertain delivery, read the screen before typing again; keys are never replayed.
 
 The web binary embeds [xterm.js 6.0.0](https://github.com/xtermjs/xterm.js) (MIT) for keyboard,

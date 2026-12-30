@@ -465,6 +465,13 @@ exec "$HOME/probe/$name" "$@"
         assert_eq!(got.status, 200, "{name}: {}", got.body);
         let body = got.json();
         let pane = body["pane"].as_str().unwrap();
+        // History and the wheel are of shells only.
+        for body in [
+            json!({"action":"history","pane":pane}),
+            json!({"action":"scroll","pane":pane,"seq":0,"lines":-1,"x":0,"y":0}),
+        ] {
+            assert_eq!(terminal(&web, &id, &body).status, 404, "{name}: {body}");
+        }
         let closed = Instant::now() + WAIT;
         loop {
             let got = terminal(&web, &id, &json!({"action":"screen","pane":pane}));
@@ -548,7 +555,7 @@ fn pty_view_reply(got: &Got) -> PtyView {
             .to_string()
     };
     let num_field = |k: &str| body[k].as_u64().unwrap_or_else(|| panic!("{k}: {body}"));
-    for flag in ["cursor", "application", "bracketed", "alternate"] {
+    for flag in ["cursor", "application", "bracketed", "alternate", "mouse"] {
         assert!(body[flag].is_boolean(), "{flag}: {body}");
     }
     let id = str_field("pane");
@@ -996,6 +1003,178 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
     eventually("normal exit still removes its own tab", || {
         shells(&web, &id) == left
     });
+}
+
+fn history(web: &Web, project: &str, id: &str) -> Got {
+    terminal(web, project, &json!({"action": "history", "pane": id}))
+}
+
+fn scroll_body(id: &str, seq: u64, lines: i64, x: u64, y: u64) -> Value {
+    json!({"action": "scroll", "pane": id, "seq": seq, "lines": lines, "x": x, "y": y})
+}
+
+/// A scroll that is taken: the frame after it, and the next number.
+fn scrolled(web: &Web, project: &str, at: &mut PtyView, lines: i64) {
+    let body = scroll_body(&at.id, at.seq, lines, 4, 5);
+    let now = pty_view_reply(&terminal(web, project, &body));
+    assert_eq!((&now.id, now.seq), (&at.id, at.seq + 1));
+    at.seq = now.seq;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn history_is_plain_redacted_text_of_its_own_shell() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    let web = terminals(rig);
+    let project = project(&web, rig);
+    let opened = open(&web, &project);
+    let mut at = view(&web, &project, &opened.id);
+    // The token wraps over two rows, and then leaves the screen. The quotes keep it out of
+    // the echoed command line.
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "clear; printf '%080d ghp_%s\\n' 0 abcdefghijklmnopqrstuvwxyz''0123; \
+         printf '\\033[31mearly\\033[0m\\n'; printf '%s\\n' {1..100}; echo '<'done'>'\r",
+    );
+    shows_view(&web, &project, &at.id, "<done>");
+    let log = || fs::read_to_string(rig.home.join(STATE).join("web/actions.jsonl")).ok();
+    let before = log();
+    let got = history(&web, &project, &at.id);
+    assert_eq!(got.status, 200, "{}", got.body);
+    assert_eq!(log(), before, "a read is not logged");
+    let mut body = got.json();
+    body.as_object_mut().unwrap().remove("now");
+    let said = body["history"].as_str().unwrap().to_string();
+    assert_eq!(
+        body,
+        json!({"result": "ok", "pane": at.id, "history": said})
+    );
+    for line in ["early", "1", "100", "<done>"] {
+        assert!(said.lines().any(|l| l.trim_end() == line), "{line}: {said}");
+    }
+    assert!(said.contains("[redacted]"), "{said}");
+    assert!(
+        !said.contains("ghp_a") && !said.contains("uvwxyz0123"),
+        "{said}"
+    );
+    assert!(
+        !said.chars().any(|c| c.is_control() && c != '\n'),
+        "{said:?}"
+    );
+    assert_eq!(view(&web, &project, &at.id).seq, at.seq);
+
+    let other = another(rig, &web, &["--control", "--terminal"]);
+    denied(&history(&other, &project, &at.id), "early");
+    denied(&history(&web, "p00000000", &at.id), "early");
+    let less = another(rig, &web, &["--control"]);
+    assert_eq!(history(&less, &project, &at.id).status, 403);
+    let mut anon = another(rig, &web, &[]);
+    anon.cookie.clear();
+    assert_eq!(history(&anon, &project, &at.id).status, 401);
+
+    pty_type(&web, &project, &mut at, "printf '\\033[?1049h'\r");
+    eventually("the alternate screen is refused", || {
+        history(&web, &project, &at.id).status == 409
+    });
+    kept_nowhere(&rig.home.join(STATE), "uvwxyz0123");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_wheel_reaches_only_a_program_that_asks_for_it() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    let web = terminals(rig);
+    let project = project(&web, rig);
+    let opened = open(&web, &project);
+    let mut at = view(&web, &project, &opened.id);
+    let socket = format!("oms-web-{}", at.id);
+    let flag = |name: &str| {
+        let format = format!("#{{{name}}}");
+        let out = desk.tmux(&socket, &["display-message", "-p", "-t", "%0", &format]);
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let tty = flag("pane_tty");
+    assert!(
+        tty.strip_prefix("/dev/pts/")
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some()
+    );
+    let device = fs::OpenOptions::new().write(true).open(tty).unwrap();
+    // What the program in the pane reads is kept in a file.
+    let kept = rig.home.join("got");
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "stty raw -echo; cat >\"$HOME/got\"\r",
+    );
+    eventually("the reader is up", || kept.exists());
+    // Modes are what is written to the terminal, not what the browser saw last.
+    let mode = |sequence: &str, name: &str, value: &str| {
+        std::io::Write::write_all(&mut &device, sequence.as_bytes()).unwrap();
+        eventually("the mode changed", || flag(name) == value);
+    };
+    // Types a mark, so that all that was sent before it has arrived.
+    let mut expected = String::new();
+    let mut read = |at: &mut PtyView, more: &str, mark: &str| {
+        pty_type(&web, &project, at, mark);
+        expected.push_str(more);
+        expected.push_str(mark);
+        eventually("the mark arrived", || rig.read("got").ends_with(mark));
+        assert_eq!(rig.read("got"), expected);
+    };
+
+    scrolled(&web, &project, &mut at, -3);
+    scrolled(&web, &project, &mut at, 3);
+    read(&mut at, "", "a");
+
+    mode("\x1b[?1000h", "mouse_any_flag", "1");
+    scrolled(&web, &project, &mut at, -3);
+    read(&mut at, "", "b");
+    mode("\x1b[?1006h", "mouse_sgr_flag", "1");
+    assert_eq!(view_raw(&web, &project, &at.id).json()["mouse"], true);
+    scrolled(&web, &project, &mut at, -2);
+    read(&mut at, &"\x1b[<64;5;6M".repeat(2), "c");
+    scrolled(&web, &project, &mut at, 1);
+    read(&mut at, "\x1b[<65;5;6M", "d");
+
+    // A used number and bad values send nothing and take no number.
+    let stale = scroll_body(&at.id, at.seq - 1, -1, 0, 0);
+    assert_eq!(terminal(&web, &project, &stale).status, 409);
+    for (lines, x, y) in [(0, 0, 0), (13, 0, 0), (-13, 0, 0), (1, 300, 0), (1, 0, 100)] {
+        let body = scroll_body(&at.id, at.seq, lines, x, y);
+        assert_eq!(terminal(&web, &project, &body).status, 400, "{body}");
+    }
+    let other = another(rig, &web, &["--control", "--terminal"]);
+    let spy = scroll_body(&at.id, at.seq, -1, 0, 0);
+    assert_eq!(terminal(&other, &project, &spy).status, 404);
+    let less = another(rig, &web, &["--control"]);
+    assert_eq!(terminal(&less, &project, &spy).status, 403);
+    read(&mut at, "", "e");
+
+    // Nothing in a tmux mode.
+    let entered = desk.tmux(&socket, &["copy-mode", "-t", "%0"]);
+    assert!(entered.status.success(), "{}", text(&entered));
+    scrolled(&web, &project, &mut at, -1);
+    let left = desk.tmux(&socket, &["send-keys", "-t", "%0", "-X", "cancel"]);
+    assert!(left.status.success(), "{}", text(&left));
+    read(&mut at, "", "f");
+
+    // A full screen program without the mouse gets one page key.
+    mode("\x1b[?1000l\x1b[?1049h", "alternate_on", "1");
+    eventually("the mouse is off", || flag("mouse_any_flag") == "0");
+    scrolled(&web, &project, &mut at, -12);
+    read(&mut at, "\x1b[5~", "g");
+    scrolled(&web, &project, &mut at, 12);
+    read(&mut at, "\x1b[6~", "h");
+    // Back on the ordinary screen, as after that program ended.
+    mode("\x1b[?1049l", "alternate_on", "0");
+    scrolled(&web, &project, &mut at, -1);
+    read(&mut at, "", "i");
 }
 
 /// Numbers, or null where a fact is unknown.

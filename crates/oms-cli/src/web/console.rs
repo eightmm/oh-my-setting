@@ -61,6 +61,18 @@ pub enum Action {
         cols: u16,
         rows: u16,
     },
+    /// What a shell has shown, also what has left the screen, as plain text.
+    History {
+        pane: String,
+    },
+    /// The wheel over a cell, both counted from 0. Negative lines go up.
+    Scroll {
+        pane: String,
+        seq: u32,
+        lines: i16,
+        x: u16,
+        y: u16,
+    },
 }
 
 fn given<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u8>, D::Error> {
@@ -79,9 +91,19 @@ impl Action {
             {
                 Ok(())
             }
-            Self::Shells {} | Self::Screen { .. } | Self::View { .. } | Self::Close { .. } => {
+            Self::Shells {}
+            | Self::Screen { .. }
+            | Self::View { .. }
+            | Self::History { .. }
+            | Self::Close { .. } => Ok(()),
+            Self::Scroll { lines, x, y, .. }
+                if (-12..=12).contains(lines) && *lines != 0 && *x < 300 && *y < 100 =>
+            {
                 Ok(())
             }
+            Self::Scroll { .. } => Err(Refusal::bad(
+                "scroll -12 to 12 lines but not 0, at x 0 to 299 and y 0 to 99",
+            )),
             Self::Type { data, .. } if (1..=4096).contains(&data.len()) && !data.contains('\0') => {
                 Ok(())
             }
@@ -201,7 +223,9 @@ impl Panes {
                         p.program == *program && p.slot == slot.unwrap_or(1)
                     }
                     Action::Shells {} => false,
-                    Action::Close { pane, .. } => p.program == "shell" && p.id == *pane,
+                    Action::Close { pane, .. }
+                    | Action::History { pane }
+                    | Action::Scroll { pane, .. } => p.program == "shell" && p.id == *pane,
                     Action::Screen { pane }
                     | Action::Input { pane, .. }
                     | Action::View { pane }
@@ -211,7 +235,10 @@ impl Panes {
         };
         let pane = if let Some(pane) = panes.iter_mut().find(ours) {
             // Do not send input meant for a replacement checkout into the old process.
-            if !matches!(action, Action::Screen { .. } | Action::View { .. }) {
+            if !matches!(
+                action,
+                Action::Screen { .. } | Action::View { .. } | Action::History { .. }
+            ) {
                 let root = act::root(server, project)?;
                 let cfg = act::settings()?;
                 if directory(&root)? != pane.directory
@@ -272,12 +299,20 @@ impl Panes {
             authorised(server, login)?;
             return Ok((StatusCode::OK, json!({"result":"closed", "pane":id})));
         }
+        if matches!(action, Action::History { .. }) {
+            authorised(server, login)?;
+            let history = history(&pane.id).await?;
+            authorised(server, login)?;
+            let said = json!({"result": "ok", "pane": pane.id, "history": history});
+            return Ok((StatusCode::OK, said));
+        }
         let mut args = vec![];
         let mut bytes = vec![];
         let buffer = hex(&random::<16>()?);
         let size;
         let paste;
         let refuse;
+        let page;
         match action {
             Action::Input { seq, text, key, .. } => {
                 pane.consume(*seq)?;
@@ -322,11 +357,31 @@ impl Panes {
                 args.extend(["resize-window", "-t", "%0", "-x", &size[0]]);
                 args.extend(["-y", &size[1], ";"]);
             }
+            Action::Scroll {
+                seq, lines, x, y, ..
+            } => {
+                pane.consume(*seq)?;
+                let up = *lines < 0;
+                let button = if up { 64 } else { 65 };
+                let wheel = format!("\x1b[<{button};{};{}M", x + 1, y + 1);
+                bytes = wheel.repeat(lines.unsigned_abs().into()).into_bytes();
+                // tmux looks at the modes as it delivers: the browser's frame may be old.
+                paste = format!("paste-buffer -dr -b {buffer} -t %0");
+                refuse = format!("delete-buffer -b {buffer}");
+                let key = if up { "PageUp" } else { "PageDown" };
+                page = format!("send-keys -t %0 {key}");
+                args.extend(["load-buffer", "-b", &buffer, "-", ";"]);
+                args.extend(["if-shell", "-F", "-t", "%0", WHEEL, &paste, &refuse, ";"]);
+                args.extend(["if-shell", "-F", "-t", "%0", PAGE, &page, ";"]);
+            }
             _ => {}
         }
         let framed = matches!(
             action,
-            Action::View { .. } | Action::Type { .. } | Action::Resize { .. }
+            Action::View { .. }
+                | Action::Type { .. }
+                | Action::Resize { .. }
+                | Action::Scroll { .. }
         );
         if framed {
             args.extend(["display-message", "-p", "-t", "%0", frame::META, ";"]);
@@ -350,6 +405,43 @@ impl Panes {
         said["seq"] = pane.seq.into();
         Ok((StatusCode::OK, said))
     }
+}
+
+/// A program that follows the mouse and reads SGR reports, and no tmux mode over it.
+const WHEEL: &str = "#{&&:#{==:#{pane_in_mode},0},#{&&:#{mouse_any_flag},#{mouse_sgr_flag}}}";
+/// A full screen program without the mouse. A flag that tmux does not know allows nothing.
+const PAGE: &str = concat!(
+    "#{&&:#{==:#{pane_in_mode},0},",
+    "#{&&:#{alternate_on},#{==:#{mouse_any_flag},0}}}",
+);
+const HISTORY: usize = 1024 * 1024;
+
+/// Up to 1000 lines above the screen, and the screen, wrapped lines joined so that a
+/// credential in one is seen whole.
+async fn history(id: &str) -> Result<String, Refusal> {
+    let args = vec![
+        "display-message",
+        "-p",
+        "-t",
+        "%0",
+        "#{alternate_on}",
+        ";",
+        "capture-pane",
+        "-pJ",
+        "-S",
+        "-1000",
+        "-t",
+        "%0",
+    ];
+    let output = tmux(id, Path::new("/"), args, vec![], None).await?;
+    let text = output
+        .strip_prefix("0\n")
+        .ok_or_else(|| conflict("a full screen program has no history here"))?;
+    let history = scrub::foreign(text.trim_end(), true);
+    if history.len() > HISTORY {
+        return Err(conflict("the history is too large to show"));
+    }
+    Ok(history)
 }
 
 impl Pane {

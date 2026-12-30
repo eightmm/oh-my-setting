@@ -2,7 +2,7 @@
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
-import { command, decision, empty, facts, live, note, opens, outcome, part, project, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
+import { agentModel, command, decision, empty, facts, live, note, opens, outcome, part, project, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, Opening, button, undecided } from "./act.js";
 import { Box, write } from "./box.js";
 import { markdown } from "./md.js";
@@ -282,6 +282,7 @@ export function runView(id, asked, draw, here) {
         return h("div.one", null,
           h("header", null,
             title(run.name || `${words(run.action)}`, outcome(run), !live(run) && decision(run) && h("span.tag", { class: run.applied_at || run.verdict ? "" : "warn" }, decision(run))),
+            !command(run) && agentModel(run),
             h("p.task", null, run.task || "no task text"),
             run.error && note("bad", h("b", null, words(run.error.kind)), ": ", run.error.message,
               run.error.resets_at ? ` Resets ${age(run.error.resets_at)}.` : ""),
@@ -291,7 +292,7 @@ export function runView(id, asked, draw, here) {
             later(run), instruct(run)),
           h("aside", { class: unfolded ? "unfolded" : "" },
             h("button.unfold", { type: "button", "aria-expanded": String(unfolded), onclick: () => { unfolded = !unfolded; draw(); } }, "Facts",
-              h("span.quiet", null, [!command(run) && run.model, took(run) && ` ${took(run)}`])),
+              h("span.quiet", null, took(run))),
             about(run, body.project_id, project(body.project_id)?.name)),
           h("div.main", null,
             h("nav.tabs", { "aria-label": "Parts of this run" }, TABS.filter(([name]) => name !== "files" || run.action === "remote").map(([name, text]) =>

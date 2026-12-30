@@ -319,13 +319,28 @@ export const outcome = (run) => state(run.status === "succeeded" && run.verified
 /// Not an agent, but a command here or on another machine.
 export const command = (run) => run.action === "job" || run.action === "remote";
 
+export function agentModel(run) {
+  const { provider, served_model: served, model } = run;
+  const source = served ? "reported" : model ? "selected" : null;
+  return h("span.agent-model", null,
+    h("b.agent-provider", null, known(provider)), " · ", known(served || model),
+    source && h("span.quiet", null, ` (${source})`),
+    served && model && model !== served && h("span.agent-selected.quiet", null, `Selected: ${model}`));
+}
+
 export function runRow(run) {
-  const who = command(run) ? (run.remote ? `on ${run.remote.machine}` : "on this computer") : `${known(run.model || run.served_model || run.provider)}`;
+  const isCommand = command(run);
   const said = decision(run);
+  const machine = run.remote?.machine;
+  const who = isCommand ? (machine ? `on ${machine}` : "on this computer") : [
+    agentModel(run), run.served_mismatch && h("span.tag.warn", null, "vendor mismatch"),
+    machine ? `on ${machine}` : run.local_endpoint && "local endpoint",
+    run.effort && `effort ${run.effort}`,
+  ];
   return line("a.row.run", { href: to.run(run.id), "data-key": run.id }, {
     text: [run.name ? h("b", null, `${first(run.name)}: `) : "", first(run.task) || "no task text"],
-    meta: [known(run.action), who, took(run) ?? "not started", said && h("span.did", null, said),
-      !command(run) && live(run) && run.activity && h("span.last", null, first(run.activity))],
+    meta: [who, known(run.action), took(run) ?? "not started", said && h("span.did", null, said),
+      !isCommand && live(run) && run.activity && h("span.last", null, first(run.activity))],
     side: [outcome(run), h("span.age", null, when(run.finished_at ?? run.created_at))],
   });
 }
