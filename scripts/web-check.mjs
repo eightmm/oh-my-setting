@@ -782,6 +782,28 @@ esac
     await t.says("Which file is it?");
     await page.locator(".top .ways .signal").waitFor();
     const draft = page.locator(".write textarea");
+    const picker = page.locator(".commands");
+    const before = await draft.boundingBox();
+    await draft.fill("/");
+    await t.until("command list floats above the unmoved field and scrolls", async () => {
+      const rect = await picker.boundingBox();
+      const now = await draft.boundingBox();
+      return rect && rect.y >= 0 && rect.y + rect.height <= now.y && Math.abs(before.y - now.y) < 1
+        && rect.width <= 340 && rect.height <= 204 && picker.evaluate((el) => el.scrollHeight > el.clientHeight);
+    });
+    await draft.press("ArrowUp");
+    await t.until("the last match scrolls into view without moving focus", async () => picker.evaluate((el) => {
+      const last = el.querySelector("[aria-current]");
+      return last && last.textContent === "/help" && last.getBoundingClientRect().bottom <= el.getBoundingClientRect().bottom + 1 && document.activeElement.matches("textarea");
+    }));
+    await draft.press("Escape");
+    await t.until("Escape dismisses only the picker", async () => !(await picker.count()) && await draft.inputValue() === "/" && await draft.evaluate((e) => e === document.activeElement));
+    await draft.fill("/mo");
+    await draft.press("ArrowDown");
+    await draft.press("Enter");
+    await page.locator("#about:popover-open").waitFor();
+    await page.keyboard.press("Escape");
+    await t.until("a selected command runs locally", async () => await draft.inputValue() === "" && !pi.got.length);
     await draft.fill("/ne");
     await page.locator('.commands button:text-is("/new")').waitFor();
     await draft.press("Tab");
@@ -811,8 +833,9 @@ esac
       await page.setViewportSize({ width, height: 740 });
       const visible = await page.locator(".console-head").evaluate((head) => {
         const labels = [...head.querySelectorAll("[data-tab] span")];
+        const limit = head.querySelector(".expand").offsetWidth ? head.querySelector(".expand") : head.querySelector(".dismiss");
         return labels.map((el) => el.innerText).join() === "Agents,Project,Terminal"
-          && labels.every((el) => el.offsetWidth && el.getBoundingClientRect().right <= head.querySelector(".dismiss").getBoundingClientRect().left)
+          && labels.every((el) => el.offsetWidth && el.offsetTop === labels[0].offsetTop && el.getBoundingClientRect().right <= limit.getBoundingClientRect().left)
           && head.scrollWidth <= head.clientWidth;
       });
       ok(`the panel tabs have room for their names at ${width}`, visible);
@@ -854,6 +877,52 @@ esac
     await page.locator('.team a.row[data-key="rfailed"]').click();
     await page.locator('.console a:text-is("Open as a page")').click();
     await t.until("a worker opens its run", async () => page.url().includes("#/run/rfailed"));
+
+    // Never start a real Pi here. The socket fixture has no tmux, so supply its terminal name too.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await t.go("#/session/s-open");
+    await t.says("Which file is it?");
+    await page.locator(".console-head .dismiss").click();
+    await draft.fill("Keep this draft");
+    const opened = [];
+    const fresh = new Pi({ ...pi.row, id: "s-fresh", pid: 4244, boot: "f0f0f0f0", name: "Fresh session", terminal: "shop-2" });
+    await page.route("**/api/v1/projects/*/open", async (route) => {
+      const req = route.request();
+      opened.push([req.method(), new URL(req.url()).pathname, req.headers()["x-oms-act"], req.postDataJSON()]);
+      if (!pis.includes(fresh)) { pis.push(fresh); f.join(fresh); }
+      await route.fulfill({ json: { result: "opened", terminal: fresh.row.terminal } });
+    });
+    await page.route("**/api/v1/sessions", async (route) => {
+      const response = await route.fetch();
+      const data = await response.json();
+      for (const s of data.sessions) if (s.id === fresh.row.id) s.terminal = fresh.row.terminal;
+      await route.fulfill({ response, json: data });
+    });
+    const row = page.locator(`.projs [data-key="${project}"]`);
+    const link = row.locator(".proj-link");
+    const add = row.getByRole("button", { name: "New session in shop", exact: true });
+    const shown = () => add.evaluate((el) => Number(getComputedStyle(el).opacity) > 0.9 && getComputedStyle(el).pointerEvents !== "none");
+    await page.mouse.move(700, 400);
+    ok("the sidebar stays quiet without hover", !await shown());
+    await link.hover();
+    await t.until("hover reveals New session", shown);
+    await add.click();
+    await page.locator('#ask[open] button:text-is("Go back")').click();
+    await page.mouse.move(700, 400);
+    await link.focus();
+    await page.keyboard.press("Tab");
+    ok("Tab from the project link reveals the same button", await add.evaluate((el) => el === document.activeElement) && await shown());
+    await page.keyboard.press("Enter");
+    await page.locator("#ask[open]").waitFor();
+    await page.keyboard.press("Escape");
+    ok("cancelling by mouse or keyboard keeps the draft without posting", !opened.length && !pi.got.length && await draft.inputValue() === "Keep this draft");
+    await page.setViewportSize({ width: 360, height: 720 });
+    await page.locator(".switcher").click();
+    await t.until("phone drawer needs no hover", shown);
+    await add.click();
+    await page.locator('#ask[open] button:text-is("Start new session")').click();
+    await t.until("the new session opens with its own draft", async () => page.url().endsWith("/s-fresh") && (await t.text(".talk h1")) === fresh.row.name && await draft.inputValue() === "");
+    ok("one fresh request in the selected project", JSON.stringify(opened) === JSON.stringify([["POST", `/api/v1/projects/${project}/open`, "1", { fresh: true }]]) && !pi.got.length && !fresh.got.length);
     return [home, f];
   },
 
@@ -2202,9 +2271,12 @@ esac
         return size;
       };
       const s1 = await sttySize("S1");
-      const terminalSize = async (label, tag) => {
-        await page.locator(".menu > summary").click();
-        await page.getByLabel("Terminal text", { exact: true }).selectOption({ label });
+      const toolbarSize = programs.getByLabel("Shell text size");
+      const settingsSize = page.getByLabel("Terminal text", { exact: true });
+      const terminalSize = async (label, tag, toolbar = false) => {
+        if (!toolbar) await page.locator(".menu > summary").click();
+        await (toolbar ? toolbarSize : settingsSize).selectOption({ label });
+        ok(`both controls show ${label}`, await settingsSize.inputValue() === await toolbarSize.inputValue());
         await focusTerm();
         await t.until(`the PTY refits at ${label}`, async () => {
           const n = await rows.locator(":scope > div").count();
@@ -2214,7 +2286,7 @@ esac
       };
       const larger = await terminalSize("140%", "LARGE");
       ok("larger terminal letters mean fewer rows and columns", larger[0] < s1[0] && larger[1] < s1[1]);
-      const restored = await terminalSize("100%", "NORMAL");
+      const restored = await terminalSize("100%", "NORMAL", true);
       ok("reset restores the terminal geometry", restored.join() === s1.join(), `${restored} vs ${s1}`);
 
       const consoleEl = page.locator(".console");
@@ -2243,6 +2315,16 @@ esac
       const s4 = await sttySize("S4");
       ok("viewport resize propagates via stty", Boolean(s3 && s4 && s4[0] < s3[0]), `${s3} -> ${s4}`);
 
+      await page.setViewportSize({ width: 320, height: 420 });
+      await toolbarSize.selectOption({ label: "140%" });
+      ok("the phone shell toolbar keeps the selected size and buttons in view", await programs.evaluate((bar) =>
+        bar.scrollWidth <= bar.clientWidth && bar.querySelector(".shells").clientWidth > 48 && bar.querySelector("select").value === "1.4"));
+      await programs.locator("summary").click();
+      const help = await programs.locator("details > div").boundingBox();
+      ok("terminal help fits the short viewport", help.x >= 0 && help.x + help.width <= 320 && help.y + help.height <= 420, JSON.stringify(help));
+      await programs.locator("summary").click();
+      await toolbarSize.selectOption({ label: "100%" });
+      await focusTerm();
       ok("conversation draft is unaffected", (await draft.inputValue()) === "keep this draft" && !pi.got.length);
 
       t.exiting = true;

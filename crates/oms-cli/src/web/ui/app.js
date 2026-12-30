@@ -1,11 +1,12 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
-import { clean, h, icon, morph, span } from "./dom.js";
+import { clean, h, icon, morph, restoreSize, span, textSize } from "./dom.js";
 import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
 import { formulas } from "./math.js";
 import { change } from "./project.js";
-import { mark, note, sidebar, title } from "./parts.js";
+import { Opening } from "./act.js";
+import { mark, note, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
 import { keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
@@ -29,6 +30,13 @@ let view = null;
 let here = null; // the address the view was made for
 let session = "unknown"; // or "in" or "out"
 let trouble = null; // why a login failed
+let creation = new Opening("sidebar", draw);
+
+function addSession(p) {
+  document.querySelector("#switcher:popover-open")?.hidePopover();
+  const page = here;
+  creation.fresh(p, (s) => { if (here === page) location.hash = to.session(s.id); });
+}
 
 // ---- Address
 
@@ -54,6 +62,7 @@ function route() {
   }
   document.querySelector("#switcher:popover-open")?.hidePopover();
   for (const id of PANELS) document.querySelector(`#${id}:popover-open`)?.hidePopover();
+  creation.said = null;
   const next = parts();
   const same = here && next[0] === "run" && here[0] === "run" && next[1] === here[1];
   const from = here && `#/${here.map(encodeURIComponent).join("/")}`;
@@ -88,6 +97,8 @@ addEventListener("hashchange", () => { clearTimeout(noted); route(); });
 // ---- Login
 
 async function login(code) {
+  creation.close();
+  creation = new Opening("sidebar", draw);
   session = "asking";
   trouble = null;
   draw();
@@ -127,6 +138,7 @@ function leave() {
   stopDrag(false);
   if (session === "out") return;
   session = "out";
+  creation.close();
   applySide();
   want(null);
   view?.close?.();
@@ -165,22 +177,7 @@ function setTheme(name) {
 
 // Sizes of words, kept in this browser. Who draws the terminal hears the event and fits it anew.
 const SIZES = [["chat", "Chat text"], ["panel", "Panel text"], ["terminal", "Terminal text"]];
-const STEPS = [0.85, 0.95, 1, 1.1, 1.25, 1.4];
-const applySize = (key, size) => document.documentElement.style.setProperty(`--${key}-scale`, String(size));
-const sizes = Object.fromEntries(SIZES.map(([key]) => {
-  let kept;
-  try { kept = Number(localStorage.getItem(`oms-text-${key}`)); } catch { /* the usual size */ }
-  const size = STEPS.includes(kept) ? kept : 1;
-  applySize(key, size);
-  return [key, size];
-}));
-function setSize(key, size) {
-  sizes[key] = size;
-  try { localStorage.setItem(`oms-text-${key}`, String(size)); } catch { /* it then lasts until the page is closed */ }
-  applySize(key, size);
-  if (key === "terminal") dispatchEvent(new Event("oms-text-size"));
-  else draw();
-}
+for (const [key] of SIZES) restoreSize(key);
 
 /// The project that the page is about, also where it shows a conversation of it.
 const inside = () => (["project", "change"].includes(here[0]) ? here[1] : view.project?.());
@@ -312,7 +309,8 @@ const panel = (id, name, about, drawing, content) => [
 
 function frame() {
   const over = use("/overview").data;
-  const projects = sidebar(over?.projects, inside(), here[0] === "session", here[0] === "session" ? here[1] : null);
+  const projects = sidebar(over?.projects, inside(), here[0] === "session", here[0] === "session" ? here[1] : null,
+    { start: addSession, busy: creation.busy });
   projects.id = "switcher";
   if (compact.matches) projects.setAttribute("popover", "auto");
   const on = `#/${here.slice(0, 1).join("")}`;
@@ -359,8 +357,7 @@ function frame() {
         h("div.tail", null,
           h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
             [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, word)))),
-          SIZES.map(([key, text]) => h("label", null, h("span", null, text), h("select", { "aria-label": text, onchange: (e) => setSize(key, Number(e.target.value)) },
-            STEPS.map((size) => h("option", { value: String(size), selected: size === sizes[key] }, `${Math.round(size * 100)}%`))))),
+          SIZES.map(([key, text]) => h("label", null, h("span", null, text), textSize(key, text, draw))),
           h("button.help", { type: "button", onclick: help }, "Keys"),
           h("button", { type: "button", onclick: logout }, "Log out"))),
       h("div.side-resize", {
@@ -379,6 +376,8 @@ function frame() {
       })),
     // Its place stays, or what follows would be drawn anew and a field in it lose the focus.
     h("main", { id: "main" }, h("div", { "data-key": "lost" }, net.lost && note("bad", `No connection for ${span(Date.now() / 1000 - net.lost)}. What you see is from before; it is refreshed when the server answers.`)),
+      h("div.side-open", { "data-key": "side-open" }, (creation.busy || creation.said) && [creation.told({}, "open"),
+        creation.said && h("button", { type: "button", onclick: () => { creation.said = null; draw(); } }, "Dismiss")]),
       view.render()),
   ];
 }
@@ -409,7 +408,7 @@ function draw(at) {
   formulas(main, draw, view.eye?.());
   view.drawn?.(main);
   // A project of the sidebar that was put away, or taken out again, is another node now.
-  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector("a");
+  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector(focus.matches(".proj-add") ? ".proj-add" : "a");
   if (again) {
     const fold = again.closest("details");
     if (fold) fold.open = true;

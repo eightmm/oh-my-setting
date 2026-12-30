@@ -109,6 +109,32 @@ export function morph(have, want) {
   }
 }
 
+// Settings and the shell toolbar edit the same browser preference, even in full screen.
+const STEPS = [0.85, 0.95, 1, 1.1, 1.25, 1.4];
+const sizes = {};
+function applySize(key, size) {
+  sizes[key] = size;
+  document.documentElement.style.setProperty(`--${key}-scale`, String(size));
+}
+export function restoreSize(key) {
+  let kept;
+  try { kept = Number(localStorage.getItem(`oms-text-${key}`)); } catch { /* the usual size */ }
+  applySize(key, STEPS.includes(kept) ? kept : 1);
+}
+export function textSize(key, label, draw) {
+  const change = (event) => {
+    const size = Number(event.target.value);
+    if (!STEPS.includes(size)) return;
+    applySize(key, size);
+    try { localStorage.setItem(`oms-text-${key}`, String(size)); } catch { /* for this page only */ }
+    if (key !== "terminal") return draw();
+    for (const picker of document.querySelectorAll('select[data-size="terminal"]')) picker.value = String(size);
+    dispatchEvent(new Event("oms-text-size"));
+  };
+  return h("select", { "data-size": key, "aria-label": label, title: label, onchange: change },
+    STEPS.map((size) => h("option", { value: String(size), selected: size === (sizes[key] ?? 1) }, `${Math.round(size * 100)}%`)));
+}
+
 // Ages are by the server's clock: this device's may differ.
 let ahead = 0;
 export const clock = (server) => { ahead = server - Date.now() / 1000; };

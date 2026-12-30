@@ -203,7 +203,7 @@ function projectSessions(p, all = [], { activeProject, currentSessionId }) {
 }
 
 /// The projects in the sidebar; `current` is the one that the page is about.
-export function sidebar(projects = [], current = null, session = false, currentSessionId = null) {
+export function sidebar(projects = [], current = null, session = false, currentSessionId = null, add = null) {
   const open = new Map();
   if (projects.length) for (const s of use("/sessions").data?.sessions ?? []) {
     if (!s?.id) continue;
@@ -219,6 +219,9 @@ export function sidebar(projects = [], current = null, session = false, currentS
       h("a.proj-link", { href: to.project(p.id), title: p.root, "aria-current": !activeProject ? null : onSession ? "true" : "page" },
         tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))),
         p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting) : null),
+      add && canOpenPi(p) && h("button.proj-add", { type: "button", "data-key": "add", title: "New session",
+        "aria-label": `New session in ${known(p.name)}`, "aria-disabled": add.busy ? "true" : null,
+        onclick: add.busy ? null : () => add.start(p) }, "+"),
       projectSessions(p, list, { activeProject, currentSessionId }));
   };
   const away = new Set(projects.filter((p) => p.id !== current && p.idle_temporary === true && !open.has(p.id)));
@@ -272,6 +275,7 @@ export const sessionRow = (s, where) => line("a.row.session", { class: where ? "
 });
 /// Whether Pi can be started in the directory of a project.
 export const opens = (p) => p?.presence === "here" && !p.replaced;
+export const canOpenPi = (p) => opens(p) && !p.archived && reads() === false;
 /// A session of OMS in tmux that does not answer to the web.
 export const unreached = (o) => h("p.note.quiet", { "data-key": o.terminal }, h("b", null, o.terminal), " is not reachable from here: type /reload in it, or open it with ", h("code", null, `oms --session ${o.terminal}`), ".");
 

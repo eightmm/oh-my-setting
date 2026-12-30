@@ -1,6 +1,6 @@
 // The panel beside a conversation: its agents, its project, a terminal there and this computer.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
-import { count, h, icon, known, some } from "./dom.js";
+import { count, h, icon, known, some, textSize } from "./dom.js";
 import { post, use } from "./api.js";
 import { button } from "./act.js";
 import { here } from "./computers.js";
@@ -589,6 +589,7 @@ export class Console {
             slot === 1 && shells.length < 2 ? "Shell" : `Shell ${slot}`))),
         shells.length > 0 && h("button.new-shell", { type: "button", title: "New shell", "aria-label": "New shell",
           disabled: this.busy || next > MAX_SHELLS, onclick: () => this.shell(next) }, "+"),
+        textSize("terminal", "Shell text size", this.draw),
         this.pane && h("button.paste", { type: "button", title: "Paste text", "aria-label": "Paste text", disabled: Boolean(this.error), onclick: () => this.paste() }, icon("paste")),
         this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": "About this terminal" }, icon("more")),
           h("div", null, h("p", null, TERMINAL_NOTE),

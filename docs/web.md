@@ -312,15 +312,17 @@ it in another project leaves the first one alone. Restoring the Terminal tab doe
 a program. On a phone, open the panel when you need it. Escape goes one step back.
 
 **One project, several conversations.** For a follow-up, stay in the same chat. For an independent
-task choose **New session** from the conversation title menu or the project's Pi sessions, or
-use `/new` and confirm. It starts a separate Pi process in that project and leaves the others
+task, hover over the project in the sidebar (or Tab to it) and press **+**. On a phone the
+button is always visible in the drawer. You can also choose **New session** in the conversation
+menu or the project's Pi sessions, or use `/new`. Confirm the project before starting. It starts a separate Pi process in that project and leaves the others
 running. Choose another open conversation from the sidebar or `/resume`. Each has its own draft,
 history and agents. They share the checkout and the project's resource budget: avoid having two
 sessions edit the same files. A timeout may mean Pi is already starting. Check the sessions list
 before starting another. The web limit is 20 open OMS terminal sessions in total.
 
-**Commands.** Type `/` to filter shortcuts, or `/help` for the list. Tap a match, use Tab to
-complete a unique match, or press Enter on an exact command. In the main chat, Enter or Send
+**Commands.** Type `/` for a scrollable list above the input, then type to filter. Tap a match,
+use Up/Down and Enter, or press Escape to keep the draft. Tab completes a unique match.
+Enter also runs an exact command. `/help` opens the list. In the main chat, Enter or Send
 sends your message; Ctrl+Enter or Shift+Enter adds a new line. Enter used to finish composing
 text does not send it. This does not change shell keys or the separate worker instruction box.
 `/agents`, `/project`, `/terminal` and `/resources` open their panels. `/status`, `/projects`,
@@ -338,7 +340,8 @@ window. **Earlier** goes back; **Latest** returns to the newest page. This works
 logins too. It lists OMS runs with a matching session ID, not unlabelled runs or work started
 inside another app's own terminal.
 
-**Pi sign-in.** Open the arrow next to the conversation title and choose **Sign in to Pi**, or type `/login`. This is separate from signing in to
+**Pi sign-in.** Open the conversation menu (the title arrow or **…** when there is no separate
+title) and choose **Sign in to Pi**, or type `/login`. This is separate from signing in to
 OMS or to a worker CLI. The current model's login method comes from Pi's local registry:
 OAuth, configured (some other method), missing or unknown. It is not a check with the
 provider, proof that a token still works or permission to spend money. An older Pi may
@@ -368,7 +371,8 @@ remembered for this project independently of the navigation width. You can also 
 boundary and use the arrow keys. Double-click to restore the default split. A phone or an
 expanded panel uses the whole screen instead. In **Settings**, set **Chat text**, **Panel text**
 and **Terminal text** independently. Choose 85–140% or return any one to 100%. These preferences
-stay in this browser. The terminal fits its rows and columns to the new character size.
+stay in this browser. The percentage beside the shell tabs controls the same terminal setting,
+even in full screen. The terminal fits its rows and columns to the new character size.
 
 Click **Computer** at the top of the left sidebar or use `/resources` to see a small popover
 without switching tabs. Press Escape or click outside to close it. It shows the computer as

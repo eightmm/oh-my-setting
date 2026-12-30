@@ -7,7 +7,7 @@ import { computers } from "./computers.js";
 import { Flow } from "./flow.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
-import { CLOSED, broke, choice, decides, empty, facts, flags, fold, ill, jobTable, lastly, line, liveRow, logins, mark, mobile, model, note, omsState, openIn, opens, part, projectRow, reads, runRow, section, sessionRow, stands, state, summary, table, taken, tile, title, to, troubles, unheard, unreached, waitingRow } from "./parts.js";
+import { CLOSED, broke, canOpenPi, choice, decides, empty, facts, flags, fold, ill, jobTable, lastly, line, liveRow, logins, mark, mobile, model, note, omsState, openIn, part, projectRow, reads, runRow, section, sessionRow, stands, state, summary, table, taken, tile, title, to, troubles, unheard, unreached, waitingRow } from "./parts.js";
 import { Today, offer } from "./today.js";
 
 const waitingList = (items) => h("div.rows", null, items.map((i) => waitingRow(i)));
@@ -376,7 +376,7 @@ export function project(id, draw) {
     const rest = (p.now?.sessions ?? []).filter((s) => !known.has(s.name));
     const none = !mine.length && !old.length && !rest.length;
     const words = offer(p, opening, draw);
-    const canOpen = !p.archived && opens(p) && reads() === false;
+    const canOpen = canOpenPi(p);
     const fresh = !none || Boolean(words);
     const go = (s) => { location.hash = to.session(s.id); };
     return [

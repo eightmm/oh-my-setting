@@ -4,7 +4,7 @@ import { act, get, use } from "./api.js";
 import { Opening, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
-import { command, facts, mark, note, opens, part, phone, project, reads, sessionRow, state, tell, to } from "./parts.js";
+import { canOpenPi, command, facts, mark, note, part, phone, project, reads, sessionRow, state, tell, to } from "./parts.js";
 import { Box } from "./box.js";
 import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
@@ -359,7 +359,7 @@ export function talk(id, draw) {
   const closeSignIn = () => { signIn = null; };
   const openSignIn = () => { help = resume = false; box.closeVoice(); signIn = { id: "" }; draw(); };
   const panel = (tab) => { help = resume = false; closeSignIn(); side.show(tab); };
-  const canStart = (p) => opens(p) && !p.archived && reads() === false && !opening.busy && !row?.twice && !error;
+  const canStart = (p) => canOpenPi(p) && !opening.busy && !row?.twice && !error;
   function start() {
     const p = project(row.project_id);
     if (!canStart(p)) { tell("A new session cannot be opened here now."); return; }
@@ -392,8 +392,45 @@ export function talk(id, draw) {
     if (box.way || box.dictating || hidden === text || !/^\/[a-z-]*$/.test(text)) return [];
     return [...commands.keys(), "/help"].filter((word) => word.startsWith(text) && available(word));
   };
+  const listed = () => help && !box.text() && !box.dictating && !box.way ? [...commands.keys()].filter(available) : matches();
+  let chosen = null; // {text, word}: what the arrows stand on, for these words only
+  let reveal = false;
+  const picked = (words) => (chosen?.text === box.text() && words.includes(chosen.word) ? chosen.word : null);
+  function pick(word) {
+    chosen = null;
+    // An old button may still be on screen for a frame after editing the field.
+    if (!listed().includes(word)) return;
+    if (box.text()) box.shortcut(word);
+    else { help = false; box.command(word)?.(); draw(); }
+  }
+  function hide() {
+    help = false;
+    chosen = null;
+    hidden = box.text();
+    draw();
+  }
   box.shortcutKey = (e) => {
     if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false;
+    if (["ArrowUp", "ArrowDown", "Enter", "Escape"].includes(e.key)) {
+      const words = listed();
+      if (!words.length) return false;
+      const at = picked(words);
+      if (e.key === "Enter") {
+        if (!at) return false;
+        if (!e.repeat) pick(at);
+      } else if (e.key === "Escape") {
+        e.stopPropagation?.(); // or the page takes the focus from the field
+        hide();
+      } else {
+        const by = e.key === "ArrowDown" ? 1 : -1;
+        const i = at ? words.indexOf(at) + by : by > 0 ? 0 : -1;
+        chosen = { text: box.text(), word: words[(i + words.length) % words.length] };
+        reveal = true;
+        tell(chosen.word);
+        draw();
+      }
+      return true;
+    }
     if (e.key !== "Tab") return false;
     const words = matches();
     if (words.length === 1 && words[0] !== box.text()) {
@@ -406,15 +443,18 @@ export function talk(id, draw) {
 
   function suggestions() {
     if (hidden !== box.text()) hidden = null;
-    const words = matches();
-    if (!words.length && !help) return null;
-    const list = words.length ? words : [...commands.keys()].filter(available);
+    if (chosen && chosen.text !== box.text()) chosen = null;
+    if (box.text()) help = false;
+    const list = listed();
+    if (!list.length) return null;
+    const at = picked(list);
     return h("div.tools.commands", { "data-key": "commands", role: "group", "aria-label": "Commands" },
-      h("span.quiet", null, "Web only · not sent to Pi", words.length === 1 && words[0] !== box.text() ? " · Tab to complete" : ""),
-      list.map((word) => button(word, () => {
-        if (words.length) box.shortcut(word);
-        else { help = false; box.command(word)?.(); draw(); }
-      })));
+      h("span.quiet", null, "Web only · not sent to Pi", list.length === 1 && list[0] !== box.text() ? " · Tab to complete" : ""),
+      list.map((word) => {
+        const b = button(word, () => pick(word));
+        if (word === at) b.setAttribute("aria-current", "true");
+        return b;
+      }));
   }
 
   function sessions() {
@@ -629,7 +669,6 @@ export function talk(id, draw) {
     return h("div.box", { "data-key": `at ${id}` },
       (apart || !place.follow) && h("button.newest", { type: "button", "data-key": "newest", onclick: newest }, fresh ? `Newest (${count(fresh)} more)` : "Newest", icon("down")),
       read !== false && standing(),
-      read === false && !gone() && !row.twice && suggestions(),
       resume && sessions(),
       (opening.busy || opening.said) && opening.told({}, "open"),
       signIn && loginPanel(),
@@ -640,6 +679,8 @@ export function talk(id, draw) {
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", "Open in two Pi processes; close one to write from here."),
         read && note("quiet", "This login only reads. ", h("code", null, "oms web link --control"), " prints one that may write.")),
+      // No height of its own: the list lies over what stands above the field.
+      read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && suggestions()),
       read === false && box.render({ label: "Message to Pi", hint: "Write to Pi", off: gone() || row.twice, when: () => (row.state === "working" ? when : "now"), sees: row.pictures ?? null, foot: standing() }));
   }
 
@@ -673,7 +714,7 @@ export function talk(id, draw) {
     project: () => row?.project_id,
     up: () => (row?.project_id ? to.project(row.project_id) : "#/"),
     dismiss() {
-      if (help || matches().length) { help = false; hidden = box.text(); draw(); return true; }
+      if (help || matches().length) { hide(); return true; }
       if (resume) { resume = false; draw(); return true; }
       if (signIn) { closeSignIn(); draw(); return true; }
       if (!side.open) return false;
@@ -717,6 +758,12 @@ export function talk(id, draw) {
       const at = main.querySelector('[data-slot="talk"]');
       if (at && slot.parentNode !== at) at.replaceChildren(slot);
       if (row) box.drawn(main);
+      if (reveal) {
+        reveal = false;
+        const on = main.querySelector(".commands [aria-current]");
+        const list = on?.parentNode;
+        if (list) list.scrollTop = Math.min(on.offsetTop, Math.max(list.scrollTop, on.offsetTop + on.offsetHeight - list.clientHeight));
+      }
       side.drawn(main);
       if (inPanel !== side.open) {
         inPanel = side.open;
