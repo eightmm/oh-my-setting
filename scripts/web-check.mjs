@@ -1623,6 +1623,55 @@ esac
     return [home, f];
   },
 
+  /// One browser, two projects and three conversations. A restored panel must not start a shell.
+  async panel(browser) {
+    const home = new Home();
+    const [one, two] = [home.repo("alpha"), home.repo("beta")];
+    for (const root of [one, two]) home.oms(root, "run", "Check the project", "--provider", "codex");
+    const terminalOn = process.platform === "linux";
+    const code = await home.up(...(terminalOn ? ["--terminal"] : []));
+    const pis = [];
+    const f = await front(home, pis);
+    const t = await Tab.open(browser, f.base, code);
+    const { page } = t;
+    let starts = 0;
+    page.on("request", (req) => { if (/\/projects\/[^/]+\/terminal$/.test(new URL(req.url()).pathname)) starts++; });
+    const all = (await t.api("/projects")).projects;
+    const ids = ["s-a1", "s-a2", "s-b1"];
+    for (const [i, directory] of [one, one, two].entries()) {
+      const project_id = all.find((p) => p.root === directory).id;
+      const pi = new Pi({ id: ids[i], pid: 4242 + i, boot: `a1b2c3d${i}`, name: ids[i], directory, project_id });
+      pi.say("user", `Question ${i}`);
+      pis.push(pi);
+    }
+    pis.forEach(f.join);
+    const visit = async (i, tab, reload = false) => {
+      if (reload) await page.reload();
+      else await t.go(`#/session/${ids[i]}`);
+      await t.says(`Question ${i}`);
+      await t.until(`${ids[i]}: ${tab || "closed"}`, async () => tab
+        ? page.locator(`.console-head [aria-pressed=true][data-tab=${tab}]`).isVisible()
+        : !(await page.locator(".console").count()) && page.locator('.top [data-tab="terminal"]').isVisible());
+      if (terminalOn && tab === "terminal") await page.locator(".console .programs").waitFor();
+    };
+    await visit(0, null);
+    await page.locator('.top [data-tab="terminal"]').click();
+    await visit(1, "terminal");
+    await visit(2, null);
+    await page.locator('.top [data-tab="project"]').click();
+    await page.locator(".console .dismiss").click();
+    await visit(0, "terminal");
+    await visit(0, "terminal", true);
+    await visit(2, null);
+    await visit(1, "terminal");
+    await page.locator('.console-head [data-tab="agents"]').click();
+    await visit(0, "agents");
+    await page.keyboard.press("Escape");
+    await visit(1, null);
+    ok("no automatic terminal launch or assets", !starts && !f.told.some(([, path]) => path.includes("/xterm/") || path === "/terminal.js"));
+    return [home, f];
+  },
+
   /// Interactive shell in xterm over an isolated private tmux on Linux.
   async terminal(browser) {
     const stty = ["/usr/bin/stty", "/bin/stty"].find(existsSync);

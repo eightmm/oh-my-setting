@@ -21,16 +21,36 @@ const free = (left, all) => `${size(left)} of ${size(all)}`;
 const percent = (n) => (typeof n === "number" ? `${n}%` : "unknown");
 
 const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"], ["resources", "Computer", "machines"]];
-/// Whether the panel stays open from one conversation to the next, in this browser, and where.
-const KEY = "oms-panel";
-let kept = { open: false, tab: "agents" };
-try {
-  const was = JSON.parse(localStorage.getItem(KEY));
-  if (TABS.some(([tab]) => tab === was?.tab)) kept = { open: was.open === true, tab: was.tab };
-} catch { /* not stored */ }
-export function keepPanel(more) {
-  kept = { ...kept, ...more };
-  try { localStorage.setItem(KEY, JSON.stringify(kept)); } catch { /* until the page is closed */ }
+/// Store only the last 100 project choices, never a pane, run, session or terminal contents.
+const KEY = "oms-panels";
+const MOST = 100;
+let kept = new Map();
+let unsaved = false; // what could not be written is newer than what is stored
+const validId = (id) => typeof id === "string" && id.length > 0 && id.length <= 128;
+function takePanels() {
+  if (unsaved) return;
+  try {
+    const raw = localStorage.getItem(KEY);
+    const was = raw && raw.length <= 100000 ? JSON.parse(raw) : [];
+    if (Array.isArray(was)) kept = new Map(was.slice(-MOST)
+      .filter((e) => Array.isArray(e) && validId(e[0]) && TABS.some(([tab]) => tab === e[2]))
+      .map(([id, open, tab]) => [id, { open: open === true, tab }]));
+  } catch { /* not stored */ }
+}
+takePanels();
+/// Without a project it only writes again what is held, as after a login.
+export function keepPanel(project, panel) {
+  if (panel) {
+    if (!validId(project)) return;
+    takePanels(); // another page of this browser may have written
+    kept.delete(project);
+    kept.set(project, panel);
+    if (kept.size > MOST) kept.delete(kept.keys().next().value);
+  }
+  try {
+    localStorage.setItem(KEY, JSON.stringify([...kept].map(([id, { open, tab }]) => [id, open, tab])));
+    unsaved = false;
+  } catch { unsaved = true; }
 }
 const wide = matchMedia("(min-width: 1001px)");
 
@@ -47,7 +67,8 @@ export class Console {
   constructor(draw) {
     this.draw = draw;
     this.open = false;
-    this.tab = kept.tab;
+    this.tab = "agents";
+    this.chose = false; // opened or closed by the reader while no project was known
     this.run = null; // {id, view}: the run that is read in the panel
     this.epoch = 0; // what was asked before a reset is dropped
     this.timer = 0;
@@ -77,7 +98,7 @@ export class Console {
     clearTimeout(this.timer);
   }
 
-  show(tab) {
+  show(tab, restore = false) {
     if (!this.open) document.addEventListener("visibilitychange", this.heard);
     if (tab !== this.tab) {
       this.unmount();
@@ -87,19 +108,37 @@ export class Console {
     this.tab = tab;
     this.before = null;
     this.look(null);
-    keepPanel({ open: true, tab });
+    this.chose = !this.id;
+    if (!restore) keepPanel(this.id, { open: true, tab });
     this.read();
   }
 
-  /// As it was in the conversation before, where it does not cover this one.
-  resume() {
-    if (kept.open && wide.matches && !this.open) this.show(kept.tab);
+  /// The project of the conversation, which may come late or change. The panel is then as it was left for
+  /// that project, where it does not cover the conversation. True if it was another one.
+  of(project) {
+    if (project === this.id) return false;
+    const chosen = this.chose; // keep an explicit choice made before the project arrived
+    if (!chosen) this.close();
+    this.id = project;
+    this.before = null;
+    this.chose = false;
+    if (chosen) this.read();
+    else {
+      takePanels();
+      const was = kept.get(project);
+      this.tab = was?.tab ?? "agents";
+      if (was?.open && wide.matches) this.show(was.tab, true);
+    }
+    return true;
   }
 
   /// `told` by the reader, or because the conversation is left.
   close(told) {
     if (this.open) document.removeEventListener("visibilitychange", this.heard);
-    if (told) keepPanel({ open: false });
+    if (told) {
+      this.chose = !this.id;
+      keepPanel(this.id, { open: false, tab: this.tab });
+    }
     this.open = this.expanded = false;
     this.run?.view.close();
     this.run = null;
@@ -117,7 +156,7 @@ export class Console {
     if (this.run?.id !== id) {
       this.run?.view.close();
       this.left = this.run?.id;
-      const here = () => { if (this.covers) this.close(true); this.expanded = false; this.draw(); };
+      const here = () => { if (this.covers) this.close(); this.expanded = false; this.draw(); };
       this.run = id ? { id, view: runView(id, tab, this.draw, here) } : null;
     } else this.run?.view.tab(tab);
     clearTimeout(this.timer);
@@ -300,15 +339,9 @@ export class Console {
     if (epoch === this.epoch) { this.busy = false; this.draw(); }
   }
 
-  /// `project` is that of the conversation, or null; `allowed` whether this login may use a terminal.
-  render(project, allowed, session, active) {
-    if (project !== this.id) {
-      this.before = null;
-      this.run?.view.close();
-      this.run = null;
-    }
-    if (project !== this.id || Boolean(allowed) !== this.allowed) {
-      this.id = project;
+  /// `allowed` is whether this login may use a terminal.
+  render(allowed, session, active) {
+    if (Boolean(allowed) !== this.allowed) {
       this.allowed = Boolean(allowed);
       this.forget();
     }

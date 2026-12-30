@@ -2579,7 +2579,8 @@ function panel(t, project = "p1", allowed = true) {
   dialog.open = false;
   const view = new Console(() => {});
   t.after(() => { view.close(); delete document.addEventListener; delete document.removeEventListener; delete document.querySelector; document.visibilityState = "visible"; });
-  const page = () => view.render(project, allowed);
+  view.of(project);
+  const page = () => view.render(allowed);
   const all = (node, name) => [...(node.nodeName === name ? [node] : []), ...node.childNodes.flatMap((n) => all(n, name))];
   const press = (text) => all(page(), "button").find((b) => b.textContent === text).onclick?.(); // one that is off has none
   const open = async (name = "Shell") => {
@@ -2594,6 +2595,52 @@ function panel(t, project = "p1", allowed = true) {
   };
   return { view, state, page, all, press, open, type: (data) => view.type(data), hide: () => { document.visibilityState = "hidden"; listener(); } };
 }
+
+test("desktop panel choices belong to a project, not a login, session or a terminal process", async (t) => {
+  const old = globalThis.matchMedia;
+  const storage = globalThis.localStorage;
+  const wide = { matches: true };
+  t.after(() => { globalThis.matchMedia = old; globalThis.localStorage = storage; stored.delete("oms-panels"); stored.delete("oms-panel"); });
+  globalThis.matchMedia = () => wide;
+  stored.set("oms-panel", JSON.stringify({ open: true, tab: "terminal" }));
+  stored.set("oms-panels", JSON.stringify([["a", true, "unknown"], ["b", "true", "project"], null]));
+  const { Console: Desktop } = await import(new URL("console.js?desktop", ui));
+  panel(t, null);
+  const view = new Desktop(() => {});
+  view.of("a");
+  assert.equal(view.open, false, "neither the old global choice nor malformed storage is restored");
+  view.show("terminal");
+  view.pane = "private-pane";
+  view.keys = "private-input";
+  view.of("b");
+  assert.deepEqual([view.open, view.pane, view.keys], [false, null, ""]);
+  view.show("project");
+  view.close(true);
+  view.of("a");
+  assert.deepEqual([view.open, view.tab, view.pane], [true, "terminal", null]);
+  assert.doesNotMatch(stored.get("oms-panels"), /private/);
+  view.close();
+  const next = new Desktop(() => {});
+  next.of("a");
+  assert.deepEqual([next.open, next.tab], [true, "terminal"], "navigation did not save a dismissal");
+  next.of("b");
+  assert.deepEqual([next.open, next.tab], [false, "project"]);
+  wide.matches = false;
+  next.of("a");
+  assert.equal(next.open, false, "a restored panel never covers the conversation on a phone");
+  next.of(null);
+  next.show("agents");
+  wide.matches = true;
+  next.of("a");
+  assert.deepEqual([next.open, next.tab], [true, "agents"], "explicit choice before a late project wins");
+  assert.deepEqual(sent, [], "restoring a terminal never launches a program");
+  globalThis.localStorage = { getItem() { throw Error(); }, setItem() { throw Error(); } };
+  next.show("project");
+  next.of("b");
+  next.of("a");
+  assert.deepEqual([next.open, next.tab], [true, "project"]);
+  next.close();
+});
 
 test("a terminal opens on one click without a modal, avoids duplicate launch, and keeps distinct sequences", async (t) => {
   const { view, state, page, press, type, all } = panel(t);
@@ -2723,7 +2770,7 @@ test("changing panels drops unsent keys and stale views cannot revive a revoked 
   state.slow = Promise.withResolvers();
   view.show("terminal");
   const reading = view.flight;
-  view.render("p1", false);
+  view.render(false);
   state.slow.resolve();
   await reading;
   assert.deepEqual([view.pane, view.frame, view.keys], [null, null, ""]);
@@ -2750,7 +2797,7 @@ test("Agents uses just the visible session page, including on a read-only login"
     { ...run, id: "r1" }, { ...run, id: "r2", status: "succeeded", verified: { passed: false } },
     { ...run, id: "r3", session: "s-10", task: "Another session" }, { ...run, id: "r4", action: "remote", task: "A command" },
   ], next: "1.r2" } : { runs: [{ ...run, id: "r5", status: "cancelled" }], next: null };
-  const draw = () => { begin(); const node = view.render("p1", false, "s-1"); settle(); return node; };
+  const draw = () => { begin(); const node = view.render(false, "s-1"); settle(); return node; };
   assert.equal(draw(), null);
   assert.deepEqual(asked, []);
   view.show("agents");
@@ -2773,7 +2820,7 @@ test("a run is read in the panel, beside the conversation, and one step back lea
   const { view } = panel(t);
   const run = made(1, { id: "r1", session: "s-1", status: "succeeded", provider: "sample", task: "Review" });
   answer = (path) => (path.startsWith("/projects/p1/runs") ? { runs: [run], next: null } : path === "/runs/r1" ? { run, seq: 1 } : {});
-  const draw = () => { begin(); const node = view.render("p1", false, "s-1"); settle(); return node; };
+  const draw = () => { begin(); const node = view.render(false, "s-1"); settle(); return node; };
   view.show("agents");
   const press = (href, more = {}) => {
     let kept = true;
@@ -2803,12 +2850,13 @@ test("without permission or a project no terminal is offered, and unknown resour
   assert.deepEqual(denied.all(denied.page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent)), []);
   await denied.view.launch("shell");
   assert.equal(dialog.open, false);
-  denied.view.render(null, true);
-  assert.match(denied.view.render(null, true).textContent, /no project/);
+  denied.view.of(null);
+  denied.view.show("terminal");
+  assert.match(denied.view.render(true).textContent, /no project/);
   await denied.view.launch("shell");
   denied.view.show("resources");
   await denied.view.launch("shell");
-  const shown = () => { begin(); const { textContent } = denied.view.render(null, true); settle(); return textContent; };
+  const shown = () => { begin(); const { textContent } = denied.view.render(true); settle(); return textContent; };
   await until("read", () => /1, unknown, 3/.test(shown()));
   assert.match(shown(), /This computer.*Memory.*unknown.*Swap free.*unknown of unknown.*CPU unknown, I\/O unknown/);
   assert.deepEqual(sent, []);

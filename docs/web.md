@@ -294,8 +294,10 @@ and links to pi-mobile for plain choices, yes or no, or a line of text. The pane
 
 The head of a conversation has the ways into the panel beside it: **Agents**, **Project**,
 **Terminal** and **Computer** (on a phone one sign, and the others in the panel, which is over
-the conversation there). Where it stands beside the conversation it stays open from one to the next in this browser, and
-Escape goes one step back. **/help** lists the same as words, `/agents`, `/project`, `/terminal`
+the conversation there). On desktop, this browser remembers whether the panel is open and
+which tab you chose **for each project**. Sessions in one project share that choice. Closing
+it in another project leaves the first one alone. Restoring the Terminal tab does not launch
+a program. On a phone, open the panel when you need it. Escape goes one step back. **/help** lists the same as words, `/agents`, `/project`, `/terminal`
 and `/resources`, and `/status`, `/projects`, `/usage`, `/machines` and `/jobs` for the other
 pages. Use Send or Ctrl+Enter. These exact commands stay in the browser. Other `/` and `!` lines are
 not sent to Pi or a shell. The chat draft and the terminal input are separate.
