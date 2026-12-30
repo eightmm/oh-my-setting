@@ -108,7 +108,7 @@ export function jobs(
 						record_workspace: look !== undefined,
 					});
 					started(run, look?.tree ?? undefined, leaf);
-					text = `Started in the background: ${run.id}. Do not poll; completion will be reported. Continue independent work or delegate if useful.`;
+					text = `Started in the background: ${run.id}. Its end will be reported; oms_agents cancel stops it.`;
 					return { exitCode: 0 };
 				};
 				await createBashToolDefinition(ctx.cwd, { ...options, operations: { exec } }).execute(id, params, signal, undefined, ctx);

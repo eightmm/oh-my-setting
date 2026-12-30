@@ -359,6 +359,10 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             Billing::Unknown
         }
     };
+    // A plan always has limits: an answer without them is a failed reading.
+    if s.billing == Billing::Subscription && s.quota.is_none() && s.unread.is_none() {
+        s.unread("plan limits could not be read".into());
+    }
 }
 
 #[cfg(test)]

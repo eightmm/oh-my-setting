@@ -53,10 +53,13 @@ fn new_id() -> String {
     )
 }
 
+/// `theirs` is the worker of another process that is left to stop, for the caller to do
+/// once it has let go of the lock.
 pub(super) fn apply(
     manager: &Manager,
     request: Request,
     seen: Seen,
+    theirs: &mut Option<crate::types::ProcessId>,
 ) -> Result<(Option<Goal>, Next)> {
     let session = request.session.as_str();
     let found = get(manager, session);
@@ -628,7 +631,7 @@ pub(super) fn apply(
             .and_then(|o| o.goal_id.as_ref())
             == Some(&owner)
     {
-        manager.cancel(&id)?;
+        *theirs = manager.tell(&id)?.1;
     }
     Ok((goal, next))
 }

@@ -210,7 +210,9 @@ export function facts(run: Run, mode?: "whole" | "verdict"): string {
 	if (run.action === "delegate" && run.mode === "write" && !isLive(run) && undone) {
 		out.push("What is left can go to this run's id: it goes on with its files and conversation, or its files with another provider.");
 	}
-	if (run.kept) {
+	if (run.kept && !run.left_out?.length) {
+		out.push(`Its changes were not collected and are in ${run.kept}`);
+	} else if (run.kept) {
 		out.push(`Not in a patch as written (Git exclusions, conversions or cache): ${paths(run.left_out)}. Kept in ${run.kept}`);
 	} else if (!run.patch && run.action === "delegate" && run.mode === "write" && run.status === "succeeded") {
 		// Small models sometimes report an edit they never made.

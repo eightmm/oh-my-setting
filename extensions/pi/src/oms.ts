@@ -1249,7 +1249,8 @@ export default function oms(pi: ExtensionAPI): void {
 	/** Asks only a core that runs already: nothing starts one for this. */
 	async function gate(): Promise<void> {
 		if (!core.started || stale) return;
-		const some = await within(1500, core.machines());
+		// A core object kept from an extension before 2026-12-26 cannot say.
+		const some = await within(1500, core.machines?.());
 		if (some === undefined || some === machinesHere) return;
 		machinesHere = some;
 		arrange();

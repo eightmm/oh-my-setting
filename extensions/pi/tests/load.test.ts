@@ -294,11 +294,11 @@ test("Pi codemode can narrow a single four-machine reading to two names", async 
 
 test("Pi's tool_search finds the tools that wait for it, and OMS's part of each request stays small", async () => {
 	const r = rig();
-	const search = (query: string): Call => ["tool_search", { query }];
+	const search = (query: string, limit?: number): Call => ["tool_search", { query, limit }];
 	const turns: Record<number, Call[]> = {
-		1: [search("slurm cluster machines"), search("undo"), search("parallel")],
-		2: [["oms_changes", {}], search("schedule")],
-		4: [search("machines"), search("persistent")],
+		1: [search("slurm cluster machines"), search("oms_changes", 1), search("oms_team", 1)],
+		2: [["oms_changes", {}], search("oms_schedule", 1)],
+		4: [search("oms_machines", 1), search("oms_goal", 1)],
 	};
 	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? "done");
 	let session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
@@ -308,52 +308,50 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
 		const declared = names(requests[0]).filter((name) => /^(oms_|tool_search)/.test(name));
 		assert.deepEqual(declared.sort(), ["oms_agents", "oms_status", "tool_search"]);
-		// The word the rule gives finds that tool alone.
+		// The search the rule gives finds that tool alone.
 		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status", "oms_team"]);
 		// No machine is configured, so its tool cannot be found.
 		assert.ok(!names(requests[2]).includes("oms_machines"));
-		// And "schedule" adds that one alone.
+		// And the next search adds that one alone.
 		assert.deepEqual(names(requests[2]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_schedule", "oms_status", "oms_team"]);
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
 		assert.match(answers, /No matching tools found[^]*oms_changes[^]*No changes are recorded yet/);
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_487, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
-		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\), oms_team by "parallel" \([^\n]*\), oms_schedule by "schedule" \([^\n]*on an event\)\.$/m);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_270, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.match(rules.join("\n"), /oms_changes \([^\n]*not in Git\)[^\n]*oms_handoff \([^\n]*context is nearly full\), oms_memory \([^\n]*asking again\), oms_team \([^\n]*\), oms_schedule \([^\n]*on an event\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
 		onCluster(r);
 		session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
 		session.send({ id: "1", type: "prompt", message: "내 GPU 작업 확인해 줘" });
 		await session.until(/"type":"agent_end"/);
-		assert.match(requests[3].messages[0].content, /, oms_machines by "machines" \(/);
+		assert.match(requests[3].messages[0].content, /, oms_machines \(/);
 		// What a machine adds is bounded, and with nothing started there nothing connects.
 		const own = JSON.stringify(requests[4].tools.find((t: { function: { name: string } }) => t.function.name === "oms_machines"));
 		assert.ok(own.length <= 900, `${own.length} characters of the oms_machines schema`);
 		assert.ok(requests[3].messages[0].content.split("\n").filter((line: string) => /oms_machines/.test(line)).join("").length <= 900);
 		assert.ok(!existsSync(join(r.home, "ssh-calls")));
 		assert.doesNotMatch(requests[3].messages[0].content, /내 GPU 작업 확인해 줘/);
-		// Its word finds oms_goal alone; "goal" would load the handoff too, whose brief has a goal.
+		// Its name finds oms_goal alone, not the handoff too, whose brief has a goal.
 		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_goal", "oms_machines", "oms_status"]);
 
-		// Search each advertised word in a fresh session. Already loaded tools could mask a second match.
-		const hints = new Map<string, string>();
-		for (const [, name, word] of String(requests[3].messages[0].content).matchAll(/(oms_\w+) by "(\w+)"/g)) {
-			hints.set(name!, word!);
-		}
-		assert.deepEqual([...hints.keys()].sort(), ["oms_changes", "oms_goal", "oms_handoff", "oms_machines", "oms_memory", "oms_schedule", "oms_team"]);
-		for (const [name, word] of hints) {
-			session.send({ id: word, type: "new_session" });
-			await session.until(new RegExp(`"id":"${word}"[^\\n]*"success":true`));
+		// Search each as the rule says in a fresh session. Already loaded tools could mask a second match.
+		const rule = /tool_search with an exact name and limit 1 loads: [^\n]*/.exec(String(requests[3].messages[0].content))![0];
+		const named = [...rule.matchAll(/(oms_\w+) \(/g)].map(([, name]) => name!);
+		assert.deepEqual(named.toSorted(), ["oms_changes", "oms_goal", "oms_handoff", "oms_machines", "oms_memory", "oms_schedule", "oms_team"]);
+		for (const name of named) {
+			session.send({ id: name, type: "new_session" });
+			await session.until(new RegExp(`"id":"${name}"[^\\n]*"success":true`));
 			const first = requests.length;
-			turns[first + 1] = [search(word)];
+			turns[first + 1] = [search(name, 1)];
 			const settled = () => session.seen.out.split('"type":"agent_settled"').length;
 			const before = settled();
-			session.send({ type: "prompt", message: `find ${word}` });
-			await until(word, () => settled() > before);
+			session.send({ type: "prompt", message: `find ${name}` });
+			await until(name, () => settled() > before);
 			assert.deepEqual(names(requests[first]).filter(t => t.startsWith("oms_")).sort(), ["oms_agents", "oms_status"]);
-			assert.deepEqual(names(requests[first + 1]).filter(t => t.startsWith("oms_")).sort(), ["oms_agents", "oms_status", name].sort(), word);
+			assert.deepEqual(names(requests[first + 1]).filter(t => t.startsWith("oms_")).sort(), ["oms_agents", "oms_status", name].sort(), name);
 		}
 	} finally {
 		await session.stop();
@@ -871,7 +869,7 @@ test("a note the user agreed to keep is found by tool_search, reaches the next s
 		assert.match(dialog, /Keep this note for later sessions\?[^\n]*Use uv, never pip/);
 		session.send({ type: "extension_ui_response", id: JSON.parse(dialog).id, confirmed: true });
 		await settled(session, 1);
-		// The word the rule gives finds it alone.
+		// "memory" finds it alone.
 		const oms = requests[1].tools.map((t: { function: { name: string } }) => t.function.name).filter((name: string) => name.startsWith("oms_"));
 		assert.deepEqual(oms.sort(), ["oms_agents", "oms_memory", "oms_status"]);
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));

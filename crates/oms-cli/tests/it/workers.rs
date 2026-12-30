@@ -3615,6 +3615,55 @@ fn another_provider_goes_on_with_the_files_and_what_was_asked() {
     let error = c.try_run("x", json!({"continue_run": queued})).unwrap_err();
     let why = format!("the changes of run {lost} could not be collected");
     assert!(error["message"].to_string().contains(&why), "{error}");
+    let left = c.call("agent.get", json!({"id": lost})).unwrap();
+    assert_eq!(left["run"]["kept"], json!(copy), "{left}");
+    // Once Git can read them again, a follow-up collects them first and goes on.
+    fs::rename(copy.join("moved"), copy.join(".git")).unwrap();
+    fs::write(copy.join("late.txt"), "x\n").unwrap();
+    let on = c.finish("on FAKE=look", json!({"continue_run": lost}));
+    assert_eq!(on["status"], "succeeded", "{on}");
+    assert!(!copy.exists());
+    let left = c.call("agent.get", json!({"id": lost})).unwrap();
+    assert!(
+        left["run"]["kept"].is_null() && left["run"]["changed_files"] == json!(["A\tlate.txt"]),
+        "{left}"
+    );
+
+    let error = left["run"]["error"]["message"].as_str().unwrap();
+    assert!(error.ends_with("a follow-up collected them"), "{left}");
+    // That was Git's trouble, which doctor does not lay on the provider.
+    let doctor = rig.json(&["doctor"])["compatibility"].to_string();
+    assert!(!doctor.contains("could not be collected"), "{doctor}");
+
+    // A cancel from a second process leaves the changes to the owner, which keeps them.
+    let write = json!({"provider": "codex", "action": "delegate", "mode": "write"});
+    let edits = rig.read("edited").lines().count();
+    let stopped = c.run("FAKE=editgate", write);
+    eventually("it wrote", || rig.read("edited").lines().count() > edits);
+    let copy = rig
+        .home
+        .join(format!(".local/state/oms/worktrees/{stopped}"));
+    fs::write(copy.join("late.txt"), "x\n").unwrap();
+    assert!(rig.cli(&["cancel", &stopped]).status.success());
+    let stopped = c.wait(&stopped);
+    assert_eq!(stopped["status"], "cancelled", "{stopped}");
+    assert!(stopped["patch"].is_string(), "{stopped}");
+
+    // A repository that somebody calls bare while a worker runs loses nothing.
+    fs::remove_file(rig.home.join("open")).unwrap();
+    let calls = rig.model_calls().len();
+    let write = json!({"provider": "codex", "action": "delegate", "mode": "write"});
+    let bare = c.run("FAKE=gate", write);
+    eventually("it works", || rig.model_calls().len() == calls + 1);
+    let copy = rig.home.join(format!(".local/state/oms/worktrees/{bare}"));
+    fs::write(copy.join("late.txt"), "x\n").unwrap();
+    rig.git(&["config", "extensions.worktreeConfig", "true"]);
+    rig.git(&["config", "core.bare", "true"]);
+    rig.put("open", "");
+    let bare = c.wait(&bare);
+    rig.git(&["config", "core.bare", "false"]);
+    assert_eq!(bare["status"], "succeeded", "{bare}");
+    assert!(bare["patch"].is_string(), "{bare}");
 
     // What a follow-up of a change cannot be.
     let mut refused = |extra: Value, why: &str| {

@@ -832,7 +832,10 @@ pub fn compat(manager: &Manager, providers: &[Status], runs: &[RunRecord]) -> Ve
             let failed = runs.iter().flat_map(|r| {
                 let at = r.finished_at.unwrap_or(r.created_at);
                 let passed = r.attempts.iter().filter(|a| a.provider == p.id);
-                let own = r.error.as_ref().filter(|_| ran(&r));
+                // Nor does it when only collecting the changes failed: Git did that.
+                let own = r.error.as_ref().filter(|e| {
+                    ran(&r) && !e.message.starts_with(oms_core::runs::changes::UNCOLLECTED)
+                });
                 passed.map(|a| &a.error).chain(own).map(move |e| (at, e))
             });
             let failed = failed.filter(|(_, e)| {
@@ -923,8 +926,8 @@ impl Compat {
                     Outcome::Skipped => {
                         format!("a read-only ask skips it: {}", c.reasons.join("; "))
                     }
-                    Outcome::Chosen => format!("a read-only ask goes here; if it fails: {next}"),
-                    _ => format!("a read-only ask comes here as a fallback; if it fails: {next}"),
+                    Outcome::Chosen => format!("a read-only ask goes here; on trouble with its login, limits, model or connection: {next}"),
+                    _ => format!("a read-only ask comes here as a fallback; on trouble with its login, limits, model or connection: {next}"),
                 }
             }
         });

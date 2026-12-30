@@ -205,28 +205,6 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// In a detailed preview only, compare already tied subscription peers.
-    /// Dispatch always uses the original order, even when this one differs.
-    pub(crate) fn shadow_order(
-        &self,
-        data: &std::collections::HashMap<crate::usage::RouteKey, crate::usage::Evidence>,
-        write: bool,
-    ) -> Option<Vec<usize>> {
-        if self.peers < 2 {
-            return None;
-        }
-        let scores: Vec<_> = self.choices[..self.peers]
-            .iter()
-            .map(|c| data.get(&c.route_key())?.shadow(write))
-            .collect();
-        if scores.iter().flatten().count() < 2 {
-            return None;
-        }
-        let mut order = (0..self.peers).collect::<Vec<_>>();
-        sort_observed(&mut order, |i| scores[*i]);
-        Some(order)
-    }
-
     /// Every login looked at, with choice `at` the one that runs; the choices
     /// before it were tried, and `tried` says how each failed.
     pub fn candidates(&self, at: usize, tried: &[Attempt]) -> Vec<Candidate> {
@@ -566,7 +544,8 @@ pub(crate) fn plan(
         let status = status.expect("ranked above");
         match billing::admit(cfg, status, &choice.model, fallback, want.agreed()) {
             Ok(()) => {
-                let priority = (rank, choice.evidence_rank);
+                // The best band is no lead over a route that few results judge yet.
+                let priority = (rank, choice.evidence_rank.filter(|r| *r != (false, 0)));
                 if want.provider.is_none()
                     && !want.resume
                     && want.model.is_none()
@@ -648,7 +627,10 @@ pub(crate) fn plan(
         }
     }
     if peers > 1 && want.profile != Profile::Deep {
-        prefer_headroom(&mut choices[..peers], statuses);
+        let quick = history.map_or(peers, |recent| {
+            slow_last(&mut choices[..peers], &crate::usage::evidence(recent, None))
+        });
+        prefer_headroom(&mut choices[..quick], statuses);
     }
     let others = cut.into_iter().map(|c| Excluded {
         reason: Failure::new(
@@ -725,6 +707,29 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
             "quota: at least {GAP} percentage points more remaining than {previous} among equal plans"
         ));
     }
+}
+
+type Seen = std::collections::HashMap<crate::usage::RouteKey, crate::usage::Evidence>;
+
+/// Puts a peer that usually takes at least twice as long as the fastest one behind the
+/// rest, and says how many are not. The ledger mixes tasks of every size, so a smaller
+/// gap says nothing, and a route with few successes is not called slow.
+fn slow_last(peers: &mut [Choice], seen: &Seen) -> usize {
+    let secs = |c: &Choice| seen.get(&c.route_key())?.usual_secs;
+    let Some(fastest) = peers.iter().filter_map(secs).min() else {
+        return peers.len();
+    };
+    let slow = |c: &Choice| secs(c).filter(|s| *s >= 2 * fastest.max(1));
+    peers.sort_by_key(|c| slow(c).is_some());
+    let quick = peers.partition_point(|c| slow(c).is_none());
+    for c in &mut peers[quick..] {
+        let s = secs(c).unwrap_or_default();
+        c.reasons.push(format!(
+            "speed: usually {s}s for this action and mode in 28 days, against {fastest}s \
+             for the fastest equal plan"
+        ));
+    }
+    quick
 }
 
 fn is_local(want: &Want<'_>, c: &Choice) -> bool {

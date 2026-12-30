@@ -779,15 +779,16 @@ fn percent(part: u64, whole: u64) -> u8 {
     ((200 * part + whole) / (2 * whole)) as u8
 }
 
-/// The quality label of a run, if it has one: a partial or superseded judgment
-/// has none, and neither has a run that did not succeed.
+/// The quality label of a run, if it has one: a partial or superseded judgment has
+/// none. Of a run that did not succeed only one out of time has any, if what it left
+/// was rejected.
 fn adoption(r: &Ran, verdict: Option<Verdict>) -> Option<bool> {
-    if r.status != RunStatus::Succeeded || r.unconfirmed_selection.is_some() {
+    if r.unconfirmed_selection.is_some() {
         return None;
     }
-    match verdict {
-        Some(Verdict::Accepted) => Some(true),
-        Some(Verdict::Rejected) => Some(false),
+    match (verdict, r.status) {
+        (Some(Verdict::Accepted), RunStatus::Succeeded) => Some(true),
+        (Some(Verdict::Rejected), RunStatus::Succeeded | RunStatus::TimedOut) => Some(false),
         _ => None,
     }
 }
@@ -962,7 +963,7 @@ pub(crate) struct Evidence {
     pub(crate) fell_back: u32,
     /// Its patch was put in, whatever was judged of it.
     pub(crate) applied: u32,
-    /// Explicit acceptances among successful runs marked accepted or rejected. A patch
+    /// Explicit acceptances among runs marked accepted or rejected, see `adoption`. A patch
     /// that was only applied does not count: that can be done just to test it.
     pub(crate) adopted: Share,
     pub(crate) partial: u32,
@@ -977,6 +978,10 @@ pub(crate) struct Evidence {
     pub(crate) verified: Share,
     pub(crate) median_secs: Option<i64>,
     pub(crate) mean_secs: Option<i64>,
+    /// How long the worker itself took, where enough successes say so: without the wait
+    /// for a place, and not where another plan was tried first.
+    #[serde(skip)]
+    pub(crate) usual_secs: Option<i64>,
     pub(crate) last_failure: Option<FailureKind>,
     pub(crate) last_at: i64,
     pub(crate) scope: Scope,
@@ -984,31 +989,11 @@ pub(crate) struct Evidence {
     pub(crate) exact: bool,
 }
 
-impl Evidence {
-    // Compare only like tasks with actual judgments. Keep coarse bands for
-    // checks and adoption, then favor less rework and shorter wall time.
-    pub(crate) fn shadow(&self, write: bool) -> Option<(u8, u8, u8, i64)> {
-        if !self.exact {
-            return None;
-        }
-        let retained = if write {
-            self.checked_and_applied.routing_band()?
-        } else {
-            0
-        };
-        Some((
-            self.adopted.routing_band()?,
-            retained,
-            self.partial_or_replaced.posterior_percent()?,
-            self.median_secs?,
-        ))
-    }
-}
-
 #[derive(Default)]
 struct Observations {
     evidence: Evidence,
     elapsed: Vec<i64>,
+    worked: Vec<i64>,
     failure_at: Option<(i64, String)>,
 }
 
@@ -1025,11 +1010,21 @@ impl Observations {
             RunStatus::TimedOut => e.timed_out += 1,
             _ => e.failed += 1,
         }
+        // How fast it was does not depend on what the provider reports of the model.
+        if r.status == RunStatus::Succeeded
+            && r.fallbacks == 0
+            && let Some((_, worked)) = r.phases()
+        {
+            self.worked.push(worked);
+        }
         if r.unconfirmed_selection.is_some() {
             e.unconfirmed_selections += 1;
             if r.status == RunStatus::Succeeded {
                 return;
             }
+        }
+        if let Some(accepted) = adoption(r, verdict) {
+            e.adopted.count(accepted);
         }
         if r.status == RunStatus::Succeeded {
             // Fast failures and cancellations aren't evidence of fast delivery.
@@ -1047,9 +1042,6 @@ impl Observations {
                         .count(applied && r.verified == Some(true));
                 }
             }
-            if let Some(accepted) = adoption(r, verdict) {
-                e.adopted.count(accepted);
-            }
             if let Some(passed) = r.verified {
                 e.verified.count(passed);
             }
@@ -1065,11 +1057,18 @@ impl Observations {
     }
 
     fn finish(mut self, scope: Scope) -> Evidence {
-        self.elapsed.sort_unstable();
+        let middle = |all: &mut Vec<i64>| {
+            all.sort_unstable();
+            let n = all.len();
+            (n > 0).then(|| all[(n - 1) / 2].midpoint(all[n / 2]))
+        };
         let n = self.elapsed.len();
         let e = &mut self.evidence;
+        if self.worked.len() >= ENOUGH as usize {
+            e.usual_secs = middle(&mut self.worked);
+        }
+        e.median_secs = middle(&mut self.elapsed);
         if n > 0 {
-            e.median_secs = Some(self.elapsed[(n - 1) / 2].midpoint(self.elapsed[n / 2]));
             let sum: i128 = self.elapsed.iter().map(|&s| i128::from(s)).sum();
             e.mean_secs = Some((sum / n as i128) as i64);
         }
@@ -1743,7 +1742,6 @@ mod tests {
         assert_eq!(e.adopted, Share::default());
         assert_eq!(e.checked_and_applied, Share::default());
         assert_eq!(e.partial_or_replaced, Share::default());
-        assert_eq!(e.shadow(true), None);
         // Work without a quality label: unjudged, partial, superseded, trouble.
         add(&run, "unlabelled", "bugfix", None);
         let partial = Some(Verdict::PartiallyAccepted);
@@ -1782,8 +1780,8 @@ mod tests {
         assert_eq!(e.adopted, Share { of: 2, yes: 1 });
         assert_eq!((e.posterior_percent, e.confidence_percent), (Some(50), 33));
         let e = of("unlabelled");
-        assert_eq!(e.adopted, Share::default());
-        assert_eq!((e.posterior_percent, e.confidence_percent), (None, 0));
+        // Only what was left of the one out of time was judged as work.
+        assert_eq!(e.adopted, Share { of: 1, yes: 0 });
         assert_eq!((e.runs, e.succeeded, e.partial), (7, 3, 1));
         assert_eq!((e.failed, e.cancelled, e.timed_out), (2, 1, 1));
         assert_eq!((e.fell_back, e.applied), (4, 1));

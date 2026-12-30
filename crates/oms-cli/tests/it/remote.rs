@@ -7572,6 +7572,14 @@ fn a_zero_batch_exit_cannot_hide_a_failed_srun_step() {
         set(&rig, &i.to_string(), 1, "COMPLETED");
         rig.put(&format!("far/slurm/{i}.derived"), aggregate);
         rig.put(&format!("far/slurm/{i}.steps"), steps);
+        if aggregate.is_empty() {
+            // It is given up after looks a minute apart: the clock there goes on by one at each.
+            tool(
+                &rig,
+                "date",
+                "#!/bin/sh\necho x >>~/minutes\necho $(($(/bin/date \"$@\") + 60 * $(wc -l <~/minutes)))\n",
+            );
+        }
         let done = rig.cli(&["attach", &job, "--every", "1"]);
         assert_eq!(done.status.code(), Some(code), "{done:?}");
         let r = run(&rig, &job);

@@ -63,8 +63,9 @@ parameters, so that every provider's models can fill them in.
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
 `tool_search` on at the start of each session, since Pi leaves it off unless an
 MCP server needs it (the user's own deferred MCP tools become loadable too). A rule of
-`oms_status` names each of these tools with the word that finds it alone (a search
-for a name finds all of them, by "oms") and the rules they carry: earlier changes
+`oms_status` names each of these tools, says to search the exact name with a `limit` of 1
+(Pi ranks an exact name first; without the limit the search finds all of them, by "oms"),
+and gives the rules they carry: earlier changes
 are found there and not in Git, a handoff is proposed when the context is nearly
 full, and what the user asks to keep is kept and recalled before they are asked again. A rule of a deferred tool would reach the model only once it is loaded. A
 user's `--tools` still decides what is declared. Where Pi has no
@@ -391,7 +392,8 @@ with the Git directory and worktree set explicitly so a missing `.git` link
 cannot reset a parent repository. This coordinates participating OMS cores,
 not unrelated Git commands or older versions of OMS.
 
-Cancel and timeout send TERM to the group, then KILL after three seconds. The
+Cancel and timeout send TERM to the group, then KILL after three seconds, also when
+another OMS process asks for the cancel; that one leaves the rest to the owner. The
 leader is reaped last, so its group id cannot have been reused. Agent CLIs start
 tools in sessions of their own; on Linux those are found by the run id in their
 environment and killed too. On macOS such a tool can outlive its run.
@@ -405,7 +407,7 @@ asking, and with it each group.
 A core that was killed leaves records with its PID and start time. The next
 core, and only one at a time, stops any surviving worker, collects its patch and
 marks the run `interrupted`. Changes that cannot be collected stay in their
-worktree, and the record says where. In particular, a lost or unreadable base
+worktree, and the record says where; a follow-up of such a run tries once more. In particular, a lost or unreadable base
 is not proof that the worker never wrote. Inspect `kept` in the run's result;
 ordinary retention leaves that uncollected copy and its record alone. This differs
 from files successfully collected into a run's `left-out` directory, which expire
@@ -1163,8 +1165,7 @@ if the process dies between saving and removing a file. Legacy session-derived
 IDs are stored before this rename. Pi identifies the
 goal and turn being settled: the second of two clients settling it gets no continuation.
 
-`oms_goal` is on demand: `tool_search` finds it by "persistent" ("goal" would load
-`oms_handoff` too, whose brief has a goal), and while a goal is
+`oms_goal` is on demand, and while a goal is
 set or paused OMS declares it itself, so that every continuation can tick and report.
 Loaded it adds about 335 tokens to a request, also where Pi has no `tool_search` and it is declared from the start. Its check command runs only where OMS's background `bash` does.
 

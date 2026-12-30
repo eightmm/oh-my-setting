@@ -23,7 +23,7 @@ function run(name: string, work: (r: Rig) => Promise<void>, options?: { bin?: st
 }
 async function start(r: Rig, command: string, more: object = {}): Promise<string> {
 	const result = await r.tool("bash", { command, background: true, ...more });
-	const id = /Started in the background: (r\w+)\. Do not poll/.exec(body(result))?.[1];
+	const id = /Started in the background: (r\w+)\. Its end/.exec(body(result))?.[1];
 	assert.ok(id, body(result));
 	return id;
 }

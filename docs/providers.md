@@ -796,7 +796,8 @@ be observed:
    applies, see [below](#routing-preferences-and-requirements)),
    compare outcomes for that exact login, model,
    action and read/write mode over the last 28 days. Only candidates with eight
-   distinct successful runs explicitly accepted or rejected exchange positions.
+   distinct judged runs exchange positions: successes explicitly accepted or rejected, and
+   runs out of time that were rejected.
    An applied patch without a verdict is neither a success nor a failure for
    ranking, even if its worker check passed. Unscored entries keep their places.
    For this comparison, an effort suffix on a Gemini or versioned Claude slug
@@ -805,14 +806,22 @@ be observed:
    New rows keep the selection separately when the served model is missing,
    unsafe to record or ambiguous (for example, a `[1m]` request with just the
    base model reported). They count toward route costs and admission estimates,
-   not ranking or shadow evidence. A different reported release is still its
+   not ranking. A different reported release is still its
    own model. Old rows did not distinguish a selection from a provider report;
    their original attribution is retained, not independently confirmed.
    The smoothed adoption estimate below ranks 75% or more before 50–74%,
    then below 50%. These thresholds are conservative
-   defaults, not a measured prediction of quality.
+   defaults, not a measured prediction of quality. A route in the best band stays
+   equal to an unscored one, for the next two rules and for parallel workers.
 6. For non-`deep` work, among otherwise tied subscription accounts within the
-   fallback budget, move those with at least **20 percentage points more left**
+   fallback budget, put one behind the rest whose worker usually takes at least **twice as
+   long** as the fastest one's: the median of its successes of this action and mode in 28
+   days, without the wait for a place and without runs that another plan was tried for
+   first. It takes eight of them to be called slow or fast. These runs mix tasks of every
+   size, so a smaller gap is ignored. On the same 20 questions about this repository
+   Gemini Neon took 55 s, Sonnet 26 s and Sol 31 s, and all were right in at least 39 of
+   40 (2026-12-30). `history = false` turns this off.
+7. Among those of them that are not slow, move those with at least **20 percentage points more left**
    than the leader to the front, keeping their relative order. Compare the most
    used applicable window for each selected model, not the whole provider. For
    example, with Codex at 68% left, Claude at 98% and AGY Gemini at 98%, the
@@ -843,7 +852,8 @@ fallback budget is not brought back in to fill an idle slot.
 
 An explicit verdict takes precedence over patch application for routing.
 For this tie-break, a reply, a test failure alone, partial or superseded work,
-infrastructure failures and cancellations do not count. It uses the existing bounded
+infrastructure failures and cancellations do not count; a run out of time counts only
+when what it left was rejected. It uses the existing bounded
 usage files, never prompt or source text. It cannot add a provider, change a
 named model, resume elsewhere, turn a paid account into a fallback or override
 eligibility or quota. The run's route records these reasons and why others were skipped. Its
@@ -869,8 +879,8 @@ cancellations), median seconds from request to finish including queueing and
 fallbacks, and median input tokens where reported. Zero on old rows cannot be
 distinguished from missing usage, so only positive counts enter that median.
 Fewer than eight runs are flagged as a small sample. Different tasks, machine
-loads and cache policies can be mixed. These figures neither change the route
-nor predict quality or price. Add the main session's preparation, integration,
+loads and cache policies can be mixed. Of these figures only the time can change the
+route, by rule 6. None predicts quality or price. Add the main session's preparation, integration,
 rework and verification costs when deciding whether delegation is worthwhile.
 Actual worker starts do not scan the ledger again for this explanation.
 Pi reports provider and model separately. New records keep both as
@@ -955,20 +965,11 @@ cannot be picked automatically even when naming it is allowed. For example, a
 successful question does not establish that the model has produced a patch
 that passed a check. `excluded` instead describes a refusal for the named route.
 
-In a detailed preview, `shadow_rank` compares subscription peers that already
-tied for first place. It never changes dispatch. It uses the same action, mode
-and exact task kind, with at least eight adoption judgments per scored route.
-Writes also need eight explicitly judged patches. Unjudged applications
-count toward `applied`, not the shadow check or rework denominators. The
+Unjudged applications count toward `applied`, not the shares of judged results. The
 legacy usage summary (`groups[].adopted`) describes patches put in or
 accepted in whole or part, not the routing signal (`evidence_28d.adopted`).
 Neither a check in the worker copy nor applying a patch proves integration
-checks passed. First come adoption and, for writes,
-the share of decided patches both checked and applied. Lower smoothed rates
-of partial or superseded decisions and shorter median wall times break ties.
-An unscored route keeps its position. At least two peers must qualify, and
-`history = false` disables this comparison. A superseded result need not have
-required a fix. A check on a worker copy cannot establish a successful merge.
+checks passed.
 
 `state` distinguishes discovery, reachability, prior successful execution and
 recorded adoption decisions. `quality-observed` can include rejected results:
