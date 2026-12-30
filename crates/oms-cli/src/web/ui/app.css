@@ -974,7 +974,14 @@ main:has(.console) { max-width: none; }
 .documents { display: flex; flex: none; gap: 4px; padding: 6px 12px; overflow-x: auto; scrollbar-width: thin; border-bottom: 1px solid var(--line); }
 .documents > div { display: flex; flex: none; align-items: center; border-radius: 8px; }
 .documents > div:has([aria-pressed=true]) { background: var(--press); color: var(--accent); }
-.documents button { padding: 3px 7px; background: transparent; border: 0; font-size: 13px; }
+.documents button { padding: 3px 7px; min-height: 40px; background: transparent; border: 0; font-size: 13px; }
+.documents button:last-child { min-width: 40px; }
+.artifact { display: inline-flex; align-items: center; vertical-align: middle; gap: 2px; max-width: 100%; }
+.artifact .preview { min-height: 40px; min-width: 0; }
+.artifact .save-file { display: inline-grid; place-items: center; flex: none; min-width: 40px; min-height: 40px; font-size: 18px; text-decoration: none; color: var(--accent); }
+.open-picture { padding: 0; border: 0; max-width: 100%; }
+.artifact-image { display: block; width: 100%; height: auto; margin-top: 10px; }
+.document > button, .document > .save-file { margin-bottom: 10px; min-height: 40px; }
 .documents button:first-child { max-width: min(205px, 55vw); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .documents .icon { width: 15px; height: 15px; vertical-align: middle; }
 .report-slot { flex: 1; min-height: 0; }

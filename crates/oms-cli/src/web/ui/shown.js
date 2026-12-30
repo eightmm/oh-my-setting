@@ -15,24 +15,27 @@ export const MOST = 6;
 const FEW = 4;
 
 const KINDS = { picture: "Picture", pdf: "PDF" };
-const at = (f) => `${BASE}/shown/${f.id}?at=${f.at}`;
+export const mediaURL = (f) => `${BASE}/shown/${f.id}?at=${f.at}`;
 const open = (href, ...body) => h("a", { href, target: "_blank", rel: "noopener" }, ...body);
 const bytes = (n) => `${short(n)}B`;
 
 /// A file by its name; one that no browser shows is saved.
-export const chip = (f) => open(at(f), h("b", null, f.name), " ", h("span.quiet", null, `${KINDS[f.kind] ?? "File"}, ${bytes(f.size)}`));
+export const chip = (f) => open(mediaURL(f), h("b", null, f.name), " ", h("span.quiet", null, `${KINDS[f.kind] ?? "File"}, ${bytes(f.size)}`));
 export const chips = (files) => h("div.named", null, files.slice(0, FEW).map(chip), files.length > FEW && h("span.quiet", null, `and ${count(files.length - FEW)} more`));
 
 const image = (src, alt, f) => open(src, h("img", { src, alt, loading: "lazy", width: f?.width, height: f?.height }));
 
 /// What a text names: pictures to be seen, and the others by their names.
-export function named(files) {
+const save = (f) => h("a.save-file", { href: mediaURL(f), download: f.name, "aria-label": `Download ${f.name}` }, "Download");
+export function named(files, preview) {
   if (!files?.length) return null;
   const pictures = files.filter((f) => f.kind === "picture");
   const others = files.filter((f) => f.kind !== "picture");
   return [
-    pictures.length > 0 && h("div.pictures", null, pictures.map((f) => h("figure", null, image(at(f), `The picture ${f.name}`, f), h("figcaption", null, f.name)))),
-    others.length > 0 && h("div.named", null, others.map(chip))];
+    pictures.length > 0 && h("div.pictures", null, pictures.map((f) => h("figure", null,
+      preview && f.artifact ? h("button.open-picture", { type: "button", onclick: () => preview(f) }, h("img", { src: mediaURL(f), alt: f.name, loading: "lazy", width: f.width, height: f.height }))
+        : image(mediaURL(f), `The picture ${f.name}`, f), h("figcaption", null, f.name, " ", save(f))))),
+    others.length > 0 && h("div.named", null, others.map((f) => [chip(f), save(f)]))];
 }
 
 /// The pictures that an entry of a conversation holds.

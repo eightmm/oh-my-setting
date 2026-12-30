@@ -610,7 +610,7 @@ here: not for one on another machine, nor for a patch that was not applied.
 
 ### HTML and CSV in the viewer
 
-The viewer also opens molecular structures and JavaScript source.
+The viewer also opens molecular structures, JavaScript source and plain text.
 
 In a registered project's conversation, click a report link in a Pi answer, for example
 `[Overview](artifacts/overview.html)` or `[Rows](artifacts/results.csv)`.
@@ -621,13 +621,21 @@ or losing access clears the previews. They are not stored in browser storage or 
 
 Reports belong to the **registered project**, not a shared host folder. Reading one requires a login with web terminal access
 on that request, but does not start a shell. The server recognizes up to 12 links per answer.
-Only a click requests the file (`POST /api/v1/report` with a server-issued ID, not a path).
+A bare path such as `artifacts/summary.json` also gets a clickable file button. Press its
+name for the right panel, or **↓** for a direct download, including on a phone. **Download**
+in the panel reads the current file again, which may differ from the open snapshot. Only a
+click requests the report (`POST /api/v1/report` with a server-issued ID, not a path).
 Save it directly in `artifacts/` at the project root. There is no fallback to a host-wide
 folder or the web server's working directory. It must be owned by this user, regular, with no
 symlink or extra hard link. Use letters, digits, dots, hyphens and underscores in a non-hidden
-name up to 200 bytes, ending in `.html`, `.csv`, `.xyz`, `.mol`, `.sdf` or `.js`. No remote fetch, subdirectories or URL
-encoding. Do not link sensitive data: name and secret checks cannot identify every secret.
-A report is read as UTF-8, up to 2 MiB, and rejected rather than truncated if too large.
+name up to 200 bytes. Use `.html`, `.csv`, `.xyz`, `.mol`, `.sdf`, `.js`, or plain text
+(`.md`, `.txt`, `.tsv`, `.json`, `.jsonl`, `.toml`, `.yaml`, `.yml`, `.py`, `.rs`, `.ts`,
+`.css`, `.sql`, `.c`, `.cpp`, `.cu`, `.pdb`). Reports are UTF-8 up to 2 MiB for previews
+and 32 MiB for downloads. ZIP-based files (`.zip`, `.npz`, `.xlsx`, `.docx`, `.pptx`) are
+download-only; their contents aren't inspected. Don't share sensitive data. Do not run
+untrusted downloads. No remote fetch, subdirectories or URL encoding. Old host-wide report
+links are not followed. Project pictures and PDFs use the existing media permissions above:
+click an artifact picture to enlarge it in the viewer, or a PDF for a separate browser tab.
 
 HTML is a static text and table preview in the site's style, not a live page. Scripts, external
 resources, original styles, links and forms are not enabled. CSV uses the first row as headings;

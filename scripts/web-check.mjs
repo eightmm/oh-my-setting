@@ -1518,7 +1518,7 @@ esac
       const got = await page.evaluate(async (u) => { const r = await fetch(u); return [r.status, r.headers.get("content-type"), r.headers.get("content-disposition").split(";")[0]]; }, href);
       return got.join();
     };
-    ok("a click opens the picture", (await opened('.pictures a[href*="/shown/"]')) === "200,image/png,inline");
+    ok("a click opens the picture", (await opened('.pictures a[href*="/shown/"]:not([download])')) === "200,image/png,inline");
     ok("and the PDF", (await opened('.named a:has-text("paper.pdf")')) === "200,application/pdf,inline");
     // The same file made anew is another picture.
     writeFileSync(join(one, "chart one.png"), await page.screenshot({ clip: { x: 0, y: 0, width: 200, height: 100 } }));
@@ -2402,6 +2402,27 @@ esac
       ok("structure fits a phone and does not reload", await stage.evaluate((el) => el.parentNode.scrollWidth <= el.parentNode.clientWidth + 1) && requests.length === 5);
       await page.getByRole("button", { name: "Close water.xyz" }).click();
       await page.setViewportSize({ width: 1440, height: 900 });
+      const bytes = '{"sample":"한글"}\r\n';
+      const png = await page.screenshot({ clip: { x: 0, y: 0, width: 100, height: 80 } });
+      writeReports([{ name: "table.json", text: bytes }, { name: "plot.png", text: png }]);
+      pi.say("assistant", "See `artifacts/table.json` and [Figure](artifacts/plot.png).");
+      const save = async (locator, name, data) => {
+        const [file] = await Promise.all([page.waitForEvent("download", { timeout: 6000 }), locator.click()]);
+        ok(`download preserves ${name}`, file.suggestedFilename() === name && readFileSync(await file.path()).equals(Buffer.from(data)));
+        await file.delete();
+      };
+      await save(page.getByRole("button", { name: "Download table.json", exact: true }), "table.json", bytes);
+      ok("direct download uses only a receipt and does not open a panel", !await page.locator(".console").count() && requests.length === 6 && requests.at(-1)[2].download === true
+        && Object.keys(requests.at(-1)[2]).sort().join() === "download,id");
+      await links.filter({ hasText: "table.json" }).click();
+      await page.locator(".document pre").waitFor();
+      await save(page.locator(".document button:text-is('Download')"), "table.json", bytes);
+      await links.filter({ hasText: "Figure" }).click();
+      await page.locator(".artifact-image").waitFor();
+      await save(page.locator(".document a[download]"), "plot.png", png);
+      await page.getByRole("button", { name: "Close plot.png" }).click();
+      await page.getByRole("button", { name: "Close table.json" }).click();
+      ok("downloads leave the original draft alone", await draft.inputValue() === "keep this draft" && !pi.got.length);
       const list = Promise.withResolvers();
       const actions = [];
       await page.route("**/projects/*/terminal", async (route) => {

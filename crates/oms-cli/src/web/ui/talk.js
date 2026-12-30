@@ -7,7 +7,7 @@ import { markdown } from "./md.js";
 import { canOpenPi, command, facts, mark, note, part, phone, project, reads, sessionRow, state, tell, to } from "./parts.js";
 import { Box, previewWords } from "./box.js";
 import { Console } from "./console.js";
-import { chips, held, named } from "./shown.js";
+import { chips, held, mediaURL, named } from "./shown.js";
 import { bring } from "./today.js";
 
 const PAGE = 50;
@@ -199,13 +199,30 @@ class Entries {
     const kinds = {
       user: () => part(false, who("You"), userWords(e, this.onExpand), pictures(e), named(e.files), item.said),
       assistant: () => {
-        const report = (f) => ["html", "csv", "xyz", "mol", "sdf", "js"].includes(f.kind);
-        const link = (href, label) => {
-          const file = e.files?.find((f) => report(f) && href === `artifacts/${f.name}`);
-          return file && h("button.preview", { type: "button", title: file.name, onclick: () => this.preview(file) },
-            label, h("span", null, file.kind.toUpperCase()));
+        const report = (f) => ["html", "csv", "xyz", "mol", "sdf", "js", "text", "archive"].includes(f.kind);
+        const linked = new Set();
+        const button = (file, label) => {
+          const save = { title: `Download ${file.name}`, "aria-label": `Download ${file.name}` };
+          const preview = h("button.preview", { type: "button", title: file.name, onclick: () => this.preview(file) },
+            label, h("span", null, file.name.split(".").at(-1).toUpperCase()));
+          if (file.kind === "archive") return h("button.preview", { type: "button", ...save, onclick: () => this.preview(file, true) }, label, " ↓");
+          return h("span.artifact", null, file.kind === "pdf" || file.kind === "file"
+            ? h("a.preview", { href: mediaURL(file), target: "_blank", rel: "noopener" }, label) : preview,
+          report(file) ? h("button.save-file", { type: "button", ...save, onclick: () => this.preview(file, true) }, "↓")
+            : h("a.save-file", { ...save, href: mediaURL(file), download: file.name }, "↓"));
         };
-        if (e.text || e.images) part(false, who("Pi"), e.text && markdown(e.text, link), more(e), told && named(e.files?.filter((f) => !report(f))));
+        const link = (href, label) => {
+          const file = e.files?.find((f) => (report(f) || f.artifact) && href === `artifacts/${f.name}`);
+          if (!file) return;
+          linked.add(file);
+          return button(file, label);
+        };
+        if (e.text || e.images) {
+          const body = e.text && markdown(e.text, link);
+          const rest = told && e.files?.filter((f) => !linked.has(f));
+          part(false, who("Pi"), body, more(e), rest && rest.filter(report).map((f) => button(f, f.name)),
+            rest && named(rest.filter((f) => !report(f)), this.preview));
+        }
         if (item.calls.length) part(true, item.calls.map((c) => c.el));
         if (e.error) part(false, h("p.note", { class: e.error === "stopped" ? "warn" : "bad" }, e.error === "stopped" ? "Stopped." : e.error));
       },
@@ -368,7 +385,7 @@ class Place {
 export function talk(id, draw) {
   const path = `/sessions/${encodeURIComponent(id)}`;
   const side = new Console(draw);
-  const list = new Entries((file) => side.preview(file), async (e) => {
+  const list = new Entries((file, save) => save ? side.saveReport(file) : side.preview(file), async (e) => {
     const boot = e.boot;
     const current = () => !closed && boot && row?.boot === boot && !row.twice && list.items.get(e.id)?.e === e;
     if (!current()) throw new Error();

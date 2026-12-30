@@ -84,6 +84,7 @@ export function report(kind, text) {
   if (typeof text !== "string" || new TextEncoder().encode(text).length > 2 * 1024 * 1024) throw Error("Expected text up to 2 MiB.");
   text = text.replace(/^\uFEFF/, "");
   if (!text.trim()) throw Error("The report is empty.");
+  if (kind === "text") return h("div.report-content", null, h("pre", { tabindex: "0" }, text));
   if (kind === "js") return import("./plot.js").then(({ plot }) => plot(text));
   if (["xyz", "mol", "sdf"].includes(kind)) {
     return Promise.all([import("./structure.js"), import("./molecule.js")])

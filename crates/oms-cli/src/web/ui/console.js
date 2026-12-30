@@ -1,7 +1,8 @@
 // The panel beside a conversation: its agents, its project, a terminal there and this computer.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
 import { count, h, icon, known, some, textSize } from "./dom.js";
-import { MESSAGE, post, use } from "./api.js";
+import { MESSAGE, download, post, use } from "./api.js";
+import { mediaURL } from "./shown.js";
 import { button } from "./act.js";
 import { here } from "./computers.js";
 import { choice, command, doing, facts, flags, live, mark, note, part, project as projectOf, runRow, runStatus, section, to } from "./parts.js";
@@ -760,10 +761,26 @@ export class Console {
     this.selected = this.notice = null;
   }
 
+  async saveReport(file) {
+    if (this.saving) return;
+    const scope = this.reports;
+    this.saving = true;
+    try {
+      if (!this.allowed || !this.id) throw Error("Downloads require terminal access for this login.");
+      const data = await download(file.id);
+      if (!this.allowed || scope !== this.reports) return;
+      const url = URL.createObjectURL(data);
+      try { h("a", { href: url, download: file.name }).click(); }
+      finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+    } catch (error) {
+      if (scope === this.reports) this.notice = `Download failed: ${error.message}`;
+    } finally { this.saving = false; this.draw(); }
+  }
+
   async preview(file) {
     const warn = (message) => { this.notice = message; this.draw(); };
     this.notice = null;
-    if (!this.allowed || !this.id) return warn("Viewing host reports requires terminal access for this login.");
+    if (file.kind !== "picture" && (!this.allowed || !this.id)) return warn("Viewing reports requires terminal access for this login.");
     let doc = this.reports.find((r) => r.id === file.id);
     if (!doc) {
       if (this.reports.length >= 6 || this.pending >= 6) return warn("Close a report or wait for one to finish loading.");
@@ -774,6 +791,13 @@ export class Console {
     this.selected = doc;
     this.show("viewer");
     if (doc.page.firstChild) return;
+    if (file.kind === "picture") {
+      const url = mediaURL(file);
+      doc.page.append(h("a.save-file", { href: url, download: file.name }, "Download"),
+        h("a", { href: url, target: "_blank", rel: "noopener" }, h("img.artifact-image", { src: url, alt: file.name })));
+      return;
+    }
+    const save = button("Download", () => this.saveReport(file));
     doc.page.append(note("quiet", "Loading…"));
     this.pending++;
     try {
@@ -781,10 +805,10 @@ export class Console {
       if (!this.reports.includes(doc)) return;
       if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error("Unexpected report response.");
       const page = await report(data.kind, data.text);
-      if (this.reports.includes(doc)) doc.page.replaceChildren(page);
+      if (this.reports.includes(doc)) doc.page.replaceChildren(save, page);
     } catch (error) {
       if (!this.reports.includes(doc)) return;
-      doc.page.replaceChildren(note("bad", "Cannot preview this file: ", error.message),
+      doc.page.replaceChildren(save, note("bad", "Cannot preview this file: ", error.message),
         button("Retry", () => { doc.page.replaceChildren(); this.preview(file); }));
     } finally { this.pending--; }
   }
