@@ -4,7 +4,7 @@ import { act, get, use } from "./api.js";
 import { Opening, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
-import { command, facts, mark, note, opens, part, phone, project, reads, sessionRow, state, tell, tile, to } from "./parts.js";
+import { command, facts, mark, note, opens, part, phone, project, reads, sessionRow, state, tell, to } from "./parts.js";
 import { Box } from "./box.js";
 import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
@@ -649,10 +649,11 @@ export function talk(id, draw) {
   /// Its name, and what else is known of it: beside the conversation where there is room, else for a press of the name.
   function head() {
     const p = project(row?.project_id);
-    const name = row?.name || p?.name || "Conversation";
+    const title = row?.name?.trim();
+    const name = title && title !== p?.name ? title : null;
     return h("div.top", { "data-key": "top" },
-      h("div.title", null, tile(row?.project_id, p?.name), h("h1", { tabindex: "-1", title: name }, name),
-        row && h("button.down", { type: "button", popovertarget: "about", "aria-label": "About this conversation" }, icon("down"))),
+      h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name ? null : "Conversation" }, name),
+        row && h("button.down", { type: "button", popovertarget: "about", title: "About this conversation", "aria-label": "About this conversation" }, icon(name ? "down" : "more"))),
       row && !side.open && side.tabs(active()),
       row && h("div.about", { id: "about", popover: "auto" }, facts([
         ["Project", row.project_id ? h("a", { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h("code", null, row.directory)],

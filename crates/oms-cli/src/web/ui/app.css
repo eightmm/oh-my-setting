@@ -517,7 +517,8 @@ h3:has(.fold) { display: contents; }
 .signal { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
 .talk .title { position: relative; min-width: 0; min-height: 0; flex-wrap: nowrap; gap: 9px; width: fit-content; max-width: 100%; margin: 0; }
 .talk h1 { font-size: 15px; line-height: 24px; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.talk .title > .tile { width: 24px; height: 24px; border-radius: 7px; font-size: 10px; }
+.talk .title h1:empty { position: absolute; }
+.talk .title h1:empty + .down { min-width: 34px; min-height: 34px; }
 .down > .icon { display: block; }
 .talk .down { flex: none; min-height: 0; padding: 2px; border: 0; background: none; color: var(--dim); }
 .talk .down::after { content: ""; position: absolute; inset: -10px 0; } /* the name is the button too */
@@ -728,7 +729,6 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   [data-page^="session "] .link :is(.state > span, .quiet) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .talk .down { width: 40px; min-height: 40px; margin: -8px; padding: 9px; }
   .talk > .top { position: fixed; inset: 0 0 auto; z-index: 4; height: var(--bar); margin: 0; padding: 0 78px 0 162px; }
-  .talk .title > .tile { display: none; }
   .talk .title { gap: 4px; }
   .talk { min-height: calc(100dvh - var(--bar) - var(--foot) - 40px); }
   .box { margin-bottom: -28px; padding-bottom: 10px; }

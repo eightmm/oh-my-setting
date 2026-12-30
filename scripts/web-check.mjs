@@ -861,7 +861,7 @@ esac
     const { home, f, t, pi } = await talking(browser);
     await t.look("session", null, [...SIZES, [320, 740], [338, 740], [374, 740], [375, 740]]);
     // Its head is one line; the rest is a press away.
-    ok("the session title stays concise beside Agents", (await t.text(".talk > .top h1")).trim() === "fix the greeting" && (await t.text('.top [data-tab="agents"]')).trim() === "Agents", await t.text(".talk > .top"));
+    ok("the session title stays concise beside Agents", (await t.text(".talk > .top h1")).trim() === "fix the greeting" && (await t.text('.top [data-tab="agents"]')).trim() === "Agents" && !await t.page.locator(".talk .title .tile").count(), await t.text(".talk > .top"));
     await t.page.click(".talk .down");
     ok("and in which terminal it is, once pressed", /Model[^]*In a terminal/.test(await t.page.locator("#about:popover-open").innerText()));
     await t.page.keyboard.press("Escape");
@@ -1761,7 +1761,7 @@ esac
     const ids = ["s-a1", "s-a2", "s-b1"];
     for (const [i, directory] of [one, one, two].entries()) {
       const project_id = all.find((p) => p.root === directory).id;
-      const pi = new Pi({ id: ids[i], pid: 4242 + i, boot: `a1b2c3d${i}`, name: ids[i], directory, project_id });
+      const pi = new Pi({ id: ids[i], pid: 4242 + i, boot: `a1b2c3d${i}`, name: [null, ids[1], "beta"][i], directory, project_id });
       pi.say("user", `Question ${i}`);
       pis.push(pi);
     }
@@ -1775,7 +1775,15 @@ esac
         : !(await page.locator(".console").count()) && page.locator('.top [data-tab="terminal"]').isVisible());
       if (terminalOn && tab === "terminal") await page.locator(".console .programs").waitFor();
     };
+    const checkTitle = async (project) => {
+      const title = page.locator(".talk .top .title");
+      await t.until("no repeated project name or badge", async () => !(await title.innerText()).trim() && !await title.locator(".tile").count());
+      await title.getByRole("button", { name: "About this conversation" }).click();
+      ok("the project is still in the session menu", await page.locator("#about:popover-open a").first().innerText() === project);
+      await page.keyboard.press("Escape");
+    };
     await visit(0, null);
+    await checkTitle("alpha");
     await page.locator('.top [data-tab="terminal"]').click();
     await visit(1, "terminal");
     const computer = page.getByRole("button", { name: "Computer", exact: true });
@@ -1787,6 +1795,7 @@ esac
     await t.until("Escape closes only the computer popover", async () => !await popup.count() && await page.locator(".console").isVisible());
     await visit(2, null);
     await page.setViewportSize({ width: 360, height: 740 });
+    await checkTitle("beta");
     await computer.click();
     await t.until("phone popover fits and the draft remains accessible", async () => popup.evaluate((e) => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth));
     await page.locator(".write textarea").click();
