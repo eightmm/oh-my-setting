@@ -633,10 +633,10 @@ pub async fn start(
         return Err(Failure::invalid(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
         ));
-    } else if machine.scheduler.is_some() && preflight::wants_gpu(asked.requirements) {
+    } else if machine.scheduler.is_some() && preflight::reserves(asked.requirements) {
         return Err(Failure::invalid(format!(
-            "{} hands out GPUs through Slurm, and this would run on its login node: \
-             use --submit with --gpus=N after --",
+            "{} hands out GPUs, processors and memory through Slurm, and this would run on its \
+             login node: use --submit, with what sbatch takes, such as --gpus=N, after --",
             asked.machine
         )));
     }

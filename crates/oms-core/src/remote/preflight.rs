@@ -6,11 +6,6 @@ fn key(spec: &str) -> &str {
     spec.split_once('=').map_or("", |(key, _)| key)
 }
 
-/// Whether a run needs a GPU.
-pub(super) fn wants_gpu(required: &[String]) -> bool {
-    required.iter().any(|r| GPU.contains(&key(r)))
-}
-
 /// Requirements that a run without Slurm gets for itself until it ends. It may have
 /// waited for them.
 pub(crate) fn reserves(required: &[String]) -> bool {
@@ -182,8 +177,8 @@ mod tests {
         let (checks, held) = sorted(&asked, None).unwrap();
         assert_eq!(checks, ["file=a=b"]);
         assert_eq!(held, ["cpus=2", "gpu=RTX 6000", "vram_mb=1", "ram_mb=3"]);
-        assert!(reserves(&asked) && wants_gpu(&asked));
-        assert!(reserves(&all(&["cpus=1"])) && !wants_gpu(&all(&["cpus=1"])));
+        assert!(reserves(&asked));
+        assert!(reserves(&all(&["cpus=1"])));
         assert!(!reserves(&all(&["program=gpus", "scratch_mb=1"])));
         for wrong in [
             "cpus=0", "cpus=01", "ram_mb=", "gpus", "gpu=--", "gpu= ", "cores=1",

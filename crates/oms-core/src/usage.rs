@@ -933,20 +933,6 @@ pub(crate) fn costs(recent: &Recent) -> RouteCosts {
     costs.into_iter().map(|(k, c)| (k, c.describe())).collect()
 }
 
-/// Only explicit decisions count. A patch can be applied just to test it.
-pub(crate) fn outcomes(recent: &Recent) -> HashMap<RouteKey, Share> {
-    let mut out = HashMap::new();
-    for (r, verdict, _) in recent.runs() {
-        let Some(accepted) = adoption(r, *verdict) else {
-            continue;
-        };
-        let Some(key) = route_key(r) else { continue };
-        let n = out.entry(key).or_insert_with(Share::default);
-        n.count(accepted);
-    }
-    out
-}
-
 /// Which runs of a route its evidence counts. Each includes the ones before it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -976,7 +962,8 @@ pub(crate) struct Evidence {
     pub(crate) fell_back: u32,
     /// Its patch was put in, whatever was judged of it.
     pub(crate) applied: u32,
-    /// Explicit acceptances among successful runs marked accepted or rejected.
+    /// Explicit acceptances among successful runs marked accepted or rejected. A patch
+    /// that was only applied does not count: that can be done just to test it.
     pub(crate) adopted: Share,
     pub(crate) partial: u32,
     /// Explicit partial or superseded decisions among judged successes.
@@ -1741,7 +1728,7 @@ mod tests {
         add(&reversed, "broad", "bugfix", no);
         let recent = Recent::new(&store, Action::Delegate, Mode::Write);
         assert_eq!(
-            outcomes(&recent)[&("broad".into(), "model".into(), None)],
+            super::evidence(&recent, None)[&("broad".into(), "model".into(), None)].adopted,
             Share { of: 2, yes: 1 }
         );
         // Applying even eight patches is not a decision about quality.
@@ -1750,8 +1737,6 @@ mod tests {
             applied(&store, &id);
         }
         let installed = ("installed".into(), "model".into(), None);
-        let recent = Recent::new(&store, Action::Delegate, Mode::Write);
-        assert!(!outcomes(&recent).contains_key(&installed));
         let all = evidence(&store, Action::Delegate, Mode::Write, Some("bugfix"));
         let e = &all[&installed];
         assert_eq!((e.succeeded, e.applied), (8, 8));
@@ -2024,14 +2009,14 @@ mod tests {
             ran(&store, &judged_run, "scoped");
             judged(&store, id, Verdict::Accepted);
         }
-        let scores = outcomes(&Recent::new(&store, Action::Delegate, Mode::Write));
+        let scores = evidence(&store, Action::Delegate, Mode::Write, None);
         for config in [None, Some("a"), Some("b")] {
             let key = (
                 "scoped".to_string(),
                 "gpt-x".to_string(),
                 config.map(String::from),
             );
-            assert_eq!(scores[&key], Share { of: 1, yes: 1 });
+            assert_eq!(scores[&key].adopted, Share { of: 1, yes: 1 });
         }
         // No model, a model literally called default and a qualified Pi
         // model are three routes. A reversed clock cannot time one.

@@ -530,12 +530,12 @@ pub(crate) fn plan(
             })
         });
     } else if let Some(recent) = history {
-        let scores = std::cell::LazyCell::new(|| crate::usage::outcomes(recent));
+        let scores = std::cell::LazyCell::new(|| crate::usage::evidence(recent, None));
         for tied in ranked
             .chunk_by_mut(|a, b| a.0 == b.0)
             .filter(|t| t.len() > 1)
         {
-            let score = |c: &Choice| scores.get(&c.route_key());
+            let score = |c: &Choice| Some(&scores.get(&c.route_key())?.adopted);
             for (_, _, c) in tied.iter_mut() {
                 let Some(s) = score(c) else { continue };
                 let Some(band) = s.routing_band() else {
@@ -2521,8 +2521,9 @@ mod tests {
             usage::ran(&store, &run, "claude");
             usage::judged(&store, &run.id, Verdict::Rejected);
         }
-        assert!(usage::outcomes(&fresh()).is_empty());
-        assert_eq!(usage::evidence(&fresh(), None)[&plain].runs, 1);
+        let seen = usage::evidence(&fresh(), None);
+        assert!(seen.values().all(|e| e.adopted.of == 0));
+        assert_eq!(seen[&plain].runs, 1);
         for (id, name) in [
             ("absent", None),
             ("unsafe", Some("/private/model")),
@@ -2533,19 +2534,16 @@ mod tests {
             usage::ran(&store, &run, "claude");
             usage::judged(&store, id, Verdict::Accepted);
         }
-        let scores = usage::outcomes(&fresh());
-        assert_eq!(scores.len(), 1);
-        assert_eq!((scores[&large].of, scores[&large].yes), (1, 1));
         let seen = &usage::evidence(&fresh(), None)[&large];
         assert_eq!((seen.succeeded, seen.unconfirmed_selections), (11, 10));
-        assert_eq!(seen.adopted.of, 1);
+        assert_eq!((seen.adopted.of, seen.adopted.yes), (1, 1));
         assert_eq!(seen.partial_or_replaced.of, 1);
         run.id = "another".into();
         run.served_model = Some("claude-sonnet-8-1".into());
         usage::ran(&store, &run, "claude");
         usage::judged(&store, &run.id, Verdict::Rejected);
         let other = (plain.0, "claude-sonnet-8-1".into(), None);
-        assert_eq!(usage::outcomes(&fresh())[&other].of, 1);
+        assert_eq!(usage::evidence(&fresh(), None)[&other].adopted.of, 1);
         assert!(
             !std::fs::read_to_string(store.usage().join("runs.jsonl"))
                 .unwrap()

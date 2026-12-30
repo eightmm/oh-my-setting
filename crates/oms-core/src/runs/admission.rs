@@ -590,6 +590,13 @@ impl Manager {
             )));
         }
         if same {
+            // As hard as before, unless the caller says otherwise.
+            if req.effort.is_none()
+                && req.profile.is_none()
+                && (req.model.is_none() || req.model == old.model)
+            {
+                req.effort = old.effort;
+            }
             req.model = req.model.take().or(old.model);
         }
         if old.status.is_live() {
