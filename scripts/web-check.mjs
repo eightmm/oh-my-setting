@@ -735,7 +735,8 @@ esac
     today = none;
     await page.reload();
     await t.says("What runs where");
-    ok("nor an empty card", !(await page.locator(".today").count()));
+    // The overview and the separately fetched suggestion card can finish in either order.
+    await t.until("nor an empty card", async () => !(await page.locator(".today").count()));
     return [home, f];
   },
 
@@ -866,7 +867,8 @@ esac
     await page.locator('.top [data-tab="agents"]').click();
     await page.locator('.team a.row[data-key="rfailed"]').click();
     await t.until("the run is read beside the conversation", async () => page.url().endsWith("/s-open") && (await t.text(".console")).includes("Open as a page"));
-    ok("the focus goes along to the run", await page.evaluate(() => document.activeElement.matches(".console h1")));
+    // The link is available before the run detail and its heading have loaded.
+    await t.until("the focus goes along to the run", () => page.evaluate(() => document.activeElement.matches(".console h1")));
     await t.look("agent-in-panel");
     // Where the panel fills the window it makes room for the box when words for Pi are put there.
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -1968,7 +1970,9 @@ esac
     };
     const checkTitle = async (project) => {
       const title = page.locator(".talk .top .title");
-      await t.until("no repeated project name or badge", async () => !(await title.innerText()).trim() && !await title.locator(".tile").count());
+      await t.until("no repeated project name or badge", async () =>
+        !(await title.locator("h1").innerText()).trim() && !await title.locator(".tile").count()
+        && (await title.locator(".standing").getAttribute("title")) === "idle" && !(await title.innerText()).includes(project));
       await title.getByRole("button", { name: "About this conversation" }).click();
       ok("the project is still in the session menu", await page.locator("#about:popover-open a").first().innerText() === project);
       await page.keyboard.press("Escape");
