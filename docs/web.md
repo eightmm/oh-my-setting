@@ -366,14 +366,20 @@ cookie. Do not put another proxy in front of this mode. Never share the login: *
 compromised device signed into both accounts can run commands as you**. To turn this off,
 restart without `--owner-terminal`.
 
-Choose Shell, Claude, Codex or AGY and confirm. The CLI shortcuts require a subscription
+Click Shell, Claude, Codex or AGY to open it directly. Opening the panel alone starts nothing.
+The CLI shortcuts require a subscription
 reading from `oms status` within five minutes, project permission and overage off. The check
 is at launch, not continuous billing supervision. CLI settings can change during a session.
 A shell can itself start other programs. Never enter passwords, keys or login codes here.
 Redaction cannot recognize every secret or recover what is off screen.
 
 Type directly in the terminal. Enter, arrows, Tab, Escape and Ctrl+C go to the program, not
-Pi. Paste one line at a time without control characters (4,096 bytes per batch). **Expand**
+Pi. Use your browser’s Paste shortcut (Ctrl+V or ⌘V) or the clipboard button. Only the
+button requests clipboard read access; the browser may ask for permission. Paste drops
+trailing line breaks and never adds Enter. If tmux cannot confirm bracketed paste mode
+(including tmux 3.4), line breaks and tabs become spaces and a notice appears. Check the
+line before pressing Enter. Other control characters and oversized pastes are refused, not
+truncated (4,096 UTF-8 bytes per batch including any paste delimiters). **Expand**
 fills the window; **Restore** returns to the side. On phones it fills the screen from the start.
 Resizing also resizes the host PTY (20–300 columns, 4–100 rows). Bash starts without user
 startup files. The screen is a refreshed tmux viewport, not a byte stream: there is no host

@@ -2,7 +2,7 @@
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
 import { h, icon, known, some, when } from "./dom.js";
 import { post, refresh, use } from "./api.js";
-import { ask, button } from "./act.js";
+import { button } from "./act.js";
 import { here } from "./computers.js";
 import { command, facts, live, note, part, project as projectOf, runRow, section, to } from "./parts.js";
 import { changes, checkout, goals } from "./project.js";
@@ -10,6 +10,7 @@ import { runView } from "./run.js";
 
 const EVERY = 5000;
 const PROGRAMS = [["shell", "Shell"], ["claude", "Claude"], ["codex", "Codex"], ["agy", "AGY"]];
+const TERMINAL_NOTE = "Runs with your host shell authority. Do not enter passwords, keys, login codes or callback URLs; use the host or SSH terminal for /login.";
 const visible = () => document.visibilityState === "visible";
 const bytes = new TextEncoder();
 const validFrame = (r) => [r.x, r.y, r.cols, r.rows].every(Number.isSafeInteger) && r.x >= 0 && r.y >= 0 && r.x < r.cols && r.y < r.rows
@@ -70,6 +71,7 @@ export class Console {
   unmount() {
     this.display?.dispose();
     this.display = this.slot = this.size = this.frame = null;
+    this.clip = this.hint = null;
     this.keys = "";
     this.idle = 0;
     clearTimeout(this.timer);
@@ -138,7 +140,7 @@ export class Console {
   get covers() { return this.open && !wide.matches; }
 
   seen() {
-    if (!visible()) { clearTimeout(this.timer); this.keys = ""; }
+    if (!visible()) { clearTimeout(this.timer); this.keys = ""; this.clip = null; }
     else if (this.tab !== "terminal" || !this.error) this.read();
   }
 
@@ -186,28 +188,55 @@ export class Console {
     this.slot = slot;
     import("./terminal.js").then(({ mount }) => {
       if (slot !== this.slot || !slot.isConnected) return;
-      this.display = mount(slot, (data) => this.type(data), (cols, rows) => {
+      this.display = mount(slot, (data, paste) => this.type(data, paste), (cols, rows) => {
         if (this.frame?.cols === cols && this.frame?.rows === rows && !this.flight) { this.size = null; return; }
         this.size = { cols, rows };
         this.schedule();
-      }, (message) => this.warn(message));
+      }, (message) => this.pasteHint(message));
       if (this.frame) this.display.paint(this.frame);
     }).catch(() => { if (slot === this.slot) this.warn("Could not load the terminal. Close and reopen the panel."); });
   }
 
+  pasteHint(message) {
+    this.clip = null;
+    this.hint = message;
+    this.draw();
+  }
+
+  async paste() {
+    if (!this.display || this.clip || this.error || !visible()) return;
+    this.display.focus();
+    const ticket = this.clip = {};
+    let text;
+    try { text = await navigator.clipboard.readText(); } catch { /* native paste still works */ }
+    // Typing, hiding, switching programs or losing access cancels a pending permission prompt.
+    if (ticket !== this.clip) return;
+    this.clip = null;
+    if (!visible() || !this.slot.contains(document.activeElement)) return;
+    if (text === undefined) this.pasteHint("Clipboard unavailable. Use Ctrl+V, ⌘V or your device’s Paste command.");
+    else this.display.paste(text);
+  }
+
   warn(message) {
+    this.clip = this.hint = null;
     this.error = message;
     this.keys = "";
     clearTimeout(this.timer);
     this.draw();
   }
 
-  type(data) {
+  type(data, paste = false) {
     if (!data || !this.pane || this.error || this.busy || !this.allowed || !visible() || this.tab !== "terminal") return;
-    if (data.length > 4096 || data.includes("\0") || bytes.encode(this.keys + data).length > 4096) return this.warn("Input too long or invalid. Unsent keys were discarded.");
+    this.clip = null;
+    if (data.length > 4096 || data.includes("\0") || bytes.encode(this.keys + data).length > 4096) {
+      if (paste) return this.pasteHint("Paste exceeds the 4,096-byte input limit. Nothing pasted.");
+      return this.warn("Input too long or invalid. Unsent keys were discarded.");
+    }
+    if (this.hint) this.pasteHint(null);
     this.keys += data;
     this.idle = 0;
     if (this.keys === data) this.schedule();
+    return true;
   }
 
   read() {
@@ -255,16 +284,6 @@ export class Console {
     if (!reply || reply.result !== "ok" || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
         || (value.pane && value.pane !== reply.pane) || (value.program && value.program !== reply.program)) throw new Error("the answer of the server cannot be read");
     return reply;
-  }
-
-  start(program, name) {
-    const epoch = this.epoch;
-    ask(`Open ${name} in a terminal?`, [
-      h("p", null, "This page then acts with the shell authority of your user on the computer that runs OMS: what you send there runs."),
-      h("p", null, "Do not enter passwords, keys, login codes, callback URLs or other sensitive input. Use Pi’s own host or SSH terminal for /login."),
-    ], "Open terminal", () => {
-      if (epoch === this.epoch) this.launch(program);
-    });
   }
 
   async launch(program) {
@@ -340,16 +359,20 @@ export class Console {
       h("div.programs", { role: "group", "aria-label": "Programs", "data-key": "open" }, PROGRAMS.map(([program, name]) =>
         h("button", { type: "button", disabled: this.busy, "aria-pressed": String(this.program === program), onclick: () => {
           if (this.program === program && !this.error) this.display?.focus();
-          else this.start(program, name);
+          else this.launch(program);
         } }, name)),
+        this.pane && h("button.paste", { type: "button", title: "Paste text", "aria-label": "Paste text", disabled: Boolean(this.error), onclick: () => this.paste() }, icon("paste")),
         this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": "About this terminal" }, icon("more")),
-          h("div", null, h("p", null, "Full host access. Closing leaves the program running. Exit before logout or attach on the host:"),
+          h("div", null, h("p", null, TERMINAL_NOTE),
+            h("p", null, "Closing leaves the program running. Exit before logout or attach on the host:"),
             h("code", null, `tmux -L oms-web-${this.pane} attach`)))),
+      this.hint && h("div.tty-error", { role: "status", "data-key": "hint" }, this.hint),
       this.error && h("div.tty-error", { role: "alert", "data-key": "told" }, this.error,
         this.pane && button("Read the screen again", () => this.read())),
       this.pane ? h("div.term-view", { "data-key": this.pane, "data-slot": "pty", role: "region", "aria-label": "Terminal screen",
         onkeydown: (event) => event.stopPropagation() })
-        : h("div.term-welcome", { "data-key": "none" }, icon("terminal"), this.busy ? "Opening…" : "Choose a program above"),
+        : h("div.term-welcome", { "data-key": "none" }, icon("terminal"), this.busy ? "Opening…" : "Choose a program above",
+            h("p.note.quiet", null, TERMINAL_NOTE)),
     ];
   }
 

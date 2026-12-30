@@ -53,6 +53,7 @@ const ICONS = {
   more: "M5 12h.01M12 12h.01M19 12h.01",
   sessions: "M3 5h18v14H3zM9 5v14",
   panelClose: "M3 5h18v14H3zM9 5v14M16 9l-3 3 3 3",
+  paste: "M9 5H5v16h14V5h-4M9 3h6v4H9zM9 12h6M9 16h4",
   panelOpen: "M3 5h18v14H3zM9 5v14M14 9l3 3-3 3",
   agents: "M9 3h6v6H9zM12 9v3M5 15v-3h14v3M2 15h6v6H2zM16 15h6v6h-6z",
   mic: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",

@@ -210,6 +210,8 @@ impl Panes {
         let mut bytes = vec![];
         let buffer = hex(&random::<16>()?);
         let size;
+        let paste;
+        let refuse;
         match action {
             Action::Input { seq, text, key, .. } => {
                 pane.consume(*seq)?;
@@ -226,7 +228,25 @@ impl Panes {
                 pane.consume(*seq)?;
                 bytes.extend_from_slice(data.as_bytes());
                 args.extend(["load-buffer", "-b", &buffer, "-", ";"]);
-                args.extend(["paste-buffer", "-dr", "-b", &buffer, "-t", "%0", ";"]);
+                if data.contains("\x1b[200~") {
+                    // The foreground program may have changed since the browser's last frame.
+                    // Never deliver a wrapped paste as ordinary keystrokes (possibly Enter).
+                    paste = format!("paste-buffer -dr -b {buffer} -t %0");
+                    refuse =
+                        format!("delete-buffer -b {buffer} ; display-message -p paste-refused");
+                    args.extend([
+                        "if-shell",
+                        "-F",
+                        "-t",
+                        "%0",
+                        "#{bracket_paste_flag}",
+                        &paste,
+                        &refuse,
+                        ";",
+                    ]);
+                } else {
+                    args.extend(["paste-buffer", "-dr", "-b", &buffer, "-t", "%0", ";"]);
+                }
             }
             Action::Resize {
                 seq, cols, rows, ..
@@ -251,6 +271,9 @@ impl Panes {
         let output = tmux(&pane.id, Path::new("/"), args, bytes, None).await?;
         authorised(server, login)?;
         let mut said = if framed {
+            if output.starts_with("paste-refused\n") {
+                return Err(conflict("paste mode changed; nothing pasted"));
+            }
             frame::frame(&output).ok_or_else(|| conflict("could not read the terminal"))?
         } else {
             json!({"screen": scrub::foreign(output.trim_end(), true)})

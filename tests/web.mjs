@@ -2570,31 +2570,58 @@ function panel(t, project = "p1", allowed = true) {
     if (path === "/gpu") return { state: "none", cards: [] };
     if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
     if (["type", "resize"].includes(sent.at(-1)?.action)) state.seq++;
-    return { result: "ok", pane: "%1", seq: state.seq, screen: state.screen, program: "shell", cols: 80, rows: 24, x: 1, y: 1 };
+    if (sent.at(-1)?.action === "open") state.program = sent.at(-1).program;
+    return { result: "ok", pane: "%1", seq: state.seq, screen: state.screen, program: state.program, cols: 80, rows: 24, x: 1, y: 1 };
   };
   sent = [];
   asked = [];
+  dialog.replaceChildren();
+  dialog.open = false;
   const view = new Console(() => {});
   t.after(() => { view.close(); delete document.addEventListener; delete document.removeEventListener; delete document.querySelector; document.visibilityState = "visible"; });
   const page = () => view.render(project, allowed);
   const all = (node, name) => [...(node.nodeName === name ? [node] : []), ...node.childNodes.flatMap((n) => all(n, name))];
   const press = (text) => all(page(), "button").find((b) => b.textContent === text).onclick?.(); // one that is off has none
-  const open = async () => {
+  const open = async (name = "Shell") => {
     page();
     view.show("terminal");
-    press("Shell");
-    assert.match(dialog.textContent, /shell authority.*login codes.*callback URLs.*sensitive.*host or SSH terminal for \/login/);
-    assert.deepEqual(sent, []);
-    dialog.find("main")[0].onclick();
+    assert.deepEqual(sent, [], "opening the tab never auto-launches");
+    assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs.*host or SSH terminal for \/login/);
+    press(name);
+    assert.equal(dialog.open, false);
+    assert.equal(dialog.textContent, "");
     await until("it is open", () => view.pane && !view.flight);
   };
   return { view, state, page, all, press, open, type: (data) => view.type(data), hide: () => { document.visibilityState = "hidden"; listener(); } };
 }
 
-test("a terminal is opened only after a question; resize and key batches have distinct sequences", async (t) => {
-  const { view, state, page, open, type, all } = panel(t);
+test("a terminal opens on one click without a modal, avoids duplicate launch, and keeps distinct sequences", async (t) => {
+  const { view, state, page, press, type, all } = panel(t);
   assert.equal(page(), null);
-  await open();
+  page();
+  view.show("terminal");
+  assert.deepEqual(sent, [], "showing the panel never auto-launches");
+  assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs.*host or SSH terminal for \/login/);
+  state.slow = Promise.withResolvers();
+  press("Shell");
+  assert.equal(dialog.open, false);
+  assert.equal(dialog.textContent, "");
+  assert.equal(view.busy, true);
+  const programs = all(page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent));
+  assert.equal(programs.length, 4);
+  assert.ok(programs.every((b) => b.hasAttribute("disabled")));
+  press("Shell");
+  press("Claude");
+  await view.launch("codex");
+  state.slow.resolve();
+  state.slow = null;
+  await until("it is open", () => view.pane && !view.flight && !view.busy);
+  let focused = 0;
+  view.display = { focus: () => { focused++; }, paint: () => false, dispose: () => {} };
+  press("Shell");
+  assert.equal(focused, 1);
+  assert.equal(sent.length, 1);
+  assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs/);
   assert.equal(all(page(), "input").length, 0);
   view.size = { cols: 110, rows: 30 };
   state.slow = Promise.withResolvers();
@@ -2619,6 +2646,55 @@ test("a terminal is opened only after a question; resize and key batches have di
   state.screen = "\x1b[6n";
   await view.read();
   assert.match(view.error, /Invalid terminal frame/);
+});
+
+test("the CLI shortcuts request exactly the chosen program with no extra dialog", async (t) => {
+  const { view, open, press } = panel(t);
+  await open("Claude");
+  for (const name of ["Codex", "AGY"]) {
+    press(name);
+    assert.equal(dialog.open, false);
+    await until("the program opens", () => view.program === name.toLowerCase() && !view.busy);
+  }
+  assert.deepEqual(sent.map((s) => [s.action, s.program]), [["open", "claude"], ["open", "codex"], ["open", "agy"]]);
+});
+
+test("clipboard reads require a click and cannot arrive after typing, hiding or switching panels", async (t) => {
+  const { view, page, all, open, hide } = panel(t);
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else delete globalThis.navigator;
+  });
+  let reads = 0;
+  const pending = Promise.withResolvers();
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: {
+    readText: () => { reads++; return pending.promise; },
+  } } });
+  await open();
+  const received = [];
+  view.display = { focus() {}, paste: (value) => received.push(value), dispose() {} };
+  view.slot = { contains: () => true };
+  const paste = () => all(page(), "button").find((b) => b["aria-label"] === "Paste text").onclick();
+  assert.equal(reads, 0);
+  const first = paste();
+  await paste();
+  assert.equal(reads, 1, "a pending read is not repeated");
+  view.type("ok");
+  view.type("한".repeat(1400), true);
+  assert.equal(view.keys, "ok");
+  assert.match(view.hint, /Nothing pasted/);
+  assert.equal(view.error, null);
+  const second = paste();
+  hide();
+  document.visibilityState = "visible";
+  const third = paste();
+  view.show("agents");
+  pending.resolve("late text");
+  await Promise.all([first, second, third]);
+  assert.deepEqual(received, []);
+  assert.equal(reads, 3);
+  assert.equal(sent.length, 1);
 });
 
 test("an input without an answer is discarded and is not sent again", async (t) => {
@@ -2724,9 +2800,14 @@ test("without permission or a project no terminal is offered, and unknown resour
   denied.page();
   denied.view.show("terminal");
   assert.match(denied.page().textContent, /no permission/);
+  assert.deepEqual(denied.all(denied.page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent)), []);
+  await denied.view.launch("shell");
+  assert.equal(dialog.open, false);
   denied.view.render(null, true);
   assert.match(denied.view.render(null, true).textContent, /no project/);
+  await denied.view.launch("shell");
   denied.view.show("resources");
+  await denied.view.launch("shell");
   const shown = () => { begin(); const { textContent } = denied.view.render(null, true); settle(); return textContent; };
   await until("read", () => /1, unknown, 3/.test(shown()));
   assert.match(shown(), /This computer.*Memory.*unknown.*Swap free.*unknown of unknown.*CPU unknown, I\/O unknown/);

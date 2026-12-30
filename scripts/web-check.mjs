@@ -1646,7 +1646,7 @@ esac
 
       await page.locator(".top").getByRole("button", { name: "Terminal", exact: true }).click();
       await page.locator(".console").getByRole("button", { name: "Shell" }).click();
-      await page.getByRole("dialog").getByRole("button", { name: "Open terminal" }).click();
+      ok("Shell opens on one click", !(await page.getByRole("dialog").count()));
 
       const term = page.locator(".console .xterm");
       const termInput = term.locator("textarea.xterm-helper-textarea");
@@ -1661,6 +1661,45 @@ esac
         await t.until("terminal input is focused", async () => termInput.evaluate((e) => e === document.activeElement));
       };
       await focusTerm();
+
+      // Synthetic clipboard only; the real browser, tmux and Bash handle the text.
+      const paste = (value) => termInput.evaluate((el, text) => {
+        const data = new DataTransfer();
+        data.setData("text/plain", text);
+        el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
+      }, value);
+      const shortcut = await termInput.evaluate((el) => [
+        { key: "v", code: "KeyV", ctrlKey: true }, { key: "V", code: "KeyV", ctrlKey: true, shiftKey: true },
+        { key: "v", code: "KeyV", metaKey: true }, { key: "Insert", code: "Insert", shiftKey: true },
+      ].every((key) => el.dispatchEvent(new KeyboardEvent("keydown", { ...key, bubbles: true, cancelable: true }))));
+      ok("terminal leaves paste shortcuts to browser", shortcut);
+      await paste("echo 붙여넣기$((30+1))\r\n");
+      await t.until("trailing CRLF stripped", async () => (await screen()).includes("붙여넣기$"));
+      ok("no duplicate or implicit submit", (await screen()).split("붙여넣기").length === 2);
+      await page.keyboard.press("Enter");
+      await t.until("Enter submits pasted text", async () => (await screen()).includes("붙여넣기31"));
+      const hint = page.locator(".programs + [role=status]");
+      await paste("\x1b[201~echo BAD");
+      await t.until("escape injection refused", async () => (await hint.textContent()).includes("control"));
+      await paste("한".repeat(1400));
+      await t.until("too many UTF-8 bytes refused", async () => (await hint.textContent()).includes("4,096"));
+      await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true,
+        value: { readText: async () => "echo FIRST$((4+3));\r\necho SECOND$((5+3))\n" } }));
+      const pasteButton = page.locator(".console").getByRole("button", { name: "Paste text" });
+      await pasteButton.click();
+      await t.until("Paste button inserts both lines", async () => (await screen()).replace(/\s/g, "").includes("SECOND$"));
+      ok("paste waits for Enter and recovers from rejection", !/FIRST7|SECOND8|BAD/.test(await screen())
+        && (!(await hint.count()) || (await hint.textContent()).includes("became spaces")));
+      await page.keyboard.press("Enter");
+      await t.until("multiline submits on Enter", async () => (await screen()).includes("SECOND8"));
+      ok("both commands intact", (await screen()).includes("FIRST7"));
+      await page.evaluate(() => { navigator.clipboard.readText = async () => { throw new Error("denied"); }; });
+      await pasteButton.click();
+      await t.until("clipboard denial still permits native paste", async () => (await hint.textContent()).includes("Ctrl+V"));
+      await paste("echo FALLBACK$((1+2))");
+      await t.until("native paste after denial", async () => (await screen()).includes("FALLBACK$"));
+      await page.keyboard.press("Enter");
+      await t.until("terminal keeps focus", async () => (await screen()).includes("FALLBACK3"));
 
       // Real Bash arithmetic, history recall, and Ctrl-C interruption.
       await page.keyboard.type("n=1; echo $((6*7))");

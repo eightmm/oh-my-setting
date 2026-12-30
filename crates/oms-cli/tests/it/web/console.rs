@@ -633,6 +633,24 @@ fn pty_view_type_resize_and_privacy() {
     pty_type(&web, &project, &mut at, "\r");
     eventually("CR submits the command", || marker.exists());
 
+    // A paste prepared for Readline must not become commands in a plain input reader.
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "printf '<%s>\\n' waiting; IFS= read -r answer; printf '<read:%s>\\n' \"$answer\"\r",
+    );
+    shows_view(&web, &project, &at.id, "<waiting>");
+    let paste = "\x1b[200~echo first\recho second\x1b[201~";
+    let refused = pty_type_raw(&web, &project, &at.id, at.seq, paste);
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("nothing pasted"));
+    let now = view(&web, &project, &at.id);
+    assert_eq!(now.seq, at.seq + 1);
+    at.seq = now.seq;
+    pty_type(&web, &project, &mut at, "still-waiting\r");
+    shows_view(&web, &project, &at.id, "<read:still-waiting>");
+
     // tmux coalesces rapid SIGWINCHs. Inspect the actual slave before typing a command.
     let socket = format!("oms-web-{}", at.id);
     let tty = desk.tmux(&socket, &["display-message", "-p", "#{pane_tty}"]);
