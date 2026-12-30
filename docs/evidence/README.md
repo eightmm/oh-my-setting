@@ -2064,13 +2064,24 @@ the catalogue of the Pi that is installed in `extensions/pi`, checks the tokens 
 price of the same model. Codex reported no served model, so the requested one is priced.
 
 ```bash
-python3 -I docs/evidence/price.py docs/evidence/natural-price.csv \
-    extensions/pi/node_modules/@earendil-works/pi-ai /tmp/again.csv \
+mkdir -p target
+out=$(mktemp -d "$PWD/target/prices.XXXXXXXX")
+ai=extensions/pi/node_modules/@earendil-works/pi-ai
+python3 -I docs/evidence/price.py docs/evidence/natural-price.csv "$ai" "$out/again.csv" \
     openai-codex/gpt-6-luna openai-codex/gpt-6.1-terra openai-codex/gpt-6.2-sol &&
-    cmp docs/evidence/natural-price.csv /tmp/again.csv
+    cmp docs/evidence/natural-price.csv "$out/again.csv"
+python3 -I docs/evidence/price.py --audit docs/evidence/natural-price.csv "$ai" "$out/audit.csv"
 ```
 
-pi-ai 1.10.0 and 1.12.0 give the same file. A later catalogue may not, if a price changed.
+pi-ai 1.10.0 and 1.12.0 give identical replays. A later catalogue may not, if a price changed.
+The default command reproduces the historical assumptions and floating-point rounding, **not a bill**.
+Use `--audit` for per-row decimal API equivalents. Input already includes reads and writes; output
+is charged once. Use the served model when present. `basis` identifies proxies and unconfirmed
+requested models. `coverage` explains blank amounts, including missing counters and possible tier
+changes that cannot be assigned to individual requests. A zero is a measured zero, not a blank.
+Do not add rows with different bases as if all were confirmed or infer quota use, extra charges,
+or the cost of a path that was not run. The audit consumes the original receipt rows, not summary
+rows or a separate reasoning count.
 
 ## Code and rollback boundaries
 
