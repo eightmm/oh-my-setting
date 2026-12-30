@@ -249,15 +249,15 @@ fn what_cannot_be_read_is_not_free() {
 }
 
 #[test]
-fn a_login_node_gives_no_gpu_and_slurm_what_it_shares_out_itself() {
+fn a_login_node_gives_nothing_and_slurm_what_it_shares_out_itself() {
     let rig = rig(ONE);
     rig.config(
         "[machines.lab]\nscheduler = \"slurm\"\n[machines.lab.submit]\nmax_gpus = 1\nmax_hours = 1",
     );
-    for what in ["gpus=1", "gpu=rtx", "vram_mb=1"] {
+    for what in ["gpus=1", "gpu=rtx", "vram_mb=1", "cpus=1", "ram_mb=1"] {
         let (code, said) = done(on(&rig, what, "echo it ran"));
         assert!(
-            code != 0 && said.contains("lab hands out GPUs through Slurm"),
+            code != 0 && said.contains("lab hands out GPUs, processors and memory through Slurm"),
             "{said}"
         );
     }

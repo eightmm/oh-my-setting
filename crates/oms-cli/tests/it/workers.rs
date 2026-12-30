@@ -3330,6 +3330,16 @@ fn a_follow_up_continues_the_provider_session() {
     assert!(rig.model_calls()[1].contains("--resume s-claude"));
     let task = given(&rig, "claude");
     assert_eq!(task, "Follow-up from the calling agent:\n\nand why?");
+    // As hard as it worked before, unless the caller now says otherwise.
+    let hard = c.finish("look", json!({"provider": "claude", "effort": "high"}));
+    let more = |also: Value| {
+        let mut all = also;
+        all["continue_run"] = hard["id"].clone();
+        all
+    };
+    assert_eq!(c.finish("on", more(json!({})))["effort"], "high");
+    let quick = c.finish("quickly", more(json!({"profile": "fast"})));
+    assert_eq!(quick["effort"], "low");
     // A review again, after a fix: with what it found before.
     let review = json!({"action": "review", "provider": "claude"});
     let first = c.finish("look", review.clone());

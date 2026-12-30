@@ -530,12 +530,12 @@ pub(crate) fn plan(
             })
         });
     } else if let Some(recent) = history {
-        let scores = std::cell::LazyCell::new(|| crate::usage::outcomes(recent));
+        let scores = std::cell::LazyCell::new(|| crate::usage::evidence(recent, None));
         for tied in ranked
             .chunk_by_mut(|a, b| a.0 == b.0)
             .filter(|t| t.len() > 1)
         {
-            let score = |c: &Choice| scores.get(&c.route_key());
+            let score = |c: &Choice| Some(&scores.get(&c.route_key())?.adopted);
             for (_, _, c) in tied.iter_mut() {
                 let Some(s) = score(c) else { continue };
                 let Some(band) = s.routing_band() else {
@@ -2180,6 +2180,20 @@ mod tests {
     #[test]
     fn local_without_matching_observations_takes_only_light_work_unnamed() {
         let s = with_local();
+        let old: Preference = serde_json::from_str("\"conserve-subscription\"").unwrap();
+        assert_eq!(old, Preference::PreferLocal);
+        // Plans only: the local model is neither a choice nor a fallback, even by name.
+        let mut plans = Want {
+            local: Some("pi"),
+            profile: Profile::Fast,
+            ..want(Action::Ask)
+        };
+        plans.requirements.preference = Some(Preference::SubscriptionOnly);
+        assert_eq!(ids(&go(&plans, &s).unwrap()), ["codex", "claude", "agy"]);
+        plans.provider = Some("pi");
+        plans.model = Some("vllm/qwen-9");
+        let refused = go(&plans, &s).unwrap_err();
+        assert_eq!(refused.kind, FailureKind::BillingBlocked, "{refused}");
         let light = |w: Want<'static>| Want {
             local: Some("pi"),
             ..w
@@ -2487,6 +2501,28 @@ mod tests {
             }
         }
         assert_eq!(ids(&over(&w, &recent)), ["claude", "codex"]);
+        // What was accepted outweighs a short plan only where quality comes first.
+        let mut short = s.clone();
+        short[1] = used(short[1].clone(), 75.0);
+        for (preference, first) in [
+            (Preference::Balanced, "codex"),
+            (Preference::QualityFirst, "claude"),
+        ] {
+            let mut w = w.clone();
+            w.requirements.preference = Some(preference);
+            let (cfg, project) = (Config::default(), Project::default());
+            let order = ["codex", "claude"];
+            let p = super::plan(
+                &w,
+                &order,
+                &short,
+                &cfg,
+                &project,
+                &|_| false,
+                Some(&recent),
+            );
+            assert_eq!(ids(&p.unwrap())[0], first, "{preference:?}");
+        }
 
         // Ranked once, the view no longer needs the ledger; another request does.
         std::fs::remove_file(store.usage().join("runs.jsonl")).unwrap();
@@ -2521,8 +2557,9 @@ mod tests {
             usage::ran(&store, &run, "claude");
             usage::judged(&store, &run.id, Verdict::Rejected);
         }
-        assert!(usage::outcomes(&fresh()).is_empty());
-        assert_eq!(usage::evidence(&fresh(), None)[&plain].runs, 1);
+        let seen = usage::evidence(&fresh(), None);
+        assert!(seen.values().all(|e| e.adopted.of == 0));
+        assert_eq!(seen[&plain].runs, 1);
         for (id, name) in [
             ("absent", None),
             ("unsafe", Some("/private/model")),
@@ -2533,19 +2570,16 @@ mod tests {
             usage::ran(&store, &run, "claude");
             usage::judged(&store, id, Verdict::Accepted);
         }
-        let scores = usage::outcomes(&fresh());
-        assert_eq!(scores.len(), 1);
-        assert_eq!((scores[&large].of, scores[&large].yes), (1, 1));
         let seen = &usage::evidence(&fresh(), None)[&large];
         assert_eq!((seen.succeeded, seen.unconfirmed_selections), (11, 10));
-        assert_eq!(seen.adopted.of, 1);
+        assert_eq!((seen.adopted.of, seen.adopted.yes), (1, 1));
         assert_eq!(seen.partial_or_replaced.of, 1);
         run.id = "another".into();
         run.served_model = Some("claude-sonnet-8-1".into());
         usage::ran(&store, &run, "claude");
         usage::judged(&store, &run.id, Verdict::Rejected);
         let other = (plain.0, "claude-sonnet-8-1".into(), None);
-        assert_eq!(usage::outcomes(&fresh())[&other].of, 1);
+        assert_eq!(usage::evidence(&fresh(), None)[&other].adopted.of, 1);
         assert!(
             !std::fs::read_to_string(store.usage().join("runs.jsonl"))
                 .unwrap()

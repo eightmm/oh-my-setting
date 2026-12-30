@@ -673,6 +673,14 @@ step on the result of the one before; `paired` from `tests/paired.ts --live`, `r
 native Pi; `place` a new `pi --mode rpc` with a small C program that anneals one seed on one core;
 the others jobs of one CPU on one real Slurm cluster. Seconds count from the request.
 
+[Adaptive routing](adaptive-routing.jsonl) of 43df6f83747f: `small-write` and `small-ask` are the
+fixtures of `extensions/pi/tests/blind-cases.ts` through `oms run`, `hard-ask` 20 questions on this
+repository, answered a second time blind before use. `wrong` names each miss. The rows with `set` hold
+the texts, tiers and answers. The workers read the working copy of b49f1581d, in which `routing.rs` and
+its document were being changed between the rounds; the answers held for all of them. `paired` is
+`tests/paired.ts --live` with one commit in both OMS arms, so it compares nothing but native Pi
+and OMS; `slurm` ran on a real cluster.
+
 [Checkpoint replay](checkpoint-replay.jsonl) contains counts and hook timings,
 not session text. [Incident follow-up](incident-followup.jsonl) records v07/v08
 on the three arms, with local identifiers removed. The two series use different
