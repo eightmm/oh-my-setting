@@ -421,10 +421,17 @@ cookie. Do not put another proxy in front of this mode. Never share the login: *
 compromised device signed into both accounts can run commands as you**. To turn this off,
 restart without `--owner-terminal`.
 
-Click **Shell** once, even while the list loads, to open the first shell or start one if
-there is none. Click **+** for another independent shell in this project. Switch
-with the numbered tabs. Opening the panel alone only lists your existing shells; it does not
-start a program or read a screen. Type the name of a CLI in the shell to run it yourself.
+Click **Terminal** or enter `/terminal` to go straight to a shell. Switching back from another
+tab keeps your selected shell. Reopening the panel connects to the first live shell for this
+project and login, or starts one if there is none. Click **+** for another independent shell
+and switch with the numbered tabs. Restoring the panel automatically after reload or navigation
+only lists shells: it neither starts one nor reads a screen. Click **Terminal** to connect.
+Hover over a shell tab or focus it with the keyboard to reveal **×** (always visible on
+touchscreens). **×** closes that shell immediately, including its foreground program. Unsaved
+work can be lost. Closing an active tab switches to a neighbour, never a new shell. To leave
+shells running instead, use **Close** in the panel header.
+
+Type the name of a CLI in the shell to run it yourself.
 A program started this way uses its own permissions, account and billing settings, **not**
 OMS worker checks. Never enter passwords, keys or login codes here.
 Redaction cannot recognize every secret or recover what is off screen.

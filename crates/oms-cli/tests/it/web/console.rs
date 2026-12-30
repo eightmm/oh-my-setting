@@ -875,7 +875,7 @@ fn shells(web: &Web, project: &str) -> Value {
 fn listed(panes: &[(&str, u8)]) -> Value {
     let all: Vec<Value> = panes
         .iter()
-        .map(|(pane, slot)| json!({"pane": pane, "slot": slot}))
+        .map(|(pane, slot)| json!({"pane": pane, "slot": slot, "seq": 0}))
         .collect();
     json!({"result": "ok", "shells": all})
 }
@@ -906,7 +906,7 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
     assert_ne!(first.id, second.id);
     assert_eq!(slot(&web, &id, 1).id, first.id);
     assert_eq!(slot(&web, &id, 2).id, second.id);
-    let all = listed(&[(&first.id, 1), (&second.id, 2), (&last.id, 12)]);
+    let mut all = listed(&[(&first.id, 1), (&second.id, 2), (&last.id, 12)]);
     let before = log();
     assert_eq!(shells(&web, &id), all);
     assert_eq!(log(), before);
@@ -914,6 +914,7 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
     let line = json!({"text": "printf '<%s>\\n' in-second"});
     typed(&web, &id, &mut second, line);
     shows(&web, &id, &second.id, "<in-second>");
+    all["shells"][1]["seq"] = json!(second.seq);
     let untouched = screen(&web, &id, &first.id);
     assert_eq!(untouched.seq, first.seq);
     assert!(!untouched.screen.contains("in-second"));
@@ -930,6 +931,9 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
         json!({"action": "open", "program": "claude", "slot": null}),
         json!({"action": "shells", "slot": 1}),
         json!({"action": "shells", "pane": first.id}),
+        json!({"action": "close", "pane": first.id}),
+        json!({"action": "close", "slot": 1, "seq": 0}),
+        json!({"action": "close", "pane": first.id, "seq": 0, "slot": 1}),
     ] {
         let got = terminal(&web, &id, &body);
         assert_eq!(got.status, 400, "{body}: {}", got.body);
@@ -961,12 +965,37 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
     assert_eq!(got.status, 403, "{}", got.body);
     assert!(!got.body.contains(&first.id), "{}", got.body);
 
-    typed(&web, &id, &mut second, json!({"text": "exit"}));
+    let close = json!({"action": "close", "pane": second.id, "seq": second.seq});
+    assert_eq!(terminal(&less, &id, &close).status, 403);
+    assert_eq!(terminal(&other, &id, &close).status, 404);
+    assert_eq!(terminal(&web, &beside, &close).status, 404);
+    let stale = json!({"action": "close", "pane": second.id, "seq": 0});
+    assert_eq!(terminal(&web, &id, &stale).status, 409);
+    assert_eq!(shells(&web, &id), all);
+    let alive = || {
+        desk.tmux(&format!("oms-web-{}", second.id), &["has-session"])
+            .status
+            .success()
+    };
+    assert!(alive());
+    let closed = terminal(&web, &id, &close);
+    assert_eq!(closed.status, 200, "{}", closed.body);
+    assert_eq!(closed.json()["result"], "closed");
+    assert_eq!(closed.json()["pane"], second.id);
+    assert!(closed.json().get("screen").is_none());
+    eventually("the private shell really ended", || !alive());
     let left = listed(&[(&first.id, 1), (&last.id, 12)]);
     eventually("the ended shell is not listed", || {
         shells(&web, &id) == left
     });
-    assert_ne!(slot(&web, &id, 2).id, second.id);
+    let mut replacement = slot(&web, &id, 2);
+    assert_ne!(replacement.id, second.id);
+    assert_eq!(terminal(&web, &id, &close).status, 404);
+    assert_eq!(slot(&web, &id, 2).id, replacement.id);
+    typed(&web, &id, &mut replacement, json!({"text": "exit"}));
+    eventually("normal exit still removes its own tab", || {
+        shells(&web, &id) == left
+    });
 }
 
 /// Numbers, or null where a fact is unknown.

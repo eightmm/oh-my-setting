@@ -1865,10 +1865,16 @@ esac
     const t = await Tab.open(browser, f.base, code);
     const { page } = t;
     let starts = 0;
+    let lists = 0;
     page.on("request", (req) => {
       if (/\/projects\/[^/]+\/terminal$/.test(new URL(req.url()).pathname) && req.postDataJSON()?.action !== "shells") starts++;
     });
+    page.on("response", (res) => {
+      const req = res.request();
+      if (/\/projects\/[^/]+\/terminal$/.test(new URL(req.url()).pathname) && req.postDataJSON()?.action === "shells") lists++;
+    });
     const all = (await t.api("/projects")).projects;
+    const alpha = all.find((p) => p.root === one).id;
     const ids = ["s-a1", "s-a2", "s-b1"];
     for (const [i, directory] of [one, one, two].entries()) {
       const project_id = all.find((p) => p.root === directory).id;
@@ -1878,13 +1884,18 @@ esac
     }
     pis.forEach(f.join);
     const visit = async (i, tab, reload = false) => {
+      const listsBefore = lists;
       if (reload) await page.reload();
       else await t.go(`#/session/${ids[i]}`);
       await t.says(`Question ${i}`);
       await t.until(`${ids[i]}: ${tab || "closed"}`, async () => tab
         ? page.locator(`.console-head [aria-pressed=true][data-tab=${tab}]`).isVisible()
         : !(await page.locator(".console").count()) && page.locator('.top [data-tab="terminal"]').isVisible());
-      if (terminalOn && tab === "terminal") await page.locator(".console .programs").waitFor();
+      if (terminalOn && tab === "terminal") {
+        await page.locator(".console .programs").waitFor();
+        await t.until(`${ids[i]}: restored terminal lists only`, async () =>
+          lists > listsBefore && !starts && !(await page.locator(".console .xterm").count()));
+      }
     };
     const checkTitle = async (project) => {
       const title = page.locator(".talk .top .title");
@@ -1895,7 +1906,8 @@ esac
     };
     await visit(0, null);
     await checkTitle("alpha");
-    await page.locator('.top [data-tab="terminal"]').click();
+    // Seed a remembered Terminal tab for alpha so restore paths run without an explicit click launching a shell.
+    await page.evaluate((id) => localStorage.setItem("oms-panels", JSON.stringify([[id, true, "terminal"]])), alpha);
     await visit(1, "terminal");
     const computer = page.getByRole("button", { name: "Computer", exact: true });
     const popup = page.locator("#computer:popover-open");
@@ -2142,7 +2154,7 @@ esac
     await t.go("#/");
     await t.until("Overview loads machines and plans", async () => machinesGets > machinesBefore && plansGets > plansBefore);
     ok("sidebar popovers and overview send no POST requests", !popoverPosts.length, JSON.stringify(popoverPosts));
-    ok("no automatic terminal launch or assets", !starts && !f.told.some(([, path]) => path.includes("/xterm/") || path === "/terminal.js"));
+    ok("no automatic terminal launch or assets", !starts && (!terminalOn || lists >= 4) && !f.told.some(([, path]) => path.includes("/xterm/") || path === "/terminal.js"));
     return [home, f];
   },
 
@@ -2215,14 +2227,15 @@ esac
       });
       await page.locator(".top").getByRole("button", { name: "Terminal", exact: true }).click();
       const programs = page.locator(".console .programs");
-      ok("no provider launch buttons", !(await programs.getByRole("button", { name: /Claude|Codex|AGY/ }).count()));
       const first = programs.getByRole("button", { name: "Shell", exact: true });
+      const status = page.locator(".term-welcome [role=status]");
       try {
         await t.until("listing the shells", async () => actions[0] === "shells");
-        await first.click({ timeout: 2500 });
-        await t.until("the first click registers even while listing", async () => await first.isDisabled() && await page.locator(".term-welcome [role=status]").count() === 1);
+        ok("no provider launch buttons", !(await programs.getByRole("button", { name: /Claude|Codex|AGY/ }).count()));
+        await t.until("held discovery shows Connecting\u2026 without clicking Shell", async () =>
+          await first.isDisabled() && await status.count() === 1 && (await status.innerText()).trim() === "Connecting\u2026");
       } finally { list.resolve(); }
-      ok("Shell opens on one click", !(await page.getByRole("dialog").count()));
+      ok("Terminal opens a shell on one click", !(await page.getByRole("dialog").count()));
 
       const term = page.locator(".console .xterm");
       const termInput = term.locator("textarea.xterm-helper-textarea");
@@ -2311,10 +2324,53 @@ esac
       await t.until("second shell has independent variables", async () => (await screen()).includes("SHELLempty"));
       trackSockets(home, tracked);
       ok("two private servers", tracked.length === 2);
+      // Explicit reopen selects and views the first live shell directly, with no additional launches.
+      const calls = [];
+      page.on("request", (req) => {
+        if (/\/projects\/[^/]+\/terminal$/.test(new URL(req.url()).pathname)) calls.push(req.postDataJSON().action);
+      });
       await page.locator(".console .dismiss").click();
       await page.locator('.top [data-tab="terminal"]').click();
-      await shell(1).waitFor();
-      ok("reopening lists both without connecting", (await shell(2).count()) === 1 && !(await term.count()));
+      await t.until("reopening reuses the first existing screen directly", async () =>
+        (await shell(1).count()) === 1
+        && await shell(1).getAttribute("aria-pressed") === "true"
+        && (await shell(2).count()) === 1
+        && (await termInput.count()) === 1
+        && (await screen()).includes("H3")
+        && !(await screen()).includes("SHELLempty"));
+      trackSockets(home, tracked);
+      ok("reopening reuses the first shell with no additional launches",
+        calls[0] === "shells" && calls.includes("view") && !calls.includes("open") && tracked.length === 2, calls.join());
+
+      // Automatic project panel restore (wide reload) must only list, with no start or view.
+      calls.length = 0;
+      await page.reload();
+      await t.says("Which file is it?");
+      await t.until("wide reload restores the terminal tab and lists shells without connecting", async () =>
+        (await shell(1).count()) === 1
+        && (await shell(2).count()) === 1
+        && (await page.locator(".term-welcome").count()) === 1
+        && (await page.locator(".term-welcome").innerText()).includes("Choose a shell above"));
+      ok("automatic restore only lists shells", calls.slice(calls.indexOf("shells")).join() === "shells" && !(await term.count()) && !calls.includes("open"), calls.join());
+
+      // /terminal also reuses the first live shell directly without a second click.
+      await page.locator(".console .dismiss").click();
+      await t.until("panel closes before /terminal", async () => !(await page.locator(".console").count()));
+      calls.length = 0;
+      await draft.fill("/terminal");
+      await draft.press("Enter");
+      await t.until("/terminal reuses the first existing screen directly", async () =>
+        (await shell(1).count()) === 1
+        && await shell(1).getAttribute("aria-pressed") === "true"
+        && (await shell(2).count()) === 1
+        && (await termInput.count()) === 1
+        && (await screen()).includes("H3")
+        && !(await screen()).includes("SHELLempty"));
+      ok("/terminal reuses the first shell with no additional launches",
+        calls[0] === "shells" && calls.includes("view") && !calls.includes("open")
+        && await draft.inputValue() === "" && !pi.got.length, calls.join());
+      await draft.fill("keep this draft");
+
       await shell(2).click();
       await t.until("second screen is still there", async () => (await screen()).includes("SHELLempty"));
       await focusTerm();
@@ -2411,6 +2467,42 @@ esac
       await page.keyboard.type("exit");
       await page.keyboard.press("Enter");
       await t.until("private terminal process exits", async () => tracked.length > 0 && tracked.every(({ pid, started }) => procStart(pid) !== started));
+      await t.until("exited shell leaves the screen", async () => !(await term.count()));
+      t.exiting = false;
+
+      // /terminal on an empty list starts one shell immediately without a second click.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.locator(".console .dismiss").click();
+      await t.until("panel closes after exit", async () => !(await page.locator(".console").count()));
+      calls.length = 0;
+      await draft.fill("/terminal");
+      await draft.press("Enter");
+      await t.until("/terminal starts a shell on an empty list", async () => (await termInput.count()) === 1 && (await rows.count()) === 1);
+      ok("/terminal launches one shell after discovery, ready to type",
+        calls.slice(0, 2).join() === "shells,open" && await termInput.evaluate((el) => el === document.activeElement)
+        && await draft.inputValue() === "" && !pi.got.length, calls.join());
+      await newShell.click();
+      await t.until("second tab active", async () => await shell(2).getAttribute("aria-pressed") === "true");
+      trackSockets(home, tracked);
+      const close = (n) => programs.getByRole("button", { name: `Close shell ${n}`, exact: true });
+      const showing = (n) => close(n).evaluate((e) => getComputedStyle(e).opacity === "1");
+      await shell(2).hover();
+      ok("only hovered tab shows ×", await showing(2) && !(await showing(1)));
+      await close(2).click();
+      await t.until("closing the selected shell reconnects its neighbour", async () =>
+        !(await close(2).count()) && await first.getAttribute("aria-pressed") === "true" && await termInput.count() === 1);
+      await newShell.click();
+      await t.until("replacement selected", async () => await shell(2).getAttribute("aria-pressed") === "true");
+      trackSockets(home, tracked);
+      await shell(1).focus();
+      ok("keyboard focus reveals ×", await showing(1));
+      await close(1).click();
+      await t.until("closing an inactive tab preserves the selection", async () => !(await close(1).count()) && await shell(2).getAttribute("aria-pressed") === "true");
+      await shell(2).hover();
+      await close(2).click();
+      await t.until("closing the last tab dismisses the panel", async () => !(await page.locator(".console").count()));
+      await t.until("private shells really ended", async () => tracked.length === 5 && tracked.every(({ pid, started }) => procStart(pid) !== started));
+      ok("one close per click, no replacement launch", calls.filter((a) => a === "close").length === 3 && calls.filter((a) => a === "open").length === 3, calls.join());
     } finally {
       opt.socket = wasSocket;
       if (home) {

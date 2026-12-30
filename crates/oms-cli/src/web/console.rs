@@ -33,6 +33,10 @@ pub enum Action {
     },
     /// The shells that this login has open in the project.
     Shells {},
+    Close {
+        pane: String,
+        seq: u32,
+    },
     Screen {
         pane: String,
     },
@@ -75,7 +79,9 @@ impl Action {
             {
                 Ok(())
             }
-            Self::Shells {} | Self::Screen { .. } | Self::View { .. } => Ok(()),
+            Self::Shells {} | Self::Screen { .. } | Self::View { .. } | Self::Close { .. } => {
+                Ok(())
+            }
             Self::Type { data, .. } if (1..=4096).contains(&data.len()) && !data.contains('\0') => {
                 Ok(())
             }
@@ -184,7 +190,7 @@ impl Panes {
             shells.sort_by_key(|p| p.slot);
             let shells: Vec<_> = shells
                 .iter()
-                .map(|p| json!({"pane": p.id, "slot": p.slot}))
+                .map(|p| json!({"pane": p.id, "slot": p.slot, "seq": p.seq}))
                 .collect();
             return Ok((StatusCode::OK, json!({"result": "ok", "shells": shells})));
         }
@@ -195,6 +201,7 @@ impl Panes {
                         p.program == *program && p.slot == slot.unwrap_or(1)
                     }
                     Action::Shells {} => false,
+                    Action::Close { pane, .. } => p.program == "shell" && p.id == *pane,
                     Action::Screen { pane }
                     | Action::Input { pane, .. }
                     | Action::View { pane }
@@ -237,6 +244,34 @@ impl Panes {
             panes.push(pane);
             panes.last_mut().unwrap()
         };
+        if let Action::Close { pane: id, seq } = action {
+            // Only the pane we created. Check the recorded process again, and check the
+            // server on the socket in the very same tmux command that closes the pane.
+            authorised(server, login)?;
+            if !process::is_alive(&pane.server) {
+                return Err(Refusal::missing("terminal not open here"));
+            }
+            pane.consume(*seq)?;
+            let check = format!("#{{==:#{{pid}},{}}}", pane.server.pid);
+            let args = vec![
+                "if-shell",
+                "-F",
+                "-t",
+                "%0",
+                &check,
+                "kill-pane -t %0",
+                "display-message -p refused",
+            ];
+            if !tmux(&pane.id, Path::new("/"), args, vec![], None)
+                .await?
+                .is_empty()
+            {
+                return Err(conflict("terminal server changed; nothing closed"));
+            }
+            panes.retain(|p| p.id != *id);
+            authorised(server, login)?;
+            return Ok((StatusCode::OK, json!({"result":"closed", "pane":id})));
+        }
         let mut args = vec![];
         let mut bytes = vec![];
         let buffer = hex(&random::<16>()?);

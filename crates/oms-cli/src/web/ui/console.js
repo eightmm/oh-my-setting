@@ -97,7 +97,6 @@ export class Console {
     this.epoch++;
     this.pane = null;
     this.shells = shells;
-    this.seq = 0;
     this.unmount();
     this.busy = false;
     this.error = null;
@@ -126,6 +125,11 @@ export class Console {
     this.look(null);
     this.chose = !this.id;
     if (!restore && tab !== "viewer") keepPanel(this.id, { open: true, tab });
+    // Only a deliberate Terminal selection (including /terminal) may start a shell.
+    if (!restore && tab === "terminal" && !this.error) {
+      if (!this.pane) return this.firstShell();
+      this.display?.focus();
+    }
     this.read();
   }
 
@@ -383,7 +387,7 @@ export class Console {
       if (!this.shells && !this.busy && !this.error && visible()) this.shell();
       return;
     }
-    panel?.querySelector('.shells [aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    panel?.querySelector('.shell-tab:has([aria-pressed="true"])')?.scrollIntoView({ block: "nearest", inline: "nearest" });
     const slot = main.querySelector('[data-slot="pty"]');
     if (!slot) return;
     this.slot = slot;
@@ -448,7 +452,8 @@ export class Console {
       return this.schedule();
     }
     if (!this.pane || !this.allowed) return;
-    const { pane, seq } = this;
+    const current = this.shells.find((s) => s.pane === this.pane);
+    const { pane, seq } = current;
     let value = { action: "view", pane };
     if (!this.error && this.size) {
       value = { action: "resize", pane, seq, ...this.size };
@@ -464,7 +469,7 @@ export class Console {
     return this.request(() => this.say(value), (reply) => {
       if (!validFrame(reply) || reply.program !== "shell") return this.warn("Invalid terminal frame.");
       if (!retry && reply.seq !== seq + Number(writing)) return this.warn("The terminal changed elsewhere. Check it before typing.");
-      this.seq = reply.seq;
+      current.seq = reply.seq;
       if (this.tab !== "terminal" || !visible()) return;
       this.frame = reply;
       const changed = this.display?.paint(reply);
@@ -490,17 +495,59 @@ export class Console {
         Number.isInteger(r?.slot) && r.slot > (rows[i - 1]?.slot ?? 0) && r.slot <= MAX_SHELLS && /^[a-f0-9]{32}$/.test(r.pane))) throw new Error("Invalid shell list");
       return rows;
     }
+    if (value.action === "close") {
+      if (reply?.result !== "closed" || reply.pane !== value.pane) throw new Error("Invalid close response");
+      return reply;
+    }
     if (!reply || reply.result !== "ok" || reply.program !== "shell" || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
         || (value.pane && value.pane !== reply.pane)) throw new Error("the answer of the server cannot be read");
     return reply;
   }
 
-  /// No slot: list only. A tab selects a specific live pane, never a replacement in its slot.
+  firstShell() {
+    const first = this.shells?.[0];
+    return this.shell(first?.slot ?? 1, first?.pane);
+  }
+
+  /// Close only the pane on the clicked tab. Never infer a replacement from its slot.
+  async closeShell(target) {
+    if (!this.allowed || !this.open || this.tab !== "terminal" || !visible() || this.busy || this.error || !this.shells?.includes(target) || !Number.isSafeInteger(target.seq)) return;
+    this.busy = true;
+    const { epoch } = this;
+    const active = this.pane === target.pane;
+    if (active) { this.clip = null; this.keys = ""; }
+    this.draw();
+    let closed = false;
+    await this.request(() => {
+      if (this.error) return Promise.resolve();
+      return this.say({ action: "close", pane: target.pane, seq: target.seq });
+    }, () => { closed = true; }, (e) => {
+      if (e.status === 404) closed = true;
+      else this.warn(`Could not confirm shell closure: ${e.message}. Check the shell before trying again.`);
+    });
+    if (epoch !== this.epoch) return;
+    this.busy = false;
+    if (closed) {
+      const index = this.shells.indexOf(target);
+      this.shells.splice(index, 1);
+      if (active) this.forget(this.shells);
+      if (!this.shells.length && this.tab === "terminal") {
+        if (this.reports.length) return this.show("viewer");
+        this.close(true);
+      } else if (active && this.tab === "terminal" && visible()) {
+        const next = this.shells[index] ?? this.shells[index - 1];
+        return this.shell(next.slot, next.pane);
+      }
+    }
+    this.draw();
+  }
+
+  /// Without a list, the first shell means discover, then attach or open once.
   async shell(slot, pane) {
     if (!this.allowed || !this.open || !this.id || this.tab !== "terminal" || !visible()) return;
+    const discover = slot === 1 && !this.shells;
     if (this.busy) {
-      // A reader can press Shell before the list returns. Never guess which slot is free.
-      if (slot === 1 && !this.shells && !this.chooseFirst) {
+      if (discover && !this.chooseFirst) {
         this.chooseFirst = true;
         this.draw();
       }
@@ -508,6 +555,10 @@ export class Console {
     }
     if (pane && pane === this.pane && !this.error) return this.display?.focus();
     this.forget(this.shells);
+    if (discover) {
+      this.chooseFirst = true;
+      slot = undefined;
+    }
     const epoch = this.epoch;
     this.busy = true;
     this.draw();
@@ -517,7 +568,7 @@ export class Console {
       if (pane && !validFrame(reply)) return this.warn("Invalid terminal frame.");
       if (!pane) this.shells = [...(this.shells ?? []), { slot, pane: reply.pane }].sort((a, b) => a.slot - b.slot);
       this.pane = reply.pane;
-      this.seq = reply.seq;
+      this.shells.find((s) => s.pane === this.pane).seq = reply.seq;
       if (pane) this.frame = reply;
     }, (e) => {
       if (e.status === 404 && pane) this.forget();
@@ -525,11 +576,9 @@ export class Console {
     });
     if (epoch === this.epoch) {
       this.busy = false;
-      if (!slot && this.chooseFirst && this.shells) {
-        const first = this.shells[0];
-        return this.shell(first?.slot ?? 1, first?.pane);
-      }
+      const connect = !slot && this.chooseFirst && this.shells;
       this.chooseFirst = false;
+      if (connect) return this.firstShell();
     }
     this.draw();
   }
@@ -561,7 +610,9 @@ export class Console {
   tabs(active) {
     const tabs = this.reports.length ? [...TABS, ["viewer", "Viewer", "file"]] : TABS;
     return h("div.choice.ways", { role: "group", "aria-label": "Panel" }, tabs.map(([tab, text, sign]) =>
-      h("button", { type: "button", "data-tab": tab, title: text, "aria-label": tab === "agents" && active ? `${text}, at work` : text, "aria-pressed": String(this.open && tab === this.tab),
+      h("button", { type: "button", "data-tab": tab, title: tab === "terminal" ? "Open shell · full access as your user on this computer" : text,
+        "aria-description": tab === "terminal" ? TERMINAL_NOTE : null,
+        "aria-label": tab === "agents" && active ? `${text}, at work` : text, "aria-pressed": String(this.open && tab === this.tab),
         onclick: () => this.show(tab) }, icon(sign ?? tab), h("span", null, text), tab === "agents" && active && h("i.signal"))));
   }
 
@@ -650,17 +701,24 @@ export class Console {
     const next = (free < 0 ? shells.length : free) + 1;
     return [
       h("div.programs", { role: "group", "aria-label": "Shells", "data-key": "open" },
-        h("div.shells", null, (shells.length ? shells : [{ slot: 1 }]).map(({ slot, pane }) =>
-          h("button", { type: "button", "data-key": `shell-${slot}`, disabled: connecting || Boolean(this.error && !this.shells),
-            "aria-pressed": String(Boolean(pane && this.pane === pane)), onclick: () => this.shell(slot, pane) },
-            slot === 1 && shells.length < 2 ? "Shell" : `Shell ${slot}`))),
+        h("div.shells", null, (shells.length ? shells : [{ slot: 1 }]).map((shell) => {
+          const { slot, pane, seq } = shell;
+          const name = slot === 1 && shells.length < 2 ? "Shell" : `Shell ${slot}`;
+          return h("div.shell-tab", { "data-key": pane ?? "empty" },
+            h("button", { type: "button", disabled: connecting || Boolean(this.error && !this.shells), "aria-label": name,
+              "aria-pressed": String(Boolean(pane && this.pane === pane)), onclick: () => this.shell(slot, pane) },
+              shells.length < 2 ? name : h("span", null, h("span.shell-label", null, "Shell "), String(slot))),
+            pane && Number.isSafeInteger(seq) && h("button.close-shell", { type: "button", disabled: this.busy || Boolean(this.error),
+              title: `Close shell ${slot} and end its running program`, "aria-label": `Close shell ${slot}`, "aria-description": "Also ends the program running in this shell.",
+              onclick: () => this.closeShell(shell) }, icon("close")));
+        })),
         shells.length > 0 && h("button.new-shell", { type: "button", title: "New shell", "aria-label": "New shell",
           disabled: this.busy || next > MAX_SHELLS, onclick: () => this.shell(next) }, "+"),
         textSize("terminal", "Shell text size", this.draw),
         this.pane && h("button.paste", { type: "button", title: "Paste text", "aria-label": "Paste text", disabled: Boolean(this.error), onclick: () => this.paste() }, icon("paste")),
         this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": "About this terminal" }, icon("more")),
           h("div", null, h("p", null, TERMINAL_NOTE),
-            h("p", null, "Closing leaves the program running. Exit before logout or attach on the host:"),
+            h("p", null, "Closing the panel leaves shells running. The × on a shell tab ends that shell. Exit before logout or attach on the host:"),
             h("code", null, `tmux -L oms-web-${this.pane} attach`)))),
       this.hint && h("div.tty-error", { role: "status", "data-key": "hint" }, this.hint),
       this.error && h("div.tty-error", { role: "alert", "data-key": "told" }, this.error,

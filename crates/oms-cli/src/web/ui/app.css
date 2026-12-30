@@ -990,12 +990,23 @@ main:has(.console) { max-width: none; }
 .console.shell-panel { background: #111317; }
 .shell-panel .console-body { gap: 0; padding: 0; overflow: visible; }
 .shell-panel .note { margin: 14px; }
-.programs { display: flex; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--line); }
+.programs { container-type: inline-size; display: flex; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--line); }
 .programs button, .programs summary { display: flex; align-items: center; min-height: 36px; font-size: 13px; border-radius: 0; border: 0; background: transparent; color: var(--dim); padding-inline: 10px; }
 .shells { display: flex; overflow-x: auto; min-width: 0; scrollbar-width: thin; }
-.shells button { flex: none; min-width: 56px; justify-content: center; white-space: nowrap; }
+.shell-tab { display: flex; flex: none; align-items: center; }
+.shell-tab button { justify-content: center; white-space: nowrap; min-width: 30px; }
+@container (max-width: 370px) {
+  .shell-tab .shell-label { display: none; }
+}
+.shell-tab:has([aria-pressed=true]) { box-shadow: inset 0 -2px var(--accent); background: var(--sheet); }
+.shell-tab .close-shell { padding: 0; width: 28px; min-height: 28px; margin-right: 2px; border-radius: 7px; }
+.shell-tab .close-shell .icon { width: 15px; height: 15px; }
+.shell-tab .close-shell:hover { background: var(--press); color: var(--ink); }
+@media (hover: hover) and (pointer: fine) {
+  .shell-tab:not(:hover, :focus-within) .close-shell { opacity: 0; pointer-events: none; }
+}
 .programs button.new-shell { font-size: 20px; min-width: 36px; padding-inline: 8px; justify-content: center; }
-.programs button[aria-pressed=true] { box-shadow: inset 0 -2px var(--accent); color: var(--ink); background: var(--sheet); }
+.programs button[aria-pressed=true] { color: var(--ink); }
 .programs select { margin-left: auto; flex: none; min-height: 30px; padding: 2px 4px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--ink); cursor: pointer; }
 .programs details { position: relative; }
 @media (max-width: 400px) {

@@ -2612,6 +2612,7 @@ function panel(t, project = "p1", allowed = true) {
     if (["type", "resize"].includes(sent.at(-1)?.action)) state.seq++;
     const req = sent.at(-1);
     if (req?.action === "shells") return { result: "ok", shells: state.shells ?? [] };
+    if (req?.action === "close") return { result: "closed", pane: req.pane };
     return { result: "ok", pane: req?.pane ?? `%${req?.slot}`, seq: state.seq, screen: state.screen, program: "shell", cols: 80, rows: 24, x: 1, y: 1 };
   };
   sent = [];
@@ -2627,15 +2628,13 @@ function panel(t, project = "p1", allowed = true) {
   const open = async () => {
     page();
     view.show("terminal");
-    view.shells = []; // list already received
-    assert.deepEqual(sent, [], "opening the tab never auto-launches");
-    assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs.*host or SSH terminal for \/login/);
-    press("Shell");
-    assert.equal(dialog.open, false);
-    assert.equal(dialog.textContent, "");
-    await until("it is open", () => view.pane && !view.busy);
+    await until("it is open", () => view.pane && !view.busy && !view.flight);
   };
-  return { view, state, page, all, press, open, type: (data) => view.type(data), hide: () => { document.visibilityState = "hidden"; listener(); } };
+  const choose = (tab) => all(view.tabs(), "button").find((b) => b["data-tab"] === tab).onclick();
+  // A restored panel is listed by the draw that follows it, not by a choice.
+  const restore = () => { view.show("terminal", true); view.drawn({ querySelector: () => null }); };
+  const actions = () => sent.map((s) => s.action);
+  return { view, state, page, all, press, open, choose, restore, actions, type: (data) => view.type(data), hide: () => { document.visibilityState = "hidden"; listener(); } };
 }
 
 test("desktop panel choices belong to a project, not a login, session or a terminal process", async (t) => {
@@ -2684,34 +2683,35 @@ test("desktop panel choices belong to a project, not a login, session or a termi
   next.close();
 });
 
-test("a terminal opens on one click without a modal, avoids duplicate launch, and keeps distinct sequences", async (t) => {
-  const { view, state, page, press, type, all } = panel(t);
+test("choosing Terminal opens a shell without a second click or a modal, avoids duplicate launch, and keeps distinct sequences", async (t) => {
+  const { view, state, page, press, type, all, choose, actions } = panel(t);
   assert.equal(page(), null);
-  page();
-  view.show("terminal");
-  assert.deepEqual(sent, [], "showing the panel never auto-launches");
-  view.shells = [];
-  assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs.*host or SSH terminal for \/login/);
   state.slow = Promise.withResolvers();
-  press("Shell");
+  view.show("terminal");
   assert.equal(dialog.open, false);
   assert.equal(dialog.textContent, "");
   assert.equal(view.busy, true);
   const programs = all(page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent));
   assert.deepEqual(programs.map((b) => b.textContent), ["Shell"]);
-  assert.ok(programs[0].hasAttribute("disabled"));
+  choose("terminal");
+  view.show("terminal");
+  press("Shell");
   press("Shell");
   await view.shell(2);
   state.slow.resolve();
   state.slow = null;
   await until("it is open", () => view.pane && !view.flight && !view.busy);
+  assert.deepEqual(actions(), ["shells", "open"]);
   let focused = 0;
   view.display = { focus: () => { focused++; }, paint: () => false, dispose: () => {} };
   press("Shell");
   assert.equal(focused, 1);
-  assert.equal(sent.length, 1);
-  assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs/);
+  choose("terminal");
+  await until("read again", () => !view.flight);
+  assert.deepEqual(actions(), ["shells", "open", "view"], "choosing it again only reads the screen");
+  assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs.*host or SSH terminal for \/login/);
   assert.equal(all(page(), "input").length, 0);
+  const before = sent.length;
   view.size = { cols: 110, rows: 30 };
   state.slow = Promise.withResolvers();
   const first = view.read();
@@ -2721,7 +2721,7 @@ test("a terminal opens on one click without a modal, avoids duplicate launch, an
   await view.read();
   type("\x1b[A"); type("\r");
   await view.read();
-  assert.deepEqual(sent.map(({ path, headers, ...body }) => body), [
+  assert.deepEqual([sent[1], ...sent.slice(before)].map(({ path, headers, ...body }) => body), [
     { action: "open", program: "shell", slot: 1 },
     { action: "resize", cols: 110, rows: 30, pane: "%1", seq: 0 },
     { action: "type", data: "ls한", pane: "%1", seq: 1 },
@@ -2737,49 +2737,89 @@ test("a terminal opens on one click without a modal, avoids duplicate launch, an
   assert.match(view.error, /Invalid terminal frame/);
 });
 
-test("a first Shell click during discovery connects once, and never follows a hidden or changed panel", async (t) => {
-  const { view, state, page, press, all, hide } = panel(t);
+test("discovery for a chosen Terminal connects once, and never follows a hidden, changed or logged out panel", async (t) => {
+  const { view, state, page, press, all, hide, choose, actions } = panel(t);
   const begin = () => {
     page();
-    view.show("terminal");
     state.slow = Promise.withResolvers();
-    const listing = view.shell();
-    const shell = () => all(page(), "button").find((b) => b.textContent === "Shell");
-    assert.ok(!shell().hasAttribute("disabled"));
-    press("Shell");
-    assert.ok(shell().hasAttribute("disabled"));
-    press("Shell");
-    state.slow.resolve();
-    return listing;
+    choose("terminal");
   };
-  await begin();
-  assert.deepEqual(sent.map((s) => s.action), ["shells", "open"]);
+  const finish = async () => {
+    state.slow.resolve();
+    state.slow = null;
+    await until("settled", () => !view.flight && !view.busy);
+  };
+  const since = (before) => actions().slice(before);
+
+  begin();
+  const shell = () => all(page(), "button").find((b) => b.textContent === "Shell");
+  press("Shell");
+  assert.ok(shell().hasAttribute("disabled"));
+  press("Shell");
+  view.show("terminal");
+  await finish();
+  assert.deepEqual(actions(), ["shells", "open"]);
   assert.equal(view.pane, "%1");
+
   view.close();
-  state.shells = [{ slot: 3, pane: "a".repeat(32) }];
-  await begin();
-  assert.deepEqual(sent.slice(-2).map((s) => s.action), ["shells", "view"]);
+  state.shells = [{ slot: 3, pane: "a".repeat(32) }, { slot: 5, pane: "b".repeat(32) }];
+  let before = sent.length;
+  begin();
+  await finish();
+  assert.deepEqual(since(before), ["shells", "view"], "the first live shell, not a new one");
   assert.equal(view.pane, state.shells[0].pane);
-  for (const leave of [() => view.show("agents"), () => view.of("p2"), hide, () => view.close()]) {
-    view.close();
-    const before = sent.length;
-    const pending = begin();
-    leave();
-    await pending;
-    document.visibilityState = "visible";
-    assert.deepEqual(sent.slice(before).map((s) => s.action), ["shells"]);
-    assert.equal(view.pane, null);
+  state.shells = [];
+
+  // Away and back while the list is on its way is still one discovery.
+  view.close();
+  before = sent.length;
+  begin();
+  choose("agents");
+  choose("terminal");
+  await finish();
+  assert.deepEqual(since(before), ["shells", "open"]);
+
+  // A discovery that waits behind a dropped one goes out after it, once.
+  view.close();
+  before = sent.length;
+  begin();
+  view.close();
+  choose("terminal");
+  choose("terminal");
+  assert.deepEqual(since(before), ["shells"], "one request at a time");
+  await finish();
+  await until("the queued discovery", () => view.pane && !view.flight && !view.busy);
+  assert.deepEqual(since(before), ["shells", "shells", "open"]);
+
+  const leaves = {
+    tab: () => choose("agents"), project: () => view.of("p2"), hidden: hide,
+    close: () => view.close(), logout: () => view.render(false),
+  };
+  for (const [name, leave] of Object.entries(leaves)) {
+    for (const queued of [false, true]) {
+      view.of("p1");
+      view.close();
+      before = sent.length;
+      begin();
+      if (queued) { view.close(); choose("terminal"); }
+      leave();
+      await finish();
+      document.visibilityState = "visible";
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(since(before), ["shells"], `${name}, queued: ${queued}`);
+      assert.equal(view.pane, null, name);
+    }
   }
 });
 
-test("shell tabs list only, switch by pane id and drop unflushed input before opening another", async (t) => {
-  const { view, state, page, press } = panel(t);
+test("a restored terminal lists only; shell tabs switch by pane id, drop unflushed input, and a choice reopens the first", async (t) => {
+  const { view, state, page, press, choose, restore, actions } = panel(t);
   const pane = "a".repeat(32);
   state.shells = [{ slot: 1, pane }, { slot: 3, pane: "b".repeat(32) }];
   page();
-  view.show("terminal");
-  await view.shell();
-  assert.deepEqual(sent.map((s) => s.action), ["shells"]);
+  restore();
+  await until("listed", () => view.shells && !view.busy);
+  assert.deepEqual(actions(), ["shells"]);
   assert.equal(view.pane, null);
   press("Shell 1");
   await until("shell one", () => view.pane === pane && !view.busy);
@@ -2790,11 +2830,50 @@ test("shell tabs list only, switch by pane id and drop unflushed input before op
   assert.deepEqual(view.shells.map((s) => s.slot), [1, 2, 3]);
   press("Shell 1");
   await until("first shell again", () => view.pane === pane && !view.busy);
+  press("Shell 3");
+  await until("third shell", () => view.pane === "b".repeat(32) && !view.busy);
   assert.deepEqual(sent.slice(1).map(({ path, headers, ...body }) => body), [
-    { action: "view", pane }, { action: "open", program: "shell", slot: 2 }, { action: "view", pane },
+    { action: "view", pane }, { action: "open", program: "shell", slot: 2 }, { action: "view", pane }, { action: "view", pane: "b".repeat(32) },
   ]);
+  let before = sent.length;
+  choose("agents");
+  choose("terminal");
+  await until("read", () => !view.flight && !view.busy);
+  assert.equal(view.pane, "b".repeat(32), "the selected shell stays");
+  assert.deepEqual(actions().slice(before), ["view"]);
+  view.close();
+  before = sent.length;
+  choose("terminal");
+  await until("reopened", () => view.pane === pane && !view.flight && !view.busy);
+  assert.deepEqual(actions().slice(before), ["shells", "view"]);
   view.of("other");
   assert.deepEqual([view.pane, view.shells, view.keys], [null, null, ""]);
+});
+
+test("a tab closes its own shell once, never by slot or by replay after a lost reply", async (t) => {
+  const { view, state, page, all, open, type, actions } = panel(t);
+  await open();
+  const close = (slot) => all(page(), "button").find((b) => b["aria-label"] === `Close shell ${slot}`).onclick;
+  const old = close(1);
+  state.slow = Promise.withResolvers();
+  type("x");
+  const write = view.read();
+  const end = old();
+  old();
+  state.slow.resolve();
+  await Promise.all([write, end]);
+  assert.deepEqual(actions(), ["shells", "open", "type", "close"]);
+  assert.equal(sent.at(-1).seq, 1, "wait for the write, then use its new sequence");
+  assert.equal(view.open, false);
+  await open();
+  old();
+  assert.deepEqual(actions().slice(4), ["shells", "open"], "old handler cannot close the replacement");
+  state.down = true;
+  await close(1)();
+  assert.match(view.error, /Could not confirm shell closure/);
+  state.down = false;
+  await view.read();
+  assert.deepEqual(actions().slice(-2), ["close", "view"]);
 });
 
 test("clipboard reads require a click and cannot arrive after typing, hiding or switching panels", async (t) => {
@@ -2832,7 +2911,7 @@ test("clipboard reads require a click and cannot arrive after typing, hiding or 
   await Promise.all([first, second, third]);
   assert.deepEqual(received, []);
   assert.equal(reads, 3);
-  assert.equal(sent.length, 1);
+  assert.equal(sent.length, 2);
 });
 
 test("an input without an answer is discarded and is not sent again", async (t) => {
@@ -2845,11 +2924,11 @@ test("an input without an answer is discarded and is not sent again", async (t) 
   assert.match(page().textContent, /may or may not have reached/);
   assert.equal(view.keys, "");
   type("\r");
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 3);
   state.down = false;
   press("Read the screen again");
   await until("read", () => !view.error);
-  assert.deepEqual(sent.map((s) => s.action), ["open", "type", "view"]);
+  assert.deepEqual(sent.map((s) => s.action), ["shells", "open", "type", "view"]);
 });
 
 test("changing panels drops unsent keys and stale views cannot revive a revoked pane", async (t) => {
@@ -2865,7 +2944,7 @@ test("changing panels drops unsent keys and stale views cannot revive a revoked 
   state.slow.resolve();
   await reading;
   assert.deepEqual([view.pane, view.frame, view.keys], [null, null, ""]);
-  assert.deepEqual(sent.map((s) => s.action), ["open", "view"]);
+  assert.deepEqual(sent.map((s) => s.action), ["shells", "open", "view"]);
 });
 
 test("a panel asks nothing while hidden or closed, and close forgets the terminal", async (t) => {
@@ -2937,6 +3016,8 @@ test("without permission or a project no terminal is offered, and unknown resour
   const denied = panel(t, "p1", false);
   denied.page();
   denied.view.show("terminal");
+  denied.choose("terminal");
+  denied.restore();
   assert.match(denied.page().textContent, /no permission/);
   assert.deepEqual(denied.all(denied.page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent)), []);
   await denied.view.shell(1);
@@ -2945,6 +3026,7 @@ test("without permission or a project no terminal is offered, and unknown resour
   denied.view.of(null);
   denied.view.show("terminal");
   assert.match(denied.view.render(true).textContent, /no project/);
+  denied.choose("terminal"); // permitted now, and still without a project
   await denied.view.shell(1);
   denied.view.show("agents");
   await denied.view.shell(1);
