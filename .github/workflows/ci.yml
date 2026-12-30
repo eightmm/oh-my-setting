@@ -13,6 +13,9 @@ jobs:
   check:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # Cold builds must be able to fill the registry inside the check boundary.
+    env:
+      CARGO_HOME: ${{ github.workspace }}/target/cargo-home
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0

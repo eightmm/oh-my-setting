@@ -23,8 +23,9 @@ paths removed; the Pi one is written after Pi's documentation.
 For one check: `python3 -I scripts/scratch.py --in-place cargo test --locked -p oms-core --lib`.
 The old `-- COMMAND` syntax is refused, not silently run on your files. Linux bubblewrap,
 Python 3.11+ and a checkout outside `/tmp` are required. Keep the checkout and its `target/`
-on real directories. Preinstall toolchains and dependencies: the host filesystem outside
-the checkout is mounted read-only apart from device and process interfaces. A fresh directory
+on real directories. Preinstall toolchains. For a cold Cargo cache, use
+`CARGO_HOME="$PWD/target/cargo-home" scripts/check.sh` as CI does: the host filesystem
+outside the checkout is mounted read-only apart from device and process interfaces. A fresh directory
 under `target/` backs the command's private `/tmp` (including short socket paths). It is
 removed on normal exit, including a nonzero exit. A timeout or interrupted check can leave a
 `target/check-*` directory for manual inspection. Build products stay in this checkout's

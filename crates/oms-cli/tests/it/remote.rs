@@ -6303,10 +6303,25 @@ fn a_full_disk_stops_a_start_before_it_leaves_anything_half_made() {
     tool(
         &rig,
         "mkdir",
-        "#!/bin/sh\ncase $* in */trees/*) echo 'mkdir: No space left on device' >&2; exit 1 ;; esac\nPATH=${PATH#*:} exec mkdir \"$@\"\n",
+        "#!/bin/sh\ncase $* in '-- empty'|*/runs/*/tmp) echo 'mkdir: No space left on device' >&2; exit 1 ;; esac\nPATH=${PATH#*:} exec mkdir \"$@\"\n",
     );
-    let unentered = run();
+    // An empty local directory doesn't travel in the commit. Entering it
+    // needs a mkdir, while starting at the root only needs the private tmp.
+    let empty = rig.repo.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let unentered = rig
+        .command()
+        .current_dir(empty)
+        .args(["on", "lab", "--", "echo ran >> ~/ran"])
+        .output()
+        .unwrap();
     assert!(err(&unentered).contains("cannot enter"), "{unentered:?}");
+    assert_eq!(uses(), before.1);
+    let no_tmp = run();
+    assert!(
+        err(&no_tmp).contains("cannot make temporary directory"),
+        "{no_tmp:?}"
+    );
     assert_eq!(uses(), before.1);
     fs::remove_file(rig.home.join("far/bin/mkdir")).unwrap();
     assert_eq!(rig.read("far/ran"), "");
