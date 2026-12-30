@@ -7,7 +7,7 @@ import { formulas } from "./math.js";
 import { change } from "./project.js";
 import { mark, note, sidebar, title } from "./parts.js";
 import * as box from "./box.js";
-import { keepPanel } from "./console.js";
+import { keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
 import { runView } from "./run.js";
@@ -50,6 +50,7 @@ function route() {
     return;
   }
   document.querySelector("#switcher:popover-open")?.hidePopover();
+  document.querySelector("#computer:popover-open")?.hidePopover();
   const next = parts();
   const same = here && next[0] === "run" && here[0] === "run" && next[1] === here[1];
   const from = here && `#/${here.map(encodeURIComponent).join("/")}`;
@@ -303,6 +304,9 @@ function frame() {
       h("div.head", null,
         h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": "Projects and sessions" }, icon("sessions")),
         h("a.brand", { href: "#/" }, "OMS"),
+        h("button.side-computer", { type: "button", popovertarget: "computer", "aria-label": "Computer", title: "Computer" }, icon("machines")),
+        h("div.computer", { id: "computer", popover: "auto", "aria-label": "Computer resources", "data-key": "computer" },
+          document.querySelector("#computer:popover-open") && resources(inside())),
         h("button.side-toggle", {
           type: "button",
           "data-key": "side-toggle",
@@ -394,6 +398,11 @@ function say() {
   spoken = text;
 }
 
+// Native light dismissal and Escape leave the terminal and its selection alone.
+document.addEventListener("toggle", (e) => {
+  if (e.target.id === "computer") draw();
+}, true);
+
 // ---- Live
 
 const seen = () => document.visibilityState === "visible";
@@ -449,6 +458,7 @@ setInterval(() => {
   if (!looked()) return;
   // What a session does sends no event to those who do not watch it.
   refreshShown((path) => path === "/sessions");
+  if (document.querySelector("#computer:popover-open")) refreshShown((path) => path === "/gpu" || path.startsWith("/resources"));
   draw();
 }, 5000);
 

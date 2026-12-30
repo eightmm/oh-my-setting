@@ -843,6 +843,117 @@ fn pty_type_allows_more_than_thirty_batches_and_enforces_owner() {
     assert_eq!(view_raw(&anon, &project, &mine.id).status, 401);
 }
 
+fn slot(web: &Web, project: &str, slot: u8) -> Pane {
+    let body = json!({"action": "open", "program": "shell", "slot": slot});
+    pane(&terminal(web, project, &body))
+}
+
+/// The whole reply but its time, so that nothing else can be in it.
+fn shells(web: &Web, project: &str) -> Value {
+    let got = terminal(web, project, &json!({"action": "shells"}));
+    assert_eq!(got.status, 200, "{}", got.body);
+    let mut body = got.json();
+    body.as_object_mut().unwrap().remove("now");
+    body
+}
+
+fn listed(panes: &[(&str, u8)]) -> Value {
+    let all: Vec<Value> = panes
+        .iter()
+        .map(|(pane, slot)| json!({"pane": pane, "slot": slot}))
+        .collect();
+    json!({"result": "ok", "shells": all})
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    // Both projects must exist before the server takes its first snapshot.
+    let elsewhere = rig.home.join("elsewhere");
+    rig.git(&["init", "-q", elsewhere.to_str().unwrap()]);
+    let mut away = record(rig, "r2", 60, RunStatus::Succeeded);
+    away.cwd = elsewhere.display().to_string();
+    save(&store(rig), &away);
+    let web = terminals(rig);
+    let id = project(&web, rig);
+    let log = || fs::read_to_string(rig.home.join(STATE).join("web/actions.jsonl")).ok();
+    let before = log();
+    assert_eq!(shells(&web, &id), listed(&[]));
+    assert_eq!(shells(&web, &id), listed(&[]), "a list starts nothing");
+    assert_eq!(log(), before, "and is not logged");
+
+    // Opened out of order; none is slot 1.
+    let mut second = slot(&web, &id, 2);
+    let last = slot(&web, &id, 12);
+    let first = open(&web, &id);
+    assert_ne!(first.id, second.id);
+    assert_eq!(slot(&web, &id, 1).id, first.id);
+    assert_eq!(slot(&web, &id, 2).id, second.id);
+    let all = listed(&[(&first.id, 1), (&second.id, 2), (&last.id, 12)]);
+    let before = log();
+    assert_eq!(shells(&web, &id), all);
+    assert_eq!(log(), before);
+
+    let line = json!({"text": "printf '<%s>\\n' in-second"});
+    typed(&web, &id, &mut second, line);
+    shows(&web, &id, &second.id, "<in-second>");
+    let untouched = screen(&web, &id, &first.id);
+    assert_eq!(untouched.seq, first.seq);
+    assert!(!untouched.screen.contains("in-second"));
+
+    for body in [
+        json!({"action": "open", "program": "shell", "slot": 0}),
+        json!({"action": "open", "program": "shell", "slot": 13}),
+        json!({"action": "open", "program": "shell", "slot": 257}),
+        json!({"action": "open", "program": "shell", "slot": -1}),
+        json!({"action": "open", "program": "shell", "slot": 1.5}),
+        json!({"action": "open", "program": "shell", "slot": "2"}),
+        json!({"action": "open", "program": "shell", "slot": null}),
+        json!({"action": "open", "program": "codex", "slot": 1}),
+        json!({"action": "open", "program": "claude", "slot": null}),
+        json!({"action": "shells", "slot": 1}),
+        json!({"action": "shells", "pane": first.id}),
+    ] {
+        let got = terminal(&web, &id, &body);
+        assert_eq!(got.status, 400, "{body}: {}", got.body);
+    }
+    assert_eq!(shells(&web, &id), all);
+
+    // Another project and another login see none of these.
+    let all_projects = web.read("/projects?all=1");
+    let beside = all_projects["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["root"] == json!(elsewhere.display().to_string()))
+        .and_then(|p| p["id"].as_str())
+        .unwrap_or_else(|| panic!("{all_projects}"))
+        .to_string();
+    assert_eq!(shells(&web, &beside), listed(&[]));
+    let there = slot(&web, &beside, 2);
+    assert_ne!(there.id, second.id);
+    assert_eq!(shells(&web, &beside), listed(&[(&there.id, 2)]));
+    let other = another(rig, &web, &["--control", "--terminal"]);
+    assert_eq!(shells(&other, &id), listed(&[]));
+    let theirs = slot(&other, &id, 2);
+    assert_ne!(theirs.id, second.id);
+    assert_eq!(shells(&other, &id), listed(&[(&theirs.id, 2)]));
+    assert_eq!(shells(&web, &id), all);
+    let less = another(rig, &web, &["--control"]);
+    let got = terminal(&less, &id, &json!({"action": "shells"}));
+    assert_eq!(got.status, 403, "{}", got.body);
+    assert!(!got.body.contains(&first.id), "{}", got.body);
+
+    typed(&web, &id, &mut second, json!({"text": "exit"}));
+    let left = listed(&[(&first.id, 1), (&last.id, 12)]);
+    eventually("the ended shell is not listed", || {
+        shells(&web, &id) == left
+    });
+    assert_ne!(slot(&web, &id, 2).id, second.id);
+}
+
 /// Numbers, or null where a fact is unknown.
 #[test]
 fn resources_are_numbers_or_unknown() {

@@ -1,7 +1,7 @@
 // The panel beside a conversation: its agents, its project, a terminal there and this computer.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
-import { h, icon, known, some, when } from "./dom.js";
-import { post, refresh, use } from "./api.js";
+import { h, icon, known, some } from "./dom.js";
+import { post, use } from "./api.js";
 import { button } from "./act.js";
 import { here } from "./computers.js";
 import { command, facts, live, note, part, project as projectOf, runRow, section, to } from "./parts.js";
@@ -9,7 +9,7 @@ import { changes, checkout, goals } from "./project.js";
 import { runView } from "./run.js";
 
 const EVERY = 5000;
-const PROGRAMS = [["shell", "Shell"], ["claude", "Claude"], ["codex", "Codex"], ["agy", "AGY"]];
+const MAX_SHELLS = 12;
 const TERMINAL_NOTE = "Runs with your host shell authority. Do not enter passwords, keys, login codes or callback URLs; use the host or SSH terminal for /login.";
 const visible = () => document.visibilityState === "visible";
 const bytes = new TextEncoder();
@@ -20,7 +20,7 @@ const size = (mib) => (typeof mib !== "number" ? "unknown" : mib < 1024 ? `${mib
 const free = (left, all) => `${size(left)} of ${size(all)}`;
 const percent = (n) => (typeof n === "number" ? `${n}%` : "unknown");
 
-const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"], ["resources", "Computer", "machines"]];
+const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"]];
 /// Store only the last 100 project choices, never a pane, run, session or terminal contents.
 const KEY = "oms-panels";
 const MOST = 100;
@@ -79,10 +79,10 @@ export class Console {
     this.forget();
   }
 
-  forget() {
+  forget(shells = null) {
     this.epoch++;
     this.pane = null;
-    this.program = null;
+    this.shells = shells;
     this.seq = 0;
     this.unmount();
     this.busy = false;
@@ -188,7 +188,7 @@ export class Console {
     clearTimeout(this.timer);
     if (!this.open || !visible() || this.flight) return;
     if (this.tab !== "terminal") {
-      if (this.tab === "resources" || this.run) this.timer = setTimeout(() => this.read(), EVERY);
+      if (this.run) this.timer = setTimeout(() => this.read(), EVERY);
     } else if (this.pane && this.allowed && !this.error) {
       this.timer = setTimeout(() => this.read(), this.keys || this.size ? 20 : Math.min(1500, 85 * (1 + this.idle)));
     }
@@ -221,7 +221,12 @@ export class Console {
       if (this.run) panel.scrollTo(0, 0);
       at?.focus({ preventScroll: Boolean(this.run) });
     }
-    if (!this.open || this.tab !== "terminal" || !this.pane || this.slot) return;
+    if (!this.open || this.tab !== "terminal" || !this.allowed || !this.id || this.slot) return;
+    if (!this.pane) {
+      if (!this.shells && !this.busy && !this.error && visible()) this.shell();
+      return;
+    }
+    panel?.querySelector('.shells [aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
     const slot = main.querySelector('[data-slot="pty"]');
     if (!slot) return;
     this.slot = slot;
@@ -281,9 +286,7 @@ export class Console {
   read() {
     if (!this.open || this.flight || this.busy || !visible()) return;
     if (this.tab !== "terminal") {
-      if (this.tab === "resources") for (const path of ["/resources", this.limits()]) refresh(path);
-      // The page hears of the output of one thing at a time, and that is the conversation.
-      else if (this.run && live(use(`/runs/${encodeURIComponent(this.run.id)}`).data?.run ?? {})) this.run.view.event("output", { id: this.run.id });
+      if (this.run && live(use(`/runs/${encodeURIComponent(this.run.id)}`).data?.run ?? {})) this.run.view.event("output", { id: this.run.id });
       return this.schedule();
     }
     if (!this.pane || !this.allowed) return;
@@ -301,7 +304,7 @@ export class Console {
     const writing = value.action !== "view";
     const retry = this.error;
     return this.request(() => this.say(value), (reply) => {
-      if (!validFrame(reply) || reply.program !== this.program) return this.warn("Invalid terminal frame.");
+      if (!validFrame(reply) || reply.program !== "shell") return this.warn("Invalid terminal frame.");
       if (!retry && reply.seq !== seq + Number(writing)) return this.warn("The terminal changed elsewhere. Check it before typing.");
       this.seq = reply.seq;
       if (this.tab !== "terminal" || !visible()) return;
@@ -310,9 +313,12 @@ export class Console {
       this.idle = changed || writing ? 0 : Math.min(17, this.idle + 1);
       if (retry) { this.error = null; this.draw(); this.display?.focus(); }
     }, (e) => {
-      if (e.status === 403 || e.status === 404) {
+      if (e.status === 404) {
+        this.forget(); // Refresh the live shell list, never replace an exited process automatically.
+        this.draw();
+      } else if (e.status === 403) {
         this.forget();
-        this.warn(e.status === 403 ? "Terminal access is no longer available." : "The terminal ended. Choose a program to start another.");
+        this.warn("Terminal access is no longer available.");
       }
       else this.warn(`${e.message}. ${writing ? "Input may or may not have reached the terminal. " : ""}Check the screen before continuing.`);
     });
@@ -320,23 +326,39 @@ export class Console {
 
   async say(value) {
     const reply = await post(`/projects/${encodeURIComponent(this.id)}/terminal`, value, { "X-OMS-Act": "1" });
-    if (!reply || reply.result !== "ok" || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
-        || (value.pane && value.pane !== reply.pane) || (value.program && value.program !== reply.program)) throw new Error("the answer of the server cannot be read");
+    if (value.action === "shells") {
+      const rows = reply?.shells;
+      if (reply?.result !== "ok" || !Array.isArray(rows) || rows.length > MAX_SHELLS || !rows.every((r, i) =>
+        Number.isInteger(r?.slot) && r.slot > (rows[i - 1]?.slot ?? 0) && r.slot <= MAX_SHELLS && /^[a-f0-9]{32}$/.test(r.pane))) throw new Error("Invalid shell list");
+      return rows;
+    }
+    if (!reply || reply.result !== "ok" || reply.program !== "shell" || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
+        || (value.pane && value.pane !== reply.pane)) throw new Error("the answer of the server cannot be read");
     return reply;
   }
 
-  async launch(program) {
-    if (this.busy || !this.allowed || !this.open || !this.id || this.tab !== "terminal") return;
-    this.forget();
+  /// No slot: list only. A tab selects a specific live pane, never a replacement in its slot.
+  async shell(slot, pane) {
+    if (this.busy || !this.allowed || !this.open || !this.id || this.tab !== "terminal" || !visible()) return;
+    if (pane && pane === this.pane && !this.error) return this.display?.focus();
+    this.forget(this.shells);
     const epoch = this.epoch;
     this.busy = true;
-    this.draw(true);
-    await this.request(() => this.say({ action: "open", program }), (reply) => {
+    this.draw();
+    const value = !slot ? { action: "shells" } : pane ? { action: "view", pane } : { action: "open", program: "shell", slot };
+    await this.request(() => this.say(value), (reply) => {
+      if (!slot) { this.shells = reply; return; }
+      if (pane && !validFrame(reply)) return this.warn("Invalid terminal frame.");
+      if (!pane) this.shells = [...(this.shells ?? []), { slot, pane: reply.pane }].sort((a, b) => a.slot - b.slot);
       this.pane = reply.pane;
       this.seq = reply.seq;
-      this.program = program;
-    }, (e) => this.warn(`The terminal may not have opened: ${e.message}.`));
-    if (epoch === this.epoch) { this.busy = false; this.draw(); }
+      if (pane) this.frame = reply;
+    }, (e) => {
+      if (e.status === 404 && pane) this.forget();
+      else { this.shells = null; this.warn(`Could not access shells: ${e.message}.`); }
+    });
+    if (epoch === this.epoch) this.busy = false;
+    this.draw();
   }
 
   /// `allowed` is whether this login may use a terminal.
@@ -388,12 +410,17 @@ export class Console {
   terminal() {
     if (!this.id) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
     if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.");
+    const shells = this.shells ?? [];
+    const free = shells.findIndex((row, i) => row.slot !== i + 1);
+    const next = (free < 0 ? shells.length : free) + 1;
     return [
-      h("div.programs", { role: "group", "aria-label": "Programs", "data-key": "open" }, PROGRAMS.map(([program, name]) =>
-        h("button", { type: "button", disabled: this.busy, "aria-pressed": String(this.program === program), onclick: () => {
-          if (this.program === program && !this.error) this.display?.focus();
-          else this.launch(program);
-        } }, name)),
+      h("div.programs", { role: "group", "aria-label": "Shells", "data-key": "open" },
+        h("div.shells", null, (shells.length ? shells : [{ slot: 1 }]).map(({ slot, pane }) =>
+          h("button", { type: "button", "data-key": `shell-${slot}`, disabled: this.busy || !this.shells,
+            "aria-pressed": String(Boolean(pane && this.pane === pane)), onclick: () => this.shell(slot, pane) },
+            slot === 1 && shells.length < 2 ? "Shell" : `Shell ${slot}`))),
+        shells.length > 0 && h("button.new-shell", { type: "button", title: "New shell", "aria-label": "New shell",
+          disabled: this.busy || next > MAX_SHELLS, onclick: () => this.shell(next) }, "+"),
         this.pane && h("button.paste", { type: "button", title: "Paste text", "aria-label": "Paste text", disabled: Boolean(this.error), onclick: () => this.paste() }, icon("paste")),
         this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": "About this terminal" }, icon("more")),
           h("div", null, h("p", null, TERMINAL_NOTE),
@@ -401,15 +428,15 @@ export class Console {
             h("code", null, `tmux -L oms-web-${this.pane} attach`)))),
       this.hint && h("div.tty-error", { role: "status", "data-key": "hint" }, this.hint),
       this.error && h("div.tty-error", { role: "alert", "data-key": "told" }, this.error,
-        this.pane && button("Read the screen again", () => this.read())),
+        this.pane ? button("Read the screen again", () => this.read()) : button("Refresh shells", () => this.shell())),
       this.pane ? h("div.term-view", { "data-key": this.pane, "data-slot": "pty", role: "region", "aria-label": "Terminal screen",
         onkeydown: (event) => event.stopPropagation() })
-        : h("div.term-welcome", { "data-key": "none" }, icon("terminal"), this.busy ? "Opening…" : "Choose a program above",
-            h("p.note.quiet", null, TERMINAL_NOTE)),
+        : h("div.term-welcome", { "data-key": "none" }, icon("terminal"),
+            this.busy ? "Connecting…" : shells.length ? "Choose a shell above" : "Click Shell to start",
+            h("p.quiet", null, "Full access as your user on this computer."),
+            h("details", null, h("summary", null, "Shell access and sign-in"), h("p", null, TERMINAL_NOTE))),
     ];
   }
-
-  limits() { return this.id ? `/resources?project=${encodeURIComponent(this.id)}` : "/resources"; }
 
   /// Its files in Git, its goals and what was changed: the same as on its page.
   project() {
@@ -418,22 +445,25 @@ export class Console {
     const files = checkout(p);
     return [files && facts([["Files", files]], "wide"), goals(p.id, p.root), changes(p.id, p.root), h("p", null, h("a", { href: to.project(p.id) }, "Open the project"))];
   }
+}
 
-  resources() {
-    const { data: r, error } = use(this.limits());
-    const list = (all) => (Array.isArray(all) ? all.map(known).join(", ") : "unknown");
-    return [
-      h("div.rows", null, here()),
-      error && note("warn", `Could not read the resources: ${error.message}.${r ? " These numbers are from before." : ""}`),
-      r && facts([["Load (1, 5, 15 min)", list(r.load)], ["Swap free", free(r.swap_free_mib, r.swap_mib)],
-        ["Pressure", `CPU ${percent(r.cpu_pressure)}, I/O ${percent(r.io_pressure)}`]], "wide"),
-      r?.project && section("Limits of the project", null, facts([
-        ["Pool CPUs", known(r.project.pool_cpus)], ["Project CPUs", known(r.project.project_cpus)],
-        ["CPU pressure", percent(r.project.cpu_pressure)],
-        ["Memory / cap", free(r.project.memory_current_mib, r.project.memory_max_mib)],
-        ["Swap / cap", free(r.project.swap_current_mib, r.project.swap_max_mib)],
-        ["Tasks / cap", `${known(r.project.tasks_current)} of ${known(r.project.tasks_max)}`],
-      ], "wide")),
-    ];
-  }
+/// The sidebar popover uses a single host reading, including project limits when available.
+export function resources(project) {
+  const reading = use(project ? `/resources?project=${encodeURIComponent(project)}` : "/resources");
+  const { data: r, error } = reading;
+  const list = (all) => (Array.isArray(all) ? all.map(known).join(", ") : "unknown");
+  return [
+    here(reading),
+    error && note("warn", `Could not read the resources: ${error.message}.${r ? " These numbers are from before." : ""}`),
+    r && facts([["Load (1, 5, 15 min)", list(r.load)], ["Swap free", free(r.swap_free_mib, r.swap_mib)],
+      ["Pressure", `CPU ${percent(r.cpu_pressure)}, I/O ${percent(r.io_pressure)}`]]),
+    r?.project && section("Project limits", null, facts([
+      ["Pool CPUs", known(r.project.pool_cpus)], ["Project CPUs", known(r.project.project_cpus)],
+      ["CPU pressure", percent(r.project.cpu_pressure)],
+      ["Memory / cap", free(r.project.memory_current_mib, r.project.memory_max_mib)],
+      ["Swap / cap", free(r.project.swap_current_mib, r.project.swap_max_mib)],
+      ["Tasks / cap", `${known(r.project.tasks_current)} of ${known(r.project.tasks_max)}`],
+    ])),
+    project && r && !r.project && h("p.quiet", null, "No project limits reported."),
+  ];
 }

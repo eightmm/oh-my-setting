@@ -34,8 +34,8 @@ const row = (what, attrs, name, meters, meta) => line(what, attrs, { lead: h("sp
 
 const NO_USE = { no_tool: "there is an NVIDIA GPU, but no nvidia-smi", fails: "nvidia-smi fails" };
 /// This computer as it is now. Its processors are in use by what ran or waited in the last minute.
-export function here() {
-  const [{ data: host, error }, { data: gpu, error: no }] = [use("/resources"), use("/gpu")];
+export function here(reading = use("/resources")) {
+  const [{ data: host, error }, { data: gpu, error: no }] = [reading, use("/gpu")];
   const why = !gpu ? no?.message : gpu.state === "works" ? gpu.why && `Not read again: ${gpu.why}` : gpu.state !== "none" && [NO_USE[gpu.state] ?? "unknown", gpu.why].filter(Boolean).join(": ");
   // Of the whole computer, as the load is: OMS itself may be allowed fewer.
   const [load, threads] = [host?.load?.[0], host?.threads ?? host?.cpus];

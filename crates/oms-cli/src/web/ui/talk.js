@@ -348,7 +348,7 @@ export function talk(id, draw) {
   const openSignIn = () => { help = false; box.closeVoice(); signIn = { id: "" }; draw(); };
   const panel = (tab) => { help = false; closeSignIn(); side.show(tab); };
   const commands = new Map([
-    ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => panel("resources")],
+    ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => { help = false; closeSignIn(); document.getElementById("computer")?.showPopover(); }],
     ["/login", openSignIn],
     ["/status", () => { location.hash = "#/"; }],
     ...["usage", "jobs", "machines", "projects"].map((name) => [`/${name}`, () => { location.hash = `#/${name}`; }]),

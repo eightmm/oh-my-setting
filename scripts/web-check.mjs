@@ -300,7 +300,10 @@ class Tab {
     // WebKit names a key of the viewport that it does not know, and refuses the style that
     // Playwright itself adds for a picture.
     const known = (text) => opt.browser === "webkit" && (/"interactive-widget" not recognized/.test(text) || (opt.out && /^Refused to apply a stylesheet/.test(text)));
-    t.page.on("console", (m) => { if (m.type() === "error" && !t.quiet && !known(m.text())) ok("nothing in the console", false, `${m.text()} ${m.location().url}`); });
+    t.page.on("console", (m) => {
+      if (t.exiting && m.location().url.endsWith("/terminal") && /\b404\b/.test(m.text())) return; // view after exit
+      if (m.type() === "error" && !t.quiet && !known(m.text())) ok("nothing in the console", false, `${m.text()} ${m.location().url}`);
+    });
     if (code) await t.login(code);
     return t;
   }
@@ -1635,7 +1638,9 @@ esac
     const t = await Tab.open(browser, f.base, code);
     const { page } = t;
     let starts = 0;
-    page.on("request", (req) => { if (/\/projects\/[^/]+\/terminal$/.test(new URL(req.url()).pathname)) starts++; });
+    page.on("request", (req) => {
+      if (/\/projects\/[^/]+\/terminal$/.test(new URL(req.url()).pathname) && req.postDataJSON()?.action !== "shells") starts++;
+    });
     const all = (await t.api("/projects")).projects;
     const ids = ["s-a1", "s-a2", "s-b1"];
     for (const [i, directory] of [one, one, two].entries()) {
@@ -1657,7 +1662,20 @@ esac
     await visit(0, null);
     await page.locator('.top [data-tab="terminal"]').click();
     await visit(1, "terminal");
+    const computer = page.getByRole("button", { name: "Computer", exact: true });
+    const popup = page.locator("#computer:popover-open");
+    await computer.click();
+    await t.until("Computer is a popover, not a fourth panel tab", async () => (await popup.innerText()).includes("Swap free")
+      && !(await page.locator('[data-tab="resources"]').count()) && (await page.locator('.console-head [data-tab="terminal"][aria-pressed=true]').count()) === 1);
+    await page.keyboard.press("Escape");
+    await t.until("Escape closes only the computer popover", async () => !await popup.count() && await page.locator(".console").isVisible());
     await visit(2, null);
+    await page.setViewportSize({ width: 360, height: 740 });
+    await computer.click();
+    await t.until("phone popover fits and the draft remains accessible", async () => popup.evaluate((e) => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth));
+    await page.locator(".write textarea").click();
+    await t.until("outside click dismisses computer", async () => !await popup.count() && !await page.locator(".console").count());
+    await page.setViewportSize({ width: 1440, height: 900 });
     await page.locator('.top [data-tab="project"]').click();
     await page.locator(".console .dismiss").click();
     await visit(0, "terminal");
@@ -1694,7 +1712,9 @@ esac
       await draft.fill("keep this draft");
 
       await page.locator(".top").getByRole("button", { name: "Terminal", exact: true }).click();
-      await page.locator(".console").getByRole("button", { name: "Shell" }).click();
+      const programs = page.locator(".console .programs");
+      ok("no provider launch buttons", !(await programs.getByRole("button", { name: /Claude|Codex|AGY/ }).count()));
+      await programs.getByRole("button", { name: "Shell", exact: true }).click();
       ok("Shell opens on one click", !(await page.getByRole("dialog").count()));
 
       const term = page.locator(".console .xterm");
@@ -1771,6 +1791,36 @@ esac
       await page.keyboard.press("Enter");
       await t.until("Ctrl-C returns control to Bash", async () => /(?:^|\n)72(?:\s|$)/.test(await screen()));
 
+      // Two independent real tmux servers. Closing the panel must not close or recreate either one.
+      const newShell = programs.getByRole("button", { name: "New shell" });
+      const shell = (n) => programs.getByRole("button", { name: `Shell ${n}`, exact: true });
+      await newShell.click();
+      await t.until("second shell selected", async () => await shell(2).getAttribute("aria-pressed") === "true" && await termInput.count() === 1);
+      await focusTerm();
+      await page.keyboard.type("echo SHELL${n:-empty}");
+      await page.keyboard.press("Enter");
+      await t.until("second shell has independent variables", async () => (await screen()).includes("SHELLempty"));
+      trackSockets(home, tracked);
+      ok("two private servers", tracked.length === 2);
+      await page.locator(".console .dismiss").click();
+      await page.locator('.top [data-tab="terminal"]').click();
+      await shell(1).waitFor();
+      ok("reopening lists both without connecting", (await shell(2).count()) === 1 && !(await term.count()));
+      await shell(2).click();
+      await t.until("second screen is still there", async () => (await screen()).includes("SHELLempty"));
+      await focusTerm();
+      t.exiting = true;
+      await page.keyboard.type("exit");
+      await page.keyboard.press("Enter");
+      await t.until("dead tab is gone", async () => !(await shell(2).count()) && (await programs.getByRole("button", { name: "Shell", exact: true }).isEnabled()));
+      t.exiting = false;
+      await programs.getByRole("button", { name: "Shell", exact: true }).click();
+      await t.until("first screen restored", async () => (await screen()).includes("H3") && !(await screen()).includes("SHELLempty"));
+      await focusTerm();
+      await page.keyboard.type("echo KEEP$n");
+      await page.keyboard.press("Enter");
+      await t.until("first shell state survives", async () => /(?:^|\n)KEEP3(?:\s|$)/.test(await screen()));
+
       // Full column height on desktop, Expand/Restore, and resize propagation via stty.
       const desktop = await page.evaluate(() => {
         const panel = document.querySelector(".console").getBoundingClientRect();
@@ -1821,6 +1871,7 @@ esac
 
       ok("conversation draft is unaffected", (await draft.inputValue()) === "keep this draft" && !pi.got.length);
 
+      t.exiting = true;
       await page.keyboard.type("exit");
       await page.keyboard.press("Enter");
       await t.until("private terminal process exits", async () => tracked.length > 0 && tracked.every(({ pid, started }) => procStart(pid) !== started));
