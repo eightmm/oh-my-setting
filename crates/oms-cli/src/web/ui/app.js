@@ -6,7 +6,7 @@ import { machine } from "./machine.js";
 import { formulas } from "./math.js";
 import { change } from "./project.js";
 import { Opening } from "./act.js";
-import { mark, note, sidebar, title, to } from "./parts.js";
+import { keepCollapsedProjects, mark, note, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
 import { keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
@@ -110,6 +110,7 @@ async function login(code) {
     setTheme(chosen);
     notices.keep(level);
     notices.putBack(put);
+    keepCollapsedProjects();
     box.putBack();
     saveSide();
     keepPanel();
@@ -310,7 +311,7 @@ const panel = (id, name, about, drawing, content) => [
 function frame() {
   const over = use("/overview").data;
   const projects = sidebar(over?.projects, inside(), here[0] === "session", here[0] === "session" ? here[1] : null,
-    { start: addSession, busy: creation.busy });
+    { start: addSession, busy: creation.busy, redraw: () => draw(true) });
   projects.id = "switcher";
   if (compact.matches) projects.setAttribute("popover", "auto");
   const on = `#/${here.slice(0, 1).join("")}`;
@@ -338,7 +339,7 @@ function frame() {
             } }, name))),
           resources(inside()),
         ]),
-        panel("clusters", "Clusters", "Clusters", "clusters", clusters),
+        panel("clusters", "Clusters", "Clusters", "clusters", () => clusters(draw)),
         panel("plans", "Plans", "Plans", "plans", remaining),
         h("button.side-toggle", {
           type: "button",
@@ -408,7 +409,8 @@ function draw(at) {
   formulas(main, draw, view.eye?.());
   view.drawn?.(main);
   // A project of the sidebar that was put away, or taken out again, is another node now.
-  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector(focus.matches(".proj-add") ? ".proj-add" : "a");
+  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector(
+    focus.matches(".proj-add") ? ".proj-add" : focus.matches(".proj-toggle") ? ".proj-toggle" : "a");
   if (again) {
     const fold = again.closest("details");
     if (fold) fold.open = true;

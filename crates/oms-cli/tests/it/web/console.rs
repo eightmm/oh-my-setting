@@ -1084,6 +1084,54 @@ fn history_is_plain_redacted_text_of_its_own_shell() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn a_long_paste_reaches_the_application_once_without_enter() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    let web = terminals(rig);
+    let project = project(&web, rig);
+    let opened = open(&web, &project);
+    let mut at = view(&web, &project, &opened.id);
+    let kept = rig.home.join("got");
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "stty raw -echo; printf '\\033[?2004h'; cat >\"$HOME/got\"\r",
+    );
+    eventually("the application reads pasted text", || kept.exists());
+    let paste = |seq: u64, data: &str| {
+        terminal(
+            &web,
+            &project,
+            &json!({"action":"paste", "pane":at.id, "seq":seq, "data":data}),
+        )
+    };
+    let long = "명세".repeat(43_690) + "end!";
+    assert_eq!(long.len(), 256 * 1024);
+    for bad in [
+        "",
+        "a\n",
+        "a\rb",
+        "\x1b[201~",
+        "\u{9b}x",
+        &format!("{long}x"),
+    ] {
+        assert_eq!(paste(at.seq, bad).status, 400);
+    }
+    let got = paste(at.seq, &long);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.json()["seq"], at.seq + 1);
+    assert_eq!(paste(at.seq, &long).status, 409);
+    let expected = format!("\x1b[200~{long}\x1b[201~");
+    eventually("one bracketed paste arrived", || {
+        fs::metadata(&kept).unwrap().len() >= expected.len() as u64
+    });
+    assert!(fs::read(&kept).unwrap() == expected.as_bytes());
+    kept_nowhere(&rig.home.join(STATE), "명세");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn the_wheel_reaches_only_a_program_that_asks_for_it() {
     let Some(desk) = Desk::new() else { return };
     let rig = &desk.rig;

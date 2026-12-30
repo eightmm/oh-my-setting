@@ -7,7 +7,7 @@ import { Type } from "typebox";
 import { changes } from "./changes.ts";
 import { chat } from "./chat.ts";
 import { update } from "./compact.ts";
-import { type Approval, Consent, denied, type SessionGuard } from "./consent.ts";
+import { type Approval, Consent, denied, Questions, type SessionGuard } from "./consent.ts";
 import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, replaced } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Revision, type Tab, terminals } from "./hub.ts";
@@ -174,9 +174,11 @@ export default function oms(pi: ExtensionAPI): void {
 	let hub: Hub | undefined;
 	let departing = false;
 	let generation = 0;
+	const questions = new Questions();
 	pi.on("session_shutdown", () => {
 		departing = true;
 		generation++;
+		questions.clear();
 		hub?.dispose();
 	});
 	const activeSession = () => departing ? undefined : context?.sessionManager.getSessionId();
@@ -212,7 +214,7 @@ export default function oms(pi: ExtensionAPI): void {
 		session: activeSession,
 		minutes: () => core.approval(),
 		withdraw: (session, account) => void core.call("agent.withdraw", { session, account }).catch(() => {}),
-	});
+	}, questions);
 	pi.on("input", (event) => {
 		if (event.source !== "extension") consent.heard();
 	});
@@ -1009,7 +1011,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 
 	const goal = goals(pi, {
-		core, sessionGuard, unconfirmed, known,
+		core, sessionGuard, questions, unconfirmed, known,
 		command: (ctx, line, expected, timeout) => command(pi, core, ctx, line, expected, timeout, usage.root()),
 		waiting: () =>
 			ready.size > 0 || reports.length > 0 ||
@@ -1190,6 +1192,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	bridge(pi, core, (session) => core.started && !stale ? onBranch(session) : undefined);
 	pi.on("session_tree", (_event, ctx) => {
+		questions.clear();
 		branch(ctx);
 		inbox(ctx);
 	});
@@ -1280,7 +1283,7 @@ export default function oms(pi: ExtensionAPI): void {
 		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, anchors, missed };
 	});
 	// Last: Pi asks its handlers in order, and this one has to see what the others let through.
-	chat(pi, core, { session: activeSession, barred, busy: () => passing.busy });
+	chat(pi, core, { session: activeSession, barred, busy: () => passing.busy, questions });
 	// After every refusal and preparation of the others, as this one asks the model.
 	pi.on("session_before_compact", (event, ctx) => update(event, ctx, pi.getThinkingLevel()));
 }

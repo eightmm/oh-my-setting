@@ -52,12 +52,13 @@ export function mount(host, send, resize, warn, scroll) {
   const paste = (value) => {
     if (disposed) return;
     if (!value) return warn("No plain text to paste.");
-    if (value.length > 8192) return warn("Paste up to 4,096 bytes. Nothing pasted.");
-    const text = value.replace(/\r\n?/g, "\n").replace(/\n+$/, "");
+    if (value.length > 512 * 1024) return warn("Paste up to 256 KiB. Nothing pasted.");
+    let end = value.length;
+    while (end && (value[end - 1] === "\n" || value[end - 1] === "\r")) end--;
+    const text = value.slice(0, end).replace(/\r\n?/g, "\n");
     if (!text || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(text)) return warn("Empty text or control characters. Nothing pasted.");
-    // Use the latest frame, not xterm's asynchronously painted mode. tmux checks again at delivery.
-    if (last?.bracketed === true) send(`\x1b[200~${text}\x1b[201~`, true);
-    else if (/[\t\n]/.test(text)) {
+    // The host, not the browser, adds paste delimiters if requested at delivery.
+    if (!last?.bracketed && /[\t\n]/.test(text)) {
       // Older tmux cannot report paste mode. Never send Enter or request tab completion.
       if (send(text.replace(/[\t\n]/g, " "), true)) warn("Line breaks and tabs became spaces. Review before pressing Enter.");
     } else send(text, true);

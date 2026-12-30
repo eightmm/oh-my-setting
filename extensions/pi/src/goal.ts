@@ -6,13 +6,15 @@
 // new one over a paused or stopped one only in a turn the user began.
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { SessionGuard } from "./consent.ts";
+import type { Questions, SessionGuard } from "./consent.ts";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { type CheckTurn, type Goal, type GoalOp, isLive, type Methods, type Run } from "./protocol.ts";
 
 export interface GoalHost {
 	sessionGuard: SessionGuard;
+	/** Lets the approval of check commands be answered outside the terminal too. */
+	questions?: Questions;
 	core: Pick<Core, "call" | "started" | "sandbox">;
 	/** Starts a command as `bash` with background would; nobody is told of its end. */
 	command(ctx: ExtensionContext, line: string, expected: CheckTurn, timeout: number): Promise<Run>;
@@ -409,7 +411,10 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 					const before = check && !ci && prefix ? [`shell prefix: ${prefix}`] : [];
 					const shown = [...before, ...commands, ...boxed].join("\n");
 					if (format.clean(shown) !== shown) throw new Error(`A command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
-					const yes = await ctx.ui.confirm("Run these commands for the goal?", shown, { signal });
+					const title = "Run these commands for the goal?";
+					const yes = host.questions
+						? await host.questions.ask(ctx, title, shown, { current, command: true, ...(signal ? { signal } : {}) })
+						: await ctx.ui.confirm(title, shown, { signal });
 					if (!yes) throw new Error(`The user did not approve the goal's commands: ${nobody}. Do not ask for them again on your own.`);
 					current();
 					return start(true);

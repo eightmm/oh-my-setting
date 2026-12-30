@@ -42,6 +42,8 @@ use tokio::{
 };
 
 const BODY: usize = 64 * 1024;
+/// A chat message or clipboard paste can double in size when JSON-escaped.
+const SEND_BODY: usize = 2 * talk::MESSAGE + BODY;
 /// At once, and within a minute.
 const PLACES: u32 = 4;
 const MOST: usize = 30;
@@ -83,12 +85,19 @@ pub enum Verb {
     /// To a conversation, and the end of its turn.
     Send,
     Halt,
+    Models,
+    Choose,
+    Answer,
     Terminal,
     Open,
-    /// Out of the list of projects, and back into it.
-    Archive,
-    Unarchive,
+    Listing(Listing),
     Today,
+}
+
+#[derive(Clone, Copy)]
+pub enum Listing {
+    Archive(bool),
+    Pin(bool),
 }
 
 /// The action that a path below `/api/v1/` stands for, and the run, machine, project or
@@ -102,8 +111,8 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
         let verb = match verb {
             "terminal" => Verb::Terminal,
             "open" => Verb::Open,
-            "archive" => Verb::Archive,
-            "unarchive" => Verb::Unarchive,
+            "archive" | "unarchive" => Verb::Listing(Listing::Archive(verb == "archive")),
+            "pin" | "unpin" => Verb::Listing(Listing::Pin(verb == "pin")),
             _ => return None,
         };
         return Some((verb, id));
@@ -112,6 +121,9 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
         return match rest.split_once('/')? {
             (id, "send") => Some((Verb::Send, id)),
             (id, "stop") => Some((Verb::Halt, id)),
+            (id, "models") => Some((Verb::Models, id)),
+            (id, "choose") => Some((Verb::Choose, id)),
+            (id, "answer") => Some((Verb::Answer, id)),
             _ => None,
         };
     }
@@ -137,11 +149,13 @@ enum Act {
     Tell(talk::Instruction),
     Send(talk::Message),
     Halt(talk::Turn),
+    Models,
+    Choose(talk::Choice),
+    Answer(talk::Answer),
     Terminal(console::Action),
     /// Whether another Pi is asked for, beside one that is open there.
     Open(bool),
-    /// Whether it is to be left out of the list.
-    Archive(bool),
+    Listing(Listing),
     Today,
 }
 
@@ -208,8 +222,7 @@ impl Verb {
                 action.check()?;
                 Ok(Act::Terminal(action))
             }
-            Self::Archive => parse(body, "{}").map(|Nothing {}| Act::Archive(true)),
-            Self::Unarchive => parse(body, "{}").map(|Nothing {}| Act::Archive(false)),
+            Self::Listing(change) => parse(body, "{}").map(|Nothing {}| Act::Listing(change)),
             Self::Verdict => {
                 let form = "{\"verdict\": \"accepted\" or \"rejected\"}";
                 let said: Judged = parse(body, form)?;
@@ -241,6 +254,23 @@ impl Verb {
                 let what: talk::Message = parse(body, form)?;
                 what.read()?.map(Act::Send).ok_or_else(|| expected(form))
             }
+            Self::Models => parse(body, "{}").map(|Nothing {}| Act::Models),
+            Self::Choose => {
+                let form = "a session model and optional effort";
+                let choice: talk::Choice = parse(body, form)?;
+                choice
+                    .valid()
+                    .then_some(Act::Choose(choice))
+                    .ok_or_else(|| expected(form))
+            }
+            Self::Answer => {
+                let form = "an open question, turn, boot and yes or no";
+                let answer: talk::Answer = parse(body, form)?;
+                answer
+                    .valid()
+                    .then_some(Act::Answer(answer))
+                    .ok_or_else(|| expected(form))
+            }
             Self::Halt => {
                 let what: talk::Turn = parse(body, "{\"turn\": NUMBER, \"boot\": BOOT}")?;
                 what.checked().map(Act::Halt)
@@ -270,8 +300,10 @@ impl Act {
             Self::Open(_) => json!({"act": "open"}),
             Self::Today => json!({"act": "today"}),
             Self::Terminal(_) => json!({"act":"terminal"}),
-            Self::Archive(true) => json!({"act": "archive"}),
-            Self::Archive(false) => json!({"act": "unarchive"}),
+            Self::Listing(Listing::Archive(yes)) => {
+                json!({"act": if *yes { "archive" } else { "unarchive" }})
+            }
+            Self::Listing(Listing::Pin(yes)) => json!({"act": if *yes { "pin" } else { "unpin" }}),
             Self::Verdict(verdict) => json!({"act": "verdict", "verdict": verdict}),
             Self::Apply(apply) => {
                 let files = apply.files.as_ref().map(Vec::len);
@@ -280,6 +312,9 @@ impl Act {
             Self::Tell(what) => json!({"act": "tell", "id": what.id, "bytes": what.text.len()}),
             Self::Send(what) => json!({"act": "send", "id": what.id, "bytes": what.text.len()}),
             Self::Halt(what) => json!({"act": "stop", "turn": what.turn}),
+            Self::Models => json!({"act": "models"}),
+            Self::Choose(_) => json!({"act": "choose"}),
+            Self::Answer(_) => json!({"act": "answer"}),
         }
     }
 }
@@ -307,7 +342,24 @@ pub async fn act(
             },
         ));
     }
-    let act = verb.read(&api::body(request, BODY).await?)?;
+    let most = match verb {
+        Verb::Send | Verb::Terminal => SEND_BODY,
+        _ => BODY,
+    };
+    let body = api::body(request, most).await?;
+    let act = verb.read(&body)?;
+    if body.len() > BODY
+        && !matches!(
+            act,
+            Act::Send(_) | Act::Terminal(console::Action::Paste { .. })
+        )
+    {
+        return Err(Refusal::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "the request is larger than 64 KiB",
+        ));
+    }
     let of = match act {
         // It is for all projects.
         Act::Today => None,
@@ -323,11 +375,11 @@ pub async fn act(
             Some("machine")
         }
         // Whether it is open is asked when something is sent to it, and not before.
-        Act::Send(_) | Act::Halt(_) => {
+        Act::Send(_) | Act::Halt(_) | Act::Answer(_) | Act::Models | Act::Choose(_) => {
             talk::known(id)?;
             Some("session")
         }
-        Act::Open(_) | Act::Archive(_) | Act::Terminal(console::Action::Open { .. }) => {
+        Act::Open(_) | Act::Listing(_) | Act::Terminal(console::Action::Open { .. }) => {
             project::project(server, id).await?;
             Some("project")
         }
@@ -344,10 +396,10 @@ pub async fn act(
             Some("run")
         }
     };
-    use console::Action::{History, Resize, Screen, Scroll, Shells, Type, View};
+    use console::Action::{History, Paste, Resize, Screen, Scroll, Shells, Type, View};
     let screen = matches!(
         act,
-        Act::Terminal(Shells {} | Screen { .. } | View { .. } | History { .. })
+        Act::Models | Act::Terminal(Shells {} | Screen { .. } | View { .. } | History { .. })
     );
     let place = if screen {
         server
@@ -358,7 +410,7 @@ pub async fn act(
     } else {
         let typing = matches!(
             act,
-            Act::Terminal(Type { .. } | Resize { .. } | Scroll { .. })
+            Act::Terminal(Type { .. } | Paste { .. } | Resize { .. } | Scroll { .. })
         );
         server.acts.begin(typing)?
     };
@@ -566,8 +618,11 @@ async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
         Act::Tell(what) => talk::tell(server, id, what).await,
         Act::Send(what) => talk::send(server, id, what).await,
         Act::Halt(what) => talk::stop(server, id, what).await,
+        Act::Models => talk::models(server, id, None).await,
+        Act::Choose(choice) => talk::models(server, id, Some(choice)).await,
+        Act::Answer(answer) => talk::answer(server, id, answer, login).await,
         Act::Open(fresh) => open(server, id, *fresh).await,
-        Act::Archive(yes) => archive(server, id, *yes).await,
+        Act::Listing(change) => listing(server, id, *change).await,
         Act::Today => today::ask(server),
     }
 }
@@ -674,9 +729,8 @@ async fn open(server: &Server, id: &str, fresh: bool) -> Done {
     Ok((StatusCode::OK, json!({"result": result, "terminal": name})))
 }
 
-/// Leaves a project out of the list or lists it again, as `oms projects archive` does: nothing
-/// is deleted or stopped. One that somebody is busy with is not left out.
-async fn archive(server: &Server, id: &str, yes: bool) -> Done {
+/// Change the same list as `oms projects`. Never leave a busy project out of it.
+async fn listing(server: &Server, id: &str, change: Listing) -> Done {
     let store = &server.manager.store;
     let now = oms_core::now();
     // As it is now: what the board shows may be old.
@@ -685,10 +739,22 @@ async fn archive(server: &Server, id: &str, yes: bool) -> Done {
     // By its id only: the core would also take a name or a directory.
     let project = known.entries().find(|e| e.id == id);
     let project = project.ok_or_else(|| Refusal::missing(format!("unknown project `{id}`")))?;
-    if project.archived == yes {
+    let (edit, already, result) = match change {
+        Listing::Archive(yes) => (
+            Change::Archive(yes),
+            project.archived == yes,
+            if yes { "archived" } else { "restored" },
+        ),
+        Listing::Pin(yes) => (
+            Change::Pin(yes),
+            project.pinned == yes,
+            if yes { "pinned" } else { "unpinned" },
+        ),
+    };
+    if already {
         return Ok((StatusCode::OK, json!({"result": "already"})));
     }
-    if yes {
+    if matches!(change, Listing::Archive(true)) {
         let rows = registry::board(store, &known, "", sessions.clone(), now);
         let row = rows
             .iter()
@@ -706,16 +772,7 @@ async fn archive(server: &Server, id: &str, yes: bool) -> Done {
             return Err(Refusal::new(StatusCode::CONFLICT, "refused", why));
         }
     }
-    registry::change(
-        store,
-        &sessions,
-        id,
-        Path::new("/"),
-        Change::Archive(yes),
-        now,
-    )
-    .map_err(refused)?;
-    let result = if yes { "archived" } else { "restored" };
+    registry::change(store, &sessions, id, Path::new("/"), edit, now).map_err(refused)?;
     Ok((StatusCode::OK, json!({"result": result})))
 }
 

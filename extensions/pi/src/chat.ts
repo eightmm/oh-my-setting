@@ -6,16 +6,19 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, createReadStream, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai/models";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { Questions } from "./consent.ts";
 import { type Core, lasting, stateRoot } from "./core.ts";
 import { inTmux } from "./pane.ts";
-import { PLANS } from "./main.ts";
+import { inspect, PLANS } from "./main.ts";
 
 const KIB = 1024;
 /** What a socket path may take: macOS has room for 103 bytes. */
 const PATH = 100;
-/** A request, and at least what a greeting may take. */
+/** An ordinary request, and the extra room a JSON-escaped chat message can need. */
 const LINE = 64 * KIB;
+const TEXT = 256 * KIB;
 const CONNECTIONS = 16;
 const IDLE_MS = 5000;
 /** One page of the conversation: entries given, entries looked at, bytes of text. */
@@ -26,8 +29,8 @@ const PAGE = 512 * KIB;
 const SAID = 32 * KIB;
 const WROTE = 4 * KIB;
 const ARGS = KIB;
-/** A message of the user, and how many of them are kept, told and may wait. */
-const TEXT = 16 * KIB;
+/** An instruction to a worker is shorter than a message to Pi. */
+const INSTRUCTION = 16 * KIB;
 const PICTURES = 6;
 /** Of a picture that a page gives, by the name under which `oms web` keeps it. */
 const PICTURE = /^[0-9a-f]{32}\.(png|jpeg|webp)$/;
@@ -224,6 +227,7 @@ export function page(session: Session, { before, after, limit = GIVEN }: { befor
 }
 
 export interface ChatHost {
+	questions?: Questions;
 	/** The session that is open; none while Pi leaves it. */
 	session(): string | undefined;
 	/** Why OMS would stop a request to Pi's model now. */
@@ -279,6 +283,33 @@ async function written(file: string | undefined, id: string, gone: () => boolean
 	}
 }
 
+type Model = NonNullable<ExtensionContext["model"]>;
+const modelName = (m: Model) => `${m.provider}/${m.id}`;
+
+/** Only on demand, and read anew on Apply. Pi supplies the levels, not a list of ours. */
+function choices({ model, modelRegistry }: ExtensionContext) {
+	const available = modelRegistry.getAvailable();
+	const found = new Map<string, Model>();
+	if (available.length > 8192) return found;
+	const byName = Map.groupBy(available, modelName);
+	// Give the current model the first slot, even in a large registry.
+	const current = model && modelName(model);
+	const names = new Set([...(current ? [current] : []), ...byName.keys()]);
+	for (const name of names) {
+		if (found.size === 128) break;
+		const candidates = byName.get(name);
+		if (candidates?.length !== 1 || Buffer.byteLength(name) > 512 || /[\s\p{C}]/u.test(name)) continue;
+		const item = candidates[0]!;
+		try {
+			if (item.provider.includes("/") || modelRegistry.hasConfiguredAuth(item) !== true) continue;
+			const main = inspect({ model: item, modelRegistry });
+			if (main?.billing !== "local" && main?.billing !== "verified_subscription") continue;
+			found.set(name, item);
+		} catch { /* Unknown metadata is not a subscription. */ }
+	}
+	return found;
+}
+
 export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, host: ChatHost): void {
 	const self = (shelf[CHAT] ??= { boot: randomBytes(4).toString("hex"), rev: 0, turn: 0, sent: [] });
 	let here: ExtensionContext | undefined;
@@ -287,6 +318,8 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	/** A run was announced and has not settled; `starting`: a prompt went in, and Pi prepares its run. */
 	let running = false;
 	let starting = false;
+	let prompted = 0;
+	let choosing = false;
 	let asks: { kind: string; title: string } | null = null;
 	/** The answer that is being written, and the calls at work. */
 	let live: Message | undefined;
@@ -364,6 +397,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 
 	function doing(ctx: ExtensionContext): { state: "idle" | "working" | "asking" | "busy"; why: string | null } {
 		if (host.busy()) return { state: "busy", why: "a handoff is under way" };
+		if (choosing) return { state: "busy", why: "the model is being changed" };
 		// What it got now would wait for a turn that nobody begins.
 		if (ctx.signal?.aborted) return { state: "busy", why: "Pi is stopping its turn" };
 		const idle = ctx.isIdle();
@@ -386,7 +420,9 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			...doing(ctx),
 			asks,
 			turn: self.turn,
-			model: model ? cut(`${model.provider}/${model.id}`, KIB).text : null,
+			model: model ? cut(modelName(model), KIB).text : null,
+			effort: model ? pi.getThinkingLevel?.() : undefined,
+			max_text: TEXT,
 			pictures: sees(model),
 			auth: auth(ctx, model),
 			sent: mine().slice(-TOLD).map(({ id, state, why, queued, entry }) => ({ id, state, why, queued, entry })),
@@ -397,6 +433,13 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		return { v: 1, pid: process.pid, boot: self.boot, rev: self.rev, ...now };
 	}
 
+	// Pi's notification alone is not permission to answer an arbitrary extension's dialog.
+	function confirmation(ctx: ExtensionContext) {
+		if (asks?.kind !== "confirm" || doing(ctx).state !== "asking") return;
+		const q = host.questions?.pending();
+		return q?.title === asks.title ? q : undefined;
+	}
+
 	function talk(ctx: ExtensionContext, ask: Record<string, unknown>) {
 		const at = (key: string) => (typeof ask[key] === "string" ? ask[key] : undefined);
 		const limit = Number.isInteger(ask.limit) ? Math.min(GIVEN, Math.max(1, ask.limit as number)) : GIVEN;
@@ -404,6 +447,8 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		return {
 			...greeting(ctx),
 			signins: signins(ctx.modelRegistry),
+			selectable: selectable(ctx) || undefined,
+			confirmation: confirmation(ctx),
 			...page(ctx.sessionManager, { before: at("before"), after: at("after"), limit }),
 			live: said ? cut(said, SAID, true) : null,
 			tools: [...tools].slice(-GIVEN).map(([id, call]) => ({ id, name: call.name, args: args(call.args) })),
@@ -412,8 +457,43 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 
 	const error = (kind: "elsewhere" | "unsupported" | "failed", message: string) => ({ v: 1, error: { kind, message } });
 
+	const selectable = (ctx: ExtensionContext) => !!ctx.model && [pi.getThinkingLevel, pi.setThinkingLevel, pi.setModel, ctx.modelRegistry.getAvailable].every((f) => typeof f === "function");
+
+	async function select(ctx: ExtensionContext, ask: Record<string, unknown>) {
+		if (!ctx.model || !selectable(ctx)) return error("unsupported", "this Pi cannot choose a model");
+		const { boot, turn, from, previous, model, effort } = ask;
+		const still = () => here === ctx && host.session() === session && boot === self.boot && turn === self.turn;
+		const quiet = () => doing(ctx).state === "idle" && !ctx.hasPendingMessages() && !mine().some((m) => m.state === "handed") && !(starting && performance.now() - prompted < BEGIN_MS);
+		const no = (why: string) => ({ v: 1, ok: false, why });
+		try {
+			look(ctx);
+			if (!quiet()) return no("Pi is not idle");
+			const current = modelName(ctx.model);
+			const all = choices(ctx);
+			if (ask.op === "models") {
+				const models = Array.from(all, ([model, m]) => ({ model, levels: getSupportedThinkingLevels(m) }));
+				return { v: 1, ok: true, model: current, effort: pi.getThinkingLevel(), models };
+			}
+			if (!still() || current !== from || pi.getThinkingLevel() !== previous) return no("Pi has changed; look again");
+			const next = typeof model === "string" && all.get(model);
+			if (!next) return no("this model cannot be chosen here");
+			const level = getSupportedThinkingLevels(next).find((v) => v === effort);
+			if (effort !== undefined && !level) return no("unsupported effort");
+			if (model !== current) {
+				choosing = true;
+				try {
+					if (!(await pi.setModel(next))) return no("Pi did not take the model");
+				} finally { choosing = false; }
+				if (!still() || !quiet() || modelName(ctx.model) !== model) return no("Pi changed during selection");
+			}
+			if (level) pi.setThinkingLevel(level);
+			if (level && pi.getThinkingLevel() !== level) return no("Pi has another effort");
+			return { v: 1, ok: true, model: modelName(ctx.model), effort: pi.getThinkingLevel() };
+		} catch { return no("Pi could not confirm this choice"); }
+	}
+
 	const isId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
-	const isText = (text: unknown): text is string => typeof text === "string" && text !== "" && Buffer.byteLength(text) <= TEXT;
+	const isText = (text: unknown, limit: number): text is string => typeof text === "string" && text !== "" && Buffer.byteLength(text) <= limit;
 
 	/** Also not if the user told Pi to keep pictures from every model: it then sends the words alone. */
 	const sees = (model: ExtensionContext["model"]): boolean => Boolean(model?.input.includes("image")) && !pi.getSettings().images?.blockImages;
@@ -434,7 +514,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	/** Gives Pi a message of the user, once for each id. No `await` in here: what is looked at first still holds when Pi gets it. */
 	function send(ctx: ExtensionContext, ask: Record<string, unknown>, barred: string | undefined, file: boolean | undefined) {
 		const { id, text, when, pictures = [] } = ask;
-		if (!isId(id) || !isText(text) || (when !== "now" && when !== "after") || !arePictures(pictures)) return error("failed", "not a message");
+		if (!isId(id) || !isText(text, TEXT) || (when !== "now" && when !== "after") || !arePictures(pictures)) return error("failed", "not a message");
 		const say = (state: Sent["state"] | "refused", why: string | null = null) => ({ v: 1, state, why });
 		look(ctx);
 		const known = self.sent.find((m) => m.id === id);
@@ -490,7 +570,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 
 	/** An instruction for a worker of this session, as OMS's own tool gives it. The core delivers an id once and says how far it got. */
 	async function tell({ run, text, id }: Record<string, unknown>) {
-		if (typeof run !== "string" || !isId(id) || !isText(text)) return error("failed", "not an instruction");
+		if (typeof run !== "string" || !isId(id) || !isText(text, INSTRUCTION)) return error("failed", "not an instruction");
 		// Its workers live as long as the core of this session: one that did not start has none.
 		if (!core.started) return { v: 1, result: "rejected", why: "no agent of this session works now" };
 		const { delivery, why } = await core.call("agent.steer", { id: run, text, key: id, session });
@@ -499,7 +579,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 
 	/** Nothing when the asker has left: what nobody waits for is not carried out. */
 	async function answer(ask: Record<string, unknown> | null, gone: () => boolean): Promise<object | undefined> {
-		if (ask?.v !== 1 || !["talk", "send", "stop", "tell", "picture"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
+		if (ask?.v !== 1 || !["talk", "send", "stop", "tell", "picture", "answer", "models", "choose"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
 		// It can start the core and read a large file, so the rest is looked at after it.
 		let barred: string | undefined;
 		let file: boolean | undefined = false;
@@ -514,7 +594,13 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			return { ...error("elsewhere", "another conversation is open here"), ...(was ? { was: { state: was.state, why: was.why } } : {}) };
 		}
 		if (ask.op === "send") return send(here, ask, barred, file);
+		if (ask.op === "models" || ask.op === "choose") return select(here, ask);
 		if (ask.op === "tell") return tell(ask);
+		if (ask.op === "answer") {
+			const q = confirmation(here);
+			const same = q && ask.id === q.id && ask.boot === self.boot && ask.turn === self.turn && (!q.command || ask.terminal === true);
+			return { v: 1, answered: !!(same && typeof ask.yes === "boolean" && host.questions?.answer(q.id, ask.yes)) };
+		}
 		if (ask.op === "picture") return picture(here, ask);
 		return ask.op === "stop" ? stop(here, ask) : talk(here, ask);
 	}
@@ -548,7 +634,9 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		const reply = async (text: string) => {
 			let said: object | undefined;
 			try {
-				said = await answer(JSON.parse(text), () => gone);
+				const request = JSON.parse(text);
+				if (size > LINE && request?.op !== "send") return void socket.destroy();
+				said = await answer(request, () => gone);
 			} catch (e) {
 				said = error("failed", (e as Error).message.slice(0, KIB));
 			}
@@ -561,7 +649,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			const end = chunk.indexOf(10);
 			read.push(end < 0 ? chunk : chunk.subarray(0, end));
 			size += chunk.length;
-			if (size > LINE) return void socket.destroy();
+			if (size > LINE + 2 * TEXT) return void socket.destroy();
 			if (end < 0) return;
 			asked = true;
 			// What it asks may take longer; the asker sets the end of that.
@@ -648,7 +736,10 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			// An extension loaded before OMS may have changed the words of one that has not passed.
 			if (here && event.source === "extension") for (const m of mine()) if (m.state === "handed" && m.passed === undefined) unsure(m, TAKEN);
 		}
-		if (!event.streamingBehavior) starting = true;
+		if (!event.streamingBehavior) {
+			starting = true;
+			prompted = performance.now();
+		}
 		return undefined;
 	});
 	for (const event of ["session_before_compact", "session_before_tree"] as const) {

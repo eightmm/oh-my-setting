@@ -775,6 +775,97 @@ fn log(rig: &Rig) -> Vec<Value> {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn questions_and_models_are_scoped_to_control_and_do_not_send_chat_messages() {
+    let rig = Rig::new();
+    let id = "a".repeat(32);
+    let row = greeting(
+        &rig,
+        4823,
+        json!({"state":"asking","asks":{"kind":"confirm","title":"Keep?"},
+        "selectable":true,"effort":"medium","confirmation":{"id":id,"command":false,"title":"Keep?","message":"A private note"}}),
+    );
+    let pi = Pi::open(&rig, row, |row, ask| {
+        let reply = match ask["op"].as_str()? {
+            "talk" => return Some(talked(row, json!({}))),
+            "answer" => json!({"v":1,"answered": ask["terminal"] == false && ask["yes"] == false}),
+            "models" => {
+                json!({"v":1,"ok":true,"model":row["model"],"effort":row["effort"],"models":[{"model":"local/test","levels":["low"],"other":"omitted"}]})
+            }
+            "choose" => json!({"v":1,"ok":true,"model":"local/test","effort":"low"}),
+            _ => return None,
+        };
+        Some(format!("{reply}\n"))
+    });
+    let path = format!("/sessions/{S1}");
+    let send = |web: &Web, op: &str, body: Value| post(web, &format!("sessions/{S1}/{op}"), &body);
+    let reply = json!({"id":id,"yes":false,"boot":"a1b2c3d4","turn":3});
+    let choice = json!({"from":"vllm/qwen4","previous":"medium","model":"local/test","effort":"low","boot":"a1b2c3d4","turn":3});
+    let web = Web::known(&rig);
+    assert!(!web.read(&path).to_string().contains("A private note"));
+    for (op, body) in [
+        ("models", json!({})),
+        ("choose", choice.clone()),
+        ("answer", reply.clone()),
+    ] {
+        assert_eq!(send(&web, op, body).status, 403);
+    }
+    drop(web);
+    let web = Web::acting(&rig);
+    let row = &web.read(&path)["session"];
+    assert_eq!(row["confirmation"]["message"], "A private note");
+    assert_eq!(row["effort"], "medium");
+    assert_eq!(row["selectable"], true);
+    assert_eq!(
+        send(
+            &web,
+            "answer",
+            with(reply.clone(), json!({"terminal":true}))
+        )
+        .status,
+        400
+    );
+    assert_eq!(send(&web, "answer", reply).json()["result"], "answered");
+    pi.said.lock().unwrap()["confirmation"]["command"] = true.into();
+    assert!(web.read(&path)["session"].get("confirmation").is_none());
+    pi.said.lock().unwrap()["state"] = "idle".into();
+    let list = send(&web, "models", json!({})).json();
+    assert_eq!(
+        list["models"],
+        json!([{"model":"local/test","levels":["low"]}])
+    );
+    assert_eq!(
+        send(
+            &web,
+            "choose",
+            with(choice.clone(), json!({"effort":"bad\nlevel"}))
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        send(&web, "choose", choice.clone()).json()["result"],
+        "changed"
+    );
+    assert_eq!(
+        send(&web, "choose", with(choice, json!({"effort":"high"}))).status,
+        409
+    );
+    assert!(pi.heard().iter().all(|v| v["op"] != "send"));
+    let logged = rig.read(ACTIONS);
+    for hidden in [
+        "A private note",
+        &id,
+        "local/test",
+        "medium",
+        "\"yes\"",
+        "\"models\"",
+    ] {
+        assert!(!logged.contains(hidden));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn a_message_reaches_the_one_pi_that_it_is_for_and_the_log_has_no_word_of_it() {
     let rig = Rig::new();
     let mut run = at_work(&rig, "r1");
@@ -838,7 +929,13 @@ fn nothing_that_hides_or_runs_something_gets_to_pi() {
     let mut run = at_work(&rig, "r1");
     run.session = Some(S1.into());
     save(&store(&rig), &run);
-    let pi = obeys(&rig, 4242);
+    let web_pi = greeting(&rig, 4242, json!({"max_text": 256 * 1024}));
+    let pi = Pi::open(&rig, web_pi, |_, asked| {
+        Some(format!(
+            "{}\n",
+            sample()["answer"][asked["op"].as_str().unwrap()]
+        ))
+    });
     let mut web = Web::acting(&rig);
     let send = format!("sessions/{S1}/send");
     let with = |more: Value| with(sample()["http"]["send"].take(), more);
@@ -857,7 +954,6 @@ fn nothing_that_hides_or_runs_something_gets_to_pi() {
         ("a\0b", &hidden("0000")),
         ("", "the text is empty"),
         (" \n\t\u{200d}", "the text is empty"),
-        (&"é".repeat(8193), "the text is longer than 16 KiB"),
         ("/quit", command),
         (" \n\u{200d}!rm -rf x", command),
     ] {
@@ -884,6 +980,15 @@ fn nothing_that_hides_or_runs_something_gets_to_pi() {
             "{wrong}"
         );
     }
+    let body = json!({"id": "0".repeat(32), "text": "é".repeat(8193)});
+    let why = post(&web, "runs/r1/tell", &body).refused().2;
+    assert_eq!(why, "the text is longer than 16 KiB");
+    let body = with(json!({"text": "é".repeat(128 * 1024 + 1)}));
+    let why = post(&web, &send, &body).refused().2;
+    assert_eq!(why, "the text is longer than 256 KiB");
+    // Only a chat message may be a large request.
+    let body = json!({"id": "0".repeat(32), "text": "x".repeat(64 * 1024)});
+    assert_eq!(post(&web, "runs/r1/tell", &body).status, 413);
     let stop = format!("sessions/{S1}/stop");
     for wrong in [
         json!({}),
@@ -919,11 +1024,22 @@ fn nothing_that_hides_or_runs_something_gets_to_pi() {
     let text = "é\t❤\u{fe0f}\u{200d}🔥 👩\u{200d}💻 \"$(x)\"\r\n/quit";
     assert_eq!(post(&web, &send, &with(json!({"text": text}))).status, 200);
     assert_eq!(pi.heard()[0]["text"], text.replace('\r', ""));
-    let long = "\"".repeat(16 * 1024);
+    // Each of these bytes takes two in JSON, to here and on to Pi.
+    let mut long = "\"\\\n".repeat(256 * 1024 / 3);
+    long.push_str(&"\"".repeat(256 * 1024 - long.len()));
     assert_eq!(post(&web, &send, &with(json!({"text": long}))).status, 200);
+    let got = pi.heard().pop().unwrap();
+    // Not assert_eq, which would print all of it.
+    assert!(got["text"] == long.as_str(), "the long text changed");
+    assert!(got.to_string().len() > 512 * 1024);
     let body = json!({"id": id, "text": "/x"});
     assert_eq!(post(&web, "runs/r1/tell", &body).status, 200);
     assert_eq!(pi.heard()[2]["text"], "/x");
+    drop(pi);
+    let older = obeys(&rig, 4243);
+    let reply = post(&web, &send, &with(json!({"text": long})));
+    assert_eq!(reply.status, 409);
+    assert!(reply.body.contains("/reload") && older.heard().is_empty());
 }
 
 #[cfg(target_os = "linux")]
@@ -1636,9 +1752,12 @@ fn an_attachment_is_kept_privately_and_passed_by_reference_to_pi() {
     );
     assert_eq!(body["why"], "a file is no longer here; add it again");
     let mut long = sample()["http"]["send"].take();
-    long["text"] = "x".repeat(16 * 1024).into();
+    long["text"] = "x".repeat(256 * 1024).into();
     long["files"] = json!([one]);
-    assert_eq!(post(&web, &send, &long).status, 409);
+    let got = post(&web, &send, &long);
+    assert_eq!(got.status, 409, "{}", got.body);
+    let why = "the text and the list of files are longer than 256 KiB";
+    assert_eq!(got.json()["why"], why);
     fs::remove_file(&kept).unwrap();
     std::os::unix::fs::symlink(dir.parent().unwrap().join("server.json"), &kept).unwrap();
     assert_eq!(send_with(None, Some(json!([one]))).status, 409);

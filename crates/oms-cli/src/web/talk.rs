@@ -6,8 +6,10 @@ use super::{
     Server,
     act::Done,
     api::{Query, reading, shown},
+    console,
     files::whole,
     http::{Refusal, Reply},
+    login::Known,
     shown,
 };
 use crate::session::{self, Terminal};
@@ -50,6 +52,8 @@ const TALK: Duration = Duration::from_secs(3);
 const SEND: Duration = Duration::from_secs(10);
 /// Bytes of what the user writes, so that it fits a request with all that JSON adds.
 const WORDS: usize = 16 * 1024;
+/// A chat message to the main Pi, with its list of files.
+pub(super) const MESSAGE: usize = 256 * 1024;
 /// Pictures and other files of one message, and bytes of one that a conversation holds.
 const PICTURES: usize = 6;
 const PICTURE: u64 = 8 * 1024 * 1024;
@@ -140,6 +144,13 @@ struct Greeting {
     asks: Option<Asks>,
     turn: u64,
     model: Option<String>,
+    #[serde(default)]
+    effort: Value,
+    #[serde(default)]
+    selectable: Value,
+    /// Older extensions accept at most 16 KiB and close on a long request line.
+    #[serde(default)]
+    max_text: Value,
     /// Whether that model sees pictures; nothing from a Pi that cannot be given any.
     pictures: Option<bool>,
     #[serde(default)]
@@ -215,6 +226,8 @@ struct Live {
 /// serde would keep all that it does not know yet to read them at once.
 #[derive(Deserialize)]
 struct Page {
+    #[serde(default)]
+    confirmation: Value,
     #[serde(default)]
     signins: Value,
     entries: Vec<Entry>,
@@ -323,6 +336,65 @@ impl Turn {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+struct Confirmation {
+    id: String,
+    title: String,
+    message: String,
+    command: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answer {
+    id: String,
+    yes: bool,
+    boot: String,
+    turn: u64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    boot: String,
+    turn: u64,
+    from: String,
+    previous: Option<String>,
+    model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort: Option<String>,
+}
+
+fn level(s: &str) -> bool {
+    (1..=32).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
+fn model_id(s: &str) -> bool {
+    s.len() <= 512
+        && s.split_once('/')
+            .is_some_and(|(p, m)| !p.is_empty() && !m.is_empty())
+        && !s.contains(char::is_whitespace)
+        && clean(s, NAME) == s
+}
+
+impl Choice {
+    pub fn valid(&self) -> bool {
+        digits(&self.boot, 8)
+            && model_id(&self.from)
+            && model_id(&self.model)
+            && self.previous.as_deref().is_none_or(level)
+            && self.effort.as_deref().is_none_or(level)
+    }
+}
+
+impl Answer {
+    pub fn valid(&self) -> bool {
+        digits(&self.boot, 8) && digits(&self.id, 32)
+    }
+}
+
 /// What a page tells the worker of a run.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -339,9 +411,14 @@ fn digits(text: &str, count: usize) -> bool {
 
 /// The words of the user, if all of them can be seen: a hidden one could be anybody's.
 pub(super) fn words(text: &str) -> Result<String, Refusal> {
+    words_within(text, WORDS)
+}
+
+fn words_within(text: &str, most: usize) -> Result<String, Refusal> {
     let text = text.replace("\r\n", "\n");
-    if text.len() > WORDS {
-        return Err(Refusal::bad("the text is longer than 16 KiB"));
+    if text.len() > most {
+        let why = format!("the text is longer than {} KiB", most / 1024);
+        return Err(Refusal::bad(why));
     }
     // Emoji are joined by one hidden character, and one may choose how the character before it
     // looks. More of them in a row would say something that nobody sees.
@@ -390,7 +467,7 @@ impl Message {
         {
             return Ok(None);
         }
-        self.text = words(&self.text)?;
+        self.text = words_within(&self.text, MESSAGE)?;
         // Taken back into the terminal's input line it would be one Enter from running.
         if matches!(first(&self.text), Some('/' | '!')) {
             return Err(Refusal::bad(
@@ -499,6 +576,12 @@ impl Greeting {
             // Two processes write one conversation and do not hear of each other.
             "twice": twice,
         });
+        if self.selectable == true && !twice {
+            row["selectable"] = json!(true);
+        }
+        if let Some(effort) = self.effort.as_str().filter(|v| level(v)) {
+            row["effort"] = json!(effort);
+        }
         if let Some(auth @ ("oauth" | "configured" | "missing")) = self.auth.as_str() {
             row["auth"] = json!(auth);
         }
@@ -891,6 +974,13 @@ async fn once<T: DeserializeOwned>(
     }
     let (met, mut io) = open.swap_remove(0);
     let pid = met.pid;
+    if request["op"] == "send"
+        && let Some(text) = request["text"].as_str()
+        && text.len() as u64 > met.max_text.as_u64().unwrap_or(WORDS as u64)
+    {
+        let why = "this Pi takes shorter messages; use /reload in its terminal when idle";
+        return Ok(kept_back(request, why));
+    }
     if request.get("pictures").is_some() {
         // It would give its model the words alone.
         let why = match met.pictures {
@@ -975,8 +1065,8 @@ pub async fn send(server: &Server, session: &str, message: &Message) -> Done {
             };
             text.push_str(&format!("\n- {}: {path}", json!(file.name)));
         }
-        if text.len() > WORDS {
-            let why = "the text and the list of files are longer than 16 KiB";
+        if text.len() > MESSAGE {
+            let why = "the text and the list of files are longer than 256 KiB";
             return Ok(kept_back(&request, why));
         }
         request["text"] = json!(text);
@@ -988,6 +1078,75 @@ pub async fn send(server: &Server, session: &str, message: &Message) -> Done {
             _ => StatusCode::OK,
         };
         (status, json!({"result": taken.state, "why": taken.why}))
+    })
+    .await
+}
+
+/// Only an OMS confirmation, never a key for an arbitrary terminal dialog. The terminal
+/// permission comes from this request's login, never from the submitted body.
+pub async fn answer(server: &Server, session: &str, answer: &Answer, login: &Known) -> Done {
+    let mut request = json!(answer);
+    request["v"] = json!(1);
+    request["session"] = json!(session);
+    request["op"] = json!("answer");
+    request["terminal"] = json!(console::authorised(server, login).is_ok());
+    once(server, session, &request, TALK, |reply: Value| {
+        if reply["answered"] == true {
+            (StatusCode::OK, json!({"result":"answered"}))
+        } else {
+            refused("This question is no longer available here. Check Pi before continuing.")
+        }
+    })
+    .await
+}
+
+#[derive(Deserialize, Serialize)]
+struct Model {
+    model: String,
+    levels: Vec<String>,
+}
+
+/// The registry is read on demand only. Nothing from a provider except its model id and levels.
+pub async fn models(server: &Server, session: &str, choice: Option<&Choice>) -> Done {
+    let mut request = choice.map_or_else(|| json!({}), |c| json!(c));
+    request["v"] = json!(1);
+    request["session"] = json!(session);
+    request["op"] = json!(if choice.is_some() { "choose" } else { "models" });
+    once(server, session, &request, TALK, |mut reply: Value| {
+        let bad =
+            || refused("Pi could not confirm this model and effort. Check the current session.");
+        if reply["ok"] != true
+            || !reply["model"].as_str().is_some_and(model_id)
+            || (!reply["effort"].is_null() && !reply["effort"].as_str().is_some_and(level))
+        {
+            return bad();
+        }
+        let mut body = json!({"model": reply["model"], "effort": reply["effort"]});
+        if let Some(c) = choice {
+            if reply["model"] != c.model || c.effort.as_ref().is_some_and(|e| reply["effort"] != *e)
+            {
+                return bad();
+            }
+            body["result"] = json!("changed");
+        } else {
+            let Ok(models) = serde_json::from_value::<Vec<Model>>(reply["models"].take()) else {
+                return bad();
+            };
+            let mut seen = std::collections::HashSet::new();
+            if models.len() > 128
+                || models.iter().any(|m| {
+                    !model_id(&m.model)
+                        || !seen.insert(&m.model)
+                        || m.levels.len() > 32
+                        || !m.levels.iter().all(|l| level(l))
+                })
+            {
+                return bad();
+            }
+            body["result"] = json!("models");
+            body["models"] = json!(models);
+        }
+        (StatusCode::OK, body)
     })
     .await
 }
@@ -1101,7 +1260,14 @@ pub async fn list(server: &Arc<Server>) -> Result<Value, Refusal> {
 }
 
 /// One page of a conversation: the newest, what came after an entry, or what is before one.
-pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<Value, Refusal> {
+pub async fn show(
+    server: &Arc<Server>,
+    id: &str,
+    query: &Query<'_>,
+    login: &Known,
+) -> Result<Value, Refusal> {
+    let control = server.control && login.control;
+    let terminal = control && console::authorised(server, login).is_ok();
     query.only(&["after", "before", "limit"])?;
     let limit = query.count(PAGE, PAGE)?;
     let mut request = json!({"v": 1, "op": "talk", "session": id, "limit": limit});
@@ -1162,6 +1328,25 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
             entry.link(&server.shown);
         }
         let mut session = said.row(twice, own.get(&*said.cwd), &terminals);
+        // Never approve text the reader did not see in full, or a command on a control-only login.
+        if control
+            && !twice
+            && matches!(said.state, State::Asking)
+            && let Ok(q) = serde_json::from_value::<Confirmation>(page.confirmation.take())
+            && (!q.command || terminal)
+            && digits(&q.id, 32)
+            && said
+                .asks
+                .as_ref()
+                .is_some_and(|a| a.kind == "confirm" && a.title == q.title)
+            && !q.title.is_empty()
+            && q.title.len() < NAME
+            && q.message.len() <= WORDS
+            && clean(&q.title, NAME) == q.title
+            && clean(&q.message, WORDS + 4) == q.message
+        {
+            session["confirmation"] = json!(q);
+        }
         // Only known IDs, never command text or a URL supplied by a socket.
         let plans = oms_core::provider::pi::PLANS;
         if !twice && let Some(ids) = page.signins.as_array().filter(|v| v.len() <= plans.len()) {

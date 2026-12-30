@@ -12,7 +12,7 @@ export function clean(text) {
     .replace(UNSEEN, (c) => `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
 }
 
-const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown", "ondragover", "ondragleave", "ondrop"];
+const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown", "ondragover", "ondragleave", "ondrop", "onbeforetoggle"];
 
 /// h("a.row", {href}, "text", node, null): null and false are left out.
 export function h(what, attrs, ...children) {

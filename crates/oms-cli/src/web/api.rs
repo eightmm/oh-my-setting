@@ -368,7 +368,7 @@ async fn read(
             query.only(&[])?;
             talk::list(server).await
         }
-        ["sessions", id] => talk::show(server, id, &query).await,
+        ["sessions", id] => talk::show(server, id, &query, known).await,
         ["machines"] => {
             query.only(&[])?;
             reading(server, machines).await

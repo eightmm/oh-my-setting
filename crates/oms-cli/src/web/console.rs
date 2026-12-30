@@ -49,7 +49,13 @@ pub enum Action {
     View {
         pane: String,
     },
-    /// What a browser terminal sends for keys and pastes, byte for byte.
+    /// Plain clipboard text, never keystrokes or escape sequences.
+    Paste {
+        pane: String,
+        seq: u32,
+        data: String,
+    },
+    /// What a browser terminal sends for keys and legacy pastes, byte for byte.
     Type {
         pane: String,
         seq: u32,
@@ -103,6 +109,18 @@ impl Action {
             }
             Self::Scroll { .. } => Err(Refusal::bad(
                 "scroll -12 to 12 lines but not 0, at x 0 to 299 and y 0 to 99",
+            )),
+            Self::Paste { data, .. }
+                if (1..=talk::MESSAGE).contains(&data.len())
+                    && !data.ends_with('\n')
+                    && !data
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\t')) =>
+            {
+                Ok(())
+            }
+            Self::Paste { .. } => Err(Refusal::bad(
+                "paste up to 256 KiB of plain text without trailing Enter",
             )),
             Self::Type { data, .. } if (1..=4096).contains(&data.len()) && !data.contains('\0') => {
                 Ok(())
@@ -229,6 +247,7 @@ impl Panes {
                     Action::Screen { pane }
                     | Action::Input { pane, .. }
                     | Action::View { pane }
+                    | Action::Paste { pane, .. }
                     | Action::Type { pane, .. }
                     | Action::Resize { pane, .. } => p.id == *pane,
                 }
@@ -325,14 +344,18 @@ impl Panes {
                 args.extend(["send-keys", "-t", "%0", key, ";"]);
             }
             // The data is only ever stdin. `-r` leaves line feeds as they are.
-            Action::Type { seq, data, .. } => {
+            Action::Type { seq, data, .. } | Action::Paste { seq, data, .. } => {
                 pane.consume(*seq)?;
                 bytes.extend_from_slice(data.as_bytes());
                 args.extend(["load-buffer", "-b", &buffer, "-", ";"]);
-                if data.contains("\x1b[200~") {
+                // -p makes tmux add the delimiters only if the application requested them,
+                // even on releases too old to expose bracket_paste_flag to the browser.
+                let clipboard = matches!(action, Action::Paste { .. });
+                let flags = if clipboard { "-dpr" } else { "-dr" };
+                if data.contains("\x1b[200~") || (clipboard && data.contains(['\n', '\t'])) {
                     // The foreground program may have changed since the browser's last frame.
                     // Never deliver a wrapped paste as ordinary keystrokes (possibly Enter).
-                    paste = format!("paste-buffer -dr -b {buffer} -t %0");
+                    paste = format!("paste-buffer {flags} -b {buffer} -t %0");
                     refuse =
                         format!("delete-buffer -b {buffer} ; display-message -p paste-refused");
                     args.extend([
@@ -346,7 +369,7 @@ impl Panes {
                         ";",
                     ]);
                 } else {
-                    args.extend(["paste-buffer", "-dr", "-b", &buffer, "-t", "%0", ";"]);
+                    args.extend(["paste-buffer", flags, "-b", &buffer, "-t", "%0", ";"]);
                 }
             }
             Action::Resize {
@@ -380,6 +403,7 @@ impl Panes {
             action,
             Action::View { .. }
                 | Action::Type { .. }
+                | Action::Paste { .. }
                 | Action::Resize { .. }
                 | Action::Scroll { .. }
         );

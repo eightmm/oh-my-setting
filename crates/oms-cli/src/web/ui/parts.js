@@ -148,11 +148,16 @@ function letters(name) {
 const HUES = 10;
 /// The mark of a project, which is the same wherever it is named. Its colour goes by when OMS first
 /// saw it, so that a new project changes no other's.
+const tiles = new WeakMap(); // One colour order per overview, not per project on every draw.
 export function tile(id, name) {
-  const all = (use("/overview").data?.projects ?? []).toSorted((a, b) => (a.first_at ?? 0) - (b.first_at ?? 0) || (a.id < b.id ? -1 : 1));
-  const at = all.findIndex((p) => p.id === id);
-  if (at < 0 && !name) return h("span.tile.plain", { "aria-hidden": "true" }, icon("projects"));
-  return h("span.tile", { class: at < 0 ? "" : `h${at % HUES}`, "aria-hidden": "true" }, letters(name ?? all[at].name));
+  const projects = use("/overview").data?.projects;
+  if (projects && !tiles.has(projects)) {
+    const order = projects.toSorted((a, b) => (a.first_at ?? 0) - (b.first_at ?? 0) || (a.id < b.id ? -1 : 1));
+    tiles.set(projects, new Map(order.map((p, i) => [p.id, { hue: `h${i % HUES}`, name: p.name }])));
+  }
+  const item = tiles.get(projects)?.get(id);
+  return !item && !name ? h("span.tile.plain", { "aria-hidden": "true" }, icon("projects"))
+    : h("span.tile", { class: item?.hue, "aria-hidden": "true" }, letters(name ?? item.name));
 }
 
 const SESSION_RANK = { asking: 0, working: 1, busy: 2, idle: 3 };
@@ -202,6 +207,27 @@ function projectSessions(p, all = [], { activeProject, currentSessionId }) {
     hidden > 0 && h("a.proj-sessions-all", { href: to.project(p.id) }, `${count(hidden)} more on project page`)];
 }
 
+const FOLDS = "oms-projs-collapsed";
+const collapsed = new Set();
+try {
+  const raw = localStorage.getItem(FOLDS);
+  const ids = raw && raw.length <= 24000 && JSON.parse(raw);
+  if (Array.isArray(ids)) for (const id of ids.slice(-100)) if (typeof id === "string" && id && id.length <= 200) collapsed.add(id);
+} catch { /* private browsing or a broken value */ }
+export function keepCollapsedProjects() {
+  try { localStorage.setItem(FOLDS, JSON.stringify([...collapsed].slice(-100))); } catch { /* in memory only */ }
+}
+
+function activity(p, list) {
+  const runs = p.now?.counts?.running || 0;
+  const by = Map.groupBy(list, (s) => s.state);
+  const labels = [...by].map(([state, items]) => `${items.length} ${known(state)}`);
+  if (runs) labels.push(some(runs, "run"));
+  const shape = by.has("asking") ? "diamond" : by.has("busy") ? "bang" : runs || by.has("working") ? "half" : "ring";
+  const label = labels.join(", ");
+  return h("span.proj-status", { title: label, "aria-label": label }, h("i", { class: `shape ${shape} ${TONES[shape]}`, "aria-hidden": "true" }), list.length);
+}
+
 /// The projects in the sidebar; `current` is the one that the page is about.
 export function sidebar(projects = [], current = null, session = false, currentSessionId = null, add = null) {
   const open = new Map();
@@ -210,23 +236,44 @@ export function sidebar(projects = [], current = null, session = false, currentS
     if (!open.has(s.project_id)) open.set(s.project_id, []);
     open.get(s.project_id).push(s);
   }
+  const groups = Map.groupBy(projects, (p) => p.pinned ? "Pinned" : p.id !== current && p.idle_temporary === true && !open.has(p.id) ? "Temporary" : "Other");
+  const byName = Map.groupBy(projects, (p) => p.name);
+  const ids = projects.filter((p) => open.has(p.id)).map((p) => p.id);
+  const fold = (keys, close) => {
+    for (const id of keys) {
+      collapsed.delete(id);
+      if (close(id)) collapsed.add(id);
+    }
+    while (collapsed.size > 1000) collapsed.delete(collapsed.values().next().value);
+    keepCollapsedProjects();
+    add?.redraw?.();
+  };
+  const expand = ids.every((id) => collapsed.has(id));
+  const header = ids.length > 0 && h("header.projs-head", { "data-key": "projs-head" }, h("span.projs-title", null, "Projects"),
+    h("button.projs-act", { type: "button", onclick: () => fold(ids, () => !expand) }, expand ? "Expand all" : "Collapse all"),
+    ids.length > 1 && ids.includes(current) && h("button.projs-act", { type: "button", title: "Expand only the current project", onclick: () => fold(ids, (id) => id !== current) }, "Current only"));
   const onSession = Boolean(session || currentSessionId);
   const link = (p) => {
     const list = open.get(p.id) ?? [];
     const activeProject = p.id === current;
-    const cls = [activeProject && "here", list.length > 0 && "has-sessions"].filter(Boolean).join(" ") || null;
+    const shut = list.length > 0 && collapsed.has(p.id);
+    const cls = [activeProject && "here", list.length > 0 && "has-sessions", shut && "is-collapsed"].filter(Boolean).join(" ") || null;
+    const above = apart(p, byName.get(p.name));
     return h("div", { "data-key": p.id, class: cls },
       h("a.proj-link", { href: to.project(p.id), title: p.root, "aria-current": !activeProject ? null : onSession ? "true" : "page" },
-        tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))),
-        p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting) : null),
-      add && canOpenPi(p) && h("button.proj-add", { type: "button", "data-key": "add", title: "New session",
+        tile(p.id, p.name), h("span", null, p.name ?? "unknown", above && h("small", null, ` ${above}`)),
+        shut && activity(p, list), p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting) : null),
+      list.length > 0 && h("button.proj-toggle", { type: "button", "data-key": "toggle", "aria-expanded": String(!shut),
+        "aria-label": `${shut ? "Expand" : "Collapse"} sessions for ${known(p.name)}`, onclick: () => fold([p.id], () => !shut) }, icon("down")),
+      add?.start && canOpenPi(p) && h("button.proj-add", { type: "button", "data-key": "add", title: "New session",
         "aria-label": `New session in ${known(p.name)}`, "aria-disabled": add.busy ? "true" : null,
         onclick: add.busy ? null : () => add.start(p) }, "+"),
-      projectSessions(p, list, { activeProject, currentSessionId }));
+      !shut && projectSessions(p, list, { activeProject, currentSessionId }));
   };
-  const away = new Set(projects.filter((p) => p.id !== current && p.idle_temporary === true && !open.has(p.id)));
-  return h("nav.projs", { "aria-label": "Projects" }, projects.filter((p) => !away.has(p)).map(link),
-    away.size > 0 && h("details", { "data-key": "temporary" }, h("summary", null, `Temporary (${away.size})`), [...away].map(link)));
+  const away = groups.get("Temporary");
+  return h("nav.projs", { "aria-label": "Projects" }, header,
+    ["Pinned", "Other"].map((name) => groups.has(name) && [groups.has("Pinned") && h("span.projs-group", { "data-key": `group:${name}` }, name), groups.get(name).map(link)]),
+    away && h("details", { "data-key": "temporary" }, h("summary", null, `Temporary (${away.length})`), away.map(link)));
 }
 
 /// One thing in a list: a mark, what it is, less important facts below, and how it stands at the right.

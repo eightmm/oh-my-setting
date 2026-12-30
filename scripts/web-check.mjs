@@ -184,7 +184,7 @@ function overHttp(pis, url, body, opened) {
   const error = (status, kind, message) => [status, { error: { kind, message } }];
   const found = pis.filter((p) => !p.closed);
   if (path === "/sessions") return [200, { sessions: found.filter((p) => !p.silent).map((p) => p.row), silent: found.filter((p) => p.silent).map((p) => ({ pid: p.row.pid })), others: pis.others ?? [] }];
-  const [, kind, id, verb] = /^\/(sessions|projects|runs)\/([^/]+)(?:\/(send|stop|open|tell))?$/.exec(path) ?? [];
+  const [, kind, id, verb] = /^\/(sessions|projects|runs)\/([^/]+)(?:\/(send|stop|open|tell|models|choose|answer))?$/.exec(path) ?? [];
   if (kind === "projects" && verb === "open") return [200, opened(decodeURIComponent(id))];
   if (kind === "runs" && verb === "tell") {
     const done = found[0].tell(body);
@@ -195,6 +195,7 @@ function overHttp(pis, url, body, opened) {
   if (pi.silent) return error(503, "silent", "Pi does not answer");
   if (!verb) return [200, { session: pi.row, ...pi.talk({ ...Object.fromEntries(url.searchParams), limit: Number(url.searchParams.get("limit") ?? 50) }) }];
   if (verb === "stop") return [200, pi.stop(body)];
+  if (["models", "choose", "answer"].includes(verb)) return [200, pi.control({ ...body, op: verb })];
   const { state, why, error: said } = pi.send(body) ?? {};
   if (said) return [409, { result: "elsewhere", was: null }];
   // The connection stays: a browser sends anew by itself what a broken one did not answer.
@@ -206,19 +207,20 @@ function overSocket(pi, dir) {
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   chmodSync(dir, 0o700);
   const at = join(dir, `${pi.row.pid}.sock`);
-  const { id, name, pid, boot, directory, terminal, model } = pi.row;
-  const greeting = () => ({ v: 1, pid, boot, session: id, name, cwd: directory, pane: terminal && null, rev: pi.rev, state: pi.row.state, why: pi.row.why, asks: pi.row.asks, turn: pi.row.turn, model, auth: pi.row.auth, pictures: pi.row.pictures, sent: pi.sent.slice(-32).map(({ text, ...s }) => s) });
+  const { id, name, pid, boot, directory, terminal } = pi.row;
+  const greeting = () => ({ v: 1, pid, boot, session: id, name, cwd: directory, pane: terminal && null, max_text: 256 * 1024, rev: pi.rev, state: pi.row.state, why: pi.row.why, asks: pi.row.asks, turn: pi.row.turn, model: pi.row.model, selectable: pi.row.selectable, effort: pi.row.effort, auth: pi.row.auth, pictures: pi.row.pictures, sent: pi.sent.slice(-32).map(({ text, ...s }) => s) });
   const server = net.createServer((socket) => {
     socket.on("error", () => {});
     if (pi.silent) return;
     socket.write(`${JSON.stringify(greeting())}\n`);
     let read = "";
-    socket.on("data", (more) => {
+    socket.setEncoding("utf8").on("data", (more) => {
       read += more;
       if (!read.includes("\n")) return;
       const ask = JSON.parse(read.split("\n", 1)[0]);
       if (ask.op === "picture") { socket.write(`${JSON.stringify({ v: 1, size: pi.picture.length })}\n`); return socket.end(pi.picture); }
-      const said = ask.op === "talk" ? { ...greeting(), ...pi.talk(ask), signins: pi.row.signins, sent: greeting().sent } : ask.op === "send" ? pi.send(ask) : ask.op === "stop" ? pi.stop(ask) : pi.tell(ask);
+      const said = ask.op === "talk" ? { ...greeting(), ...pi.talk(ask), confirmation: pi.row.confirmation, signins: pi.row.signins, sent: greeting().sent }
+        : ["models", "choose", "answer"].includes(ask.op) ? pi.control(ask) : ask.op === "send" ? pi.send(ask) : ask.op === "stop" ? pi.stop(ask) : pi.tell(ask);
       if (said) socket.end(`${JSON.stringify({ v: 1, ...said })}\n`);
       else socket.destroy();
     });
@@ -918,7 +920,15 @@ esac
     await page.mouse.move(700, 400);
     await link.focus();
     await page.keyboard.press("Tab");
-    ok("Tab from the project link reveals the same button", await add.evaluate((el) => el === document.activeElement) && await shown());
+    const toggle = row.locator(".proj-toggle");
+    ok("Tab from the project link reaches its fold button", await toggle.evaluate((e) => e === document.activeElement));
+    await page.keyboard.press("Enter");
+    await t.until("collapse preserves the current project, focus and draft", async () => (await toggle.getAttribute("aria-expanded")) === "false"
+      && await toggle.evaluate((e) => e === document.activeElement) && !await row.locator(".proj-session").count() && await draft.inputValue() === "Keep this draft");
+    await page.keyboard.press("Enter");
+    await t.until("expand restores session links", async () => await row.locator(".proj-session").count() > 0);
+    await page.keyboard.press("Tab");
+    ok("next Tab reaches the same New session button", await add.evaluate((el) => el === document.activeElement) && await shown());
     await page.keyboard.press("Enter");
     await page.locator("#ask[open]").waitFor();
     await page.keyboard.press("Escape");
@@ -926,6 +936,10 @@ esac
     await page.setViewportSize({ width: 360, height: 720 });
     await page.locator(".switcher").click();
     await t.until("phone drawer needs no hover", shown);
+    await toggle.click();
+    await t.until("phone can fold without closing its drawer", async () => await add.isVisible() && !await row.locator(".proj-session").count());
+    await toggle.click();
+    await t.until("phone can reopen sessions", async () => await row.locator(".proj-session").count() > 0);
     await add.click();
     await page.locator('#ask[open] button:text-is("Start new session")').click();
     await t.until("the new session opens with its own draft", async () => page.url().endsWith("/s-fresh") && (await t.text(".talk h1")) === fresh.row.name && await draft.inputValue() === "");
@@ -1123,6 +1137,44 @@ esac
     const send = async (text, how) => { if (how) pi.next.push(how); await box.fill(text); await page.keyboard.press("Enter"); };
     const buttons = () => page.locator(".mine button").allInnerTexts();
     const shot = (name) => t.look(`state-${name}`);
+    const controls = [];
+    pi.control = (req) => {
+      controls.push(req);
+      if (req.op === "models") return { result: "models", ok: true, model: pi.row.model, effort: pi.row.effort,
+        models: [{ model: "local/first", levels: ["low", "high"] }, { model: "plan/second", levels: ["medium"] }] };
+      if (req.op === "choose") {
+        pi.put({ model: req.model, effort: req.effort ?? "medium" });
+        return { result: "changed", ok: true, model: pi.row.model, effort: pi.row.effort };
+      }
+      pi.put({ ...COLD, confirmation: undefined });
+      return { result: "answered", answered: true };
+    };
+    pi.put({ model: "local/first", effort: "low", selectable: true });
+    const chip = page.locator(".write .model-pick");
+    const picker = page.locator("#model-picker:popover-open");
+    await t.until("model and effort visible without loading a catalog", async () => (await chip.getAttribute("title")) === "local/first · effort low" && !controls.length);
+    await box.fill("Preserve this draft");
+    await chip.click();
+    await picker.locator('[data-field="effort"]').selectOption("high");
+    await picker.getByText("Apply", { exact: true }).click();
+    await t.until("only the session effort changed", async () => (await chip.getAttribute("title")) === "local/first · effort high" && !await picker.count());
+    ok("choice names the model and turn as seen", controls[1].boot === pi.row.boot && controls[1].turn === pi.row.turn && controls[1].from === "local/first" && controls[1].previous === "low" && controls[1].effort === "high");
+    await chip.click();
+    await picker.locator('[data-field="model"]').selectOption("plan/second");
+    await t.until("only that model's levels are offered", async () => (await picker.locator('[data-field="effort"] option').allTextContents()).join() === "Let Pi choose,medium");
+    await picker.getByText("Apply", { exact: true }).click();
+    await t.until("Pi reports the active model", async () => (await chip.getAttribute("title")) === "plan/second · effort medium" && !await picker.count());
+    ok("new model did not inherit the previous effort or send a draft", !Object.hasOwn(controls[3], "effort") && !pi.got.length && await box.inputValue() === "Preserve this draft");
+    await chip.click();
+    await picker.locator('[data-field="model"]').waitFor();
+    const question = { id: "b".repeat(32), title: "Keep this note?", message: "Test <b>exact</b> words", command: false };
+    pi.put({ state: "asking", asks: { kind: "confirm", title: question.title }, confirmation: question });
+    await t.until("an incoming question invalidates the open picker", async () => !await picker.locator("select").count() && await page.locator(".question").isVisible());
+    await page.keyboard.press("Escape");
+    ok("approval is plain text", (await page.locator(".question .words").innerText()) === question.message);
+    await page.locator('.question button:text-is("Yes")').click();
+    await t.until("the answered question closes", async () => !await page.locator(".question").count());
+    ok("one answer, not a chat send", controls.length === 6 && controls[5].yes === true && controls[5].id === question.id && !pi.got.length && (await box.inputValue()) === "Preserve this draft");
     // Refused: the text stays, and goes with the same id.
     t.quiet = true; // a browser tells of the 409
     await send("run it again", "refuse");
@@ -1553,7 +1605,7 @@ esac
     await t.until("the commands are listed above the keyboard", () => page.locator('.tools[data-key="commands"]').isVisible());
     // As low without one, such as a window beside others.
     await page.evaluate(() => document.activeElement.blur());
-    ok("a low window without a keyboard keeps how Pi stands and the ways into the panel", await page.locator(".write .standing").isVisible() && await page.locator(".top .ways").isVisible());
+    ok("a low window without a keyboard keeps how Pi stands and the ways into the panel", await page.locator(".top .standing").isVisible() && !await page.locator(".write .standing").count() && await page.locator(".top .ways").isVisible());
     await box.fill("");
     await page.setViewportSize({ width: 1440, height: 900 });
     if (opt.browser === "chromium") {
@@ -1631,6 +1683,16 @@ esac
     if (opt.out) await phone.page.screenshot({ path: join(opt.out, "phone.png") });
     await phone.go("#/projects");
     if (opt.browser === "chromium") ok("a phone is not told of a key", !(await phone.page.getAttribute("input[type=search]", "placeholder")).includes("(/)"));
+    // Exact encoded boundary, including multi-byte syllables across socket reads.
+    const long = ("한".repeat(340) + '"\\!\n').repeat(256);
+    const before = pi.got.length;
+    await box.fill(long + "x");
+    await page.keyboard.press("Enter");
+    ok("one byte over stays in the draft", await box.inputValue() === long + "x" && pi.got.length === before);
+    await box.fill(long);
+    await page.keyboard.press("Enter");
+    await t.until("one long message reaches Pi", async () => pi.got.length > before);
+    ok("all 256 KiB arrive intact, once", Buffer.byteLength(long) === 256 * 1024 && pi.got.length === before + 1 && pi.got.at(-1).text === long);
     return [home, f];
   },
 
@@ -2126,6 +2188,18 @@ esac
     ok("Clusters excludes closed machines from active cluster rows",
       !clustersText.includes("old-box") && !clustersText.includes("past-box"), clustersText);
     ok("Clusters popover fits at 1440px", await fits(clustersPop));
+    const beforeRefresh = machinesGets;
+    machinesBody.machines[0].room.cpus = [64, 128];
+    await clustersPop.getByRole("button", { name: "Refresh", exact: true }).click();
+    await t.until("Refresh updates the open popover without a live check", async () => machinesGets === beforeRefresh + 1
+      && !popoverPosts.length && (await clustersPop.innerText()).includes("50%"));
+    await clustersPop.getByRole("button", { name: "Check live…" }).click();
+    const prompt = page.locator("#ask[open]");
+    const hosts = await prompt.innerText();
+    ok("live refresh asks about enabled machines only", hosts.includes("gpu-cluster") && !hosts.includes("old-box") && !hosts.includes("past-box"));
+    await prompt.getByText("Go back").click();
+    ok("cancelling does not contact machines", !popoverPosts.length);
+    if (!await clustersPop.count()) await clusters.click();
     await page.keyboard.press("Escape");
     await t.until("Escape closes Clusters popover and keeps the conversation", async () =>
       !(await clustersPop.count()) && page.url().endsWith("/s-a2"));
@@ -2279,8 +2353,13 @@ esac
       const hint = page.locator(".programs + [role=status]");
       await paste("\x1b[201~echo BAD");
       await t.until("escape injection refused", async () => (await hint.textContent()).includes("control"));
-      await paste("한".repeat(1400));
-      await t.until("too many UTF-8 bytes refused", async () => (await hint.textContent()).includes("4,096"));
+      await paste("한".repeat(87_382));
+      await t.until("too many UTF-8 bytes refused", async () => (await hint.textContent()).includes("256 KiB"));
+      await paste(`spec='${"명세".repeat(5000)}'; (LC_ALL=C; echo LENGTH=\${#spec})\r\n`);
+      await t.until("long paste is in the terminal", async () => (await screen()).replace(/\s/g, "").includes("${#spec})"));
+      ok("the long paste did not submit", !(await screen()).includes("LENGTH=30000"));
+      await page.keyboard.press("Enter");
+      await t.until("all 30,000 bytes reached Bash", async () => (await screen()).includes("LENGTH=30000"));
       await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true,
         value: { readText: async () => "echo FIRST$((4+3));\r\necho SECOND$((5+3))\n" } }));
       const pasteButton = page.locator(".console").getByRole("button", { name: "Paste text" });
@@ -2442,6 +2521,10 @@ esac
         return size;
       };
       const s1 = await sttySize("S1");
+      // tmux can resize its grid a quarter second before it delivers SIGWINCH to the PTY.
+      const { sock, pid, started } = tracked[0];
+      const tty = execFileSync(join(home.env.PATH, "tmux"), ["-S", sock, "display-message", "-p", "-t", "%0", "#{pane_tty}"], { env: home.env, timeout: 3000 }).toString().trim();
+      if (!/^\/dev\/pts\/\d+$/.test(tty)) throw new Error("expected a private PTY");
       const toolbarSize = programs.getByLabel("Shell text size");
       const settingsSize = page.getByLabel("Terminal text", { exact: true });
       const terminalSize = async (label, tag, toolbar = false) => {
@@ -2451,7 +2534,8 @@ esac
         await focusTerm();
         await t.until(`the PTY refits at ${label}`, async () => {
           const n = await rows.locator(":scope > div").count();
-          return label === "100%" ? n === s1[0] : n > 0 && n < s1[0];
+          if (!(label === "100%" ? n === s1[0] : n > 0 && n < s1[0]) || procStart(pid) !== started) return false;
+          return parseInt(execFileSync(stty, ["-F", tty, "size"], { timeout: 1000 }).toString(), 10) === n;
         });
         return sttySize(tag);
       };

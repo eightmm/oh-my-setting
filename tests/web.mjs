@@ -2372,6 +2372,29 @@ test("a denied microphone is reported without the service text and a new attempt
   assert.deepEqual(sent, []);
 });
 
+test("a long Pi draft counts UTF-8 and is never sent in pieces; a worker still takes 16 KiB", async (t) => {
+  const page = await talking();
+  t.after(() => page.view.close());
+  const full = "가".repeat(87_380) + "😀";
+  page.type(full + "가");
+  assert.match(page.text(), /Over 256 KiB by 3 bytes/);
+  page.press();
+  assert.equal(page.field().value, full + "가");
+  assert.deepEqual(sent, []);
+  page.type(full);
+  assert.match(page.text(), /0 bytes left of 256 KiB/);
+  page.press();
+  await until("the whole draft sent", () => sent.length === 1);
+  assert.ok(sent[0].text === full);
+  const run = made(1, { status: "running", finished_at: null, session: ID, provider: "claude", instructions: [] });
+  const worker = beside(() => runView("r1", "report", () => {}), [session()], { run, post: () => chat.told });
+  t.after(() => worker.view.close());
+  await worker.settled();
+  worker.draw().querySelector("textarea").oninput({ target: { value: "가".repeat(5462) } });
+  assert.match(worker.text(), /Over 16 KiB by 2 bytes/);
+  assert.equal(button(worker.draw(), "Tell it")["aria-disabled"], "true");
+});
+
 test("voice input respects IME composition and the message byte limit", async (t) => {
   const page = await dictating(t);
   page.tap();
@@ -2382,13 +2405,13 @@ test("voice input respects IME composition and the message byte limit", async (t
   page.field().heard.compositionend();
   page.type("작성 중");
   await until("the last IME input and dictation", () => (page.draw(), page.field().value === "작성 중 추가"));
-  const long = "a".repeat(16380);
+  const long = "a".repeat(256 * 1024 - 4);
   page.type(long);
   page.tap();
   const more = page.running()[1];
   more.say(0, ["한글", true]);
   more.emit("end");
-  assert.match(page.text(), /exceed 16 KiB/);
+  assert.match(page.text(), /exceed 256 KiB/);
   assert.equal(page.field().value, long);
   assert.deepEqual(sent, []);
 });
@@ -2609,7 +2632,7 @@ function panel(t, project = "p1", allowed = true) {
     if (state.down) throw new TypeError("no server");
     if (path === "/gpu") return { state: "none", cards: [] };
     if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
-    if (["type", "resize"].includes(sent.at(-1)?.action)) state.seq++;
+    if (["type", "paste", "resize"].includes(sent.at(-1)?.action)) state.seq++;
     const req = sent.at(-1);
     if (req?.action === "shells") return { result: "ok", shells: state.shells ?? [] };
     if (req?.action === "close") return { result: "closed", pane: req.pane };
@@ -2898,7 +2921,7 @@ test("clipboard reads require a click and cannot arrive after typing, hiding or 
   await paste();
   assert.equal(reads, 1, "a pending read is not repeated");
   view.type("ok");
-  view.type("한".repeat(1400), true);
+  view.type("한".repeat(87_382), true);
   assert.equal(view.keys, "ok");
   assert.match(view.hint, /Nothing pasted/);
   assert.equal(view.error, null);
@@ -2929,6 +2952,87 @@ test("an input without an answer is discarded and is not sent again", async (t) 
   press("Read the screen again");
   await until("read", () => !view.error);
   assert.deepEqual(sent.map((s) => s.action), ["shells", "open", "type", "view"]);
+});
+
+/// An open shell on a still clock: timers are only noted, and each look is asked for by hand.
+async function paced(t) {
+  const page = panel(t);
+  await page.open();
+  const clock = { now: 1000, delay: null };
+  t.mock.method(performance, "now", () => clock.now);
+  t.mock.method(globalThis, "setTimeout", (_, delay) => { clock.delay = delay; return 0; });
+  const look = async () => { await page.view.read(); return clock.delay; };
+  return { ...page, clock, look };
+}
+
+test("a long clipboard write stays between earlier and later keys, and is dropped on hide or failure", async (t) => {
+  const { view, look, type, actions, hide, state } = await paced(t);
+  const data = "한".repeat(87_381) + "!";
+  type("a");
+  view.type(data, true);
+  type("\r");
+  for (let i = 0; i < 3; i++) await look();
+  assert.deepEqual(actions().slice(-3), ["type", "paste", "type"]);
+  assert.ok(sent.at(-2).data === data && sent.at(-1).data === "\r");
+  view.type(data, true);
+  hide();
+  assert.equal(view.insert, null);
+  document.visibilityState = "visible";
+  state.down = true;
+  view.type(data, true);
+  type("\r");
+  await look();
+  assert.ok(view.error && !view.insert && !view.keys);
+});
+
+test("a stale write frame gets one quick look without chasing a quiet or streaming screen", async (t) => {
+  const { view, clock, look, type, hide } = await paced(t);
+  assert.equal(await look(), 170, "without input the backoff is as before");
+  type("x");
+  const delays = [await look()];
+  for (let i = 0; i < 7; i++) delays.push(await look());
+  assert.deepEqual(delays, [10, 150, 170, 255, 340, 425, 510, 595]);
+  for (let i = 0; i < 30; i++) await look();
+  assert.equal(clock.delay, 1500);
+  view.display = { paint: () => true, dispose() {}, focus() {} };
+  clock.now += 100;
+  type("y");
+  const busy = [await look()];
+  for (let i = 0; i < 30; i++) busy.push(await look());
+  assert.deepEqual(busy, Array(31).fill(85));
+  type("z");
+  await look();
+  hide();
+  assert.deepEqual([view.idle, view.keys], [0, ""]);
+});
+
+test("keys that waited go with the answer, apart from Ctrl+C, within the write rate and between sizes", async (t) => {
+  const { view, state, clock, look, type, actions } = await paced(t);
+  const during = async (act) => {
+    state.slow = Promise.withResolvers();
+    const reading = view.read();
+    act();
+    state.slow.resolve();
+    state.slow = null;
+    await reading;
+    return clock.delay;
+  };
+  type("a");
+  assert.equal(clock.delay, 8);
+  assert.equal(await during(() => { clock.now += 50; type("b"); }), 0, "queued behind a slow answer");
+  assert.equal(await during(() => { clock.now += 5; type("c"); }), 15, "20 ms from one write to the next");
+  clock.now += 100;
+  await look();
+  type("\x03");
+  type("after");
+  assert.equal(await during(() => { clock.now += 50; }), 20);
+  await look();
+  const before = actions().length;
+  view.size = { cols: 90, rows: 20 };
+  await during(() => { type("d"); view.size = { cols: 91, rows: 20 }; });
+  await look();
+  await look();
+  assert.deepEqual(actions().slice(before), ["resize", "type", "resize"]);
 });
 
 test("changing panels drops unsent keys and stale views cannot revive a revoked pane", async (t) => {
@@ -3042,6 +3146,10 @@ test("a project is archived and restored only after a question, and not while it
   let readOnly = false;
   answer = (path, init) => {
     if (init.method === "POST") {
+      if (path.endsWith("pin")) {
+        place.pinned = path.endsWith("/pin");
+        return { result: place.pinned ? "pinned" : "unpinned" };
+      }
       place.archived = path.endsWith("/archive");
       return { result: place.archived ? "archived" : "restored" };
     }
@@ -3084,6 +3192,12 @@ test("a project is archived and restored only after a question, and not while it
   await offered("Archive\u2026");
   assert.deepEqual(sent.map((s) => [s.path, s.headers["X-OMS-Act"]]), [["/projects/p1/archive", "1"], ["/projects/p1/unarchive", "1"]]);
 
+  await (await offered("Pin project")).onclick();
+  await offered("Unpin project");
+  assert.match(draw().textContent, /cannot be archived while it is pinned/);
+  await (await offered("Unpin project")).onclick();
+  await offered("Pin project");
+  assert.deepEqual(sent.slice(2).map((s) => [s.path, s.headers["X-OMS-Act"]]), [["/projects/p1/pin", "1"], ["/projects/p1/unpin", "1"]]);
   open = [{ id: "s", project_id: "p1", pid: 1, state: "idle", directory: "/work" }];
   refreshShown();
   await until("why not", () => /cannot be archived while a session is open in it/.test(draw().textContent));
@@ -3127,7 +3241,7 @@ test("the sidebar nests session links with exact current state, status dots, and
   await until("sessions loaded", () => draw("p1", true, "s-idle").find("proj-session").length > 0);
   assert.deepEqual([...new Set(asked)].sort(), ["/overview", "/sessions"]);
 
-  const nav = draw("p1", true, "s-idle");
+  let nav = draw("p1", true, "s-idle");
   const row = (id) => nav.childNodes.find((n) => n["data-key"] === id);
 
   // Project link stays clickable and never contains nested links or summaries.
@@ -3167,6 +3281,27 @@ test("the sidebar nests session links with exact current state, status dots, and
   assert.equal(p4Fold.open, true);
   // Fresh render (as after navigating away and back) also recalls the unfolded state.
   assert.equal(draw("p2", false).childNodes.find((n) => n["data-key"] === "p4").find("proj-sessions-fold")[0].open, "");
+
+  // Folding does not navigate or hide a decision. A pin changes the order, not the fold key.
+  const redraw = () => { nav = draw("p1", true, "s-idle", { redraw }); };
+  redraw();
+  row("p1").find("proj-toggle")[0].onclick();
+  assert.equal(row("p1").find("proj-toggle")[0]["aria-expanded"], "false");
+  assert.equal(row("p1").find("proj-session").length, 0);
+  assert.match(row("p1").find("proj-status")[0].title, /1 asking.*1 run/);
+  assert.deepEqual(JSON.parse(stored.get("oms-projs-collapsed")), ["p1"]);
+  projects[1].pinned = true;
+  button(nav, "Collapse all").onclick();
+  assert.equal(nav.find("proj-session").length, 0);
+  assert.equal(nav.find("proj-link")[0].href, "#/project/p2");
+  assert.match(row("p2").find("proj-status")[0].title, /1 working/);
+  button(nav, "Current only").onclick();
+  assert.equal(nav.find("proj-session").length, 2);
+  assert.equal(row("p1").find("proj-session")[1]["aria-current"], "page");
+  button(nav, "Collapse all").onclick();
+  button(nav, "Expand all").onclick();
+  assert.equal(nav.find("proj-session").length, sessions.length);
+  assert.equal(stored.get("oms-projs-collapsed"), "[]");
 
   // Legacy 3-arg call never guesses a current session.
   const legacy = draw("p1", true);

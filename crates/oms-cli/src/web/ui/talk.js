@@ -1,7 +1,7 @@
 // A conversation that is open in Pi: what was said, what Pi writes now, and the box to write to it.
 import { clean, count, h, icon, known, morph, some, stamp } from "./dom.js";
 import { act, get, use } from "./api.js";
-import { Opening, button } from "./act.js";
+import { Opening, ask, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { canOpenPi, command, facts, mark, note, part, phone, project, reads, sessionRow, state, tell, to } from "./parts.js";
@@ -380,10 +380,48 @@ export function talk(id, draw) {
     catch { tell("Clipboard unavailable. Select the reply to copy it."); }
   }
   const about = () => document.getElementById("about")?.showPopover();
+  let picker, switching, switchNote, answer;
+  const modelMenu = () => document.getElementById("model-picker");
+  const currentModel = (p) => !closed && !error && !box.way && reads() === false && !row.twice && row.selectable && row.state === "idle"
+    && row.boot === p.boot && row.turn === p.turn && row.model === p.from && (row.effort ?? null) === p.previous;
+  async function openModel() {
+    if (!row?.selectable) return about();
+    const menu = modelMenu();
+    if (menu.matches(":popover-open")) return menu.hidePopover();
+    const p = picker = { boot: row.boot, turn: row.turn, from: row.model, previous: row.effort ?? null, model: row.model, effort: row.effort ?? "" };
+    menu.showPopover();
+    draw();
+    if (switching || !currentModel(p)) { p.error = "Reopen to select a model when Pi is idle."; return; }
+    try {
+      const result = await act(`${path}/models`, {});
+      if (result.result !== "models") p.error = result.why || "Pi did not return its models.";
+      else if (result.model !== p.from || result.effort !== p.previous) { p.error = "Session changed. Reopen to choose."; if (!closed) look(); }
+      else p.models = result.models;
+    } catch (e) { p.error = e.message; }
+    if (!closed && picker === p) draw();
+  }
+  async function choose(p) {
+    if (switching || p.error || picker !== p || !currentModel(p) || !modelMenu().matches(":popover-open")) return;
+    const { boot, turn, from, previous, model, effort } = p;
+    const entry = p.models?.find((m) => m.model === model);
+    if (!entry || (effort && !entry.levels.includes(effort)) || (model === from && (!effort || effort === previous))) return;
+    switching = "applying";
+    switchNote = null;
+    draw(true);
+    try {
+      const result = await act(`${path}/choose`, { boot, turn, from, previous, model, ...(effort ? { effort } : {}) });
+      if (result.result !== "changed") switchNote = result.why || "Pi did not confirm the change.";
+    } catch { switchNote = "No confirmation. Check the current model before sending."; }
+    if (closed) return;
+    switching = "refreshing";
+    modelMenu()?.hidePopover();
+    look(); // Only a read begun after the answer can unlock sending.
+    draw();
+  }
   const commands = new Map([
     ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => { help = false; closeSignIn(); document.getElementById("computer")?.showPopover(); }],
     ["/login", openSignIn], ["/clusters", () => document.getElementById("clusters")?.showPopover()],
-    ["/plans", () => document.getElementById("plans")?.showPopover()], ["/new", start], ["/session", about], ["/model", about], ["/copy", copyLast],
+    ["/plans", () => document.getElementById("plans")?.showPopover()], ["/new", start], ["/session", about], ["/model", openModel], ["/copy", copyLast],
     ["/resume", () => { closeSignIn(); resume = true; }], ["/hotkeys", () => document.querySelector("button.help")?.click()],
     ["/status", () => { location.hash = "#/"; }],
     ...["usage", "jobs", "machines", "projects"].map((name) => [`/${name}`, () => { location.hash = `#/${name}`; }]),
@@ -493,6 +531,7 @@ export function talk(id, draw) {
     busy = true;
     const from = newest ? undefined : list.last;
     const n = box.begin();
+    const checking = switching === "refreshing";
     try {
       const got = await get(`${path}?limit=${apart && !newest ? 1 : PAGE}${from && !apart ? `&after=${encodeURIComponent(from)}` : ""}`);
       if (!closed) {
@@ -503,6 +542,9 @@ export function talk(id, draw) {
         }
         error = null;
         row = got.session;
+        if (checking) switching = null;
+        if (picker && !currentModel(picker)) picker.error = "Session changed. Reopen to choose.";
+        if (answer && answer.id !== row.confirmation?.id) answer = null;
         list.session = typeof row.pictures === "boolean" ? id : null;
         last = got;
         if (box.boot !== row.boot || row.twice) box.closeVoice();
@@ -511,7 +553,7 @@ export function talk(id, draw) {
         box.of(row.project_id);
         coming.push({ got, from, newest });
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
-        if (before && before !== row.state) tell({ idle: "Pi is done.", working: "Pi works.", asking: "Pi waits for an answer in its terminal." }[row.state] ?? `Pi is ${row.state}.`);
+        if (before && before !== row.state) tell({ idle: "Pi is done.", working: "Pi works.", asking: row.confirmation ? "Pi waits for your answer above the draft." : "Pi waits for an answer in its terminal." }[row.state] ?? `Pi is ${row.state}.`);
       }
     } catch (e) {
       error = e;
@@ -637,10 +679,57 @@ export function talk(id, draw) {
     return now && [" Pi went on to ", h("a", { href: to.session(now.id) }, now.name || "another conversation"), "."];
   }
 
-  /// How Pi stands, and what can be said of its turn: in the box, so that it is in view wherever the reader is.
   function standing() {
-    return h("div.standing", { "data-key": "standing" },
-      gone() ? mark("dash", "not open") : silent() ? mark("bang", "no answer") : state(row.state));
+    const item = gone() ? mark("dash", "not open") : silent() ? mark("bang", "no answer") : state(row.confirmation ? "question" : row.state);
+    return h("div.standing", { "data-key": "standing", title: item.textContent }, item);
+  }
+
+  function modelButton() {
+    const model = known(row.model), effort = known(row.effort);
+    return h("button.model-pick", { type: "button", "data-key": "model-pick", onclick: openModel, "aria-haspopup": "dialog",
+      title: `${model} · effort ${effort}`, "aria-label": `Model ${model}, effort ${effort}` },
+      h("span.model-name", null, model.slice(model.indexOf("/") + 1)), h("span.model-effort", null, effort));
+  }
+
+  function choices(p) {
+    if (!p) return null;
+    if (switching) return note("quiet", "Applying…");
+    if (!currentModel(p)) return note("quiet", "Choose a model when Pi is idle. Reopen if the session changed.");
+    if (p.error) return note("warn", p.error);
+    if (!p.models) return note("quiet", "Loading models…");
+    if (!p.models.length) return note("quiet", "No subscription or local models available.");
+    const levels = p.models.find((m) => m.model === p.model)?.levels;
+    const select = (key, label, items) => h("label", null, label, h("select", { "data-field": key, "aria-label": label, disabled: !items?.length,
+      onchange: (e) => {
+        p[key] = e.target.value;
+        if (key === "model") p.effort = p.model === p.from ? p.previous ?? "" : "";
+        draw();
+      } }, !items?.includes(p[key]) && p[key] && h("option", { value: p[key], selected: true, disabled: true }, `${p[key]} (current)`),
+      key === "effort" && h("option", { value: "", selected: !p.effort, disabled: p.model === p.from }, "Let Pi choose"),
+      items?.map((v) => h("option", { "data-key": v, value: v, selected: v === p[key] }, v))));
+    return [select("model", "Model", p.models.map((m) => m.model)), select("effort", "Effort", levels),
+      h("div.tools.model-picker-actions", null, button("Cancel", () => modelMenu().hidePopover()),
+        h("button.main", { type: "button", disabled: !levels || (p.model === p.from && (!p.effort || p.effort === p.previous)), onclick: () => choose(p) }, "Apply"))];
+  }
+
+  function question() {
+    const { boot, turn, confirmation: q, asks } = row;
+    if (gone() || row.state !== "asking" || !asks) return null;
+    if (!q || reads() !== false || row.twice || error) return [note("warn", "Pi waits for an answer in its terminal: ", h("b", null, asks.title || asks.kind)),
+      MIRRORED.includes(asks.kind) && [note("quiet", "It may be answered in pi-mobile too."), phone()]];
+    const reply = async (yes) => {
+      if (closed || answer || row.boot !== boot || row.turn !== turn || row.confirmation?.id !== q.id || row.twice || reads() !== false || error) return;
+      const pending = answer = { id: q.id, text: "Answering…" };
+      draw();
+      try {
+        const res = await act(`${path}/answer`, { boot, turn, id: q.id, yes });
+        pending.text = res.result === "answered" ? "Answered." : "This question is no longer available. Check Pi.";
+      } catch { pending.text = "Answer not confirmed. Check Pi before continuing."; }
+      if (!closed) { look(); draw(); }
+    };
+    return h("div.question", { "data-key": `question:${q.id}` }, h("b", null, q.title), h("p.words", null, q.message),
+      answer ? note("quiet", answer.text) : h("div.tools", null, button("No", () => reply(false)),
+        button(q.command ? "Review commands…" : "Yes", () => q.command ? ask(q.title, [h("p.words", null, q.message)], "Approve commands", () => reply(true)) : reply(true))));
   }
 
   // Stop is a deliberate button press, never the meaning of Enter in the text field.
@@ -704,21 +793,24 @@ export function talk(id, draw) {
     if (read !== false || gone()) box.closeVoice();
     return h("div.box", { "data-key": `at ${id}` },
       (apart || !place.follow) && h("button.newest", { type: "button", "data-key": "newest", onclick: newest }, fresh ? `Newest (${count(fresh)} more)` : "Newest", icon("down")),
-      read !== false && standing(),
+      switchNote && note("warn", switchNote, " ", button("Dismiss", () => { switchNote = null; draw(); })),
+      switching === "refreshing" && error && note("warn", "Checking the active model… ", button("Refresh", () => look())),
       resume && sessions(),
       (opening.busy || opening.said) && opening.told({}, "open"),
       side.notice && note("warn", side.notice, " ", button("Dismiss", () => { side.notice = null; draw(); })),
       signIn && loginPanel(),
       h("div", { "data-key": "why" },
-        !gone() && row.asks && row.state === "asking" && note("warn", "Pi waits for an answer in its terminal: ", h("b", null, row.asks.title || row.asks.kind)),
-        !gone() && row.state === "asking" && MIRRORED.includes(row.asks?.kind) && [note("quiet", "It may be answered in pi-mobile too."), phone()],
+        question(),
         !gone() && row.state === "busy" && note("quiet", `Pi takes no message now: ${known(row.why)}.`),
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", "Open in two Pi processes; close one to write from here."),
         read && note("quiet", "This login only reads. ", h("code", null, "oms web link --control"), " prints one that may write.")),
       // No height of its own: the list lies over what stands above the field.
-      read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && suggestions()),
-      read === false && box.render({ label: "Message to Pi", hint: "Write to Pi", off: gone() || row.twice, when: () => (row.state === "working" ? when : "now"), actions, name: row.state === "working" && when === "after" ? "Queue" : "Send", sees: row.pictures ?? null, foot: standing() }));
+      read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && !switching && suggestions()),
+      read === false && box.render({ label: "Message to Pi", hint: "Ask", off: gone() || row.twice || !!switching, when: () => (row.state === "working" ? when : "now"), actions, name: row.state === "working" && when === "after" ? "Queue" : "Send", sees: row.pictures ?? null, foot: modelButton() }),
+      read === false && row.selectable && h("div.model-picker", { id: "model-picker", "data-key": "model-picker", popover: "auto", role: "dialog", "aria-label": "Model and effort",
+        onbeforetoggle: (e) => { if (e.newState === "closed") { picker = null; if (!closed) draw(); } } },
+        h("b", null, "Model & effort"), h("p.quiet.model-picker-now", null, `Current: ${known(row.model)} · ${known(row.effort)}`), choices(picker)));
   }
 
   /// Overview is capped: presence, never a purported total. No history reads until opened.
@@ -731,12 +823,13 @@ export function talk(id, draw) {
     const name = title && title !== p?.name ? title : null;
     return h("div.top", { "data-key": "top" },
       h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name ? null : "Conversation" }, name),
-        row && h("button.down", { type: "button", popovertarget: "about", title: "About this conversation", "aria-label": "About this conversation" }, icon(name ? "down" : "more"))),
+        row && h("button.down", { type: "button", popovertarget: "about", title: "About this conversation", "aria-label": "About this conversation" }, icon(name ? "down" : "more")),
+        row && standing()),
       row && !side.open && side.tabs(active()),
       row && h("div.about", { id: "about", popover: "auto" }, facts([
         ["Project", row.project_id ? h("a", { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h("code", null, row.directory)],
         ["Session", canStart(p) && h("button", { type: "button", popovertarget: "about", popovertargetaction: "hide", onclick: start }, "New session")],
-        ["Model", [known(row.model), h("div.quiet", null, "Change with /model in Pi’s terminal.")]],
+        ["Model", [known(row.model), h("div.quiet", null, row.selectable ? `Effort: ${known(row.effort)}` : "Change with /model in Pi’s terminal.")]],
         ["In a terminal", row.terminal && SAFE_TERMINAL.test(row.terminal) ? h("code", null, `oms --session ${row.terminal}`) : "not one that OMS opened"],
         ["Account", h("button", { type: "button", popovertarget: "about", popovertargetaction: "hide", onclick: openSignIn }, "Sign in to Pi")]])));
   }
@@ -782,7 +875,7 @@ export function talk(id, draw) {
           ? [note("bad", "Could not load what was before: ", paged.message, "."), button("Retry earlier messages", page)]
           : paging && h("p.quiet", { role: "status" }, "Loading\u2026"))),
         h("div", { "data-key": "list", "data-slot": "talk", role: "region", "aria-label": "Conversation" }),
-        h("div.mines", { "data-key": "mine" }, (row || gone()) && box.messages({ idle: row?.state === "idle", off: gone() || row.twice })),
+        h("div.mines", { "data-key": "mine" }, (row || gone()) && box.messages({ idle: row?.state === "idle", off: gone() || row.twice || !!switching })),
         h("div", { "data-key": "failed" }, failed || (!row && h("p.note.quiet", { role: "status" }, "Loading\u2026")),
           !row && gone() && box.text() && [note("quiet", "What you had written here:"), h("p.words", null, box.text())],
           left && h("div.tools", null, button("Take your words to the project", () => bring(id, left))),
@@ -795,6 +888,7 @@ export function talk(id, draw) {
       const at = main.querySelector('[data-slot="talk"]');
       if (at && slot.parentNode !== at) at.replaceChildren(slot);
       if (row) box.drawn(main);
+      if (picker) for (const field of main.querySelectorAll("#model-picker select")) field.value = picker[field.dataset.field];
       if (reveal) {
         reveal = false;
         const on = main.querySelector(".commands [aria-current]");

@@ -123,7 +123,11 @@ It can
 
 - write to a conversation that is open in Pi, now or after the turn, and end the turn. The page
   says what became of each message. The text goes to Pi as you wrote it: commands (`/…`, `!…`)
-  are refused, as are control and invisible characters and more than 16 KiB.
+  are refused, as are control and invisible characters. A message can take **256 KiB** of UTF-8
+  (about 87,000 Hangul syllables), including any file references. It goes as one message, never
+  split or shortened. This does not increase the model's context window. Older extensions take
+  only 16 KiB: use `/reload` in the original Pi terminal when idle. Worker instructions still
+  take at most 16 KiB.
 - open Pi in a project that OMS knows, in its folder, in a session as `oms` makes one there. If one
   is open, it is named instead, unless you explicitly choose **New session**. No model is
   called just to open Pi. The session goes on when `oms web` ends and
@@ -306,8 +310,13 @@ options**. Choose **After this step** (the default) to guide the current respons
 this response** to queue a follow-up. The send button then reads **Queue** until the turn ends. With a draft,
 **Stop current response** in that menu stops Pi without sending or discarding your text.
 
-What Pi asks in a dialog is still answered in its original terminal. The page shows the question
-and links to pi-mobile for plain choices, yes or no, or a line of text. The panel below is separate.
+**Questions.** With a control login, answer an OMS confirmation above the draft with **Yes**
+or **No**. This covers notes, schedules and proposed replies to workers. Goal check commands
+also require terminal access: choose **Review commands…** and read them before approving.
+The first answer in Pi or the browser closes that question. This never sends the draft. If the
+answer is uncertain, check Pi rather than trying again. Questions that cannot be shown in full,
+payment, sign-in and other extensions' dialogs stay in the original terminal. For plain choices,
+yes or no or a line of text, the page also links to pi-mobile where available.
 
 ## Commands and the side panel
 
@@ -332,11 +341,17 @@ Enter also runs an exact command. `/help` opens the list. In the main chat, Ente
 sends your message; Ctrl+Enter or Shift+Enter adds a new line. Enter used to finish composing
 text does not send it. This does not change shell keys or the separate worker instruction box.
 `/agents`, `/project`, `/terminal` and `/resources` open their panels. `/status`, `/projects`,
-`/usage`, `/machines` and `/jobs` go to those pages. `/session` and `/model` show session info
-and the current model; `/copy` copies the last complete reply in view, `/hotkeys` lists web keys.
-These are web actions, not text sent to a model. For switching models, `/compact`, extension
+`/usage`, `/machines` and `/jobs` go to those pages. `/session` shows session info;
+`/copy` copies the last complete reply in view, `/hotkeys` lists web keys.
+These are web actions, not text sent to a model. For `/compact`, extension
 commands or other Pi-only actions use Pi's original terminal. The chat never forwards unknown
 `/` or `!` lines or injects keystrokes into a shell.
+
+**Model & effort.** The header shows whether Pi is idle or working. Click the model beside the
+input, or type `/model`. When Pi is idle, choose a subscription or local model and a supported
+thinking level, then **Apply**. This changes this session, not the defaults or workers. The chip
+shows what Pi reports, not a guess about what a provider served. On an older Pi extension,
+use `/model` in the original terminal. After updating the extension, use `/reload` there when idle.
 
 **Agents** shows the subagents of this conversation in this project, with active agents first
 within each team. Each agent shows the provider and model, distinguishing the selected model
@@ -391,8 +406,9 @@ limits. No reading means unknown, not zero. No other machine is contacted.
 **Clusters** (`/clusters`) next to it shows the last saved CPU, memory and GPU readings for
 registered clusters and machines, not a live inventory. Disabled and expired entries are separate.
 **Plans** (`/plans`) shows remaining subscription allowances, reset times and the week's recorded
-worker use. In a narrow phone chat, tap **Computer** to find both buttons. Neither popover
-starts an SSH check, submits work or asks a provider for a new reading.
+worker use. In a narrow phone chat, tap **Computer** to find both buttons. Opening either
+popover contacts no machine or provider. **Refresh** reloads saved readings. A control login
+can also choose **Check live…**, review the enabled destinations and confirm an SSH check.
 
 **Terminal** is off by default. Only enable it for a person you trust with a full shell as
 your Unix user, on Linux with tmux. The initial directory is the project root, **not a
@@ -444,7 +460,10 @@ button requests clipboard read access; the browser may ask for permission. Paste
 trailing line breaks and never adds Enter. If tmux cannot confirm bracketed paste mode
 (including tmux 3.4), line breaks and tabs become spaces and a notice appears. Check the
 line before pressing Enter. Other control characters and oversized pastes are refused, not
-truncated (4,096 UTF-8 bytes per batch including any paste delimiters). **Expand**
+truncated. One paste takes up to **256 KiB** of UTF-8 text. It travels separately from keys
+(4,096 bytes per batch). tmux adds paste delimiters when the program requests them. The
+program itself may have a smaller input limit. For a specification where line breaks matter,
+use a file or Pi chat if the terminal announces a conversion to spaces. **Expand**
 fills the window; **Restore** returns to the side. On phones it fills the screen from the start.
 Resizing also resizes the host PTY (20–300 columns, 4–100 rows). Bash starts without user
 startup files. The screen is a refreshed tmux viewport, not a byte stream. A redacted frame
@@ -488,9 +507,11 @@ repository now, nothing is said.
 
 ## Tidying the project list
 
-The sidebar groups idle projects under the system temporary directory or your cache in
-**Temporary (N)**. Expand it to see the links. Pin a project with `oms projects pin ID`
-to keep it outside the group. This does not archive anything or change the Projects view.
+The arrow by a project folds its sessions without closing them. Use **Collapse all**, **Expand all**
+or **Current only** above the list. A folded row still shows activity or a pending decision. This
+browser remembers the last 100 folded project IDs. Idle temporary and cache projects are under
+**Temporary (N)**. To group favorites at the top, open a project and choose **Pin project**
+under **Project list**, or `oms projects pin ID`. **Unpin project** restores normal order.
 
 With a control login, open a project and choose **Archive** under **Project list**.
 Confirm to hide it from the overview and sidebar. This changes only the listing:
@@ -682,6 +703,8 @@ tests of both sides read it.
 | `talk` | one page of the conversation, the answer that is being written, the tools at work |
 | `send` | gives the user's message to Pi, `now` (after the current step) or `after` (the turn) |
 | `stop` | ends the turn with this number in this process and no other |
+| `models`, `choose` | reads the eligible catalog on request, or changes this idle session if its boot, turn, model and effort still match |
+| `answer` | answers only the outstanding OMS confirmation with that opaque ID, boot and turn |
 | `tell` | gives a running worker of this session an instruction, once, as Pi's own tool does |
 | `picture` | the picture with this number of an entry: a line with its size, then its bytes |
 

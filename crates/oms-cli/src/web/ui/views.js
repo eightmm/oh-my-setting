@@ -338,24 +338,29 @@ function inUse(p, talks) {
   return p.now?.goals?.active > 0 ? "a goal in it is active" : null;
 }
 
-/// Leaving a project out of the list, and listing it again: each only after a question.
+/// Pinning a project, leaving it out of the list, and listing it again.
 function listing(p, actions) {
   if (reads() !== false) return null;
   const [verb, word, yes, meanwhile] = p.archived ? ["unarchive", "Restore to the list\u2026", "Restore project", "Restoring it\u2026"]
     : ["archive", "Archive\u2026", "Archive project", "Archiving it\u2026"];
   const talks = use("/sessions").data;
   const why = !p.archived && talks ? inUse(p, talks) : null;
-  const go = async () => {
-    await actions.send("list", p.archived ? "Restoring" : "Archiving", meanwhile, verb, {}, ({ result }) =>
-      ["good", result === "archived" ? "Archived. Nothing was deleted or stopped." : result === "restored" ? "Restored to the list." : "It was so already; nothing was changed."]);
+  const change = async (op, action, progress) => {
+    const done = { pinned: "Pinned to the top of the project list.", unpinned: "Unpinned.", archived: "Archived. Nothing was deleted or stopped.",
+      restored: "Restored to the list.", already: "It was so already; nothing was changed." };
+    await actions.send("list", action, progress, op, {}, ({ result }) => Object.hasOwn(done, result) ? ["good", done[result]] : ["warn", "Check the project list."]);
     refresh("/projects");
     refresh("/projects?all=1");
   };
+  const pin = () => p.pinned ? change("unpin", "Unpin", "Unpinning…") : change("pin", "Pin", "Pinning…");
+  const go = () => change(verb, yes, meanwhile);
   const question = () => ask(p.archived ? `Restore ${known(p.name)} to the list?` : `Archive ${known(p.name)}?`, [
     h("p", null, p.archived ? "It is listed again." : "It is left out of the project list and the overview. No file or run is deleted and nothing is stopped. You can restore it from this page."),
   ], yes, go);
   return section("Project list", null,
-    h("div.tools", null, button(word, question, actions.busy || why || (!p.archived && !talks))),
+    h("div.tools", null,
+      !p.archived && button(p.pinned ? "Unpin project" : "Pin project", pin, actions.busy),
+      button(word, question, actions.busy || why || (!p.archived && !talks))),
     why && h("p.note.quiet", null, `It cannot be archived while ${why}.`),
     actions.told({}, "list"));
 }

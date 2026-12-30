@@ -3,6 +3,8 @@
 import { clock } from "./dom.js";
 
 const BASE = "/api/v1";
+/// UTF-8 bytes of a message to Pi or one terminal paste.
+export const MESSAGE = 256 * 1024;
 const WAIT = 20_000;
 /// An action that asks another machine is answered after 150 s at the latest.
 export const LONG = 180_000;

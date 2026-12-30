@@ -2,14 +2,13 @@
 // A message is sent when the user says so and never again by itself. The draft and what is not
 // settled stay in this tab: through a redraw, a reload and a login.
 import { count, h } from "./dom.js";
-import { post } from "./api.js";
+import { MESSAGE, post } from "./api.js";
 import { button } from "./act.js";
 import { note, tell } from "./parts.js";
 import { MOST as PICTURES, added, give } from "./shown.js";
 import { Voice } from "./voice.js";
 
-/// The most that the server takes at once.
-const LONGEST = 16 * 1024;
+const memoryOnly = new WeakSet();
 /// The server gives up after 10 s.
 const WAIT = 20_000;
 /// Boxes whose text is kept, and messages of one that are not settled.
@@ -42,7 +41,8 @@ function keep(key) {
   try {
     if (!empty(r)) sessionStorage.setItem(PLACE + key, JSON.stringify(r));
     else sessionStorage.removeItem(PLACE + key);
-  } catch { /* it then lasts until the page is closed */ }
+    memoryOnly.delete(r);
+  } catch { if (r) memoryOnly.add(r); }
 }
 
 function record(key) {
@@ -134,7 +134,8 @@ export class Box {
   /// when the user sends what stands in the box.
   constructor(key, path, draw, { twice = false, look = () => {}, goes = () => {} } = {}) {
     Object.assign(this, { key, path, draw, twice, look, goes, boot: null });
-    if (twice) this.voice = new Voice(draw, (words) => this.dictated(words), LONGEST);
+    this.limit = twice ? MESSAGE : 16 * 1024;
+    if (twice) this.voice = new Voice(draw, (words) => this.dictated(words), this.limit);
     this.el = null; // the text field in the page
     this.rows = 1;
     this.fitted = null; // the text and the room that `rows` is of
@@ -159,8 +160,8 @@ export class Box {
     this.pendingWords = null;
     const { r } = this;
     const text = r.draft + (r.draft && !/\s$/.test(r.draft) ? " " : "") + words;
-    if (bytes(text) > LONGEST) {
-      r.said = "Dictation not added: the draft would exceed 16 KiB.";
+    if (bytes(text) > this.limit) {
+      r.said = `Dictation not added: the draft would exceed ${this.limit / 1024} KiB.`;
       return;
     }
     Object.assign(r, { draft: text, id: null });
@@ -206,7 +207,7 @@ export class Box {
       if (this.composing) return;
     }
     const { r } = this;
-    if (this.dictating || this.way || this.adding || !r.draft.trim() || bytes(r.draft) > LONGEST) return;
+    if (this.dictating || this.way || this.adding || !r.draft.trim() || bytes(r.draft) > this.limit) return;
     if (this.command && /^[!/]/.test(r.draft.trim())) return this.shortcut(r.draft.trim());
     r.sent = r.sent.filter((m) => !TOLD.includes(m.state));
     if (r.sent.length >= OPEN) {
@@ -355,8 +356,11 @@ export class Box {
     this.sees = sees;
     const pictures = way && !way.doubt ? way.pictures : r.pictures;
     const text = this.text();
-    const size = bytes(text);
-    const long = size > LONGEST && `This is ${count(size)} bytes. At most ${count(LONGEST)} go at once.`;
+    // At most three UTF-8 bytes per code unit. Measure only near the limit.
+    const left = this.limit - (text.length * 3 >= this.limit * 0.85 ? bytes(text) : 0);
+    const cap = `${this.limit / 1024} KiB`;
+    const long = left < 0 && `Over ${cap} by ${count(-left)} bytes. Shorten the message${this.twice ? " or attach a file" : ""}.`;
+    const near = left >= 0 && left <= this.limit * 0.15 && `${count(left)} bytes left of ${cap} (≈${count(Math.floor(left / 3))} Korean characters).`;
     const none = pictures?.length > 0 && !text.trim() && "Say what Pi should do with it.";
     if (off || way) this.closeVoice();
     const voice = !off && this.voice;
@@ -425,7 +429,8 @@ export class Box {
         voice && voice.trigger(waits),
         actions && !off ? actions(send) : send),
       voice && !waits && voice.panel(),
-      h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding attachment\u2026") : none ? note("quiet", none) : null));
+      h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding attachment\u2026") : none ? note("quiet", none) : near ? note("quiet", near) : null,
+        memoryOnly.has(r) && note("warn", "Draft kept in memory only. Copy it before reloading.")));
   }
 
   /// As many lines as the text takes, up to half of what is seen of the page.
@@ -433,11 +438,12 @@ export class Box {
     const { el } = this;
     const seen = globalThis.visualViewport?.height ?? innerHeight;
     const style = getComputedStyle(el);
-    const now = [el.clientWidth, seen, style.lineHeight, el.value].join(" ");
-    if (now === this.fitted) return;
-    this.fitted = now;
+    const fit = this.fitted;
+    if (fit && fit.width === el.clientWidth && fit.seen === seen && fit.line === style.lineHeight && fit.value === el.value) return;
+    this.fitted = { width: el.clientWidth, seen, line: style.lineHeight, value: el.value };
     const y = scrollY;
-    el.rows = 1;
+    el.rows = this.rows = 1;
+    if (!el.value) return; // A long placeholder is not a second line of text.
     const [line, above, below] = [style.lineHeight, style.paddingTop, style.paddingBottom].map(parseFloat);
     const lines = (high) => (high - above - below) / line;
     el.rows = this.rows = Math.max(1, Math.min(Math.round(lines(el.scrollHeight)), Math.floor(lines(seen / 2))));

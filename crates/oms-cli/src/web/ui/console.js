@@ -1,7 +1,7 @@
 // The panel beside a conversation: its agents, its project, a terminal there and this computer.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
 import { count, h, icon, known, some, textSize } from "./dom.js";
-import { post, use } from "./api.js";
+import { MESSAGE, post, use } from "./api.js";
 import { button } from "./act.js";
 import { here } from "./computers.js";
 import { command, doing, facts, flags, live, mark, note, part, project as projectOf, runRow, section, to } from "./parts.js";
@@ -10,6 +10,7 @@ import { runView } from "./run.js";
 
 const EVERY = 5000;
 const MAX_SHELLS = 12;
+const GAP = 20; // At most 50 scheduled writes/s, under the server's 60.
 const TERMINAL_NOTE = "Runs with your host shell authority. Do not enter passwords, keys, login codes or callback URLs; use the host or SSH terminal for /login.";
 const visible = () => document.visibilityState === "visible";
 const bytes = new TextEncoder();
@@ -90,6 +91,7 @@ export class Console {
     this.resized = () => {}; // the conversation got another width by the hand of the reader
     this.loose = undefined; // the chosen width while no project is known
     this.desk = this.watch = this.drag = null;
+    this.wrote = -GAP; // kept over shells and panels, as the server's limit is
     this.forget();
   }
 
@@ -106,11 +108,12 @@ export class Console {
     this.display?.dispose();
     this.display = this.slot = this.size = this.frame = null;
     this.chooseFirst = false;
-    this.clip = this.hint = null;
+    this.insert = this.clip = this.hint = null;
     this.past = this.wheel = null;
     this.focusLive = false;
     this.keys = "";
     this.idle = 0;
+    this.sized = false;
     clearTimeout(this.timer);
   }
 
@@ -336,7 +339,8 @@ export class Console {
     if (!visible()) {
       clearTimeout(this.timer);
       this.keys = "";
-      this.clip = this.wheel = null;
+      this.idle = 0;
+      this.insert = this.clip = this.wheel = null;
       this.chooseFirst = false;
       if (this.past) { this.past = null; this.draw(); }
     }
@@ -344,13 +348,16 @@ export class Console {
   }
 
   /// The next look, if there is something to look at. A failure ends it until the user asks.
-  schedule() {
+  schedule(answered = false) {
     clearTimeout(this.timer);
     if (!this.open || !visible() || this.flight) return;
     if (this.tab !== "terminal") {
       if (this.run) this.timer = setTimeout(() => this.read(), EVERY);
     } else if (this.pane && this.allowed && !this.error && !this.past) {
-      const delay = this.keys || this.size ? 20 : this.wheel ? (this.frame?.mouse ? 30 : 90) : Math.min(1500, 85 * (1 + this.idle));
+      // One early look for a write whose frame preceded its echo. No fast loop on streaming output.
+      const delay = this.keys || this.insert ? Math.max(answered ? 0 : 8, this.wrote + GAP - performance.now())
+        : this.size ? GAP : this.wheel ? (this.frame?.mouse ? 30 : 90)
+        : this.idle === -2 ? 10 : this.idle === -1 ? 150 : Math.min(1500, 85 * (1 + this.idle));
       this.timer = setTimeout(() => this.read(), delay);
     }
   }
@@ -368,7 +375,7 @@ export class Console {
       if (error) failed(error);
       else if (value) took(value);
     }
-    this.schedule();
+    this.schedule(true);
   }
 
   /// The terminal owns its DOM, including the IME textarea. Morph leaves this slot alone.
@@ -441,7 +448,7 @@ export class Console {
       if (!pending) this.schedule();
       return;
     }
-    if (lines >= 0 || this.past || this.keys || this.clip) return;
+    if (lines >= 0 || this.past || this.keys || this.insert || this.clip) return;
     const pane = this.pane;
     const past = { lines: -lines };
     this.past = past;
@@ -488,7 +495,7 @@ export class Console {
   }
 
   warn(message) {
-    this.clip = this.hint = this.wheel = this.past = null;
+    this.insert = this.clip = this.hint = this.wheel = this.past = null;
     this.error = message;
     this.keys = "";
     clearTimeout(this.timer);
@@ -498,14 +505,20 @@ export class Console {
   type(data, paste = false) {
     if (!data || !this.pane || this.error || this.busy || this.past || !this.allowed || !visible() || this.tab !== "terminal") return;
     this.clip = null;
-    if (data.length > 4096 || data.includes("\0") || bytes.encode(this.keys + data).length > 4096) {
-      if (paste) return this.pasteHint("Paste exceeds the 4,096-byte input limit. Nothing pasted.");
-      return this.warn("Input too long or invalid. Unsent keys were discarded.");
+    const empty = !this.keys && !this.insert;
+    if (paste) {
+      if (this.insert) return this.pasteHint("A paste is pending. Nothing else pasted.");
+      if (bytes.encode(data).length > MESSAGE) return this.pasteHint(`Paste up to ${MESSAGE / 1024} KiB. Nothing pasted.`);
+      // One paste is one write, between keys typed before and after it. Never append Enter.
+      this.insert = { data, at: this.keys.length };
+    } else {
+      if (data.length > 4096 || data.includes("\0") || bytes.encode(this.keys + data).length > 4096)
+        return this.warn("Input too long or invalid. Unsent keys were discarded.");
+      this.keys += data;
     }
     if (this.hint) this.pasteHint(null);
-    this.keys += data;
     this.idle = 0;
-    if (this.keys === data) this.schedule();
+    if (empty) this.schedule();
     return true;
   }
 
@@ -519,12 +532,17 @@ export class Console {
     const current = this.shells.find((s) => s.pane === this.pane);
     const { pane, seq } = current;
     let value = { action: "view", pane };
-    if (!this.error && this.size) {
+    // A drag gives size after size: keys that wait take every other turn.
+    if (!this.error && this.size && !((this.keys || this.insert) && this.sized)) {
       value = { action: "resize", pane, seq, ...this.size };
       this.size = null;
+    } else if (!this.error && this.insert?.at === 0) {
+      value = { action: "paste", pane, seq, data: this.insert.data };
+      this.insert = null;
     } else if (!this.error && this.keys) {
       // The PTY may flush the rest of the write after an interrupt. Keep later keys separate.
-      const end = this.keys.indexOf("\x03") + 1 || this.keys.length;
+      const end = Math.min(this.keys.indexOf("\x03") + 1 || this.keys.length, this.insert?.at ?? this.keys.length);
+      if (this.insert) this.insert.at -= end;
       value = { action: "type", pane, seq, data: this.keys.slice(0, end) };
       this.keys = this.keys.slice(end); // consumed even if the response never comes
     } else if (!this.error && this.wheel) {
@@ -532,6 +550,10 @@ export class Console {
       this.wheel = null;
     }
     const writing = value.action !== "view";
+    if (writing) {
+      this.wrote = performance.now();
+      this.sized = value.action === "resize";
+    }
     const retry = this.error;
     return this.request(() => this.say(value), (reply) => {
       if (!validFrame(reply) || reply.program !== "shell") return this.warn("Invalid terminal frame.");
@@ -540,7 +562,11 @@ export class Console {
       if (this.tab !== "terminal" || !visible()) return;
       this.frame = reply;
       const changed = this.display?.paint(reply);
-      this.idle = changed || writing ? 0 : Math.min(17, this.idle + 1);
+      // Borrow time from the next look rather than adding a polling burst after every key.
+      if (writing) this.idle = changed ? 0 : -2;
+      else if (this.idle === -2) this.idle = -1;
+      else this.idle = changed ? 0 : Math.min(17, Math.max(1, this.idle + 1));
+      if (value.data?.endsWith("\x03")) this.wrote = performance.now(); // keep the next keys clear of the interrupt
       if (retry) { this.error = null; this.draw(); this.display?.focus(); }
     }, (e) => {
       if (e.status === 404) {
@@ -583,7 +609,7 @@ export class Console {
     this.busy = true;
     const { epoch } = this;
     const active = this.pane === target.pane;
-    if (active) { this.clip = null; this.keys = ""; }
+    if (active) { this.clip = this.insert = null; this.keys = ""; }
     this.draw();
     let closed = false;
     await this.request(() => {
