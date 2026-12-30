@@ -779,15 +779,16 @@ fn percent(part: u64, whole: u64) -> u8 {
     ((200 * part + whole) / (2 * whole)) as u8
 }
 
-/// The quality label of a run, if it has one: a partial or superseded judgment
-/// has none, and neither has a run that did not succeed.
+/// The quality label of a run, if it has one: a partial or superseded judgment has
+/// none. Of a run that did not succeed only one out of time has any, if what it left
+/// was rejected.
 fn adoption(r: &Ran, verdict: Option<Verdict>) -> Option<bool> {
-    if r.status != RunStatus::Succeeded || r.unconfirmed_selection.is_some() {
+    if r.unconfirmed_selection.is_some() {
         return None;
     }
-    match verdict {
-        Some(Verdict::Accepted) => Some(true),
-        Some(Verdict::Rejected) => Some(false),
+    match (verdict, r.status) {
+        (Some(Verdict::Accepted), RunStatus::Succeeded) => Some(true),
+        (Some(Verdict::Rejected), RunStatus::Succeeded | RunStatus::TimedOut) => Some(false),
         _ => None,
     }
 }
@@ -962,7 +963,7 @@ pub(crate) struct Evidence {
     pub(crate) fell_back: u32,
     /// Its patch was put in, whatever was judged of it.
     pub(crate) applied: u32,
-    /// Explicit acceptances among successful runs marked accepted or rejected. A patch
+    /// Explicit acceptances among runs marked accepted or rejected, see `adoption`. A patch
     /// that was only applied does not count: that can be done just to test it.
     pub(crate) adopted: Share,
     pub(crate) partial: u32,
@@ -985,23 +986,10 @@ pub(crate) struct Evidence {
 }
 
 impl Evidence {
-    // Compare only like tasks with actual judgments. Keep coarse bands for
-    // checks and adoption, then favor less rework and shorter wall time.
-    pub(crate) fn shadow(&self, write: bool) -> Option<(u8, u8, u8, i64)> {
-        if !self.exact {
-            return None;
-        }
-        let retained = if write {
-            self.checked_and_applied.routing_band()?
-        } else {
-            0
-        };
-        Some((
-            self.adopted.routing_band()?,
-            retained,
-            self.partial_or_replaced.posterior_percent()?,
-            self.median_secs?,
-        ))
+    /// How long a success takes, where enough of them say so.
+    pub(crate) fn usual_secs(&self) -> Option<i64> {
+        let timed = self.succeeded.saturating_sub(self.unconfirmed_selections);
+        self.median_secs.filter(|_| timed >= ENOUGH)
     }
 }
 
@@ -1031,6 +1019,9 @@ impl Observations {
                 return;
             }
         }
+        if let Some(accepted) = adoption(r, verdict) {
+            e.adopted.count(accepted);
+        }
         if r.status == RunStatus::Succeeded {
             // Fast failures and cancellations aren't evidence of fast delivery.
             if let Some(elapsed) = r.finished.checked_sub(r.created).filter(|t| *t >= 0) {
@@ -1046,9 +1037,6 @@ impl Observations {
                     e.checked_and_applied
                         .count(applied && r.verified == Some(true));
                 }
-            }
-            if let Some(accepted) = adoption(r, verdict) {
-                e.adopted.count(accepted);
             }
             if let Some(passed) = r.verified {
                 e.verified.count(passed);
@@ -1743,7 +1731,6 @@ mod tests {
         assert_eq!(e.adopted, Share::default());
         assert_eq!(e.checked_and_applied, Share::default());
         assert_eq!(e.partial_or_replaced, Share::default());
-        assert_eq!(e.shadow(true), None);
         // Work without a quality label: unjudged, partial, superseded, trouble.
         add(&run, "unlabelled", "bugfix", None);
         let partial = Some(Verdict::PartiallyAccepted);
@@ -1782,8 +1769,8 @@ mod tests {
         assert_eq!(e.adopted, Share { of: 2, yes: 1 });
         assert_eq!((e.posterior_percent, e.confidence_percent), (Some(50), 33));
         let e = of("unlabelled");
-        assert_eq!(e.adopted, Share::default());
-        assert_eq!((e.posterior_percent, e.confidence_percent), (None, 0));
+        // Only what was left of the one out of time was judged as work.
+        assert_eq!(e.adopted, Share { of: 1, yes: 0 });
         assert_eq!((e.runs, e.succeeded, e.partial), (7, 3, 1));
         assert_eq!((e.failed, e.cancelled, e.timed_out), (2, 1, 1));
         assert_eq!((e.fell_back, e.applied), (4, 1));

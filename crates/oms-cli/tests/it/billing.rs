@@ -355,6 +355,18 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
             .to_string()
             .contains("plan limits could not be read")
     );
+    // Nor does Claude answering without its limits pass for a plan that has none.
+    rig.put(
+        "claude.usage",
+        r#"{"type":"control_response","response":{"request_id":"1","response":{}}}"#,
+    );
+    let claude = &rig.json(&["status", "--json"])["providers"][1];
+    assert!(
+        claude["notes"]
+            .to_string()
+            .contains("plan limits could not be read"),
+        "{claude}"
+    );
     // Claude's extra usage at its own spend limit pays for nothing more.
     rig.put(
         "claude.usage",
@@ -1720,38 +1732,42 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     })).unwrap()
         };
     assert_eq!(preview("other")["choices"][0]["provider"], "codex");
-    // Exact, equally accepted work. Simulate fewer seconds for the second
-    // route. The advisory ranking must not change the real first choice.
-    let mut tied = String::new();
-    for line in category.lines() {
-        let mut row: Value = serde_json::from_str(line).unwrap();
-        if row["verdict"] == "rejected" {
-            row["verdict"] = json!("accepted");
+    // Equally accepted work: a plan that takes three times as long comes second, and
+    // one a little slower does not.
+    let slower = |secs: i64| {
+        let mut all = String::new();
+        for line in original.lines() {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["verdict"] == "rejected" {
+                row["verdict"] = json!("accepted");
+            }
+            if row["row"] == "run" && row["provider"] == "codex" {
+                row["created"] = json!(now - secs);
+            }
+            all.push_str(&format!("{row}\n"));
         }
-        if row["row"] == "run" && row["provider"] == "codex" {
-            row["created"] = json!(now - 15);
-        }
-        tied.push_str(&format!("{row}\n"));
-    }
-    rig.put(ledger, &tied);
-    let shadow = |kind: &str| {
-        rig.serve().call("route.resolve",json!({
-        "action":"ask","task":"compare","cwd":rig.repo,"requirements":{"task_kind":kind},"details":true
-    })).unwrap()
+        all
     };
-    let tied = shadow("analysis");
-    assert_eq!(tied["choices"][0]["provider"], "codex", "{tied}");
-    let first = |p: &Value| {
-        p["routes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|r| r["rank"] == 1)
-            .unwrap()
-            .clone()
-    };
-    assert_eq!(first(&tied)["shadow_rank"], 2, "{tied}");
-    assert!(first(&shadow("other"))["shadow_rank"].is_null());
+    rig.put(ledger, &slower(9));
+    assert_eq!(plan()[0]["provider"], "codex");
+    rig.put(ledger, &slower(15));
+    let quick = plan();
+    assert_eq!(quick[0]["provider"], "claude", "{quick}");
+    let why = quick[1]["reasons"].to_string();
+    assert!(
+        why.contains("usually 15s") && why.contains("against 5s"),
+        "{why}"
+    );
+    // A few good results of one plan do not end its tie with one that has none.
+    let one: String = slower(5)
+        .lines()
+        .filter(|l| l.contains("\"r1x"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    rig.put(ledger, &one);
+    let ask = json!({"action":"ask", "task":"compare", "cwd":rig.repo, "details":true});
+    let tie = rig.serve().call("route.resolve", ask).unwrap();
+    assert_eq!(tie["parallel_peers"], json!(["codex", "claude"]), "{tie}");
     rig.put(ledger, &category);
     let matched = preview("analysis");
     assert_eq!(matched["choices"][0]["provider"], "claude", "{matched}");

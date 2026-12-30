@@ -576,11 +576,6 @@ impl Manager {
         let kind = req.requirements.task_kind.clone();
         let evidence =
             crate::blocking(move || Ok(crate::usage::evidence(&recent, kind.as_deref()))).await?;
-        let shadow = plan
-            .as_ref()
-            .ok()
-            .filter(|_| self.cfg.routing.history)
-            .and_then(|p| p.shadow_order(&evidence, req.mode() == Mode::Write));
         // Page only the explanation rows. All candidates still participate in
         // the same plan, even those past the existing discovery bound.
         let from = offset.unwrap_or(0).min(MAX);
@@ -640,11 +635,6 @@ impl Manager {
                     Ok(c) => {
                         let sample = evidence.get(&c.route_key());
                         row["evidence_28d"] = json!(sample);
-                        if let (Some(order), Some(index)) = (&shadow, selected)
-                            && let Some(pos) = order.iter().position(|&i| i == index)
-                        {
-                            row["shadow_rank"] = json!(pos + 1);
-                        }
                         row["state"] = json!(if m.health.as_ref().is_some_and(|h| !h.up) {
                             "unavailable"
                         } else if sample.is_some_and(|e| e.adopted.of > 0) {
