@@ -1823,7 +1823,7 @@ run("a handoff takes along the ends of more runs than the core answers at once",
 });
 
 test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {
-	const mk = (id: string, session: string) => ({ id, action: "ask", mode: "read_only", task: "t", cwd: "/w", session, provider: "codex", status: "succeeded", created_at: 1, attempts: [], route: [], changed_files: [] }) as unknown as Run;
+	const mk = (id: string, session: string) => ({ id, action: "ask", mode: "read_only", task: "t", cwd: "/w", session, provider: "codex", status: "succeeded", created_at: 1, finished_at: 2, attempts: [], route: [], changed_files: [] }) as unknown as Run;
 	const all = [...Array.from({ length: 200 }, (_, i) => mk(`o${i}`, "other")), mk("mine", "session-1")];
 	let tool: { execute(...args: unknown[]): Promise<{ content: { text: string }[] }> } | undefined;
 	const pi = { on() {}, registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;

@@ -1299,16 +1299,25 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
         run.session = session.map(Into::into);
         save(&store, &run);
     };
+    // All ages are relative to one instant. Crossing a second between saves
+    // otherwise ties adjacent timestamps, changing the order under test.
+    let now = oms_core::now();
+    let ended = |id: &str, age: i64, status| {
+        let mut run = record(&rig, id, 0, status);
+        run.created_at = now - age;
+        run.finished_at = Some(run.created_at);
+        run
+    };
     let s1 = Some("s-1.a_b");
     // Waiting for its turn, and one that ended before any provider was asked.
     let mut queued = at_work(&rig, "r10");
     queued.status = RunStatus::Queued;
-    queued.created_at -= 5;
+    queued.created_at = now - 10;
     of(s1, queued);
-    let mut failed = record(&rig, "r20", 20, RunStatus::Failed);
+    let mut failed = ended("r20", 20, RunStatus::Failed);
     failed.error = Some(oms_core::types::Failure::invalid("SECRET-error"));
     of(s1, failed);
-    let mut done = record(&rig, "r60", 60, RunStatus::Succeeded);
+    let mut done = ended("r60", 60, RunStatus::Succeeded);
     done.task = "the gist\nSECRET-instructions".into();
     done.summary = "SECRET-report".into();
     done.evidence = vec!["SECRET-evidence".into()];
@@ -1319,22 +1328,20 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
     .unwrap();
     of(s1, done);
     // All newer than the oldest of them: none of these may take a place on a page.
-    let mut job = record(&rig, "r1", 1, RunStatus::Succeeded);
+    let mut job = ended("r1", 1, RunStatus::Succeeded);
     job.action = Action::Job;
     of(s1, job);
     let mut there = remote_job(&rig, "m1", 2);
+    there.created_at = now - 2;
     there.status = RunStatus::Succeeded;
     // By this it is a job of this project.
     let git = rig.repo.join(".git").display().to_string();
     there.remote.as_mut().unwrap().repository = Some(git);
     of(s1, there);
-    of(
-        Some("s-1.a_b2"),
-        record(&rig, "r7", 7, RunStatus::Succeeded),
-    );
-    of(Some("S-1.a_b"), record(&rig, "r8", 8, RunStatus::Succeeded));
-    of(None, record(&rig, "r9", 9, RunStatus::Succeeded));
-    let mut away = record(&rig, "r11", 11, RunStatus::Succeeded);
+    of(Some("s-1.a_b2"), ended("r7", 7, RunStatus::Succeeded));
+    of(Some("S-1.a_b"), ended("r8", 8, RunStatus::Succeeded));
+    of(None, ended("r9", 9, RunStatus::Succeeded));
+    let mut away = ended("r11", 11, RunStatus::Succeeded);
     away.cwd = other.display().to_string();
     of(s1, away);
 
