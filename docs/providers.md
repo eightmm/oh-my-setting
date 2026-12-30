@@ -791,7 +791,8 @@ be observed:
 3. little of its plan left: later, from 90% used, or from 70% for work that is
    not `deep`
 4. at least half left in a window that resets within the hour: earlier, also not
-   for `deep` work, because what is left expires
+   for `deep` work. As in step 7, a kept, stale, future-dated or unresolved
+   reading cannot earn this preference. It can still restrict admission
 5. only when all those rules tie (and no `task_kind` or `quality-first`
    applies, see [below](#routing-preferences-and-requirements)),
    compare outcomes for that exact login, model,

@@ -344,10 +344,8 @@ pub(crate) fn plan(
                     .and_then(|a| a.vendor)
                     .is_some_and(|v| theirs == Some(v));
                 let now = crate::now();
-                let window = status
-                    .quota
-                    .as_ref()
-                    .and_then(|q| q.fullest(choice.model.quota_group.as_deref(), now));
+                let group = choice.model.quota_group.as_deref();
+                let window = status.quota.as_ref().and_then(|q| q.fullest(group, now));
                 let used = window.map_or(0.0, |w| w.used_percent);
                 // Where quality matters most, only a nearly spent plan counts.
                 let easy = want.profile != Profile::Deep;
@@ -356,7 +354,13 @@ pub(crate) fn plan(
                 let soon = window
                     .and_then(|w| w.resets_at)
                     .is_some_and(|t| t - now <= 3600);
-                let expiring = easy && soon && used <= 50.0;
+                let expiring = easy
+                    && soon
+                    && (0.0..=50.0).contains(&used)
+                    && status
+                        .quota
+                        .as_ref()
+                        .is_some_and(|q| reliable(q, group, now));
                 if let Some(w) = window {
                     let reset = w.resets_at.map_or(String::new(), |t| {
                         format!(", resets in {}", billing::span(t - now))
@@ -670,8 +674,14 @@ fn sort_observed<T, K: Ord>(rows: &mut [T], key: impl Fn(&T) -> Option<K>) {
     }
 }
 
-/// Break a material tie only inside the admitted subscription peer set.
 /// A kept reading can still restrict admission, but cannot earn extra traffic.
+fn reliable(quota: &crate::quota::Quota, group: Option<&str>, now: i64) -> bool {
+    !quota.kept
+        && (0..=billing::FRESH).contains(&now.saturating_sub(quota.observed_at))
+        && (group.is_some() || quota.windows.iter().all(|w| w.group.is_none()))
+}
+
+/// Break a material tie only inside the admitted subscription peer set.
 fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
     let now = crate::now();
     let used = |c: &Choice| {
@@ -681,16 +691,11 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
             .quota
             .as_ref()?;
         let group = c.model.quota_group.as_deref();
-        if quota.kept
-            || !(0..=billing::FRESH).contains(&now.saturating_sub(quota.observed_at))
-            || (group.is_none() && quota.windows.iter().any(|w| w.group.is_some()))
-        {
+        if !reliable(quota, group, now) {
             return None;
         }
-        let window = quota.fullest(group, now)?;
-        (0.0..=100.0)
-            .contains(&window.used_percent)
-            .then_some(window.used_percent)
+        let used = quota.fullest(group, now)?.used_percent;
+        (0.0..=100.0).contains(&used).then_some(used)
     };
     let Some(first) = used(&peers[0]) else { return };
     let Some(best) = peers
@@ -2019,6 +2024,15 @@ mod tests {
         );
         let review = go(&w(Action::Review), &s).unwrap();
         assert_eq!(ids(&review), ["claude", "agy", "codex"]);
+        // A reset cannot turn an unreliable reading into positive evidence.
+        for (kept, age) in [(true, 0), (false, billing::FRESH + 1), (false, -3600)] {
+            let mut uncertain = s.clone();
+            let quota = uncertain[2].quota.as_mut().unwrap();
+            quota.kept = kept;
+            quota.observed_at -= age;
+            let plan = go(&w(Action::Delegate), &uncertain).unwrap();
+            assert_eq!(ids(&plan)[0], "claude", "kept={kept}, age={age}");
+        }
         let hard = Want {
             profile: Profile::Deep,
             ..w(Action::Delegate)
