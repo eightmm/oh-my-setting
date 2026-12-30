@@ -313,10 +313,23 @@ fn a_pane_is_of_its_login_and_only_a_terminal_login_has_one() {
     assert_eq!(after.seq, mine.seq);
     assert!(!after.screen.contains("spy"), "{}", after.screen);
 
+    // Host reports need the same grant and an opaque server-issued id, never a path.
+    let report = |who: &Web, headers: &str| {
+        who.send("POST", "/api/v1/report", headers, r#"{"id":"unknown"}"#)
+    };
+    assert_eq!(web.get("/api/v1/report").status, 405);
+    assert_eq!(report(&web, &web.ours()).status, 404);
+    let path = r#"{"id":"unknown","path":"/mnt/data/a.csv"}"#;
+    assert_eq!(
+        web.send("POST", "/api/v1/report", &web.ours(), path).status,
+        400
+    );
+
     // Logins that may not have a terminal: one that acts and one that only reads.
     let ask = json!({"action": "open", "program": "shell"});
     for flags in [&["--control"][..], &[]] {
         let less = another(rig, &web, flags);
+        assert_eq!(report(&less, &less.ours()).status, 403);
         for body in [&ask, &look] {
             let got = terminal(&less, &project, body);
             assert_eq!(got.status, 403, "{flags:?}: {}", got.body);
@@ -333,6 +346,7 @@ fn a_pane_is_of_its_login_and_only_a_terminal_login_has_one() {
         format!("{origin}{kind}"),
         format!("Origin: http://127.0.0.1:1\r\n{ACTS}"),
     ] {
+        assert_eq!(report(&web, &headers).status, 403);
         let got = web.send("POST", &path, &headers, &look.to_string());
         assert_eq!(got.status, 403, "{headers}: {}", got.body);
         assert!(!got.body.contains(secret), "{}", got.body);
@@ -340,6 +354,7 @@ fn a_pane_is_of_its_login_and_only_a_terminal_login_has_one() {
     let mut none = another(rig, &web, &[]);
     none.cookie.clear();
     assert_eq!(terminal(&none, &project, &look).status, 401);
+    assert_eq!(report(&none, &none.ours()).status, 401);
 }
 
 #[cfg(target_os = "linux")]
@@ -450,6 +465,13 @@ exec "$HOME/probe/$name" "$@"
         assert_eq!(got.status, 200, "{name}: {}", got.body);
         let body = got.json();
         let pane = body["pane"].as_str().unwrap();
+        // History and the wheel are of shells only.
+        for body in [
+            json!({"action":"history","pane":pane}),
+            json!({"action":"scroll","pane":pane,"seq":0,"lines":-1,"x":0,"y":0}),
+        ] {
+            assert_eq!(terminal(&web, &id, &body).status, 404, "{name}: {body}");
+        }
         let closed = Instant::now() + WAIT;
         loop {
             let got = terminal(&web, &id, &json!({"action":"screen","pane":pane}));
@@ -533,7 +555,7 @@ fn pty_view_reply(got: &Got) -> PtyView {
             .to_string()
     };
     let num_field = |k: &str| body[k].as_u64().unwrap_or_else(|| panic!("{k}: {body}"));
-    for flag in ["cursor", "application", "bracketed", "alternate"] {
+    for flag in ["cursor", "application", "bracketed", "alternate", "mouse"] {
         assert!(body[flag].is_boolean(), "{flag}: {body}");
     }
     let id = str_field("pane");
@@ -632,6 +654,24 @@ fn pty_view_type_resize_and_privacy() {
     assert!(!marker.exists(), "type must not implicitly press Enter");
     pty_type(&web, &project, &mut at, "\r");
     eventually("CR submits the command", || marker.exists());
+
+    // A paste prepared for Readline must not become commands in a plain input reader.
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "printf '<%s>\\n' waiting; IFS= read -r answer; printf '<read:%s>\\n' \"$answer\"\r",
+    );
+    shows_view(&web, &project, &at.id, "<waiting>");
+    let paste = "\x1b[200~echo first\recho second\x1b[201~";
+    let refused = pty_type_raw(&web, &project, &at.id, at.seq, paste);
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("nothing pasted"));
+    let now = view(&web, &project, &at.id);
+    assert_eq!(now.seq, at.seq + 1);
+    at.seq = now.seq;
+    pty_type(&web, &project, &mut at, "still-waiting\r");
+    shows_view(&web, &project, &at.id, "<read:still-waiting>");
 
     // tmux coalesces rapid SIGWINCHs. Inspect the actual slave before typing a command.
     let socket = format!("oms-web-{}", at.id);
@@ -823,6 +863,366 @@ fn pty_type_allows_more_than_thirty_batches_and_enforces_owner() {
     let mut anon = another(rig, &web, &[]);
     anon.cookie.clear();
     assert_eq!(view_raw(&anon, &project, &mine.id).status, 401);
+}
+
+fn slot(web: &Web, project: &str, slot: u8) -> Pane {
+    let body = json!({"action": "open", "program": "shell", "slot": slot});
+    pane(&terminal(web, project, &body))
+}
+
+/// The whole reply but its time, so that nothing else can be in it.
+fn shells(web: &Web, project: &str) -> Value {
+    let got = terminal(web, project, &json!({"action": "shells"}));
+    assert_eq!(got.status, 200, "{}", got.body);
+    let mut body = got.json();
+    body.as_object_mut().unwrap().remove("now");
+    body
+}
+
+fn listed(panes: &[(&str, u8)]) -> Value {
+    let all: Vec<Value> = panes
+        .iter()
+        .map(|(pane, slot)| json!({"pane": pane, "slot": slot, "seq": 0}))
+        .collect();
+    json!({"result": "ok", "shells": all})
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    // Both projects must exist before the server takes its first snapshot.
+    let elsewhere = rig.home.join("elsewhere");
+    rig.git(&["init", "-q", elsewhere.to_str().unwrap()]);
+    let mut away = record(rig, "r2", 60, RunStatus::Succeeded);
+    away.cwd = elsewhere.display().to_string();
+    save(&store(rig), &away);
+    let web = terminals(rig);
+    let id = project(&web, rig);
+    let log = || fs::read_to_string(rig.home.join(STATE).join("web/actions.jsonl")).ok();
+    let before = log();
+    assert_eq!(shells(&web, &id), listed(&[]));
+    assert_eq!(shells(&web, &id), listed(&[]), "a list starts nothing");
+    assert_eq!(log(), before, "and is not logged");
+
+    // Opened out of order; none is slot 1.
+    let mut second = slot(&web, &id, 2);
+    let last = slot(&web, &id, 12);
+    let first = open(&web, &id);
+    assert_ne!(first.id, second.id);
+    assert_eq!(slot(&web, &id, 1).id, first.id);
+    assert_eq!(slot(&web, &id, 2).id, second.id);
+    let mut all = listed(&[(&first.id, 1), (&second.id, 2), (&last.id, 12)]);
+    let before = log();
+    assert_eq!(shells(&web, &id), all);
+    assert_eq!(log(), before);
+
+    let line = json!({"text": "printf '<%s>\\n' in-second"});
+    typed(&web, &id, &mut second, line);
+    shows(&web, &id, &second.id, "<in-second>");
+    all["shells"][1]["seq"] = json!(second.seq);
+    let untouched = screen(&web, &id, &first.id);
+    assert_eq!(untouched.seq, first.seq);
+    assert!(!untouched.screen.contains("in-second"));
+
+    for body in [
+        json!({"action": "open", "program": "shell", "slot": 0}),
+        json!({"action": "open", "program": "shell", "slot": 13}),
+        json!({"action": "open", "program": "shell", "slot": 257}),
+        json!({"action": "open", "program": "shell", "slot": -1}),
+        json!({"action": "open", "program": "shell", "slot": 1.5}),
+        json!({"action": "open", "program": "shell", "slot": "2"}),
+        json!({"action": "open", "program": "shell", "slot": null}),
+        json!({"action": "open", "program": "codex", "slot": 1}),
+        json!({"action": "open", "program": "claude", "slot": null}),
+        json!({"action": "shells", "slot": 1}),
+        json!({"action": "shells", "pane": first.id}),
+        json!({"action": "close", "pane": first.id}),
+        json!({"action": "close", "slot": 1, "seq": 0}),
+        json!({"action": "close", "pane": first.id, "seq": 0, "slot": 1}),
+    ] {
+        let got = terminal(&web, &id, &body);
+        assert_eq!(got.status, 400, "{body}: {}", got.body);
+    }
+    assert_eq!(shells(&web, &id), all);
+
+    // Another project and another login see none of these.
+    let all_projects = web.read("/projects?all=1");
+    let beside = all_projects["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["root"] == json!(elsewhere.display().to_string()))
+        .and_then(|p| p["id"].as_str())
+        .unwrap_or_else(|| panic!("{all_projects}"))
+        .to_string();
+    assert_eq!(shells(&web, &beside), listed(&[]));
+    let there = slot(&web, &beside, 2);
+    assert_ne!(there.id, second.id);
+    assert_eq!(shells(&web, &beside), listed(&[(&there.id, 2)]));
+    let other = another(rig, &web, &["--control", "--terminal"]);
+    assert_eq!(shells(&other, &id), listed(&[]));
+    let theirs = slot(&other, &id, 2);
+    assert_ne!(theirs.id, second.id);
+    assert_eq!(shells(&other, &id), listed(&[(&theirs.id, 2)]));
+    assert_eq!(shells(&web, &id), all);
+    let less = another(rig, &web, &["--control"]);
+    let got = terminal(&less, &id, &json!({"action": "shells"}));
+    assert_eq!(got.status, 403, "{}", got.body);
+    assert!(!got.body.contains(&first.id), "{}", got.body);
+
+    let close = json!({"action": "close", "pane": second.id, "seq": second.seq});
+    assert_eq!(terminal(&less, &id, &close).status, 403);
+    assert_eq!(terminal(&other, &id, &close).status, 404);
+    assert_eq!(terminal(&web, &beside, &close).status, 404);
+    let stale = json!({"action": "close", "pane": second.id, "seq": 0});
+    assert_eq!(terminal(&web, &id, &stale).status, 409);
+    assert_eq!(shells(&web, &id), all);
+    let alive = || {
+        desk.tmux(&format!("oms-web-{}", second.id), &["has-session"])
+            .status
+            .success()
+    };
+    assert!(alive());
+    let closed = terminal(&web, &id, &close);
+    assert_eq!(closed.status, 200, "{}", closed.body);
+    assert_eq!(closed.json()["result"], "closed");
+    assert_eq!(closed.json()["pane"], second.id);
+    assert!(closed.json().get("screen").is_none());
+    eventually("the private shell really ended", || !alive());
+    let left = listed(&[(&first.id, 1), (&last.id, 12)]);
+    eventually("the ended shell is not listed", || {
+        shells(&web, &id) == left
+    });
+    let mut replacement = slot(&web, &id, 2);
+    assert_ne!(replacement.id, second.id);
+    assert_eq!(terminal(&web, &id, &close).status, 404);
+    assert_eq!(slot(&web, &id, 2).id, replacement.id);
+    typed(&web, &id, &mut replacement, json!({"text": "exit"}));
+    eventually("normal exit still removes its own tab", || {
+        shells(&web, &id) == left
+    });
+}
+
+fn history(web: &Web, project: &str, id: &str) -> Got {
+    terminal(web, project, &json!({"action": "history", "pane": id}))
+}
+
+fn scroll_body(id: &str, seq: u64, lines: i64, x: u64, y: u64) -> Value {
+    json!({"action": "scroll", "pane": id, "seq": seq, "lines": lines, "x": x, "y": y})
+}
+
+/// A scroll that is taken: the frame after it, and the next number.
+fn scrolled(web: &Web, project: &str, at: &mut PtyView, lines: i64) {
+    let body = scroll_body(&at.id, at.seq, lines, 4, 5);
+    let now = pty_view_reply(&terminal(web, project, &body));
+    assert_eq!((&now.id, now.seq), (&at.id, at.seq + 1));
+    at.seq = now.seq;
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn history_is_plain_redacted_text_of_its_own_shell() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    let web = terminals(rig);
+    let project = project(&web, rig);
+    let opened = open(&web, &project);
+    let mut at = view(&web, &project, &opened.id);
+    // The token wraps over two rows, and then leaves the screen. The quotes keep it out of
+    // the echoed command line.
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "clear; printf '%080d ghp_%s\\n' 0 abcdefghijklmnopqrstuvwxyz''0123; \
+         printf '\\033[31mearly\\033[0m\\n'; printf '%s\\n' {1..100}; echo '<'done'>'\r",
+    );
+    shows_view(&web, &project, &at.id, "<done>");
+    let log = || fs::read_to_string(rig.home.join(STATE).join("web/actions.jsonl")).ok();
+    let before = log();
+    let got = history(&web, &project, &at.id);
+    assert_eq!(got.status, 200, "{}", got.body);
+    assert_eq!(log(), before, "a read is not logged");
+    let mut body = got.json();
+    body.as_object_mut().unwrap().remove("now");
+    let said = body["history"].as_str().unwrap().to_string();
+    assert_eq!(
+        body,
+        json!({"result": "ok", "pane": at.id, "history": said})
+    );
+    for line in ["early", "1", "100", "<done>"] {
+        assert!(said.lines().any(|l| l.trim_end() == line), "{line}: {said}");
+    }
+    assert!(said.contains("[redacted]"), "{said}");
+    assert!(
+        !said.contains("ghp_a") && !said.contains("uvwxyz0123"),
+        "{said}"
+    );
+    assert!(
+        !said.chars().any(|c| c.is_control() && c != '\n'),
+        "{said:?}"
+    );
+    assert_eq!(view(&web, &project, &at.id).seq, at.seq);
+
+    let other = another(rig, &web, &["--control", "--terminal"]);
+    denied(&history(&other, &project, &at.id), "early");
+    denied(&history(&web, "p00000000", &at.id), "early");
+    let less = another(rig, &web, &["--control"]);
+    assert_eq!(history(&less, &project, &at.id).status, 403);
+    let mut anon = another(rig, &web, &[]);
+    anon.cookie.clear();
+    assert_eq!(history(&anon, &project, &at.id).status, 401);
+
+    pty_type(&web, &project, &mut at, "printf '\\033[?1049h'\r");
+    eventually("the alternate screen is refused", || {
+        history(&web, &project, &at.id).status == 409
+    });
+    kept_nowhere(&rig.home.join(STATE), "uvwxyz0123");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_long_paste_reaches_the_application_once_without_enter() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    let web = terminals(rig);
+    let project = project(&web, rig);
+    let opened = open(&web, &project);
+    let mut at = view(&web, &project, &opened.id);
+    let kept = rig.home.join("got");
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "stty raw -echo; printf '\\033[?2004h'; cat >\"$HOME/got\"\r",
+    );
+    eventually("the application reads pasted text", || kept.exists());
+    let paste = |seq: u64, data: &str| {
+        terminal(
+            &web,
+            &project,
+            &json!({"action":"paste", "pane":at.id, "seq":seq, "data":data}),
+        )
+    };
+    let long = "명세".repeat(43_690) + "end!";
+    assert_eq!(long.len(), 256 * 1024);
+    for bad in [
+        "",
+        "a\n",
+        "a\rb",
+        "\x1b[201~",
+        "\u{9b}x",
+        &format!("{long}x"),
+    ] {
+        assert_eq!(paste(at.seq, bad).status, 400);
+    }
+    let got = paste(at.seq, &long);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.json()["seq"], at.seq + 1);
+    assert_eq!(paste(at.seq, &long).status, 409);
+    let expected = format!("\x1b[200~{long}\x1b[201~");
+    eventually("one bracketed paste arrived", || {
+        fs::metadata(&kept).unwrap().len() >= expected.len() as u64
+    });
+    assert!(fs::read(&kept).unwrap() == expected.as_bytes());
+    kept_nowhere(&rig.home.join(STATE), "명세");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_wheel_reaches_only_a_program_that_asks_for_it() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    let web = terminals(rig);
+    let project = project(&web, rig);
+    let opened = open(&web, &project);
+    let mut at = view(&web, &project, &opened.id);
+    let socket = format!("oms-web-{}", at.id);
+    let flag = |name: &str| {
+        let format = format!("#{{{name}}}");
+        let out = desk.tmux(&socket, &["display-message", "-p", "-t", "%0", &format]);
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let tty = flag("pane_tty");
+    assert!(
+        tty.strip_prefix("/dev/pts/")
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some()
+    );
+    let device = fs::OpenOptions::new().write(true).open(tty).unwrap();
+    // What the program in the pane reads is kept in a file.
+    let kept = rig.home.join("got");
+    pty_type(
+        &web,
+        &project,
+        &mut at,
+        "stty raw -echo; cat >\"$HOME/got\"\r",
+    );
+    eventually("the reader is up", || kept.exists());
+    // Modes are what is written to the terminal, not what the browser saw last.
+    let mode = |sequence: &str, name: &str, value: &str| {
+        std::io::Write::write_all(&mut &device, sequence.as_bytes()).unwrap();
+        eventually("the mode changed", || flag(name) == value);
+    };
+    // Types a mark, so that all that was sent before it has arrived.
+    let mut expected = String::new();
+    let mut read = |at: &mut PtyView, more: &str, mark: &str| {
+        pty_type(&web, &project, at, mark);
+        expected.push_str(more);
+        expected.push_str(mark);
+        eventually("the mark arrived", || rig.read("got").ends_with(mark));
+        assert_eq!(rig.read("got"), expected);
+    };
+
+    scrolled(&web, &project, &mut at, -3);
+    scrolled(&web, &project, &mut at, 3);
+    read(&mut at, "", "a");
+
+    mode("\x1b[?1000h", "mouse_any_flag", "1");
+    scrolled(&web, &project, &mut at, -3);
+    read(&mut at, "", "b");
+    mode("\x1b[?1006h", "mouse_sgr_flag", "1");
+    assert_eq!(view_raw(&web, &project, &at.id).json()["mouse"], true);
+    scrolled(&web, &project, &mut at, -2);
+    read(&mut at, &"\x1b[<64;5;6M".repeat(2), "c");
+    scrolled(&web, &project, &mut at, 1);
+    read(&mut at, "\x1b[<65;5;6M", "d");
+
+    // A used number and bad values send nothing and take no number.
+    let stale = scroll_body(&at.id, at.seq - 1, -1, 0, 0);
+    assert_eq!(terminal(&web, &project, &stale).status, 409);
+    for (lines, x, y) in [(0, 0, 0), (13, 0, 0), (-13, 0, 0), (1, 300, 0), (1, 0, 100)] {
+        let body = scroll_body(&at.id, at.seq, lines, x, y);
+        assert_eq!(terminal(&web, &project, &body).status, 400, "{body}");
+    }
+    let other = another(rig, &web, &["--control", "--terminal"]);
+    let spy = scroll_body(&at.id, at.seq, -1, 0, 0);
+    assert_eq!(terminal(&other, &project, &spy).status, 404);
+    let less = another(rig, &web, &["--control"]);
+    assert_eq!(terminal(&less, &project, &spy).status, 403);
+    read(&mut at, "", "e");
+
+    // Nothing in a tmux mode.
+    let entered = desk.tmux(&socket, &["copy-mode", "-t", "%0"]);
+    assert!(entered.status.success(), "{}", text(&entered));
+    scrolled(&web, &project, &mut at, -1);
+    let left = desk.tmux(&socket, &["send-keys", "-t", "%0", "-X", "cancel"]);
+    assert!(left.status.success(), "{}", text(&left));
+    read(&mut at, "", "f");
+
+    // A full screen program without the mouse gets one page key.
+    mode("\x1b[?1000l\x1b[?1049h", "alternate_on", "1");
+    eventually("the mouse is off", || flag("mouse_any_flag") == "0");
+    scrolled(&web, &project, &mut at, -12);
+    read(&mut at, "\x1b[5~", "g");
+    scrolled(&web, &project, &mut at, 12);
+    read(&mut at, "\x1b[6~", "h");
+    // Back on the ordinary screen, as after that program ended.
+    mode("\x1b[?1049l", "alternate_on", "0");
+    scrolled(&web, &project, &mut at, -1);
+    read(&mut at, "", "i");
 }
 
 /// Numbers, or null where a fact is unknown.

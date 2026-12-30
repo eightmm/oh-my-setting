@@ -181,7 +181,7 @@ export class Actions {
 /// How often a Pi that was opened is looked for, a second apart.
 const LOOKS = 15;
 
-/// Opens Pi in a project where none is open. It answers a moment later, or asks something first.
+/// Opens Pi in a project, either reusing one that is open or starting a fresh one.
 export class Opening extends Actions {
   /// `then` gets the conversation; `more` says in the question what it is for.
   ask(project, then, ...more) {
@@ -190,19 +190,57 @@ export class Opening extends Actions {
     ], "Open Pi", () => this.go(project, then));
   }
 
-  async go(project, then) {
+  /// Starts a new Pi session in `project`, even when others are already open.
+  fresh(project, then) {
+    if (this.busy || this.closed) return;
+    ask(`Start a new Pi session in ${known(project.name)}?`, [
+      h("p", null, "Existing conversations stay open. The new Pi has its own history but shares the files in ", h("code", null, project.root), ". It won’t call a model until asked."),
+    ], "Start new session", () => this.go(project, then, true));
+  }
+
+  async go(project, then, fresh = false) {
+    if (this.closed || this.busy) return;
     this.path = `/projects/${encodeURIComponent(project.id)}`;
-    const how = (done) => (done.result === "already" ? "It was open already" : "Opened");
-    const done = await this.send("open", "Opening Pi", "Opening Pi\u2026", "open", {}, () => null);
-    if (!done?.terminal) return;
-    const [at, name] = ["open", done.terminal];
-    this.busy = { at, text: `${how(done)} as ${name}. Waiting for it to answer\u2026` };
+    const at = "open";
+    const title = fresh ? "Starting a new session" : "Opening Pi";
+    const done = await this.send(at, title, `${title}\u2026`, "open", fresh ? { fresh: true } : {}, () => null);
+    if (!done || this.closed) return;
+    if (fresh && done.result === "already") {
+      refresh("/sessions");
+      this.said = { at, tone: "warn", text: done.terminal ? `No new session was started: ${done.terminal} was already open.` : "No new session was started: a session was already open." };
+      this.draw();
+      return;
+    }
+    const name = typeof done.terminal === "string" && done.terminal.trim() ? done.terminal : "";
+    if (!name || (fresh && done.result !== "opened")) {
+      refresh("/sessions");
+      this.said = { at, tone: "warn", text: "The server did not say which terminal was started. Check the session list instead of starting another." };
+      this.draw();
+      return;
+    }
+    const how = fresh ? "Started" : done.result === "already" ? "It was open already" : "Opened";
+    this.busy = { at, text: `${how} as ${name}. Waiting for it to answer\u2026` };
     this.draw();
     let found = null;
+    let duplicate = false;
     for (let i = 0; i < LOOKS && !this.closed; i++) {
-      if (i) await new Promise((r) => setTimeout(r, 1000));
+      if (i) {
+        await new Promise((r) => setTimeout(r, 1000));
+        if (this.closed) break;
+      }
       const all = await get("/sessions").catch(() => null);
-      found = all?.sessions.find((s) => s.terminal === name);
+      if (this.closed) break;
+      if (fresh) {
+        const onTerminal = (all?.sessions ?? []).filter((s) => s.terminal === name);
+        const match = onTerminal.find((s) => project.id && s.project_id === project.id && s.id);
+        if (match && (onTerminal.length > 1 || match.twice || all.sessions.some((s) => s !== match && s.id === match.id))) {
+          duplicate = true;
+          break;
+        }
+        found = match;
+      } else {
+        found = all?.sessions.find((s) => s.terminal === name) ?? null;
+      }
       if (found) break;
     }
     this.busy = null;
@@ -210,7 +248,8 @@ export class Opening extends Actions {
     if (this.closed) return;
     refresh("/sessions");
     if (found) then(found);
-    else this.said = { at, tone: "warn", text: [`${how(done)} as ${name}. It does not answer yet: Pi may be asking something. Look with `, h("code", null, `oms --session ${name}`), "."] };
+    else if (duplicate) this.said = { at, tone: "warn", text: [`Started as ${name}, but more than one conversation answers there. Pick the one you want from the session list, or look with `, h("code", null, `oms --session ${name}`), "."] };
+    else this.said = { at, tone: "warn", text: [`${how} as ${name}. It does not answer yet: Pi may be asking something. Look with `, h("code", null, `oms --session ${name}`), "."] };
     this.draw();
   }
 }

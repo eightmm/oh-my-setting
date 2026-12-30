@@ -293,10 +293,10 @@ fn become_kept(
 #[cfg(feature = "web")]
 const OPENED: usize = 20;
 
-/// Opens Pi in a directory for nobody's terminal yet, unless it is open there: whether it
-/// was opened now, and the name of the session.
+/// Opens Pi in a directory for nobody's terminal yet, unless it is open there and no `fresh`
+/// one is asked for: whether it was opened now, and the name of the session.
 #[cfg(feature = "web")]
-pub fn open_at(dir: &Path) -> Result<(bool, String)> {
+pub fn open_at(dir: &Path, fresh: bool) -> Result<(bool, String)> {
     let refuse = |text: &str| Err(Failure::invalid(text));
     let paths = Paths::from_env()?;
     let cfg = Config::load(&paths);
@@ -315,7 +315,7 @@ pub fn open_at(dir: &Path) -> Result<(bool, String)> {
     };
     let open = |sessions: &[Session]| here.pick(sessions, false).map(|s| s.info.name.clone());
     let sessions = list();
-    if let Some(name) = open(&sessions) {
+    if !fresh && let Some(name) = open(&sessions) {
         return Ok((false, name));
     }
     if sessions.len() >= OPENED {
@@ -326,6 +326,8 @@ pub fn open_at(dir: &Path) -> Result<(bool, String)> {
     let name = here.free(&sessions);
     match here.create(&name, &["--inside"], cfg?.resources) {
         Ok(_) => Ok((true, name)),
+        // No other one stands in for a new one.
+        Err(e) if fresh => Err(e),
         // A terminal may have been first.
         Err(e) => open(&list()).map(|name| (false, name)).ok_or(e),
     }
