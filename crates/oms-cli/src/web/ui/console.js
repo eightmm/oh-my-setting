@@ -765,6 +765,8 @@ export class Console {
     if (this.saving) return;
     const scope = this.reports;
     this.saving = true;
+    this.notice = null;
+    this.draw();
     try {
       if (!this.allowed || !this.id) throw Error("Downloads require terminal access for this login.");
       const data = await download(file.id);
@@ -805,7 +807,15 @@ export class Console {
       if (!this.reports.includes(doc)) return;
       if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error("Unexpected report response.");
       const page = await report(data.kind, data.text);
-      if (this.reports.includes(doc)) doc.page.replaceChildren(save, page);
+      if (!this.reports.includes(doc)) return;
+      const bar = page.querySelector(".molecule-actions");
+      if (bar) {
+        save.title = "Download";
+        save.setAttribute("aria-label", "Download");
+        save.replaceChildren(icon("download"));
+        bar.append(save);
+        doc.page.replaceChildren(page);
+      } else doc.page.replaceChildren(save, page);
     } catch (error) {
       if (!this.reports.includes(doc)) return;
       doc.page.replaceChildren(save, note("bad", "Cannot preview this file: ", error.message),
@@ -814,7 +824,9 @@ export class Console {
   }
 
   drop(doc) {
-    this.reports = this.reports.filter((r) => r !== doc);
+    const index = this.reports.indexOf(doc);
+    if (index === -1) return;
+    this.reports.splice(index, 1);
     if (!this.reports.length) this.back();
     else {
       if (this.selected === doc) this.selected = this.reports.at(-1);

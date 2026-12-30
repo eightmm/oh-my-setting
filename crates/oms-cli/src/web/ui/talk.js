@@ -857,6 +857,7 @@ export function talk(id, draw) {
       switching === "refreshing" && error && note("warn", "Checking the active model… ", button("Refresh", () => look())),
       resume && sessions(),
       (opening.busy || opening.said) && opening.told({}, "open"),
+      side.saving && note("quiet", "Preparing download…"),
       side.notice && note("warn", side.notice, " ", button("Dismiss", () => { side.notice = null; draw(); })),
       signIn && loginPanel(),
       h("div", { "data-key": "why" },

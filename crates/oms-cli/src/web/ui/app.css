@@ -1000,13 +1000,30 @@ main:has(.console) { max-width: none; }
 .report-content.csv .report-table { max-height: 100%; }
 .report-content.csv { height: 100%; }
 .report-content.csv th { position: sticky; top: 0; }
-.molecule-stage, .script-source .plot { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 14px; background: radial-gradient(var(--sheet), var(--raise)); }
-.molecule-stage { touch-action: none; cursor: grab; }
+.document:has(> .molecule) { padding: 0; }
+.molecule { --scene: #111923; --fg: #eef5ff; --dim: #a4b5c9; --bar: #1e2a38; --edge: #334253; --hi: #9ef0dd; --on: #194542; display: flex; flex-direction: column; height: 100%; min-height: 288px; background: var(--scene); color: var(--fg); container-type: inline-size; }
+.molecule.paper { --scene: #f5f7fa; --fg: #152235; --dim: #516378; --bar: white; --edge: #d9e1ea; --hi: #035e57; --on: #d5f2ec; }
+.molecule-head, .molecule-tools, .molecule-actions, .molecule-tools > div { display: flex; align-items: center; gap: 4px; }
+.molecule-head { justify-content: space-between; padding: 18px 16px 6px 20px; gap: 8px; }
+.molecule-head > :first-child { min-width: 0; }
+.molecule-head strong { display: block; font-size: 1.35em; font-weight: 550; line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.molecule-head sub { font-size: .68em; line-height: 0; }
+.molecule-head small { display: block; color: var(--dim); font-variant-numeric: tabular-nums; margin-top: 3px; font-size: .8em; }
+.molecule-scene { position: relative; flex: 1; min-height: 125px; }
+.molecule-stage { display: block; width: 100%; height: 100%; touch-action: none; cursor: grab; }
 .molecule-stage:active { cursor: grabbing; }
-.molecule-tools, .script-source label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 12px 0; }
-.molecule-tools > span { flex-basis: 100%; margin-bottom: 4px; font-weight: 600; }
-.molecule-tools button, .script-source button { min-width: 40px; min-height: 40px; }
-.molecule-tools button[aria-pressed=true] { background: var(--press); color: var(--accent); }
+.molecule-stage:focus-visible { outline-offset: -3px; }
+.molecule-tools { justify-content: center; flex-wrap: wrap; padding: 8px 10px 20px; gap: 10px; }
+.molecule-tools > div { border-radius: 12px; padding: 3px; border: 1px solid var(--edge); background: var(--bar); }
+.molecule button { display: inline-flex; align-items: center; justify-content: center; border: none; border-radius: 8px; background: transparent; color: var(--dim); box-shadow: none; font-size: .88em; font-weight: 550; min-height: 36px; min-width: 36px; padding: 0 10px; }
+.molecule .icon { width: 18px; height: 18px; }
+.molecule button:hover { background: var(--edge); color: var(--fg); }
+.molecule button[aria-pressed=true] { background: var(--on); color: var(--hi); }
+.molecule-tools > div:last-child button { font-size: 1.2em; padding: 0 7px; }
+@container (max-width: 420px) { .molecule-head { padding: 12px; } .molecule button { padding: 0 8px; } .molecule-tools { gap: 6px; padding-bottom: 10px; } }
+.script-source .plot { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 14px; background: radial-gradient(var(--sheet), var(--raise)); }
+.script-source label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 12px 0; }
+.script-source button { min-width: 40px; min-height: 40px; }
 .script-source input { flex: 1; min-width: 100px; accent-color: var(--accent); }
 .script-source output { min-width: 9ch; font-variant-numeric: tabular-nums; }
 .report-content.script-source pre { margin-top: 12px; padding: 12px; background: var(--raise); border-radius: 9px; overflow: auto; }

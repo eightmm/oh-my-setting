@@ -2363,7 +2363,7 @@ esac
       await page.setViewportSize({ width: 1440, height: 900 });
 
       const fetched = () => page.evaluate(() => performance.getEntriesByType("resource").map((r) => new URL(r.name).pathname));
-      ok("existing reports do not load artifact engines", !(await fetched()).some((p) => ["/structure.js", "/molecule.js", "/plot.js"].includes(p)));
+      ok("existing reports do not load artifact engines", !(await fetched()).some((p) => ["/structure.js", "/molecule.js", "/3dmol/viewer.mjs", "/plot.js"].includes(p)));
       writeReports([{ kind: "xyz", name: "water.xyz", text: "3\nwater\nO 0 0 0\nH 0.9572 0 0\nH -0.24 0.9266 0" },
         { kind: "js", name: "wave.js", text: "export default (x, t) => Math.sin(x * t);" },
         { kind: "js", name: "bad.js", text: 'fetch("/probe"); document.title = "not allowed";' }]);
@@ -2372,6 +2372,10 @@ esac
       const stage = page.locator(".molecule-stage");
       await stage.waitFor();
       const pixels = () => stage.evaluate((el) => el.toDataURL());
+      const engine = page.locator("oms-molecule");
+      const webgl = await page.evaluate(() => Boolean(document.createElement("canvas").getContext("webgl2")));
+      ok("uses the local 3Dmol renderer when WebGL2 is available", !webgl || await engine.getAttribute("data-engine") === "3dmol");
+      ok("water composition and integrated controls", await engine.locator("strong").textContent() === "H2O" && await engine.locator(".molecule-actions button").count() === 3);
       const initial = await pixels();
       ok("geometry includes inferred bonds", (await page.locator(".molecule").innerText()).includes("3 atoms · 2 bonds (inferred)") && initial.length > 5000);
       await stage.press("ArrowRight");
@@ -2382,11 +2386,21 @@ esac
       await page.mouse.move(rect.x + 30, rect.y + 40);
       await page.mouse.down(); await page.mouse.move(rect.x + 95, rect.y + 90); await page.mouse.up();
       ok("drag rotates the canvas", (await pixels()) !== initial);
-      await page.getByRole("button", { name: "Labels", exact: true }).click();
       if (opt.out) await page.screenshot({ path: join(opt.out, "water.png") });
+      const moved = await pixels();
+      for (const name of ["Sticks", "Spheres", "Light background", "Labels"]) {
+        const change = engine.getByRole("button", { name, exact: true });
+        const before = await pixels();
+        await change.click();
+        ok(`${name} updates the scene`, await change.getAttribute("aria-pressed") === "true" && before !== await pixels());
+      }
+      for (const name of ["Labels", "Light background", "Ball & stick"]) await engine.getByRole("button", { name, exact: true }).click();
+      ok("changing styles preserves orientation", moved === await pixels());
+      await page.evaluate(() => { window.oldScene = document.querySelector(".molecule-scene"); });
       await links.filter({ hasText: "Plot" }).click();
       const plot = page.locator(".script-source");
       await plot.waitFor();
+      ok("a hidden tab releases its canvas", await page.evaluate(() => !window.oldScene.firstChild));
       ok("JS opens as source, not an active plot", !await plot.locator("canvas").count());
       await plot.getByText("Plot function").click();
       await plot.locator("canvas").waitFor();
@@ -2398,6 +2412,8 @@ esac
       ok("a script stays inert and never reaches the server", !probes && !pi.got.length && requests.length === 5 && await page.title() !== "not allowed");
       await page.getByRole("button", { name: "Close bad.js" }).click();
       await page.getByRole("button", { name: "Close wave.js" }).click();
+      await stage.waitFor();
+      ok("returning to the molecule restores its orientation", moved === await pixels());
       await page.setViewportSize({ width: 320, height: 600 });
       ok("structure fits a phone and does not reload", await stage.evaluate((el) => el.parentNode.scrollWidth <= el.parentNode.clientWidth + 1) && requests.length === 5);
       await page.getByRole("button", { name: "Close water.xyz" }).click();

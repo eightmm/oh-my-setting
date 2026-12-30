@@ -1,136 +1,177 @@
-// Interactive 3D ball-and-stick canvas renderer for small molecules. Local only, no external deps.
-import { h, some } from "./dom.js";
+// Only validated coordinates and explicit adjacency reach 3Dmol, never a file or a URL.
+import { h, icon, some } from "./dom.js";
+import { GLViewer } from "./3dmol/viewer.mjs";
 
-const [WIDTH, HEIGHT] = [720, 480];
-const INIT_Q = [0.96, 0.17, -0.22, 0.04];
-const COLORS = {
-  H: "#e8ecf2", C: "#4a5568", N: "#3b82f6", O: "#ef4444", F: "#22c55e", Cl: "#16a34a", Br: "#b91c1c", I: "#7e22ce",
-  S: "#eab308", P: "#f97316", B: "#f472b6", Si: "#d97706", Fe: "#c2410c", Cu: "#ea580c", Zn: "#64748b", Mg: "#14b8a6",
-  Ca: "#0d9488", Na: "#8b5cf6", K: "#7c3aed", Li: "#a855f7", Au: "#f59e0b", Ag: "#cbd5e1", Pt: "#94a3b8", Se: "#ca8a04",
-};
-const LIGHT = new Set(["H", "S", "F", "Ag", "Au", "Mg", "B"]);
-const RADII = { H: 0.68, C: 1, N: 0.96, O: 0.94, F: 0.9, P: 1.16, S: 1.14, Cl: 1.14, Si: 1.18, Br: 1.22, I: 1.28 };
-const OFFSETS = { 1: [0], 2: [-0.95, 0.95], 3: [-1.15, 0, 1.15], 4: [-0.85, 0.85] };
+const colors = { H: 0xf3f6fc, C: 0x669eb4, N: 0x4378ff, O: 0xff393f, P: 0xff9537, S: 0xffd341,
+  F: 0x69ed9d, Cl: 0x3bce73, Br: 0xc75336, I: 0xaa69dd, Fe: 0xe68b48, B: 0xf1a8bf, Si: 0xd7b38b };
+const radii = { H: 1.2, C: 1.7, N: 1.55, O: 1.52, P: 1.8, S: 1.8, F: 1.47, Cl: 1.75, Br: 1.85, I: 1.98 };
+const norm = (q) => { const n = Math.hypot(...q); return q.map((v) => v / n); };
+const initial = norm([0.12, -0.12, 0.04, 1]);
+const turn = ([x, y, z, w], dx, dy) => norm([x + dx*w + dy*z, y + dy*w - dx*z, z + dx*y - dy*x, w - dx*x - dy*y]);
 
-const norm = (q) => { const l = Math.hypot(...q) || 1; return q.map((v) => v / l); };
-const mul = ([w, x, y, z], [a, b, c, d]) => [
-  w * a - x * b - y * c - z * d, w * b + x * a + y * d - z * c,
-  w * c - x * d + y * a + z * b, w * d + x * c - y * b + z * a,
-];
-const turn = (q, dx, dy) => norm(mul([Math.cos(dx / 2), 0, Math.sin(dx / 2), 0], mul([Math.cos(dy / 2), Math.sin(dy / 2), 0, 0], q)));
-const tint = (hex, to, t) => { const n = parseInt(hex.slice(1), 16), c = (s) => Math.round(((n >> s) & 255) * (1 - t) + to * t); return `rgb(${c(16)},${c(8)},${c(0)})`; };
-const seg = (ctx, x0, y0, x1, y1, col, lw) => { ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.strokeStyle = col; ctx.lineWidth = lw; ctx.stroke(); };
+// A tab can leave the DOM and return, but it must not retain a renderer, global
+// input handlers or observers while detached. A synchronous DOM move is a no-op.
+customElements.define("oms-molecule", class extends HTMLElement {
+  connectedCallback() { queueMicrotask(() => { if (this.isConnected && !this.stop) this.stop = this.start(); }); }
+  disconnectedCallback() { queueMicrotask(() => { if (!this.isConnected) { this.stop?.(); this.stop = null; } }); }
+});
 
-// structure.js has validated the whole record. Fit its bounding sphere once per tab.
-export function molecule({ atoms: points, bonds, inferred }) {
-  const [cx, cy, cz] = ["x", "y", "z"].map((axis) => {
-    const values = points.map((p) => p[axis]);
+export function molecule({ atoms, bonds, inferred }) {
+  const center = ["x", "y", "z"].map((key) => {
+    const values = atoms.map((a) => a[key]);
     return (Math.min(...values) + Math.max(...values)) / 2;
   });
-  const span = Math.max(1.2, ...points.map((a) => Math.hypot(a.x - cx, a.y - cy, a.z - cz)));
-  const atoms = points.map(({ element: el, x, y, z }) => ({
-    el, x: (x - cx) / span, y: (y - cy) / span, z: (z - cz) / span,
-    col: COLORS[el] ?? "#94a3b8", rad: RADII[el] ?? 1.08,
-  }));
-  const summary = `${some(atoms.length, "atom")} · ${some(bonds.length, "bond")}${inferred ? " (inferred)" : ""}`;
-  let [q, zoom, labels, drag] = [norm(INIT_Q), 1, false, null];
-
-  const stepZoom = (f) => { zoom = Math.max(0.4, Math.min(3.5, zoom * f)); draw(); };
-  const reset = () => { q = norm(INIT_Q); zoom = 1; draw(); };
-  const toggleLabels = () => { labels = !labels; labelBtn.setAttribute("aria-pressed", String(labels)); draw(); };
-  const keys = {
-    ArrowLeft: () => { q = turn(q, -0.15, 0); draw(); }, ArrowRight: () => { q = turn(q, 0.15, 0); draw(); },
-    ArrowUp: () => { q = turn(q, 0, -0.15); draw(); }, ArrowDown: () => { q = turn(q, 0, 0.15); draw(); },
-    "+": () => stepZoom(1.2), "=": () => stepZoom(1.2), "-": () => stepZoom(1 / 1.2), _: () => stepZoom(1 / 1.2),
-    0: reset, r: reset, R: reset, l: toggleLabels, L: toggleLabels,
-  };
-  const labelBtn = h("button", { type: "button", "aria-pressed": "false", onclick: toggleLabels }, "Labels");
-  const canvas = h("canvas.molecule-stage", {
-    width: WIDTH, height: HEIGHT, tabindex: "0", role: "img",
-    "aria-label": `3D molecule, ${summary}. Drag or use arrow keys to rotate, plus or minus to zoom, zero to reset.`,
-    onkeydown: (e) => {
-      if (e.ctrlKey || e.metaKey || e.altKey || !Object.hasOwn(keys, e.key)) return;
-      e.preventDefault(); e.stopPropagation(); keys[e.key]();
-    },
+  const counts = new Map();
+  const model = atoms.map(({ element: elem, x, y, z }, index) => {
+    counts.set(elem, (counts.get(elem) || 0) + 1);
+    return { elem, index, x: x - center[0], y: y - center[1], z: z - center[2],
+      color: colors[elem] ?? 0xaf97de, bonds: [], bondOrder: [] };
   });
-
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw Error("Canvas unavailable.");
+  // 3Dmol tessellates aromatic dashes by length. Bound their count even
+  // for files with extreme coordinates and explicit, very long bonds.
+  let dashLength = 0.1;
+  for (const [i, j, order] of bonds) {
+    if (order === 4) {
+      const a = model[i], b = model[j];
+      dashLength = Math.max(dashLength, Math.hypot(a.x-b.x, a.y-b.y, a.z-b.z) / 16);
+    }
+    for (const [a, b] of [[i, j], [j, i]]) {
+      model[a].bonds.push(b);
+      model[a].bondOrder.push(order === 4 ? 1.5 : order);
+    }
+  }
+  const span = Math.max(...model.map((a) => Math.hypot(a.x, a.y, a.z)));
+  const summary = `${some(atoms.length, "atom")} · ${some(bonds.length, "bond")}${inferred ? " (inferred)" : ""}`;
+  const rank = (key) => !counts.has("C") ? 0 : key === "C" ? 0 : key === "H" ? 1 : 2;
+  const formula = [...counts].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
+    .map(([el, n]) => [el, n > 1 && h("sub", null, n)]);
+  let view, q = initial, zoom = 1, mode = 0, labels = false, light = false;
+  const stage = h("div.molecule-scene", { title: "Drag or use arrow keys to rotate · Scroll or pinch to zoom · 0 to reset" });
+  const btn = (name, text, onclick) => h("button", { type: "button", "aria-label": name, title: name, onclick }, text);
+  const pressed = (button, on) => button.setAttribute("aria-pressed", String(on));
+  const modes = ["Ball & stick", "Sticks", "Spheres"].map((name, i) => btn(name, name, () => { mode = i; paint(); }));
+  const label = btn("Labels", "Aa", () => { labels = !labels; paint(); });
+  const contrast = btn("Light background", icon("contrast"), () => { light = !light; paint(); });
+  const magnify = (f) => { zoom = Math.max(0.3, Math.min(6, zoom * f)); draw(); };
+  const reset = () => { zoom = 1; q = initial; draw(); };
+  const root = h("oms-molecule.molecule", null,
+    h("div.molecule-head", null, h("div", null, h("strong", null, formula), h("small", null, summary)),
+      h("div.molecule-actions", null, label, contrast)), stage,
+    h("div.molecule-tools", { role: "group", "aria-label": "Molecule controls" },
+      h("div", null, modes), h("div", null, btn("Zoom out", "−", () => magnify(1 / 1.2)),
+        btn("Zoom in", "+", () => magnify(1.2)), btn("Reset view", icon("reset"), reset))));
+  const radius = (a) => mode === 2 ? radii[a.elem] || 1.7 : mode === 1 && a.bonds.length ? 0.18 : a.elem === "H" ? 0.28 : 0.41;
+  let halfWidth, fallback;
   function draw() {
-    ctx.clearRect(0, 0, WIDTH, HEIGHT);
-    const [w, x, y, z] = q;
-    const m = [
-      1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w),
-      2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w),
-      2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y),
-    ];
-    const scale = Math.min(WIDTH, HEIGHT) * 0.36 * zoom;
-    const baseR = Math.max(5.5, Math.min(44, (scale / Math.cbrt(atoms.length)) * 0.28));
-    const proj = atoms.map((a) => {
-      const rx = m[0] * a.x + m[1] * a.y + m[2] * a.z, ry = m[3] * a.x + m[4] * a.y + m[5] * a.z, rz = m[6] * a.x + m[7] * a.y + m[8] * a.z;
-      const p = 4.5 / Math.max(0.8, 4.5 - rz);
-      return { a, sx: WIDTH / 2 + rx * scale * p, sy: HEIGHT / 2 - ry * scale * p, rz, r: baseR * a.rad * p };
-    });
-    const list = [
-      ...proj.map((p) => ({ kind: 0, z: p.rz, p })),
-      ...bonds.map(([i, j, order]) => ({ kind: 1, z: (proj[i].rz + proj[j].rz) / 2, a: proj[i], b: proj[j], order })),
-    ].sort((u, v) => u.z - v.z || v.kind - u.kind);
+    if (!stage.clientHeight) return;
+    const extent = halfWidth * Math.max(1, stage.clientWidth / stage.clientHeight) / (0.86 * zoom);
+    if (view) {
+      // Orthographic half-width = camera distance * tan(field of view).
+      view.setView([0, 0, 0, 150 - extent / Math.tan(Math.PI / 9), ...q]);
+    } else if (fallback) flat(fallback, model, bonds, radius, q, extent, labels);
+  }
+  function paint() {
+    halfWidth = Math.max(0.6, ...model.map((a) => Math.hypot(a.x, a.y, a.z) + radius(a)));
+    root.classList.toggle("paper", light);
+    pressed(contrast, light); pressed(label, labels);
+    modes.forEach((b, i) => pressed(b, i === mode));
+    if (view) {
+      view.setBackgroundColor(light ? 0xf5f7fa : 0x111923);
+      view.removeAllLabels();
+      const style = mode === 2 ? { sphere: {} } : { stick: { radius: mode ? 0.18 : 0.115, dashedBondConfig: { dashLength } } };
+      if (!mode) style.sphere = { radius: 0.41 };
+      view.setStyle({}, style);
+      if (!mode) view.addStyle({ elem: "H" }, { sphere: { radius: 0.28 } });
+      if (mode === 1) view.addStyle({ bonds: 0 }, { sphere: { radius: 0.41 } });
+      if (labels) view.addPropertyLabels("elem", {}, { font: "sans-serif", fontSize: 14, fontColor: "white",
+        backgroundColor: "#18212c", backgroundOpacity: 0.8, borderThickness: 0, alignment: "center" });
+      view.render();
+    }
+    draw();
+  }
+  root.start = () => {
+    try {
+      view = new GLViewer(stage, { orthographic: true, nomouse: true, disableFog: true, antialias: true,
+        rows: 1, cols: 1, row: 0, col: 0, backgroundColor: 0x111923 });
+      view.addModel().addAtoms(model);
+      view.setSlab(-span - 5, span + 5);
+      paint();
+    } catch {
+      view?.destroy(); view = null;
+      fallback = h("canvas"); stage.replaceChildren(fallback);
+      paint();
+    }
+    const canvas = stage.querySelector("canvas");
+    canvas.className = "molecule-stage";
+    canvas.tabIndex = 0;
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", `3D molecule, ${summary}. ${stage.title}`);
+    root.dataset.engine = view ? "3dmol" : "canvas";
+    const resize = new ResizeObserver(draw);
+    resize.observe(stage);
+    const pointers = new Map();
+    const distance = () => { const [a, b] = pointers.values(); return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY); };
+    canvas.onpointerdown = (e) => {
+      if (e.button || pointers.size >= 2) return;
+      canvas.setPointerCapture(e.pointerId); pointers.set(e.pointerId, e);
+    };
+    canvas.onlostpointercapture = (e) => pointers.delete(e.pointerId);
+    canvas.onpointermove = (e) => {
+      const last = pointers.get(e.pointerId);
+      if (!last || !canvas.hasPointerCapture(e.pointerId)) return;
+      const before = pointers.size === 2 && distance();
+      pointers.set(e.pointerId, e);
+      if (before) return magnify(distance() / before);
+      q = turn(q, (e.clientY - last.clientY) * 0.005, (e.clientX - last.clientX) * 0.005); draw();
+    };
+    canvas.onwheel = (e) => {
+      if (e.ctrlKey || e.metaKey) return;
+      e.preventDefault(); magnify(Math.exp(-Math.max(-120, Math.min(120, e.deltaY)) * 0.002));
+    };
+    canvas.onkeydown = (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const rotate = (x, y) => { q = turn(q, x, y); draw(); };
+      const keys = { ArrowUp: () => rotate(-0.1, 0), ArrowDown: () => rotate(0.1, 0),
+        ArrowLeft: () => rotate(0, -0.1), ArrowRight: () => rotate(0, 0.1),
+        "+": () => magnify(1.2), "=": () => magnify(1.2), "-": () => magnify(1 / 1.2),
+        "0": reset, r: reset, l: () => label.click() };
+      const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+      if (!Object.hasOwn(keys, key)) return;
+      e.preventDefault(); e.stopPropagation(); keys[key]();
+    };
+    return () => { resize.disconnect(); view?.destroy(); view = fallback = null; stage.replaceChildren(); };
+  };
+  return root;
+}
 
-    for (const item of list) {
-      if (item.kind) {
-        const { a, b, order } = item, len = Math.hypot(b.sx - a.sx, b.sy - a.sy);
-        // Keep each stroke off the label of the more distant atom too.
-        if (len < a.r + b.r) continue;
-        const [nx, ny] = [-(b.sy - a.sy) / len, (b.sx - a.sx) / len];
-        const sw = Math.max(1.8, Math.min(a.r, b.r) * (order > 1 ? 0.24 : 0.36));
-        const [mx, my] = [(a.sx + b.sx) / 2, (a.sy + b.sy) / 2];
-        ctx.lineCap = "butt";
-        OFFSETS[order].forEach((off, idx) => {
-          const [ox, oy] = [nx * off * sw, ny * off * sw];
-          const ax = a.sx + ox + ny * a.r * 0.9, ay = a.sy + oy - nx * a.r * 0.9;
-          const bx = b.sx + ox - ny * b.r * 0.9, by = b.sy + oy + nx * b.r * 0.9;
-          ctx.setLineDash(order === 4 && idx === 1 ? [sw * 2, sw * 1.4] : []);
-          seg(ctx, ax, ay, bx, by, "rgba(15,23,42,0.28)", sw + 1.6);
-          if (a.a.col === b.a.col) seg(ctx, ax, ay, bx, by, tint(a.a.col, 0, 0.1), sw);
-          else {
-            seg(ctx, ax, ay, mx + ox, my + oy, tint(a.a.col, 0, 0.1), sw);
-            seg(ctx, mx + ox, my + oy, bx, by, tint(b.a.col, 0, 0.1), sw);
-          }
-        });
-        ctx.setLineDash([]);
-      } else {
-        const { a, sx, sy, r } = item.p;
-        const g = ctx.createRadialGradient(sx - r * 0.32, sy - r * 0.32, r * 0.08, sx, sy, r);
-        g.addColorStop(0, tint(a.col, 255, 0.6)); g.addColorStop(0.55, a.col); g.addColorStop(1, tint(a.col, 0, 0.42));
-        ctx.beginPath(); ctx.arc(sx, sy, r, 0, Math.PI * 2);
-        ctx.fillStyle = g; ctx.fill(); ctx.strokeStyle = "rgba(15,23,42,0.35)"; ctx.lineWidth = 1; ctx.stroke();
-        if (labels && r >= 7) {
-          ctx.fillStyle = LIGHT.has(a.el) ? "#111827" : "#ffffff";
-          ctx.font = `600 ${Math.round(Math.max(9, r * 0.92))}px system-ui, sans-serif`;
-          ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(a.el, sx, sy + 0.5);
-        }
+// A lightweight projection for browsers without WebGL. Same camera and controls.
+function flat(canvas, atoms, bonds, radius, [x,y,z,w], extent, labels) {
+  const ctx = canvas.getContext("2d");
+  canvas.width = canvas.clientWidth * 2; canvas.height = canvas.clientHeight * 2;
+  const scale = canvas.width / (2 * extent);
+  const points = atoms.map((a) => {
+    const u = y*a.z-z*a.y, v = z*a.x-x*a.z, t = x*a.y-y*a.x;
+    return { a, x: canvas.width/2 + scale*(a.x+2*(w*u+y*t-z*v)), y: canvas.height/2 - scale*(a.y+2*(w*v+z*u-x*t)),
+      z: a.z+2*(w*t+x*v-y*u), r: radius(a)*scale, color: `#${a.color.toString(16).padStart(6, "0")}` };
+  });
+  ctx.lineCap = "round";
+  for (const [i,j,order] of bonds) {
+    const a = points[i], b = points[j], n = order === 4 ? 2 : order;
+    const length = Math.hypot(b.x-a.x,b.y-a.y) || 1;
+    ctx.lineWidth = Math.max(1, scale*0.23/n);
+    for (let k = 0; k < n; k++) {
+      const d = (k-(n-1)/2)*ctx.lineWidth*1.8/length;
+      const dx = d*(a.y-b.y), dy = d*(b.x-a.x);
+      for (const p of [a,b]) {
+        ctx.strokeStyle = p.color; ctx.beginPath(); ctx.moveTo(p.x+dx,p.y+dy);
+        ctx.lineTo((a.x+b.x)/2+dx,(a.y+b.y)/2+dy); ctx.stroke();
       }
     }
   }
-
-  canvas.addEventListener("pointerdown", (e) => {
-    if (e.button || !e.isPrimary) return;
-    canvas.setPointerCapture(e.pointerId);
-    drag = { id: e.pointerId, x: e.clientX, y: e.clientY };
-  });
-  canvas.addEventListener("pointermove", (e) => {
-    if (drag?.id !== e.pointerId || !canvas.hasPointerCapture(e.pointerId)) return;
-    q = turn(q, (e.clientX - drag.x) * 0.01, (e.clientY - drag.y) * 0.01);
-    drag.x = e.clientX; drag.y = e.clientY; draw();
-  });
-  canvas.addEventListener("lostpointercapture", () => { drag = null; });
-
-  draw();
-  return h("div.molecule", null, canvas,
-    h("div.molecule-tools", { role: "group", "aria-label": "Molecule controls" },
-      h("span", null, summary),
-      h("button", { type: "button", "aria-label": "Zoom in", onclick: () => stepZoom(1.2) }, "+"),
-      h("button", { type: "button", "aria-label": "Zoom out", onclick: () => stepZoom(1 / 1.2) }, "−"),
-      labelBtn, h("button", { type: "button", "aria-label": "Reset view", onclick: reset }, "Reset")),
-    h("small.quiet", null, "Drag or use arrow keys to rotate. Geometry only · ", inferred ? "bonds estimated from distances." : "charge and stereochemistry not shown."));
+  for (const {a,x,y,r,color} of points.sort((a,b) => a.z-b.z)) {
+    const g = ctx.createRadialGradient(x-r*0.35,y-r*0.4,0,x,y,r);
+    g.addColorStop(0,"white"); g.addColorStop(0.35,color); g.addColorStop(1,"#243040");
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x,y,r,0,2*Math.PI); ctx.fill();
+    if (labels) { ctx.font = "bold 24px sans-serif"; ctx.textAlign = "center"; ctx.fillStyle = "#111923"; ctx.fillText(a.elem,x,y+8); }
+  }
 }

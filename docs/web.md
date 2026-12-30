@@ -645,11 +645,21 @@ reports may not fit the viewer's element limits.
 
 **Molecules.** Try `[Water](artifacts/water.xyz)` with one XYZ frame (count,
 comment, then `element x y z` in ångströms), or an MDL V2000 MOL or single SDF record.
-Drag or use arrow keys to rotate, **+**/**−** to zoom, **Labels** for element symbols and
-**Reset** for the initial view. This shows geometry, not a chemical validation: XYZ single
+Choose **Ball & stick**, **Sticks** or **Spheres**. Drag or use arrow keys to rotate, pinch,
+scroll or press **+**/**−** to zoom and press **0** to reset. **Aa** toggles element labels;
+the half-circle toggles the background. The formula counts atoms present in the file,
+not implicit hydrogens. This shows geometry, not a chemical validation: XYZ single
 bonds are estimated by distance for common elements only. V2000 uses explicit bonds; charges,
 stereo markers and metadata aren't depicted. Flat coordinates stay flat. Maximum 256 KiB,
 512 atoms and 1,024 bonds. No library or data is fetched from a third party.
+
+The molecule tab loads the local 3Dmol.js 3.0.0 WebGL viewer only when needed. Without
+WebGL it uses a simpler canvas projection with approximate occlusion and bond styles.
+Closing or hiding a tab releases the renderer; switching tabs preserves the view.
+`python3 scripts/vendor-3dmol.py FILE` rebuilds the viewer and license from the pinned
+npm tarball. The changes remove automatic page scanning and string callbacks, limit the
+exports and adjust shader lighting. See `ui/3dmol/LICENSE.txt` and `NOTICES.txt` under
+`crates/oms-cli/src/web/` for redistribution notices.
 
 **JavaScript.** `.js` opens as text. **Plot function** reads a limited numeric expression
 such as `export default (x, t) => Math.sin(x * t);` with an adjustable `t`. It samples
