@@ -4395,19 +4395,23 @@ can be seen. Work of hours, or for which another computer is needed, was not com
 
 **A GPU in plain words.** A CUDA program was to run while this computer's GPU was taken, with no
 machine named. OMS found one on another computer in three of three trials, in about a minute
-each, and every total equalled the reference that a CPU had computed.
+each (58, 62 and 62 s; twice an RTX 3090, once an RTX 4070 Ti SUPER), and every total equalled the
+reference that a CPU had computed. The main read 66,717 to 92,963 tokens.
 
 ### Ending a stage in a long goal (2026-12-30)
 
 251 compactions were in the user's own sessions, 231 of them in sessions with a goal. A model of
 the requests after 2026-12-24 says what a cut at the first end of a turn above 160,000 tokens
 would save: 10.8% of the list price with a summary as it is now, 12.8% with a handoff to a new
-session. That is an estimate and not a trial, and says nothing about what a cut loses. Two points
+session. It assumes that work goes on from 45,000 tokens after a summary and 25,000 after a handoff,
+and that cached input costs a tenth and output six times as much as fresh input. That is an estimate
+and not a trial, and says nothing about what a cut loses. Two points
 are too little for a second way of doing the same, so a goal does not hand itself over;
 `oms_handoff` stays for when the user asks.
 
-What no goal could use was a scheduled agent: in 83 calls that set a schedule none had one, as each
-asked for a yes in a dialog that closes after two minutes. What runs once needs none now. One live
+Scheduled agents were not used at all: in 83 calls that set a schedule none had one. Probably that
+is because each needed a yes in a dialog that closes after two minutes, though no call tried it.
+What runs once needs none now. One live
 trial, Astra as the main and Codex as the worker: asked in plain words to have a file checked in a
 minute and to end at once, the main set it without a dialog in 8 s and Pi was closed. The check
 began on time, found the planted rounding fault, and changed no file.
