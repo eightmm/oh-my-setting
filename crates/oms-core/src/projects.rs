@@ -2,7 +2,6 @@
 //! and run ids only, never a task or what a run said. It reads files and nothing else,
 //! no Git, no SSH and no model, so it can be asked for often.
 use crate::{
-    bench,
     goal::{self, State},
     remote,
     runs::orphaned,
@@ -29,8 +28,6 @@ pub const WEEK: i64 = 7 * 86_400;
 pub const DAY: i64 = 86_400;
 /// Run ids given with each count, the newest first.
 const IDS: usize = 3;
-/// Only enrich the first few rows after ranking, regardless of project count.
-const BENCH_TOP: usize = 5;
 /// How long the place of a directory is kept: a new repository or worktree shows within it.
 const KEEP_FOR: Duration = Duration::from_secs(60);
 /// Places kept at most; beyond that the old ones go.
@@ -222,6 +219,15 @@ pub fn place(cwd: &Path) -> Place {
     found
 }
 
+/// Paths for a command in this checkout, not another worktree of the same project.
+/// No directory is created by opening a session or asking for a command.
+pub fn output_paths(cwd: &Path) -> [(&'static str, PathBuf); 2] {
+    let (main, linked) = find(cwd);
+    let root = linked.unwrap_or(main);
+    let artifacts = root.join("artifacts");
+    [("OMS_PROJECT_ROOT", root), ("OMS_ARTIFACTS", artifacts)]
+}
+
 fn find(cwd: &Path) -> Place {
     for dir in cwd.ancestors() {
         let git = dir.join(".git");
@@ -332,8 +338,7 @@ fn common(root: &Path) -> Option<PathBuf> {
     common.canonicalize().ok()
 }
 
-/// What `remote::place` makes of a project: the key of its remote jobs and benchmark
-/// records.
+/// What `remote::place` makes of a project: the key of its remote jobs.
 pub(crate) fn key(root: &Path) -> Option<String> {
     if !root.is_absolute() {
         return None;
@@ -612,20 +617,14 @@ fn gather(
             std::cmp::Reverse(p.active_at),
         )
     });
-    for (i, p) in projects.iter_mut().enumerate() {
-        let there = registry.is_none_or(|r| r.answers(Path::new(&p.root)));
-        let bench_at = if i < BENCH_TOP && there {
-            bench::activity(store, Path::new(&p.root), now - WEEK, now)
-        } else {
-            None
-        };
-        p.summary = summary(p, now, bench_at);
+    for p in &mut projects {
+        p.summary = summary(p, now);
     }
     projects
 }
 
 /// What waits for the user first, then what goes on, then what is around it.
-fn summary(p: &Project, now: i64, bench_at: Option<i64>) -> String {
+fn summary(p: &Project, now: i64) -> String {
     let n = |count: u32, one: &str, many: &str| match count {
         0 => None,
         1 => Some(format!("1 {one}")),
@@ -644,7 +643,6 @@ fn summary(p: &Project, now: i64, bench_at: Option<i64>) -> String {
         n(p.sessions.len() as u32, "session", "sessions"),
         p.changed_at
             .map(|at| format!("changed {} ago", ago(now - at))),
-        bench_at.map(|at| format!("bench {} ago", ago(now - at))),
         n(p.worktrees, "worktree", "worktrees").map(|w| format!("+{w}")),
     ];
     let parts: Vec<String> = parts.into_iter().flatten().collect();
@@ -1057,79 +1055,6 @@ mod tests {
         assert_eq!(live(&s(&repo)), ("repo", 2, 9));
         assert_eq!(live(&s(&twin)), ("repo", 1, 2));
         assert_eq!(live(&unseen), ("repo", 1, 1));
-        // Same names, distinct histories. Malformed, old and future records
-        // do not replace recent activity. Only its age reaches the summary.
-        let record = |at: i64| {
-            format!(
-                r#"{{"name":"SECRET","metric":"runtime","value":1.0,"lower":false,"command":"SECRET COMMAND","machine":"local","changed":0,"started_at":{at},"secs":1,"exit":0}}"#
-            )
-        };
-        let put = |dir: &Path, data: String| {
-            let key = crate::remote::place("repo", &dir.join(".git"));
-            fs::write(store.bench().join(format!("{key}.jsonl")), data).unwrap();
-        };
-        put(
-            &repo,
-            format!(
-                "{}\n{}\ngarbage\n{}\n",
-                "x".repeat(100_000),
-                record(now - 7200),
-                record(now + 1)
-            ),
-        );
-        put(&twin, record(now - 3 * DAY));
-        let all = overview(&store, &s(&plain), vec![], now);
-        let row = |path: &Path| &all.iter().find(|p| p.root == s(path)).unwrap().summary;
-        assert!(row(&repo).contains("bench 2h ago"));
-        assert!(row(&twin).contains("bench 3d ago"));
-        assert!(!row(Path::new(&unseen)).contains("bench"));
-        assert!(!serde_json::to_string(&all).unwrap().contains("SECRET"));
-        let activity = || bench::activity(&store, &repo, now - WEEK, now);
-        put(&repo, record(now - WEEK - 1));
-        assert_eq!(activity(), None);
-        put(&repo, format!("{}\n{}", record(now), "x".repeat(100_000)));
-        assert_eq!(activity(), None, "do not read past the tail");
-        let path = |dir: &Path| {
-            store.bench().join(format!(
-                "{}.jsonl",
-                crate::remote::place("repo", &dir.join(".git"))
-            ))
-        };
-        fs::remove_file(path(&repo)).unwrap();
-        std::os::unix::fs::symlink(path(&twin), path(&repo)).unwrap();
-        assert_eq!(activity(), None, "do not follow another project's file");
-        let sessions = (0..BENCH_TOP + 1)
-            .map(|i| {
-                let dir = top.join(format!("rank{i}/repo"));
-                repo_at(&dir);
-                put(&dir, record(now));
-                Session {
-                    name: format!("rank{i}"),
-                    directory: s(&dir),
-                    terminals: 1,
-                    used_at: now - i as i64,
-                }
-            })
-            .collect();
-        let ranked = overview(&store, &s(&plain), sessions, now);
-        assert!(
-            ranked
-                .iter()
-                .take(BENCH_TOP)
-                .any(|p| p.summary.contains("bench"))
-        );
-        assert!(
-            ranked
-                .iter()
-                .skip(BENCH_TOP)
-                .any(|p| p.root.contains("/rank"))
-        );
-        assert!(
-            ranked
-                .iter()
-                .skip(BENCH_TOP)
-                .all(|p| !p.summary.contains("bench"))
-        );
         let _ = fs::remove_dir_all(&top);
     }
 }

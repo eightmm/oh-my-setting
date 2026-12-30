@@ -12,7 +12,6 @@ use crate::{
 };
 use std::{
     collections::HashMap,
-    ffi::OsString,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
@@ -249,14 +248,8 @@ impl<'a> Link<'a> {
         let args = OPTIONS.iter().copied();
         let args = args.chain(["--", host, SHELL]);
         let spec = Spec {
-            program: "ssh".into(),
-            args: args.map(OsString::from).collect(),
-            env: process::helper_env(&[]),
-            merged: false,
-            cwd: "/".into(),
             stdin: text.into_bytes(),
-            hold_stdin: false,
-            timeout: LONGEST,
+            ..Spec::helper("ssh", args, LONGEST)
         };
         let (stop, cancel) = watch::channel(false);
         let last = AtomicBool::new(false);
@@ -344,14 +337,9 @@ impl<'a> Link<'a> {
             &what,
         ];
         let (status, _, err) = process::capture(Spec {
-            program: "git".into(),
-            args: args.map(Into::into).into(),
             env: process::helper_env(&env),
-            merged: false,
             cwd: code.repo.clone(),
-            stdin: Vec::new(),
-            hold_stdin: false,
-            timeout: PUSH,
+            ..Spec::helper("git", args, PUSH)
         })
         .await?;
         let hint = match err.contains("bad line length character") {

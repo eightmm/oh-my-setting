@@ -47,9 +47,10 @@ pub enum GroupStatus {
     Interrupted,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PartState {
+    #[default]
     Waiting,
     Running,
     Succeeded,
@@ -61,7 +62,7 @@ pub enum PartState {
     Interrupted,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Part {
     /// The account asked, or the part's number from 1.
     pub label: String,
@@ -713,14 +714,7 @@ impl Manager {
                 0 => id.clone(),
                 n => format!("{id} #{}", n + 1),
             },
-            task: String::new(),
-            scope: Vec::new(),
-            after: Vec::new(),
-            runs: Vec::new(),
-            reused_from: None,
-            state: PartState::Waiting,
-            error: None,
-            outside: Vec::new(),
+            ..Part::default()
         };
         let mut group = self.new_group(
             GroupKind::Independent,
@@ -921,11 +915,7 @@ impl Manager {
                 task: crate::scrub::redact(task.task.trim()).into_owned(),
                 scope,
                 after: task.after.clone(),
-                runs: Vec::new(),
-                reused_from: None,
-                state: PartState::Waiting,
-                error: None,
-                outside: Vec::new(),
+                ..Part::default()
             });
         }
         // Before the group has a directory: one without a record is never pruned.
@@ -1889,14 +1879,8 @@ mod tests {
             .iter()
             .map(|l| Part {
                 label: (*l).into(),
-                task: String::new(),
-                scope: Vec::new(),
-                after: Vec::new(),
-                runs: Vec::new(),
-                reused_from: None,
                 state: PartState::Succeeded,
-                error: None,
-                outside: Vec::new(),
+                ..Part::default()
             })
             .collect()
     }

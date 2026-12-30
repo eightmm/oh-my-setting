@@ -1,15 +1,17 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
-import { clean, h, icon, morph, span } from "./dom.js";
+import { clean, h, icon, morph, restoreSize, span, textSize } from "./dom.js";
 import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
 import { formulas } from "./math.js";
 import { change } from "./project.js";
-import { mark, note, sidebar, title } from "./parts.js";
+import { Opening } from "./act.js";
+import { keepCollapsedProjects, mark, note, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
-import { keepPanel } from "./console.js";
+import { keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
-import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
+import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
+import { clusters } from "./computers.js";
 import { runView } from "./run.js";
 import { talk } from "./talk.js";
 
@@ -21,11 +23,20 @@ const LINKS = [["#/", "Overview", "o"], ["#/inbox", "Inbox", "i"], ["#/projects"
   ["#/machines", "Machines", "m"], ["#/jobs", "Jobs", "j"], ["#/usage", "Usage", "u"]];
 /// What is on screen is asked for again this often, as goals and sessions send no event.
 const EVERY = 60_000;
+/// The popovers beside the brand.
+const PANELS = ["computer", "clusters", "plans"];
 
 let view = null;
 let here = null; // the address the view was made for
 let session = "unknown"; // or "in" or "out"
 let trouble = null; // why a login failed
+let creation = new Opening("sidebar", draw);
+
+function addSession(p) {
+  document.querySelector("#switcher:popover-open")?.hidePopover();
+  const page = here;
+  creation.fresh(p, (s) => { if (here === page) location.hash = to.session(s.id); });
+}
 
 // ---- Address
 
@@ -50,6 +61,8 @@ function route() {
     return;
   }
   document.querySelector("#switcher:popover-open")?.hidePopover();
+  for (const id of PANELS) document.querySelector(`#${id}:popover-open`)?.hidePopover();
+  creation.said = null;
   const next = parts();
   const same = here && next[0] === "run" && here[0] === "run" && next[1] === here[1];
   const from = here && `#/${here.map(encodeURIComponent).join("/")}`;
@@ -84,6 +97,8 @@ addEventListener("hashchange", () => { clearTimeout(noted); route(); });
 // ---- Login
 
 async function login(code) {
+  creation.close();
+  creation = new Opening("sidebar", draw);
   session = "asking";
   trouble = null;
   draw();
@@ -95,6 +110,7 @@ async function login(code) {
     setTheme(chosen);
     notices.keep(level);
     notices.putBack(put);
+    keepCollapsedProjects();
     box.putBack();
     saveSide();
     keepPanel();
@@ -123,6 +139,7 @@ function leave() {
   stopDrag(false);
   if (session === "out") return;
   session = "out";
+  creation.close();
   applySide();
   want(null);
   view?.close?.();
@@ -158,6 +175,10 @@ function setTheme(name) {
   try { localStorage.setItem("oms-theme", name); } catch { /* it then lasts until the page is closed */ }
   document.documentElement.dataset.theme = name;
 }
+
+// Sizes of words, kept in this browser. Who draws the terminal hears the event and fits it anew.
+const SIZES = [["chat", "Chat text"], ["panel", "Panel text"], ["terminal", "Terminal text"]];
+for (const [key] of SIZES) restoreSize(key);
 
 /// The project that the page is about, also where it shows a conversation of it.
 const inside = () => (["project", "change"].includes(here[0]) ? here[1] : view.project?.());
@@ -281,9 +302,16 @@ addEventListener("resize", () => {
   applySide();
 });
 
+/// A button and its popover, which is filled, and asks for anything, only while it is open.
+const panel = (id, name, about, drawing, content) => [
+  h("button.side-computer", { type: "button", popovertarget: id, "aria-label": name, title: name }, icon(drawing)),
+  h("div.computer", { id, popover: "auto", "aria-label": about, "data-key": id }, document.querySelector(`#${id}:popover-open`) && content()),
+];
+
 function frame() {
   const over = use("/overview").data;
-  const projects = sidebar(over?.projects, inside(), here[0] === "session", here[0] === "session" ? here[1] : null);
+  const projects = sidebar(over?.projects, inside(), here[0] === "session", here[0] === "session" ? here[1] : null,
+    { start: addSession, busy: creation.busy, redraw: () => draw(true) });
   projects.id = "switcher";
   if (compact.matches) projects.setAttribute("popover", "auto");
   const on = `#/${here.slice(0, 1).join("")}`;
@@ -303,6 +331,16 @@ function frame() {
       h("div.head", null,
         h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": "Projects and sessions" }, icon("sessions")),
         h("a.brand", { href: "#/" }, "OMS"),
+        panel("computer", "Computer", "Computer resources", "machines", () => [
+          h("div.more-readings", null, [["clusters", "Clusters"], ["plans", "Plans"]].map(([id, name]) =>
+            h("button", { type: "button", onclick: () => {
+              document.getElementById("computer").hidePopover();
+              document.getElementById(id).showPopover();
+            } }, name))),
+          resources(inside()),
+        ]),
+        panel("clusters", "Clusters", "Clusters", "clusters", () => clusters(draw)),
+        panel("plans", "Plans", "Plans", "plans", remaining),
         h("button.side-toggle", {
           type: "button",
           "data-key": "side-toggle",
@@ -320,6 +358,7 @@ function frame() {
         h("div.tail", null,
           h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
             [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, word)))),
+          SIZES.map(([key, text]) => h("label", null, h("span", null, text), textSize(key, text, draw))),
           h("button.help", { type: "button", onclick: help }, "Keys"),
           h("button", { type: "button", onclick: logout }, "Log out"))),
       h("div.side-resize", {
@@ -338,6 +377,8 @@ function frame() {
       })),
     // Its place stays, or what follows would be drawn anew and a field in it lose the focus.
     h("main", { id: "main" }, h("div", { "data-key": "lost" }, net.lost && note("bad", `No connection for ${span(Date.now() / 1000 - net.lost)}. What you see is from before; it is refreshed when the server answers.`)),
+      h("div.side-open", { "data-key": "side-open" }, (creation.busy || creation.said) && [creation.told({}, "open"),
+        creation.said && h("button", { type: "button", onclick: () => { creation.said = null; draw(); } }, "Dismiss")]),
       view.render()),
   ];
 }
@@ -368,7 +409,8 @@ function draw(at) {
   formulas(main, draw, view.eye?.());
   view.drawn?.(main);
   // A project of the sidebar that was put away, or taken out again, is another node now.
-  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector("a");
+  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector(
+    focus.matches(".proj-add") ? ".proj-add" : focus.matches(".proj-toggle") ? ".proj-toggle" : "a");
   if (again) {
     const fold = again.closest("details");
     if (fold) fold.open = true;
@@ -394,6 +436,11 @@ function say() {
   spoken = text;
 }
 
+// Native light dismissal and Escape leave the terminal and its selection alone.
+document.addEventListener("toggle", (e) => {
+  if (PANELS.includes(e.target.id)) draw();
+}, true);
+
 // ---- Live
 
 const seen = () => document.visibilityState === "visible";
@@ -412,7 +459,7 @@ listenLive((name, e) => {
   else if (name === "run" || name === "gone") {
     if (name === "run") notices.heard(e);
     const about = [e.id, e.project_id].filter(Boolean).map(encodeURIComponent);
-    refreshShown((path) => SNAPSHOT.test(path) || path === "/jobs" || path.startsWith("/machines/") || (!/\/(patch|benchmarks|checkout|changes)$/.test(path) && path.split(/[/?]/).some((p) => about.includes(p))));
+    refreshShown((path) => SNAPSHOT.test(path) || path === "/jobs" || path.startsWith("/machines/") || (!/\/(patch|checkout|changes)$/.test(path) && path.split(/[/?]/).some((p) => about.includes(p))));
     view?.event?.(name, e);
     // Its project is new, and the server looks for it a few seconds later.
     if (name === "run" && !e.project_id) later ??= setTimeout(() => { later = null; if (seen()) refreshShown((path) => SNAPSHOT.test(path)); }, 5000);
@@ -449,12 +496,13 @@ setInterval(() => {
   if (!looked()) return;
   // What a session does sends no event to those who do not watch it.
   refreshShown((path) => path === "/sessions");
+  if (document.querySelector("#computer:popover-open")) refreshShown((path) => path === "/gpu" || path.startsWith("/resources"));
   draw();
 }, 5000);
 
 // ---- Keys
 
-const KEYS = [["/", "search"], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["j / k", "next, previous row"], ["Enter", "open the row"], ["Ctrl+Enter", "send to Pi"],
+const KEYS = [["/", "search"], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["j / k", "next, previous row"], ["Enter", "send in chat or open a row"], ["Ctrl+Enter / Shift+Enter", "new line in chat"],
   ["Esc", "leave the search, close this, or go up"], ["?", "this list"]];
 
 function help() {

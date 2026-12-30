@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, bench, blocking, cluster, github, goal, machines, memory,
+    PROTOCOL_VERSION, VERSION, blocking, cluster, github, goal, machines, memory,
     process::Lines,
     projects, remote,
     runs::{Manager, Notice, Report, Task},
@@ -60,7 +60,6 @@ pub const METHODS: &[&str] = &[
     "memory.recall",
     "memory.save",
     "memory.forget",
-    "bench.recent",
     "schedule.set",
     "schedule.list",
     "shutdown",
@@ -92,25 +91,6 @@ struct Mine {
     #[serde(default)]
     failed: bool,
     since_secs: Option<i64>,
-    #[serde(default)]
-    refresh: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Fit {
-    cwd: String,
-    machine: Option<String>,
-    #[serde(default)]
-    gpus: u64,
-    gpu_type: Option<String>,
-    vram_gb: Option<u64>,
-    build_cache: Option<String>,
-    command: Option<String>,
-    cpus: Option<u64>,
-    memory_gb: Option<u64>,
-    hours: Option<u64>,
-    data: Option<String>,
     #[serde(default)]
     refresh: bool,
 }
@@ -967,27 +947,20 @@ impl Server {
                 json!({"clusters": all.clusters, "jobs": all.jobs, "text": text})
             }
             "machines.fit" => {
-                let p: Fit = parse(params)?;
-                let want = cluster::Want {
-                    gpus: p.gpus,
-                    gpu_type: p.gpu_type,
-                    vram_gb: p.vram_gb,
-                    build_cache: p.build_cache,
-                    command: p.command,
-                    cpus: p.cpus,
-                    memory_gb: p.memory_gb,
-                    hours: p.hours,
-                    data: p.data,
-                };
+                let cwd: String = parse(take(&mut params, "cwd").unwrap_or_default())?;
+                let machine: Option<String> =
+                    parse(take(&mut params, "machine").unwrap_or_default())?;
+                let refresh = take_opt(&mut params, "refresh")?;
+                let want: cluster::Want = parse(params)?;
                 let (store, cfg) = (&manager.store, &manager.machine_config()?);
                 let ask = cluster::Ask {
-                    machine: p.machine.as_deref(),
+                    machine: machine.as_deref(),
                     since: cluster::DAY,
-                    refresh: p.refresh,
+                    refresh: refresh.unwrap_or(false),
                     wait: WAIT,
                     now: false,
                 };
-                let all = cluster::fit(store, cfg, Path::new(&p.cwd), &want, &ask).await?;
+                let all = cluster::fit(store, cfg, Path::new(&cwd), &want, &ask).await?;
                 let text = cluster::verdicts(&want, &all).join("\n");
                 json!({"machines": all, "text": text})
             }
@@ -1033,14 +1006,6 @@ impl Server {
             "goal.update" => {
                 let (goal, next) = goal::update(manager, parse(params)?).await?;
                 json!({"goal": goal, "next": next})
-            }
-            "bench.recent" => {
-                let p: Place = parse(params)?;
-                let Ok((_, key)) = bench::project(Path::new(&p.cwd)).await else {
-                    return Ok(json!({"text": ""}));
-                };
-                let all = bench::load(&manager.store, &key);
-                json!({"text": bench::recent(&all, crate::now(), 5).join("\n")})
             }
             "memory.recall" | "memory.save" | "memory.forget" => {
                 memory_call(manager, method, params).await?

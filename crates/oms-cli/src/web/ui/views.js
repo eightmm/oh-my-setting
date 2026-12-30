@@ -2,12 +2,11 @@
 import { age, apart, count, h, icon, known, now, short, some, span, stamp, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button } from "./act.js";
-import { experiments } from "./bench.js";
 import { computers } from "./computers.js";
 import { Flow } from "./flow.js";
 import { changes, checkout, goals } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
-import { CLOSED, broke, choice, decides, empty, facts, flags, fold, ill, jobTable, lastly, line, liveRow, logins, mark, mobile, model, note, omsState, openIn, opens, part, projectRow, reads, runRow, section, sessionRow, stands, state, summary, table, taken, tile, title, to, troubles, unheard, unreached, waitingRow } from "./parts.js";
+import { CLOSED, broke, canOpenPi, choice, decides, empty, facts, flags, fold, ill, jobTable, lastly, line, liveRow, logins, mark, mobile, model, note, omsState, openIn, part, projectRow, reads, runRow, section, sessionRow, stands, state, summary, table, taken, tile, title, to, troubles, unheard, unreached, waitingRow } from "./parts.js";
 import { Today, offer } from "./today.js";
 
 const waitingList = (items) => h("div.rows", null, items.map((i) => waitingRow(i)));
@@ -134,7 +133,7 @@ function spent(groups) {
 }
 
 /// What is left of each plan and what a week used, above everything else on the main page.
-function remaining() {
+export function remaining() {
   return h("section.quota", { "data-key": "quota" },
     h("div.title", null, h("h2", null, "Left in your plans"), h("a", { href: "#/usage" }, "Usage")),
     part(use("/usage?days=7&by=provider&plans=1"), ({ summary: s, plans, unreported }) => {
@@ -338,24 +337,29 @@ function inUse(p, talks) {
   return p.now?.goals?.active > 0 ? "a goal in it is active" : null;
 }
 
-/// Leaving a project out of the list, and listing it again: each only after a question.
+/// Pinning a project, leaving it out of the list, and listing it again.
 function listing(p, actions) {
   if (reads() !== false) return null;
   const [verb, word, yes, meanwhile] = p.archived ? ["unarchive", "Restore to the list\u2026", "Restore project", "Restoring it\u2026"]
     : ["archive", "Archive\u2026", "Archive project", "Archiving it\u2026"];
   const talks = use("/sessions").data;
   const why = !p.archived && talks ? inUse(p, talks) : null;
-  const go = async () => {
-    await actions.send("list", p.archived ? "Restoring" : "Archiving", meanwhile, verb, {}, ({ result }) =>
-      ["good", result === "archived" ? "Archived. Nothing was deleted or stopped." : result === "restored" ? "Restored to the list." : "It was so already; nothing was changed."]);
+  const change = async (op, action, progress) => {
+    const done = { pinned: "Pinned to the top of the project list.", unpinned: "Unpinned.", archived: "Archived. Nothing was deleted or stopped.",
+      restored: "Restored to the list.", already: "It was so already; nothing was changed." };
+    await actions.send("list", action, progress, op, {}, ({ result }) => Object.hasOwn(done, result) ? ["good", done[result]] : ["warn", "Check the project list."]);
     refresh("/projects");
     refresh("/projects?all=1");
   };
+  const pin = () => p.pinned ? change("unpin", "Unpin", "Unpinning…") : change("pin", "Pin", "Pinning…");
+  const go = () => change(verb, yes, meanwhile);
   const question = () => ask(p.archived ? `Restore ${known(p.name)} to the list?` : `Archive ${known(p.name)}?`, [
     h("p", null, p.archived ? "It is listed again." : "It is left out of the project list and the overview. No file or run is deleted and nothing is stopped. You can restore it from this page."),
   ], yes, go);
   return section("Project list", null,
-    h("div.tools", null, button(word, question, actions.busy || why || (!p.archived && !talks))),
+    h("div.tools", null,
+      !p.archived && button(p.pinned ? "Unpin project" : "Pin project", pin, actions.busy),
+      button(word, question, actions.busy || why || (!p.archived && !talks))),
     why && h("p.note.quiet", null, `It cannot be archived while ${why}.`),
     actions.told({}, "list"));
 }
@@ -364,11 +368,10 @@ const WHERE = { here: "on this computer", gone: "its directory is gone", unreach
 
 export function project(id, draw) {
   const list = runList(id, draw);
-  const bench = experiments(id, draw);
   const opening = new Opening(id, draw);
   const listed = new Actions(id, draw, `/projects/${encodeURIComponent(id)}`);
   let name = id;
-  /// The conversations that are open in it, and a way to open one where there is none.
+  /// The conversations that are open in it, and ways to open one or start a new one.
   const talks = (p) => section("Pi sessions", null, part(use("/sessions"), (d) => {
     const mine = d.sessions.filter((s) => s.project_id === id);
     const old = d.others.filter((o) => o.project_id === id);
@@ -376,13 +379,17 @@ export function project(id, draw) {
     const rest = (p.now?.sessions ?? []).filter((s) => !known.has(s.name));
     const none = !mine.length && !old.length && !rest.length;
     const words = offer(p, opening, draw);
+    const canOpen = canOpenPi(p);
+    const fresh = !none || Boolean(words);
+    const go = (s) => { location.hash = to.session(s.id); };
     return [
       words,
       mine.length > 0 && h("div.rows", null, mine.map((s) => sessionRow(s))),
       old.map(unreached),
       rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at), ". No Pi answers there."))),
       none && empty("None open."),
-      none && !words && opens(p) && reads() === false && h("div.tools", null, button("Open Pi here\u2026", () => opening.ask(p, (s) => { location.hash = to.session(s.id); }), opening.busy)),
+      canOpen && h("div.tools", null, fresh ? button("New session\u2026", () => opening.fresh(p, go), opening.busy)
+        : button("Open Pi here\u2026", () => opening.ask(p, go), opening.busy)),
       opening.told({}, "open"),
       mobile(p),
     ];
@@ -427,7 +434,6 @@ export function project(id, draw) {
           news.length > 0 && fold(`news ${id}`, false, [cut && "At least ", troubles(news)], h("div.rows", null, news.map((i) => waitingRow(i, false)))),
           goals(id, p.root),
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
-          bench.render(),
           changes(id, p.root),
           section("Runs", null, list.render()),
           listing(p, listed),

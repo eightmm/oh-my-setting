@@ -67,14 +67,32 @@ pub fn gist(run: &RunRecord) -> String {
 
 /// An agent in the list of its session: of its task only the gist, and nothing it made.
 pub fn agent(run: &RunRecord) -> Value {
-    json!({
+    let mut row = json!({
         "id": run.id, "session": run.session, "action": run.action, "status": run.status,
         "provider": run.provider, "model": run.model, "group": run.group,
         "created_at": run.created_at, "started_at": run.started_at,
         "finished_at": run.finished_at, "task": gist(run),
         "activity": run.activity.as_deref().map(|a| scrub::head(a, GIST)),
         "verified": run.verified.as_ref().map(|v| json!({"passed": v.passed})),
-    })
+    });
+    if run.undecided() {
+        row["undecided"] = json!(true);
+    }
+    if let Some(served) = run.served_model.as_deref().filter(|s| !s.is_empty()) {
+        row["served_model"] = json!(served);
+    }
+    if run.served_mismatch {
+        row["served_mismatch"] = json!(true);
+    }
+    if let Some(effort) = run.effort.as_deref().filter(|s| !s.is_empty()) {
+        row["effort"] = json!(effort);
+    }
+    if let Some(remote) = run.remote.as_ref().filter(|r| !r.machine.is_empty()) {
+        row["remote"] = json!({"machine": remote.machine});
+    } else if run.endpoint.as_ref().is_some_and(|s| !s.is_empty()) {
+        row["local_endpoint"] = json!(true);
+    }
+    row
 }
 
 pub struct Snapshot {

@@ -1,7 +1,7 @@
 //! What is answered under `/api/v1`, as JSON: readings of the core, a login, and the
 //! actions of `act`.
 use super::{
-    Server, act, bench, files,
+    Server, act, files,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
     pi, project, shown,
@@ -63,7 +63,12 @@ pub const PATCH_READ: usize = 8 * 1024 * 1024;
 /// What is sent and not read.
 pub fn posts(path: &str) -> bool {
     let path = path.strip_prefix(V1);
-    path.is_some_and(|p| matches!(p, "login" | "logout" | "pictures") || act::verb(p).is_some())
+    path.is_some_and(|p| {
+        matches!(
+            p,
+            "login" | "logout" | "pictures" | "attachments" | "report"
+        ) || act::verb(p).is_some()
+    })
 }
 
 pub async fn route(
@@ -107,6 +112,12 @@ pub async fn route(
     if path == "pictures" {
         return shown::take(server, door, &known, request).await;
     }
+    if path == "attachments" {
+        return shown::attach(server, door, &known, request).await;
+    }
+    if path == "report" {
+        return shown::report(server, door, &known, request).await;
+    }
     if let Some((verb, id)) = act::verb(path).or(today.then_some((act::Verb::Today, ""))) {
         return act::act(server, door, known, verb, id, request).await;
     }
@@ -123,7 +134,6 @@ pub async fn route(
         ["shown", id] => return shown::send(server, id, &query, request.headers(), empty).await,
         ["pictures", id] => return shown::pending(server, id, empty).await,
         ["sessions", id, "picture"] => return talk::picture(server, id, &query, empty).await,
-        ["projects", id, "benchmarks.csv"] => return bench::csv(server, id, &query).await,
         _ => {}
     }
     let body = read(server, door, &known, path, query).await?;
@@ -290,8 +300,6 @@ async fn read(
             project::change(server, id, change, &query).await
         }
         ["projects", id, "goals"] => project::goals(server, id, &query).await,
-        ["projects", id, "benchmarks"] => bench::list(server, id, &query).await,
-        ["projects", id, "compare"] => bench::compare(server, id, &query).await,
         ["runs", id] => {
             query.only(&[])?;
             // Without it the run is shown all the same.
@@ -357,7 +365,7 @@ async fn read(
             query.only(&[])?;
             talk::list(server).await
         }
-        ["sessions", id] => talk::show(server, id, &query).await,
+        ["sessions", id] => talk::show(server, id, &query, known).await,
         ["machines"] => {
             query.only(&[])?;
             reading(server, machines).await
@@ -569,7 +577,7 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
                 .now
                 .as_ref()
                 .is_some_and(|p| p.current || p.needs_you || p.changes > 0 || p.counts.patches > 0)
-            && matches!(server.consoles.active(&row.id), Ok(false))
+            && !server.consoles.active(&row.id)
         {
             body["projects"][i]["idle_temporary"] = true.into();
         }
@@ -776,13 +784,13 @@ pub async fn sent(
     let kind = kind.and_then(|k| k.to_str().ok()?.split(';').next());
     let kind = kind.unwrap_or_default().trim().to_ascii_lowercase();
     // A form of another page cannot send either.
-    if !kind.starts_with(of) {
+    if kind != of && !(of.ends_with('/') && kind.starts_with(of)) {
         return Err(Refusal::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            if of.ends_with('/') {
-                "no_picture"
-            } else {
-                "not_json"
+            match of {
+                "image/" => "no_picture",
+                "application/octet-stream" => "not_file",
+                _ => "not_json",
             },
             format!(
                 "send {of}{}",

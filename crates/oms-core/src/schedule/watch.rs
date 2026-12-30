@@ -2,7 +2,7 @@
 //! Nothing in a watched observation authorizes or starts work.
 use super::{Manager, Schedule, Seen, State, When};
 use crate::{
-    bench, cluster,
+    cluster,
     config::{Config, Project},
     machines, provider,
     quota::Overage,
@@ -32,7 +32,6 @@ pub(super) enum Event<'a> {
     Machine(&'a str),
     Gpu(&'a str, &'a str),
     Quota(&'a str),
-    Regression(&'a str, &'a str),
 }
 
 pub(super) fn parse(event: &str) -> Result<Event<'_>> {
@@ -50,11 +49,8 @@ pub(super) fn parse(event: &str) -> Result<Event<'_>> {
             Ok(Event::Gpu(name, kind))
         }
         ["quota", id] if !id.is_empty() => Ok(Event::Quota(id)),
-        ["regression", bench, metric] if !bench.is_empty() && !metric.is_empty() => {
-            Ok(Event::Regression(bench, metric))
-        }
         _ => Err(Failure::invalid(
-            "watch online:NAME, gpu:NAME:KIND, quota:LOGIN or regression:BENCH:METRIC",
+            "watch online:NAME, gpu:NAME:KIND or quota:LOGIN",
         )),
     }
 }
@@ -73,44 +69,14 @@ pub(crate) fn validate(m: &Manager, cwd: &Path, event: &str) -> Result<()> {
                 return Err(Failure::invalid("this project denies that provider"));
             }
         }
-        Event::Regression(..) => {}
     }
     Ok(())
-}
-
-fn regressed(records: &[bench::Record], name: &str, metric: &str, since: i64) -> Option<bool> {
-    let rows = records
-        .iter()
-        .rev()
-        .filter(|r| r.name == name && r.covers(metric));
-    let mut later = rows.clone().filter(|r| r.started_at > since);
-    let mut earlier = rows.filter(|r| r.started_at <= since);
-    let old = earlier.next()?;
-    let baseline = old.value?;
-    let (first, second) = (later.next()?, later.next()?);
-    if old.kind.is_none()
-        || first.started_at == second.started_at
-        || bench::same_reading(first, second)
-    {
-        return None;
-    }
-    Some([first, second].iter().all(|r| {
-        bench::judge_pair(old, r).0 == bench::Level::Comparable
-            && r.value.is_some_and(|v| {
-                if old.lower {
-                    v > baseline
-                } else {
-                    v < baseline
-                }
-            })
-    }))
 }
 
 async fn positive(
     m: &Manager,
     cwd: &Path,
     event: &str,
-    since: i64,
     access: &OnceLock<Option<Config>>,
 ) -> Option<i64> {
     validate(m, cwd, event).ok()?;
@@ -154,11 +120,6 @@ async fn positive(
                 && q.active(None, now).all(|w| w.cause().is_none()))
             .then_some(q.observed_at)
         }
-        Event::Regression(name, metric) => {
-            let (_, key) = bench::project(cwd).await.ok()?;
-            let rows = bench::load(&m.store, &key);
-            regressed(&rows, name, metric, since)?.then(crate::now)
-        }
     }
 }
 
@@ -181,21 +142,10 @@ pub(super) async fn observe(m: &Arc<Manager>, all: &[Schedule]) -> HashMap<Strin
         if s.state != State::Active || s.until.is_none_or(|u| u <= now) || !waiting(s, now) {
             continue;
         }
-        let (m, id, cwd, event, since) = (
-            m.clone(),
-            s.id.clone(),
-            s.cwd.clone(),
-            event.clone(),
-            s.created_at,
-        );
+        let (m, id, cwd, event) = (m.clone(), s.id.clone(), s.cwd.clone(), event.clone());
         readings.insert(id.clone(), None);
         let access = access.clone();
-        tasks.spawn(async move {
-            (
-                id,
-                positive(&m, Path::new(&cwd), &event, since, &access).await,
-            )
-        });
+        tasks.spawn(async move { (id, positive(&m, Path::new(&cwd), &event, &access).await) });
     }
     while let Ok(Some(result)) = timeout_at(end, tasks.join_next()).await {
         if let Ok((id, at)) = result {
@@ -222,53 +172,7 @@ pub(super) fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
         positive,
     });
     let at = positive?;
-    if let When::Watch { event } = &s.when
-        && matches!(parse(event), Ok(Event::Regression(..)))
-    {
-        return Some(now); // already two separate measurements
-    }
     before
         .filter(|&first| (60..=600).contains(&at.saturating_sub(first)))
         .map(|_| now)
-}
-
-#[test]
-fn regression_requires_two_distinct_worse_comparable_readings_after_registration() {
-    let record = |at: i64, value: f64| -> bench::Record {
-        serde_json::from_value(serde_json::json!({
-            "name":"b","metric":"time","value":value,"lower":true,"command":"run",
-            "machine":"local","commit":"x","changed":0,"started_at":at,"secs":1,"exit":0,
-            "kind":"speed","conditions":{"gpu_count":"1","gpu_model":"A100","precision":"f32","seed":"1"}
-        })).unwrap()
-    };
-    let mut rows = vec![record(1, 3.), record(3, 4.)];
-    let worse = |rows: &[bench::Record]| regressed(rows, "b", "time", 2) == Some(true);
-    assert!(!worse(&rows));
-    rows.push(record(3, 5.));
-    assert!(!worse(&rows));
-    rows[2].started_at = 4;
-    assert!(worse(&rows));
-    for i in [1, 2, 0] {
-        rows[i].partial = true;
-        assert!(!worse(&rows), "partial reading {i} caused an alert");
-        rows[i].partial = false;
-    }
-    let mut latest = rows[2].clone();
-    latest.started_at = 5;
-    latest.partial = true;
-    rows.push(latest);
-    assert!(
-        !worse(&rows),
-        "must not look through an incomplete latest result"
-    );
-    rows.pop();
-    rows[2].conditions.insert("seed".into(), "2".into());
-    assert!(!worse(&rows));
-    rows[2] = record(5, 2.);
-    assert!(!worse(&rows));
-    rows[2] = record(6, 5.);
-    rows[2]
-        .conditions
-        .insert("gpu_model".into(), "A1000".into());
-    assert!(!worse(&rows));
 }

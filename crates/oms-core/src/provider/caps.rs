@@ -63,37 +63,37 @@ pub struct Capabilities(BTreeMap<Capability, Support>);
 use Capability::*;
 use Support::{Supported as S, Unsupported as N};
 
-/// The adapters as they are: one column per provider, in the order of `Kind::ALL`.
-const TABLE: [(Capability, [Support; 5]); 16] = [
+/// Each with the name it serializes to, and the adapters as they are: one column per provider, in the order of `Kind::ALL`.
+const TABLE: [(Capability, &str, [Support; 5]); 16] = [
     //                  codex claude agy kiro pi
-    (ReadOnly, [S, S, S, S, S]),
+    (ReadOnly, "read_only", [S, S, S, S, S]),
     // A trusted Kiro write tool also writes outside the workspace. Pi's writes
     // need the boundary OMS makes, which its probe checks.
-    (Write, [S, S, S, N, S]),
-    (Streaming, [S, S, S, S, S]),
-    (StructuredOutput, [N, N, N, N, N]),
+    (Write, "write", [S, S, S, N, S]),
+    (Streaming, "streaming", [S, S, S, S, S]),
+    (StructuredOutput, "structured_output", [N, N, N, N, N]),
     // Pi runs without a session.
-    (SessionResume, [S, S, S, S, N]),
-    (SessionFork, [N, N, N, N, N]),
+    (SessionResume, "session_resume", [S, S, S, S, N]),
+    (SessionFork, "session_fork", [N, N, N, N, N]),
     // The others read one task; see docs/providers.md.
-    (LiveSteering, [N, S, N, N, S]),
-    (QueuedFollowup, [S, S, S, S, N]),
-    (Interrupt, [N, N, N, N, N]),
-    (Cancellation, [S, S, S, S, S]),
-    (UsageReporting, [S, S, S, S, S]),
-    (ModelDiscovery, [S, S, S, S, S]),
+    (LiveSteering, "live_steering", [N, S, N, N, S]),
+    (QueuedFollowup, "queued_followup", [S, S, S, S, N]),
+    (Interrupt, "interrupt", [N, N, N, N, N]),
+    (Cancellation, "cancellation", [S, S, S, S, S]),
+    (UsageReporting, "usage_reporting", [S, S, S, S, S]),
+    (ModelDiscovery, "model_discovery", [S, S, S, S, S]),
     // Kiro's catalog names no effort levels.
-    (EffortSelection, [S, S, S, N, S]),
+    (EffortSelection, "effort_selection", [S, S, S, N, S]),
     // Every worker runs without approval prompts.
-    (ApprovalEvents, [N, N, N, N, N]),
-    (Sandbox, [S, S, S, N, S]),
-    (PersistentSession, [N, N, N, N, N]),
+    (ApprovalEvents, "approval_events", [N, N, N, N, N]),
+    (Sandbox, "sandbox", [S, S, S, N, S]),
+    (PersistentSession, "persistent_session", [N, N, N, N, N]),
 ];
 
 impl Capabilities {
     pub fn of(kind: Kind) -> Self {
         let at = Kind::ALL.iter().position(|k| *k == kind).expect("listed");
-        Self(TABLE.iter().map(|(c, row)| (*c, row[at])).collect())
+        Self(TABLE.iter().map(|(c, _, row)| (*c, row[at])).collect())
     }
     pub fn get(&self, capability: Capability) -> Support {
         self.0.get(&capability).copied().unwrap_or(Support::Unknown)
@@ -125,30 +125,10 @@ impl Capabilities {
 
 impl Capability {
     pub fn id(self) -> &'static str {
-        let at = TABLE.iter().position(|(c, _)| *c == self);
-        IDS[at.expect("every capability is in the table")]
+        let row = TABLE.iter().find(|(c, ..)| *c == self);
+        row.expect("every capability is in the table").1
     }
 }
-
-/// The names `Capability` serializes to, in table order.
-const IDS: [&str; 16] = [
-    "read_only",
-    "write",
-    "streaming",
-    "structured_output",
-    "session_resume",
-    "session_fork",
-    "live_steering",
-    "queued_followup",
-    "interrupt",
-    "cancellation",
-    "usage_reporting",
-    "model_discovery",
-    "effort_selection",
-    "approval_events",
-    "sandbox",
-    "persistent_session",
-];
 
 #[cfg(test)]
 mod tests {
@@ -156,9 +136,9 @@ mod tests {
 
     #[test]
     fn the_table_names_every_capability_once_and_ids_match_serde() {
-        for (at, (capability, _)) in TABLE.iter().enumerate() {
-            assert_eq!(serde_json::to_value(capability).unwrap(), IDS[at]);
-            assert_eq!(capability.id(), IDS[at]);
+        for (capability, id, _) in TABLE {
+            assert_eq!(serde_json::to_value(capability).unwrap(), id);
+            assert_eq!(capability.id(), id);
         }
         let caps = Capabilities::of(Kind::Kiro);
         assert_eq!(caps.iter().count(), 16);

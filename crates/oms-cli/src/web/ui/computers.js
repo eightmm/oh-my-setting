@@ -34,8 +34,8 @@ const row = (what, attrs, name, meters, meta) => line(what, attrs, { lead: h("sp
 
 const NO_USE = { no_tool: "there is an NVIDIA GPU, but no nvidia-smi", fails: "nvidia-smi fails" };
 /// This computer as it is now. Its processors are in use by what ran or waited in the last minute.
-export function here() {
-  const [{ data: host, error }, { data: gpu, error: no }] = [use("/resources"), use("/gpu")];
+export function here(reading = use("/resources")) {
+  const [{ data: host, error }, { data: gpu, error: no }] = [reading, use("/gpu")];
   const why = !gpu ? no?.message : gpu.state === "works" ? gpu.why && `Not read again: ${gpu.why}` : gpu.state !== "none" && [NO_USE[gpu.state] ?? "unknown", gpu.why].filter(Boolean).join(": ");
   // Of the whole computer, as the load is: OMS itself may be allowed fewer.
   const [load, threads] = [host?.load?.[0], host?.threads ?? host?.cpus];
@@ -54,7 +54,28 @@ export function here() {
 const machine = (m, told) => row("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, m.name,
   m.room && Object.values(m.room).some(Boolean) ? h("span.meters", null, used("CPU", m.room.cpus, (n, all) => `${count(n)} of ${count(all)}`),
     used("Memory", m.room.memory_mb, size), used("GPU", m.room.gpus, (n, all) => `${count(n)} of ${count(all)}`)) : h("span.what", null, said(m)),
-  [told, ill(m, false), m.last?.state !== "available" && stands(m), m.looked_at && h("span.stands", null, "as of ", when(m.looked_at))]);
+  [told, ill(m, false), (m.last?.state !== "available" || ["offline", "replaced"].includes(m.tailscale?.state)) && stands(m), m.looked_at && h("span.stands", null, "as of ", when(m.looked_at))]);
+
+/// The last saved readings, not a request to connect. A cluster's login node is not its capacity.
+export function clusters(draw) {
+  const r = use("/machines");
+  const loading = r.busy || r.timer;
+  return section("Clusters & machines", button(loading ? "Refreshing…" : "Refresh", () => { refresh(r.path); draw(); }, loading),
+    part(r, ({ machines }) => {
+      const active = machines.filter((m) => !CLOSED.includes(m.state));
+      const off = machines.filter((m) => CLOSED.includes(m.state));
+      return [
+        !machines.length && empty("No machines registered."),
+        active.length > 0 && [h("p.quiet", null, "In use · last saved readings, not a live check"),
+          h("div.rows", null, active.toSorted((a, b) => Number(Boolean(b.scheduler)) - Number(Boolean(a.scheduler)))
+            .map((m) => machine(m, [m.scheduler && h("span.tag", null, m.scheduler), progress(m)])))],
+        h("div.tools", null, h("a", { href: "#/machines" }, "Machines"), check(active, draw, "Check live…")),
+        round.why && note("warn", round.why),
+        off.length > 0 && h("details", { "data-key": "inactive" }, h("summary", null, `Not in use (${count(off.length)})`),
+          h("div.rows", null, off.map((m) => h("a.row", { href: to.machine(m.name), "data-key": m.name }, h("b", null, m.name), h("span.quiet", null, m.state))))),
+      ];
+    }));
+}
 
 /// The look at all of them. It goes on, and is told of, wherever the reader is in the page.
 const round = { at: null, no: new Map(), why: null };
@@ -85,19 +106,25 @@ async function look(names, draw) {
   draw();
 }
 
+function check(on, draw, label) {
+  if (!on.length || reads() !== false) return null;
+  const names = on.map((m) => m.name);
+  return button(label, () => ask("Look at all machines now?", [h("p", null, `OMS connects once to each of ${names.join(", ")}, one after the other, with your SSH, and reads its load, memory, GPUs and queue. It starts nothing there.`)], "Look now", () => look(names, draw)), round.at !== null);
+}
+
+function progress(one) {
+  const no = round.no.get(one.name);
+  return round.at === one.name ? h("span", null, "Asking it now\u2026") : no && !(one.looked_at > no.at) && h("span.off", null, `No answer: ${no.text}`);
+}
+
 export function computers(machines, draw) {
   return part(machines, (m) => {
     const on = m.machines.filter((one) => !CLOSED.includes(one.state));
     const off = m.machines.length - on.length;
-    const names = on.map((one) => one.name);
-    const sure = () => ask("Look at all machines now?", [h("p", null, `OMS connects once to each of ${names.join(", ")}, one after the other, with your SSH, and reads its load, memory, GPUs and queue. It starts nothing there.`)], "Look now", () => look(names, draw));
-    const told = (one) => {
-      const no = round.no.get(one.name);
-      return round.at === one.name ? h("span", null, "Asking it now\u2026") : no && !(one.looked_at > no.at) && h("span.off", null, `No answer: ${no.text}`);
-    };
+    const action = check(on, draw, "Look at the machines now\u2026");
     return section("Computers in use", m.machines.length > 0 && h("a", { href: "#/machines" }, `All ${count(m.machines.length)}`),
-      h("div.rows", null, here(), on.map((one) => machine(one, told(one)))),
+      h("div.rows", null, here(), on.map((one) => machine(one, progress(one)))),
       off > 0 && empty(`${some(off, "machine")} not in use by OMS.`),
-      names.length > 0 && reads() === false && [h("div.tools", null, button("Look at the machines now\u2026", sure, round.at !== null)), round.why && note("warn", round.why)]);
+      action && [h("div.tools", null, action), round.why && note("warn", round.why)]);
   });
 }

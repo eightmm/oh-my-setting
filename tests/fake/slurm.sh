@@ -36,6 +36,7 @@ row() {
 case ${0##*/} in
 sbatch)
 	if [ -f capture ]; then
+		printf '%s\n' "$OLDPWD" "$OMS_PROJECT_ROOT" "$OMS_ARTIFACTS" "$TMPDIR" "$OMS_DATASET" >layout
 		for a; do case $a in
 		--wrap=*) printf '%s\n' "${a#*=}" >payload ;;
 		/*) [ ! -f "$a" ] || cp -- "$a" payload ;;

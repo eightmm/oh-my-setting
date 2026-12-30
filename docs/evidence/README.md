@@ -1827,7 +1827,8 @@ returned `incomparable`, including a CPU mismatch. Equal results on this
 input are not evidence of a speedup. This is an opt-in report from the
 program, not automatic attestation of the full software environment.
 
-To repeat on Linux/x86, copy just `measure.sh` (executable) and a `.gitignore`
+`oms bench` was removed after `cfffe4ba493a`; the comparison below needs that build or an
+earlier one. To repeat on Linux/x86, copy just `measure.sh` (executable) and a `.gitignore`
 containing `/out/` into a new repository. Commit those two files. From that
 repository, verify `git rev-parse 'HEAD^{tree}'` and the program digest before
 submitting. Use **only** an approved CPU partition on a registered machine.
@@ -2051,6 +2052,10 @@ intended. No issue, assignment or comment was changed. Reopening and
 reassignment remain fixture tests.
 
 ## List price of the natural requests
+
+`large-tasks.csv` has the live trials of 2026-12-30 on 634155f10, one row each: the pilot's v07 and
+v08 (`right` is its strict check) and two larger tasks, `ask` and `write` (`right` is answers or hidden
+tests). `main_usd` is the main's tokens at list prices, not a bill. No fake provider is in it.
 
 `natural-price.csv` has the tokens of the 30 trials on 2d94178a66a2, one row for each main
 and worker, with the catalogue entry used for each and its cost. `price.py` holds no price: it reads

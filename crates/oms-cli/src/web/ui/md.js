@@ -6,7 +6,7 @@ import { finder, formula } from "./math.js";
 
 const ADDRESS = /https?:\/\/[\x21\x23-\x3b\x3d\x3f-\x7e]*[A-Za-z0-9\/]/y;
 /// [words](address "title"), where words and address may hold a pair of brackets.
-const LINK = /\[((?:\\.|[^\[\]\\\n]|\[[^\[\]\\\n]*\])+)\]\((https?:\/\/(?:[^\s()<>"]|\([^\s()<>"]*\))+)(?: +"[^"\n]*")?\)/y;
+const LINK = /\[((?:\\.|[^\[\]\\\n]|\[[^\[\]\\\n]*\])+)\]\(((?:https?:\/\/|artifacts\/)(?:[^\s()<>"]|\([^\s()<>"]*\))+)(?: +"[^"\n]*")?\)/y;
 const BREAK = /<br ?\/?>\n?/iy;
 const CODE = /`[^`\n]+`|```(?:[^`\n]|``?(?!`))+```|``(?:[^`\n]|`(?!`))+``/y;
 const ticks = (text) => /^`+/.exec(text)[0].length;
@@ -26,7 +26,11 @@ const LEFT = /(?<![\w(])[\w(]{1,12}$/;
 const RIGHT = /[\w\uac00-\ud7a3-]{0,12}(?![\w\uac00-\ud7a3-])[.,;:!?)\]\u2026]{0,3}/y;
 
 const address = (href, ...body) => h("a", { href, target: "_blank", rel: "noopener noreferrer" }, body);
-function link([all, words, href]) {
+function link([all, words, href], links) {
+  if (href.startsWith("artifacts/")) {
+    // Only an assistant entry with a matching server receipt can offer a preview.
+    return typeof links === "function" ? links(href, words) ?? all : all;
+  }
   let host;
   try { ({ host } = new URL(href)); } catch { return all; }
   if (words === href) return address(href, href);
@@ -85,7 +89,7 @@ function inline(text, links) {
       i += found[0].length;
     } else if (c === "[" && links && (found = at(LINK, text, i))) {
       if (text[i - 1] === "!") words = words.slice(0, -1); // a picture elsewhere is not fetched
-      put(link(found));
+      put(link(found, links));
       i += found[0].length;
     } else if (c === "h" && (found = at(ADDRESS, text, i))) {
       if (links) put(address(found[0], found[0]));

@@ -123,12 +123,17 @@ It can
 
 - write to a conversation that is open in Pi, now or after the turn, and end the turn. The page
   says what became of each message. The text goes to Pi as you wrote it: commands (`/…`, `!…`)
-  are refused, as are control and invisible characters and more than 16 KiB.
+  are refused, as are control and invisible characters. A message can take **256 KiB** of UTF-8
+  (about 87,000 Hangul syllables), including any file references. It goes as one message, never
+  split or shortened. This does not increase the model's context window. Older extensions take
+  only 16 KiB: use `/reload` in the original Pi terminal when idle. Worker instructions still
+  take at most 16 KiB.
 - open Pi in a project that OMS knows, in its folder, in a session as `oms` makes one there. If one
-  is open, it is named instead. No model is called. The session goes on when `oms web` ends and
+  is open, it is named instead, unless you explicitly choose **New session**. No model is
+  called just to open Pi. The session goes on when `oms web` ends and
   has the environment that `oms web` was started with, so start that in a terminal or in tmux and
   not as a service. If Pi asks something first, such as whether it may trust the folder, answer
-  in its terminal: `oms --session NAME`. For a second session of a folder there is `oms --new`.
+  in its terminal: `oms --session NAME`. The CLI equivalent of **New session** is `oms --new`.
 - ask a model what to do [today](#today), over all projects. This uses a little of a plan.
 - instruct an agent at work that a conversation in Pi started, while that is open there.
 - cancel an agent or a command of this computer, one run at a time. That is a request: the
@@ -163,8 +168,18 @@ the draft, then press **Send** yourself. **Cancel**, hiding the tab or leaving t
 unfinished dictation. The text you keep stays in this tab like any typed draft. This needs a secure
 page (HTTPS or localhost). If the browser does not support it, try your keyboard's dictation instead.
 
-A message can bring up to 6 pictures: paste them into the box, or choose or take them with "+". The
-browser draws each anew, at most 2,000 pixels a side, so the place where a phone took it does not go
+The message box starts on one line and grows as you type. Drop files onto the box,
+choose them with **+**, or paste pictures. Up to six attachments go with a message.
+They upload to this host when added. Write what to do with them and press **Send** or
+Enter to give them to Pi. Ctrl+Enter or Shift+Enter inserts a line break. Removing a chip takes it out of the draft, not off the host.
+
+For a file other than a picture (up to 8 MiB), Pi gets the file name and a reference to the
+private copy on this host, not the bytes in the prompt. It can use its tools to read the file.
+Access and format support depend on the session. Do not attach secrets. Files have random
+names in `web/attachments/`, not in your project. The last 64 are kept for up to a week;
+cleanup runs at startup and on upload. There is no web download route for those copies.
+
+For pictures, the browser draws each anew, at most 2,000 pixels a side, so the place where a phone took it does not go
 along. Pi gives them to the model of the conversation; if that sees no pictures, or the Pi is older
 than this, the message is refused and not sent without them. They are kept in `web/pictures/` for a
 week, the last 200, as one that did not arrive may be sent again; older ones go when `oms web`
@@ -187,12 +202,13 @@ that ended there without a known result they ask what became of it first. An act
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
 15 seconds for one, but not for another machine.
 
-Every action but the adding of a picture leaves two lines in `web/actions.jsonl` of the state directory, one before and one
+Every action but adding an attachment leaves two lines in `web/actions.jsonl` of the state directory, one before and one
 after: when, which login (by a name that opens nothing), what, for which run, machine, project or
 conversation, and what came of it, `unknown` where it may have been done. Of a message it has the id and the length,
 never the text. A look at what a patch would do is not among them, though it counts for the limits. Where
 the first cannot be written nothing is done. At 1 MiB it begins anew and the one before is kept
-as `actions.old.jsonl`.
+as `actions.old.jsonl`. Keys, wheel and size of a terminal are not logged, only that it was opened,
+closed or pasted into.
 
 ## On your phone, with Tailscale
 
@@ -252,8 +268,13 @@ open, their process numbers distinguish them in the list, but neither link choos
 
 A conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
-newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
-shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
+newest 50 entries come first. Scroll toward the top for earlier messages. The page keeps your
+place as they arrive, fetches one page at a time, and offers **Retry earlier messages** only on
+failure. Long messages you write start folded to a preview. **Show more** opens a scrollable
+copy; **Show less** folds it again. This does not change what you send. Beyond the first
+32 KiB, opening a message reads just that entry from the same open Pi, up to 256 KiB. If it
+cannot be read, the preview stays. Thinking and system messages are not shown. Replies show
+up to 32 KiB and a tool's output up to 4 KiB.
 
 Commands, reads and other steps between two things that were said stand on one line, "Ran 3
 commands, read 2 files", which opens to all of them and says if one failed.
@@ -287,35 +308,84 @@ is at work and else once, and only while a page follows one. A page that names w
 open, as the overview and the list of projects, asks every five seconds while it is in view; opening a
 conversation and each action ask once.
 
-What Pi asks in a dialog is still answered in its original terminal. The page shows the question
-and links to pi-mobile for plain choices, yes or no, or a line of text. The panel below is separate.
+While Pi works, the empty message box shows **Stop** instead of **Send**. Typing brings
+**Send** back. Enter in the box never stops Pi. The arrow beside the button opens **Message
+options**. Choose **After this step** (the default) to guide the current response, or **After
+this response** to queue a follow-up. The send button then reads **Queue** until the turn ends. With a draft,
+**Stop current response** in that menu stops Pi without sending or discarding your text.
+
+**Questions.** With a control login, answer an OMS confirmation above the draft with **Yes**
+or **No**. This covers notes, schedules and proposed replies to workers. Goal check commands
+also require terminal access: choose **Review commands…** and read them before approving.
+The first answer in Pi or the browser closes that question. This never sends the draft. If the
+answer is uncertain, check Pi rather than trying again. Questions that cannot be shown in full,
+payment, sign-in and other extensions' dialogs stay in the original terminal. For plain choices,
+yes or no or a line of text, the page also links to pi-mobile where available.
 
 ## Commands and the side panel
 
-The head of a conversation has the ways into the panel beside it: **Agents**, **Project**,
-**Terminal** and **Computer** (on a phone one sign, and the others in the panel, which is over
-the conversation there). Where it stands beside the conversation it stays open from one to the next in this browser, and
-Escape goes one step back. **/help** lists the same as words, `/agents`, `/project`, `/terminal`
-and `/resources`, and `/status`, `/projects`, `/usage`, `/machines` and `/jobs` for the other
-pages. Use Send or Ctrl+Enter. These exact commands stay in the browser. Other `/` and `!` lines are
-not sent to Pi or a shell. The chat draft and the terminal input are separate.
+The conversation header opens **Agents**, **Project** or **Terminal**. On a phone, tap
+Agents to see all the tabs. On desktop, this browser remembers whether the panel is open and
+which tab you chose **for each project**. Sessions in one project share that choice. Closing
+it in another project leaves the first one alone. Restoring the Terminal tab does not launch
+a program. On a phone, open the panel when you need it. Escape goes one step back.
 
-**Agents** shows the subagents of this conversation in this project, and below them the commands
-that it ran by OMS. A dot means at least one appeared in the latest activity snapshot; without a
+**One project, several conversations.** For a follow-up, stay in the same chat. For an independent
+task, hover over the project in the sidebar (or Tab to it) and press **+**. On a phone the
+button is always visible in the drawer. You can also choose **New session** in the conversation
+menu or the project's Pi sessions, or use `/new`. Confirm the project before starting. It starts a separate Pi process in that project and leaves the others
+running. Choose another open conversation from the sidebar or `/resume`. Each has its own draft,
+history and agents. They share the checkout and the project's resource budget: avoid having two
+sessions edit the same files. A timeout may mean Pi is already starting. Check the sessions list
+before starting another. The web limit is 20 open OMS terminal sessions in total.
+
+**Commands.** Type `/` for a scrollable list above the input, then type to filter. Tap a match,
+use Up/Down and Enter, or press Escape to keep the draft. Tab completes a unique match.
+Enter also runs an exact command. `/help` opens the list. In the main chat, Enter or Send
+sends your message; Ctrl+Enter or Shift+Enter adds a new line. Enter used to finish composing
+text does not send it. This does not change shell keys or the separate worker instruction box.
+`/agents`, `/project`, `/terminal` and `/resources` open their panels. `/status`, `/projects`,
+`/usage`, `/machines` and `/jobs` go to those pages. `/session` shows session info;
+`/copy` copies the last complete reply in view, `/hotkeys` lists web keys.
+These are web actions, not text sent to a model. For `/compact`, extension
+commands or other Pi-only actions use Pi's original terminal. The chat never forwards unknown
+`/` or `!` lines or injects keystrokes into a shell.
+
+**Model & effort.** The header shows whether Pi is idle or working. Click the model beside the
+input, or type `/model`. When Pi is idle, choose a subscription or local model and a supported
+thinking level, then **Apply**. This changes this session, not the defaults or workers. The chip
+shows what Pi reports, not a guess about what a provider served. On an older Pi extension,
+use `/model` in the original terminal. After updating the extension, use `/reload` there when idle.
+
+**Agents** shows the subagents of this conversation in this project, with active agents first
+within each team. Each agent shows the provider and model, distinguishing the selected model
+from the one the provider reports serving. A selection alone does not confirm what ran.
+A dot means at least one appeared in the latest activity snapshot; without a
 dot there may still be more. There are 50 runs per page, grouped by team within the page. A run
 opens in the panel with its report, progress, changes and buttons; **Open as a page** gives it the
 window. **Earlier** goes back; **Latest** returns to the newest page. This works for read-only
 logins too. It lists OMS runs with a matching session ID, not unlabelled runs or work started
 inside another app's own terminal.
 
-**Pi sign-in.** Open the arrow next to the conversation title and choose **Sign in to Pi**, or type `/login`. This is separate from signing in to
+Switch from **List** to **Board** for a swarm board of the same page. It groups cards by
+status, including failed checks, keeps team and run IDs on each card and opens the same details.
+Select a team or **Sent alone** to focus on its cards and stage counts. **All teams**
+restores the whole page. The filter survives opening a card and going back. Success is an
+execution status, not acceptance: an undecided patch needs attention and a failed check
+still goes under **Failed**. Filtering neither requests more runs nor starts workers.
+
+**Pi sign-in.** Open the conversation menu (the title arrow or **…** when there is no separate
+title) and choose **Sign in to Pi**, or type `/login`. This is separate from signing in to
 OMS or to a worker CLI. The current model's login method comes from Pi's local registry:
 OAuth, configured (some other method), missing or unknown. It is not a check with the
 provider, proof that a token still works or permission to spend money. An older Pi may
 need `/reload` in its original terminal to report it.
 
 1. Choose a provider, or leave **Choose in Pi**. The shortcuts are the native account
-   methods this Pi offers for plans OMS recognizes, not custom providers or API keys.
+   methods this Pi offers for plans OMS recognizes, plus **Claude · metered** when available.
+   `/login anthropic` is native Pi OAuth. Pi warns that it draws on per-token extra usage,
+   not Claude plan limits. Signing in neither permits spending nor adds it to the web model
+   picker. For plan work, ask Pi to delegate to the official Claude Code CLI instead.
    **Copy** copies only `/login` or `/login PROVIDER`. It doesn't send or run it.
 2. Enter it in **Pi's original terminal**, on the host or over SSH. For a session opened
    by OMS, the panel shows how to reattach. Choose **Sign in with an account** if asked.
@@ -333,9 +403,26 @@ and `/login` there instead. Pi stores and refreshes its own credentials.
 **Project** shows the branch and changes in Git, the goals and what was changed, as the page of
 the project does.
 
-**Computer** shows this computer as the overview does, and its load, free swap and pressure. On Linux with an
+On desktop, drag the boundary between the conversation and the right panel. Its width is
+remembered for this project independently of the navigation width. You can also focus the
+boundary and use the arrow keys. Double-click to restore the default split. A phone or an
+expanded panel uses the whole screen instead. In **Settings**, set **Chat text**, **Panel text**
+and **Terminal text** independently. Choose 85–140% or return any one to 100%. These preferences
+stay in this browser. The percentage beside the shell tabs controls the same terminal setting,
+even in full screen. The terminal fits its rows and columns to the new character size.
+
+Click **Computer** at the top of the left sidebar or use `/resources` to see a small popover
+without switching tabs. Press Escape or click outside to close it. It shows the computer as
+the overview does, and its load, free swap and pressure. On Linux with an
 existing [project scope](usage.md#limit-compute-use) it also shows kernel counters and
 limits. No reading means unknown, not zero. No other machine is contacted.
+
+**Clusters** (`/clusters`) next to it shows the last saved CPU, memory and GPU readings for
+registered clusters and machines, not a live inventory. Disabled and expired entries are separate.
+**Plans** (`/plans`) shows remaining subscription allowances, reset times and the week's recorded
+worker use. In a narrow phone chat, tap **Computer** to find both buttons. Opening either
+popover contacts no machine or provider. **Refresh** reloads saved readings. A control login
+can also choose **Check live…**, review the enabled destinations and confirm an SSH check.
 
 **Terminal** is off by default. Only enable it for a person you trust with a full shell as
 your Unix user, on Linux with tmux. The initial directory is the project root, **not a
@@ -366,18 +453,42 @@ cookie. Do not put another proxy in front of this mode. Never share the login: *
 compromised device signed into both accounts can run commands as you**. To turn this off,
 restart without `--owner-terminal`.
 
-Choose Shell, Claude, Codex or AGY and confirm. The CLI shortcuts require a subscription
-reading from `oms status` within five minutes, project permission and overage off. The check
-is at launch, not continuous billing supervision. CLI settings can change during a session.
-A shell can itself start other programs. Never enter passwords, keys or login codes here.
+Click **Terminal** or enter `/terminal` to go straight to a shell. Switching back from another
+tab keeps your selected shell. Reopening the panel connects to the first live shell for this
+project and login, or starts one if there is none. Click **+** for another independent shell
+and switch with the numbered tabs. Restoring the panel automatically after reload or navigation
+only lists shells: it neither starts one nor reads a screen. Click **Terminal** to connect.
+Hover over a shell tab or focus it with the keyboard to reveal **×** (always visible on
+touchscreens). **×** closes that shell immediately, including its foreground program. Unsaved
+work can be lost. Closing an active tab switches to a neighbour, never a new shell. To leave
+shells running instead, use **Close** in the panel header.
+
+Type the name of a CLI in the shell to run it yourself.
+A program started this way uses its own permissions, account and billing settings, **not**
+OMS worker checks. Never enter passwords, keys or login codes here.
 Redaction cannot recognize every secret or recover what is off screen.
 
 Type directly in the terminal. Enter, arrows, Tab, Escape and Ctrl+C go to the program, not
-Pi. Paste one line at a time without control characters (4,096 bytes per batch). **Expand**
+Pi. Use your browser’s Paste shortcut (Ctrl+V or ⌘V) or the clipboard button. Only the
+button requests clipboard read access; the browser may ask for permission. Paste drops
+trailing line breaks and never adds Enter. If tmux cannot confirm bracketed paste mode
+(including tmux 3.4), line breaks and tabs become spaces and a notice appears. Check the
+line before pressing Enter. Other control characters and oversized pastes are refused, not
+truncated. One paste takes up to **256 KiB** of UTF-8 text. It travels separately from keys
+(4,096 bytes per batch). tmux adds paste delimiters when the program requests them. The
+program itself may have a smaller input limit. For a specification where line breaks matter,
+use a file or Pi chat if the terminal announces a conversion to spaces. **Expand**
 fills the window; **Restore** returns to the side. On phones it fills the screen from the start.
 Resizing also resizes the host PTY (20–300 columns, 4–100 rows). Bash starts without user
-startup files. The screen is a refreshed tmux viewport, not a byte stream: there is no host
-scrollback or mouse forwarding. A redacted frame can lose colour and cursor position.
+startup files. The screen is a refreshed tmux viewport, not a byte stream. A redacted frame
+can lose colour and cursor position.
+
+Scroll up, swipe down or press **Shift+Page Up** to read earlier shell output. This fetches a
+read-only snapshot (up to 1,000 rows above the screen, 1 MiB total), not a recording. The shell
+keeps running. Scroll to the bottom, press Escape or End, or choose **Back to live** to type again.
+In a program that requests SGR mouse events, the wheel scrolls the program instead. On an alternate
+screen without mouse tracking, a gesture sends Page Up or Page Down. Whether that scrolls depends
+on the program. There is no extra history for a program that just redraws its screen.
 After an uncertain delivery, read the screen before typing again; keys are never replayed.
 
 The web binary embeds [xterm.js 6.0.0](https://github.com/xtermjs/xterm.js) (MIT) for keyboard,
@@ -385,8 +496,9 @@ IME and rendering, loaded only once a terminal opens. `python3 scripts/vendor-xt
 reproduces it from the pinned npm archive, using CSSOM instead of inline styles for the strict
 content security policy. The browser does not fetch scripts or fonts from a CDN.
 
-Closing the panel leaves the work running. Reopen the same program in
-the same project and login to resume it. Each uses a separate tmux server, never one of your
+Closing the panel leaves the work running. Select the same shell in the same project and
+login to resume it. Type `exit` at the shell prompt to remove its tab. Each shell uses a
+separate tmux server, never one of your
 existing sessions. Use `exit` or the CLI's quit command **before logging out**. The host can
 still attach with the command shown in the panel; later logins cannot reclaim it from the web.
 Up to 12 live terminals per web server. Shell history is not written to disk by default; the
@@ -409,9 +521,11 @@ repository now, nothing is said.
 
 ## Tidying the project list
 
-The sidebar groups idle projects under the system temporary directory or your cache in
-**Temporary (N)**. Expand it to see the links. Pin a project with `oms projects pin ID`
-to keep it outside the group. This does not archive anything or change the Projects view.
+The arrow by a project folds its sessions without closing them. Use **Collapse all**, **Expand all**
+or **Current only** above the list. A folded row still shows activity or a pending decision. This
+browser remembers the last 100 folded project IDs. Idle temporary and cache projects are under
+**Temporary (N)**. To group favorites at the top, open a project and choose **Pin project**
+under **Project list**, or `oms projects pin ID`. **Unpin project** restores normal order.
 
 With a control login, open a project and choose **Archive** under **Project list**.
 Confirm to hide it from the overview and sidebar. This changes only the listing:
@@ -456,21 +570,6 @@ worktrees, the last 50. One can be opened and read like a patch, with
 time ends when Pi next lists it. Git keeps the text of a change for about two weeks. To take one
 back, ask Pi.
 
-## Experiments
-
-The page of a project lists what [`oms bench`](machines.md#comparing-runs) measured in it: the
-values, data, seed, commit, machine and GPU, and below "Details" the conditions, the command and, of a run on another
-machine, how long each phase took. What was not recorded is `unknown`. A measurement that failed
-or lacks one of its numbers is marked as such. The search finds names, runs, machines, commits, data
-and seeds.
-
-Choose a baseline and a candidate of one benchmark to compare them, or some of each with different
-seeds and how many must match. OMS decides as `oms bench NAME --baseline … --candidate …` does: any
-loss counts, and what was measured under other conditions "cannot be compared". A tolerance or a
-target is only for the command. "Save as CSV" and "Save as JSON" hold all that is kept, at most the
-last 1000 numbers. The numbers from before a project moved are not among them; the page then names
-the command that shows them.
-
 ## Fetched files
 
 "Files" of a run on another machine lists what [came of it](machines.md#running-something-there) to this
@@ -494,6 +593,77 @@ name for each that OMS made up, and never says a path. A file outside the projec
 link in it leads to, one whose name often holds keys, and one that is not what its bytes should say
 gets none, nor does any where OMS knows no project. A report of a run names files only if they are
 here: not for one on another machine, nor for a patch that was not applied.
+
+### HTML and CSV in the viewer
+
+The viewer also opens molecular structures, JavaScript source and plain text.
+
+In a registered project's conversation, click a report link in a Pi answer, for example
+`[Overview](artifacts/overview.html)` or `[Rows](artifacts/results.csv)`.
+**Viewer** opens beside the conversation. Open up to six reports in tabs, expand the panel,
+scroll wide tables sideways and close each file with its own **×**. Switching tabs keeps the
+snapshot. Close and reopen the file to read it again. Closing the panel, changing conversations
+or losing access clears the previews. They are not stored in browser storage or sent to Pi.
+
+Reports belong to the **registered project**, not a shared host folder. Reading one requires a login with web terminal access
+on that request, but does not start a shell. The server recognizes up to 12 links per answer.
+A bare path such as `artifacts/summary.json` also gets a clickable file button. Press its
+name for the right panel, or **↓** for a direct download, including on a phone. **Download**
+in the panel reads the current file again, which may differ from the open snapshot. Only a
+click requests the report (`POST /api/v1/report` with a server-issued ID, not a path).
+Save it directly in `artifacts/` at the project root. There is no fallback to a host-wide
+folder or the web server's working directory. It must be owned by this user, regular, with no
+symlink or extra hard link. Use letters, digits, dots, hyphens and underscores in a non-hidden
+name up to 200 bytes. Use `.html`, `.csv`, `.xyz`, `.mol`, `.sdf`, `.js`, or plain text
+(`.md`, `.txt`, `.tsv`, `.json`, `.jsonl`, `.toml`, `.yaml`, `.yml`, `.py`, `.rs`, `.ts`,
+`.css`, `.sql`, `.c`, `.cpp`, `.cu`, `.pdb`). Reports are UTF-8 up to 2 MiB for previews
+and 32 MiB for downloads. ZIP-based files (`.zip`, `.npz`, `.xlsx`, `.docx`, `.pptx`) are
+download-only; their contents aren't inspected. Don't share sensitive data. Do not run
+untrusted downloads. No remote fetch, subdirectories or URL encoding. Old host-wide report
+links are not followed. Project pictures and PDFs use the existing media permissions above:
+click an artifact picture to enlarge it in the viewer, or a PDF for a separate browser tab.
+
+HTML is a static text and table preview in the site's style, not a live page. Scripts, external
+resources, original styles, links and forms are not enabled. CSV uses the first row as headings;
+quoted line breaks are supported and formulas stay text. Very large tables and deeply nested
+reports may not fit the viewer's element limits.
+
+**Molecules.** Try `[Water](artifacts/water.xyz)` with one XYZ frame (count,
+comment, then `element x y z` in ångströms), or an MDL V2000 MOL or single SDF record.
+Choose **Ball & stick**, **Sticks** or **Spheres**. Drag or use arrow keys to rotate, pinch,
+scroll or press **+**/**−** to zoom and press **0** to reset. **Aa** toggles element labels;
+the half-circle toggles the background. The formula counts atoms present in the file,
+not implicit hydrogens. This shows geometry, not a chemical validation: XYZ single
+bonds are estimated by distance for common elements only. V2000 uses explicit bonds; charges,
+stereo markers and metadata aren't depicted. Flat coordinates stay flat. Maximum 256 KiB,
+512 atoms and 1,024 bonds. No library or data is fetched from a third party.
+
+**Proteins and crystal coordinates.** Link `artifacts/model.pdb` (also `.ent`),
+`artifacts/model.mmcif` or `artifacts/cell.cif`. A connected protein backbone starts
+in **Ribbon** or, for Cα-only coordinates, **Trace**. Other structures open as ball
+and stick. PDB HELIX/SHEET and mmCIF secondary structure loops are used where supplied;
+this viewer does not predict missing annotations. These previews select the first model
+and primary sites (blank, A or 1) and infer bonds from distances, not connectivity
+records. Original downloads retain all records. CIF supports a single data block with
+one atom-site loop, Cartesian coordinates or fractional positions with six preceding
+cell parameters. It does not generate symmetry mates or assemblies. Limits: 2 MiB,
+100,000 lines, 12,000 sites and 36,000 inferred bonds; atom labels up to 512 sites.
+Unsupported or malformed previews can still be downloaded within the usual limits.
+
+The molecule tab loads the local 3Dmol.js 3.0.0 WebGL viewer only when needed. Without
+WebGL it uses a simpler canvas projection with approximate occlusion and bond styles.
+Closing or hiding a tab releases the renderer; switching tabs preserves the view.
+`python3 scripts/vendor-3dmol.py FILE` rebuilds the viewer and license from the pinned
+npm tarball. The changes remove automatic page scanning and string callbacks, limit the
+exports and adjust shader lighting. See `ui/3dmol/LICENSE.txt` and `NOTICES.txt` under
+`crates/oms-cli/src/web/` for redistribution notices.
+
+**JavaScript.** `.js` opens as text. **Plot function** reads a limited numeric expression
+such as `export default (x, t) => Math.sin(x * t);` with an adjustable `t`. It samples
+−10 ≤ x ≤ 10 and shows −5 ≤ y ≤ 5. Use numbers, x, t, `+ - * /`, parentheses, `Math.PI`,
+`Math.E` or one-argument `Math` functions (sin, cos, tan, abs, exp, log, log10, sqrt, floor,
+ceil, round). Up to 2,048 characters and 160 tokens. This is a plotter, not a JavaScript
+runtime: no imports, DOM, arbitrary code execution or script execution inside HTML.
 
 ## Notices
 
@@ -549,7 +719,7 @@ patch that waits or a login that is needed: for those look into the inbox.
 16 logins are kept, here and through Tailscale together: one more ends the oldest. 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
 and 8 agents or conversations that are followed at once; more get "busy". Of connections without a login
 the oldest ends when a 49th comes, here and through Tailscale each. 4 actions are under way at
-once and 30 begin within a minute, and 4 downloads run at once; pictures wait for their turn. A picture that is sent has up to 3 MiB. A report is cut after 256 KiB, and
+once and 30 begin within a minute, and 4 downloads run at once; pictures wait for their turn. A picture that is sent has up to 3 MiB. A worker's text report is cut after 256 KiB, and
 of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 `oms result ID --patch` print all of it.
 
@@ -558,7 +728,7 @@ the logins, the code, where the server runs, the log of actions, and of [Today](
 answer (`today.json`) and the folder that its run works in (`today/`). The question is kept with its
 run, as every task is, and holds the facts that were told. Besides these it writes by
 itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
-something new, with `--tailscale` at its start what Tailscale said (`cache/tailnet.json` and its lock), for the overview how the GPUs are used (`cache/local-gpu.json` and its lock), and nothing of a conversation but the pictures that you add to one; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
+something new, with `--tailscale` at its start what Tailscale said (`cache/tailnet.json` and its lock), for the overview how the GPUs are used (`cache/local-gpu.json` and its lock), and nothing of a conversation but the attachments that you add to one; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
 of its repository and the list of changes. To log out every browser, stop it and delete
 `web/logins.json`.
 
@@ -577,9 +747,11 @@ tests of both sides read it.
 
 | Request | Does |
 |---|---|
-| `talk` | one page of the conversation, the answer that is being written, the tools at work |
+| `talk` | one page of the conversation, the answer that is being written, the tools at work; with `expand`, one long user message instead |
 | `send` | gives the user's message to Pi, `now` (after the current step) or `after` (the turn) |
 | `stop` | ends the turn with this number in this process and no other |
+| `models`, `choose` | reads the eligible catalog on request, or changes this idle session if its boot, turn, model and effort still match |
+| `answer` | answers only the outstanding OMS confirmation with that opaque ID, boot and turn |
 | `tell` | gives a running worker of this session an instruction, once, as Pi's own tool does |
 | `picture` | the picture with this number of an entry: a line with its size, then its bytes |
 

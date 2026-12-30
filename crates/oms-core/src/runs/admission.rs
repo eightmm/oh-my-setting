@@ -174,7 +174,7 @@ impl Manager {
         if req.base.is_some() && req.action != Action::Review {
             return Err(Failure::invalid("`base` belongs to a review"));
         }
-        let mut fixed = None;
+        let mut read = None;
         let (size, review) = if req.action == Action::Review {
             match workspace::review_input(&cwd, req.base.as_deref()).await {
                 Ok(mut input) => {
@@ -189,9 +189,7 @@ impl Manager {
                         ],
                     );
                     let size = text.len();
-                    if input.pinned.is_some() {
-                        fixed = Some(input);
-                    }
+                    read = Some(input);
                     (Some(size), Some(key))
                 }
                 Err(e) if req.base.is_some() => return Err(e),
@@ -405,11 +403,15 @@ impl Manager {
         let (me, id) = (self.clone(), run.id.clone());
         // The run it waits for can still end on another provider.
         let mut req = if after.is_some() { asked } else { req };
-        if let Some(input) = &fixed {
+        if let Some(range) = read.as_ref().and_then(|input| input.pinned.as_ref()) {
             // Keep the exact endpoints also through a quota wait or restart.
-            req.base.clone_from(&input.pinned);
+            req.base = Some(range.clone());
         }
         tokio::spawn(async move {
+            // The wait for the schedules may be long enough for the working tree to change.
+            if linked.is_some() {
+                read = read.filter(|input| input.pinned.is_some());
+            }
             if let Some(linked) = linked
                 && linked.await.is_err()
             {
@@ -423,9 +425,9 @@ impl Manager {
                 me.settle(ended, finished).await;
                 return;
             }
-            let anchor = fixed.as_mut().and_then(|input| input.anchor.take());
+            let anchor = read.as_mut().and_then(|input| input.anchor.take());
             let mut run = me
-                .drive(&id, (req, named, fixed), resume, after, cancelled, parked)
+                .drive(&id, (req, named, read), resume, after, cancelled, parked)
                 .await;
             drop(place);
             if run.status == RunStatus::Succeeded

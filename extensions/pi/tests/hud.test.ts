@@ -661,7 +661,7 @@ test("work on another computer shows its last known state, and never a guess", (
 	// The words are the core's; the how-to is added where it is asked for.
 	assert.deepEqual(elsewhere("  lab: offline"), ["Other computers (oms_machines: how to use them):", "  lab: offline"]);
 	const how = elsewhere("  lab: offline", "rpc")[0] ?? "";
-	for (const part of ["oms machines NAME", "--refresh", "--discover", "oms jobs", "--request-id", "--get", "--from", "--lower", "$OMS_RUN", "$OMS_SCRATCH", "told of the end", "background: true"]) assert.ok(how.includes(part), part);
+	for (const part of ["oms machines NAME", "--refresh", "--discover", "oms jobs", "--request-id", "--get", "$OMS_RUN", "$OMS_SCRATCH", "told of the end", "background: true"]) assert.ok(how.includes(part), part);
 	assert.ok(how.length < 1200, `${how.length}`);
 	// Each mode reads only what holds in it.
 	const print = elsewhere("  lab: offline", "print")[0] ?? "";

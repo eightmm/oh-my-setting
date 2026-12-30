@@ -170,14 +170,9 @@ async fn probe(program: &str, args: &[&str], secs: u64) -> Option<(i32, String, 
 
 async fn run(program: PathBuf, args: &[&str], secs: u64) -> Option<(i32, String, String)> {
     let spec = Spec {
-        program,
-        args: args.iter().map(Into::into).collect(),
         env: process::own_env(),
-        merged: false,
         cwd: std::env::temp_dir(),
-        stdin: Vec::new(),
-        hold_stdin: false,
-        timeout: Duration::from_secs(secs),
+        ..Spec::helper(program, args, Duration::from_secs(secs))
     };
     let answer = process::capture(spec).await;
     Some(answer.unwrap_or_else(|e| (-1, String::new(), e.to_string())))

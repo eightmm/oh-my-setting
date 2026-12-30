@@ -65,6 +65,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true|oms reserve/.test(line));
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /background: true is for long builds or tests[^]*never poll or sleep[^]*detach what must outlast Pi/);
+		assert.match(requests[0].messages[0].content, /Stay in this checkout;[^\n]*artifacts\/file\.ext/);
 		// Only where this computer has a card that a program could take.
 		const card = ["/dev/nvidiactl", "/dev/dxg"].some((path) => existsSync(path));
 		assert.equal(rules.some((line: string) => /oms reserve --require vram_mb=N -- COMMAND/.test(line)), card);

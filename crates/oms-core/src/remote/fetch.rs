@@ -370,17 +370,10 @@ async fn hashes(files: &[&Path]) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let paths = files.iter().map(|f| format!("{}\n", f.display()));
+    let args = ["hash-object", "--no-filters", "--stdin-paths"];
     let (code, out, err) = process::capture(Spec {
-        program: "git".into(),
-        args: ["hash-object", "--no-filters", "--stdin-paths"]
-            .map(Into::into)
-            .into(),
-        env: process::helper_env(&[]),
-        merged: false,
-        cwd: "/".into(),
         stdin: paths.collect::<String>().into_bytes(),
-        hold_stdin: false,
-        timeout: Duration::from_secs(24 * 3600),
+        ..Spec::helper("git", args, Duration::from_secs(24 * 3600))
     })
     .await?;
     let all: Vec<_> = out.lines().map(String::from).collect();
@@ -1374,73 +1367,6 @@ async fn get(
         directory: files.to,
         manifest: files.manifest,
     })
-}
-
-/// The file of a run that `path` names as `attach --get` would, or by the path of its copy
-/// here, fetched now if it has not come; and whether only that run can have written it: other
-/// runs use the directory too, as may the user, so its path there has to name the run. None
-/// for a file of elsewhere here.
-pub async fn file(
-    store: &Store,
-    cfg: &Config,
-    id: &str,
-    path: &Path,
-    on: &mut (dyn FnMut(Event) + Send),
-) -> Result<Option<(PathBuf, bool)>> {
-    let record = load(store, id)?;
-    let to = directory(store, &record).0;
-    let whole = |path: &Path| path.canonicalize().unwrap_or(path.into());
-    let came = whole(path).strip_prefix(whole(&to)).ok().map(PathBuf::from);
-    let mut kept = manifest_at(&to);
-    if let Some(m) = &mut kept {
-        if !m.belongs_to(&record) {
-            return Err(Failure::invalid("result manifest does not match this run"));
-        }
-        m.restore(&to).await?;
-    }
-    let copy = kept.as_ref().zip(came).and_then(|(kept, name)| {
-        let is = |r: &&Row| r.name.as_deref().map(Path::new) == Some(&name);
-        Some(kept.files.iter().find(is)?.from.clone())
-    });
-    // Also one that somebody put among the results here.
-    let elsewhere = copy.is_none() && path.is_file();
-    if elsewhere && path.is_absolute() {
-        return Ok(None);
-    }
-    let named = copy.unwrap_or_else(|| path.display().to_string().replace("$OMS_RUN", id));
-    let named = named.trim_start_matches("./");
-    // From where it ran, then from the top, as there.
-    let inside = record.inside.as_deref().unwrap_or_default();
-    let below = format!("{inside}/{named}");
-    let here = |manifest: &Manifest| {
-        let row = |name| manifest.files.iter().find(|r| r.from == name);
-        let row = row(below.trim_start_matches('/')).or_else(|| row(named))?;
-        let same = row.intact(&to)
-            && (record.slurm.is_none()
-                || manifest
-                    .attempt
-                    .is_some_and(|at| row.modified_at >= Some(at)))
-            && !row.provisional
-            && row.level == Level::Checksum
-            && row.checksum.is_some()
-            && manifest.belongs_to(&record);
-        same.then_some((to.join(row.name.as_ref()?), row.from.contains(id)))
-    };
-    if let Some(found) = kept.and_then(|kept| here(&kept)) {
-        return Ok(Some(found));
-    }
-    let got = fetch(store, cfg, id, &[named.into()], on).await;
-    // One that did not come now leaves the copy of while it ran, which is not its last.
-    let came = got.as_ref().ok().filter(|got| got.missing.is_none());
-    match came.and_then(|got| here(&got.manifest)) {
-        None if !elsewhere => {
-            let missing = got?.missing;
-            let missing = missing.unwrap_or_else(|| "it is no single file".into());
-            let text = format!("{named} did not come: {missing}");
-            Err(Failure::invalid(text))
-        }
-        found => Ok(found),
-    }
 }
 
 /// `by_itself` is there for results that nobody asked for now: the most bytes that may

@@ -1,4 +1,4 @@
-//! Only new, single-pane terminals. No browser-supplied paths, tmux addresses,
+//! Only new terminals, each a single pane. No browser-supplied paths, tmux addresses,
 //! command names or arguments. A line is stdin, never an argument or a format.
 mod frame;
 
@@ -17,30 +17,45 @@ use oms_core::{
     resources, scrub,
     types::ProcessId,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::json;
-use std::{ffi::OsString, os::unix::fs::MetadataExt, path::Path, sync::Arc, time::Duration};
-use tokio::sync::{Mutex, watch};
+use std::{
+    ffi::OsString,
+    os::unix::fs::MetadataExt,
+    path::Path,
+    sync::{
+        Arc, MutexGuard, PoisonError,
+        atomic::{AtomicU32, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::sync::{Mutex, Semaphore, watch};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Open {
         program: String,
+        /// Which of the shells, 1 to 12; none is the first. A `null` is not none.
+        #[serde(default, deserialize_with = "given")]
+        slot: Option<u8>,
     },
-    Screen {
-        pane: String,
-    },
-    Input {
+    /// The shells that this login has open in the project.
+    Shells {},
+    Close {
         pane: String,
         seq: u32,
-        text: Option<String>,
-        key: Option<String>,
     },
     View {
         pane: String,
     },
-    /// What a browser terminal sends for keys and pastes, byte for byte.
+    /// Plain clipboard text, never keystrokes or escape sequences.
+    Paste {
+        pane: String,
+        seq: u32,
+        data: String,
+    },
+    /// What a browser terminal sends for keys and legacy pastes, byte for byte.
     Type {
         pane: String,
         seq: u32,
@@ -52,17 +67,59 @@ pub enum Action {
         cols: u16,
         rows: u16,
     },
+    /// What a shell has shown, also what has left the screen, as plain text.
+    History {
+        pane: String,
+    },
+    /// The wheel over a cell, both counted from 0. Negative lines go up.
+    Scroll {
+        pane: String,
+        seq: u32,
+        lines: i16,
+        x: u16,
+        y: u16,
+    },
+}
+
+fn given<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u8>, D::Error> {
+    u8::deserialize(from).map(Some)
 }
 
 impl Action {
     pub fn check(&self) -> Result<(), Refusal> {
         match self {
-            Self::Open { program }
-                if matches!(program.as_str(), "shell" | "claude" | "codex" | "agy") =>
+            Self::Open { program, slot }
+                if match program.as_str() {
+                    "shell" => slot.is_none_or(|n| (1..=12).contains(&n)),
+                    "claude" | "codex" | "agy" => slot.is_none(),
+                    _ => false,
+                } =>
             {
                 Ok(())
             }
-            Self::Screen { .. } | Self::View { .. } => Ok(()),
+            Self::Shells {} | Self::View { .. } | Self::History { .. } | Self::Close { .. } => {
+                Ok(())
+            }
+            Self::Scroll { lines, x, y, .. }
+                if (-12..=12).contains(lines) && *lines != 0 && *x < 300 && *y < 100 =>
+            {
+                Ok(())
+            }
+            Self::Scroll { .. } => Err(Refusal::bad(
+                "scroll -12 to 12 lines but not 0, at x 0 to 299 and y 0 to 99",
+            )),
+            Self::Paste { data, .. }
+                if (1..=talk::MESSAGE).contains(&data.len())
+                    && !data.ends_with('\n')
+                    && !data
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\t')) =>
+            {
+                Ok(())
+            }
+            Self::Paste { .. } => Err(Refusal::bad(
+                "paste up to 256 KiB of plain text without trailing Enter",
+            )),
             Self::Type { data, .. } if (1..=4096).contains(&data.len()) && !data.contains('\0') => {
                 Ok(())
             }
@@ -73,43 +130,41 @@ impl Action {
                 Ok(())
             }
             Self::Resize { .. } => Err(Refusal::bad("20 to 300 columns and 4 to 100 rows")),
-            Self::Input {
-                text: Some(line),
-                key: None,
-                ..
-            } if line.len() <= 4000 && !line.chars().any(char::is_control) => {
-                talk::words(line).map(drop)
-            }
-            Self::Input {
-                text: None,
-                key: Some(key),
-                ..
-            } if matches!(
-                key.as_str(),
-                "Enter" | "Escape" | "Up" | "Down" | "Left" | "Right" | "Tab" | "C-c"
-            ) =>
-            {
-                Ok(())
-            }
             _ => Err(Refusal::bad(
-                "choose a program, one visible line up to 4000 bytes, or one terminal key",
+                "choose a program (only a shell has a slot, 1 to 12)",
             )),
         }
     }
 }
 
-#[derive(Default)]
-pub struct Panes(Mutex<Vec<Pane>>);
+pub struct Panes {
+    /// Held to look one up, add or drop it, never while tmux is asked.
+    all: std::sync::Mutex<Vec<Arc<Pane>>>,
+    /// One opens at a time, so that no slot gets two and their number stays bounded.
+    opening: Semaphore,
+}
+
+impl Default for Panes {
+    fn default() -> Self {
+        Self {
+            all: Default::default(),
+            opening: Semaphore::new(1),
+        }
+    }
+}
 
 struct Pane {
     id: String,
     login: Arc<()>,
     project: String,
     program: String,
+    slot: u8,
     server: ProcessId,
     directory: (u64, u64),
     limits: Option<String>,
-    seq: u32,
+    /// Changed only by whoever has the turn.
+    seq: AtomicU32,
+    turn: Mutex<()>,
 }
 
 fn conflict(why: &str) -> Refusal {
@@ -123,7 +178,7 @@ fn directory(root: &Path) -> Result<(u64, u64), Refusal> {
     Ok((meta.dev(), meta.ino()))
 }
 
-fn authorised(server: &Server, login: &Known) -> Result<(), Refusal> {
+pub(super) fn authorised(server: &Server, login: &Known) -> Result<(), Refusal> {
     if server.terminal && server.logins.terminal(login, server.owner.is_some()) {
         Ok(())
     } else {
@@ -136,14 +191,17 @@ fn authorised(server: &Server, login: &Known) -> Result<(), Refusal> {
 }
 
 impl Panes {
-    pub fn active(&self, project: &str) -> Result<bool, Refusal> {
-        let panes = self
-            .0
-            .try_lock()
-            .map_err(|_| Refusal::busy("a terminal request is under way"))?;
-        Ok(panes
-            .iter()
-            .any(|p| p.project == project && process::is_alive(&p.server)))
+    /// Those that still run.
+    fn live(&self) -> MutexGuard<'_, Vec<Arc<Pane>>> {
+        let mut all = self.all.lock().unwrap_or_else(PoisonError::into_inner);
+        all.retain(|p| process::is_alive(&p.server));
+        all
+    }
+
+    /// Whether one runs in the project, or is being opened, which may be there.
+    pub fn active(&self, project: &str) -> bool {
+        // In this order: one that has just opened is in the list by then.
+        self.opening.available_permits() == 0 || self.live().iter().any(|p| p.project == project)
     }
 
     pub async fn run(
@@ -153,80 +211,158 @@ impl Panes {
         project: &str,
         action: &Action,
     ) -> Done {
-        // Serialize open, check and send. Never queue old keystrokes behind a stalled disk.
-        let mut panes = self
-            .0
-            .try_lock()
-            .map_err(|_| Refusal::busy("another terminal request is under way"))?;
         authorised(server, login)?;
-        panes.retain(|p| process::is_alive(&p.server));
-        let ours = |p: &&mut Pane| {
-            Arc::ptr_eq(&p.login, &login.id)
-                && p.project == project
+        let mine = |p: &Pane| Arc::ptr_eq(&p.login, &login.id) && p.project == project;
+        if matches!(action, Action::Shells {}) {
+            let all = self.live();
+            let mut shells: Vec<_> = all
+                .iter()
+                .filter(|p| mine(p) && p.program == "shell")
+                .collect();
+            shells.sort_by_key(|p| p.slot);
+            let shells: Vec<_> = shells
+                .iter()
+                .map(|p| json!({"pane": p.id, "slot": p.slot, "seq": p.seq.load(Relaxed)}))
+                .collect();
+            return Ok((StatusCode::OK, json!({"result": "ok", "shells": shells})));
+        }
+        let ours = |p: &&Arc<Pane>| {
+            mine(p)
                 && match action {
-                    Action::Open { program } => p.program == *program,
-                    Action::Screen { pane }
-                    | Action::Input { pane, .. }
-                    | Action::View { pane }
+                    Action::Open { program, slot } => {
+                        p.program == *program && p.slot == slot.unwrap_or(1)
+                    }
+                    Action::Shells {} => false,
+                    Action::Close { pane, .. }
+                    | Action::History { pane }
+                    | Action::Scroll { pane, .. } => p.program == "shell" && p.id == *pane,
+                    Action::View { pane }
+                    | Action::Paste { pane, .. }
                     | Action::Type { pane, .. }
                     | Action::Resize { pane, .. } => p.id == *pane,
                 }
         };
-        let pane = if let Some(pane) = panes.iter_mut().find(ours) {
-            // Do not send input meant for a replacement checkout into the old process.
-            if !matches!(action, Action::Screen { .. } | Action::View { .. }) {
-                let root = act::root(server, project)?;
-                let cfg = act::settings()?;
-                if directory(&root)? != pane.directory
-                    || !cfg.tmux
-                    || cfg.resources.map(crate::session::policy_id) != pane.limits
-                {
-                    return Err(conflict(
-                        "project or resource settings changed; check the terminal on the host",
-                    ));
-                }
-                if matches!(action, Action::Open { .. }) && pane.program != "shell" {
-                    server
-                        .manager
-                        .check_interactive(&pane.program, &root)
-                        .map_err(act::refused)?;
+        let found = || self.live().iter().find(ours).cloned();
+        let (pane, fresh) = match (found(), action) {
+            (Some(pane), _) => (pane, false),
+            (None, Action::Open { program, slot }) => {
+                let _one = self
+                    .opening
+                    .try_acquire()
+                    .map_err(|_| Refusal::busy("another terminal is being opened"))?;
+                // It may have been the same one.
+                if let Some(pane) = found() {
+                    (pane, false)
+                } else {
+                    if self.live().len() >= 12 {
+                        return Err(Refusal::busy(
+                            "12 terminals are open; exit one of them first",
+                        ));
+                    }
+                    let slot = slot.unwrap_or(1);
+                    let pane = Pane::open(server, login, project, program, slot).await?;
+                    let pane = Arc::new(pane);
+                    self.live().push(pane.clone());
+                    (pane, true)
                 }
             }
-            pane
-        } else {
-            let Action::Open { program } = action else {
-                return Err(Refusal::missing("terminal not open here"));
-            };
-            if panes.len() >= 12 {
-                return Err(Refusal::busy(
-                    "12 terminals are open; exit one of them first",
+            _ => return Err(Refusal::missing("terminal not open here")),
+        };
+        // Never queue old keystrokes behind a stalled disk. Other terminals go on.
+        let _turn = pane
+            .turn
+            .try_lock()
+            .map_err(|_| Refusal::busy("another request to this terminal is under way"))?;
+        // Do not send input meant for a replacement checkout into the old process.
+        if !fresh && !matches!(action, Action::View { .. } | Action::History { .. }) {
+            let root = act::root(server, project)?;
+            let cfg = act::settings()?;
+            if directory(&root)? != pane.directory
+                || !cfg.tmux
+                || cfg.resources.map(crate::session::policy_id) != pane.limits
+            {
+                return Err(conflict(
+                    "project or resource settings changed; check the terminal on the host",
                 ));
             }
-            let pane = Pane::open(server, login, project, program).await?;
-            panes.push(pane);
-            panes.last_mut().unwrap()
-        };
+            if matches!(action, Action::Open { .. }) && pane.program != "shell" {
+                server
+                    .manager
+                    .check_interactive(&pane.program, &root)
+                    .map_err(act::refused)?;
+            }
+        }
+        if let Action::Close { pane: id, seq } = action {
+            // Only the pane we created. Check the recorded process again, and check the
+            // server on the socket in the very same tmux command that closes the pane.
+            authorised(server, login)?;
+            if !process::is_alive(&pane.server) {
+                return Err(Refusal::missing("terminal not open here"));
+            }
+            pane.consume(*seq)?;
+            let check = format!("#{{==:#{{pid}},{}}}", pane.server.pid);
+            let args = vec![
+                "if-shell",
+                "-F",
+                "-t",
+                "%0",
+                &check,
+                "kill-pane -t %0",
+                "display-message -p refused",
+            ];
+            if !tmux(&pane.id, Path::new("/"), args, vec![], None)
+                .await?
+                .is_empty()
+            {
+                return Err(conflict("terminal server changed; nothing closed"));
+            }
+            self.live().retain(|p| p.id != *id);
+            authorised(server, login)?;
+            return Ok((StatusCode::OK, json!({"result":"closed", "pane":id})));
+        }
+        if matches!(action, Action::History { .. }) {
+            authorised(server, login)?;
+            let history = history(&pane.id).await?;
+            authorised(server, login)?;
+            let said = json!({"result": "ok", "pane": pane.id, "history": history});
+            return Ok((StatusCode::OK, said));
+        }
         let mut args = vec![];
         let mut bytes = vec![];
         let buffer = hex(&random::<16>()?);
         let size;
+        let paste;
+        let refuse;
+        let page;
         match action {
-            Action::Input { seq, text, key, .. } => {
-                pane.consume(*seq)?;
-                if let Some(line) = text {
-                    bytes.extend_from_slice(line.as_bytes());
-                    args.extend(["load-buffer", "-b", &buffer, "-", ";"]);
-                    args.extend(["paste-buffer", "-dp", "-b", &buffer, "-t", "%0", ";"]);
-                }
-                let key = key.as_deref().unwrap_or("Enter");
-                args.extend(["send-keys", "-t", "%0", key, ";"]);
-            }
             // The data is only ever stdin. `-r` leaves line feeds as they are.
-            Action::Type { seq, data, .. } => {
+            Action::Type { seq, data, .. } | Action::Paste { seq, data, .. } => {
                 pane.consume(*seq)?;
                 bytes.extend_from_slice(data.as_bytes());
                 args.extend(["load-buffer", "-b", &buffer, "-", ";"]);
-                args.extend(["paste-buffer", "-dr", "-b", &buffer, "-t", "%0", ";"]);
+                // -p makes tmux add the delimiters only if the application requested them,
+                // even on releases too old to expose bracket_paste_flag to the browser.
+                let clipboard = matches!(action, Action::Paste { .. });
+                let flags = if clipboard { "-dpr" } else { "-dr" };
+                if data.contains("\x1b[200~") || (clipboard && data.contains(['\n', '\t'])) {
+                    // The foreground program may have changed since the browser's last frame.
+                    // Never deliver a wrapped paste as ordinary keystrokes (possibly Enter).
+                    paste = format!("paste-buffer {flags} -b {buffer} -t %0");
+                    refuse =
+                        format!("delete-buffer -b {buffer} ; display-message -p paste-refused");
+                    args.extend([
+                        "if-shell",
+                        "-F",
+                        "-t",
+                        "%0",
+                        "#{bracket_paste_flag}",
+                        &paste,
+                        &refuse,
+                        ";",
+                    ]);
+                } else {
+                    args.extend(["paste-buffer", flags, "-b", &buffer, "-t", "%0", ";"]);
+                }
             }
             Action::Resize {
                 seq, cols, rows, ..
@@ -236,11 +372,32 @@ impl Panes {
                 args.extend(["resize-window", "-t", "%0", "-x", &size[0]]);
                 args.extend(["-y", &size[1], ";"]);
             }
+            Action::Scroll {
+                seq, lines, x, y, ..
+            } => {
+                pane.consume(*seq)?;
+                let up = *lines < 0;
+                let button = if up { 64 } else { 65 };
+                let wheel = format!("\x1b[<{button};{};{}M", x + 1, y + 1);
+                bytes = wheel.repeat(lines.unsigned_abs().into()).into_bytes();
+                // tmux looks at the modes as it delivers: the browser's frame may be old.
+                paste = format!("paste-buffer -dr -b {buffer} -t %0");
+                refuse = format!("delete-buffer -b {buffer}");
+                let key = if up { "PageUp" } else { "PageDown" };
+                page = format!("send-keys -t %0 {key}");
+                args.extend(["load-buffer", "-b", &buffer, "-", ";"]);
+                args.extend(["if-shell", "-F", "-t", "%0", WHEEL, &paste, &refuse, ";"]);
+                args.extend(["if-shell", "-F", "-t", "%0", PAGE, &page, ";"]);
+            }
             _ => {}
         }
         let framed = matches!(
             action,
-            Action::View { .. } | Action::Type { .. } | Action::Resize { .. }
+            Action::View { .. }
+                | Action::Type { .. }
+                | Action::Paste { .. }
+                | Action::Resize { .. }
+                | Action::Scroll { .. }
         );
         if framed {
             args.extend(["display-message", "-p", "-t", "%0", frame::META, ";"]);
@@ -251,6 +408,9 @@ impl Panes {
         let output = tmux(&pane.id, Path::new("/"), args, bytes, None).await?;
         authorised(server, login)?;
         let mut said = if framed {
+            if output.starts_with("paste-refused\n") {
+                return Err(conflict("paste mode changed; nothing pasted"));
+            }
             frame::frame(&output).ok_or_else(|| conflict("could not read the terminal"))?
         } else {
             json!({"screen": scrub::foreign(output.trim_end(), true)})
@@ -258,20 +418,58 @@ impl Panes {
         said["result"] = "ok".into();
         said["pane"] = pane.id.as_str().into();
         said["program"] = pane.program.as_str().into();
-        said["seq"] = pane.seq.into();
+        said["seq"] = pane.seq.load(Relaxed).into();
         Ok((StatusCode::OK, said))
     }
 }
 
+/// A program that follows the mouse and reads SGR reports, and no tmux mode over it.
+const WHEEL: &str = "#{&&:#{==:#{pane_in_mode},0},#{&&:#{mouse_any_flag},#{mouse_sgr_flag}}}";
+/// A full screen program without the mouse. A flag that tmux does not know allows nothing.
+const PAGE: &str = concat!(
+    "#{&&:#{==:#{pane_in_mode},0},",
+    "#{&&:#{alternate_on},#{==:#{mouse_any_flag},0}}}",
+);
+const HISTORY: usize = 1024 * 1024;
+
+/// Up to 1000 lines above the screen, and the screen, wrapped lines joined so that a
+/// credential in one is seen whole.
+async fn history(id: &str) -> Result<String, Refusal> {
+    let args = vec![
+        "display-message",
+        "-p",
+        "-t",
+        "%0",
+        "#{alternate_on}",
+        ";",
+        "capture-pane",
+        "-pJ",
+        "-S",
+        "-1000",
+        "-t",
+        "%0",
+    ];
+    let output = tmux(id, Path::new("/"), args, vec![], None).await?;
+    let text = output
+        .strip_prefix("0\n")
+        .ok_or_else(|| conflict("a full screen program has no history here"))?;
+    let history = scrub::foreign(text.trim_end(), true);
+    if history.len() > HISTORY {
+        return Err(conflict("the history is too large to show"));
+    }
+    Ok(history)
+}
+
 impl Pane {
     /// Takes the number before anything is sent, so that a lost reply cannot type twice.
-    fn consume(&mut self, seq: u32) -> Result<(), Refusal> {
-        if seq != self.seq {
+    fn consume(&self, seq: u32) -> Result<(), Refusal> {
+        if seq != self.seq.load(Relaxed) {
             return Err(conflict("the terminal has changed; read it again"));
         }
-        self.seq = seq
+        let next = seq
             .checked_add(1)
             .ok_or_else(|| conflict("too many inputs"))?;
+        self.seq.store(next, Relaxed);
         Ok(())
     }
 
@@ -280,6 +478,7 @@ impl Pane {
         login: &Known,
         project: &str,
         program: &str,
+        slot: u8,
     ) -> Result<Self, Refusal> {
         let root = act::root(server, project)?;
         let directory = directory(&root)?;
@@ -305,19 +504,13 @@ impl Pane {
             .to_str()
             .ok_or_else(|| conflict("the OMS executable needs a UTF-8 path"))?;
         let id = hex(&random::<16>()?);
-        // Debian and the like have this entry; an older macOS has only the second.
-        let term = if cfg!(target_os = "macos") {
-            "screen-256color"
-        } else {
-            "tmux-256color"
-        };
         let mut args = vec![
             "start-server",
             ";",
             "set-option",
             "-g",
             "default-terminal",
-            term,
+            "tmux-256color",
             ";",
             "new-session",
             "-dP",
@@ -353,10 +546,12 @@ impl Pane {
             login: login.id.clone(),
             project: project.to_string(),
             program: program.to_string(),
+            slot,
             server,
             directory,
             limits: expected,
-            seq: 0,
+            seq: AtomicU32::new(0),
+            turn: Mutex::default(),
         })
     }
 }

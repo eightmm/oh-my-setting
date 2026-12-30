@@ -33,11 +33,11 @@ use accounting::{
 };
 pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
-pub use fetch::{Collected, Manifest, Row, fetch, file, kept, manifest, open, results};
+pub use fetch::{Collected, Manifest, Row, fetch, kept, manifest, open, results};
 pub(crate) use fetch::{collection, pending, required_text};
 pub use preflight::reserved;
 pub(crate) use preflight::reserves;
-pub use records::{forget, load, records};
+pub use records::{forget, load, matching, records};
 use records::{prune, save};
 pub use recover::{Followed, followed, next, tells};
 pub(crate) use recover::{ending, heard, news, pass_on, recover};
@@ -435,7 +435,7 @@ pub enum Event<'a> {
 }
 
 /// Copies of a project keep to one place per machine, whatever worktree they
-/// come from; so do its benchmark records.
+/// come from.
 pub fn place(name: &str, objects: &Path) -> String {
     let mut hash = std::hash::DefaultHasher::new();
     hash.write(objects.as_os_str().as_encoded_bytes());
@@ -495,7 +495,7 @@ pub(crate) fn fresh() -> u64 {
     RandomState::new().hash_one(std::process::id())
 }
 
-/// A shared core can compare, benchmark and start the same project at once.
+/// A shared core can compare and start the same project at once.
 /// Give each snapshot its own Git index and discard it also on cancellation.
 struct Index(std::path::PathBuf);
 impl Drop for Index {
@@ -770,13 +770,7 @@ pub async fn start(
                 && std::fs::canonicalize(asked.cwd).is_ok_and(|cwd| cwd == Path::new(&r.cwd))
         });
     let request_root = parent.as_ref().and_then(|r| r.request_root.clone());
-    let launcher = parent
-        .filter(|r| {
-            r.workspace_observation
-                .as_ref()
-                .is_some_and(|w| w.goal_id.is_some())
-        })
-        .map(|r| r.id);
+    let launcher = parent.filter(|r| r.goal().is_some()).map(|r| r.id);
     let tree = code.as_ref().map(|c| c.tree.clone());
     let started = crate::millis();
     let mut record = Record {
@@ -1326,19 +1320,6 @@ fn seen(store: &Store, record: &Record) {
         &store.remote().join(format!("{}.read", record.id)),
         what.as_bytes(),
     );
-}
-
-/// The record as it stands now: one look if it may still run.
-pub async fn now(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
-    let record = load(store, id)?;
-    if record.live() {
-        let machine = machines::known(cfg, &record.machine)?;
-        let reading = look(&Link::new(store, &record.machine, machine), true, 0).await?;
-        if let Some(error) = reading.error {
-            return Err(error);
-        }
-    }
-    load(store, id)
 }
 
 /// Follows a command that was started before, from the first byte of its output. Of

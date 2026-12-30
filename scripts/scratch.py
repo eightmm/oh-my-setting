@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Run a trusted foreground command in a disposable checkout of committed HEAD."""
-
+"""Run a trusted foreground check in this checkout. Never create a worktree."""
 import os
 from pathlib import Path
 import shutil
@@ -9,84 +8,50 @@ import sys
 import tempfile
 
 
-def git(repo, *args):
-    with tempfile.TemporaryFile() as output:
-        subprocess.run(["git", "-C", repo, *args], stdin=subprocess.DEVNULL,
-                       stdout=output, timeout=60, check=True)
-        output.seek(0)
-        if args == ("ls-files", "-v"):
-            # Git quotes embedded newlines. Inspect index flags one path at
-            # a time, even for checkouts with millions of ordinary entries.
-            while row := output.readline(65536):
-                if not row.startswith(b"H ") or not row.endswith(b"\n"):
-                    return row
-            return b""
-        data = output.read(4 * 1024 * 1024 + 1)
-        if len(data) > 4 * 1024 * 1024:
-            raise ValueError("git output too large to verify checkout")
-        return data.rstrip(b"\n")
-
-
-def identity(path):
-    info = path.lstat()
-    return info.st_dev, info.st_ino
-
-
 def run(command):
-    repo = Path.cwd()
-    head = git(repo, "rev-parse", "--verify", "HEAD^{commit}").decode("ascii")
-    cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
-    if not cache.is_absolute():
-        raise ValueError("XDG_CACHE_HOME must be absolute")
-    parent = cache / "oms" / "scratch"
-    parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    root = Path(tempfile.mkdtemp(dir=parent.resolve()))
-    tree, tmp, target = (root / name for name in ("work", "tmp", "target"))
-    print(f"Scratch: {root}", file=sys.stderr, flush=True)
-    tmp.mkdir()
-    target.mkdir()
-    git(repo, "worktree", "add", "--quiet", "--detach", tree, head)
-    owned = {p: identity(p) for p in (root, tree, tree / ".git", tmp, target)}
-    history = git(tree, "reflog", "show", "-1", "--format=%H %gs", "HEAD")
-    env = dict(os.environ, TMPDIR=str(tmp), CARGO_TARGET_DIR=str(target))
-    result = subprocess.run(command, cwd=tree, env=env, timeout=7200, check=False)
-    code = result.returncode
-    if code:
-        print("Kept failed command's scratch files.", file=sys.stderr)
-        return code if code > 0 else 128 - code
-    # Never discover victims by name or age. In particular, Git worktree remove
-    # alone would discard ignored files. ls-files without excludes includes them.
+    root = Path.cwd()
+    if not (root / '.git').exists() or root == Path('/') or root == Path.home():
+        raise ValueError('run from the project root, not home or a subdirectory')
+    target = root / 'target'
+    target.mkdir(mode=0o700, exist_ok=True)
+    if target.is_symlink() or not target.is_dir():
+        raise ValueError('target must be a real directory inside this checkout')
+    build = Path(os.environ.get('CARGO_TARGET_DIR') or target).resolve()
+    if not build.is_relative_to(target):
+        raise ValueError('CARGO_TARGET_DIR must be under this checkout’s target/')
+    if not shutil.which('bwrap') or root.is_relative_to('/tmp'):
+        raise ValueError('requires bubblewrap and a project outside host /tmp')
+    # A private mount gives even hard-coded /tmp paths a short name (Unix sockets)
+    # without writing to the host's /tmp. Keep a descriptor to the original parent.
+    parent = os.open(target, os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        intact = all(identity(p) == original for p, original in owned.items())
-    except FileNotFoundError:
-        intact = False
-    if (not intact
-            or any(p not in owned for p in root.iterdir())
-            or git(tree, "rev-parse", "--abbrev-ref", "HEAD") != b"HEAD"
-            or git(tree, "rev-parse", "HEAD").decode("ascii") != head
-            or git(tree, "reflog", "show", "-1", "--format=%H %gs", "HEAD") != history
-            or git(tree, "ls-files", "-v")
-            or git(tree, "status", "--porcelain=v1", "--untracked-files=no",
-                   "--ignore-submodules=none")
-            or git(tree, "ls-files", "--others", "--directory", "-z")):
-        print("Kept changed scratch checkout and its files.", file=sys.stderr)
-        return 0
-    git(repo, "worktree", "remove", tree)
-    for path in (tmp, target):
-        if identity(root) != owned[root] or identity(path) != owned[path]:
-            raise ValueError(f"scratch path replaced: {path}")
-        shutil.rmtree(path)
-    root.rmdir()
-    return 0
+        scratch = Path(tempfile.mkdtemp(prefix='check-', dir=target))
+        identity = scratch.lstat()
+        env = dict(os.environ, TMPDIR='/tmp', TMP='/tmp', TEMP='/tmp', CARGO_TARGET_DIR=str(build),
+                   npm_config_cache='/tmp/npm', PYTHONDONTWRITEBYTECODE='1', OMS_CHECK_TEMP=str(scratch))
+        # Trusted checks only: same user, same Git index and working files. Not a
+        # security boundary for arbitrary programs or services started elsewhere.
+        args = ['bwrap', '--die-with-parent', '--ro-bind', '/', '/', '--dev-bind', '/dev', '/dev',
+                '--proc', '/proc', '--bind', root, root, '--bind', scratch, '/tmp', '--chdir', root, '--']
+        try:
+            result = subprocess.run([*args, *command], env=env, timeout=7200, check=False)
+        except subprocess.TimeoutExpired:
+            print(f'Timed out; inspect {scratch} before removing it.', file=sys.stderr)
+            raise
+        if not os.path.samestat(identity, os.stat(scratch.name, dir_fd=parent, follow_symlinks=False)):
+            raise ValueError('temporary directory replaced; nothing removed')
+        shutil.rmtree(scratch.name, dir_fd=parent)
+        return result.returncode if result.returncode >= 0 else 128 - result.returncode
+    finally:
+        os.close(parent)
 
 
-if __name__ == "__main__":
-    if len(sys.argv) < 3 or sys.argv[1] != "--":
-        sys.exit("usage: python3 scripts/scratch.py -- COMMAND [ARG ...]")
-    if any(os.getenv(key) for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")):
-        sys.exit("run outside Git hooks, without repository overrides")
-    os.umask(0o077)
+if __name__ == '__main__':
+    if len(sys.argv) < 3 or sys.argv[1] != '--in-place':
+        sys.exit('No disposable checkout. This runs on YOUR files: python3 -I scripts/scratch.py --in-place COMMAND [ARG ...]')
+    if any(os.getenv(key) for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR')):
+        sys.exit('run without repository overrides')
     try:
         sys.exit(run(sys.argv[2:]))
     except (OSError, ValueError, subprocess.SubprocessError) as error:
-        sys.exit(f"scratch: {error}")
+        sys.exit(f'scratch: {error}')

@@ -272,6 +272,18 @@ enter() {
 	fi
 	prepare
 	claim || no "this run was given up before it started"
+	# Preserve the workstation's relative directory, even if login files change cwd.
+	# No component of a copied path may lead out through a symlink.
+	local rest=$SUB part
+	cd -P -- "$tree" || unused "cannot enter $tree"
+	while [ -n "$rest" ]; do
+		part=${rest%%/*}
+		case $rest in */*) rest=${rest#*/} ;; *) rest= ;; esac
+		case $part in .) continue ;; '' | ..) unused "invalid project subdirectory" ;; esac
+		[ ! -L "$part" ] && { [ -d "$part" ] || mkdir -- "$part"; } && cd -P -- "./$part" || unused "cannot enter $tree/$SUB"
+		case $PWD in "$tree"/*) ;; *) unused "outside the project directory" ;; esac
+	done
+	(umask 077 && mkdir "$run/tmp") || unused "cannot make temporary directory for $ID"
 	# Whoever follows it later hears that the version was compared.
 	[ -z "$version" ] || : >"$run/checked"
 	# The job says first that it was reached: login files can end the shell before it.
@@ -280,12 +292,12 @@ enter() {
 		printf '%s' "$SUB" >"$run/sub" &&
 		printf '%s' "$SET" >"$run/set" &&
 		printf '%s' "$rev $changed" >"$run/code" &&
-		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || unused "cannot write to $run"
+		printf ': >%q\ncd -P -- %q && [ "$PWD" = %q ] || exit 126\nexport OMS_PROJECT_ROOT=%q OMS_ARTIFACTS=%q TMPDIR=%q TMP=%q TEMP=%q\n%s\n' \
+			"$run/began" "$PWD" "$PWD" "$tree" "$tree/artifacts" "$run/tmp" "$run/tmp" "$run/tmp" "$JOB" >"$run/job" || unused "cannot write to $run"
 	# Where times are whole seconds, what it writes at once would seem to be from before.
 	case $(stat -c %y "$run/tree") in *.000000000*) sleep 1 ;; esac
 	# Until here no cleanup can take the copy: its run says now that it uses it.
 	exec 9>&-
-	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || unused "cannot enter $tree/$SUB"
 	export OMS_RUN=$ID
 	[ -z "$DATA" ] || export OMS_DATA=$(place "$DATA")
 	[ -z "$SCRATCH" ] || export OMS_SCRATCH=$(place "$SCRATCH")

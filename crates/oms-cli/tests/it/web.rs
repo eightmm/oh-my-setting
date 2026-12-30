@@ -1316,8 +1316,26 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
     of(s1, queued);
     let mut failed = record(&rig, "r20", 20, RunStatus::Failed);
     failed.error = Some(oms_core::types::Failure::invalid("SECRET-error"));
+    failed.endpoint = Some("http://localhost/SECRET-address".into());
     of(s1, failed);
+    let git = rig.repo.join(".git").display().to_string();
     let mut done = record(&rig, "r60", 60, RunStatus::Succeeded);
+    done.provider = Some("codex-work".into());
+    done.model = Some("selected-model".into());
+    done.served_model = Some("served-model".into());
+    done.served_mismatch = true;
+    done.effort = Some("high".into());
+    done.endpoint = Some("http://127.0.0.1:8000/SECRET-endpoint".into());
+    done.provider_session = Some("SECRET-session-id".into());
+    done.remote = remote_job(&rig, "r60", 60).remote;
+    if let Some(remote) = done.remote.as_mut() {
+        remote.machine = "gpu-1".into();
+        remote.command = "SECRET-remote-args".into();
+        remote.directory = Some("/SECRET/path".into());
+        remote.computer = Some("SECRET-host".into());
+        remote.device = Some("SECRET-device".into());
+        remote.repository = Some(git.clone());
+    }
     done.task = "the gist\nSECRET-instructions".into();
     done.summary = "SECRET-report".into();
     done.evidence = vec!["SECRET-evidence".into()];
@@ -1335,7 +1353,6 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
     there.created_at = now - 2;
     there.status = RunStatus::Succeeded;
     // By this it is a job of this project.
-    let git = rig.repo.join(".git").display().to_string();
     there.remote.as_mut().unwrap().repository = Some(git);
     of(s1, there);
     of(
@@ -1373,12 +1390,39 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
         (&queued["status"], &queued["provider"]),
         (&json!("queued"), &Value::Null)
     );
+    assert_eq!(queued.as_object().unwrap().len(), 13, "{queued}");
+    for key in ["served_model", "served_mismatch", "effort", "remote"] {
+        assert!(queued.get(key).is_none(), "{key} in {queued}");
+    }
     assert_eq!(all["runs"][1]["status"], "failed");
+    assert_eq!(all["runs"][1]["local_endpoint"], true);
+    assert_eq!(done["undecided"], true);
+    assert!(done.get("patch").is_none());
     assert_eq!(
-        (&done["task"], &done["verified"]["passed"], &done["session"]),
-        (&json!("the gist"), &json!(true), &json!("s-1.a_b"))
+        (
+            &done["task"],
+            &done["verified"]["passed"],
+            &done["session"],
+            &done["provider"],
+            &done["model"],
+            &done["served_model"],
+            &done["served_mismatch"],
+            &done["effort"],
+            &done["remote"],
+        ),
+        (
+            &json!("the gist"),
+            &json!(true),
+            &json!("s-1.a_b"),
+            &json!("codex-work"),
+            &json!("selected-model"),
+            &json!("served-model"),
+            &json!(true),
+            &json!("high"),
+            &json!({"machine": "gpu-1"}),
+        )
     );
-    assert_eq!(done.as_object().unwrap().len(), 13, "{done}");
+    assert_eq!(done.as_object().unwrap().len(), 18, "{done}");
 
     // Without it the list is as ever: commands too, and all of a record.
     let every = web.read(&path);
@@ -1615,7 +1659,6 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
         "/today",
         "/runs/r999/events",
         "/runs/r999/output",
-        &format!("/projects/{project}/benchmarks"),
         &format!("/projects/{project}/goals"),
         &format!("/projects/{project}/checkout"),
         &format!("/projects/{project}/changes"),
@@ -2653,7 +2696,7 @@ esac
         assert_eq!(got.json()["terminal"], allowed, "{identity}");
         assert!(!got.body.contains(OWNER), "{}", got.body);
         let open = json!({"action": "open", "program": "shell"});
-        let screen = json!({"action": "screen", "pane": "none"});
+        let screen = json!({"action": "view", "pane": "none"});
         let asked = [
             (open, "unknown project `p00000000`"),
             (screen, "terminal not open here"),
@@ -4568,252 +4611,6 @@ fn a_machine_whose_files_hang_is_given_up() {
 /// A value as any browser may write it in an address.
 fn escaped(text: &str) -> String {
     text.bytes().map(|b| format!("%{b:02X}")).collect()
-}
-
-/// Benchmarks as `oms bench` tells of them: the same rows, table and verdicts, and with the
-/// phases of the run that a number is of.
-#[test]
-fn benchmarks_are_shown_and_compared_as_the_cli_does() {
-    let rig = remote::rig();
-    let store = store(&rig);
-    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
-    // A name that has to be escaped in an address.
-    let name = "fit 100%&a=b,é";
-    let last = || {
-        let all = rig.json(&["bench", name]);
-        all.as_array().unwrap().last().unwrap().clone()
-    };
-    let measure_in = |cwd: &Path, ms: u32, set: &[&str]| {
-        rig.put("ms", &format!("ms={ms}"));
-        let mut run = rig.command();
-        run.current_dir(cwd)
-            .args(["bench", name, "--metric", "ms:lower:ms:speed"]);
-        let set = set.iter().flat_map(|s| ["--set", s]);
-        let done = run.args(set).args(["--", "cat ~/ms"]).output().unwrap();
-        assert!(done.status.success(), "{}", text(&done));
-        last()["local_id"].as_str().unwrap().to_string()
-    };
-    let same = [
-        "gpu_count=0",
-        "cpu_model=x",
-        "precision=f32",
-        "evaluation_budget=5",
-    ];
-    let measure = |ms: u32, more: &[&str]| measure_in(&rig.repo, ms, &[&same[..], more].concat());
-    let tree = rig.home.join("linked");
-    rig.git(&["worktree", "add", "-q", tree.to_str().unwrap()]);
-    let one = measure(100, &["seed=1"]);
-    let two = measure(100, &["seed=2"]);
-    let linked = measure_in(&tree, 80, &[&same[..], &["seed=1"]].concat());
-    let slow = measure(120, &["seed=2"]);
-    let half = measure(80, &["seed=1", "precision=f16"]);
-    let bare = measure_in(&rig.repo, 80, &[]);
-    // One of its two numbers did not come.
-    rig.put("input.json", &json!({"metrics": {"ms": 80}}).to_string());
-    let batch = [
-        "bench",
-        name,
-        "--metric",
-        "ms:lower:ms:speed",
-        "--metric",
-        "loss",
-    ];
-    let meta = [
-        "--meta",
-        "../report.json",
-        "--",
-        "cp ../input.json ../report.json",
-    ];
-    assert!(!rig.cli(&[&batch[..], &meta].concat()).status.success());
-    let part = last()["local_id"].as_str().unwrap().to_string();
-    // And two of a run elsewhere, whose record has begun anew since the second.
-    remote::results(&rig, &["out"]);
-    let far = rig.cli(&[
-        "on",
-        "lab",
-        "--",
-        "mkdir -p out; echo 1 > out/r; echo ms=70",
-    ]);
-    let far = remote::id(&far);
-    for (name, metric) in [("far", "ms"), ("old", "ms")] {
-        let done = rig.cli(&["bench", name, "--metric", metric, "--from", &far]);
-        assert!(done.status.success(), "{}", text(&done));
-    }
-    let key = fs::read_dir(rig.home.join(STATE).join("bench"))
-        .unwrap()
-        .flatten();
-    let kept = key
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|e| e == "jsonl"));
-    let kept = kept.unwrap();
-    let edited = fs::read_to_string(&kept).unwrap();
-    let edited: String = edited
-        .lines()
-        .map(|l| match serde_json::from_str::<Value>(l).unwrap() {
-            mut row if row["name"] == "old" => {
-                row["attempt"] = json!(7);
-                format!("{row}\n")
-            }
-            _ => format!("{l}\n"),
-        })
-        .collect();
-    fs::write(&kept, &edited).unwrap();
-
-    let web = Web::known(&rig);
-    let at = format!("/projects/{}", project(&web, &rig));
-    let shown = web.read(&format!("{at}/benchmarks"));
-    let rows = shown["records"].as_array().unwrap();
-    assert_eq!(
-        (&shown["damaged_lines"], &shown["earlier"]),
-        (&json!(0), &json!([]))
-    );
-    for name in [name, "far", "old"] {
-        let mut theirs = rig.json(&["bench", name]);
-        for row in theirs.as_array_mut().unwrap() {
-            let row = row.as_object_mut().unwrap();
-            assert!(row.remove("source").is_some());
-            row.remove("manifest");
-        }
-        let ours: Vec<_> = rows
-            .iter()
-            .filter(|r| r["name"] == name)
-            .map(|row| {
-                let mut row = row.clone();
-                let row = row.as_object_mut().unwrap();
-                row.retain(|name, _| name != "key" && name != "timing");
-                Value::Object(row.clone())
-            })
-            .collect();
-        assert_eq!(json!(ours), theirs);
-    }
-    let of = |name: &str| rows.iter().find(|r| r["name"] == name).unwrap();
-    assert_eq!(
-        (&rows[0]["key"], &rows[0]["timing"]),
-        (&json!(one), &Value::Null)
-    );
-    assert_eq!(of("far")["key"], far);
-    let timing = &of("far")["timing"];
-    assert_eq!(
-        (&timing["example"], &timing["queue_secs"]),
-        (&json!(far), &json!(0))
-    );
-    for phase in [
-        "preparation_ms",
-        "transfer_ms",
-        "collection_ms",
-        "execution_secs",
-    ] {
-        assert!(timing[phase].is_number(), "{phase}: {timing}");
-    }
-    assert_eq!(of("old")["key"], format!("{far}@7"));
-    assert_eq!(of("old")["timing"], Value::Null, "times of another attempt");
-    assert_eq!(rows.iter().filter(|r| r["partial"] == true).count(), 2);
-
-    let csv = web.get(&format!("/api/v1{at}/benchmarks.csv"));
-    let theirs = rig.cli(&["bench", "--csv"]);
-    assert_eq!(csv.body, String::from_utf8_lossy(&theirs.stdout));
-    assert!(
-        csv.head
-            .contains("content-type: text/csv; charset=utf-8\r\n")
-    );
-    let saved = "content-disposition: attachment; filename=\"benchmarks.csv\"\r\n";
-    assert!(csv.head.contains(saved), "{}", csv.head);
-
-    let escaped = escaped(name);
-    let ask = |base: &[&str], other: &[&str], more: &str| {
-        let (base, other) = (base.join(","), other.join(","));
-        let query = format!("name={escaped}&base={base}&candidate={other}{more}");
-        web.get(&format!("/api/v1{at}/compare?{query}"))
-    };
-    let (one, two) = (&*one, &*two);
-    for (base, other, seeds, status) in [
-        (&[one][..], &[&*linked][..], None, "passed"),
-        (&[two], &[&slow], None, "failed"),
-        (&[one], &[&half], None, "incomparable"),
-        (&[one], &[&bare], None, "insufficient_evidence"),
-        (&[one], &[&part], None, "insufficient_evidence"),
-        (&[one, two], &[&linked, &slow], Some("2"), "failed"),
-        (
-            &[one, two],
-            &[&linked, &slow],
-            Some("3"),
-            "insufficient_evidence",
-        ),
-        (&[one], &[&linked], Some("1"), "passed"),
-    ] {
-        let mut words = vec!["--json", "bench", name];
-        words.extend(base.iter().flat_map(|id| ["--baseline", *id]));
-        words.extend(other.iter().flat_map(|id| ["--candidate", *id]));
-        words.extend(seeds.iter().flat_map(|n| ["--min-seeds", *n]));
-        let theirs: Value = serde_json::from_slice(&rig.cli(&words).stdout).unwrap();
-        let more = seeds.map_or(String::new(), |n| format!("&min_seeds={n}"));
-        let got = ask(base, other, &more);
-        let mut ours = got.json();
-        ours.as_object_mut().unwrap().remove("now");
-        assert_eq!((got.status, &ours), (200, &theirs));
-        assert_eq!(ours["status"], status, "{ours}");
-        assert_eq!(ours["passed"], status == "passed");
-    }
-    for (got, why) in [
-        (
-            ask(&[one, two], &[&linked], ""),
-            "repeated measurements need min_seeds",
-        ),
-        (
-            ask(&[one], &[one], ""),
-            "the two measurement IDs must differ",
-        ),
-        (
-            ask(&[one], &["b0"], ""),
-            "no measurement b0 in this benchmark",
-        ),
-        (
-            ask(&[one], &[&linked], "&min_seeds=0"),
-            "use 1 to 32 seeds per side",
-        ),
-        (ask(&[one], &[], ""), "`candidate` is missing"),
-        (ask(&[one], &["%f"], ""), "`candidate` is not readable"),
-        (ask(&[one], &["%ff"], ""), "`candidate` is not readable"),
-        (ask(&[one], &["%+1"], ""), "`candidate` is not readable"),
-    ] {
-        assert_eq!(got.refused(), (400, "invalid_request".into(), why.into()));
-    }
-    let theirs = ask(&[one], &[&far], "").refused().2;
-    assert_eq!(theirs, format!("no measurement {far} in this benchmark"));
-    assert_eq!(web.get("/api/v1/projects/p0/benchmarks").status, 404);
-
-    // What of the file cannot be read is not passed over in silence.
-    fs::write(&kept, format!("{edited}{{\"name\": \n")).unwrap();
-    let hurt = web.read(&format!("{at}/benchmarks"));
-    assert_eq!(
-        (&hurt["damaged_lines"], &hurt["records"]),
-        (&json!(1), &shown["records"])
-    );
-    fs::write(&kept, b"\xff").unwrap();
-    let hurt = web.get(&format!("/api/v1{at}/benchmarks"));
-    assert_eq!(hurt.status, 500, "{}", hurt.body);
-    fs::write(&kept, &edited).unwrap();
-
-    // The project is somewhere else now, and its numbers go by its old place, until it is back.
-    let moved = rig.home.join("moved");
-    let old = rig.repo.display().to_string();
-    let there = json!([format!("oms bench --history-from {old}")]);
-    for (from, to, count, earlier) in [
-        (&rig.repo, &moved, 0, there),
-        (&moved, &rig.repo, rows.len(), json!([])),
-    ] {
-        fs::rename(from, to).unwrap();
-        let id = at.strip_prefix("/projects/").unwrap();
-        let mut said = rig.command();
-        let said = said.current_dir(&rig.home);
-        let said = said.args(["projects", "relink", id]).arg(to).output();
-        let said = said.unwrap();
-        assert!(said.status.success(), "{}", text(&said));
-        eventually("it is told where they are", || {
-            let shown = web.read(&format!("{at}/benchmarks"));
-            shown["records"].as_array().unwrap().len() == count && shown["earlier"] == earlier
-        });
-    }
 }
 
 /// The files of a run, and what is said where one is not given out.

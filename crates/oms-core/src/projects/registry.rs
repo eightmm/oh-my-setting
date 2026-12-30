@@ -62,7 +62,7 @@ pub struct Entry {
     /// The main worktree, or the directory outside Git. None while only commands on
     /// other machines tell of the project.
     pub root: Option<PathBuf>,
-    /// What those commands and the benchmarks know it by; see [`key`].
+    /// What those commands know it by; see [`key`].
     pub key: Option<String>,
     /// Device, inode and birth of its Git directory when it was last seen.
     pub ident: Option<String>,
@@ -1179,7 +1179,7 @@ impl Registry {
         let last = behind.iter().filter_map(|o| o.moved_at).max();
         let moved = last.map_or(now, |at| now.max(at + 1));
         notes.push(
-            "not moved with it: notes, change history, benchmarks, schedules, \
+            "not moved with it: notes, change history, schedules, \
              [projects.NAME] settings and copies on machines"
                 .into(),
         );

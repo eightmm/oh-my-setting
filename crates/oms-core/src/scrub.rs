@@ -262,7 +262,7 @@ pub fn foreign(text: &str, lines: bool) -> String {
     visible(&parted(clean, &apart), lines)
 }
 
-/// Remote commands and benchmark records share this display bound. Near
+/// The display bound of remote commands. Near
 /// the boundary the recorded command may be a prefix, not an identity.
 pub const COMMAND_BYTES: usize = 500;
 

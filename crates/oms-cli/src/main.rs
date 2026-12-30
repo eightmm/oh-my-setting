@@ -1,5 +1,8 @@
 //! `oms`: the core without Pi. `serve` is what a harness adapter starts.
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{
+    Args, Parser, Subcommand,
+    builder::{PossibleValuesParser, TypedValueParser},
+};
 use oms_core::{
     billing, cluster,
     config::Paths,
@@ -14,6 +17,7 @@ use oms_core::{
         Action, Failure, FailureKind, Mode, Profile, Result, RunRecord, RunRequest, RunStatus,
         Verdict,
     },
+    usage::By,
     workspace,
 };
 use serde_json::json;
@@ -35,7 +39,6 @@ macro_rules! say {
 }
 
 mod attempt;
-mod bench;
 mod ci;
 mod clusters;
 mod doctor;
@@ -78,8 +81,8 @@ enum Command {
         /// Main turns and ended runs for a request ID shown by OMS usage.
         #[arg(long, requires = "usage", conflicts_with_all = ["by", "days"])]
         request: Option<String>,
-        #[arg(long, value_enum, default_value = "provider", requires = "usage")]
-        by: Grouping,
+        #[arg(long, default_value = "provider", requires = "usage", value_parser = one_of::<By>(&["provider", "login", "model", "route", "action"]))]
+        by: By,
         #[arg(long, default_value_t = 7, requires = "usage", value_parser = clap::value_parser!(u16).range(1..=90))]
         days: u16,
     },
@@ -154,7 +157,8 @@ enum Command {
     Verdict {
         /// The run's id, as `oms agents` lists it.
         id: String,
-        verdict: Judgement,
+        #[arg(value_parser = one_of::<Verdict>(&["accepted", "partially-accepted", "rejected", "superseded"]))]
+        verdict: Verdict,
     },
     /// Wait for GitHub's checks of the commit checked out here, and say what failed.
     ///
@@ -265,14 +269,6 @@ enum Command {
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(i64).range(1..=3600), conflicts_with_all = ["stop", "get", "forget"])]
         every: Option<i64>,
     },
-    /// Tie a measured number to the code that gave it, and compare it with earlier ones.
-    ///
-    /// `bench NAME --metric M -- COMMAND` runs it here and reads the last number after
-    /// M in its output; with `--from ID` it reads a finished command or job on another
-    /// machine. `--kind`, `--set` and `--meta` give the conditions that decide whether
-    /// runs compare. `bench NAME` lists the records, `bench` the benchmarks. It ends with
-    /// the command's exit code, or 1 if it gave no number.
-    Bench(bench::Bench),
     /// Your other machines, what runs there, and the last runs of this project with where their results are.
     Machines {
         /// Connect to this one and say what it has: processors, memory, GPUs, programs,
@@ -426,8 +422,8 @@ enum Later {
 struct Run {
     /// The task, or `-` to read it from stdin.
     task: String,
-    #[arg(long, value_enum, default_value_t = What::Ask)]
-    action: What,
+    #[arg(long, default_value = "ask", value_parser = one_of::<Action>(&["ask", "delegate", "review", "verify"]))]
+    action: Action,
     /// An account or provider from `oms status`. Without it OMS chooses.
     #[arg(long)]
     provider: Option<String>,
@@ -438,8 +434,8 @@ struct Run {
     #[arg(long)]
     effort: Option<String>,
     /// How thorough, where no model or effort is named.
-    #[arg(long, value_enum)]
-    profile: Option<Depth>,
+    #[arg(long, value_parser = one_of::<Profile>(&["fast", "balanced", "deep"]))]
+    profile: Option<Profile>,
     /// Let the agent change files in a disposable copy; returns a patch.
     #[arg(long)]
     write: bool,
@@ -478,33 +474,12 @@ struct Run {
     route_id: Option<String>,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum What {
-    Ask,
-    Delegate,
-    Review,
-    Verify,
-}
-#[derive(Clone, Copy, ValueEnum)]
-enum Grouping {
-    Provider,
-    Login,
-    Model,
-    Route,
-    Action,
-}
-#[derive(Clone, Copy, ValueEnum)]
-enum Depth {
-    Fast,
-    Balanced,
-    Deep,
-}
-#[derive(Clone, Copy, ValueEnum)]
-enum Judgement {
-    Accepted,
-    PartiallyAccepted,
-    Rejected,
-    Superseded,
+/// One of these words, as the core's own type reads it.
+fn one_of<T: serde::de::DeserializeOwned + Clone + Send + Sync + 'static>(
+    words: &'static [&'static str],
+) -> impl TypedValueParser<Value = T> {
+    PossibleValuesParser::new(words)
+        .map(|w| serde_json::from_value(w.replace('-', "_").into()).expect("a listed word"))
 }
 
 fn main() -> ExitCode {
@@ -608,7 +583,7 @@ fn own_way() -> bool {
 
 /// A command that is not the core: a stop signal first ends the probes and helpers
 /// it started, which run in groups of their own and would outlive it. A command that
-/// waits for the signal itself (`run`, `bench`, `on` ...) ends its own way and is
+/// waits for the signal itself (`run`, `on` ...) ends its own way and is
 /// only helped along by a second signal or after [`OWN_WAY`]. The signals are awaited
 /// on a thread of their own, which a command that blocks its thread does not hold up. The core stops on
 /// these signals, and the runtime drops what it was still asking, groups and all.
@@ -817,8 +792,6 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             // Dropped, it takes a `gh` that still waits with it.
             return interruptible(ci::follow(&cwd, asked)).await;
         }
-        // Dropped, it ends the command that runs here.
-        Command::Bench(args) => return interruptible(bench::run(args, json)).await,
         Command::Storage {
             ref machine,
             ref project,
@@ -1142,12 +1115,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             let (manager, _) = open_manager(None).await?;
             let run = manager.get(&id)?;
             let text = manager.store.result(&id)?;
-            if run
-                .workspace_observation
-                .as_ref()
-                .is_some_and(|o| o.goal_id.is_some())
-                && !patch
-            {
+            if run.goal().is_some() && !patch {
                 let verification = oms_core::goal::evidence(&manager, &run).await;
                 if json {
                     show(
@@ -1184,12 +1152,6 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             );
         }
         Command::Verdict { id, verdict } => {
-            let verdict = match verdict {
-                Judgement::Accepted => Verdict::Accepted,
-                Judgement::PartiallyAccepted => Verdict::PartiallyAccepted,
-                Judgement::Rejected => Verdict::Rejected,
-                Judgement::Superseded => Verdict::Superseded,
-            };
             let (manager, _) = open_manager(None).await?;
             manager.judge(&id, verdict)?;
             say!("recorded for {id}");
@@ -1237,8 +1199,6 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         args.task
     };
     let mut req = RunRequest {
-        request_root: None,
-        receipt: None,
         requirements: oms_core::types::Requirements {
             preference: args
                 .preference
@@ -1250,36 +1210,20 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
             task_kind: args.task_kind,
             route_id: args.route_id,
         },
-        action: match args.action {
-            What::Ask => Action::Ask,
-            What::Delegate => Action::Delegate,
-            What::Review => Action::Review,
-            What::Verify => Action::Verify,
-        },
+        action: args.action,
         task,
         cwd: std::env::current_dir()?.display().to_string(),
         provider: args.provider,
         model: args.model,
         effort: args.effort,
-        profile: args.profile.map(|d| match d {
-            Depth::Fast => Profile::Fast,
-            Depth::Balanced => Profile::Balanced,
-            Depth::Deep => Profile::Deep,
-        }),
+        profile: args.profile,
         mode: args.write.then_some(Mode::Write),
         timeout_secs: args.timeout,
         continue_run: args.continue_run,
-        after_success: false,
-        reply_to: None,
-        answer_confirmed: false,
         base: args.base,
         verify: args.verify,
-        accounts: Vec::new(),
-        paid: None,
-        standing: None,
-        main_provider: None,
-        of: None,
         session: Some("cli".into()),
+        ..Default::default()
     };
     if args.candidates {
         say!("{:#}", manager.routes(&req).await?);
@@ -1769,8 +1713,7 @@ async fn later(what: Option<Later>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn usage(json: bool, by: Grouping, days: u16, request: Option<String>) -> Result<ExitCode> {
-    use oms_core::usage::By;
+fn usage(json: bool, by: By, days: u16, request: Option<String>) -> Result<ExitCode> {
     let store = oms_core::store::Store::open(&Paths::from_env()?.state)?;
     if let Some(root) = request {
         let summary = oms_core::usage::request::read(&store, &root)?;
@@ -1781,13 +1724,6 @@ fn usage(json: bool, by: Grouping, days: u16, request: Option<String>) -> Result
         }
         return Ok(ExitCode::SUCCESS);
     }
-    let by = match by {
-        Grouping::Provider => By::Provider,
-        Grouping::Login => By::Login,
-        Grouping::Model => By::Model,
-        Grouping::Route => By::Route,
-        Grouping::Action => By::Action,
-    };
     let summary = oms_core::usage::summary(&store, i64::from(days) * 86_400, by);
     if json {
         say!("{}", json!(summary));

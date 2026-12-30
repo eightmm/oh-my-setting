@@ -1,5 +1,7 @@
 // Asks the user before a run that costs money. The core decides which runs need
 // that and refuses them until a request carries the answer, which is kept here.
+// Its questions that cost nothing can also be answered from outside the terminal.
+import { randomBytes } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { clean, flat } from "./format.ts";
 import type { Paid, RunRequest } from "./protocol.ts";
@@ -13,6 +15,95 @@ export const PATIENCE = 120_000;
 /** What the model reads when it could not have the user's yes. */
 export const denied = (said: "no" | "unanswered", outcome: string): string =>
 	said === "no" ? `The user said no; ${outcome}.` : `Nobody answered within ${PATIENCE / 60_000} minutes; ${outcome}. Go on, do not ask again on your own, and say in your final reply what still needs the user's yes.`;
+
+/** More than this is not offered outside the terminal, where it might be cut. */
+const SHOWABLE = 4000;
+/** Whether every character of a text is seen where it is shown. */
+const visible = (text: string): boolean => clean(text) === text && !/\p{Cf}/u.test(text);
+
+interface Offer {
+	id: string;
+	title: string;
+	message: string;
+	command: boolean;
+	live(): boolean;
+	accept(yes: boolean): void;
+}
+
+/**
+ * The open confirm dialogs of OMS that cost nothing, so that one can be answered elsewhere as
+ * well. The native dialog stays; the first answer wins. While two are open neither is offered,
+ * as nobody can tell which one the terminal shows.
+ */
+export class Questions {
+	private open = 0;
+	private offer?: Offer | undefined;
+
+	pending(): { id: string; title: string; message: string; command: boolean } | undefined {
+		if (!this.offer?.live()) return;
+		const { id, title, message, command } = this.offer;
+		return { id, title, message, command };
+	}
+
+	/** Takes an answer once; false if that question no longer waits for one. */
+	answer(id: string, yes: boolean): boolean {
+		const offer = this.offer;
+		if (!offer || offer.id !== id || !offer.live()) return false;
+		this.clear();
+		offer.accept(yes);
+		return true;
+	}
+
+	/** Leaves the open dialogs to the terminal. */
+	clear(): void {
+		this.offer = undefined;
+	}
+
+	/** `ctx.ui.confirm`, offered while it is open. `current` throws once its asker is gone. */
+	async ask(
+		ctx: Pick<ExtensionContext, "ui">,
+		title: string,
+		message: string,
+		{ current, command = false, timeout, signal }: { current: () => void; command?: boolean; timeout?: number; signal?: AbortSignal },
+	): Promise<boolean> {
+		const deadline = timeout === undefined ? Number.POSITIVE_INFINITY : performance.now() + timeout;
+		const web = new AbortController();
+		let answered: boolean | undefined;
+		const offer: Offer = {
+			id: randomBytes(16).toString("hex"),
+			title,
+			message,
+			command,
+			live: () => {
+				if (signal?.aborted || performance.now() >= deadline) return false;
+				try {
+					current();
+					return true;
+				} catch {
+					return false;
+				}
+			},
+			accept: (yes) => {
+				answered = yes;
+				web.abort();
+			},
+		};
+		this.offer = !this.open++ && title.length + message.length <= SHOWABLE && visible(title) && visible(message) ? offer : undefined;
+		try {
+			const said = await ctx.ui.confirm(title, message, {
+				...(timeout === undefined ? {} : { timeout }),
+				signal: signal ? AbortSignal.any([signal, web.signal]) : web.signal,
+			});
+			return answered ?? said;
+		} catch (error) {
+			if (answered === undefined) throw error;
+			return answered;
+		} finally {
+			this.open--;
+			if (this.offer === offer) this.clear();
+		}
+	}
+}
 
 /** A yes to every run on an account, for one session and, if the config says so, some minutes. */
 export interface Approval {
@@ -40,9 +131,12 @@ export class Consent {
 	private last: Promise<unknown> = Promise.resolve();
 	now = (): number => Date.now() / 1000;
 
-	constructor(granted: Map<string, Approval>, host: ConsentHost) {
+	private readonly questions: Questions | undefined;
+
+	constructor(granted: Map<string, Approval>, host: ConsentHost, questions?: Questions) {
 		this.granted = granted;
 		this.host = host;
+		this.questions = questions;
 	}
 
 	/** One question at a time: Pi would hide the first behind the next, and its countdown would run unseen. */
@@ -58,7 +152,9 @@ export class Consent {
 			current();
 			// Like Pi's countdown, which runs in whole seconds, this clock stands still while the computer sleeps.
 			const asked = performance.now();
-			if (await ctx.ui.confirm(title, message, { timeout: PATIENCE, ...(signal ? { signal } : {}) })) return "yes";
+			const options = { timeout: PATIENCE, ...(signal ? { signal } : {}) };
+			const yes = this.questions ? this.questions.ask(ctx, title, message, { current, ...options }) : ctx.ui.confirm(title, message, options);
+			if (await yes) return "yes";
 			// Pi says no for both.
 			return performance.now() - asked >= PATIENCE - 1000 ? "unanswered" : "no";
 		});

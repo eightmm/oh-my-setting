@@ -55,11 +55,7 @@ pub(crate) fn receipt(
             .check
             .as_deref()
             .is_some_and(|cmd| matches_check(goal, session, cmd, &run))
-        && run
-            .workspace_observation
-            .as_ref()
-            .and_then(|o| o.goal_id.as_ref())
-            == Some(&goal.id)
+        && run.goal() == Some(&goal.id)
     {
         return Ok(run);
     }
@@ -135,11 +131,7 @@ pub(crate) async fn refresh(manager: &Manager, goal: &mut Goal) {
 /// For a result requested outside Pi: validity of this run on disk, not
 /// permission to transfer a tick to a different goal or session.
 pub async fn evidence(manager: &Manager, r: &RunRecord) -> Verification {
-    let Some(id) = r
-        .workspace_observation
-        .as_ref()
-        .and_then(|o| o.goal_id.as_deref())
-    else {
+    let Some(id) = r.goal() else {
         return Verification::Unverified;
     };
     if r.status.is_live() {

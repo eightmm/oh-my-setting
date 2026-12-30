@@ -151,7 +151,7 @@ pub struct Schedule {
     #[serde(rename = "do")]
     pub action: Do,
     pub until: Option<i64>,
-    /// The user said yes to it in a dialog.
+    /// The user said yes to it in a dialog; false where none was needed.
     pub approved: bool,
     pub state: State,
     pub why: Option<String>,
@@ -167,8 +167,10 @@ pub struct Schedule {
 }
 
 impl Schedule {
+    /// No schedule can ask for write mode: its agent reads, or verifies in a disposable copy.
+    /// Once needs no more of the user than the same agent now.
     pub fn needs_approval(&self) -> bool {
-        self.when.recurring() || matches!(self.action, Do::Agent { .. })
+        self.when.recurring()
     }
     fn agent(&self) -> bool {
         matches!(self.action, Do::Agent { .. })
@@ -541,8 +543,8 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
 pub fn add(store: &Store, mut schedule: Schedule, approved: bool) -> Result<Schedule> {
     if schedule.needs_approval() && !approved {
         return Err(Failure::invalid(
-            "a schedule that starts agents, or repeats, needs the user's yes in a dialog, which \
-             only Pi's interactive or RPC mode can show; a one-time reminder needs none",
+            "a schedule that repeats needs the user's yes in a dialog, which only Pi's \
+             interactive or RPC mode can show; a one-time reminder or agent needs none",
         ));
     }
     schedule.approved = approved;
@@ -572,7 +574,7 @@ pub fn add(store: &Store, mut schedule: Schedule, approved: bool) -> Result<Sche
             return Err(Failure::new(
                 FailureKind::LimitReached,
                 format!(
-                    "this session set {REMINDERS} one-time reminders within a day; tell the user \
+                    "this session set {REMINDERS} one-time schedules within a day; tell the user \
                      what is left, or propose a repeating schedule, which they approve"
                 ),
             ));
@@ -810,12 +812,8 @@ impl Client {
                     && s.cwd == plan.cwd
                     && s.action == plan.action
                     && s.until == plan.until
-                    // Relative times are resolved again on a later RPC. Compare
-                    // the interval, not the new clock reading or the next fire.
+                    // Compare the interval, not the new clock reading or the next fire.
                     && match (&s.when, &plan.when) {
-                        (When::At { at: a }, When::At { at: b }) => {
-                            a == b || a.checked_sub(s.created_at) == b.checked_sub(plan.created_at)
-                        }
                         (When::Every { minutes: a, .. }, When::Every { minutes: b, .. }) => a == b,
                         _ => s.when == plan.when,
                     }

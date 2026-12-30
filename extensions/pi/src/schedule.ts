@@ -99,13 +99,12 @@ function told(s: Schedule, f: Fire): string {
 	return `${head} ${f.outcome.replace("_", " ")}.${note}`;
 }
 
-/** The dialog for what needs the user's yes: the work, when, and until when. */
-function question(s: Schedule, immediate = false): [string, string] {
-	const title = s.do.kind === "agent" ? (s.when.kind === "every" || s.when.kind === "daily" ? `Run this agent ${when(s)}?` : "Run this agent later?") : `Remind ${when(s)}?`;
+/** The dialog for what repeats: the work, when, and until when. */
+function question(s: Schedule): [string, string] {
+	const title = `${s.do.kind === "agent" ? "Run this agent" : "Remind"} ${when(s)}?`;
 	const first = s.next_due ? `\nFirst: ${clock(s.next_due)}` : "";
 	const end = s.until ? `\nUntil: ${clock(s.until)}, unless cancelled earlier` : "\nUntil cancelled";
 	const who = s.do.kind === "agent" ? `\n${s.do.action} in ${s.cwd}, on your subscriptions only; it waits rather than pays.` : "";
-	if (immediate) return ["Run this agent once now, even if Pi closes?", format.clean(`${work(s)}${who}\nThis starts one worker, not a continuing goal. Stop it by run ID in the Agent Hub.${s.until ? ` Start by ${clock(s.until)}.` : ""}`)];
 	return [title, format.clean(`${work(s)}\nWhen: ${when(s)}${first}${end}${who}`)];
 }
 
@@ -118,9 +117,9 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 			"Schedule work for later, again and again, or when something happens: a reminder to this session, or an agent (ask, review, verify, " +
 			"delegate) on the user's subscriptions, never paid. For: later, tomorrow at 9, in two hours, every N minutes, each morning, daily, " +
 			"when a run, background command or remote job ends (after_run with its id, optional after_condition for a specific outcome or verified required results), when CI ends or fails (ci). Reminders can watch " +
-			"online:NAME, gpu:NAME:KIND, quota:LOGIN or regression:BENCH:METRIC for up to 7 days. " +
+			"online:NAME, gpu:NAME:KIND or quota:LOGIN for up to 7 days. " +
 			"add takes exactly one of at (YYYY-MM-DDTHH:MM, local time), in_minutes, every_minutes (5 or more), daily (HH:MM, days optional), " +
-			"after_run, watch or ci, and remind (its words) or task. until ends it. OMS asks the user before agents or repeats. " +
+			"after_run, watch or ci, and remind (its words) or task. until ends it. OMS asks the user only before repeats. " +
 			"survival explains shutdown and reconnect. To outlive Pi, use in_minutes:0. list with id shows fires; pause, resume and cancel take schedule id. Stop a running worker with oms_agents cancel by run id.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof WHAT)[number]>({ type: "string", enum: WHAT }),
@@ -149,7 +148,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 			const { cwd } = ctx;
 			// The dialog is where the user's yes comes from; without one nothing that needs it is stored.
 			const yes = async ([title, message]: [string, string]) => {
-				if (!ctx.hasUI) throw new Error("This needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was scheduled. A one-time reminder needs none.");
+				if (!ctx.hasUI) throw new Error("This needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was scheduled. What happens once needs none.");
 				return consent.confirmed(ctx, current, title, message, signal);
 			};
 			if (action === "survival") {
@@ -173,7 +172,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 				// Only resuming can need the user's yes, to what is stored. The core refuses an unknown id itself.
 				const s = action === "resume" ? (await core.call("schedule.list", { id })).schedules[0] : undefined;
 				if (action === "resume" && !s) throw new Error(`no schedule \`${id}\``);
-				const ask = !!s && (s.do.kind === "agent" || s.when.kind === "every" || s.when.kind === "daily");
+				const ask = s?.when.kind === "every" || s?.when.kind === "daily";
 				const answer = ask ? await yes(question(s)) : "yes";
 				if (answer !== "yes") return text(denied(answer, "it stays paused"));
 				current();
@@ -188,7 +187,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 			for (const key of ASKED) if (params[key] !== undefined) Object.assign(request, { [key]: params[key] });
 			const { schedule: shown, needs_approval, digest } = await core.call("schedule.set", { ...request, dry_run: true });
 			const immediate = request.in_minutes === 0;
-			const answer = needs_approval ? await yes(question(shown, immediate)) : "yes";
+			const answer = needs_approval ? await yes(question(shown)) : "yes";
 			if (answer !== "yes") return text(denied(answer, "nothing was scheduled"));
 			current();
 			const { schedule, note } = await core.call("schedule.set", { ...request, ...(needs_approval ? { approved: true, digest: digest ?? undefined, until: shown.until ?? undefined } : {}) });

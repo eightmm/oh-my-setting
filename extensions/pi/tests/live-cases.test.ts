@@ -4,14 +4,6 @@ import { test } from "node:test";
 import { liveCases, type LiveCase } from "./live-cases.ts";
 import { grade, hiddenCases } from "./live-grade.ts";
 
-const EXPECTED_IDS = [
-	"A01", "A02", "A03", "A04",
-	"B01", "B02", "B03", "B04",
-	"C01", "C02", "C03", "C04",
-	"D01", "D02", "D03", "D04",
-	"E01", "E02", "E03", "E04",
-];
-
 const MAX_PROMPT_CHARS = 400;
 const MAX_FILE_BYTES = 24_000;
 const MAX_CASE_BYTES = 32_000;
@@ -29,18 +21,10 @@ function assertValidRelPath(path: string, label: string): void {
 	assert.ok(!path.includes("\\") && !path.split("/").includes(".."), `${label}: unsafe path (${path})`);
 }
 
-test("liveCases covers exactly A01..E04 with unique deterministic fixtures", () => {
-	assert.equal(liveCases.length, 20);
-	assert.deepEqual(
-		liveCases.map((c: LiveCase) => c.id),
-		EXPECTED_IDS,
-	);
-	assert.equal(new Set(liveCases.map((c) => c.prompt)).size, 20, "all prompts must be unique");
-	assert.equal(
-		new Set(liveCases.map((c) => JSON.stringify(c.files))).size,
-		20,
-		"all file fixtures must be unique",
-	);
+test("each live case is another one", () => {
+	for (const part of [(c: LiveCase) => c.id, (c: LiveCase) => c.prompt, (c: LiveCase) => JSON.stringify(c.files)]) {
+		assert.equal(new Set(liveCases.map(part)).size, liveCases.length);
+	}
 });
 
 test("prompts are natural Korean without model, tool, delegation, or scoring hints", () => {

@@ -30,7 +30,7 @@ Pi can work directly or bring in another agent as it learns more. A write worker
 | “Review my changes while I keep working.” | A reviewer gets the diff. You can keep editing during the review. |
 | “Have another model verify that patch.” | A second agent can inspect the proposed change before you accept it. |
 | “Keep fixing this until the tests pass.” | A [goal](docs/architecture.md#a-goal) tracks the checks you approve, not just the model's claim. |
-| “Run this benchmark on the lab server and compare it with last time.” | OMS uses a [registered machine](docs/machines.md) and records the conditions alongside the result. |
+| “Run this benchmark on the lab server.” | OMS uses a [registered machine](docs/machines.md) and records the code and the machine alongside the result. |
 
 ### From the terminal
 
