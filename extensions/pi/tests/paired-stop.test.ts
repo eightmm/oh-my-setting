@@ -64,6 +64,7 @@ describe("the pilot's quiet stop", () => {
 				resolve(import.meta.dirname, "../../.."), "fake/model", 20);
 			assert.equal(row.error, error);
 			assert.equal(row.requests, 1);
+			assert.equal(row.inputEvidence.requests.length, 1);
 			assert.equal(Object.hasOwn(row, "diagnostics"), !!error);
 			if (error) {
 				assert.equal(typeof row.diagnostics?.promptSentMs, "number");
