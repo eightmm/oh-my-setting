@@ -550,10 +550,11 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
 
 /**
  * How the model learns of the tools that Pi's `tool_search` loads, with the rules they carry.
- * Each is named with a word that finds it alone: a search for a name finds all, by "oms".
+ * Each is named with a word that finds it alone. A search for a name finds all, by "oms",
+ * and models do add the name: the limit keeps the best match only.
  */
 export const later = (machines: boolean): string =>
-	`tool_search finds oms_changes by "undo" (earlier turns' changes, agents' patches: look there, not in Git), ` +
+	`tool_search with limit 1 finds oms_changes by "undo" (earlier turns' changes, agents' patches: look there, not in Git), ` +
 	`oms_goal by "persistent" (work until checked), ` +
 	`oms_handoff by "handoff" (new session; propose it when context is nearly full), ` +
 	`oms_memory by "memory" (keep, recall before asking again), ` +

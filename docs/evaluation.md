@@ -4285,8 +4285,10 @@ did not catch the original fault, so it failed. In nine runs, all but t48, no wh
 the final files was seen, so none of these counts as passed. Both OMS arms gave work away only
 in v08, to Gemini and to Codex, and used the results; that saved no time against native Pi and took more
 input, so **here delegation was no gain**. One run an arm says nothing about a difference
-between the two versions. v07 costs twice the input of native Pi without a worker: the main
-loaded `oms_agents` and then did the work itself.
+between the two versions. v07 costs twice the input of native Pi without a worker. Its one
+`oms_agents` call was most likely the cancel of the forecast that the user withdraws, after a
+`tool_search` for how to do that; these rows keep no timeline to prove it. In the rows of this
+table `calls` counts tool calls, not replies.
 
 **Held jobs.** OMS was killed with SIGKILL after Slurm had taken a held job and before it was let go.
 Once the timer let it go 102 s after the submission with nobody there, once `oms attach` did;

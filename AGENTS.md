@@ -28,5 +28,5 @@ OMS lets a main agent use other agents. It is not a workflow engine.
     branch (`main`). Do not commit directly to it.
     Commits are `<type>: <description>`.
 
-Where things are: [architecture](docs/architecture.md). How to add a provider:
+Where things are: [architecture](docs/architecture.md); it is long, read the section you need. How to add a provider:
 [development](docs/development.md).

@@ -294,9 +294,9 @@ test("Pi codemode can narrow a single four-machine reading to two names", async 
 
 test("Pi's tool_search finds the tools that wait for it, and OMS's part of each request stays small", async () => {
 	const r = rig();
-	const search = (query: string): Call => ["tool_search", { query }];
+	const search = (query: string, limit?: number): Call => ["tool_search", { query, limit }];
 	const turns: Record<number, Call[]> = {
-		1: [search("slurm cluster machines"), search("undo"), search("parallel")],
+		1: [search("slurm cluster machines"), search("undo oms_changes", 1), search("parallel oms_team", 1)],
 		2: [["oms_changes", {}], search("schedule")],
 		4: [search("machines"), search("persistent")],
 	};
@@ -308,7 +308,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
 		const declared = names(requests[0]).filter((name) => /^(oms_|tool_search)/.test(name));
 		assert.deepEqual(declared.sort(), ["oms_agents", "oms_status", "tool_search"]);
-		// The word the rule gives finds that tool alone.
+		// The word the rule gives finds that tool alone, and with its limit also beside the name.
 		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status", "oms_team"]);
 		// No machine is configured, so its tool cannot be found.
 		assert.ok(!names(requests[2]).includes("oms_machines"));
