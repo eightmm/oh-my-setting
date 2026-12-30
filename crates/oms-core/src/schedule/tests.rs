@@ -146,7 +146,7 @@ fn each_due_time_fires_once_and_a_missed_one_once_late() {
 }
 
 #[test]
-fn immediate_approval_is_single_use_even_after_expiry_and_pruning() {
+fn an_approval_is_single_use_even_after_expiry_and_pruning() {
     let root = std::env::temp_dir().join(format!("oms-approve-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let store = Store::open(&root).unwrap();
@@ -154,8 +154,8 @@ fn immediate_approval_is_single_use_even_after_expiry_and_pruning() {
     let plan = schedule(
         Add {
             session: Some("one".into()),
-            in_minutes: Some(0),
-            task: Some("once".into()),
+            every_minutes: Some(10),
+            task: Some("again".into()),
             ..Add::default()
         },
         crate::now(),

@@ -332,42 +332,19 @@ fn agent_work_needs_the_users_yes_arms_a_minimal_timer_and_each_tick_runs_it_onc
 }
 
 #[test]
-fn immediate_agent_survives_disconnect_and_a_replayed_approval_does_not_run_twice() {
+fn an_agent_once_now_needs_no_yes_and_survives_disconnect() {
     let rig = Rig::new();
     rig.put("no-systemd", "");
     let mut c = rig.serve();
-    let mut ask = json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":0,
+    let ask = json!({"session":"s1", "cwd":cwd(&rig), "in_minutes":0, "action":"delegate",
         "task":"FAKE=gate check this once", "provider":"codex"});
-    assert!(c.call("schedule.set", ask.clone()).is_err());
-    ask["dry_run"] = json!(true);
-    let shown = c.call("schedule.set", ask.clone()).unwrap();
-    assert_eq!(shown["needs_approval"], true);
-    ask["dry_run"] = json!(false);
-    ask["approved"] = json!(true);
-    ask["digest"] = shown["digest"].clone();
-    for (key, changed) in [
-        ("task", json!("different task")),
-        ("session", json!("s2")),
-        ("cwd", json!(rig.home)),
-        ("provider", json!("claude")),
-        ("approved", json!(false)),
-    ] {
-        let mut other = ask.clone();
-        other[key] = changed;
-        assert!(c.call("schedule.set", other).is_err(), "{key}");
-    }
-    let mut stranger = rig.serve();
-    assert!(stranger.call("schedule.set", ask.clone()).is_err());
-    assert!(rig.model_calls().is_empty());
-    let saved = c.call("schedule.set", ask.clone()).unwrap();
-    assert_eq!(saved["schedule"]["id"], shown["schedule"]["id"]);
+    let saved = c.call("schedule.set", ask).unwrap();
+    assert_eq!(saved["needs_approval"], false);
     // No schedule.list to wake a watcher. The tick owns it before Pi goes away.
     c.child.kill().unwrap();
     c.child.wait().unwrap();
     eventually("one call after disconnect", || rig.model_calls().len() == 1);
     let mut back = rig.serve();
-    let replayed = back.call("schedule.set", ask).unwrap();
-    assert_eq!(replayed["schedule"]["id"], saved["schedule"]["id"]);
     rig.put("open", "");
     eventually("the same run finishes", || {
         let book = rig.schedules();

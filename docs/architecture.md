@@ -1755,12 +1755,9 @@ one-shot even when two sessions see the same outcome. An older core refuses to
 read a book with the new condition, so reload after upgrading.
 
 For a **single agent that should start now and outlive Pi**, use `in_minutes: 0`
-with `task`, not a reminder or an ordinary background run. The dialog says explicitly
-that Pi can close. Its confirmation is bound to the requesting client, session,
-canonical directory and preview, for ten minutes. An older core rejects zero. Once
-saved, the schedule ID is the receipt. Retrying the same confirmation after a lost
-reply can retrieve it, not authorize a second fire. A missing receipt requires inspection,
-not automatic resubmission. `schedule.set` tries a detached tick immediately, without
+with `task`, not a reminder or an ordinary background run. It needs no yes. Once
+saved, the schedule ID is the receipt. After a lost reply look in the list: asking
+again would start a second one. `schedule.set` tries a detached tick immediately, without
 waiting for a timer; if spawning fails it returns a warning **with** the saved ID.
 A concurrent tick checks for new one-shots under the book lock before retiring.
 While it owns a live worker it checks once a second for a wake hint from another
@@ -1776,19 +1773,21 @@ patches, or promise survival across logout or reboot.
 
 What the core enforces:
 
-- A session sets at most 20 one-time reminders within a day. They need no yes, also in a turn
-  that a reminder or a result started, so this limit is what ends a chain of them; the refusal
-  says to tell the user instead.
-- Agent work and anything that repeats is stored only with `approved`, which Pi sets only after
+- A session sets at most 20 one-time schedules within a day, reminders and agents together.
+  They need no yes, also in a turn that a reminder or a result started, so this limit is what
+  ends a chain of them; the refusal says to tell the user instead. A schedule cannot ask for
+  write mode: its agent reads, or verifies in a disposable copy, as the same agent would now
+  without a yes. A dialog only for later would keep it from being used while the user is away.
+- Anything that repeats is stored only with `approved`, which Pi sets only after
   the user's yes in a dialog showing the work, its account and model, when, and the end, as a
   `dry_run` returned them, and with the `digest` that `dry_run` gave: a yes counts for what it
-  was shown only. Each preview of agent or recurring work is specific to one client,
+  was shown only. Each preview of recurring work is specific to one client,
   session and canonical directory and expires after ten minutes. One confirmation
   creates at most one schedule. A retry, even after reconnecting, can retrieve the
   saved schedule, not restart a paused one or authorize another copy. After a failed
   save inspect the book before asking for a new confirmation. Without a dialog
-  (print mode, a client without one) only a one-time reminder is stored. Resuming such a schedule asks again; the Hub's key is the
-  user's yes. A look ends an agent schedule stored without it.
+  (print mode, a client without one) only what happens once is stored. Resuming a repeating schedule asks again; the Hub's key is the
+  user's yes. A look ends one stored without it.
 - Recurring agent work, and every condition, ends after 7 days unless `until` says otherwise.
   If a core dies, `after_run` waits for recovery to record a terminal outcome.
   A worker may still be running when its owner disappears. A recorded interruption
