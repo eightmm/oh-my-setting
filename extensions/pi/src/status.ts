@@ -550,17 +550,17 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
 
 /**
  * How the model learns of the tools that Pi's `tool_search` loads, with the rules they carry.
- * Each is named with a word that finds it alone. A search for a name finds all, by "oms",
- * and models do add the name: the limit keeps the best match only.
+ * Pi ranks an exact name first. Without the limit a name finds all of them, by "oms", and
+ * another word may find a tool of the user's own first.
  */
 export const later = (machines: boolean): string =>
-	`tool_search with limit 1 finds oms_changes by "undo" (earlier turns' changes, agents' patches: look there, not in Git), ` +
-	`oms_goal by "persistent" (work until checked), ` +
-	`oms_handoff by "handoff" (new session; propose it when context is nearly full), ` +
-	`oms_memory by "memory" (keep, recall before asking again), ` +
-	`oms_team by "parallel" (several agents, one question), ` +
-	`oms_schedule by "schedule" (later, repeated, on an event)${
-		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
+	`tool_search with an exact name and limit 1 loads: oms_changes (earlier turns' changes, agents' patches: look there, not in Git), ` +
+	`oms_goal (work until checked), ` +
+	`oms_handoff (new session; propose it when context is nearly full), ` +
+	`oms_memory (keep, recall before asking again), ` +
+	`oms_team (several agents, one question), ` +
+	`oms_schedule (later, repeated, on an event)${
+		machines ? `, oms_machines (the user's other computers and Slurm clusters)` : ""
 	}.`;
 
 /** Providers and their models, then who a read-only ask and a write delegate would go to now, and why; no model is asked. */

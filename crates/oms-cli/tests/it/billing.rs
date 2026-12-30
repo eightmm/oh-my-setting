@@ -1732,8 +1732,8 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     })).unwrap()
         };
     assert_eq!(preview("other")["choices"][0]["provider"], "codex");
-    // Equally accepted work: a plan that takes three times as long comes second, and
-    // one a little slower does not.
+    // Equal plans: one that takes several times as long comes second, and one a little
+    // slower does not.
     let slower = |secs: i64| {
         let mut all = String::new();
         for line in original.lines() {
@@ -1742,22 +1742,46 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
                 row["verdict"] = json!("accepted");
             }
             if row["row"] == "run" && row["provider"] == "codex" {
-                row["created"] = json!(now - secs);
+                // The wait for a place, which says nothing of the plan, and as Codex
+                // reports now: not which model served it.
+                row["created"] = json!(now - secs - 60);
+                row["started"] = json!(now - secs);
+                row["unconfirmed_selection"] = row["model"].take();
             }
             all.push_str(&format!("{row}\n"));
         }
         all
     };
-    rig.put(ledger, &slower(9));
+    rig.put(ledger, &slower(5));
     assert_eq!(plan()[0]["provider"], "codex");
     rig.put(ledger, &slower(15));
     let quick = plan();
     assert_eq!(quick[0]["provider"], "claude", "{quick}");
     let why = quick[1]["reasons"].to_string();
     assert!(
-        why.contains("usually 15s") && why.contains("against 5s"),
+        why.contains("usually 15s") && why.contains("against 3s"),
         "{why}"
     );
+    // What is left counts among those that are not slow, whoever came first.
+    let agy = slower(15).replace("\"codex\"", "\"agy\"");
+    let agy = agy.replace(
+        &initial[0]["model"]["id"].to_string(),
+        "\"gemini-9-neon-medium\"",
+    );
+    rig.put(ledger, &agy);
+    rig.config("order = [\"agy\", \"codex\", \"claude\"]\n");
+    let limits = |used: i64| {
+        format!(
+            r#"{{"id":3,"result":{{"rateLimits":{{"primary":{{"usedPercent":{used},"windowDurationMins":10080,"resetsAt":4102444800}},"credits":{{"hasCredits":false}}}}}}}}"#
+        )
+    };
+    rig.put("codex.limits", &limits(65));
+    let three = plan();
+    let order: Vec<_> = (0..3).map(|i| three[i]["provider"].clone()).collect();
+    assert_eq!(json!(order), json!(["claude", "codex", "agy"]), "{three}");
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.json(&["status", "--json"]);
+    rig.config("order = [\"codex\", \"claude\"]\n");
     // A few good results of one plan do not end its tie with one that has none.
     let one: String = slower(5)
         .lines()

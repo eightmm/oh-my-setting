@@ -796,7 +796,8 @@ be observed:
    applies, see [below](#routing-preferences-and-requirements)),
    compare outcomes for that exact login, model,
    action and read/write mode over the last 28 days. Only candidates with eight
-   distinct successful runs explicitly accepted or rejected exchange positions.
+   distinct judged runs exchange positions: successes explicitly accepted or rejected, and
+   runs out of time that were rejected.
    An applied patch without a verdict is neither a success nor a failure for
    ranking, even if its worker check passed. Unscored entries keep their places.
    For this comparison, an effort suffix on a Gemini or versioned Claude slug
@@ -813,7 +814,14 @@ be observed:
    defaults, not a measured prediction of quality. A route in the best band stays
    equal to an unscored one, for the next two rules and for parallel workers.
 6. For non-`deep` work, among otherwise tied subscription accounts within the
-   fallback budget, move those with at least **20 percentage points more left**
+   fallback budget, put one behind the rest whose worker usually takes at least **twice as
+   long** as the fastest one's: the median of its successes of this action and mode in 28
+   days, without the wait for a place and without runs that another plan was tried for
+   first. It takes eight of them to be called slow or fast. These runs mix tasks of every
+   size, so a smaller gap is ignored. On the same 20 questions about this repository
+   Gemini Neon took 55 s, Sonnet 26 s and Sol 31 s, and all were right in at least 39 of
+   40 (2026-12-30). `history = false` turns this off.
+7. Among those of them that are not slow, move those with at least **20 percentage points more left**
    than the leader to the front, keeping their relative order. Compare the most
    used applicable window for each selected model, not the whole provider. For
    example, with Codex at 68% left, Claude at 98% and AGY Gemini at 98%, the
@@ -823,13 +831,6 @@ be observed:
    Percentages indicate headroom, not equal token budgets or monetary value.
    List prices are not compared: what 1% of a week was worth at list price differed
    more than tenfold between plans when it was measured (2026-12-29).
-7. Among the same accounts, last: one whose successes of this action and mode took at
-   least **twice as long** as those of the fastest, by the median of 28 days, goes
-   behind the rest, even if it has more left. It takes eight successes to be called slow
-   or fast. These runs mix tasks of every size, so a smaller gap is ignored. On the
-   same 20 questions about this repository Gemini Neon took 55 s, Sonnet 26 s and Sol
-   31 s, and all were right in at least 39 of 40 (2026-12-30). A plan that runs low
-   has already lost its place by an earlier rule. `history = false` turns this off.
 
 To prefer Claude for coding without pinning every job, set the top-level
 `order = ["claude", "codex", "agy"]` before the first TOML section (retain any
@@ -879,7 +880,7 @@ fallbacks, and median input tokens where reported. Zero on old rows cannot be
 distinguished from missing usage, so only positive counts enter that median.
 Fewer than eight runs are flagged as a small sample. Different tasks, machine
 loads and cache policies can be mixed. Of these figures only the time can change the
-route, by rule 7. None predicts quality or price. Add the main session's preparation, integration,
+route, by rule 6. None predicts quality or price. Add the main session's preparation, integration,
 rework and verification costs when deciding whether delegation is worthwhile.
 Actual worker starts do not scan the ledger again for this explanation.
 Pi reports provider and model separately. New records keep both as

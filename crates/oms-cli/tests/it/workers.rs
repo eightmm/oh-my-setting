@@ -3629,6 +3629,26 @@ fn another_provider_goes_on_with_the_files_and_what_was_asked() {
         "{left}"
     );
 
+    let error = left["run"]["error"]["message"].as_str().unwrap();
+    assert!(error.ends_with("a follow-up collected them"), "{left}");
+    // That was Git's trouble, which doctor does not lay on the provider.
+    let doctor = rig.json(&["doctor"])["compatibility"].to_string();
+    assert!(!doctor.contains("could not be collected"), "{doctor}");
+
+    // A cancel from a second process leaves the changes to the owner, which keeps them.
+    let write = json!({"provider": "codex", "action": "delegate", "mode": "write"});
+    let edits = rig.read("edited").lines().count();
+    let stopped = c.run("FAKE=editgate", write);
+    eventually("it wrote", || rig.read("edited").lines().count() > edits);
+    let copy = rig
+        .home
+        .join(format!(".local/state/oms/worktrees/{stopped}"));
+    fs::write(copy.join("late.txt"), "x\n").unwrap();
+    assert!(rig.cli(&["cancel", &stopped]).status.success());
+    let stopped = c.wait(&stopped);
+    assert_eq!(stopped["status"], "cancelled", "{stopped}");
+    assert!(stopped["patch"].is_string(), "{stopped}");
+
     // A repository that somebody calls bare while a worker runs loses nothing.
     fs::remove_file(rig.home.join("open")).unwrap();
     let calls = rig.model_calls().len();

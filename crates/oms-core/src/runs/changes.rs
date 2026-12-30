@@ -27,6 +27,9 @@ pub(super) fn saved_check(command: &str) -> String {
     }
 }
 
+/// How the error begins of a run whose changes Git could not read.
+pub const UNCOLLECTED: &str = "the changes could not be collected";
+
 fn lost_base(id: &str) -> Failure {
     Failure::invalid(format!(
         "the files run {id} started from are no longer kept"
@@ -138,23 +141,40 @@ impl Manager {
             let Some(base) = self.store.base(&run.id) else {
                 continue;
             };
-            // As in recovery, one process at a time.
-            if copy.exists()
-                && let Ok(Some(_claim)) = self.store.claim_recovery()
-                && !self.store.is_collected(&run.id)
-                && let Ok(mut run) = self.store.load(&run.id)
-            {
-                run.kept = None;
-                let before = run.error.clone();
-                if let Some(e) = &mut run.error {
-                    e.message += " (collected later, for a follow-up)";
-                }
-                let copy = Checkout::reopen(&copy, base);
-                if self.keep_change(&mut run, copy, None).await.is_err() {
-                    run.error = before;
-                    let _ = self.store.save(&run);
-                }
+            if !copy.exists() {
+                return;
             }
+            // Another follow-up may be at it: then its result is this one's too.
+            let name = format!("runs/{}/collect.lock", run.id);
+            let until = tokio::time::Instant::now() + Duration::from_secs(30);
+            let _claim = loop {
+                match self.store.lock(&name) {
+                    Ok(Some(claim)) => break claim,
+                    Ok(None) if tokio::time::Instant::now() < until => {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                    _ => return,
+                }
+            };
+            if self.store.is_collected(&run.id) {
+                return;
+            }
+            let Ok(mut run) = self.store.load(&run.id) else {
+                return;
+            };
+            run.kept = None;
+            let copy = Checkout::reopen(&copy, base);
+            let done = self.keep_change(&mut run, copy, None).await.is_ok();
+            let _ = self.decide(&run.id, |saved| {
+                saved.kept = run.kept;
+                if done
+                    && let Some(e) = &mut saved.error
+                    && e.message.starts_with(UNCOLLECTED)
+                {
+                    e.message = format!("{UNCOLLECTED} at first; a follow-up collected them");
+                }
+                Ok(())
+            });
             return;
         }
     }
@@ -352,7 +372,7 @@ impl Manager {
             Ok(change) => change,
             Err(e) => {
                 let at = copy.path.display().to_string();
-                let text = format!("the changes could not be collected and are still in {at}: {e}");
+                let text = format!("{UNCOLLECTED} and are still in {at}: {e}");
                 run.kept = Some(at);
                 return Err(Failure::new(FailureKind::Unknown, text));
             }
@@ -533,16 +553,21 @@ impl Manager {
     /// Saves what was taken from a run's copy, through the live copy while there
     /// is one, then notes that nothing more is to be taken from it.
     fn collected(&self, run: &RunRecord) -> Result<()> {
-        let found = self.update(&run.id, |live| {
-            live.changed_files = run.changed_files.clone();
-            live.patch = run.patch.clone();
-            live.patch_identity.clone_from(&run.patch_identity);
-            live.left_out = run.left_out.clone();
-            live.kept = run.kept.clone();
-        });
-        match found {
-            Some(_) => self.save_live(&run.id)?,
-            None => self.store.save(run)?,
+        let take = |saved: &mut RunRecord| {
+            saved.changed_files = run.changed_files.clone();
+            saved.patch = run.patch.clone();
+            saved.patch_identity.clone_from(&run.patch_identity);
+            saved.left_out = run.left_out.clone();
+            saved.kept = run.kept.clone();
+        };
+        if self.update(&run.id, take).is_some() {
+            self.save_live(&run.id)?;
+        } else {
+            // Somebody may have judged an ended run while its copy was read.
+            self.decide(&run.id, |saved| {
+                take(saved);
+                Ok(())
+            })?;
         }
         self.store.collected(&run.id)
     }

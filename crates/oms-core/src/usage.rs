@@ -978,6 +978,10 @@ pub(crate) struct Evidence {
     pub(crate) verified: Share,
     pub(crate) median_secs: Option<i64>,
     pub(crate) mean_secs: Option<i64>,
+    /// How long the worker itself took, where enough successes say so: without the wait
+    /// for a place, and not where another plan was tried first.
+    #[serde(skip)]
+    pub(crate) usual_secs: Option<i64>,
     pub(crate) last_failure: Option<FailureKind>,
     pub(crate) last_at: i64,
     pub(crate) scope: Scope,
@@ -985,18 +989,11 @@ pub(crate) struct Evidence {
     pub(crate) exact: bool,
 }
 
-impl Evidence {
-    /// How long a success takes, where enough of them say so.
-    pub(crate) fn usual_secs(&self) -> Option<i64> {
-        let timed = self.succeeded.saturating_sub(self.unconfirmed_selections);
-        self.median_secs.filter(|_| timed >= ENOUGH)
-    }
-}
-
 #[derive(Default)]
 struct Observations {
     evidence: Evidence,
     elapsed: Vec<i64>,
+    worked: Vec<i64>,
     failure_at: Option<(i64, String)>,
 }
 
@@ -1012,6 +1009,13 @@ impl Observations {
             RunStatus::Cancelled => e.cancelled += 1,
             RunStatus::TimedOut => e.timed_out += 1,
             _ => e.failed += 1,
+        }
+        // How fast it was does not depend on what the provider reports of the model.
+        if r.status == RunStatus::Succeeded
+            && r.fallbacks == 0
+            && let Some((_, worked)) = r.phases()
+        {
+            self.worked.push(worked);
         }
         if r.unconfirmed_selection.is_some() {
             e.unconfirmed_selections += 1;
@@ -1053,11 +1057,18 @@ impl Observations {
     }
 
     fn finish(mut self, scope: Scope) -> Evidence {
-        self.elapsed.sort_unstable();
+        let middle = |all: &mut Vec<i64>| {
+            all.sort_unstable();
+            let n = all.len();
+            (n > 0).then(|| all[(n - 1) / 2].midpoint(all[n / 2]))
+        };
         let n = self.elapsed.len();
         let e = &mut self.evidence;
+        if self.worked.len() >= ENOUGH as usize {
+            e.usual_secs = middle(&mut self.worked);
+        }
+        e.median_secs = middle(&mut self.elapsed);
         if n > 0 {
-            e.median_secs = Some(self.elapsed[(n - 1) / 2].midpoint(self.elapsed[n / 2]));
             let sum: i128 = self.elapsed.iter().map(|&s| i128::from(s)).sum();
             e.mean_secs = Some((sum / n as i128) as i64);
         }

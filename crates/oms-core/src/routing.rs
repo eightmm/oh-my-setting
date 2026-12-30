@@ -627,10 +627,10 @@ pub(crate) fn plan(
         }
     }
     if peers > 1 && want.profile != Profile::Deep {
-        prefer_headroom(&mut choices[..peers], statuses);
-        if let Some(recent) = history {
-            slow_last(&mut choices[..peers], &crate::usage::evidence(recent, None));
-        }
+        let quick = history.map_or(peers, |recent| {
+            slow_last(&mut choices[..peers], &crate::usage::evidence(recent, None))
+        });
+        prefer_headroom(&mut choices[..quick], statuses);
     }
     let others = cut.into_iter().map(|c| Excluded {
         reason: Failure::new(
@@ -712,23 +712,24 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
 type Seen = std::collections::HashMap<crate::usage::RouteKey, crate::usage::Evidence>;
 
 /// Puts a peer that usually takes at least twice as long as the fastest one behind the
-/// rest. The ledger mixes tasks of every size, so a smaller gap says nothing, and a
-/// route with few successes is not called slow.
-fn slow_last(peers: &mut [Choice], seen: &Seen) {
-    let secs = |c: &Choice| seen.get(&c.route_key())?.usual_secs();
+/// rest, and says how many are not. The ledger mixes tasks of every size, so a smaller
+/// gap says nothing, and a route with few successes is not called slow.
+fn slow_last(peers: &mut [Choice], seen: &Seen) -> usize {
+    let secs = |c: &Choice| seen.get(&c.route_key())?.usual_secs;
     let Some(fastest) = peers.iter().filter_map(secs).min() else {
-        return;
+        return peers.len();
     };
     let slow = |c: &Choice| secs(c).filter(|s| *s >= 2 * fastest.max(1));
     peers.sort_by_key(|c| slow(c).is_some());
-    for c in peers {
-        if let Some(s) = slow(c) {
-            c.reasons.push(format!(
-                "speed: usually {s}s for this action and mode in 28 days, against {fastest}s \
-                 for the fastest equal plan"
-            ));
-        }
+    let quick = peers.partition_point(|c| slow(c).is_none());
+    for c in &mut peers[quick..] {
+        let s = secs(c).unwrap_or_default();
+        c.reasons.push(format!(
+            "speed: usually {s}s for this action and mode in 28 days, against {fastest}s \
+             for the fastest equal plan"
+        ));
     }
+    quick
 }
 
 fn is_local(want: &Want<'_>, c: &Choice) -> bool {

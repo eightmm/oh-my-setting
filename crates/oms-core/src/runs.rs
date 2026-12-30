@@ -22,7 +22,7 @@ use tokio::sync::{Semaphore, mpsc, watch};
 
 mod accounts;
 mod admission;
-mod changes;
+pub mod changes;
 mod drive;
 mod execute;
 mod group;
@@ -648,8 +648,17 @@ impl Manager {
 
     /// Stops one run. Cancelling a finished run changes nothing. A remote job is
     /// stopped only by the user, with `oms attach <id> --stop`. An error says what a
-    /// cancel that could not be saved leaves open.
+    /// cancel that could not be saved leaves open. It waits while a worker of another
+    /// process cleans up.
     pub fn cancel(&self, id: &str) -> Result<RunRecord> {
+        let (run, theirs) = self.tell(id)?;
+        process::stop_others(theirs.as_slice());
+        Ok(run)
+    }
+
+    /// `cancel` without the wait: with the worker that is left to stop, where the owner is
+    /// another process.
+    fn tell(&self, id: &str) -> Result<(RunRecord, Option<ProcessId>)> {
         let mark = |own: bool| {
             self.store.request_cancel(id).map_err(|e| {
                 let state = if !own {
@@ -676,7 +685,7 @@ impl Manager {
             if self.store.restarts(id) {
                 mark(true)?;
             }
-            return Ok(run);
+            return Ok((run, None));
         }
         let run = self.store.load(id)?;
         if run.action == Action::Remote {
@@ -688,9 +697,13 @@ impl Manager {
         if run.status.is_live() {
             // Another process owns it: leave a marker, then stop its worker.
             mark(false)?;
-            process::stop_other(run.child.as_ref(), id);
+            if run.owner.as_ref().is_some_and(process::is_alive) {
+                let child = run.child.clone();
+                return Ok((run, child));
+            }
+            process::stop_orphan(run.child.as_ref(), id);
         }
-        Ok(run)
+        Ok((run, None))
     }
 
     /// Marks a run started, unless it was cancelled or what it may pay with ended:

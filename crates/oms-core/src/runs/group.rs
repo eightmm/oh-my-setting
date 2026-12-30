@@ -1656,13 +1656,19 @@ impl Manager {
             let live = || self.store.load(run).is_ok_and(|r| r.status.is_live());
             self.store.restarts(run) || !told && live()
         };
+        let mut theirs = Vec::new();
         for run in &runs {
-            if let Err(e) = self.cancel(run)
-                && goes_on(run)
-            {
-                failed.push(e.message);
+            match self.tell(run) {
+                Ok((_, worker)) => theirs.extend(worker),
+                Err(e) if goes_on(run) => failed.push(e.message),
+                Err(_) => {}
             }
         }
+        crate::blocking(move || {
+            crate::process::stop_others(&theirs);
+            Ok(())
+        })
+        .await?;
         if !failed.is_empty() {
             let text = format!(
                 "group {id} was not cancelled in full: {}. Once storage is writable, cancel {id} \

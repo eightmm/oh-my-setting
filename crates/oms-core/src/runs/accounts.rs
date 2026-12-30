@@ -348,6 +348,12 @@ impl Manager {
                     overage,
                     ..quota
                 });
+                // Without limits this reading could not tell which of them count for a model.
+                for model in got.models.iter_mut().filter(|m| m.quota_group.is_some()) {
+                    if let Some(old) = last.models.iter().find(|m| m.id == model.id) {
+                        model.quota_group.clone_from(&old.quota_group);
+                    }
+                }
                 // Codex's guard leaves billing unknown where credits could pay unseen.
                 let free = !login.kind.reports_overage() || overage == Overage::Disabled;
                 if got.billing == Billing::Unknown && free {
