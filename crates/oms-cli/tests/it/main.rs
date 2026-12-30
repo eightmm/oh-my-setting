@@ -11,6 +11,7 @@ mod reserve;
 mod rig;
 mod schedule;
 mod session;
+mod statusline;
 #[cfg(feature = "web")]
 mod web;
 mod workers;

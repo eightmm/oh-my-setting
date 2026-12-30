@@ -7,7 +7,7 @@ home=$(mktemp -d)
 trap 'rm -rf "$home"' EXIT
 # `set -e` ignores a failing `!` and the left side of `&&`.
 refute() { if "$@"; then echo "unexpected success: $*" >&2; exit 1; fi; }
-unset "${!XDG_@}" "${!OMS_@}" "${!PI_@}"
+unset "${!XDG_@}" "${!OMS_@}" "${!PI_@}" CODEX_HOME CLAUDE_CONFIG_DIR
 # Never the tmux sessions of whoever runs this.
 export TMUX_TMPDIR=$home HOME=$home PATH="$home/.local/bin:$root/extensions/pi/node_modules/.bin:$PATH"
 
@@ -84,6 +84,21 @@ PI
 )
 scripts/install.sh --binary "$binary" >/dev/null
 refute test -e "$home/.local/share/oms/pi/marker"
+# A CLI without a status line gets one, which goes with OMS.
+(
+    export HOME=$home/lines
+    mkdir -p "$HOME/.claude"
+    printf '{\n  "mine": 1\n}\n' >"$HOME/.claude/settings.json"
+    before=$(cat "$HOME/.claude/settings.json")
+    grep -q 'agy get a status line where' < <(scripts/install.sh --dry-run)
+    grep -q 'status line would be set' < <(scripts/install.sh --dry-run --binary "$binary")
+    [ "$(cat "$HOME/.claude/settings.json")" = "$before" ]
+    scripts/install.sh --binary "$binary" >/dev/null
+    grep -Fq "\"$HOME/.local/bin/oms statusline\"" "$HOME/.claude/settings.json"
+    grep -q 'status line already set' < <(scripts/install.sh --dry-run --binary "$binary")
+    scripts/install.sh --uninstall >/dev/null
+    [ "$(cat "$HOME/.claude/settings.json")" = "$before" ]
+)
 # `oms web` is built on request and kept by an update; a given build without it is told.
 (
     export HOME=$home/web CARGO_TARGET_DIR=$home/web/target
