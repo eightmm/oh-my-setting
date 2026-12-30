@@ -87,7 +87,11 @@ fn a_command_runs_on_the_files_as_they_are_here_and_leaves_them_alone() {
     fs::write(rig.repo.join("a.txt"), "changed\n").unwrap();
     fs::write(rig.repo.join(".env"), "KEY=1\n").unwrap();
     let before = rig.git(&["status", "--porcelain"]);
-    let script = "cat ../a.txt new.txt; ls -A ..; echo $FROM_SETUP; echo bad >&2; exit 3";
+    let script = r#"test "$PWD" = "$OMS_PROJECT_ROOT/sub" &&
+        test "$OMS_ARTIFACTS" = "$OMS_PROJECT_ROOT/artifacts" &&
+        test "$TMPDIR" = "$TMP" && test "$TMP" = "$TEMP" && test -d "$TMPDIR" || exit 8
+        case "$TMPDIR" in */.oms/*/runs/"$OMS_RUN"/tmp) ;; *) exit 9 ;; esac
+        cat ../a.txt new.txt; ls -A ..; echo $FROM_SETUP; echo bad >&2; exit 3"#;
     let run = |script: &str| {
         let mut on = rig.command();
         on.args(["on", "lab", "--", script]);
@@ -7823,6 +7827,14 @@ fn preflight_runs_on_the_compute_node_before_the_payload() {
         "test",
     ]);
     assert!(rig.read("far/slurm/payload").starts_with(header));
+    // Check the submission environment, not what a real scheduler exports to a node.
+    let layout = rig.read("far/slurm/layout");
+    let fields: Vec<_> = layout.lines().collect();
+    assert_eq!(fields.len(), 5, "{layout}");
+    assert_eq!(fields[0], fields[1]);
+    assert_eq!(fields[2], format!("{}/artifacts", fields[1]));
+    assert!(Path::new(fields[3]).is_dir() && fields[3].ends_with("/tmp"));
+    assert_eq!(Path::new(fields[4]), rig.home.join("far/samples"));
     let compute = |path: &str| {
         std::process::Command::new("bash")
             .current_dir(rig.home.join("far"))
