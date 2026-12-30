@@ -833,8 +833,6 @@ export interface Methods {
 		{ entry: Note; known: boolean; similar?: Note[] },
 	];
 	"memory.forget": [{ cwd: string; id: string; delete?: boolean }, { entry: Note }];
-	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
-	"bench.recent": [{ cwd: string }, { text: string }];
 	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
 	"usage.budget": [{ id: string }, { budget: string | null }];
 	"usage.turn": [

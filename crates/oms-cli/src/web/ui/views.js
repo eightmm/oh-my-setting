@@ -2,7 +2,6 @@
 import { age, apart, count, h, icon, known, now, short, some, span, stamp, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button } from "./act.js";
-import { experiments } from "./bench.js";
 import { computers } from "./computers.js";
 import { Flow } from "./flow.js";
 import { changes, checkout, goals } from "./project.js";
@@ -369,7 +368,6 @@ const WHERE = { here: "on this computer", gone: "its directory is gone", unreach
 
 export function project(id, draw) {
   const list = runList(id, draw);
-  const bench = experiments(id, draw);
   const opening = new Opening(id, draw);
   const listed = new Actions(id, draw, `/projects/${encodeURIComponent(id)}`);
   let name = id;
@@ -436,7 +434,6 @@ export function project(id, draw) {
           news.length > 0 && fold(`news ${id}`, false, [cut && "At least ", troubles(news)], h("div.rows", null, news.map((i) => waitingRow(i, false)))),
           goals(id, p.root),
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
-          bench.render(),
           changes(id, p.root),
           section("Runs", null, list.render()),
           listing(p, listed),

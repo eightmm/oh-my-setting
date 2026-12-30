@@ -791,10 +791,6 @@ fn single_task(job: &remote::Submitted) -> bool {
 
 impl Timing {
     /// The phases of one run that succeeded; of any other they are unknown.
-    pub fn of(store: &Store, record: &remote::Record) -> Self {
-        Self::remote(store, record.slurm.is_some(), Some(record))
-    }
-
     fn remote(store: &Store, slurm: bool, last: Option<&remote::Record>) -> Self {
         let mut timing = Self {
             queue_secs: (!slurm).then_some(0),

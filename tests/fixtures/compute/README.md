@@ -14,8 +14,8 @@ kernels where there is no GPU, and says so.
 | `run.sh benchmark` | on 2^25 numbers, 20 times each after 3 to warm up; about 0.5 GB of GPU memory |
 | `run.sh transfer [MB]` | files to fetch: a binary with its checksum, a table, a report |
 
-Reports go to `out/$OMS_RUN/`, one JSON for each workload, with the fields that
-[`oms bench --meta`](../../../docs/machines.md#comparing-runs) reads. The output ends with
+Reports go to `out/$OMS_RUN/`, one JSON for each workload: the measured numbers with the data,
+hardware and versions. The output ends with
 the same numbers, as `matmul_gflops = 8780 GFLOP/s`.
 
 | Workload | Metric | Accepted relative error |

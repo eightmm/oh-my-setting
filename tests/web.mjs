@@ -299,10 +299,8 @@ test("output goes on after a request that failed", async () => {
 });
 
 /// The page of a project that has `runs`, the newest first.
-function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = [], goals = [], changes = []) {
+function listed(all, inbox = { items: [], total: 0 }, waiting = 0, goals = [], changes = []) {
   answer = (path) => {
-    if (path.endsWith("/benchmarks")) return { records, damaged_lines: 0, earlier: [] };
-    if (path.includes("/compare?")) return records.verdict;
     const [, limit, before] = /runs\?limit=(\d+)(?:&before=(.*))?/.exec(path) ?? [];
     if (limit) {
       const from = before ? all.findIndex((r) => r.id === before) + 1 : 0;
@@ -396,7 +394,7 @@ test("a project says when the inbox does not list all that waits there", async (
 test("the page of a project leads with what is to be decided, and does not repeat its name in the rows", async () => {
   const goals = [["g1", "make it fast", 7], ["g2", "make it small", 9]].map(([id, objective, touched_at]) => ({ id, objective, touched_at, state: "paused", criteria: [], progress: "done so far ".repeat(60), turns: 1, max_turns: 9, started_at: 1 }));
   const items = [{ kind: "goal_paused", project_id: "p1", project: "one", run: null, next: "resume or stop the goal", at: 9 }, waiting("command_failed", "r2", 4)];
-  const { draw } = listed([made(1)], { items, total: 2 }, 1, [], goals);
+  const { draw } = listed([made(1)], { items, total: 2 }, 1, goals);
   const plain = answer;
   const work = { project_id: "p1", action: "delegate", status: "running", task: "Fix the parser", activity: "Reads", provider: "codex", at: 1 };
   answer = (path) => (path === "/overview" ? { projects: [], live: [{ ...work, id: "r9" }, { ...work, id: "r8", action: "job", task: "make" }, { ...work, id: "m1", action: "remote" }, { ...work, id: "r7", project_id: "p2" }] } : plain(path));
@@ -416,7 +414,7 @@ test("the page of a project leads with what is to be decided, and does not repea
 });
 
 test("the checkout of a project that is here is shown", async () => {
-  const { draw } = listed([made(1)], undefined, 0, [], []);
+  const { draw } = listed([made(1)], undefined, 0, []);
   await until("the branch", () => /Checkouttopic at 1a2b3c4d, 2 ahead of and 0 behind its upstream as last fetched3 changed, 1 of them staged \(\+5 \u22121\)/.test(draw().textContent));
 });
 
@@ -438,14 +436,14 @@ test("the changes of a project are listed, and one is read", async () => {
   const row = (n, more) => ({ id: `k-c${n}`, at: n, label: `turn ${n}`, kind: "turn", of: null, files: ["a", "b", "c"], total: 5, left_out: [], kept_until: null, directory: "/linked", gone: false, ...more });
   const all = [7, 6, 5, 4, 3, 2].map((n) => row(n));
   all[0] = row(7, { kind: "apply", of: "r9", gone: true });
-  const { draw } = listed([made(1)], undefined, 0, [], [], all);
+  const { draw } = listed([made(1)], undefined, 0, [], all);
   await until("the changes", () => /Changes/.test(draw().textContent));
   assert.match(draw().textContent, /turn 7a patch put in of r9, .*5 files: a, b, c and 2 more, in \/linked\. Its text is gone/);
   assert.match(draw().textContent, /1 beforeturn 2/);
   const links = (node) => [...(node.href?.startsWith("#/change") ? [node.href] : []), ...node.childNodes.flatMap(links)];
   assert.deepEqual(links(draw()), [6, 5, 4, 3, 2].map((n) => `#/change/p1/k-c${n}`));
   // Nobody can look now: that says nothing of what Git still has.
-  const away = listed([made(1)], undefined, 0, [], [], [row(7, { gone: null })]);
+  const away = listed([made(1)], undefined, 0, [], [row(7, { gone: null })]);
   await until("the change", () => /turn 7a turn of Pi/.test(away.draw().textContent));
   assert.match(away.draw().textContent, /in \/linked\. It cannot be read while the directory of the project is not there/);
   assert.deepEqual(links(away.draw()), []);
@@ -466,7 +464,7 @@ test("a goal tells what is verified from what is only said", async () => {
   const c = (text, done, verified, run = null) => ({ text, done, verified, run, why: "no matching completed check" });
   const goals = [goal("g2", "met", { check: "make" }), goal("g1", "paused", { reason: "it needs you.", last: { at: 1, passed: false, said: "exit 2", run: "r9" },
     criteria: [c("builds", true, true, "r7"), c("fast", true, false), c("small", false, false)] })];
-  const { draw } = listed([made(1)], undefined, 0, [], goals);
+  const { draw } = listed([made(1)], undefined, 0, goals);
   await until("the goals", () => draw().find("goal").length === 2);
   const [waits, over] = draw().find("goal").map((n) => n.textContent);
   assert.match(waits, /^paused goal g1Paused: it needs you\. Resume or end it in Pi with \/oms\./);
@@ -494,6 +492,8 @@ test("a job whose cancel Slurm took says so until it has ended", async () => {
     assert.ok(page.textContent.includes(`Commit1a2b3c4d${commit}Last heard of`), page.textContent);
   }
 });
+
+const within = (node, key) => (node["data-key"] === key ? node : node.childNodes.map((n) => within(n, key)).find(Boolean));
 
 test("fetched files say how they came, and only what the core gives can be taken", async () => {
   const row = (from, level, more) => ({ from, level, size: 2_500_000, collected_at: 1, provisional: false, printed: false, withheld: null, ...more });
@@ -574,71 +574,6 @@ test("a patch of which a part was applied says so, and that the rest waits", asy
   await until("the run", () => shown().includes("Decision"));
   assert.match(shown(), /Decisionpartly applied/);
   assert.match(shown(), /Part of this patch is in your files\. The rest waits for your decision\./);
-});
-
-const number = (key, more) => ({ key, name: "fit", metric: "ms", value: 5, unit: " ms", lower: true, exit: 0, machine: "local", started_at: 1, conditions: {}, ...more });
-const within = (node, key) => (node["data-key"] === key ? node : node.childNodes.map((n) => within(n, key)).find(Boolean));
-
-test("measurements are found, chosen and compared, and only a loss looks like one", async () => {
-  const seed = (n) => ({ conditions: { seed: n, dataset: "casf", dataset_version: "2016" } });
-  const records = [number("a1", seed("1")), number("a1", { ...seed("1"), metric: "auc", value: 0.5, unit: "" }), number("a2", seed("2")),
-    number("b1", { ...seed("1"), machine: "lab", from: "m1" }), number("x1", { name: "other & more" }), number(null, { value: null, unit: null, exit: 3 }),
-    number("p1", { partial: true, name: "part" })];
-  const { draw } = listed([made(1)], undefined, 0, records);
-  await until("they are there", () => within(draw(), "fit a1"));
-  const row = (key) => within(draw(), key);
-  assert.match(row("fit a1").textContent, /ms 5 ms, lower is better.*auc 0\.5, lower is better.*casf 2016seed 1/, "both numbers of one measurement");
-  assert.match(row("fit #5").textContent, /failed, exit 3.*no value.*no id to compare it by/);
-  // What was not measured to its end is not put forward as a number.
-  const bold = (key) => row(key).find("num").map((n) => n.nodeName);
-  assert.deepEqual([bold("fit a1"), bold("fit #5"), bold("part p1")], [["b", "b"], ["span"], ["span"]]);
-  assert.match(row("part p1").textContent, /incomplete.*ms 5 ms/);
-  const search = (node) => node.oninput && node.type === "search" ? node : node.childNodes.map(search).find(Boolean);
-  search(draw()).oninput({ target: { value: "LAB" } });
-  assert.ok(row("fit b1") && !row("fit a1"));
-  search(draw()).oninput({ target: { value: "" } });
-
-  const press = (key, word) => button(key ? row(key) : draw(), word).onclick();
-  press("fit a1", "Baseline");
-  assert.ok(button(draw(), "Compare").disabled !== undefined && button(row("other & more x1"), "Candidate").disabled !== undefined);
-  press("fit b1", "Baseline");
-  press("fit b1", "Candidate");
-  for (const [status, word, tone] of [["incomparable", "cannot be compared", "still"], ["insufficient_evidence", "not enough evidence", "still"],
-    ["failed", "worse, or missed", "bad"], ["passed", "no loss", "good"]]) {
-    records.verdict = { status, passed: status === "passed", details: [`ms because ${status}`] };
-    asked = [];
-    press(null, "Compare");
-    await until(status, () => draw().textContent.includes(`ms because ${status}`));
-    assert.deepEqual(asked.filter((p) => p.includes("compare")), ["/projects/p1/compare?name=fit&base=a1&candidate=b1"]);
-    const said = draw().find("compare")[0].find("state")[0];
-    assert.deepEqual([said.textContent, said.className], [word, `state ${tone}`]);
-  }
-  // Another choice is another question, and seeds are matched only if the user says how many.
-  press("fit a2", "Baseline");
-  assert.doesNotMatch(draw().textContent, /because passed/);
-  assert.ok(button(draw(), "Compare").disabled !== undefined);
-  const seeds = (node) => (node.inputmode ? node : node.childNodes.map(seeds).find(Boolean));
-  for (const [typed, off] of [["0", true], ["33", true], ["2", false]]) {
-    seeds(draw()).oninput({ target: { value: typed } });
-    assert.equal(button(draw(), "Compare").disabled !== undefined, off, typed);
-  }
-  asked = [];
-  press(null, "Compare");
-  await until("it is asked", () => asked.some((p) => p.endsWith("compare?name=fit&base=a1,a2&candidate=b1&min_seeds=2")));
-  press(null, "Clear");
-  assert.equal(draw().find("compare").length, 0);
-});
-
-test("a project without a benchmark says nothing of experiments, and of what is damaged or moved it does", async () => {
-  const { draw } = listed([made(1)]);
-  await until("the runs", () => draw().find("run").length === 1);
-  await until("it was asked", () => asked.some((p) => p.endsWith("/benchmarks")));
-  await new Promise((r) => setTimeout(r, 20));
-  assert.doesNotMatch(draw().textContent, /Experiments/);
-  const plain = answer;
-  answer = (path) => (path.endsWith("/benchmarks") ? { records: [], damaged_lines: 2, earlier: ["oms bench --history-from /old"] } : plain(path));
-  refreshShown();
-  await until("it is told", () => /Experiments2 lines.*are left out.*oms bench --history-from \/old/.test(draw().textContent));
 });
 
 /// The page of a run whose login may act, and what is sent from it. `post` answers that.
@@ -2070,7 +2005,6 @@ function beside(make, open, { run = null, post, read_only = false, patch = null,
     if (path.includes("/runs?")) return { runs: [], next: null };
     if (path.endsWith("/goals")) return { goals: [], total: 0 };
     if (path.endsWith("/changes")) return { changes: [], total: 0 };
-    if (path.endsWith("/benchmarks")) return { records: [], damaged_lines: 0, earlier: [] };
     if (path.endsWith("/checkout")) return { checkout: null };
     if (path === "/pi") return { installed: false };
     return { project: known };
@@ -3160,7 +3094,6 @@ test("a project is archived and restored only after a question, and not while it
     if (path === "/inbox") return { items: [], total: 0 };
     if (path === "/jobs") return { jobs: [] };
     if (path.includes("/runs?")) return { runs: [], next: null };
-    if (path.endsWith("/benchmarks")) return { records: [], damaged_lines: 0, earlier: [] };
     if (path.endsWith("/goals")) return { goals: [], total: 0 };
     if (path.endsWith("/changes")) return { changes: [], total: 0 };
     if (path.endsWith("/checkout")) return { checkout: null };

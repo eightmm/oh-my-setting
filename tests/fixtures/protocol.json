@@ -44,7 +44,6 @@
     "memory.recall": ["assessments", "entries", "text"],
     "memory.save": ["entry", "known", "similar"],
     "memory.forget": ["entry"],
-    "bench.recent": ["text"],
     "schedule.set": ["digest", "needs_approval", "schedule"],
     "schedule.list": ["schedules", "timer"],
     "shutdown": []

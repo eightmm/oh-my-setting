@@ -134,7 +134,7 @@ Ask in plain words; the agent finds and uses the right tool itself:
   everything done since stays.
 - "Run the benchmark on the lab server", "submit this with 2 GPUs where I need not wait long",
   "how is my job?": on [computers you registered](machines.md), within limits you set.
-- "Where were we?": goal, agents, files, checks, benchmarks and what waits, without a model call.
+- "Where were we?": goal, agents, files, checks and what waits, without a model call.
 - "How are my other projects doing?": anonymous progress counts. Names and paths
   stay in the Agent Hub.
 - "Split the change, then test the parts together before I apply them": ask for a
@@ -230,7 +230,6 @@ oms machines --discover                          # devices of your Tailscale net
 oms on lab -- make bench                         # run on a registered host named lab
 oms reserve --require gpus=1 -- python train.py  # here, with a GPU that no other run of OMS gets
 oms storage                                      # inspect remote copies of the code
-oms bench NAME --metric M -- make bench          # records M with the code, compares it with earlier runs
 ```
 
 A write run works in a disposable copy and returns a patch. Nothing is applied

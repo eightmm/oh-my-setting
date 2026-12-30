@@ -77,7 +77,7 @@ export function hosted(reading: Reading<Hosted> | null): string[] {
 }
 
 const howTo = (end: string) =>
-	`Other computers (\`oms on NAME -- COMMAND\` runs current code and survives disconnects; \`oms on NAME --submit -- ARGUMENTS OF SBATCH\` submits to Slurm; both take \`--request-id ID\` for safe retries and \`--data SET@VERSION\` for $OMS_DATASET; without Slurm \`--require gpus=1\` or \`--require vram_mb=N\` keeps other runs off that GPU; runs share a directory, so name results by $OMS_RUN; reuse files in $OMS_SCRATCH if set; \`oms machines\` lists runs and results; \`oms machines NAME\` shows free resources, \`--refresh\` updates; \`oms machines --discover\` finds new devices on user request only; \`oms jobs\` lists Slurm jobs, \`--gpus N\` checks fit; ${end} \`oms attach ID\` also shows the output; --get PATH fetches files, --stop ends it, only when the user wants that; \`oms bench NAME --metric M [--lower] [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND\` compares runs with their code and conditions, \`--from ID\` replaces COMMAND for a finished run; \`deny_machines = ["NAME"]\`, or "*", in .oms.toml keeps a project off them):`;
+	`Other computers (\`oms on NAME -- COMMAND\` runs current code and survives disconnects; \`oms on NAME --submit -- ARGUMENTS OF SBATCH\` submits to Slurm; both take \`--request-id ID\` for safe retries and \`--data SET@VERSION\` for $OMS_DATASET; without Slurm \`--require gpus=1\` or \`--require vram_mb=N\` keeps other runs off that GPU; runs share a directory, so name results by $OMS_RUN; reuse files in $OMS_SCRATCH if set; \`oms machines\` lists runs and results; \`oms machines NAME\` shows free resources, \`--refresh\` updates; \`oms machines --discover\` finds new devices on user request only; \`oms jobs\` lists Slurm jobs, \`--gpus N\` checks fit; ${end} \`oms attach ID\` also shows the output; --get PATH fetches files, --stop ends it, only when the user wants that; \`deny_machines = ["NAME"]\`, or "*", in .oms.toml keeps a project off them):`;
 
 /** The core's words on the other computers, with how to use them if `mode`, Pi's, is given; nothing while none is registered. */
 export function elsewhere(text: string, mode?: ExtensionContext["mode"]): string[] {
@@ -377,13 +377,12 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 /** What to know to pick up the work, from what OMS and Git already hold; no model is asked. */
 async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
-	const [goal, { runs }, repo, files, remote, benches, away] = await Promise.all([
+	const [goal, { runs }, repo, files, remote, away] = await Promise.all([
 		core.call("goal.get", { session: here }).then(({ goal }) => (goal ? aim(goal) : ["No goal is set."]), (error: Error) => [`Goal: ${orUnknown(error)}`]),
 		core.call("agent.list", { session: here, limit: format.KEPT_RUNS }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(uncommitted, orUnknown),
 		core.call("github.status", { cwd: ctx.cwd }).then(({ reading }) => hosted(reading), () => []),
-		core.call("bench.recent", { cwd: ctx.cwd }).then(({ text }) => (text ? ["Benchmarks of this project:", ...text.split("\n").map((l) => `  ${oneLine(l, 200)}`)] : []), () => []),
 		core.call("machines.status", { cwd: ctx.cwd }).then(({ work, text }) => (work.length ? elsewhere(text) : []), async () => {
 			// Do not reconnect or include a path from the failed query in the recap.
 			if (!core.machines || core.started === false || !(await within(500, core.machines()))) return [];
@@ -405,7 +404,6 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 3),
 		...(waiting.length ? [`Patches waiting for the user's decision: ${format.ids(waiting)}`] : []),
 		...(approved.length ? [`The user agreed to pay for every run on ${approved.join("; ")}.`] : []),
-		...benches,
 	].join("\n");
 }
 
@@ -705,7 +703,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_machines",
 		label: "OMS machines",
 		description:
-			"Read only. machines: hosts, runs, submit/bench help. clusters: Slurm jobs or resource fit. " +
+			"Read only. machines: hosts, runs, submit help. clusters: Slurm jobs or resource fit. " +
 			"GPU types comma ordered; data SET@VERSION; build_cache: ignored file. command: exact line for snapshot history only, no secrets.",
 		outputSchema: Type.Object({
 			text: Type.String(),

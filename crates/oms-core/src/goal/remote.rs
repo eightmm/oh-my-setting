@@ -2,13 +2,17 @@
 //! criteria also identify its single child and the files of that attempt.
 use super::{Goal, Manager, Seen, Verification};
 use crate::{
-    bench,
     config::Project,
     machines, remote,
     types::{Action, Failure, Result, RunStatus},
 };
+use regex::{Captures, Regex};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use serde_json::Value;
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::LazyLock,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,9 +181,7 @@ impl RemoteCheck {
             let file = t.report.replace("$OMS_RUN", id);
             let (_, sum, text) =
                 remote::required_text(store, &r, &file, 1 << 20).ok_or(Inconclusive)?;
-            let value = bench::report_number(&text, &t.metric)
-                .filter(|v| v.is_finite())
-                .ok_or(Inconclusive)?;
+            let value = number(&text, &t.metric).ok_or(Inconclusive)?;
             if t.min.is_some_and(|n| value < n) || t.max.is_some_and(|n| value > n) {
                 return Err(Failed);
             }
@@ -188,4 +190,66 @@ impl RemoteCheck {
         }
         Ok(proof)
     }
+}
+
+/// The number at `metric`, by its whole name, dotted path or under `metrics`, in a report
+/// that does not say it is unfinished or failed.
+fn number(text: &str, metric: &str) -> Option<f64> {
+    fn field<'a>(json: &'a Value, path: &str) -> Option<&'a Value> {
+        json.get(path).or_else(|| {
+            let (first, rest) = path.split_once('.')?;
+            field(json.get(first)?, rest)
+        })
+    }
+    // Python writes NaN where JSON has none. Only the number read has to be finite.
+    static WORDS: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"("(?:[^"\\]|\\.)*")|-?Infinity|NaN"#).expect("static pattern")
+    });
+    let text = WORDS.replace_all(text, |found: &Captures| {
+        found.get(1).map_or("null", |s| s.as_str()).to_owned()
+    });
+    let json: Value = serde_json::from_str(&text).ok()?;
+    let status = json["status"].as_str().unwrap_or_default().trim();
+    let unfinished = [
+        "failed",
+        "error",
+        "cancelled",
+        "canceled",
+        "timeout",
+        "timed_out",
+        "out_of_memory",
+        "partial",
+        "incomplete",
+        "running",
+        "pending",
+        "interrupted",
+    ];
+    if json["final"] == false || unfinished.iter().any(|s| status.eq_ignore_ascii_case(s)) {
+        return None;
+    }
+    let value = match field(&json, metric).or_else(|| field(json.get("metrics")?, metric))? {
+        Value::String(s) => s.trim().parse().ok()?,
+        v => v.as_f64()?,
+    };
+    Some(value).filter(|v: &f64| v.is_finite())
+}
+
+#[test]
+fn a_report_gives_its_number_only_when_it_is_finished_and_finite() {
+    for (text, value) in [
+        (r#"{"ms": 4, "note": "a \"NaN\""}"#, Some(4.)),
+        (
+            r#"{"metrics": {"ms": "4.5"}, "loss": NaN, "low": -Infinity}"#,
+            Some(4.5),
+        ),
+        (r#"{"metrics": {"ms": 1}, "ms": NaN}"#, None),
+        (r#"{"ms": "inf"}"#, None),
+        (r#"{"ms": 4, "status": "Running"}"#, None),
+        (r#"{"ms": 4, "final": false}"#, None),
+        (r#"{"ms": 4"#, None),
+        (r#"{"time_ms": 4}"#, None),
+    ] {
+        assert_eq!(number(text, "ms"), value, "{text}");
+    }
+    assert_eq!(number(r#"{"run": {"ms": 2}}"#, "run.ms"), Some(2.));
 }

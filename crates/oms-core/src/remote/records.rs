@@ -4,8 +4,13 @@ use super::{Collected, Progress, Record, fetch::collected, recover, seen, storag
 use crate::{
     store::{Store, write_atomic},
     types::{Action, Failure, FailureKind, Happened, Mode, Result, RunRecord, RunStatus},
+    workspace,
 };
-use std::{path::PathBuf, time::Duration};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const MOST_RECORDS: usize = 200;
 
@@ -403,4 +408,92 @@ fn discard(store: &Store, id: &str) -> Result<()> {
     std::fs::rename(store.dir(id), &retired)?;
     std::fs::remove_dir_all(retired)?;
     Ok(())
+}
+
+/// The trees of commits, none for one that is not here, so that code here and elsewhere
+/// compares.
+async fn trees(cwd: &Path, commits: &[&str]) -> Vec<Option<String>> {
+    let names: String = commits.iter().map(|c| format!("{c}^{{tree}}\n")).collect();
+    let args = ["cat-file", "--batch-check=%(objectname)"];
+    let said = workspace::git_with(cwd, &args, &[], names.into_bytes()).await;
+    let said = said.unwrap_or_default();
+    let mut said = said.lines().map(|l| (!l.contains(' ')).then(|| l.into()));
+    commits.iter().map(|_| said.next().flatten()).collect()
+}
+
+/// Which commits have the files that are here now, for display. A clean tree needs no private index, LFS
+/// search or snapshot commit. This is never used to admit work or apply a patch.
+pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTreeSet<&'a str> {
+    let mut matches = BTreeSet::new();
+    if commits.is_empty() {
+        return matches;
+    }
+    let Ok((head, status)) = workspace::history_status(cwd).await else {
+        return matches;
+    };
+    let head = head.as_str();
+    let changed = || status.lines().filter(|s| !s.starts_with("# "));
+    let only_head = commits.iter().all(|c| *c == head);
+    if changed().next().is_none() {
+        if only_head {
+            // Resolve the tree and recheck HEAD together. There is no other
+            // revision to compare, even when several jobs used this commit.
+            if workspace::history_tree(cwd, head).await.is_ok() {
+                matches.insert(commits[0]);
+            }
+            return matches;
+        }
+        let mut revisions = Vec::with_capacity(commits.len() + 1);
+        revisions.push(head);
+        revisions.extend_from_slice(commits);
+        let trees = trees(cwd, &revisions).await;
+        if let Some(now) = trees[0].as_ref() {
+            // Check HEAD again after looking up objects, including in linked worktrees.
+            if workspace::ensure_head(cwd, head).await.is_ok() {
+                matches.extend(
+                    commits
+                        .iter()
+                        .copied()
+                        .zip(&trees[1..])
+                        .filter_map(|(c, t)| (t.as_ref() == Some(now)).then_some(c)),
+                );
+            }
+        }
+        return matches;
+    }
+    // With only this HEAD to compare, one changed tracked file is conclusive
+    // unless the working tree can have undone a staged change. A new private
+    // file, unlike an edit to a tracked one, stays out of the shared tree.
+    if only_head
+        && changed().any(|s| {
+            s.starts_with("1 .M N... ")
+                || s.starts_with("1 M. N... ")
+                || s.starts_with("1 .D N... ")
+        })
+    {
+        return matches;
+    }
+    // An ordinary new file also rules out HEAD. Check paths relative to the
+    // repository root and defer private files and large skipped inputs to identify.
+    if only_head
+        && changed().all(|s| s.starts_with("? "))
+        && let Some(root) = workspace::root(cwd).await
+        && changed().filter_map(|s| s.strip_prefix("? ")).any(|name| {
+            !workspace::private(name)
+                && workspace::found(&root, &workspace::unquote(name))
+                    .is_some_and(|m| m.is_file() && m.len() <= workspace::MAX_FILE)
+        })
+    {
+        return matches;
+    }
+    if let Ok(now) = super::projected(store, cwd, head).await {
+        matches.extend(
+            commits
+                .iter()
+                .copied()
+                .zip(trees(cwd, commits).await)
+                .filter_map(|(c, t)| (t.as_ref() == Some(&now.here)).then_some(c)),
+        );
+    }
+    matches
 }

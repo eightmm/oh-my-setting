@@ -39,7 +39,6 @@ macro_rules! say {
 }
 
 mod attempt;
-mod bench;
 mod ci;
 mod clusters;
 mod doctor;
@@ -270,14 +269,6 @@ enum Command {
         #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(i64).range(1..=3600), conflicts_with_all = ["stop", "get", "forget"])]
         every: Option<i64>,
     },
-    /// Tie a measured number to the code that gave it, and compare it with earlier ones.
-    ///
-    /// `bench NAME --metric M -- COMMAND` runs it here and reads the last number after
-    /// M in its output; with `--from ID` it reads a finished command or job on another
-    /// machine. `--kind`, `--set` and `--meta` give the conditions that decide whether
-    /// runs compare. `bench NAME` lists the records, `bench` the benchmarks. It ends with
-    /// the command's exit code, or 1 if it gave no number.
-    Bench(bench::Bench),
     /// Your other machines, what runs there, and the last runs of this project with where their results are.
     Machines {
         /// Connect to this one and say what it has: processors, memory, GPUs, programs,
@@ -592,7 +583,7 @@ fn own_way() -> bool {
 
 /// A command that is not the core: a stop signal first ends the probes and helpers
 /// it started, which run in groups of their own and would outlive it. A command that
-/// waits for the signal itself (`run`, `bench`, `on` ...) ends its own way and is
+/// waits for the signal itself (`run`, `on` ...) ends its own way and is
 /// only helped along by a second signal or after [`OWN_WAY`]. The signals are awaited
 /// on a thread of their own, which a command that blocks its thread does not hold up. The core stops on
 /// these signals, and the runtime drops what it was still asking, groups and all.
@@ -802,7 +793,6 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             return interruptible(ci::follow(&cwd, asked)).await;
         }
         // Dropped, it ends the command that runs here.
-        Command::Bench(args) => return interruptible(bench::run(args, json)).await,
         Command::Storage {
             ref machine,
             ref project,
