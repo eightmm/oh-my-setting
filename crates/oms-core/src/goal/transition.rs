@@ -529,11 +529,7 @@ pub(super) fn apply(
                     if r.status == RunStatus::Succeeded && r.exit_code == Some(0) {
                         said.push_str("; not a run of the goal's check where it works");
                         Verification::Unverified
-                    } else if matches_check(&goal, session, check, &r)
-                        && r.workspace_observation
-                            .as_ref()
-                            .and_then(|o| o.goal_id.as_ref())
-                            == Some(&goal.id)
+                    } else if matches_check(&goal, session, check, &r) && r.goal() == Some(&goal.id)
                     {
                         again = goal
                             .checks
@@ -625,11 +621,7 @@ pub(super) fn apply(
         && run.action == Action::Job
         && run.status.is_live()
         && run.session.as_deref() == Some(session)
-        && run
-            .workspace_observation
-            .as_ref()
-            .and_then(|o| o.goal_id.as_ref())
-            == Some(&owner)
+        && run.goal() == Some(&owner)
     {
         *theirs = manager.tell(&id)?.1;
     }

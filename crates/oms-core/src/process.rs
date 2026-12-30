@@ -71,6 +71,26 @@ pub struct Spec {
     pub timeout: Duration,
 }
 
+impl Spec {
+    /// A program that only helps: `helper_env`, no input, and no project's directory.
+    pub fn helper(
+        program: impl Into<PathBuf>,
+        args: impl IntoIterator<Item = impl Into<OsString>>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            program: program.into(),
+            args: args.into_iter().map(Into::into).collect(),
+            env: helper_env(&[]),
+            merged: false,
+            cwd: "/".into(),
+            stdin: Vec::new(),
+            hold_stdin: false,
+            timeout,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum End {
     Exited(i32),

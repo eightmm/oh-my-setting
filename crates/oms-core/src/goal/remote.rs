@@ -58,11 +58,7 @@ pub(super) async fn read(
             job.action == Action::Job
                 && job.status == RunStatus::Succeeded
                 && job.cwd == goal.cwd
-                && job
-                    .workspace_observation
-                    .as_ref()
-                    .and_then(|o| o.goal_id.as_ref())
-                    == Some(&goal.id)
+                && job.goal() == Some(&goal.id)
         })
     {
         let rows = remote::records(&manager.store);

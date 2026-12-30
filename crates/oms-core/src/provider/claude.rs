@@ -164,12 +164,7 @@ pub fn events(row: &Value) -> Vec<Event> {
                 return vec![];
             };
             let mut out = vec![Event::Served(text(message, "model").into())];
-            for part in message
-                .get("content")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-            {
+            for part in rows(message, "/content") {
                 match text(part, "type") {
                     "text" => out.push(Event::Text(text(part, "text").into())),
                     "tool_use" => out.push(Event::Tool {
@@ -215,13 +210,7 @@ pub fn events(row: &Value) -> Vec<Event> {
             out.push(if text(row, "subtype") == "success" && !failed {
                 Event::Done(Some(text(row, "result").into()))
             } else {
-                let errors: Vec<_> = row
-                    .get("errors")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .collect();
+                let errors: Vec<_> = rows(row, "/errors").filter_map(Value::as_str).collect();
                 let message = match (text(row, "result"), errors.is_empty()) {
                     ("", true) => text(row, "subtype").to_string(),
                     ("", false) => errors.join("; "),
@@ -304,10 +293,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
                     .push("extra usage spend limit reached: credits can't pay".into());
             }
             s.models_source = "claude initialize".into();
-            let rows = hello.get("models").and_then(Value::as_array);
-            s.models = rows
-                .into_iter()
-                .flatten()
+            s.models = rows(&hello, "/models")
                 .filter(|m| text(m, "value") != "default")
                 .map(|m| model(m, s.quota.as_ref()))
                 .collect();

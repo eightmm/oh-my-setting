@@ -37,10 +37,7 @@ pub fn events(row: &Value) -> Vec<Event> {
     match text(row, "type") {
         "sessionUpdate" => data.get("update").map(update).unwrap_or_default(),
         "metadata" => {
-            let metered = data.get("meteringUsage").and_then(Value::as_array);
-            let credits = metered
-                .into_iter()
-                .flatten()
+            let credits = rows(data, "/meteringUsage")
                 .filter(|m| text(m, "unit") == "credit")
                 .filter_map(|m| m.get("value")?.as_f64())
                 .fold(None, Usage::add_credits);
@@ -83,11 +80,7 @@ fn update(update: &Value) -> Vec<Event> {
         "tool_call" => vec![tool(false)],
         "tool_call_update" if text(update, "status") == "failed" => vec![tool(true)],
         // The CLI only warns when it cannot set a model, so record the real one.
-        "config_option_update" => update
-            .get("configOptions")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
+        "config_option_update" => rows(update, "/configOptions")
             .filter(|o| text(o, "id") == "model")
             .map(|o| Event::Served(text(o, "currentValue").into()))
             .collect(),
@@ -120,8 +113,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     match models {
         Ok(catalog) => {
             s.models_source = "kiro-cli chat --list-models".into();
-            let rows = catalog.get("models").and_then(Value::as_array);
-            let ids = rows.into_iter().flatten().map(|m| text(m, "model_id"));
+            let ids = rows(&catalog, "/models").map(|m| text(m, "model_id"));
             s.models = ids.map(ModelInfo::named).collect();
         }
         Err(e) => s.notes.push(format!("model catalog: {e}")),

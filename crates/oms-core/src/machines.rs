@@ -908,16 +908,11 @@ pub async fn discovered<'a>(store: &Store, cfg: &'a Config, net: &'a Tailnet) ->
 
 /// What the user's `ssh` settings give for a host; `ssh -G` only reads them.
 async fn ssh_settings(host: &str) -> Option<String> {
-    let (code, out, _) = process::capture(Spec {
-        program: "ssh".into(),
-        args: ["-G", "--", host].map(Into::into).into(),
-        env: process::helper_env(&[]),
-        merged: false,
-        cwd: "/".into(),
-        stdin: Vec::new(),
-        hold_stdin: false,
-        timeout: Duration::from_secs(5),
-    })
+    let (code, out, _) = process::capture(Spec::helper(
+        "ssh",
+        ["-G", "--", host],
+        Duration::from_secs(5),
+    ))
     .await
     .ok()?;
     (code == 0).then_some(out)

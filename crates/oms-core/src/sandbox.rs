@@ -8,7 +8,6 @@
 //! same folders. Needs bwrap 0.5 or later, for `--clearenv`.
 use crate::process::{self, Spec};
 use std::{
-    ffi::OsString,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -546,14 +545,8 @@ async fn seal(
     args.extend(["/bin/sh", "-c", PROBE].map(String::from));
     args.extend([&copy, &outside].map(|d| d.display().to_string()));
     let spec = Spec {
-        program,
-        args: args.into_iter().map(OsString::from).collect(),
-        env: process::helper_env(&[]),
-        merged: false,
         cwd: copy.clone(),
-        stdin: Vec::new(),
-        hold_stdin: false,
-        timeout: Duration::from_secs(10),
+        ..Spec::helper(program, args, Duration::from_secs(10))
     };
     let ran = process::capture(spec).await;
     let made = std::fs::read_to_string(copy.join("made")).unwrap_or_default();

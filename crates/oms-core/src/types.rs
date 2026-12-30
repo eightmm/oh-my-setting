@@ -135,9 +135,10 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
+    #[default]
     ReadOnly,
     Write,
 }
@@ -161,10 +162,11 @@ impl Profile {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunStatus {
     /// Waiting for a place among the workers.
+    #[default]
     Queued,
     /// Waiting for something else: the run it follows up, or a place for its login.
     Waiting,
@@ -652,7 +654,7 @@ pub struct WorkerQuestion {
     pub(crate) answer_key: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct RunRecord {
     /// Opaque identity shared by the main turns and workers of one user request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -785,6 +787,10 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
+    /// The goal that its session worked on when it began.
+    pub fn goal(&self) -> Option<&str> {
+        self.workspace_observation.as_ref()?.goal_id.as_deref()
+    }
     /// Derived from the retained record, including when the worker could
     /// not take instructions or left no final report.
     pub(crate) fn checkpoint(&self) -> Option<String> {
@@ -821,66 +827,13 @@ impl RunRecord {
     /// A record that has only begun: queued, with nothing learned yet.
     pub fn new(id: String, action: Action, mode: Mode, task: String, cwd: String) -> Self {
         Self {
-            request_root: None,
             id,
             action,
             mode,
             task,
             cwd,
-            session: None,
-            provider: None,
-            model: None,
-            endpoint: None,
-            task_kind: None,
-            local_only: false,
-            local_config: None,
-            served_model: None,
-            served_mismatch: false,
-            served_note: None,
-            effort: None,
-            status: RunStatus::Queued,
             created_at: crate::now(),
-            started_at: None,
-            budget_denied_before_start: false,
-            finished_at: None,
-            activity: None,
-            summary: String::new(),
-            findings: vec![],
-            notes: None,
-            evidence: vec![],
-            tools: 0,
-            changed_files: vec![],
-            patch: None,
-            patch_identity: None,
-            root: None,
-            left_out: vec![],
-            kept: None,
-            error: None,
-            usage: None,
-            route: vec![],
-            candidates: vec![],
-            attempts: vec![],
-            provider_session: None,
-            continues: None,
-            verdict: None,
-            applied_at: None,
-            partially_applied: false,
-            name: None,
-            exit_code: None,
-            workspace_observation: None,
-            failure_cause: None,
-            log: None,
-            owner: None,
-            child: None,
-            instructions: vec![],
-            group: None,
-            of: None,
-            checked_by: Vec::new(),
-            seq: 0,
-            resume_at: None,
-            verified: None,
-            pending_verify: None,
-            remote: None,
+            ..Self::default()
         }
     }
 

@@ -770,13 +770,7 @@ pub async fn start(
                 && std::fs::canonicalize(asked.cwd).is_ok_and(|cwd| cwd == Path::new(&r.cwd))
         });
     let request_root = parent.as_ref().and_then(|r| r.request_root.clone());
-    let launcher = parent
-        .filter(|r| {
-            r.workspace_observation
-                .as_ref()
-                .is_some_and(|w| w.goal_id.is_some())
-        })
-        .map(|r| r.id);
+    let launcher = parent.filter(|r| r.goal().is_some()).map(|r| r.id);
     let tree = code.as_ref().map(|c| c.tree.clone());
     let started = crate::millis();
     let mut record = Record {
