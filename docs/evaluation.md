@@ -1323,6 +1323,19 @@ bytes without persisting text. Calls are joined to replies by tool-call ID.
 These counts exclude shell and worker reads and say nothing about whether
 rechecking a result was necessary. Older rows lack the second measurement.
 
+`inputEvidence` in new pilot rows keeps up to 64 assistant replies, with an
+omitted count and a separate `afterLast` interval. Each interval ends at the
+reported reply, not the start of a provider request. `usage.input` **includes**
+`uncached`, `cacheRead` and `cacheWrite`; do not add them again. Invalid or
+missing usage is null. RPC text sizes (UTF-8) cover tool outputs by name,
+user messages, `oms-result` notices and the task field of `oms_agents` when
+seen. They are not provider prompt bytes. `duplicateBytes` matches the exact
+sequence of text blocks of a previous tool result, even across tools; unknown
+on missing or non-text returns. `repeatedLookups` compares query and limit,
+not intent. No hashes, prompts or results are saved by these counters.
+`firstWorker` is a request, not an admission or proof of work. The pilot
+cannot see a worker's private file reads, provider-side retries or reasoning.
+
 For the separate B8 comparison, preview its complete matrix **offline** from
 `extensions/pi`. Do not add rows from the older 60-case pilot. Four families
 have three selected fixtures plus one reserved fixture each. The fixtures are
@@ -4362,6 +4375,74 @@ workers 286,131 and 320,806), most of them cached, so
 check of a new test against the original fault was killed, so what that test catches is unknown and
 the run is marked failed. A whole test run on the final files was seen only for native Pi in v08,
 so no OMS run here counts as passed.
+
+### Where the extra input appeared (2026-12-30)
+
+Reference `8034f9f0`, then `068d1305` (the CLI status line). This is a
+recalculation from [earlier live rows](evidence/adaptive-routing.jsonl),
+not new runs on either revision. Subtract the native run of the same task
+from each OMS run of `5eb4d74638`. Worker input is total minus main. Main
+cache reads are part of main input. The rows do not separate cache writes,
+so the remainder after reads is **not** a confirmed uncached count.
+
+| Task | Main increase | Of it cache reads | Worker input | Total / native | Wall seconds (native → OMS) |
+|---|---:|---:|---:|---:|---:|
+| v01 | 2,982 / 2,962 | 2,371 / 2,360 | 0 / 0 | 1.22 / 1.22 | 26 → 23 / 24 |
+| v07 | 29,480 / 26,019 | 23,892 / 20,781 | 0 / 0 | 2.03 / 1.90 | 46 → 47 / 48 |
+| v08 | 79,177 / 129,977 | 68,997 / 118,866 | 160,401 / 144,276 | 6.15 / 6.89 | 153 → 136 / 155 |
+
+In v08, workers accounted for 67% and 53% of **extra** input, not all of it.
+In [a different Astra comparison](evidence/incident-followup.jsonl) the
+candidate saw the three incident lines on reply 2, asked for workers on 4
+and 5, and made 20 requests to native's 10. Of 368,402 extra input tokens,
+664 came on the first main request, 123,104 on later main requests, and
+244,634 from workers. Main input excluding reads and writes was 9,810 →
+19,273. Neither application was a recorded verdict. Seeing an incident line
+is not the same as diagnosing it. These records do not identify a particular
+request as the start of a jump in usage.
+
+In that comparison's v07 **baseline**, no worker ran; 666 of 25,457 extra
+tokens were on the first request, 24,791 later. There was one extra reply
+and one search. The [other three-arm run](evidence/live-checks.jsonl) also
+had a search in each OMS arm, but not its arguments. The following experiment
+isolates a way a single search can increase every later request, **not**
+evidence that any of these past searches had those arguments.
+
+**Exact-name search.** Real Pi 1.10 and 1.12, local loopback Chat Completions
+fixture, no model or registered machine. On each version, `tool_search` for
+`oms_changes` with no limit loaded six declarations. On `339efbc45` it loaded
+just the requested one. Compact JSON bytes, once per version and condition:
+
+| What went over the wire | Stock default | Narrowed default |
+|---|---:|---:|
+| First tools | 5,318 | 5,318 |
+| Next tools (unchanged after a read) | 14,778 | 5,957 |
+| Tool result message | 3,871 | 418 |
+| Extra bytes saved per subsequent request retaining both | — | 12,274 |
+
+In both versions the initial OMS premium in `tests/context.ts` was unchanged:
+3,485 UTF-16 units (system 1,008, bash 63, agents 1,277, status 490, Pi search
+647). This is not the 10% token goal. The before capture used the parallel web
+branch `93b91da28` with the same declarations. The after capture used the
+`068d1305` line. The explicit one-result lookup gave the narrow result on
+both. Looking up an **already active** `oms_agents` still loaded unrelated
+tools. A proposed workaround suppressed an error after blocking the call;
+that would give inconsistent execution and transcript records and was rejected.
+
+To reproduce without a model, in `extensions/pi` run `node tests/context.ts`
+and `node --test --test-name-pattern='deferred exact OMS|tool_search finds' tests/load.test.ts`.
+For the wire sizes use `tests/rig.ts` as in `context.ts`: return `tool_search`
+with `{query:"oms_changes"}` on reply 1, `read` of `a.txt` on 2, then `ok`.
+Compare `Buffer.byteLength(JSON.stringify(...))` of each request's tools and
+second request's last message. Use an explicit limit of 8 for Pi's old default.
+
+**Speed among equal plans.** An offline `route.resolve` test on `068d1305`
+let a 15 s vs 3 s difference in documentation work change the first choice for
+analysis. `b350c14ee` keeps the original order in that case and still moves the
+slow plan back on comparable analysis evidence. It computes the evidence once
+per plan, not once for quality and again across categories for speed. Run
+`cargo test -p oms-cli --test it only_recent_judged_work_breaks_an_otherwise_equal_route`.
+This is a routing regression test, not a measured speedup on live providers.
 
 ## Not measured
 
