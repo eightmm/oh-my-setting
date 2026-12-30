@@ -370,17 +370,10 @@ async fn hashes(files: &[&Path]) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let paths = files.iter().map(|f| format!("{}\n", f.display()));
+    let args = ["hash-object", "--no-filters", "--stdin-paths"];
     let (code, out, err) = process::capture(Spec {
-        program: "git".into(),
-        args: ["hash-object", "--no-filters", "--stdin-paths"]
-            .map(Into::into)
-            .into(),
-        env: process::helper_env(&[]),
-        merged: false,
-        cwd: "/".into(),
         stdin: paths.collect::<String>().into_bytes(),
-        hold_stdin: false,
-        timeout: Duration::from_secs(24 * 3600),
+        ..Spec::helper("git", args, Duration::from_secs(24 * 3600))
     })
     .await?;
     let all: Vec<_> = out.lines().map(String::from).collect();

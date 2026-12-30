@@ -33,11 +33,12 @@ pub enum Kind {
     Pi,
 }
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Billing {
     Subscription,
     Metered,
+    #[default]
     Unknown,
     /// An endpoint on this computer or on one the user named: nobody bills it.
     Local,
@@ -57,7 +58,7 @@ pub enum Location {
 
 /// Where a provider stands before a run. Whether more than the plan can be spent
 /// is a separate question; see [`crate::quota::Overage`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum State {
     /// A plan login with a current reading below its limit.
@@ -69,14 +70,16 @@ pub enum State {
     Exhausted,
     Metered,
     /// No login, or one that cannot be tied to a plan.
+    #[default]
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Auth {
     Ok,
     Required,
+    #[default]
     Unknown,
 }
 
@@ -126,7 +129,7 @@ impl Observed {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelInfo {
     #[serde(skip)]
     pub(crate) observed: Observed,
@@ -203,19 +206,9 @@ impl ModelInfo {
     pub fn named(id: impl Into<String>) -> Self {
         let id = id.into();
         Self {
-            observed: Observed::default(),
             vendor: vendor(&id).map(Into::into),
             id,
-            alias_version: None,
-            efforts: Vec::new(),
-            default_effort: None,
-            quota_group: None,
-            context_window: None,
-            billing: None,
-            execution_location: None,
-            last_verified_at: None,
-            endpoint: None,
-            health: None,
+            ..Self::default()
         }
     }
 }
@@ -244,7 +237,7 @@ pub fn vendor_of(run: &crate::types::RunRecord) -> Option<&'static str> {
     })
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Status {
     /// The account, which for a CLI's own login is the provider.
     pub id: String,
@@ -288,23 +281,9 @@ impl Status {
             provider: id.into(),
             vendor: vendor.into(),
             transport: "official_cli".into(),
-            program: None,
-            version: None,
-            auth: Auth::Unknown,
-            auth_method: None,
-            plan: None,
-            account: None,
-            state: State::Unknown,
-            billing: Billing::Unknown,
-            models: Vec::new(),
             models_source: "unknown".into(),
-            quota: None,
-            capabilities: Capabilities::default(),
-            sandbox: None,
-            notes: Vec::new(),
             checked_at: crate::now(),
-            read: None,
-            unread: None,
+            ..Self::default()
         }
     }
     pub fn installed(&self) -> bool {
@@ -780,6 +759,12 @@ pub fn classify(text: &str, code: i32) -> Failure {
     Failure::new(kind, message)
 }
 
+/// The list at a JSON pointer; none where there is no list.
+pub(crate) fn rows<'a>(row: &'a Value, path: &str) -> impl Iterator<Item = &'a Value> {
+    let found = row.pointer(path).and_then(Value::as_array);
+    found.into_iter().flatten()
+}
+
 fn text<'a>(row: &'a Value, key: &str) -> &'a str {
     row.get(key).and_then(Value::as_str).unwrap_or_default()
 }
@@ -840,6 +825,7 @@ fn brief(input: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn malformed_usage_reports_preserve_valid_counts() {
@@ -919,130 +905,119 @@ mod tests {
         };
 
         // Claude: input_tokens is uncached; total input = input + cache_creation + cache_read.
-        let claude = |u: Value| {
-            fields(
-                Kind::Claude,
-                serde_json::json!({"type":"result","subtype":"success","usage":u}),
-            )
-        };
-        assert_eq!(
-            claude(serde_json::json!({"input_tokens":10,"output_tokens":3})),
-            (10, 0, None, None)
-        );
-        assert_eq!(
-            claude(serde_json::json!({
-                "input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3
-            })),
-            (10, 0, Some(true), Some(0))
-        );
-        assert_eq!(
-            claude(serde_json::json!({
-                "input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":6,"output_tokens":3
-            })),
-            (20, 4, Some(true), Some(6))
-        );
-        assert_eq!(
-            claude(serde_json::json!({
-                "input_tokens":10,"cache_read_input_tokens":-1,"cache_creation_input_tokens":"bad","output_tokens":3
-            })),
-            (10, 0, None, None)
-        );
-
+        for (u, seen) in [
+            (
+                json!({"input_tokens":10,"output_tokens":3}),
+                (10, 0, None, None),
+            ),
+            (
+                json!({"input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3}),
+                (10, 0, Some(true), Some(0)),
+            ),
+            (
+                json!({"input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":6,"output_tokens":3}),
+                (20, 4, Some(true), Some(6)),
+            ),
+            (
+                json!({"input_tokens":10,"cache_read_input_tokens":-1,"cache_creation_input_tokens":"bad","output_tokens":3}),
+                (10, 0, None, None),
+            ),
+        ] {
+            assert_eq!(
+                fields(
+                    Kind::Claude,
+                    json!({"type":"result","subtype":"success","usage":u})
+                ),
+                seen
+            );
+        }
         // Pi: input is uncached; total input = input + cacheWrite + cacheRead.
-        let pi = |u: Value| {
-            fields(
-                Kind::Pi,
-                serde_json::json!({"type":"message_end","message":{"role":"assistant","usage":u}}),
-            )
-        };
-        assert_eq!(
-            pi(serde_json::json!({"input":10,"output":3})),
-            (10, 0, None, None)
-        );
-        assert_eq!(
-            pi(serde_json::json!({"input":10,"cacheRead":0,"cacheWrite":0,"output":3})),
-            (10, 0, Some(true), Some(0))
-        );
-        assert_eq!(
-            pi(serde_json::json!({"input":10,"cacheRead":4,"cacheWrite":6,"output":3})),
-            (20, 4, Some(true), Some(6))
-        );
-        assert_eq!(
-            pi(serde_json::json!({"input":10,"cacheRead":null,"cacheWrite":-2,"output":3})),
-            (10, 0, None, None)
-        );
-
+        for (u, seen) in [
+            (json!({"input":10,"output":3}), (10, 0, None, None)),
+            (
+                json!({"input":10,"cacheRead":0,"cacheWrite":0,"output":3}),
+                (10, 0, Some(true), Some(0)),
+            ),
+            (
+                json!({"input":10,"cacheRead":4,"cacheWrite":6,"output":3}),
+                (20, 4, Some(true), Some(6)),
+            ),
+            (
+                json!({"input":10,"cacheRead":null,"cacheWrite":-2,"output":3}),
+                (10, 0, None, None),
+            ),
+        ] {
+            assert_eq!(
+                fields(
+                    Kind::Pi,
+                    json!({"type":"message_end","message":{"role":"assistant","usage":u}})
+                ),
+                seen
+            );
+        }
         // Agy: input_tokens is uncached; no write field is inferred.
-        let agy = |u: Value| {
-            fields(
-                Kind::Agy,
-                serde_json::json!({"event":"result","result":{"status":"SUCCESS","usage":u}}),
-            )
-        };
-        assert_eq!(
-            agy(serde_json::json!({"input_tokens":10,"output_tokens":3})),
-            (10, 0, None, None)
-        );
-        assert_eq!(
-            agy(serde_json::json!({"input_tokens":10,"cache_read_tokens":0,"output_tokens":3})),
-            (10, 0, Some(true), None)
-        );
-        assert_eq!(
-            agy(serde_json::json!({"input_tokens":10,"cache_read_tokens":4,"output_tokens":3})),
-            (14, 4, Some(true), None)
-        );
-        assert_eq!(
-            agy(serde_json::json!({"input_tokens":10,"cache_read_tokens":-1,"output_tokens":3})),
-            (10, 0, None, None)
-        );
-
+        for (u, seen) in [
+            (
+                json!({"input_tokens":10,"output_tokens":3}),
+                (10, 0, None, None),
+            ),
+            (
+                json!({"input_tokens":10,"cache_read_tokens":0,"output_tokens":3}),
+                (10, 0, Some(true), None),
+            ),
+            (
+                json!({"input_tokens":10,"cache_read_tokens":4,"output_tokens":3}),
+                (14, 4, Some(true), None),
+            ),
+            (
+                json!({"input_tokens":10,"cache_read_tokens":-1,"output_tokens":3}),
+                (10, 0, None, None),
+            ),
+        ] {
+            assert_eq!(
+                fields(
+                    Kind::Agy,
+                    json!({"event":"result","result":{"status":"SUCCESS","usage":u}})
+                ),
+                seen
+            );
+        }
         // Codex input includes reads and writes. Reject impossible combined counts.
-        let codex = |u: Value| {
-            fields(
-                Kind::Codex,
-                serde_json::json!({"type":"turn.completed","usage":u}),
-            )
-        };
-        assert_eq!(
-            codex(serde_json::json!({"input_tokens":10,"output_tokens":3})),
-            (10, 0, None, None)
-        );
-        assert_eq!(
-            codex(serde_json::json!({
-                "input_tokens":10,"cached_input_tokens":0,"output_tokens":3
-            })),
-            (10, 0, Some(true), None)
-        );
-        assert_eq!(
-            codex(serde_json::json!({
-                "input_tokens":10,"cached_input_tokens":4,"output_tokens":3
-            })),
-            (10, 4, Some(true), None)
-        );
-        assert_eq!(
-            codex(serde_json::json!({
-                "input_tokens":10,"cached_input_tokens":4,"cache_write_input_tokens":7
-            })),
-            (10, 4, Some(true), None)
-        );
-        assert_eq!(
-            codex(serde_json::json!({
-                "input_tokens":10,"cached_input_tokens":11,"cache_write_input_tokens":12,"output_tokens":3
-            })),
-            (10, 0, None, None)
-        );
-        assert_eq!(
-            codex(serde_json::json!({
-                "input_tokens":10,"cached_input_tokens":"bad","cache_write_input_tokens":-1,"output_tokens":3
-            })),
-            (10, 0, None, None)
-        );
-        assert_eq!(
-            codex(serde_json::json!({
-                "input_tokens":-1,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":3
-            })),
-            (0, 0, None, None)
-        );
+        for (u, seen) in [
+            (
+                json!({"input_tokens":10,"output_tokens":3}),
+                (10, 0, None, None),
+            ),
+            (
+                json!({"input_tokens":10,"cached_input_tokens":0,"output_tokens":3}),
+                (10, 0, Some(true), None),
+            ),
+            (
+                json!({"input_tokens":10,"cached_input_tokens":4,"output_tokens":3}),
+                (10, 4, Some(true), None),
+            ),
+            (
+                json!({"input_tokens":10,"cached_input_tokens":4,"cache_write_input_tokens":7}),
+                (10, 4, Some(true), None),
+            ),
+            (
+                json!({"input_tokens":10,"cached_input_tokens":11,"cache_write_input_tokens":12,"output_tokens":3}),
+                (10, 0, None, None),
+            ),
+            (
+                json!({"input_tokens":10,"cached_input_tokens":"bad","cache_write_input_tokens":-1,"output_tokens":3}),
+                (10, 0, None, None),
+            ),
+            (
+                json!({"input_tokens":-1,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":3}),
+                (0, 0, None, None),
+            ),
+        ] {
+            assert_eq!(
+                fields(Kind::Codex, json!({"type":"turn.completed","usage":u})),
+                seen
+            );
+        }
     }
 
     #[test]

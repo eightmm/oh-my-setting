@@ -617,14 +617,8 @@ pub async fn local(store: &Store, gpu: bool, now: bool) -> Result<Reading<Facts>
                 "hardware"
             };
             let (code, out, _) = process::capture(Spec {
-                program: "bash".into(),
-                args: vec!["--noprofile".into(), "--norc".into()],
-                env: process::helper_env(&[]),
-                merged: false,
-                cwd: "/".into(),
                 stdin: format!("{HARDWARE_PROBE}{RESERVE}{probe}\n").into_bytes(),
-                hold_stdin: false,
-                timeout: Duration::from_secs(18),
+                ..Spec::helper("bash", ["--noprofile", "--norc"], Duration::from_secs(18))
             })
             .await?;
             if code != 0 {

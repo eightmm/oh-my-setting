@@ -168,12 +168,7 @@ pub fn codex(result: &Value) -> Option<Quota> {
                     resets_at: cap.get("resetsAt").and_then(Value::as_i64),
                 },
                 // A cap of unknown use may be spent.
-                None => Window {
-                    id: INDIVIDUAL_UNREAD.into(),
-                    group: group.map(Into::into),
-                    used_percent: 100.0,
-                    resets_at: None,
-                },
+                None => refusal(INDIVIDUAL_UNREAD, "", group),
             });
         }
         if let Some(said) = limits.get("rateLimitReachedType").and_then(Value::as_str) {
@@ -192,34 +187,28 @@ pub fn codex(result: &Value) -> Option<Quota> {
     }
     // The server can refuse plan usage before a percentage reaches 100. Whether a run
     // would then go to the workspace's credits or be refused is unknown, so it is refused.
-    let refused = [
-        (
-            limits.get("spendControlReached") == Some(&Value::Bool(true)),
-            SPEND_LIMIT,
-        ),
-        (
-            result.get("ordinaryUsageAllowed") == Some(&Value::Bool(false)),
-            ORDINARY_USAGE_OFF,
-        ),
-    ];
-    for (_, id) in refused.into_iter().filter(|(on, _)| *on) {
-        windows.push(Window {
-            id: id.into(),
-            group: None,
-            used_percent: 100.0,
-            resets_at: None,
-        });
+    if limits["spendControlReached"] == true {
+        windows.push(refusal(SPEND_LIMIT, "", None));
+    }
+    if result["ordinaryUsageAllowed"] == false {
+        windows.push(refusal(ORDINARY_USAGE_OFF, "", None));
     }
     let credit = |key: &str| limits.get("credits")?.get(key)?.as_bool();
+    let overage = match (credit("hasCredits"), credit("unlimited")) {
+        (Some(true), _) | (_, Some(true)) => Overage::Enabled,
+        (Some(false), _) => Overage::Disabled,
+        _ => Overage::Unknown,
+    };
+    reading(windows, overage, "codex app-server")
+}
+
+/// Windows as just read; none is no reading.
+fn reading(windows: Vec<Window>, overage: Overage, source: &str) -> Option<Quota> {
     (!windows.is_empty()).then(|| Quota {
         windows,
-        overage: match (credit("hasCredits"), credit("unlimited")) {
-            (Some(true), _) | (_, Some(true)) => Overage::Enabled,
-            (Some(false), _) => Overage::Disabled,
-            _ => Overage::Unknown,
-        },
+        overage,
         observed_at: crate::now(),
-        source: "codex app-server".into(),
+        source: source.into(),
         kept: false,
     })
 }
@@ -248,13 +237,7 @@ pub fn agy(usage: &Value) -> Option<Quota> {
             });
         }
     }
-    (!windows.is_empty()).then(|| Quota {
-        windows,
-        overage: Overage::Unknown,
-        observed_at: crate::now(),
-        source: "agy usage".into(),
-        kept: false,
-    })
+    reading(windows, Overage::Unknown, "agy usage")
 }
 
 /// Which quota group (the prefix of its bucket ids) each model name belongs to,
@@ -328,13 +311,7 @@ pub fn claude_usage(reply: &Value) -> Option<Quota> {
     // Any reason locks it; one that is no text says nothing more.
     windows
         .extend(locked.map(|said| refusal(LOCKED, said.as_str().unwrap_or("unspecified"), None)));
-    (!windows.is_empty()).then(|| Quota {
-        windows,
-        overage,
-        observed_at: crate::now(),
-        source: "claude get_usage".into(),
-        kept: false,
-    })
+    reading(windows, overage, "claude get_usage")
 }
 
 /// Plan and credits from the text of Kiro's `/usage`:
@@ -351,14 +328,8 @@ pub fn kiro(report: &str) -> Option<(String, Quota)> {
         used_percent: used.parse().ok()?,
         resets_at: epoch(&format!("{}T00:00:00Z", reset.trim())),
     };
-    let quota = Quota {
-        windows: vec![window],
-        // Paid plans may hold add-on credits; the report does not say.
-        overage: Overage::Unknown,
-        observed_at: crate::now(),
-        source: "kiro-cli /usage".into(),
-        kept: false,
-    };
+    // Paid plans may hold add-on credits; the report does not say.
+    let quota = reading(vec![window], Overage::Unknown, "kiro-cli /usage")?;
     Some((plan.trim().to_lowercase(), quota))
 }
 

@@ -47,18 +47,9 @@ impl Tailscale {
     /// Runs one command of it: the exit code and both outputs.
     pub async fn ask(&self, args: &[&str], limit: Duration) -> Result<(i32, String, String)> {
         let (program, args) = self.call(args)?;
-        process::capture(Spec {
-            program,
-            args,
-            env: process::helper_env(&[]),
-            merged: false,
-            cwd: "/".into(),
-            stdin: Vec::new(),
-            hold_stdin: false,
-            timeout: limit,
-        })
-        .await
-        .map_err(|e| self.blame(e))
+        process::capture(Spec::helper(program, args, limit))
+            .await
+            .map_err(|e| self.blame(e))
     }
 
     /// `status --json`, about the other devices too or only about this computer.

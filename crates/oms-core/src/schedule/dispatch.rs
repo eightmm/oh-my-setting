@@ -325,9 +325,9 @@ fn started(
         // A one-shot is Done firing before its provider probe. Re-read the
         // claim after that probe; cancellation can still win in between.
         let f = &mut s.history[at];
-        if !s.approved || !matches!(s.state, State::Active | State::Done) {
+        if !matches!(s.state, State::Active | State::Done) {
             f.outcome = Outcome::Refused;
-            f.note = Some("schedule no longer active or approved; no dispatch".into());
+            f.note = Some("schedule no longer active; no dispatch".into());
             // The history is still visible. Pausing or cancelling is not
             // permission to wake Pi for a new turn.
             if !matches!(s.state, State::Paused | State::Cancelled) {

@@ -120,18 +120,11 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     match models {
         Ok(catalog) => {
             s.models_source = "codex debug models".into();
-            let rows = catalog.get("models").and_then(Value::as_array);
-            s.models = rows
-                .into_iter()
-                .flatten()
+            s.models = rows(&catalog, "/models")
                 .filter(|m| text(m, "visibility") == "list")
                 .map(|m| ModelInfo {
                     id: text(m, "slug").into(),
-                    efforts: m
-                        .get("supported_reasoning_levels")
-                        .and_then(Value::as_array)
-                        .into_iter()
-                        .flatten()
+                    efforts: rows(m, "/supported_reasoning_levels")
                         .map(|e| text(e, "effort").to_string())
                         .collect(),
                     default_effort: m

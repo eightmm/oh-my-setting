@@ -96,25 +96,6 @@ struct Mine {
     refresh: bool,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Fit {
-    cwd: String,
-    machine: Option<String>,
-    #[serde(default)]
-    gpus: u64,
-    gpu_type: Option<String>,
-    vram_gb: Option<u64>,
-    build_cache: Option<String>,
-    command: Option<String>,
-    cpus: Option<u64>,
-    memory_gb: Option<u64>,
-    hours: Option<u64>,
-    data: Option<String>,
-    #[serde(default)]
-    refresh: bool,
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Providers {
@@ -967,27 +948,20 @@ impl Server {
                 json!({"clusters": all.clusters, "jobs": all.jobs, "text": text})
             }
             "machines.fit" => {
-                let p: Fit = parse(params)?;
-                let want = cluster::Want {
-                    gpus: p.gpus,
-                    gpu_type: p.gpu_type,
-                    vram_gb: p.vram_gb,
-                    build_cache: p.build_cache,
-                    command: p.command,
-                    cpus: p.cpus,
-                    memory_gb: p.memory_gb,
-                    hours: p.hours,
-                    data: p.data,
-                };
+                let cwd: String = parse(take(&mut params, "cwd").unwrap_or_default())?;
+                let machine: Option<String> =
+                    parse(take(&mut params, "machine").unwrap_or_default())?;
+                let refresh = take_opt(&mut params, "refresh")?;
+                let want: cluster::Want = parse(params)?;
                 let (store, cfg) = (&manager.store, &manager.machine_config()?);
                 let ask = cluster::Ask {
-                    machine: p.machine.as_deref(),
+                    machine: machine.as_deref(),
                     since: cluster::DAY,
-                    refresh: p.refresh,
+                    refresh: refresh.unwrap_or(false),
                     wait: WAIT,
                     now: false,
                 };
-                let all = cluster::fit(store, cfg, Path::new(&p.cwd), &want, &ask).await?;
+                let all = cluster::fit(store, cfg, Path::new(&cwd), &want, &ask).await?;
                 let text = cluster::verdicts(&want, &all).join("\n");
                 json!({"machines": all, "text": text})
             }

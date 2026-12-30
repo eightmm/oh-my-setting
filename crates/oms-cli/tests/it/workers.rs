@@ -1823,6 +1823,7 @@ fn a_result_carries_summary_findings_evidence_and_usage() {
 #[test]
 fn a_review_gets_the_diff_and_another_vendor() {
     let rig = Rig::new();
+    rig.config("[limits]\nmax_parallel_workers = 1\n");
     fs::write(rig.repo.join("a.txt"), "goodbye\n").unwrap();
     fs::write(rig.repo.join("new.txt"), "n\n").unwrap();
     let mut c = rig.serve();
@@ -1852,6 +1853,19 @@ fn a_review_gets_the_diff_and_another_vendor() {
             && prompt.contains("+goodbye"),
         "{prompt}"
     );
+    // After a wait it gets the files as they are then, not as they were when it was asked for.
+    let blocker = c.run("FAKE=gate", json!({"provider": "claude"}));
+    eventually("the only place is taken", || rig.model_calls().len() == 3);
+    let id = c.run(
+        "review it",
+        json!({"action": "review", "provider": "codex"}),
+    );
+    fs::write(rig.repo.join("a.txt"), "later\n").unwrap();
+    rig.put("open", "");
+    c.wait(&blocker);
+    assert_eq!(c.wait(&id)["status"], "succeeded");
+    let prompt = given(&rig, "codex");
+    assert!(prompt.contains("+later"), "{prompt}");
 }
 
 #[test]
