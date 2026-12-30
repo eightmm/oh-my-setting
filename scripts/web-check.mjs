@@ -146,7 +146,8 @@ export class Pi {
   }
   touch() { this.rev += 1; this.changed(this); }
   put(more) { Object.assign(this.row, more); this.touch(); }
-  talk({ after, before, limit = 50 }) {
+  talk({ after, before, limit = 50, expand }) {
+    if (expand) return { expanded: this.expanded };
     const to = before ? this.entries.findIndex((e) => e.id === before) : this.entries.length;
     const from = after ? this.entries.findIndex((e) => e.id === after) + 1 : 0;
     const lost = to < 0 || (after && (!from || to - from > limit));
@@ -193,6 +194,7 @@ function overHttp(pis, url, body, opened) {
   const pi = found.find((p) => p.row.id === decodeURIComponent(id));
   if (!pi) return error(404, "not_open", "this conversation is not open in any Pi");
   if (pi.silent) return error(503, "silent", "Pi does not answer");
+  if (!verb && url.searchParams.has("expand")) return [200, pi.expanded];
   if (!verb) return [200, { session: pi.row, ...pi.talk({ ...Object.fromEntries(url.searchParams), limit: Number(url.searchParams.get("limit") ?? 50) }) }];
   if (verb === "stop") return [200, pi.stop(body)];
   if (["models", "choose", "answer"].includes(verb)) return [200, pi.control({ ...body, op: verb })];
@@ -1139,6 +1141,25 @@ esac
     const send = async (text, how) => { if (how) pi.next.push(how); await box.fill(text); await page.keyboard.press("Enter"); };
     const buttons = () => page.locator(".mine button").allInnerTexts();
     const shot = (name) => t.look(`state-${name}`);
+    const full = "긴 메시지\n".repeat(9000) + "<b>Last line</b>";
+    const preview = full.slice(0, 8000);
+    const id = pi.say("user", preview, { cut: Buffer.byteLength(full) - Buffer.byteLength(preview) });
+    pi.expanded = { id, kind: "user", at: 1, text: full, cut: 0, images: 0 };
+    const bubble = page.locator(".entries .user").last();
+    const toggle = bubble.locator(".words-toggle");
+    await toggle.waitFor();
+    const original = page.viewportSize();
+    for (const width of [390, 1280]) {
+      await page.setViewportSize({ width, height: 800 });
+      const words = bubble.locator(".words");
+      ok("collapsed before opening", (await words.textContent()).length < 280);
+      await toggle.press("Enter");
+      await t.until("the last line is readable", async () => (await words.textContent()) === full);
+      ok("long text has its own scroll and no markup", await words.evaluate((p) => !p.children.length && p.scrollHeight > p.clientHeight && p.clientHeight <= 400 && p.scrollWidth <= p.clientWidth + 1));
+      await toggle.click();
+      ok("the tail leaves the DOM", !(await bubble.textContent()).includes("Last line"));
+    }
+    await page.setViewportSize(original);
     const controls = [];
     pi.control = (req) => {
       controls.push(req);

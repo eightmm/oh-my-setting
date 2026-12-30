@@ -579,6 +579,9 @@ h3:has(.fold) { display: contents; }
 .talk .who b, .assistant > .who { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .talk .who { color: var(--dim); font-size: 12px; line-height: 17px; }
 .words { white-space: pre-wrap; font-size: calc(15px * var(--scale, 1)); line-height: 1.6; }
+:is(.user, .mine) > .words:not(.expanded):has(+ .words-toggle) { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
+:is(.user, .mine) > .words.expanded { max-height: min(50dvh, 26em); overflow: auto; overscroll-behavior: contain; border-radius: 6px; }
+.words-toggle { display: inline-block; margin-top: 6px; padding: 2px 9px; min-height: 40px; border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); background: color-mix(in srgb, var(--sheet) 65%, transparent); color: var(--accent); font-size: 12px; font-weight: 600; }
 .entries > .user, .mine { width: fit-content; max-width: min(86%, 64ch); margin: 14px 0 14px auto; padding: 10px 16px; background: var(--mine); border-radius: 18px 18px 5px 18px; }
 .user > .quiet:empty { display: none; }
 .mine { outline: 1px dashed var(--accent); outline-offset: -1px; }

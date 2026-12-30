@@ -159,7 +159,7 @@ const words = (content: unknown): string =>
 const blocks = (content: unknown, type: string): any[] => (Array.isArray(content) ? content.filter((b) => b?.type === type) : []);
 
 /** What a page shows of an entry; nothing for thinking, system messages and what Pi or an extension only notes. */
-function row(entry: SessionEntry): Row | undefined {
+function row(entry: SessionEntry, userBytes = SAID): Row | undefined {
 	const show = (kind: Row["kind"], content: unknown, most = SAID, more: Partial<Row> = {}): Row => ({
 		id: entry.id,
 		at: Math.floor(Date.parse(entry.timestamp) / 1000) || 0,
@@ -175,7 +175,7 @@ function row(entry: SessionEntry): Row | undefined {
 	const { message } = entry;
 	if (message.role === "user") {
 		const web = (message as Tagged)[OMS_ID];
-		return show("user", message.content, SAID, web ? { web } : {});
+		return show("user", message.content, userBytes, web ? { web } : {});
 	}
 	if (message.role === "bashExecution") return show("command", `$ ${message.command}\n${message.output}`, WROTE);
 	if (message.role === "toolResult") {
@@ -442,6 +442,21 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 
 	function talk(ctx: ExtensionContext, ask: Record<string, unknown>) {
 		const at = (key: string) => (typeof ask[key] === "string" ? ask[key] : undefined);
+		// A long user message is fetched only on expansion, never with every page or gist.
+		const expand = at("expand");
+		if (expand) {
+			const session = ctx.sessionManager;
+			let id = session.getLeafId();
+			// getEntry alone can also find entries on a branch the reader left.
+			for (let n = 0; id && n < 10 * LOOKED; n++) {
+				const entry = session.getEntry(id);
+				if (!entry) break;
+				if (id === expand && entry.type === "message" && entry.message.role === "user")
+					return { ...greeting(ctx), expanded: row(entry, TEXT) };
+				id = entry.parentId;
+			}
+			return error("failed", "no such recent message on this branch");
+		}
 		const limit = Number.isInteger(ask.limit) ? Math.min(GIVEN, Math.max(1, ask.limit as number)) : GIVEN;
 		const said = live && words((live as { content?: unknown }).content);
 		return {

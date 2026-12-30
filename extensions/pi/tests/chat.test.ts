@@ -324,6 +324,19 @@ test("pages follow the branch from an entry in both directions and say when one 
 	assert.equal(Buffer.byteLength(entries[0]?.text ?? "") + (entries[0]?.cut ?? 0), 60_000);
 });
 
+test("only expanding one user message reads past the page preview", async () => {
+	const full = "한".repeat(87_380) + "끝!";
+	await open(async ({ path }) => {
+		const talk = (expand?: string) => ask(path, { op: "talk", expand });
+		const preview = (await talk()).entries[0];
+		assert.ok(preview.cut > 0 && !preview.text.endsWith("끝!"));
+		const { expanded, entries } = await talk("a");
+		assert.deepEqual([expanded.id, expanded.text === full, expanded.cut, entries], ["a", true, 0, undefined]);
+		assert.equal((await talk("c")).expanded.cut, 3);
+		for (const id of ["b", "missing", "other"]) assert.equal((await talk(id)).error.kind, "failed");
+	}, session([["other", user("old branch")], ["a", { ...user(full), parentId: null }], ["b", assistant("not mine")], ["c", user(`${full}한`)]]));
+});
+
 test("a cut splits no character and arguments stay lines a key is found in", () => {
 	assert.deepEqual(cut("ab가나", 6), { text: "ab가", cut: 3 });
 	assert.deepEqual(cut("ab가나", 4, true), { text: "나", cut: 5 });

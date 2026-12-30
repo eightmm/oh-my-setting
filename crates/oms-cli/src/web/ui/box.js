@@ -15,6 +15,13 @@ const WAIT = 20_000;
 const MOST = 40;
 const OPEN = 32;
 
+/// Never scan an entire long message just to show its first four lines.
+export function previewWords(text) {
+  const head = text.slice(0, 280).split(/\r\n?|\n/, 5);
+  if (head.length <= 4 && text.length <= 280) return null;
+  return `${head.slice(0, 4).join("\n").replace(/[\ud800-\udbff]$/, "").trimEnd()}…`;
+}
+
 // ---- What is kept: {draft, put, project, pictures, id, said, sent: [{id, text, pictures, when, boot, at, state, why, queued, doubt}]}
 // Keep the existing draft key for attachments: an image has dimensions, another file has a name and size.
 
@@ -145,6 +152,7 @@ export class Box {
     this.arrived = false;
     this.idle = false;
     this.sees = undefined; // whether pictures can be given, null where Pi is too old for it
+    this.open = new WeakSet(); // pending bubbles; never part of the stored draft
   }
 
   get dictating() { return Boolean(this.voice?.rec || this.pendingWords); }
@@ -332,6 +340,24 @@ export class Box {
     if (JSON.stringify(r.sent) !== before) keep(this.key);
   }
 
+  words(m) {
+    const short = previewWords(m.text);
+    if (!short) return h("p.words", { "data-key": "words" }, m.text);
+    const open = this.open.has(m);
+    return [
+      h("p.words", { "data-key": "words", class: open ? "expanded" : null, tabindex: open ? "0" : null }, open ? m.text : short),
+      h("button.words-toggle", {
+        type: "button",
+        "data-key": "toggle",
+        "aria-expanded": String(open),
+        onclick: () => {
+          if (!this.open.delete(m)) this.open.add(m);
+          this.draw();
+        },
+      }, open ? "Show less" : "Show more"),
+    ];
+  }
+
   /// The messages that are not settled, oldest first.
   messages({ idle = false, off = false } = {}) {
     const { r } = this;
@@ -340,7 +366,7 @@ export class Box {
       const [tone, text, offer] = said(m, idle);
       const act = (go) => () => { go(); keep(this.key); this.draw(); };
       return h("div.mine", { "data-key": m.id },
-        h("p.words", null, m.text),
+        this.words(m),
         added(m.pictures),
         note(tone, text),
         (offer || DONE.includes(m.state) || !this.twice) && m.state !== "sending" && h("div.tools", null,

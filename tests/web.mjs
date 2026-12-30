@@ -33,6 +33,7 @@ class Node {
   showModal() { this.open = true; }
   close() { this.open = false; }
   setAttribute(name, value) { this[name] = value; }
+  removeAttribute(name) { delete this[name]; }
   getBoundingClientRect() { return { top: 0 }; }
   get textContent() { return this.data ?? this.childNodes.map((n) => n.textContent).join(""); }
   set textContent(text) { this.replaceChildren(text); }
@@ -1073,7 +1074,7 @@ const ID = chat.session.session.id;
 
 /// The page of a conversation. `now` is what is known there, `post` answers what is sent, and
 /// `reload` is what a browser does to the page.
-async function talking({ post = () => chat.sent, read_only = false, now = {}, keep = false } = {}) {
+async function talking({ post = () => chat.sent, read_only = false, now = {}, keep = false, expand } = {}) {
   sent = [];
   if (!keep) boxes.drop();
   const state = { session: { ...chat.session.session, state: "idle" }, entries: [], more: null, reset: false, live: null, tools: [], sent: [], ...now };
@@ -1085,6 +1086,7 @@ async function talking({ post = () => chat.sent, read_only = false, now = {}, ke
     if (path === "/sessions") return { sessions: state.others ?? [], silent: [], others: [] };
     if (path === "/pi") return { installed: true, answers: true, url: "https://pi.example/" };
     looks.push(path);
+    if (path.includes("?expand=")) return expand(path);
     if (fail) return typeof fail === "function" ? fail() : fail;
     const after = /after=([^&]+)/.exec(path)?.[1];
     const at = state.entries.findIndex((e) => e.id === after);
@@ -3540,4 +3542,150 @@ test("Opening.fresh handles already, missing, duplicate, closed, and timeout wit
     opening504.close();
     slow.view.close();
   }
+});
+
+test("long and many-line outgoing user messages collapse to a plain-text preview and expand on demand", async () => {
+  const longText = `<b>raw</b> **md** ${"alpha beta ".repeat(35)}TAIL_SENTINEL`;
+  const multiLine = "line 1\nline 2\nline 3\nline 4\nline 5\nLINE_SIX_TAIL";
+  const shortText = "line 1\nline 2\nline 3\nline 4";
+  const cutText = `${"part ".repeat(70)}CUT_HEAD`;
+  const expandedCalls = [];
+  const entries = [
+    { id: "u-short", at: 1, kind: "user", text: shortText, cut: 0, images: 0 },
+    { id: "u-long", at: 2, kind: "user", text: longText, cut: 0, images: 0 },
+    { id: "u-lines", at: 3, kind: "user", text: multiLine, cut: 0, images: 0 },
+    { id: "u-cut", at: 4, kind: "user", text: cutText, cut: 4096, images: 0 },
+    { id: "a-long", at: 5, kind: "assistant", text: "assistant ".repeat(50), cut: 0, images: 0 },
+  ];
+  const { slot, state, look, draw, view } = await talking({
+    now: {
+      entries,
+      session: { ...chat.session.session, state: "asking", asks: { kind: "confirm", title: "Approve" }, confirmation: { id: "q1", title: "Approve", message: "confirm ".repeat(50) } },
+    },
+    expand: (path) => {
+      expandedCalls.push(path);
+      return expandedCalls.length === 1 ? { text: `${cutText} FETCHED_FULL`, cut: 0 } : { status: 502, error: { kind: "failed" } };
+    },
+  });
+  const page = draw();
+
+  // Short user message, assistant message, and confirmation stay uncollapsed.
+  const users = slot.find("user");
+  assert.equal(users.length, 4);
+  assert.equal(users[0].find("words-toggle").length, 0);
+  assert.equal(users[0].find("words")[0].textContent, shortText);
+  assert.equal(slot.find("assistant")[0].find("words-toggle").length, 0);
+  assert.equal(page.find("question")[0].find("words-toggle").length, 0);
+
+  // Long and many-line user bubbles start collapsed with cheap plain-text previews (tails not in DOM).
+  for (const [node, tail] of [[users[1], "TAIL_SENTINEL"], [users[2], "LINE_SIX_TAIL"], [users[3], "CUT_HEAD"]]) {
+    const words = node.find("words")[0];
+    const toggle = node.find("words-toggle")[0];
+    assert.ok(!words.textContent.includes(tail), `collapsed preview omits ${tail}`);
+    assert.ok(words.textContent.endsWith("\u2026"));
+    assert.equal(words.className, "words");
+    assert.equal(words.hasAttribute("tabindex"), false);
+    assert.equal(toggle.type, "button");
+    assert.equal(toggle["aria-expanded"], "false");
+    assert.equal(toggle.textContent, "Show more");
+  }
+  // Plain text only: no HTML or Markdown elements inside user words.
+  assert.equal(of("b", users[1].find("words")[0]).length, 0);
+  assert.equal(of("strong", users[1].find("words")[0]).length, 0);
+  assert.match(users[1].find("words")[0].textContent, /^<b>raw<\/b> \*\*md\*\*/);
+  assert.deepEqual(expandedCalls, []);
+
+  // Expand long bubble: full text appears, scroller class & keyboard tabindex set.
+  const longWords = users[1].find("words")[0];
+  const longToggle = users[1].find("words-toggle")[0];
+  longToggle.onclick();
+  assert.equal(longWords.textContent, longText);
+  assert.equal(longWords.className, "words expanded");
+  assert.equal(longWords.tabindex, "0");
+  assert.equal(longToggle["aria-expanded"], "true");
+  assert.equal(longToggle.textContent, "Show less");
+
+  // Stable across redraws when new entries arrive.
+  state.entries = [...state.entries, { id: "a-next", at: 6, kind: "assistant", text: "noted", cut: 0, images: 0 }];
+  await look();
+  draw();
+  assert.equal(slot.find("user")[1], users[1]);
+  assert.equal(longWords.textContent, longText);
+  assert.equal(longToggle["aria-expanded"], "true");
+  assert.equal(users[2].find("words-toggle")[0]["aria-expanded"], "false");
+
+  // Collapse again: full text removed from DOM and tabindex cleared.
+  longToggle.onclick();
+  assert.ok(!longWords.textContent.includes("TAIL_SENTINEL"));
+  assert.equal(longWords.className, "words");
+  assert.equal(longWords.hasAttribute("tabindex"), false);
+  assert.equal(longToggle["aria-expanded"], "false");
+  assert.equal(longToggle.textContent, "Show more");
+
+  const cutToggle = users[3].find("words-toggle")[0];
+  await cutToggle.onclick();
+  assert.deepEqual(expandedCalls, [`/sessions/${ID}?expand=u-cut&boot=${state.session.boot}`]);
+  assert.match(users[3].find("words")[0].textContent, /FETCHED_FULL$/);
+  await cutToggle.onclick();
+  assert.doesNotMatch(users[3].textContent, /FETCHED_FULL/);
+  assert.equal(expandedCalls.length, 1);
+  await cutToggle.onclick();
+  assert.match(users[3].textContent, /CUT_HEAD.*Only a preview/);
+
+  view.close();
+});
+
+test("pending .mine bubbles collapse long outgoing text, survive redraws without persisting state, and keep retry/recovery intact", async () => {
+  const longMine = `<b>pending</b> ${"word ".repeat(80)}MINE_TAIL`;
+  const { type, press, state, look, draw, field, view } = await talking();
+  type(longMine);
+  press();
+  await until("pending bubble shown", () => draw().find("mine").length === 1 && field().value === "");
+
+  const mineNode = () => draw().find("mine")[0];
+  assert.ok(!mineNode().find("words")[0].textContent.includes("MINE_TAIL"));
+  assert.equal(mineNode().find("words")[0].hasAttribute("tabindex"), false);
+  assert.equal(mineNode().find("words-toggle")[0]["aria-expanded"], "false");
+  assert.equal(mineNode().find("words-toggle")[0].textContent, "Show more");
+  assert.match(mineNode().textContent, /Not known whether it arrived\.|Pi has it\./);
+
+  // Expand pending .mine bubble and confirm state survives redraws and state transitions.
+  mineNode().find("words-toggle")[0].onclick();
+  assert.equal(mineNode().find("words")[0].textContent, longMine);
+  assert.equal(mineNode().find("words")[0].className, "words expanded");
+  assert.equal(mineNode().find("words")[0].tabindex, "0");
+  assert.equal(mineNode().find("words-toggle")[0]["aria-expanded"], "true");
+  assert.equal(mineNode().find("words-toggle")[0].textContent, "Show less");
+
+  // Transition to handed, then lost: expanded state survives, status/failure notes and recovery button stay intact.
+  state.sent = [{ id: sent[0].id, state: "handed", why: null, queued: false, entry: null }];
+  await look();
+  assert.equal(mineNode().find("words")[0].textContent, longMine);
+  assert.equal(mineNode().find("words-toggle")[0]["aria-expanded"], "true");
+  assert.match(mineNode().textContent, /Pi has it\./);
+
+  state.sent = [{ id: sent[0].id, state: "lost", why: "Pi could not store it", queued: false, entry: null }];
+  await look();
+  assert.equal(mineNode().find("words")[0].textContent, longMine);
+  assert.equal(mineNode().find("words-toggle")[0]["aria-expanded"], "true");
+  assert.match(mineNode().textContent, /Not delivered: Pi could not store it\./);
+  assert.ok(button(mineNode(), "Back into the box"));
+
+  // No expanded UI state is persisted in sessionStorage; a fresh Box starts collapsed.
+  const persisted = tab[`oms-box ${ID}`];
+  assert.ok(persisted && !persisted.includes('"open"'));
+  const fresh = new boxes.Box(ID, `/sessions/${ID}/send`, () => {}, { twice: true });
+  const freshMine = fresh.messages()[0];
+  assert.equal(freshMine.find("words-toggle")[0]["aria-expanded"], "false");
+  assert.ok(!freshMine.find("words")[0].textContent.includes("MINE_TAIL"));
+
+  // Collapse again and verify "Back into the box" restores the full text into the draft.
+  mineNode().find("words-toggle")[0].onclick();
+  assert.ok(!mineNode().find("words")[0].textContent.includes("MINE_TAIL"));
+  assert.equal(mineNode().find("words-toggle")[0]["aria-expanded"], "false");
+  button(mineNode(), "Back into the box").onclick();
+  assert.equal((draw(), field().value), longMine);
+  assert.equal(draw().find("mine").length, 0);
+
+  view.close();
 });

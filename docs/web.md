@@ -269,8 +269,11 @@ A conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
 newest 50 entries come first. Scroll toward the top for earlier messages. The page keeps your
 place as they arrive, fetches one page at a time, and offers **Retry earlier messages** only on
-failure. Thinking and system messages are not
-shown, and of a long text the first 32 KiB, of a tool's output 4 KiB.
+failure. Long messages you write start folded to a preview. **Show more** opens a scrollable
+copy; **Show less** folds it again. This does not change what you send. Beyond the first
+32 KiB, opening a message reads just that entry from the same open Pi, up to 256 KiB. If it
+cannot be read, the preview stays. Thinking and system messages are not shown. Replies show
+up to 32 KiB and a tool's output up to 4 KiB.
 
 Commands, reads and other steps between two things that were said stand on one line, "Ran 3
 commands, read 2 files", which opens to all of them and says if one failed.
@@ -700,7 +703,7 @@ tests of both sides read it.
 
 | Request | Does |
 |---|---|
-| `talk` | one page of the conversation, the answer that is being written, the tools at work |
+| `talk` | one page of the conversation, the answer that is being written, the tools at work; with `expand`, one long user message instead |
 | `send` | gives the user's message to Pi, `now` (after the current step) or `after` (the turn) |
 | `stop` | ends the turn with this number in this process and no other |
 | `models`, `choose` | reads the eligible catalog on request, or changes this idle session if its boot, turn, model and effort still match |

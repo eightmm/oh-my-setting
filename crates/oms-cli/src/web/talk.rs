@@ -516,15 +516,15 @@ fn some(text: &mut Option<String>, most: usize) {
 
 /// Of a text that was cut already, first what the cut may have split goes; `end` if only its
 /// end came.
-fn part(text: &mut String, cut: &mut u64, end: bool) {
+fn part(text: &mut String, cut: &mut u64, end: bool, most: usize) {
     let mut kept = text.as_str();
     if *cut > 0 {
         kept = whole(kept, end);
-        *cut += (text.len() - kept.len()) as u64;
+        *cut = cut.saturating_add((text.len() - kept.len()) as u64);
     }
     let all = shown(kept).0;
-    let short = scrub::head(&all, TEXT);
-    *cut += (all.len() - short.len()) as u64;
+    let short = scrub::head(&all, most);
+    *cut = cut.saturating_add((all.len() - short.len()) as u64);
     *text = short.into();
 }
 
@@ -602,7 +602,7 @@ impl Page {
         some(&mut page.more, ID);
         for entry in &mut page.entries {
             cleaned(&mut entry.id, ID);
-            part(&mut entry.text, &mut entry.cut, false);
+            part(&mut entry.text, &mut entry.cut, false, TEXT);
             some(&mut entry.web, ID);
             some(&mut entry.model, NAME);
             some(&mut entry.error, PLACE);
@@ -622,7 +622,7 @@ impl Page {
                 .trim_end_matches(|c: char| c.is_ascii_graphic())
                 .len();
             live.text.truncate(word);
-            part(&mut live.text, &mut live.cut, true);
+            part(&mut live.text, &mut live.cut, true, TEXT);
         }
         Some(page)
     }
@@ -1268,6 +1268,44 @@ pub async fn show(
 ) -> Result<Value, Refusal> {
     let control = server.control && login.control;
     let terminal = control && console::authorised(server, login).is_ok();
+    if let Some(entry) = query.get("expand") {
+        query.only(&["expand", "boot"])?;
+        if !(1..=ID).contains(&entry.len()) {
+            return Err(Refusal::bad("`expand` is no entry"));
+        }
+        let (mut open, _) = server.talk.find(id).await?;
+        if open.len() != 1 || query.get("boot") != Some(open[0].0.boot.as_str()) {
+            return Err(Refusal::bad("the open conversation changed"));
+        }
+        let (met, mut io) = open.swap_remove(0);
+        let request = json!({"v": 1, "op": "talk", "session": id, "expand": entry, "limit": 1});
+        let Asked::Answer(answer) = ask(&mut io, &request, TALK).await else {
+            return Err(unheard("Pi did not answer"));
+        };
+        #[derive(Deserialize)]
+        struct Expanded {
+            expanded: Entry,
+        }
+        let entry = entry.to_owned();
+        return reading(server, move |_| {
+            if Greeting::read(&answer)
+                .is_none_or(|g| g.session != met.session || g.boot != met.boot)
+            {
+                return Err(odd(met.pid));
+            }
+            let Ok(Expanded { expanded: mut e }) = serde_json::from_slice(&answer) else {
+                return Err(unheard(
+                    "Cannot read that message; try /reload in Pi when idle",
+                ));
+            };
+            if e.id != entry || !matches!(e.kind, Kind::User) {
+                return Err(odd(met.pid));
+            }
+            part(&mut e.text, &mut e.cut, false, MESSAGE);
+            Ok(json!({"text": e.text, "cut": e.cut}))
+        })
+        .await;
+    }
     query.only(&["after", "before", "limit"])?;
     let limit = query.count(PAGE, PAGE)?;
     let mut request = json!({"v": 1, "op": "talk", "session": id, "limit": limit});

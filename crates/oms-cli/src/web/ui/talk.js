@@ -5,7 +5,7 @@ import { Opening, ask, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { canOpenPi, command, facts, mark, note, part, phone, project, reads, sessionRow, state, tell, to } from "./parts.js";
-import { Box } from "./box.js";
+import { Box, previewWords } from "./box.js";
 import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
 import { bring } from "./today.js";
@@ -26,10 +26,42 @@ const clock = (at) => {
   const all = stamp(at);
   return h("time", { title: all }, all.slice(0, 10) === stamp(Date.now() / 1000).slice(0, 10) ? all.slice(11, 16) : all.slice(0, 16));
 };
-const more = (e) => [
-  e.cut > 0 && h("p.quiet", null, `${count(e.cut)} bytes more are not shown here.`),
-  e.images > 0 && (e.session ? held(e.session, e) : h("p.quiet", null, `${some(e.images, "picture")}, not shown here.`))];
+const pictures = (e) => e.images > 0 && (e.session ? held(e.session, e) : h("p.quiet", null, `${some(e.images, "picture")}, not shown here.`));
+const more = (e) => [e.cut > 0 && h("p.quiet", null, `${count(e.cut)} bytes more are not shown here.`), pictures(e)];
 const code = (text, label) => h("pre", { tabindex: "0", role: "region", "aria-label": label }, text);
+
+/// Keep the small preview when Pi has gone away. A larger copy lives only in the open bubble.
+function userWords(e, expand) {
+  const short = previewWords(e.text);
+  if (!short && !e.cut) return e.text && h("p.words", null, e.text);
+  const body = h("p.words", null, short ?? `${e.text}…`);
+  const preview = body.textContent;
+  const status = e.cut && h("p.quiet", { role: "status" });
+  let open = false, loading = false;
+  const toggle = h("button.words-toggle", { type: "button", "aria-expanded": "false", onclick: async () => {
+    open = !open;
+    body.className = open ? "words expanded" : "words";
+    if (open) body.setAttribute("tabindex", "0");
+    else body.removeAttribute("tabindex");
+    body.textContent = open ? clean(e.text) : preview;
+    body.scrollTop = 0;
+    toggle.setAttribute("aria-expanded", String(open));
+    toggle.textContent = open ? "Show less" : "Show more";
+    if (!status) return;
+    status.textContent = open ? "Loading the rest…" : "";
+    if (!open || loading) return;
+    loading = true;
+    try {
+      const { text, cut } = await expand(e);
+      if (!open) return;
+      body.textContent = clean(text);
+      status.textContent = cut ? `${count(cut)} bytes more are not shown here.` : "";
+    } catch {
+      if (open) status.textContent = "Only a preview is available. Reopen to retry, or use /reload in Pi when idle.";
+    } finally { loading = false; }
+  } }, "Show more");
+  return [body, toggle, status || null];
+}
 
 /// One call of a tool, to which its result comes later.
 class Call {
@@ -121,8 +153,9 @@ class Steps {
 
 /// The entries of a conversation, oldest first. Each is made once: what the reader opened stays open.
 class Entries {
-  constructor(preview) {
+  constructor(preview, onExpand) {
     this.preview = preview;
+    this.onExpand = onExpand;
     this.heads = new Set(); // the lines of steps
     this.session = null; // the conversation that is asked for its pictures, where Pi can give them
     this.el = h("ol.entries");
@@ -144,6 +177,7 @@ class Entries {
 
   make(e, calls) {
     e.session = this.session;
+    if (e.kind === "user" && e.cut) e.boot = this.boot;
     const item = { e, parts: [], calls: [], said: null };
     if (e.kind === "tool") {
       const call = calls.get(e.call);
@@ -163,7 +197,7 @@ class Entries {
     const who = (name) => h("p.who", null, h("b", null, name), " ", clock(e.at));
     const long = e.text.trim().includes("\n") || e.text.length > 160;
     const kinds = {
-      user: () => part(false, who("You"), e.text && h("p.words", null, e.text), more(e), named(e.files), item.said),
+      user: () => part(false, who("You"), userWords(e, this.onExpand), pictures(e), named(e.files), item.said),
       assistant: () => {
         const report = (f) => f.kind === "html" || f.kind === "csv";
         const link = (href, label) => {
@@ -334,7 +368,14 @@ class Place {
 export function talk(id, draw) {
   const path = `/sessions/${encodeURIComponent(id)}`;
   const side = new Console(draw);
-  const list = new Entries((file) => side.preview(file));
+  const list = new Entries((file) => side.preview(file), async (e) => {
+    const boot = e.boot;
+    const current = () => !closed && boot && row?.boot === boot && !row.twice && list.items.get(e.id)?.e === e;
+    if (!current()) throw new Error();
+    const got = await get(`${path}?expand=${encodeURIComponent(e.id)}&boot=${encodeURIComponent(boot)}`);
+    if (!current() || typeof got.text !== "string" || !Number.isSafeInteger(got.cut)) throw new Error();
+    return got;
+  });
   const now = h("div.now"); // what is written and done at this moment
   const slot = h("div", null, list.el, now);
   const place = new Place(list.el, draw, older);
@@ -546,6 +587,7 @@ export function talk(id, draw) {
         if (picker && !currentModel(picker)) picker.error = "Session changed. Reopen to choose.";
         if (answer && answer.id !== row.confirmation?.id) answer = null;
         list.session = typeof row.pictures === "boolean" ? id : null;
+        list.boot = row.boot;
         last = got;
         if (box.boot !== row.boot || row.twice) box.closeVoice();
         box.boot = row.boot;

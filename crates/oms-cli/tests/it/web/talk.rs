@@ -337,6 +337,42 @@ fn entry(text: &str, cut: u64) -> Value {
 }
 
 #[test]
+fn expanding_a_message_is_bound_to_one_user_entry_and_scrubs_the_tail() {
+    let rig = Rig::new();
+    let said = greeting(&rig, 7, json!({"boot": "a1b2c3d4"}));
+    let _pi = Pi::open(&rig, said, |said, ask| {
+        let mut item = entry(
+            &format!("{} sk-ant-{} 끝", "한".repeat(80_000), "a1B2".repeat(8)),
+            0,
+        );
+        if ask["expand"] != "tool" {
+            item["kind"] = json!("user");
+        } else {
+            item["id"] = json!("tool");
+        }
+        Some(talked(said, json!({"expanded": item})))
+    });
+    let web = Web::known(&rig);
+    let get = |s: &str| web.get(&format!("/api/v1/sessions/{S1}?expand={s}"));
+    let response = get("e1&boot=a1b2c3d4");
+    assert_eq!(response.status, 200);
+    let body = response.json();
+    assert_eq!(body["cut"], 0);
+    assert!(body["text"] == format!("{} [redacted] 끝", "한".repeat(80_000)));
+    assert!(body.get("entries").is_none());
+    for query in [
+        "e1",
+        "e1&boot=abcdef12",
+        "e1&boot=a1b2c3d4&before=e2",
+        "tool&boot=a1b2c3d4",
+        "e2&boot=a1b2c3d4",
+    ] {
+        let refused = get(query);
+        assert!(refused.status >= 400 && !refused.body.contains('끝'));
+    }
+}
+
+#[test]
 fn what_pi_says_is_shown_without_keys_and_with_all_its_lines() {
     let mut rig = Rig::new();
     let own = "correct horse battery";
