@@ -1386,6 +1386,8 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
     }
     assert_eq!(all["runs"][1]["status"], "failed");
     assert_eq!(all["runs"][1]["local_endpoint"], true);
+    assert_eq!(done["undecided"], true);
+    assert!(done.get("patch").is_none());
     assert_eq!(
         (
             &done["task"],

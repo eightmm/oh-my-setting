@@ -368,7 +368,10 @@ inside another app's own terminal.
 
 Switch from **List** to **Board** for a swarm board of the same page. It groups cards by
 status, including failed checks, keeps team and run IDs on each card and opens the same details.
-It doesn't request more runs or start workers. Success is an execution status, not acceptance.
+Select a team or **Sent alone** to focus on its cards and stage counts. **All teams**
+restores the whole page. The filter survives opening a card and going back. Success is an
+execution status, not acceptance: an undecided patch needs attention and a failed check
+still goes under **Failed**. Filtering neither requests more runs nor starts workers.
 
 **Pi sign-in.** Open the conversation menu (the title arrow or **…** when there is no separate
 title) and choose **Sign in to Pi**, or type `/login`. This is separate from signing in to

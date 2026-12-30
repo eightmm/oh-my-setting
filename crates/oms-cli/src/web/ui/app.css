@@ -1031,7 +1031,8 @@ main:has(.console) { max-width: none; }
 .console :is(.team, .swarm) .row:has(> .side > .state > :is(.half, .ring)) { box-shadow: inset 3px 0 var(--accent); }
 .console .row .meta { margin-top: 3px; }
 /* The same agents by how they stand: one column, more where the panel is wide. */
-.agent-views { justify-self: start; }
+.agent-views { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.swarm-team { min-width: 0; max-width: 100%; padding: 4px 10px; font-size: calc(13px * var(--scale, 1)); }
 .swarm { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); align-items: start; gap: 10px; }
 .console .swarm > section { margin: 0; min-width: 0; padding: 8px; border-radius: 16px; background: var(--press); }
 .swarm h3 { display: flex; justify-content: space-between; gap: 8px; margin: 0; padding: 2px 6px 8px; font-size: calc(13px * var(--scale, 1)); }
@@ -1121,6 +1122,7 @@ body:has(.console.expanded) { overflow: hidden; }
   .console .expand { display: none; }
   .programs button, .programs summary { min-height: 40px; }
   .programs select { min-height: 36px; font-size: 16px; }
+  .swarm-team { min-height: 40px; font-size: 16px; }
   .slash > .commands { max-height: clamp(72px, 35dvh, 190px); }
   .newest { min-height: 40px; }
   /* A conversation has the window for itself: the ways to the other pages are in the list at the left. */

@@ -771,7 +771,8 @@ esac
     const group = "gtest";
     home.copy(ids.failed, "rfailed", { session: "s-open", task: "Check imports", group, provider: "codex", model: "review-fast", served_model: null });
     home.copy(ids.unchecked, "rverify", { session: "s-open", task: "Check build", group, provider: "agy", model: "build-auto", served_model: "build-model-extended-context", effort: "medium" });
-    home.copy(ids.asked, "rhidden", { session: "s-other", task: "A different session" });
+    home.copy(ids.patch, "rdocs", { session: "s-open", group: "gdocs", task: "Update docs" });
+    home.copy(ids.asked, "rhidden", { session: "s-other", group, task: "A different session" });
     const code = await home.up();
     const pis = [];
     const f = await front(home, pis);
@@ -830,7 +831,7 @@ esac
     await draft.fill("Do not send");
     ok("no agent history read before opening", !reads.length);
     await page.locator('.top [data-tab="agents"]').click();
-    await t.until("only this session's three subagents", async () => (await page.locator(".team a.row").count()) === 3);
+    await t.until("only this session's four subagents", async () => (await page.locator(".team a.row").count()) === 4);
     const panel = await t.text(".console");
     ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "reads a.txt", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
     const agent = (id) => page.locator(`.team a.row[data-key="${id}"]`);
@@ -845,16 +846,30 @@ esac
     const board = page.locator(".swarm");
     await board.waitFor();
     ok("board separates failed checks and running agents on this page only", await board.locator('[data-stage="failed"] a.row').count() === 2
-      && await board.locator('[data-stage="working"] a.row').count() === 1 && await board.locator("a.row").count() === 3
+      && await board.locator('[data-stage="working"] a.row').count() === 1 && await board.locator("a.row").count() === 4
       && !(await board.innerText()).includes("A different session"));
     const cards = await board.innerText();
     ok("board identifies the team, run and models", ["gtest", "build-model-extended-context", "rverify", "review-fast"].every((s) => cards.includes(s)), cards);
     if (opt.out) await page.screenshot({ path: join(opt.out, "swarm.png") });
     await page.setViewportSize({ width: 320, height: 740 });
     ok("board fits the narrow panel", await board.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    const team = page.locator("select.swarm-team");
+    const only = async (...wanted) => JSON.stringify(await board.locator("a.row").evaluateAll((rows) => rows.map((e) => e.dataset.key).sort())) === JSON.stringify(wanted);
+    await team.selectOption("team:gdocs");
+    await t.until("only the documentation team remains with its pending patch", async () => await only("rdocs")
+      && (await board.locator('[data-stage="attention"]').innerText()).includes("patch to review"));
+    await team.selectOption("team:gtest");
+    await t.until("stages and counts reflect only this session's selected team", async () => await only("rfailed", "rverify")
+      && await board.locator("section").count() === 1 && await board.locator('[data-stage="failed"] h3 .quiet').innerText() === "2");
     await board.locator('a.row[data-key="rfailed"]').click();
     await page.getByRole("button", { name: "All agents" }).click();
     await board.waitFor();
+    await t.until("back from a card restores team and keyboard focus", async () => await only("rfailed", "rverify")
+      && page.evaluate(() => document.activeElement.matches('a.row[data-key="rfailed"]')));
+    await team.selectOption("alone");
+    await t.until("independent work stays accessible", () => only("rlive1"));
+    await team.selectOption("");
+    await t.until("all teams restores the original session", () => only("rdocs", "rfailed", "rlive1", "rverify"));
     await views.getByText("List").click();
     await agent("rverify").waitFor();
     for (const width of [320, 1040, 1440]) {

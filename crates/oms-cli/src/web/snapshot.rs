@@ -75,6 +75,9 @@ pub fn agent(run: &RunRecord) -> Value {
         "activity": run.activity.as_deref().map(|a| scrub::head(a, GIST)),
         "verified": run.verified.as_ref().map(|v| json!({"passed": v.passed})),
     });
+    if run.undecided() {
+        row["undecided"] = json!(true);
+    }
     if let Some(served) = run.served_model.as_deref().filter(|s| !s.is_empty()) {
         row["served_model"] = json!(served);
     }
