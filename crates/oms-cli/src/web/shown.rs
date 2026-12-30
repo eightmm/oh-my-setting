@@ -2,8 +2,8 @@
 //! conversation holds or is to get. A page says no path. It asks by the name that a file was given
 //! here when the text was shown, and a file outside the project is given none.
 //!
-//! The one exception: an HTML or CSV report that an answer links in `/mnt/data` may be read as
-//! text by a login that has the terminal.
+//! An answer may also link a text report directly in the project's artifacts directory.
+//! Reading it requires terminal access.
 use super::{
     Server, act,
     api::{self, Query, reading},
@@ -55,8 +55,9 @@ const DAYS: Duration = Duration::from_secs(7 * 24 * 3600);
 const ATTACHMENT: usize = 8 * 1024 * 1024;
 const ATTACHMENTS: usize = 64;
 /// Where the reports are that an answer may link, the bytes of one, and of a name of one.
-const REPORTS: &str = "/mnt/data";
+const REPORTS: &str = "artifacts";
 const REPORT: u64 = 2 * 1024 * 1024;
+const DOWNLOAD: u64 = 32 * 1024 * 1024;
 const REPORT_NAME: usize = 200;
 
 pub struct Shown {
@@ -71,7 +72,6 @@ pub struct Shown {
     saving: Mutex<()>,
     /// Apart from `names`: no other endpoint knows a report.
     reports: Mutex<Names>,
-    reported: PathBuf,
 }
 
 #[derive(Default)]
@@ -112,7 +112,16 @@ impl Names {
 fn report_kind(name: &str) -> Option<&'static str> {
     let sign = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
     let (stem, kind) = name.rsplit_once('.')?;
-    let kind = ["html", "csv"].into_iter().find(|k| *k == kind)?;
+    let kind = match kind {
+        s if s.eq_ignore_ascii_case("pdb") || s.eq_ignore_ascii_case("ent") => "pdb",
+        s if s.eq_ignore_ascii_case("cif") || s.eq_ignore_ascii_case("mmcif") => "cif",
+        "md" | "txt" | "tsv" | "json" | "jsonl" | "toml" | "yaml" | "yml" | "py" | "rs" | "ts"
+        | "css" | "sql" | "c" | "cpp" | "cu" => "text",
+        "zip" | "npz" | "xlsx" | "docx" | "pptx" => "archive",
+        _ => ["html", "csv", "xyz", "mol", "sdf", "js"]
+            .into_iter()
+            .find(|k| *k == kind)?,
+    };
     (!stem.is_empty()
         && name.len() <= REPORT_NAME
         && !name.starts_with('.')
@@ -125,10 +134,32 @@ fn report_kind(name: &str) -> Option<&'static str> {
 /// The names of the reports that a text links, once each.
 fn links(text: &str) -> Vec<(&str, &'static str)> {
     let mut all: Vec<(&str, &str)> = Vec::new();
-    for after in text.split("](sandbox:/mnt/data/").skip(1) {
-        let end = after.bytes().take(REPORT_NAME + 1).position(|b| b == b')');
-        let Some(name) = end.map(|end| &after[..end]) else {
-            continue;
+    for (at, prefix) in text.match_indices("artifacts/") {
+        let before = &text[..at];
+        let after = &text[at + prefix.len()..];
+        let name = if before.ends_with("](") {
+            let Some(end) = after.bytes().take(REPORT_NAME + 1).position(|b| b == b')') else {
+                continue;
+            };
+            &after[..end]
+        } else {
+            if before
+                .chars()
+                .next_back()
+                .is_some_and(|c| !c.is_whitespace() && !"`'\"([".contains(c))
+            {
+                continue;
+            }
+            let stop = |c: char| c.is_whitespace() || "`'\")],;".contains(c);
+            let len = after
+                .char_indices()
+                .take(REPORT_NAME + 2)
+                .find(|(_, c)| stop(*c))
+                .map_or(after.len(), |(i, _)| i);
+            if len > REPORT_NAME + 1 {
+                continue;
+            }
+            after[..len].strip_suffix('.').unwrap_or(&after[..len])
         };
         let Some(kind) = report_kind(name) else {
             continue;
@@ -145,10 +176,15 @@ fn links(text: &str) -> Vec<(&str, &'static str)> {
 
 /// The text of a report. No link is followed anywhere on the way to it, and it must be a file of
 /// this user that has no other name. It is given whole or not at all.
-fn report_text(place: &Place) -> Result<String, Refusal> {
+fn report_bytes(place: &Place, download: bool) -> Result<Vec<u8>, Refusal> {
+    let limit = if download { DOWNLOAD } else { REPORT };
     let gone = || Refusal::missing("this report cannot be shown");
     let large = || {
-        let why = "the report is larger than 2 MiB";
+        let why = if download {
+            "the download is larger than 32 MiB"
+        } else {
+            "above 2 MiB; use Download instead"
+        };
         Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", why)
     };
     let flags =
@@ -171,11 +207,11 @@ fn report_text(place: &Place) -> Result<String, Refusal> {
     if !meta.is_file() || meta.uid() != me || meta.nlink() != 1 {
         return Err(gone());
     }
-    if meta.len() > REPORT {
+    if meta.len() > limit {
         return Err(large());
     }
     let mut bytes = Vec::new();
-    let read = (&mut file).take(REPORT + 1).read_to_end(&mut bytes);
+    let read = (&mut file).take(limit + 1).read_to_end(&mut bytes);
     read.map_err(|_| gone())?;
     let now = file.metadata().map_err(|_| gone())?;
     let of = |m: &Metadata| {
@@ -190,6 +226,10 @@ fn report_text(place: &Place) -> Result<String, Refusal> {
     if of(&now) != of(&meta) || bytes.len() as u64 != meta.len() {
         return Err(Refusal::busy("the report is being written; try again"));
     }
+    Ok(bytes)
+}
+
+fn report_text(bytes: Vec<u8>) -> Result<String, Refusal> {
     let text =
         String::from_utf8(bytes).map_err(|_| Refusal::bad("the report is not UTF-8 text"))?;
     if text.contains('\0') || oms_core::scrub::redact(&text) != text {
@@ -274,7 +314,6 @@ impl Shown {
             attached: dir.join("attachments"),
             saving: Mutex::new(()),
             reports: Mutex::default(),
-            reported: REPORTS.into(),
         };
         let _ = clear(&shown.dir, PICTURES, plain);
         let _ = clear(&shown.attached, ATTACHMENTS, attachment_name);
@@ -295,16 +334,16 @@ impl Shown {
     }
 
     /// The reports that an answer links, each with a name here. No file is looked at.
-    pub fn linked(&self, text: &str) -> Vec<Value> {
+    pub fn linked(&self, text: &str, project: &Path) -> Vec<Value> {
         let linked = links(text);
-        if linked.is_empty() {
+        if !project.is_absolute() || linked.is_empty() {
             return Vec::new();
         }
         let mut reports = self.reports.lock().unwrap_or_else(|e| e.into_inner());
         linked
             .into_iter()
             .filter_map(|(name, kind)| {
-                let (root, path) = (self.reported.clone(), name.into());
+                let (root, path) = (project.join(REPORTS), name.into());
                 let id = reports.give(Place { root, path })?;
                 Some(json!({"kind": kind, "id": id, "name": name}))
             })
@@ -312,7 +351,7 @@ impl Shown {
     }
 
     /// The report that has this name here, as it is now.
-    fn report(&self, id: &str) -> Result<Value, Refusal> {
+    fn artifact(&self, id: &str) -> Result<(Place, &'static str), Refusal> {
         let place = {
             let reports = self.reports.lock().unwrap_or_else(|e| e.into_inner());
             reports.by.get(id).cloned()
@@ -322,7 +361,33 @@ impl Shown {
         let place = place.ok_or_else(gone)?;
         let name = place.path.to_str().ok_or_else(gone)?;
         let kind = report_kind(name).ok_or_else(gone)?;
-        let text = report_text(&place)?;
+        Ok((place, kind))
+    }
+
+    fn download(&self, id: &str) -> Result<(String, Vec<u8>), Refusal> {
+        let (place, kind) = self.artifact(id)?;
+        let bytes = report_bytes(&place, true)?;
+        let bytes = if kind == "archive" {
+            if !bytes.starts_with(b"PK\x03\x04") && !bytes.starts_with(b"PK\x05\x06") {
+                return Err(Refusal::bad("not a ZIP-based file"));
+            }
+            bytes
+        } else {
+            report_text(bytes)?.into_bytes()
+        };
+        Ok((
+            files::saved_as(&place.path.to_string_lossy(), picture::FILE),
+            bytes,
+        ))
+    }
+
+    fn report(&self, id: &str) -> Result<Value, Refusal> {
+        let (place, kind) = self.artifact(id)?;
+        if kind == "archive" {
+            return Err(Refusal::bad("use Download for this file"));
+        }
+        let name = place.path.to_string_lossy();
+        let text = report_text(report_bytes(&place, false)?)?;
         Ok(json!({"name": name, "kind": kind, "text": text}))
     }
 
@@ -361,6 +426,9 @@ impl Shown {
                 // A browser keeps the picture of an address, and this may be made anew.
                 "at": meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000,
             });
+            if place.path.parent() == Some(Path::new(REPORTS)) {
+                said["artifact"] = json!(true);
+            }
             if let Kind::Picture { width, height, .. } = kind {
                 (said["width"], said["height"]) = (width.into(), height.into());
             }
@@ -540,6 +608,8 @@ pub async fn send(
 #[serde(deny_unknown_fields)]
 struct Asked {
     id: String,
+    #[serde(default)]
+    download: bool,
 }
 
 /// The text of a report, for who may act and has the terminal.
@@ -552,9 +622,41 @@ pub async fn report(
     let _place = act::begin(server, door, known, request.headers())?;
     super::console::authorised(server, known)?;
     let body = api::body(request, 256).await?;
-    let Ok(Asked { id }) = serde_json::from_slice(&body) else {
+    let Ok(Asked { id, download }) = serde_json::from_slice(&body) else {
         return Err(Refusal::bad("expected {\"id\": ID}"));
     };
+    if download {
+        // A slow client must keep its permit until the bytes are gone.
+        struct Download {
+            bytes: Vec<u8>,
+            _turn: OwnedSemaphorePermit,
+        }
+        impl AsRef<[u8]> for Download {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+        let turn = server
+            .downloads
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Refusal::busy("too many downloads"))?;
+        let (save, bytes) = reading(server, move |server| server.shown.download(&id)).await?;
+        super::console::authorised(server, known)?;
+        let mut reply = Response::new(Out::Text(hyper::body::Bytes::from_owner(Download {
+            bytes,
+            _turn: turn,
+        })));
+        reply.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(picture::FILE),
+        );
+        reply.headers_mut().insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_str(&save).map_err(|_| Refusal::bad("invalid file name"))?,
+        );
+        return Ok(reply);
+    }
     let said = reading(server, move |server| server.shown.report(&id)).await?;
     super::console::authorised(server, known)?;
     Ok(told(StatusCode::OK, said))
@@ -615,7 +717,11 @@ pub async fn attach(
 #[cfg(test)]
 mod tests {
     use super::{REPORT, Shown, hex, links, names, random};
-    use std::{fs, os::unix::fs::symlink, path::PathBuf};
+    use std::{
+        fs,
+        os::unix::fs::symlink,
+        path::{Path, PathBuf},
+    };
 
     /// A directory of its own, by its real place.
     fn temp() -> PathBuf {
@@ -627,31 +733,63 @@ mod tests {
 
     #[test]
     fn only_plain_links_name_reports() {
-        let text = "[a](sandbox:/mnt/data/a.html) [b](sandbox:/mnt/data/\u{d45c}_1-b.csv) \
-            [again](sandbox:/mnt/data/a.html) /mnt/data/bare.csv [x](/mnt/data/x.csv) \
-            [h](sandbox:/mnt/data/.h.csv) [d](sandbox:/mnt/data/d/e.csv) \
-            [u](sandbox:/mnt/data/../e.csv) [p](sandbox:/mnt/data/a%2eb.csv) \
-            [s](sandbox:/mnt/data/a b.csv) [t](sandbox:/mnt/data/a.pdf) \
-            [c](sandbox:/mnt/data/a.CSV) [k](sandbox:/mnt/data/secrets.csv) \
-            [q](sandbox:/mnt/data/a.csv?x) [n](sandbox:/mnt/data/.csv) \
-            [o](sandbox:/mnt/data/open.csv";
+        let text = "[a](artifacts/a.html) [b](artifacts/\u{d45c}_1-b.csv) \
+            [again](artifacts/a.html) artifacts/bare.csv [x](/mnt/data/x.csv) \
+            [old](sandbox:/mnt/data/old.csv) [absolute](/artifacts/x.csv) \
+            [h](artifacts/.h.csv) [d](artifacts/d/e.csv) \
+            [u](artifacts/../e.csv) [p](artifacts/a%2eb.csv) \
+            [s](artifacts/a b.csv) [t](artifacts/a.pdf) \
+            [c](artifacts/a.CSV) [k](artifacts/secrets.csv) \
+            [q](artifacts/a.csv?x) [n](artifacts/.csv) \
+            [o](artifacts/open.csv";
         assert_eq!(
             links(text),
-            [("a.html", "html"), ("\u{d45c}_1-b.csv", "csv")]
+            [
+                ("a.html", "html"),
+                ("\u{d45c}_1-b.csv", "csv"),
+                ("bare.csv", "csv")
+            ]
         );
-        let long = format!("[l](sandbox:/mnt/data/{}.csv)", "a".repeat(300));
+        assert_eq!(
+            links(
+                "artifacts/chain.PDB [model](artifacts/input.mmCIF) artifacts/cell.CIF artifacts/file.ent"
+            ),
+            [
+                ("chain.PDB", "pdb"),
+                ("input.mmCIF", "cif"),
+                ("cell.CIF", "cif"),
+                ("file.ent", "pdb")
+            ]
+        );
+        for kind in ["js", "mol", "xyz", "sdf", "pdb", "cif"] {
+            let name = format!("sample.{kind}");
+            assert_eq!(
+                links(&format!("[open](artifacts/{name})")),
+                [(name.as_str(), kind)]
+            );
+            assert!(links(&format!("[no](artifacts/../{name})")).is_empty());
+        }
+        assert_eq!(
+            links("`artifacts/run.json` artifacts/list.txt. artifacts/data.zip"),
+            [
+                ("run.json", "text"),
+                ("list.txt", "text"),
+                ("data.zip", "archive")
+            ]
+        );
+        assert!(links("../artifacts/no.txt /artifacts/no.txt https://example.org/artifacts/no.csv artifacts/.env artifacts/b.txt/other").is_empty());
+        let long = format!("[l](artifacts/{}.csv)", "a".repeat(300));
         assert!(links(&long).is_empty());
     }
 
     #[test]
     fn a_report_is_read_whole_or_not_at_all() {
         let dir = temp();
-        let root = dir.join("data");
+        let root = dir.join("artifacts");
         fs::create_dir(&root).unwrap();
-        let mut shown = Shown::new(&dir);
-        shown.reported = root.clone();
+        let shown = Shown::new(&dir);
         let id = |shown: &Shown, name: &str| {
-            let all = shown.linked(&format!("[r](sandbox:/mnt/data/{name})"));
+            let all = shown.linked(&format!("[r](artifacts/{name})"), &dir);
             all[0]["id"].as_str().unwrap().to_string()
         };
         // It has a name before there is a file, which is not looked at then.
@@ -684,16 +822,35 @@ mod tests {
             "none.csv",
         ] {
             assert!(shown.report(&id(&shown, name)).is_err(), "{name}");
+            if name != "large.csv" {
+                assert!(shown.download(&id(&shown, name)).is_err());
+            }
         }
+        let archive = id(&shown, "results.zip");
+        fs::write(root.join("results.zip"), "not a zip").unwrap();
+        assert!(shown.download(&archive).is_err());
+        let bytes = b"PK\x05\x06\0\0";
+        fs::write(root.join("results.zip"), bytes).unwrap();
+        assert!(shown.report(&archive).is_err());
+        assert_eq!(shown.download(&archive).ok().unwrap().1, bytes);
         fs::hard_link(root.join("a.csv"), root.join("other.csv")).unwrap();
         assert!(shown.report(&a).is_err());
         fs::remove_file(root.join("other.csv")).unwrap();
         assert!(shown.report(&a).is_ok());
 
-        // Nor through a link on the way.
-        symlink(&root, dir.join("way")).unwrap();
-        shown.reported = dir.join("way");
-        assert!(shown.report(&id(&shown, "a.csv")).is_err());
+        let other = dir.join("other");
+        fs::create_dir_all(other.join("artifacts")).unwrap();
+        fs::write(other.join("artifacts/a.csv"), "other").unwrap();
+        let link = "[r](artifacts/a.csv)";
+        assert!(shown.linked(link, Path::new(".")).is_empty());
+        let second = shown.linked(link, &other);
+        let b = second[0]["id"].as_str().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(shown.report(b).ok().unwrap()["text"], "other");
+        // Replacing the directory with a link cannot redirect an outstanding receipt.
+        fs::rename(&root, dir.join("old")).unwrap();
+        symlink(other.join("artifacts"), &root).unwrap();
+        assert!(shown.report(&a).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

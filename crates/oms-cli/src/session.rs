@@ -196,6 +196,7 @@ fn failed(command: &mut Command) -> Failure {
 
 /// Moving ourselves into a scope is the final step before exec, never attach.
 fn launch((mut command, limits): (Command, Option<Resources>)) -> Result<Failure> {
+    command.envs(oms_core::projects::output_paths(&std::env::current_dir()?));
     if let Some(limits) = limits {
         oms_core::resources::enter(&mut command, limits)?;
     }

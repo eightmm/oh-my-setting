@@ -314,7 +314,7 @@ fn range(text: &str, size: u64) -> Option<Option<(u64, u64)>> {
 }
 
 /// With the last part of its name, as RFC 6266 has it for any letter.
-fn saved_as(from: &str, mime: &str) -> String {
+pub(super) fn saved_as(from: &str, mime: &str) -> String {
     let name = from.rsplit('/').next().unwrap_or_default();
     let plain = |b: u8| b.is_ascii_alphanumeric() || b".-_".contains(&b);
     let name = name.bytes().map(|b| match plain(b) {

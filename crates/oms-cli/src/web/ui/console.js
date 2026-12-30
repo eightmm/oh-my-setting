@@ -1,10 +1,11 @@
 // The panel beside a conversation: its agents, its project, a terminal there and this computer.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
 import { count, h, icon, known, some, textSize } from "./dom.js";
-import { MESSAGE, post, use } from "./api.js";
+import { MESSAGE, download, post, use } from "./api.js";
+import { mediaURL } from "./shown.js";
 import { button } from "./act.js";
 import { here } from "./computers.js";
-import { command, doing, facts, flags, live, mark, note, part, project as projectOf, runRow, section, to } from "./parts.js";
+import { choice, command, doing, facts, flags, live, mark, note, part, project as projectOf, runRow, runStatus, section, to } from "./parts.js";
 import { changes, checkout, goals } from "./project.js";
 import { runView } from "./run.js";
 
@@ -59,14 +60,46 @@ const wide = matchMedia("(min-width: 1001px)");
 const LEAST_PANEL = 320;
 const LEAST_CHAT = 360;
 
-// Team membership comes from the run, not its provider, timing or task text. Those that were sent alone stand in one list.
-function roster(runs) {
-  const teams = Map.groupBy(runs, (run) => run.group ?? "");
+const groupKey = (run) => run.group || "";
+const teamValue = (group) => (group ? `team:${group}` : "alone");
+const teamLabel = (group) => (group ? `Team ${group}` : "Sent alone");
+function groupsOf(runs) {
+  const teams = Map.groupBy(runs, groupKey);
   const active = ([, team]) => team.some(live);
+  return [...teams].sort((a, b) => Number(active(b)) - Number(active(a)));
+}
+
+// Team membership comes from the run, not its provider, timing or task text. Those that were sent alone stand in one list.
+function roster(groups) {
   const liveFirst = (team) => team.toSorted((a, b) => Number(live(b)) - Number(live(a)));
-  return [...teams].sort((a, b) => Number(active(b)) - Number(active(a))).map(([group, team]) => h("div.team", { "data-key": `team ${group}` },
+  return groups.map(([group, team]) => h("div.team", { "data-key": `team ${group}` },
     group && h("h3", { title: group }, "Team \u00b7 ", some(team.length, "agent")),
     h("div.rows", null, liveFirst(team).map(runRow))));
+}
+
+// Where a run stands, by its status alone: no progress is guessed. What is not listed here is unknown.
+const STAGES = [
+  ["failed", "Failed", "cross", ["failed", "timed_out", "verification_failed"]],
+  ["attention", "Attention", "bang", ["orphaned", "interrupted"]],
+  ["working", "Working", "half", ["starting", "running"]],
+  ["waiting", "Waiting", "ring", ["queued", "waiting"]],
+  ["unknown", "Unknown", "query", []],
+  ["stopped", "Stopped", "dash", ["cancelled"]],
+  ["succeeded", "Succeeded", "disc", ["succeeded"]],
+];
+function board(runs) {
+  const stages = Map.groupBy(runs, (run) => {
+    const status = runStatus(run);
+    if (status === "succeeded" && run.undecided) return "attention";
+    return STAGES.find(([, , , all]) => all.includes(status))?.[0] ?? "unknown";
+  });
+  return h("div.swarm", { "data-key": "swarm", role: "group", "aria-label": "Swarm board" }, STAGES.filter(([id]) => stages.has(id)).map(([id, name, shape]) =>
+    h("section", { "data-key": `stage ${id}`, "data-stage": id, "aria-label": `${name}, ${some(stages.get(id).length, "agent")}` },
+      h("h3", null, mark(shape, name), h("span.quiet", null, count(stages.get(id).length))),
+      h("ul", null, stages.get(id).map((run) => {
+        const team = teamLabel(run.group);
+        return h("li.rows", { "data-key": `card ${run.id}` }, h("p.swarm-id", null, h("span", null, team), h("span", null, `Run ${run.id}`)), runRow(run));
+      })))));
 }
 
 /// What a panel is about, in one line.
@@ -77,6 +110,9 @@ export class Console {
     this.draw = draw;
     this.open = false;
     this.tab = "agents";
+    this.agentView = "list"; // as long as this page is loaded
+    this.team = "";
+    this.teamSession = null;
     this.reports = [];
     this.pending = 0;
     this.notice = null;
@@ -126,6 +162,7 @@ export class Console {
     if (tab === "viewer" && this.tab !== tab) this.previous = this.tab;
     this.open = true;
     this.tab = tab;
+    if (this.before) this.team = "";
     this.before = null;
     this.look(null);
     this.chose = !this.id;
@@ -148,6 +185,7 @@ export class Console {
     if (!chosen) this.close();
     this.id = project;
     this.before = null;
+    this.team = "";
     this.chose = false;
     if (chosen) this.read();
     else {
@@ -383,6 +421,8 @@ export class Console {
     this.split(this.open ? main.querySelector(".with-console") : null);
     const panel = this.open && main.querySelector(".console-body");
     if (panel && this.run) this.run.view.drawn(panel);
+    const team = panel && this.tab === "agents" && !this.run && panel.querySelector(".swarm-team");
+    if (team && team.value !== this.team) team.value = this.team;
     if (panel && this.tab === "viewer") {
       const slot = panel.querySelector('[data-slot="report"]');
       if (slot && slot.firstChild !== this.selected.page) {
@@ -679,6 +719,10 @@ export class Console {
 
   /// `allowed` is whether this login may use a terminal.
   render(allowed, session, active) {
+    if (session !== this.teamSession) {
+      this.teamSession = session;
+      this.team = "";
+    }
     if (Boolean(allowed) !== this.allowed) {
       this.allowed = Boolean(allowed);
       this.clearReports();
@@ -717,10 +761,28 @@ export class Console {
     this.selected = this.notice = null;
   }
 
+  async saveReport(file) {
+    if (this.saving) return;
+    const scope = this.reports;
+    this.saving = true;
+    this.notice = null;
+    this.draw();
+    try {
+      if (!this.allowed || !this.id) throw Error("Downloads require terminal access for this login.");
+      const data = await download(file.id);
+      if (!this.allowed || scope !== this.reports) return;
+      const url = URL.createObjectURL(data);
+      try { h("a", { href: url, download: file.name }).click(); }
+      finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+    } catch (error) {
+      if (scope === this.reports) this.notice = `Download failed: ${error.message}`;
+    } finally { this.saving = false; this.draw(); }
+  }
+
   async preview(file) {
     const warn = (message) => { this.notice = message; this.draw(); };
     this.notice = null;
-    if (!this.allowed || !this.id) return warn("Viewing host reports requires terminal access for this login.");
+    if (file.kind !== "picture" && (!this.allowed || !this.id)) return warn("Viewing reports requires terminal access for this login.");
     let doc = this.reports.find((r) => r.id === file.id);
     if (!doc) {
       if (this.reports.length >= 6 || this.pending >= 6) return warn("Close a report or wait for one to finish loading.");
@@ -731,22 +793,40 @@ export class Console {
     this.selected = doc;
     this.show("viewer");
     if (doc.page.firstChild) return;
+    if (file.kind === "picture") {
+      const url = mediaURL(file);
+      doc.page.append(h("a.save-file", { href: url, download: file.name }, "Download"),
+        h("a", { href: url, target: "_blank", rel: "noopener" }, h("img.artifact-image", { src: url, alt: file.name })));
+      return;
+    }
+    const save = button("Download", () => this.saveReport(file));
     doc.page.append(note("quiet", "Loading…"));
     this.pending++;
     try {
       const [{ report }, data] = await Promise.all([import("./report.js"), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
       if (!this.reports.includes(doc)) return;
       if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error("Unexpected report response.");
-      doc.page.replaceChildren(report(data.kind, data.text));
+      const page = await report(data.kind, data.text);
+      if (!this.reports.includes(doc)) return;
+      const bar = page.querySelector(".molecule-actions");
+      if (bar) {
+        save.title = "Download";
+        save.setAttribute("aria-label", "Download");
+        save.replaceChildren(icon("download"));
+        bar.append(save);
+        doc.page.replaceChildren(page);
+      } else doc.page.replaceChildren(save, page);
     } catch (error) {
       if (!this.reports.includes(doc)) return;
-      doc.page.replaceChildren(note("bad", "Cannot preview this file: ", error.message),
+      doc.page.replaceChildren(save, note("bad", "Cannot preview this file: ", error.message),
         button("Retry", () => { doc.page.replaceChildren(); this.preview(file); }));
     } finally { this.pending--; }
   }
 
   drop(doc) {
-    this.reports = this.reports.filter((r) => r !== doc);
+    const index = this.reports.indexOf(doc);
+    if (index === -1) return;
+    this.reports.splice(index, 1);
     if (!this.reports.length) this.back();
     else {
       if (this.selected === doc) this.selected = this.reports.at(-1);
@@ -769,17 +849,36 @@ export class Console {
       h("div.tools", null, button("All agents", () => this.look(null)), h("a", { href: to.run(this.run.id) }, "Open as a page")),
       h("div.inside", { onclick: (e) => this.follow(e) }, this.run.view.render())];
     const path = `/projects/${encodeURIComponent(this.id)}/runs?session=${encodeURIComponent(session)}`;
-    const page = (before) => { this.before = before; this.draw(); };
+    const page = (before) => { this.before = before; this.team = ""; this.draw(); };
     const older = this.before ? `&before=${encodeURIComponent(this.before)}` : "";
     return [this.before && button("Latest", () => page(null)),
       part(use(path + older), ({ runs, next }) => {
         const mine = runs.filter((r) => r.session === session);
         const [agents, commands] = [mine.filter((r) => !command(r)), mine.filter(command)];
         const active = agents.filter(live).length;
+        const groups = groupsOf(agents);
+        const teams = groups.length > 1 ? groups : [];
+        const picked = teams.find(([group]) => teamValue(group) === this.team);
+        if (this.team && !picked) this.team = "";
+        const focused = this.agentView === "board" && picked;
+        const scope = focused ? (this.before || next ? " (all teams on this page)" : " (all teams)")
+          : (this.before || next ? " on this page" : "");
         return h("div.inside", { onclick: (e) => this.follow(e) },
           top("Agents", agents.length > 0 && h("span.quiet", null,
-            `${count(active)} active \u00b7 ${count(agents.length - active)} ended${this.before || next ? " on this page" : ""}`)),
-          agents.length ? roster(agents) : h("div.console-empty", null, icon("agents"),
+            `${count(active)} active \u00b7 ${count(agents.length - active)} ended${scope}`)),
+          agents.length > 0 && h("div.agent-views", { "data-key": "views" },
+            choice("Agent view", [["list", "List"], ["board", "Board"]],
+              this.agentView, (view) => { this.agentView = view; this.draw(); }),
+            this.agentView === "board" && teams.length > 0 && h("select.swarm-team", {
+              "data-key": "team", "aria-label": "Team", title: "Team",
+              onchange: (e) => { this.team = e.target.value; this.draw(); },
+            },
+              h("option", { "data-key": "all", value: "", selected: !this.team }, `All teams (${count(agents.length)})`),
+              teams.map(([group, members]) => {
+                const value = teamValue(group);
+                return h("option", { "data-key": value, value, selected: this.team === value }, `${teamLabel(group)} (${count(members.length)})`);
+              }))),
+          agents.length ? (this.agentView === "board" ? board(focused ? picked[1] : agents) : roster(groups)) : h("div.console-empty", null, icon("agents"),
             note("quiet", this.before ? "No earlier agents." : "No subagents yet. Delegated tasks will appear here.")),
           commands.length > 0 && section("Commands", null, h("div.rows", null, commands.map(runRow))),
           next && button("Earlier", () => page(next)));

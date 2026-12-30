@@ -219,6 +219,15 @@ pub fn place(cwd: &Path) -> Place {
     found
 }
 
+/// Paths for a command in this checkout, not another worktree of the same project.
+/// No directory is created by opening a session or asking for a command.
+pub fn output_paths(cwd: &Path) -> [(&'static str, PathBuf); 2] {
+    let (main, linked) = find(cwd);
+    let root = linked.unwrap_or(main);
+    let artifacts = root.join("artifacts");
+    [("OMS_PROJECT_ROOT", root), ("OMS_ARTIFACTS", artifacts)]
+}
+
 fn find(cwd: &Path) -> Place {
     for dir in cwd.ancestors() {
         let git = dir.join(".git");

@@ -367,6 +367,13 @@ window. **Earlier** goes back; **Latest** returns to the newest page. This works
 logins too. It lists OMS runs with a matching session ID, not unlabelled runs or work started
 inside another app's own terminal.
 
+Switch from **List** to **Board** for a swarm board of the same page. It groups cards by
+status, including failed checks, keeps team and run IDs on each card and opens the same details.
+Select a team or **Sent alone** to focus on its cards and stage counts. **All teams**
+restores the whole page. The filter survives opening a card and going back. Success is an
+execution status, not acceptance: an undecided patch needs attention and a failed check
+still goes under **Failed**. Filtering neither requests more runs nor starts workers.
+
 **Pi sign-in.** Open the conversation menu (the title arrow or **…** when there is no separate
 title) and choose **Sign in to Pi**, or type `/login`. This is separate from signing in to
 OMS or to a worker CLI. The current model's login method comes from Pi's local registry:
@@ -375,7 +382,10 @@ provider, proof that a token still works or permission to spend money. An older 
 need `/reload` in its original terminal to report it.
 
 1. Choose a provider, or leave **Choose in Pi**. The shortcuts are the native account
-   methods this Pi offers for plans OMS recognizes, not custom providers or API keys.
+   methods this Pi offers for plans OMS recognizes, plus **Claude · metered** when available.
+   `/login anthropic` is native Pi OAuth. Pi warns that it draws on per-token extra usage,
+   not Claude plan limits. Signing in neither permits spending nor adds it to the web model
+   picker. For plan work, ask Pi to delegate to the official Claude Code CLI instead.
    **Copy** copies only `/login` or `/login PROVIDER`. It doesn't send or run it.
 2. Enter it in **Pi's original terminal**, on the host or over SSH. For a session opened
    by OMS, the panel shows how to reattach. Choose **Sign in with an account** if asked.
@@ -586,26 +596,74 @@ here: not for one on another machine, nor for a patch that was not applied.
 
 ### HTML and CSV in the viewer
 
+The viewer also opens molecular structures, JavaScript source and plain text.
+
 In a registered project's conversation, click a report link in a Pi answer, for example
-`[Overview](sandbox:/mnt/data/overview.html)` or `[Rows](sandbox:/mnt/data/results.csv)`.
+`[Overview](artifacts/overview.html)` or `[Rows](artifacts/results.csv)`.
 **Viewer** opens beside the conversation. Open up to six reports in tabs, expand the panel,
 scroll wide tables sideways and close each file with its own **×**. Switching tabs keeps the
 snapshot. Close and reopen the file to read it again. Closing the panel, changing conversations
 or losing access clears the previews. They are not stored in browser storage or sent to Pi.
 
-These files are **outside the project**. Reading one requires a login with web terminal access
+Reports belong to the **registered project**, not a shared host folder. Reading one requires a login with web terminal access
 on that request, but does not start a shell. The server recognizes up to 12 links per answer.
-Only a click requests the file (`POST /api/v1/report` with a server-issued ID, not a path).
-It must be on this web host directly in `/mnt/data`, owned by this user, regular, with no
+A bare path such as `artifacts/summary.json` also gets a clickable file button. Press its
+name for the right panel, or **↓** for a direct download, including on a phone. **Download**
+in the panel reads the current file again, which may differ from the open snapshot. Only a
+click requests the report (`POST /api/v1/report` with a server-issued ID, not a path).
+Save it directly in `artifacts/` at the project root. There is no fallback to a host-wide
+folder or the web server's working directory. It must be owned by this user, regular, with no
 symlink or extra hard link. Use letters, digits, dots, hyphens and underscores in a non-hidden
-name up to 200 bytes, ending in `.html` or `.csv`. No remote fetch, subdirectories or URL
-encoding. Do not link sensitive data: name and secret checks cannot identify every secret.
-A report is read as UTF-8, up to 2 MiB, and rejected rather than truncated if too large.
+name up to 200 bytes. Use `.html`, `.csv`, `.xyz`, `.mol`, `.sdf`, `.js`, or plain text
+(`.md`, `.txt`, `.tsv`, `.json`, `.jsonl`, `.toml`, `.yaml`, `.yml`, `.py`, `.rs`, `.ts`,
+`.css`, `.sql`, `.c`, `.cpp`, `.cu`, `.pdb`). Reports are UTF-8 up to 2 MiB for previews
+and 32 MiB for downloads. ZIP-based files (`.zip`, `.npz`, `.xlsx`, `.docx`, `.pptx`) are
+download-only; their contents aren't inspected. Don't share sensitive data. Do not run
+untrusted downloads. No remote fetch, subdirectories or URL encoding. Old host-wide report
+links are not followed. Project pictures and PDFs use the existing media permissions above:
+click an artifact picture to enlarge it in the viewer, or a PDF for a separate browser tab.
 
 HTML is a static text and table preview in the site's style, not a live page. Scripts, external
 resources, original styles, links and forms are not enabled. CSV uses the first row as headings;
 quoted line breaks are supported and formulas stay text. Very large tables and deeply nested
 reports may not fit the viewer's element limits.
+
+**Molecules.** Try `[Water](artifacts/water.xyz)` with one XYZ frame (count,
+comment, then `element x y z` in ångströms), or an MDL V2000 MOL or single SDF record.
+Choose **Ball & stick**, **Sticks** or **Spheres**. Drag or use arrow keys to rotate, pinch,
+scroll or press **+**/**−** to zoom and press **0** to reset. **Aa** toggles element labels;
+the half-circle toggles the background. The formula counts atoms present in the file,
+not implicit hydrogens. This shows geometry, not a chemical validation: XYZ single
+bonds are estimated by distance for common elements only. V2000 uses explicit bonds; charges,
+stereo markers and metadata aren't depicted. Flat coordinates stay flat. Maximum 256 KiB,
+512 atoms and 1,024 bonds. No library or data is fetched from a third party.
+
+**Proteins and crystal coordinates.** Link `artifacts/model.pdb` (also `.ent`),
+`artifacts/model.mmcif` or `artifacts/cell.cif`. A connected protein backbone starts
+in **Ribbon** or, for Cα-only coordinates, **Trace**. Other structures open as ball
+and stick. PDB HELIX/SHEET and mmCIF secondary structure loops are used where supplied;
+this viewer does not predict missing annotations. These previews select the first model
+and primary sites (blank, A or 1) and infer bonds from distances, not connectivity
+records. Original downloads retain all records. CIF supports a single data block with
+one atom-site loop, Cartesian coordinates or fractional positions with six preceding
+cell parameters. It does not generate symmetry mates or assemblies. Limits: 2 MiB,
+100,000 lines, 12,000 sites and 36,000 inferred bonds; atom labels up to 512 sites.
+Unsupported or malformed previews can still be downloaded within the usual limits.
+
+The molecule tab loads the local 3Dmol.js 3.0.0 WebGL viewer only when needed. Without
+WebGL it uses a simpler canvas projection with approximate occlusion and bond styles.
+Closing or hiding a tab releases the renderer; switching tabs preserves the view.
+`python3 scripts/vendor-3dmol.py FILE` rebuilds the viewer and license from the pinned
+npm tarball. The changes remove automatic page scanning and string callbacks, limit the
+exports and adjust shader lighting. See `ui/3dmol/LICENSE.txt` and `NOTICES.txt` under
+`crates/oms-cli/src/web/` for redistribution notices.
+
+**JavaScript.** `.js` opens as text. **Plot function** reads a limited numeric expression
+such as `export default (x, t) => Math.sin(x * t);` with an adjustable `t`. It samples
+−10 ≤ x ≤ 10 and shows −5 ≤ y ≤ 5. Use numbers, x, t, `+ - * /`, parentheses, `Math.PI`,
+`Math.E` or one-argument `Math` functions (sin, cos, tan, abs, exp, log, log10, sqrt, floor,
+ceil, round). Up to 2,048 characters and 160 tokens. This is a plotter, not a JavaScript
+runtime: no imports, DOM, arbitrary code execution or script execution inside HTML.
 
 ## Notices
 

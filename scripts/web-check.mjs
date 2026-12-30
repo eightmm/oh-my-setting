@@ -771,7 +771,8 @@ esac
     const group = "gtest";
     home.copy(ids.failed, "rfailed", { session: "s-open", task: "Check imports", group, provider: "codex", model: "review-fast", served_model: null });
     home.copy(ids.unchecked, "rverify", { session: "s-open", task: "Check build", group, provider: "agy", model: "build-auto", served_model: "build-model-extended-context", effort: "medium" });
-    home.copy(ids.asked, "rhidden", { session: "s-other", task: "A different session" });
+    home.copy(ids.patch, "rdocs", { session: "s-open", group: "gdocs", task: "Update docs" });
+    home.copy(ids.asked, "rhidden", { session: "s-other", group, task: "A different session" });
     const code = await home.up();
     const pis = [];
     const f = await front(home, pis);
@@ -830,7 +831,7 @@ esac
     await draft.fill("Do not send");
     ok("no agent history read before opening", !reads.length);
     await page.locator('.top [data-tab="agents"]').click();
-    await t.until("only this session's three subagents", async () => (await page.locator(".team a.row").count()) === 3);
+    await t.until("only this session's four subagents", async () => (await page.locator(".team a.row").count()) === 4);
     const panel = await t.text(".console");
     ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "reads a.txt", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
     const agent = (id) => page.locator(`.team a.row[data-key="${id}"]`);
@@ -840,6 +841,37 @@ esac
     ok("the selected model stays with its own provider", selected.includes("codex") && selected.includes("review-fast (selected)") && !selected.includes("build-model"), selected);
     ok("the reported model is clearly distinguished", reported.includes("build-model-extended-context (reported)") && reported.includes("Selected: build-auto"), reported);
     await t.look("agents");
+    const views = page.getByRole("group", { name: "Agent view", exact: true });
+    await views.getByText("Board").click();
+    const board = page.locator(".swarm");
+    await board.waitFor();
+    ok("board separates failed checks and running agents on this page only", await board.locator('[data-stage="failed"] a.row').count() === 2
+      && await board.locator('[data-stage="working"] a.row').count() === 1 && await board.locator("a.row").count() === 4
+      && !(await board.innerText()).includes("A different session"));
+    const cards = await board.innerText();
+    ok("board identifies the team, run and models", ["gtest", "build-model-extended-context", "rverify", "review-fast"].every((s) => cards.includes(s)), cards);
+    if (opt.out) await page.screenshot({ path: join(opt.out, "swarm.png") });
+    await page.setViewportSize({ width: 320, height: 740 });
+    ok("board fits the narrow panel", await board.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    const team = page.locator("select.swarm-team");
+    const only = async (...wanted) => JSON.stringify(await board.locator("a.row").evaluateAll((rows) => rows.map((e) => e.dataset.key).sort())) === JSON.stringify(wanted);
+    await team.selectOption("team:gdocs");
+    await t.until("only the documentation team remains with its pending patch", async () => await only("rdocs")
+      && (await board.locator('[data-stage="attention"]').innerText()).includes("patch to review"));
+    await team.selectOption("team:gtest");
+    await t.until("stages and counts reflect only this session's selected team", async () => await only("rfailed", "rverify")
+      && await board.locator("section").count() === 1 && await board.locator('[data-stage="failed"] h3 .quiet').innerText() === "2");
+    await board.locator('a.row[data-key="rfailed"]').click();
+    await page.getByRole("button", { name: "All agents" }).click();
+    await board.waitFor();
+    await t.until("back from a card restores team and keyboard focus", async () => await only("rfailed", "rverify")
+      && page.evaluate(() => document.activeElement.matches('a.row[data-key="rfailed"]')));
+    await team.selectOption("alone");
+    await t.until("independent work stays accessible", () => only("rlive1"));
+    await team.selectOption("");
+    await t.until("all teams restores the original session", () => only("rdocs", "rfailed", "rlive1", "rverify"));
+    await views.getByText("List").click();
+    await agent("rverify").waitFor();
     for (const width of [320, 1040, 1440]) {
       await page.setViewportSize({ width, height: 740 });
       const visible = await page.locator(".console-head").evaluate((head) => {
@@ -1045,14 +1077,18 @@ esac
     await t.login(home.code("--control"));
     await t.go("#/session/s-open");
     await t.until("nor does the page know it", async () => (await box.inputValue()) === "");
-    pi.put({ auth: "missing", signins: ["openai-codex", "google-ai-ultra"] });
+    pi.put({ auth: "missing", signins: ["openai-codex", "google-ai-ultra", "anthropic"] });
     await box.fill("a draft");
     await page.click('[aria-label="About this conversation"]');
     await page.click('#about button:text-is("Sign in to Pi")');
     ok("the account panel replaces the menu", await page.locator("#about:popover-open").count() === 0);
     const login = page.locator(".login-panel");
     await t.until("Pi reports a missing login", async () => (await login.textContent()).includes("Auth: missing"));
+    await login.locator("select").selectOption("anthropic");
+    await t.until("Claude sign-in warns about metered use without sending", async () => (await login.textContent()).includes("Copy /login anthropic")
+      && (await login.textContent()).includes("extra usage per token") && !pi.got.length);
     await login.locator("select").selectOption("google-ai-ultra");
+    await t.until("the Claude warning follows the selected provider", async () => !(await login.textContent()).includes("extra usage per token"));
     pi.put({ auth: "oauth" });
     await t.until("the method changes without touching the draft", async () => (await login.textContent()).includes("Auth: OAuth"));
     ok("the chosen OAuth command stays local", (await login.textContent()).includes("Copy /login google-ai-ultra") && !pi.got.length && (await box.inputValue()) === "a draft");
@@ -1482,7 +1518,7 @@ esac
       const got = await page.evaluate(async (u) => { const r = await fetch(u); return [r.status, r.headers.get("content-type"), r.headers.get("content-disposition").split(";")[0]]; }, href);
       return got.join();
     };
-    ok("a click opens the picture", (await opened('.pictures a[href*="/shown/"]')) === "200,image/png,inline");
+    ok("a click opens the picture", (await opened('.pictures a[href*="/shown/"]:not([download])')) === "200,image/png,inline");
     ok("and the PDF", (await opened('.named a:has-text("paper.pdf")')) === "200,application/pdf,inline");
     // The same file made anew is another picture.
     writeFileSync(join(one, "chart one.png"), await page.screenshot({ clip: { x: 0, y: 0, width: 200, height: 100 } }));
@@ -2284,20 +2320,23 @@ esac
 
       const draft = page.locator(".write textarea");
       await draft.fill("keep this draft");
-      // Real Pi socket and report receipts; synthetic responses only, never read a host report.
-      const reports = [
+      // Real report reads, only from this test project's synthetic artifacts.
+      const folder = join(got.one, "artifacts");
+      mkdirSync(folder, { mode: 0o700 });
+      const writeReports = (files) => files.forEach(({ name, text }) => writeFileSync(join(folder, name), text, { flag: "wx", mode: 0o600 }));
+      writeReports([
         { name: "overview.html", kind: "html", text: '<style>body{display:none}</style><h1>Overview</h1><p style="color:red">Static</p><script>throw Error()</script><a href="/probe">Plain</a><img src="/probe"><iframe src="/probe"></iframe><table><tr><td>Cell</td></tr></table>' },
         { name: "results.csv", kind: "csv", text: '\uFEFFName,Value,Note\r\n"Sample, A",42,"line one\nline ""two"""\r\n=1+2,<b>x</b>,\r\n' },
-      ];
+      ]);
       const requests = [];
       let probes = 0;
       await page.route("**/probe", (route) => { probes++; return route.abort(); });
       await page.route("**/api/v1/report", async (route) => {
         const req = route.request();
         requests.push([req.method(), req.headers()["x-oms-act"], req.postDataJSON()]);
-        return route.fulfill({ json: reports[requests.length - 1] ?? {} });
+        return route.continue();
       });
-      pi.say("assistant", "[Overview](sandbox:/mnt/data/overview.html) · [Results](sandbox:/mnt/data/results.csv) · [Outside](sandbox:/mnt/data/../no.csv)");
+      pi.say("assistant", "[Overview](artifacts/overview.html) · [Results](artifacts/results.csv) · [Outside](artifacts/../no.csv) · [Legacy](sandbox:/mnt/data/results.csv)");
       const links = page.locator(".entries button.preview");
       await t.until("two report links, neither prefetched", async () => await links.count() === 2 && !requests.length);
       await links.first().click();
@@ -2323,6 +2362,107 @@ esac
         && header === "1" && Object.keys(body).join() === "id" && /^[a-f0-9]{32}$/.test(body.id)) && requests[0][2].id !== requests[1][2].id && !pi.got.length && !probes);
       await page.setViewportSize({ width: 1440, height: 900 });
 
+      const fetched = () => page.evaluate(() => performance.getEntriesByType("resource").map((r) => new URL(r.name).pathname));
+      ok("existing reports do not load artifact engines", !(await fetched()).some((p) => ["/structure.js", "/molecule.js", "/3dmol/viewer.mjs", "/plot.js"].includes(p)));
+      writeReports([{ kind: "xyz", name: "water.xyz", text: "3\nwater\nO 0 0 0\nH 0.9572 0 0\nH -0.24 0.9266 0" },
+        { kind: "js", name: "wave.js", text: "export default (x, t) => Math.sin(x * t);" },
+        { kind: "js", name: "bad.js", text: 'fetch("/probe"); document.title = "not allowed";' }]);
+      pi.say("assistant", "[Water](artifacts/water.xyz) [Plot](artifacts/wave.js) [Source](artifacts/bad.js)");
+      await links.filter({ hasText: "Water" }).click();
+      const stage = page.locator(".molecule-stage");
+      await stage.waitFor();
+      const pixels = () => stage.evaluate((el) => el.toDataURL());
+      const engine = page.locator("oms-molecule");
+      const webgl = await page.evaluate(() => Boolean(document.createElement("canvas").getContext("webgl2")));
+      ok("uses the local 3Dmol renderer when WebGL2 is available", !webgl || await engine.getAttribute("data-engine") === "3dmol");
+      ok("water composition and integrated controls", await engine.locator("strong").textContent() === "H2O" && await engine.locator(".molecule-actions button").count() === 3);
+      const initial = await pixels();
+      ok("geometry includes inferred bonds", (await page.locator(".molecule").innerText()).includes("3 atoms · 2 bonds (inferred)") && initial.length > 5000);
+      await stage.press("ArrowRight");
+      ok("arrow rotates the canvas", (await pixels()) !== initial);
+      await page.getByRole("button", { name: "Reset view" }).click();
+      ok("reset returns to the same geometry", (await pixels()) === initial);
+      const rect = await stage.boundingBox();
+      await page.mouse.move(rect.x + 30, rect.y + 40);
+      await page.mouse.down(); await page.mouse.move(rect.x + 95, rect.y + 90); await page.mouse.up();
+      ok("drag rotates the canvas", (await pixels()) !== initial);
+      if (opt.out) await page.screenshot({ path: join(opt.out, "water.png") });
+      const moved = await pixels();
+      for (const name of ["Sticks", "Spheres", "Light background", "Labels"]) {
+        const change = engine.getByRole("button", { name, exact: true });
+        const before = await pixels();
+        await change.click();
+        ok(`${name} updates the scene`, await change.getAttribute("aria-pressed") === "true" && before !== await pixels());
+      }
+      for (const name of ["Labels", "Light background", "Ball & stick"]) await engine.getByRole("button", { name, exact: true }).click();
+      ok("changing styles preserves orientation", moved === await pixels());
+      await page.evaluate(() => { window.oldScene = document.querySelector(".molecule-scene"); });
+      await links.filter({ hasText: "Plot" }).click();
+      const plot = page.locator(".script-source");
+      await plot.waitFor();
+      ok("a hidden tab releases its canvas", await page.evaluate(() => !window.oldScene.firstChild));
+      ok("JS opens as source, not an active plot", !await plot.locator("canvas").count());
+      await plot.getByText("Plot function").click();
+      await plot.locator("canvas").waitFor();
+      await plot.getByRole("slider").press("ArrowRight");
+      ok("graph slider updates locally", await plot.locator("output").innerText() === "t = 1.05");
+      await links.filter({ hasText: "Source" }).click();
+      await plot.getByText("Plot function").click();
+      await plot.locator(".warn").waitFor();
+      ok("a script stays inert and never reaches the server", !probes && !pi.got.length && requests.length === 5 && await page.title() !== "not allowed");
+      await page.getByRole("button", { name: "Close bad.js" }).click();
+      await page.getByRole("button", { name: "Close wave.js" }).click();
+      await stage.waitFor();
+      ok("returning to the molecule restores its orientation", moved === await pixels());
+      await page.setViewportSize({ width: 320, height: 600 });
+      ok("structure fits a phone and does not reload", await stage.evaluate((el) => el.parentNode.scrollWidth <= el.parentNode.clientWidth + 1) && requests.length === 5);
+      await page.getByRole("button", { name: "Close water.xyz" }).click();
+      await page.setViewportSize({ width: 1440, height: 900 });
+      const bytes = '{"sample":"한글"}\r\n';
+      const png = await page.screenshot({ clip: { x: 0, y: 0, width: 100, height: 80 } });
+      writeReports([{ name: "table.json", text: bytes }, { name: "plot.png", text: png }]);
+      pi.say("assistant", "See `artifacts/table.json` and [Figure](artifacts/plot.png).");
+      const save = async (locator, name, data) => {
+        const [file] = await Promise.all([page.waitForEvent("download", { timeout: 6000 }), locator.click()]);
+        ok(`download preserves ${name}`, file.suggestedFilename() === name && readFileSync(await file.path()).equals(Buffer.from(data)));
+        await file.delete();
+      };
+      await save(page.getByRole("button", { name: "Download table.json", exact: true }), "table.json", bytes);
+      ok("direct download uses only a receipt and does not open a panel", !await page.locator(".console").count() && requests.length === 6 && requests.at(-1)[2].download === true
+        && Object.keys(requests.at(-1)[2]).sort().join() === "download,id");
+      await links.filter({ hasText: "table.json" }).click();
+      await page.locator(".document pre").waitFor();
+      await save(page.locator(".document button:text-is('Download')"), "table.json", bytes);
+      await links.filter({ hasText: "Figure" }).click();
+      await page.locator(".artifact-image").waitFor();
+      await save(page.locator(".document a[download]"), "plot.png", png);
+      await page.getByRole("button", { name: "Close plot.png" }).click();
+      await page.getByRole("button", { name: "Close table.json" }).click();
+      // Synthetic coordinates only. A URL in metadata must never become a request.
+      const sites = Array.from({ length: 16 }, (_, i) => ["CA", "O"].map((name, j) => {
+        const angle = i * 1.745, r = 2.3 + j;
+        return [name, i+1, ...[Math.cos(angle)*r, 1.5*i, Math.sin(angle)*r].map((x) => x.toFixed(3))];
+      })).flat();
+      const pdb = "REMARK /probe\nHELIX    1   1 GLY A    1  GLY A   16  1\n" + sites.map(([name,n,...xyz], i) =>
+        `ATOM  ${String(i+1).padStart(5)} ${(" "+name).padEnd(4)} GLY A${String(n).padStart(4)}    ${xyz.map((x) => x.padStart(8)).join("")}  1.00  0.00          ${name[0].padStart(2)}`).join("\n");
+      const cif = "data_demo\nloop_\n" + ["type_symbol", "label_atom_id", "label_comp_id", "label_asym_id", "label_seq_id", "Cartn_x", "Cartn_y", "Cartn_z"].map((k) => `_atom_site.${k}\n`).join("") + sites.map(([name,n,...xyz]) => `${name[0]} ${name} GLY A ${n} ${xyz.join(" ")}`).join("\n");
+      writeReports([{ name: "ribbon.pdb", text: pdb }, { name: "chain.mmcif", text: cif }, { name: "empty.cif", text: "data_none\n" }]);
+      pi.say("assistant", "[Ribbon](artifacts/ribbon.pdb) and artifacts/chain.mmcif and artifacts/empty.cif");
+      for (const [title, name, data] of [["Ribbon", "ribbon.pdb", pdb], ["chain.mmcif", "chain.mmcif", cif]]) {
+        await links.filter({ hasText: title }).click();
+        await stage.waitFor();
+        const ribbon = await pixels();
+        ok(`${name} opens as a local protein`, (await engine.innerText()).includes("Protein · 1 chain") && (!webgl || await engine.getByRole("button", { name: "Ribbon" }).getAttribute("aria-pressed") === "true"));
+        if (opt.out) await page.screenshot({ path: join(opt.out, `${name}.png`) });
+        await engine.getByRole("button", { name: "Sticks", exact: true }).click();
+        ok(`${name} alternate view`, ribbon !== await pixels());
+        await save(engine.getByRole("button", { name: "Download" }), name, data);
+        await page.getByRole("button", { name: `Close ${name}` }).click();
+      }
+      await links.filter({ hasText: "empty.cif" }).click();
+      await page.locator(".document").getByText(/No supported atom coordinates/).waitFor();
+      await page.getByRole("button", { name: "Close empty.cif" }).click();
+      ok("downloads leave the original draft alone", await draft.inputValue() === "keep this draft" && !pi.got.length && !probes);
       const list = Promise.withResolvers();
       const actions = [];
       await page.route("**/projects/*/terminal", async (route) => {

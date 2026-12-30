@@ -28,12 +28,12 @@ let changed = () => {};
 let denied = () => {};
 export const listen = (onchange, ondenied) => { changed = onchange; denied = ondenied; };
 
-async function ask(path, init, wait = WAIT) {
+async function ask(path, init, wait = WAIT, download = false) {
   let reply;
   let body;
   try {
     reply = await fetch(BASE + path, { ...init, cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(wait) });
-    body = await reply.text();
+    body = download && reply.ok && reply.headers.get("content-type") === "application/octet-stream" ? await reply.blob() : await reply.text();
   } catch (e) {
     const slow = e.name === "TimeoutError";
     net.lost ??= Date.now() / 1000;
@@ -41,6 +41,10 @@ async function ask(path, init, wait = WAIT) {
   }
   net.ok = Date.now() / 1000;
   net.lost = null;
+  if (download && reply.ok) {
+    if (body instanceof Blob) return body;
+    throw new Fault("unknown", "expected a download", reply.status);
+  }
   let value = null;
   try { value = JSON.parse(body); } catch { /* told below */ }
   if (typeof value?.now === "number") clock(value.now);
@@ -54,6 +58,8 @@ async function ask(path, init, wait = WAIT) {
 }
 
 export const get = (path) => ask(path);
+export const download = (id) => ask("/report", { method: "POST", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" },
+  body: JSON.stringify({ id, download: true }) }, 70_000, true);
 export const post = (path, value, more, wait) =>
   ask(path, { method: "POST", headers: { "Content-Type": "application/json", ...more }, body: JSON.stringify(value) }, wait);
 /// Bytes as they are, which on a phone may take long.

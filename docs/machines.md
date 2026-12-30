@@ -227,6 +227,23 @@ The receipt lasts as long as the run record. Forgotten and pruned run IDs stay
 blocked for seven more days. For an intentional new run use a new key. Existing
 `--again` rules for simultaneous Slurm submissions still apply.
 
+**Use project-relative output paths.** Run from `src/` here and a synchronized job starts
+in `src/` there, not the login shell's directory. Its root is the assigned checkout under
+`ROOT/.oms/NAME-…/trees/`, or the directory explicitly requested with `--in`. Keep the
+machine's `root` stable. OMS sessions, unsandboxed background jobs and remote launchers
+set `OMS_PROJECT_ROOT` and `OMS_ARTIFACTS` (the root's `artifacts/`); create the latter
+only when writing a result. Add `/artifacts/` to the project's `.gitignore` for generated
+files you do not want included in snapshots. Don't put datasets there. Use the machine's
+`data`, `datasets` and `scratch` mappings instead. No automatic local mirror is implied.
+
+The remote job or submission shell starts with `TMPDIR`, `TMP` and `TEMP` in that run's
+private `ROOT/.oms/NAME-…/runs/ID/tmp`. These are defaults, not filesystem confinement:
+commands, configured shell setup and Slurm export or node policy can override them.
+Keep large temporary data on the configured scratch volume and remove it when finished.
+Result patterns still start at the command directory. For collection, use a run-specific
+relative path such as `out/$OMS_RUN/report.csv`. The controller retains its own state,
+worker isolation and receipt paths; these are not additional project checkouts for editing.
+
 **The code is the code here, as it is now.** Uncommitted changes are put into a commit of
 their own, which no branch sees, and sent straight to the machine with Git. It runs in a clean copy of
 that commit, so nobody's working tree there is touched and the record says which code ran.

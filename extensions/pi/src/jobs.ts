@@ -72,7 +72,8 @@ export function jobs(
 			...bash,
 			promptGuidelines: [
 				...(bash.promptGuidelines ?? []),
-				"bash background: true is for long builds or tests: go on, or end your turn; a message reports the end, so never poll or sleep. It stops when Pi quits; detach what must outlast Pi.",
+				"bash background: true is for long builds or tests. Continue or yield; notified on exit, never poll or sleep. Jobs end with Pi; detach what must outlast Pi.",
+				"Stay in this checkout; no copies or home/tmp outputs. Link [name](artifacts/file.ext).",
 				...(NVIDIA.some((path) => existsSync(path)) ? [RESERVE] : []),
 			],
 			parameters: Type.Object({

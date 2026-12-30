@@ -479,7 +479,12 @@ run("a background command gets what the foreground gets now, and no terminal eit
 	await start(r, "module; env >../back; ps -o sid=,tty= -p $$ >../session");
 	await until("the message", () => r.messages.some((m) => /\nloaded\n/.test(m.message.content)));
 	assert.ok(seen("fore").includes("LATE=set since") && seen("fore").includes("PI_SESSION_ID=session-1"));
-	assert.deepEqual(seen("back"), seen("fore"));
+	// This rig launches Pi directly. Real OMS sessions already set these two paths;
+	// the core resolves them for a background command even when Pi didn't inherit them.
+	const back = seen("back");
+	assert.ok(back.includes(`OMS_PROJECT_ROOT=${r.repo}`) && back.includes(`OMS_ARTIFACTS=${join(r.repo, "artifacts")}`));
+	const inherited = (lines: string[]) => lines.filter((line) => !/^OMS_(PROJECT_ROOT|ARTIFACTS)=/.test(line));
+	assert.deepEqual(inherited(back), inherited(seen("fore")));
 	const session = (text: string) => text.trim().split(/\s+/);
 	const [id, tty] = session(readFileSync(join(r.home, "session"), "utf8"));
 	assert.equal(tty, "?");

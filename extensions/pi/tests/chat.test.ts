@@ -276,7 +276,9 @@ test("how the model is logged in is one of three words or nothing", async () => 
 			getRegisteredNativeProvider: (id: string) => id === "github-copilot" ? {} : undefined,
 		};
 		assert.equal((await look(path)).signins, undefined);
-		assert.deepEqual((await ask(path, { op: "talk" })).signins, ["openai-codex", "google-ai-ultra"]);
+		assert.deepEqual((await ask(path, { op: "talk" })).signins, ["openai-codex", "google-ai-ultra", "anthropic"]);
+		ctx.modelRegistry.getRegisteredNativeProvider = (id: string) => id === "anthropic" ? {} : undefined;
+		assert.ok(!(await ask(path, { op: "talk" })).signins.includes("anthropic"));
 	});
 });
 

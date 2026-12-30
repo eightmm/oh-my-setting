@@ -361,7 +361,8 @@ export function decision(run) {
 }
 
 /// A run that ended well while its check did not is no success to look at.
-export const outcome = (run) => state(run.status === "succeeded" && run.verified && !run.verified.passed ? "verification_failed" : run.status);
+export const runStatus = (run) => run.status === "succeeded" && run.verified && !run.verified.passed ? "verification_failed" : run.status;
+export const outcome = (run) => state(runStatus(run));
 
 /// Not an agent, but a command here or on another machine.
 export const command = (run) => run.action === "job" || run.action === "remote";
@@ -377,7 +378,7 @@ export function agentModel(run) {
 
 export function runRow(run) {
   const isCommand = command(run);
-  const said = decision(run);
+  const said = run.undecided ? "patch to review" : decision(run);
   const machine = run.remote?.machine;
   const who = isCommand ? (machine ? `on ${machine}` : "on this computer") : [
     agentModel(run), run.served_mismatch && h("span.tag.warn", null, "vendor mismatch"),
@@ -387,7 +388,7 @@ export function runRow(run) {
   return line("a.row.run", { href: to.run(run.id), "data-key": run.id }, {
     text: [run.name ? h("b", null, `${first(run.name)}: `) : "", first(run.task) || "no task text"],
     meta: [who, known(run.action), took(run) ?? "not started", said && h("span.did", null, said),
-      !isCommand && live(run) && run.activity && h("span.last", null, first(run.activity))],
+      !isCommand && run.activity && runStatus(run) !== "succeeded" && h("span.last", null, live(run) ? "" : "Last: ", first(run.activity))],
     side: [outcome(run), h("span.age", null, when(run.finished_at ?? run.created_at))],
   });
 }

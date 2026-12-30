@@ -2,6 +2,21 @@
 
 OMS lets a main agent use other agents. It is not a workflow engine.
 
+## Project boundary
+
+- Work in the checkout you started in, on a branch. No sibling copies, clones,
+  extra worktrees or project copies under a cache or temporary directory.
+  Inspect other revisions with Git. Do not move or delete other sessions' files.
+- Keep generated reports, pictures and examples in `artifacts/` at this project
+  root. Link them as `[name](artifacts/name.ext)`. Keep committed assets in
+  their source directories. Never use `/mnt/data` for project output.
+- Keep build, test and scratch output under `target/` here. Use `scripts/check.sh`
+  or `python3 -I scripts/scratch.py --in-place COMMAND ...` for checks. Never
+  leave project files in host `/tmp`, a home cache or another checkout. Remove
+  only the private temporary files you made, not another run's data.
+- For this project, use read-only helpers and integrate edits here if an
+  isolated writer would need a copy elsewhere. Never bypass worker isolation.
+
 1. Respect the model: it decides whether to delegate. Never force a plan,
    a council, a review or a role hierarchy.
 2. Rust core and Pi UI stay separate. The core never depends on Pi.
