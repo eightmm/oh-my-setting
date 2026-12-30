@@ -124,6 +124,41 @@ impl Manager {
         (earlier, false)
     }
 
+    /// What kept Git from reading a copy when its run ended may be over: a follow-up of
+    /// `id` tries once more. If that fails too, `worked` refuses as before.
+    pub(super) async fn recollect(&self, id: &str) {
+        for run in self.before(id) {
+            let copy = self.store.worktree(&run.id);
+            if run.status.is_live()
+                || run.mode != crate::types::Mode::Write
+                || self.store.is_collected(&run.id)
+            {
+                return;
+            }
+            let Some(base) = self.store.base(&run.id) else {
+                continue;
+            };
+            // As in recovery, one process at a time.
+            if copy.exists()
+                && let Ok(Some(_claim)) = self.store.claim_recovery()
+                && !self.store.is_collected(&run.id)
+                && let Ok(mut run) = self.store.load(&run.id)
+            {
+                run.kept = None;
+                let before = run.error.clone();
+                if let Some(e) = &mut run.error {
+                    e.message += " (collected later, for a follow-up)";
+                }
+                let copy = Checkout::reopen(&copy, base);
+                if self.keep_change(&mut run, copy, None).await.is_err() {
+                    run.error = before;
+                    let _ = self.store.save(&run);
+                }
+            }
+            return;
+        }
+    }
+
     /// The run whose files a follow-up of `id` goes on from: itself, or where it ended
     /// before it had a copy, the nearest one before it that had.
     pub(super) fn worked(&self, id: &str) -> Result<RunRecord> {
@@ -313,13 +348,15 @@ impl Manager {
         verify: Option<(Spec, watch::Receiver<bool>)>,
     ) -> Result<()> {
         let patch = self.store.patch(&run.id);
-        let change = copy.change(&patch).await.map_err(|e| {
-            let at = copy.path.display();
-            Failure::new(
-                FailureKind::Unknown,
-                format!("the changes could not be collected and are still in {at}: {e}"),
-            )
-        })?;
+        let change = match copy.change(&patch).await {
+            Ok(change) => change,
+            Err(e) => {
+                let at = copy.path.display().to_string();
+                let text = format!("the changes could not be collected and are still in {at}: {e}");
+                run.kept = Some(at);
+                return Err(Failure::new(FailureKind::Unknown, text));
+            }
+        };
         run.changed_files = change.files;
         run.patch_identity = change.identity;
         if !run.changed_files.is_empty() {

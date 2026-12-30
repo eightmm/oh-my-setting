@@ -511,6 +511,21 @@ pub fn stop_orphan(id: Option<&ProcessId>, run: &str) {
     sweep(run);
 }
 
+/// Stops a worker whose owner is another live process, as the owner itself would: its
+/// group is asked first and has `GRACE` to clean up.
+pub fn stop_other(id: Option<&ProcessId>, run: &str) {
+    if let Some(id) = id.filter(|id| is_alive(id))
+        && let Some(pid) = Pid::from_raw(id.pid)
+        && kill_process_group(pid, Signal::TERM).is_ok()
+    {
+        let until = Instant::now() + GRACE;
+        while is_alive(id) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    stop_orphan(id, run);
+}
+
 /// Kills every process that carries the run's marker, until none is left.
 fn sweep(run: &str) {
     for _ in 0..50 {

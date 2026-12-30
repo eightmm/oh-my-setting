@@ -804,7 +804,12 @@ impl Server {
                 json!({"run": view(&steered.run), "delivery": steered.delivery,
                     "why": steered.why, "duplicate": steered.duplicate})
             }
-            "agent.cancel" => json!({"run": view(&manager.cancel(&parse::<Id>(params)?.id)?)}),
+            "agent.cancel" => {
+                // It waits while a worker of another process cleans up.
+                let (manager, id) = (manager.clone(), parse::<Id>(params)?.id);
+                let run = crate::blocking(move || manager.cancel(&id)).await?;
+                json!({"run": view(&run)})
+            }
             "agent.withdraw" => {
                 let p: Withdraw = parse(params)?;
                 let runs = manager.withdraw(&p.session, p.account.as_deref());

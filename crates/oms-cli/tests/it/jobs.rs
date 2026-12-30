@@ -1616,6 +1616,15 @@ fn timeout_and_cancel_end_the_whole_tree() {
     c.call("agent.cancel", json!({"id": run["id"]})).unwrap();
     assert_eq!(c.wait(run["id"].as_str().unwrap())["status"], "cancelled");
     assert_eq!(rig.read("said"), "clean\n");
+    // So can one that a second process stops.
+    let tree = "trap 'sleep 0.5; echo clean >../bye; exit' TERM; echo up >../here; \
+                while :; do sleep 0.1; done";
+    let run = start(&mut c, &rig, tree, json!({})).unwrap();
+    eventually("it runs", || rig.read("here") == "up\n");
+    let id = run["id"].as_str().unwrap();
+    assert!(rig.cli(&["cancel", id]).status.success());
+    assert_eq!(c.wait(id)["status"], "cancelled");
+    assert_eq!(rig.read("bye"), "clean\n");
 
     // Pi takes a second signal for an order to stop at once.
     let tree = "sh -c 'trap \"echo term >>../terms\" TERM; echo up >../second; \

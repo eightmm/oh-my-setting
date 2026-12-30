@@ -688,7 +688,7 @@ impl Manager {
         if run.status.is_live() {
             // Another process owns it: leave a marker, then stop its worker.
             mark(false)?;
-            process::stop_orphan(run.child.as_ref(), id);
+            process::stop_other(run.child.as_ref(), id);
         }
         Ok(run)
     }

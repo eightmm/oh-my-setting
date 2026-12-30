@@ -539,7 +539,7 @@ pub fn refused(e: Failure) -> Refusal {
 async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
     match act {
         Act::Terminal(request) => server.consoles.run(server, login, id, request).await,
-        Act::Cancel => cancel(server, id),
+        Act::Cancel => cancel(server, id).await,
         Act::Stop => stop(server, id).await,
         Act::Verdict(verdict) => judge(server, id, *verdict),
         Act::Apply(what) => apply(server, id, what).await,
@@ -554,12 +554,17 @@ async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
 }
 
 /// Asks the owner of a run to stop it: when it has, its record says so.
-fn cancel(server: &Server, id: &str) -> Done {
-    let manager = &server.manager;
+async fn cancel(server: &Server, id: &str) -> Done {
+    let manager = server.manager.clone();
     let mut run = manager.get(id).map_err(refused)?;
     let orphaned = run.status == RunStatus::Orphaned;
     if run.status.is_live() {
-        run = manager.cancel(id).map_err(refused)?;
+        // It waits while the worker cleans up, and others are served meanwhile.
+        let id = id.to_string();
+        let done = tokio::task::spawn_blocking(move || manager.cancel(&id)).await;
+        run = done
+            .map_err(|e| refused(Failure::new(FailureKind::Unknown, e.to_string())))?
+            .map_err(refused)?;
     }
     let body = match run.status.is_live() {
         true if orphaned => json!({"result": "orphaned"}),

@@ -348,7 +348,14 @@ impl Checkout {
         }
         // Git dies with the run if this core does, so the next one has it alone.
         let run = Path::new(self.path.file_name().unwrap_or_default());
-        let env = [("GIT_INDEX_FILE", &*index), (process::RUN_ENV, run)];
+        // Named, so that no `core.bare` that somebody sets in the repository meanwhile and
+        // no repository above a copy without its link is taken for this one.
+        let env = [
+            ("GIT_DIR", Path::new(".git")),
+            ("GIT_WORK_TREE", Path::new(".")),
+            ("GIT_INDEX_FILE", &*index),
+            (process::RUN_ENV, run),
+        ];
         let mut left_out = stage(&self.path, &env, false).await?;
         let mut more = self.left_out(&env).await?;
         more.retain(|name| !left_out.contains(name));

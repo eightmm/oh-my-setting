@@ -63,8 +63,9 @@ parameters, so that every provider's models can fill them in.
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
 `tool_search` on at the start of each session, since Pi leaves it off unless an
 MCP server needs it (the user's own deferred MCP tools become loadable too). A rule of
-`oms_status` names each of these tools with the word that finds it alone (a search
-for a name finds all of them, by "oms") and the rules they carry: earlier changes
+`oms_status` names each of these tools with the word that finds it alone, asks for a
+`limit` of 1 (a search for a name finds all of them, by "oms", and models add the
+name) and the rules they carry: earlier changes
 are found there and not in Git, a handoff is proposed when the context is nearly
 full, and what the user asks to keep is kept and recalled before they are asked again. A rule of a deferred tool would reach the model only once it is loaded. A
 user's `--tools` still decides what is declared. Where Pi has no

@@ -434,9 +434,9 @@ impl Manager {
             (live.seq, live.instructions) = (seq, instructions);
         });
         // Also when empty: the text of an earlier attempt is not this result.
-        self.store.put(call.id, "result.md", &text)?;
+        let saved = self.store.put(call.id, "result.md", &text);
         // Lost changes outrank how the worker ended, and forbid a fallback.
-        kept.and(outcome)
+        kept.and(outcome).and(saved)
     }
 }
 

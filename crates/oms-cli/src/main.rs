@@ -1640,7 +1640,9 @@ fn report(run: &RunRecord, text: &str) {
             run.id
         );
     }
-    if let Some(copy) = &run.kept {
+    if let Some(copy) = run.kept.as_ref().filter(|_| run.left_out.is_empty()) {
+        say!("\nnot collected; the changes are in {copy}");
+    } else if let Some(copy) = &run.kept {
         say!(
             "\nnot in a patch, or not as written (possible bytecode, repositories, or files Git ignores, refuses or converts): {}\nkept in: {copy}",
             run.left_out.join(", ")

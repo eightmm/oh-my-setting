@@ -715,7 +715,7 @@ fn doctor_says_per_provider_what_worked_what_failed_and_where_a_failure_goes() {
         codex.contains(" ago: auth_required: Not logged in"),
         "{codex}"
     );
-    assert!(codex.contains("a read-only ask goes here; if it fails: claude, then agy"));
+    assert!(codex.contains("a read-only ask goes here; on trouble with its login, limits, model or connection: claude, then agy"));
     let claude = said("claude");
     assert!(
         claude.contains("version claude 9.9.9: runs seen working on it"),
@@ -725,7 +725,7 @@ fn doctor_says_per_provider_what_worked_what_failed_and_where_a_failure_goes() {
     assert!(
         claude.contains("last success ") && claude.contains(" ago; no failure among the runs kept")
     );
-    assert!(claude.contains("a read-only ask comes here as a fallback; if it fails: agy"));
+    assert!(claude.contains("a read-only ask comes here as a fallback; on trouble with its login, limits, model or connection: agy"));
     let kiro = "a read-only ask skips it: kiro is not in `order`, so it runs only when named";
     assert!(said("kiro").contains(kiro), "{text}");
     let all = rig.json(&["doctor"])["compatibility"].clone();

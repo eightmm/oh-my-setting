@@ -155,6 +155,7 @@ impl Manager {
             let old = self.get(id)?;
             self.at_home(&old, &cwd).await?;
             after = lock(&self.live).get(id).map(|l| l.done.clone());
+            self.recollect(id).await;
             match self.resumable(id, &mut req, None)? {
                 Resume::Wait if after.is_none() => {
                     return Err(Failure::invalid(format!(
