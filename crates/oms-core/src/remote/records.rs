@@ -474,7 +474,7 @@ pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTr
         return matches;
     }
     // An ordinary new file also rules out HEAD. Check paths relative to the
-    // repository root and defer private files and large skipped inputs to identify.
+    // repository root and leave private files and large skipped inputs to `projected`.
     if only_head
         && changed().all(|s| s.starts_with("? "))
         && let Some(root) = workspace::root(cwd).await

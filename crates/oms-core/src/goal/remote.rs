@@ -227,7 +227,7 @@ fn number(text: &str, metric: &str) -> Option<f64> {
     if json["final"] == false || unfinished.iter().any(|s| status.eq_ignore_ascii_case(s)) {
         return None;
     }
-    let value = match field(&json, metric).or_else(|| field(json.get("metrics")?, metric))? {
+    let value = match field(&json, metric).or_else(|| field(&json, &format!("metrics.{metric}")))? {
         Value::String(s) => s.trim().parse().ok()?,
         v => v.as_f64()?,
     };
@@ -242,6 +242,7 @@ fn a_report_gives_its_number_only_when_it_is_finished_and_finite() {
             r#"{"metrics": {"ms": "4.5"}, "loss": NaN, "low": -Infinity}"#,
             Some(4.5),
         ),
+        (r#"{"metrics.ms": 3}"#, Some(3.)),
         (r#"{"metrics": {"ms": 1}, "ms": NaN}"#, None),
         (r#"{"ms": "inf"}"#, None),
         (r#"{"ms": 4, "status": "Running"}"#, None),

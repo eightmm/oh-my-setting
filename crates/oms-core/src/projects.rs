@@ -28,7 +28,6 @@ pub const WEEK: i64 = 7 * 86_400;
 pub const DAY: i64 = 86_400;
 /// Run ids given with each count, the newest first.
 const IDS: usize = 3;
-/// Only enrich the first few rows after ranking, regardless of project count.
 /// How long the place of a directory is kept: a new repository or worktree shows within it.
 const KEEP_FOR: Duration = Duration::from_secs(60);
 /// Places kept at most; beyond that the old ones go.
@@ -330,8 +329,7 @@ fn common(root: &Path) -> Option<PathBuf> {
     common.canonicalize().ok()
 }
 
-/// What `remote::place` makes of a project: the key of its remote jobs and benchmark
-/// records.
+/// What `remote::place` makes of a project: the key of its remote jobs.
 pub(crate) fn key(root: &Path) -> Option<String> {
     if !root.is_absolute() {
         return None;

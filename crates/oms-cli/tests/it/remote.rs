@@ -3127,23 +3127,23 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
     // Its node is lost: the queue has forgotten it, and the accounting says for ever that it
     // runs. A job submitted meanwhile is neither let go for that nor cancelled.
-    set(&rig, "103", 1, "RUNNING");
-    rig.put("far/slurm/103.gone", "");
-    rig.put("far/slurm/103.bare", "");
+    set(&rig, "102", 1, "RUNNING");
+    rig.put("far/slurm/102.gone", "");
+    rig.put("far/slurm/102.bare", "");
     let next = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "d.sh"]);
     let said = err(&next);
     assert!(
         !next.status.success()
-            && said.contains("stays on hold: job 103 is RUNNING only in the accounting, and may"),
+            && said.contains("stays on hold: job 102 is RUNNING only in the accounting, and may"),
         "{said}"
     );
-    assert_eq!((calls("release 104"), calls("scancel 104")), (0, 0));
+    assert_eq!((calls("release 103"), calls("scancel 103")), (0, 0));
     // Looks a moment apart are one.
     let unsure = || kept()["remote"]["slurm"]["unsure"].take();
     assert_eq!(unsure(), 1);
     for n in ["e.sh", "f.sh"] {
         let more = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", n]);
-        assert!(err(&more).contains("stays on hold: job 103 is"), "{more:?}");
+        assert!(err(&more).contains("stays on hold: job 102 is"), "{more:?}");
         rig.cli(&["attach", &self::id(&more), "--stop"]);
     }
     assert_eq!(
@@ -3172,37 +3172,37 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let wait = wait.args(["attach", next.split('`').next().unwrap(), "--every", "1"]);
     let mut wait = wait.spawn().unwrap();
     // The call is noted before it has done its work on the file that is set next.
-    let reason = || rig.read("far/slurm/104").lines().nth(1).map(String::from);
+    let reason = || rig.read("far/slurm/103").lines().nth(1).map(String::from);
     eventually("it is released", || reason().as_deref() == Some("Priority"));
-    assert_eq!(calls("release 104"), 1);
-    set(&rig, "104", 1, "COMPLETED");
+    assert_eq!(calls("release 103"), 1);
+    set(&rig, "103", 1, "COMPLETED");
     assert!(wait.wait().unwrap().success());
     let submissions = || calls("sbatch");
     let before = submissions();
-    let job = rig.read("far/slurm/103");
+    let job = rig.read("far/slurm/102");
     let submitted = job.lines().nth(7).unwrap();
-    set(&rig, "103", 1, "FAILED");
-    set(&rig, "103", 5, "3:0");
+    set(&rig, "102", 1, "FAILED");
+    set(&rig, "102", 5, "3:0");
     set(
         &rig,
-        "103",
+        "102",
         8,
         &(submitted.parse::<i64>().unwrap() - 1).to_string(),
     );
     let old = rig.cli(&["attach", id]);
     assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{old:?}");
-    set(&rig, "103", 8, "Unknown");
+    set(&rig, "102", 8, "Unknown");
     let unknown = rig.cli(&["attach", id]);
     assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{unknown:?}");
-    set(&rig, "103", 8, submitted);
-    set(&rig, "103", 6, "/another/job");
+    set(&rig, "102", 8, submitted);
+    set(&rig, "102", 6, "/another/job");
     let other = rig.cli(&["attach", id]);
     assert_eq!(kept()["remote"]["progress"]["state"], "lost", "{other:?}");
-    set(&rig, "103", 6, job.lines().nth(5).unwrap());
+    set(&rig, "102", 6, job.lines().nth(5).unwrap());
     let found = rig.cli(&["attach", id]);
     assert_eq!(found.status.code(), Some(3), "{found:?}");
     assert!(
-        out(&found).ends_with(&format!("[{id}: job 103 on lab: FAILED]\n")),
+        out(&found).ends_with(&format!("[{id}: job 102 on lab: FAILED]\n")),
         "{found:?}"
     );
     assert!(err(&found).contains("now reports the missing result"));

@@ -792,7 +792,6 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             // Dropped, it takes a `gh` that still waits with it.
             return interruptible(ci::follow(&cwd, asked)).await;
         }
-        // Dropped, it ends the command that runs here.
         Command::Storage {
             ref machine,
             ref project,
