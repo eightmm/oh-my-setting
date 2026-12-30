@@ -2438,7 +2438,31 @@ esac
       await save(page.locator(".document a[download]"), "plot.png", png);
       await page.getByRole("button", { name: "Close plot.png" }).click();
       await page.getByRole("button", { name: "Close table.json" }).click();
-      ok("downloads leave the original draft alone", await draft.inputValue() === "keep this draft" && !pi.got.length);
+      // Synthetic coordinates only. A URL in metadata must never become a request.
+      const sites = Array.from({ length: 16 }, (_, i) => ["CA", "O"].map((name, j) => {
+        const angle = i * 1.745, r = 2.3 + j;
+        return [name, i+1, ...[Math.cos(angle)*r, 1.5*i, Math.sin(angle)*r].map((x) => x.toFixed(3))];
+      })).flat();
+      const pdb = "REMARK /probe\nHELIX    1   1 GLY A    1  GLY A   16  1\n" + sites.map(([name,n,...xyz], i) =>
+        `ATOM  ${String(i+1).padStart(5)} ${(" "+name).padEnd(4)} GLY A${String(n).padStart(4)}    ${xyz.map((x) => x.padStart(8)).join("")}  1.00  0.00          ${name[0].padStart(2)}`).join("\n");
+      const cif = "data_demo\nloop_\n" + ["type_symbol", "label_atom_id", "label_comp_id", "label_asym_id", "label_seq_id", "Cartn_x", "Cartn_y", "Cartn_z"].map((k) => `_atom_site.${k}\n`).join("") + sites.map(([name,n,...xyz]) => `${name[0]} ${name} GLY A ${n} ${xyz.join(" ")}`).join("\n");
+      writeReports([{ name: "ribbon.pdb", text: pdb }, { name: "chain.mmcif", text: cif }, { name: "empty.cif", text: "data_none\n" }]);
+      pi.say("assistant", "[Ribbon](artifacts/ribbon.pdb) and artifacts/chain.mmcif and artifacts/empty.cif");
+      for (const [title, name, data] of [["Ribbon", "ribbon.pdb", pdb], ["chain.mmcif", "chain.mmcif", cif]]) {
+        await links.filter({ hasText: title }).click();
+        await stage.waitFor();
+        const ribbon = await pixels();
+        ok(`${name} opens as a local protein`, (await engine.innerText()).includes("Protein · 1 chain") && (!webgl || await engine.getByRole("button", { name: "Ribbon" }).getAttribute("aria-pressed") === "true"));
+        if (opt.out) await page.screenshot({ path: join(opt.out, `${name}.png`) });
+        await engine.getByRole("button", { name: "Sticks", exact: true }).click();
+        ok(`${name} alternate view`, ribbon !== await pixels());
+        await save(engine.getByRole("button", { name: "Download" }), name, data);
+        await page.getByRole("button", { name: `Close ${name}` }).click();
+      }
+      await links.filter({ hasText: "empty.cif" }).click();
+      await page.locator(".document").getByText(/No supported atom coordinates/).waitFor();
+      await page.getByRole("button", { name: "Close empty.cif" }).click();
+      ok("downloads leave the original draft alone", await draft.inputValue() === "keep this draft" && !pi.got.length && !probes);
       const list = Promise.withResolvers();
       const actions = [];
       await page.route("**/projects/*/terminal", async (route) => {

@@ -199,7 +199,7 @@ class Entries {
     const kinds = {
       user: () => part(false, who("You"), userWords(e, this.onExpand), pictures(e), named(e.files), item.said),
       assistant: () => {
-        const report = (f) => ["html", "csv", "xyz", "mol", "sdf", "js", "text", "archive"].includes(f.kind);
+        const report = (f) => ["html", "csv", "xyz", "mol", "sdf", "pdb", "cif", "js", "text", "archive"].includes(f.kind);
         const linked = new Set();
         const button = (file, label) => {
           const save = { title: `Download ${file.name}`, "aria-label": `Download ${file.name}` };

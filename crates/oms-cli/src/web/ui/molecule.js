@@ -16,15 +16,15 @@ customElements.define("oms-molecule", class extends HTMLElement {
   disconnectedCallback() { queueMicrotask(() => { if (!this.isConnected) { this.stop?.(); this.stop = null; } }); }
 });
 
-export function molecule({ atoms, bonds, inferred }) {
+export function molecule({ atoms, bonds, inferred, protein, trace, chains, skipped }) {
   const center = ["x", "y", "z"].map((key) => {
     const values = atoms.map((a) => a[key]);
     return (Math.min(...values) + Math.max(...values)) / 2;
   });
   const counts = new Map();
-  const model = atoms.map(({ element: elem, x, y, z }, index) => {
+  const model = atoms.map(({ element: elem, x, y, z, ...site }, index) => {
     counts.set(elem, (counts.get(elem) || 0) + 1);
-    return { elem, index, x: x - center[0], y: y - center[1], z: z - center[2],
+    return { ...site, elem, index, x: x - center[0], y: y - center[1], z: z - center[2],
       color: colors[elem] ?? 0xaf97de, bonds: [], bondOrder: [] };
   });
   // 3Dmol tessellates aromatic dashes by length. Bound their count even
@@ -41,24 +41,26 @@ export function molecule({ atoms, bonds, inferred }) {
     }
   }
   const span = Math.max(...model.map((a) => Math.hypot(a.x, a.y, a.z)));
-  const summary = `${some(atoms.length, "atom")} · ${some(bonds.length, "bond")}${inferred ? " (inferred)" : ""}`;
+  const summary = `${some(atoms.length, "atom")} · ${some(bonds.length, "bond")}${inferred ? " (inferred)" : ""}${skipped ? " · first model / primary sites" : ""}`;
   const rank = (key) => !counts.has("C") ? 0 : key === "C" ? 0 : key === "H" ? 1 : 2;
   const formula = [...counts].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
     .map(([el, n]) => [el, n > 1 && h("sub", null, n)]);
-  let view, q = initial, zoom = 1, mode = 0, labels = false, light = false;
+  let view, q = initial, zoom = 1, mode = protein ? 3 : 0, labels = false, light = false;
   const stage = h("div.molecule-scene", { title: "Drag or use arrow keys to rotate · Scroll or pinch to zoom · 0 to reset" });
   const btn = (name, text, onclick) => h("button", { type: "button", "aria-label": name, title: name, onclick }, text);
   const pressed = (button, on) => button.setAttribute("aria-pressed", String(on));
-  const modes = ["Ball & stick", "Sticks", "Spheres"].map((name, i) => btn(name, name, () => { mode = i; paint(); }));
+  const modes = ["Ball & stick", "Sticks", "Spheres", ...(protein ? [trace ? "Trace" : "Ribbon"] : [])]
+    .map((name, i) => btn(name, name, () => { mode = i; paint(); }));
   const label = btn("Labels", "Aa", () => { labels = !labels; paint(); });
+  label.hidden = atoms.length > 512;
   const contrast = btn("Light background", icon("contrast"), () => { light = !light; paint(); });
   const magnify = (f) => { zoom = Math.max(0.3, Math.min(6, zoom * f)); draw(); };
   const reset = () => { zoom = 1; q = initial; draw(); };
   const root = h("oms-molecule.molecule", null,
-    h("div.molecule-head", null, h("div", null, h("strong", null, formula), h("small", null, summary)),
+    h("div.molecule-head", null, h("div", null, h("strong", null, protein ? `Protein · ${some(chains, "chain")}` : formula), h("small", null, summary)),
       h("div.molecule-actions", null, label, contrast)), stage,
     h("div.molecule-tools", { role: "group", "aria-label": "Molecule controls" },
-      h("div", null, modes), h("div", null, btn("Zoom out", "−", () => magnify(1 / 1.2)),
+      h("div", null, protein && modes[3], modes.slice(0, 3)), h("div", null, btn("Zoom out", "−", () => magnify(1 / 1.2)),
         btn("Zoom in", "+", () => magnify(1.2)), btn("Reset view", icon("reset"), reset))));
   const radius = (a) => mode === 2 ? radii[a.elem] || 1.7 : mode === 1 && a.bonds.length ? 0.18 : a.elem === "H" ? 0.28 : 0.41;
   let halfWidth, fallback;
@@ -80,7 +82,11 @@ export function molecule({ atoms, bonds, inferred }) {
       view.removeAllLabels();
       const style = mode === 2 ? { sphere: {} } : { stick: { radius: mode ? 0.18 : 0.115, dashedBondConfig: { dashLength } } };
       if (!mode) style.sphere = { radius: 0.41 };
-      view.setStyle({}, style);
+      if (mode === 3) {
+        view.setStyle({}, {});
+        view.setStyle({ hetflag: false }, { cartoon: { color: "spectrum", style: trace ? "trace" : "oval", arrows: true } });
+        view.setStyle({ hetflag: true }, { stick: { radius: 0.18 }, sphere: { radius: 0.26 } });
+      } else view.setStyle({}, style);
       if (!mode) view.addStyle({ elem: "H" }, { sphere: { radius: 0.28 } });
       if (mode === 1) view.addStyle({ bonds: 0 }, { sphere: { radius: 0.41 } });
       if (labels) view.addPropertyLabels("elem", {}, { font: "sans-serif", fontSize: 14, fontColor: "white",
@@ -98,6 +104,7 @@ export function molecule({ atoms, bonds, inferred }) {
       paint();
     } catch {
       view?.destroy(); view = null;
+      if (protein) { modes[3].hidden = true; if (mode === 3) mode = 0; }
       fallback = h("canvas"); stage.replaceChildren(fallback);
       paint();
     }
@@ -134,7 +141,7 @@ export function molecule({ atoms, bonds, inferred }) {
       const keys = { ArrowUp: () => rotate(-0.1, 0), ArrowDown: () => rotate(0.1, 0),
         ArrowLeft: () => rotate(0, -0.1), ArrowRight: () => rotate(0, 0.1),
         "+": () => magnify(1.2), "=": () => magnify(1.2), "-": () => magnify(1 / 1.2),
-        "0": reset, r: reset, l: () => label.click() };
+        "0": reset, r: reset, l: () => { if (!label.hidden) label.click(); } };
       const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
       if (!Object.hasOwn(keys, key)) return;
       e.preventDefault(); e.stopPropagation(); keys[key]();

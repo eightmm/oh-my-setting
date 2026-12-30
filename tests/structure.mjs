@@ -41,6 +41,65 @@ test("no bonds are guessed for metals or for overlapping or distant atoms", () =
   }
 });
 
+test("PDB selects the first model and primary sites; CIF loops honor quotes and line breaks", () => {
+  const pdb = `MODEL        1
+ATOM      1  CA  GLY A   1      -1.000   0.000   0.000  1.00  0.00           C
+ATOM      2  CA BGLY A   1       0.000   0.000   0.000  1.00  0.00           C
+ATOM      3  CA  GLY A   2       2.800   0.000   0.000  1.00  0.00           C
+ENDMDL
+MODEL        2
+ATOM      4  CA  GLY A   3       6.600   0.000   0.000  1.00  0.00           C`;
+  const got = structure("pdb", pdb);
+  assert.equal(got.atoms.length, 2);
+  assert.ok(got.protein && got.trace && got.skipped && got.chains === 1);
+  const cif = `data_test
+_entry.note
+;comment
+loop_
+;
+loop_
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.pdbx_PDB_model_num
+C 'CA' GLY A 1 -1 0 0 1 # first
+C CA GLY A 2 2.8
+0 0 1
+C CA GLY A 3 6.6 0 0 2`;
+  assert.deepEqual(structure("cif", cif), got);
+  bad("cif", cif + "\nC", /incomplete/);
+  bad("cif", cif.replace("2.8", "NaN"), /coordinate/);
+  bad("cif", cif.replace("'CA'", "'CA"), /unclosed/);
+  bad("pdb", pdb.replace("-1.000", "   NaN"), /number/);
+});
+
+test("fractional CIF needs a valid unit cell and is not expanded", () => {
+  const cell = `data_cell
+_cell_length_a 5.00(2)
+_cell_length_b 5
+_cell_length_c 6
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 60
+loop_
+_atom_site_label
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+C1 0.2 0.4 0.25`;
+  const {atoms} = structure("cif", cell);
+  assert.equal(atoms.length, 1);
+  assert.ok(Math.abs(atoms[0].x-2) < 1e-8 && Math.abs(atoms[0].y-Math.sqrt(3)) < 1e-8 && atoms[0].z === 1.5);
+  bad("cif", cell.replace("gamma 60", "gamma 0"), /cell/);
+  bad("cif", cell + "\ndata_other", /Multiple/);
+  bad("cif", cell + "\n" + "C1 0 0 0\n".repeat(12000), /too many atoms/);
+});
+
 test("aromatic V2000 keeps its explicit bonds, in mol and single SDF", () => {
   const got = structure("mol", mol(ring, aromatic, ["M  CHG  1   1   1", "M  END"]));
   assert.equal(got.atoms.length, 6);
@@ -60,7 +119,8 @@ test("multiple records are rejected", () => {
 });
 
 test("malformed or unsupported input is rejected", () => {
-  bad("pdb", water, /kind/);
+  bad("pdb", water, /coordinates/);
+  bad("unknown", water, /kind/);
   bad("xyz", null, /string/);
   bad("xyz", "", /count/);
   bad("xyz", "3\n\nO 0 0 0", /truncated/);

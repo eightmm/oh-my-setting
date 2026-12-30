@@ -1,4 +1,5 @@
-// Geometry of one small molecule from XYZ, or from an MDL V2000 mol or single-record SDF.
+// Geometry only. No file-supplied scripts, URLs or crystallographic expansion.
+import { coordinates } from "./coordinates.js";
 const MAX_TEXT = 256 * 1024;
 const MAX_ATOMS = 512;
 const MAX_BONDS = 1024;
@@ -55,22 +56,28 @@ function xyz(lines) {
 }
 
 // A drawing aid from distances alone: every guessed bond is single.
-function near(atoms) {
-  const bonds = [];
+function near(atoms, max = MAX_BONDS) {
+  const bonds = [], grid = new Map();
+  const size = Math.max(...RADII.values()) * 2 + SLACK;
   for (let i = 0; i < atoms.length; i++) {
     const a = atoms[i], radius = RADII.get(a.element);
     if (!radius) continue;
-    for (let j = i + 1; j < atoms.length; j++) {
-      const b = atoms[j], other = RADII.get(b.element);
-      if (!other) continue;
-      const limit = radius + other + SLACK;
-      if (Math.abs(a.x - b.x) > limit) continue;
-      const squared = (a.x - b.x) ** 2 + (a.y - b.y) ** 2 + (a.z - b.z) ** 2;
-      if (squared >= CLOSEST ** 2 && squared <= limit ** 2) {
-        if (bonds.length === MAX_BONDS) fail(`too many bonds (at most ${MAX_BONDS})`);
-        bonds.push([i, j, 1]);
+    const [x, y, z] = [a.x, a.y, a.z].map((v) => Math.floor(v / size));
+    for (let u = x-1; u <= x+1; u++) for (let v = y-1; v <= y+1; v++) for (let w = z-1; w <= z+1; w++) {
+      const cell = grid.get(`${u},${v},${w}`);
+      if (!cell) continue;
+      for (const j of cell) {
+        const b = atoms[j], limit = radius + RADII.get(b.element) + SLACK;
+        const squared = (a.x-b.x)**2 + (a.y-b.y)**2 + (a.z-b.z)**2;
+        if (squared >= CLOSEST**2 && squared <= limit**2) {
+          if (bonds.length === max) fail(`too many bonds (at most ${max})`);
+          bonds.push([j, i, 1]);
+        }
       }
     }
+    const key = `${x},${y},${z}`, bucket = grid.get(key) || [];
+    if (bucket.length >= 96) fail("too many atoms in one grid cell");
+    bucket.push(i); grid.set(key, bucket);
   }
   return bonds;
 }
@@ -135,9 +142,13 @@ function end(lines, sdf) {
 }
 
 export function structure(kind, text) {
-  if (!["xyz", "mol", "sdf"].includes(kind)) fail("unsupported structure kind");
+  const large = kind === "pdb" || kind === "cif";
+  if (!large && !["xyz", "mol", "sdf"].includes(kind)) fail("unsupported structure kind");
   if (typeof text !== "string") fail("structure text must be a string");
-  if (text.length > MAX_TEXT || new TextEncoder().encode(text).length > MAX_TEXT) fail("structure text is too large");
-  const lines = text.split(/\r\n|\r|\n/);
+  const limit = large ? 2 * 1024 * 1024 : MAX_TEXT;
+  if (text.length > limit || new TextEncoder().encode(text).length > limit) fail("structure text is too large");
+  const lines = text.split(/\r\n|\r|\n/, 100001);
+  if (lines.length > 100000) fail("too many lines in structure");
+  if (large) return coordinates(kind, lines, atom, near);
   return kind === "xyz" ? xyz(lines) : v2000(lines, kind === "sdf");
 }

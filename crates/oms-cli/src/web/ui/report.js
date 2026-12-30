@@ -86,9 +86,11 @@ export function report(kind, text) {
   if (!text.trim()) throw Error("The report is empty.");
   if (kind === "text") return h("div.report-content", null, h("pre", { tabindex: "0" }, text));
   if (kind === "js") return import("./plot.js").then(({ plot }) => plot(text));
-  if (["xyz", "mol", "sdf"].includes(kind)) {
-    return Promise.all([import("./structure.js"), import("./molecule.js")])
-      .then(([reader, view]) => view.molecule(reader.structure(kind, text)));
+  if (["xyz", "mol", "sdf", "pdb", "cif"].includes(kind)) {
+    return import("./structure.js").then(async ({ structure }) => {
+      const coordinates = structure(kind, text);
+      return (await import("./molecule.js")).molecule(coordinates);
+    });
   }
   if (kind === "csv") return csv(text);
   if (kind !== "html") throw Error("Unsupported report type.");

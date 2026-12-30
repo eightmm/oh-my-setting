@@ -113,8 +113,10 @@ fn report_kind(name: &str) -> Option<&'static str> {
     let sign = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
     let (stem, kind) = name.rsplit_once('.')?;
     let kind = match kind {
+        s if s.eq_ignore_ascii_case("pdb") || s.eq_ignore_ascii_case("ent") => "pdb",
+        s if s.eq_ignore_ascii_case("cif") || s.eq_ignore_ascii_case("mmcif") => "cif",
         "md" | "txt" | "tsv" | "json" | "jsonl" | "toml" | "yaml" | "yml" | "py" | "rs" | "ts"
-        | "css" | "sql" | "c" | "cpp" | "cu" | "pdb" => "text",
+        | "css" | "sql" | "c" | "cpp" | "cu" => "text",
         "zip" | "npz" | "xlsx" | "docx" | "pptx" => "archive",
         _ => ["html", "csv", "xyz", "mol", "sdf", "js"]
             .into_iter()
@@ -748,7 +750,18 @@ mod tests {
                 ("bare.csv", "csv")
             ]
         );
-        for kind in ["js", "mol", "xyz", "sdf"] {
+        assert_eq!(
+            links(
+                "artifacts/chain.PDB [model](artifacts/input.mmCIF) artifacts/cell.CIF artifacts/file.ent"
+            ),
+            [
+                ("chain.PDB", "pdb"),
+                ("input.mmCIF", "cif"),
+                ("cell.CIF", "cif"),
+                ("file.ent", "pdb")
+            ]
+        );
+        for kind in ["js", "mol", "xyz", "sdf", "pdb", "cif"] {
             let name = format!("sample.{kind}");
             assert_eq!(
                 links(&format!("[open](artifacts/{name})")),

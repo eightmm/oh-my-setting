@@ -653,6 +653,18 @@ bonds are estimated by distance for common elements only. V2000 uses explicit bo
 stereo markers and metadata aren't depicted. Flat coordinates stay flat. Maximum 256 KiB,
 512 atoms and 1,024 bonds. No library or data is fetched from a third party.
 
+**Proteins and crystal coordinates.** Link `artifacts/model.pdb` (also `.ent`),
+`artifacts/model.mmcif` or `artifacts/cell.cif`. A connected protein backbone starts
+in **Ribbon** or, for Cα-only coordinates, **Trace**. Other structures open as ball
+and stick. PDB HELIX/SHEET and mmCIF secondary structure loops are used where supplied;
+this viewer does not predict missing annotations. These previews select the first model
+and primary sites (blank, A or 1) and infer bonds from distances, not connectivity
+records. Original downloads retain all records. CIF supports a single data block with
+one atom-site loop, Cartesian coordinates or fractional positions with six preceding
+cell parameters. It does not generate symmetry mates or assemblies. Limits: 2 MiB,
+100,000 lines, 12,000 sites and 36,000 inferred bonds; atom labels up to 512 sites.
+Unsupported or malformed previews can still be downloaded within the usual limits.
+
 The molecule tab loads the local 3Dmol.js 3.0.0 WebGL viewer only when needed. Without
 WebGL it uses a simpler canvas projection with approximate occlusion and bond styles.
 Closing or hiding a tab releases the renderer; switching tabs preserves the view.

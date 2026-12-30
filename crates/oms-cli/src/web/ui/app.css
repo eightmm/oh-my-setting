@@ -1014,7 +1014,8 @@ main:has(.console) { max-width: none; }
 .molecule-stage:active { cursor: grabbing; }
 .molecule-stage:focus-visible { outline-offset: -3px; }
 .molecule-tools { justify-content: center; flex-wrap: wrap; padding: 8px 10px 20px; gap: 10px; }
-.molecule-tools > div { border-radius: 12px; padding: 3px; border: 1px solid var(--edge); background: var(--bar); }
+.molecule-tools > div { flex-wrap: wrap; justify-content: center; border-radius: 12px; padding: 3px; border: 1px solid var(--edge); background: var(--bar); }
+.molecule button[hidden] { display: none; }
 .molecule button { display: inline-flex; align-items: center; justify-content: center; border: none; border-radius: 8px; background: transparent; color: var(--dim); box-shadow: none; font-size: .88em; font-weight: 550; min-height: 36px; min-width: 36px; padding: 0 10px; }
 .molecule .icon { width: 18px; height: 18px; }
 .molecule button:hover { background: var(--edge); color: var(--fg); }
