@@ -580,7 +580,7 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
                 .now
                 .as_ref()
                 .is_some_and(|p| p.current || p.needs_you || p.changes > 0 || p.counts.patches > 0)
-            && matches!(server.consoles.active(&row.id), Ok(false))
+            && !server.consoles.active(&row.id)
         {
             body["projects"][i]["idle_temporary"] = true.into();
         }

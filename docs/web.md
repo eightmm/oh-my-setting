@@ -207,7 +207,8 @@ after: when, which login (by a name that opens nothing), what, for which run, ma
 conversation, and what came of it, `unknown` where it may have been done. Of a message it has the id and the length,
 never the text. A look at what a patch would do is not among them, though it counts for the limits. Where
 the first cannot be written nothing is done. At 1 MiB it begins anew and the one before is kept
-as `actions.old.jsonl`.
+as `actions.old.jsonl`. Keys, wheel and size of a terminal are not logged, only that it was opened,
+closed or pasted into.
 
 ## On your phone, with Tailscale
 

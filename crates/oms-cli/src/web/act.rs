@@ -299,7 +299,13 @@ impl Act {
             Self::Look => json!({"act": "look"}),
             Self::Open(_) => json!({"act": "open"}),
             Self::Today => json!({"act": "today"}),
-            Self::Terminal(_) => json!({"act":"terminal"}),
+            Self::Terminal(what) => json!({"act": "terminal", "what": match what {
+                console::Action::Open { .. } => "open",
+                console::Action::Close { .. } => "close",
+                console::Action::Paste { .. } => "paste",
+                // Not logged.
+                _ => "look or type",
+            }}),
             Self::Listing(Listing::Archive(yes)) => {
                 json!({"act": if *yes { "archive" } else { "unarchive" }})
             }
@@ -396,10 +402,10 @@ pub async fn act(
             Some("run")
         }
     };
-    use console::Action::{History, Paste, Resize, Screen, Scroll, Shells, Type, View};
+    use console::Action::{History, Paste, Resize, Scroll, Shells, Type, View};
     let screen = matches!(
         act,
-        Act::Models | Act::Terminal(Shells {} | Screen { .. } | View { .. } | History { .. })
+        Act::Models | Act::Terminal(Shells {} | View { .. } | History { .. })
     );
     let place = if screen {
         server
@@ -427,6 +433,8 @@ pub async fn act(
             // It changes nothing.
             Act::Apply(apply) if apply.dry_run => run(),
             _ if screen => run(),
+            // Keys come many in a second, and what they do is not said here anyway.
+            Act::Terminal(Type { .. } | Resize { .. } | Scroll { .. }) => run(),
             _ => logged(&server, line, run),
         };
         // Held until the reply is on its way: the server does not end before.
@@ -761,7 +769,7 @@ async fn listing(server: &Server, id: &str, change: Listing) -> Done {
             .find(|r| r.id == id)
             .ok_or_else(|| Refusal::missing("project no longer listed"))?;
         let mut why = in_use(row);
-        if why.is_none() && server.consoles.active(id)? {
+        if why.is_none() && server.consoles.active(id) {
             why = Some("a web terminal is open in it");
         }
         if why.is_none() && server.talk.in_project(&known, id).await? {

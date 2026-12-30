@@ -2685,7 +2685,7 @@ esac
         assert_eq!(got.json()["terminal"], allowed, "{identity}");
         assert!(!got.body.contains(OWNER), "{}", got.body);
         let open = json!({"action": "open", "program": "shell"});
-        let screen = json!({"action": "screen", "pane": "none"});
+        let screen = json!({"action": "view", "pane": "none"});
         let asked = [
             (open, "unknown project `p00000000`"),
             (screen, "terminal not open here"),
