@@ -208,9 +208,9 @@ struct Entry {
 
 impl Entry {
     /// Adds the reports that it links, if it is an answer.
-    fn link(&mut self, shown: &shown::Shown) {
+    fn link(&mut self, shown: &shown::Shown, root: &Path) {
         if matches!(self.kind, Kind::Assistant) {
-            self.files.extend(shown.linked(&self.text));
+            self.files.extend(shown.linked(&self.text, root));
         }
     }
 }
@@ -1352,18 +1352,17 @@ pub async fn show(
             .as_ref()
             .and_then(|n| n.registry.owner(dir, oms_core::now()));
         // Where OMS knows no project, all of a home could count as one.
-        let root = project.and_then(|p| p.root.as_deref());
-        for entry in page.entries.iter_mut().filter(|_| root.is_some()) {
-            let args = entry.calls.iter().flatten().map(|c| &c.args);
-            let text: Vec<_> = [&entry.text]
-                .into_iter()
-                .chain(args)
-                .map(|t| &**t)
-                .collect();
-            entry.files = server
-                .shown
-                .named(&text.join("\n"), dir, root.unwrap_or(dir));
-            entry.link(&server.shown);
+        if let Some(root) = project.and_then(|p| p.root.as_deref()) {
+            for entry in &mut page.entries {
+                let args = entry.calls.iter().flatten().map(|c| &c.args);
+                let text: Vec<_> = [&entry.text]
+                    .into_iter()
+                    .chain(args)
+                    .map(|t| &**t)
+                    .collect();
+                entry.files = server.shown.named(&text.join("\n"), dir, root);
+                entry.link(&server.shown, root);
+            }
         }
         let mut session = said.row(twice, own.get(&*said.cwd), &terminals);
         // Never approve text the reader did not see in full, or a command on a control-only login.
@@ -1473,11 +1472,11 @@ mod tests {
                 "kind": kind,
                 "cut": 0,
                 "images": 0,
-                "text": "[r](sandbox:/mnt/data/r.html)",
+                "text": "[r](artifacts/r.html)",
                 "files": [{"kind": "html", "id": "forged"}],
             });
             let mut entry: Entry = serde_json::from_value(entry).unwrap();
-            entry.link(&shown);
+            entry.link(&shown, Path::new("/nonexistent"));
             assert_eq!(entry.files.len(), many, "{kind}");
         }
     }

@@ -2,8 +2,8 @@
 //! conversation holds or is to get. A page says no path. It asks by the name that a file was given
 //! here when the text was shown, and a file outside the project is given none.
 //!
-//! The one exception: a supported artifact that an answer links in `/mnt/data` may be read as
-//! text by a login that has the terminal.
+//! An answer may also link a text report directly in the project's artifacts directory.
+//! Reading it requires terminal access.
 use super::{
     Server, act,
     api::{self, Query, reading},
@@ -55,7 +55,7 @@ const DAYS: Duration = Duration::from_secs(7 * 24 * 3600);
 const ATTACHMENT: usize = 8 * 1024 * 1024;
 const ATTACHMENTS: usize = 64;
 /// Where the reports are that an answer may link, the bytes of one, and of a name of one.
-const REPORTS: &str = "/mnt/data";
+const REPORTS: &str = "artifacts";
 const REPORT: u64 = 2 * 1024 * 1024;
 const REPORT_NAME: usize = 200;
 
@@ -71,7 +71,6 @@ pub struct Shown {
     saving: Mutex<()>,
     /// Apart from `names`: no other endpoint knows a report.
     reports: Mutex<Names>,
-    reported: PathBuf,
 }
 
 #[derive(Default)]
@@ -127,7 +126,7 @@ fn report_kind(name: &str) -> Option<&'static str> {
 /// The names of the reports that a text links, once each.
 fn links(text: &str) -> Vec<(&str, &'static str)> {
     let mut all: Vec<(&str, &str)> = Vec::new();
-    for after in text.split("](sandbox:/mnt/data/").skip(1) {
+    for after in text.split("](artifacts/").skip(1) {
         let end = after.bytes().take(REPORT_NAME + 1).position(|b| b == b')');
         let Some(name) = end.map(|end| &after[..end]) else {
             continue;
@@ -276,7 +275,6 @@ impl Shown {
             attached: dir.join("attachments"),
             saving: Mutex::new(()),
             reports: Mutex::default(),
-            reported: REPORTS.into(),
         };
         let _ = clear(&shown.dir, PICTURES, plain);
         let _ = clear(&shown.attached, ATTACHMENTS, attachment_name);
@@ -297,16 +295,16 @@ impl Shown {
     }
 
     /// The reports that an answer links, each with a name here. No file is looked at.
-    pub fn linked(&self, text: &str) -> Vec<Value> {
+    pub fn linked(&self, text: &str, project: &Path) -> Vec<Value> {
         let linked = links(text);
-        if linked.is_empty() {
+        if !project.is_absolute() || linked.is_empty() {
             return Vec::new();
         }
         let mut reports = self.reports.lock().unwrap_or_else(|e| e.into_inner());
         linked
             .into_iter()
             .filter_map(|(name, kind)| {
-                let (root, path) = (self.reported.clone(), name.into());
+                let (root, path) = (project.join(REPORTS), name.into());
                 let id = reports.give(Place { root, path })?;
                 Some(json!({"kind": kind, "id": id, "name": name}))
             })
@@ -617,7 +615,11 @@ pub async fn attach(
 #[cfg(test)]
 mod tests {
     use super::{REPORT, Shown, hex, links, names, random};
-    use std::{fs, os::unix::fs::symlink, path::PathBuf};
+    use std::{
+        fs,
+        os::unix::fs::symlink,
+        path::{Path, PathBuf},
+    };
 
     /// A directory of its own, by its real place.
     fn temp() -> PathBuf {
@@ -629,14 +631,15 @@ mod tests {
 
     #[test]
     fn only_plain_links_name_reports() {
-        let text = "[a](sandbox:/mnt/data/a.html) [b](sandbox:/mnt/data/\u{d45c}_1-b.csv) \
-            [again](sandbox:/mnt/data/a.html) /mnt/data/bare.csv [x](/mnt/data/x.csv) \
-            [h](sandbox:/mnt/data/.h.csv) [d](sandbox:/mnt/data/d/e.csv) \
-            [u](sandbox:/mnt/data/../e.csv) [p](sandbox:/mnt/data/a%2eb.csv) \
-            [s](sandbox:/mnt/data/a b.csv) [t](sandbox:/mnt/data/a.pdf) \
-            [c](sandbox:/mnt/data/a.CSV) [k](sandbox:/mnt/data/secrets.csv) \
-            [q](sandbox:/mnt/data/a.csv?x) [n](sandbox:/mnt/data/.csv) \
-            [o](sandbox:/mnt/data/open.csv";
+        let text = "[a](artifacts/a.html) [b](artifacts/\u{d45c}_1-b.csv) \
+            [again](artifacts/a.html) artifacts/bare.csv [x](/mnt/data/x.csv) \
+            [old](sandbox:/mnt/data/old.csv) [absolute](/artifacts/x.csv) \
+            [h](artifacts/.h.csv) [d](artifacts/d/e.csv) \
+            [u](artifacts/../e.csv) [p](artifacts/a%2eb.csv) \
+            [s](artifacts/a b.csv) [t](artifacts/a.pdf) \
+            [c](artifacts/a.CSV) [k](artifacts/secrets.csv) \
+            [q](artifacts/a.csv?x) [n](artifacts/.csv) \
+            [o](artifacts/open.csv";
         assert_eq!(
             links(text),
             [("a.html", "html"), ("\u{d45c}_1-b.csv", "csv")]
@@ -644,24 +647,23 @@ mod tests {
         for kind in ["js", "mol", "xyz", "sdf"] {
             let name = format!("sample.{kind}");
             assert_eq!(
-                links(&format!("[open](sandbox:/mnt/data/{name})")),
+                links(&format!("[open](artifacts/{name})")),
                 [(name.as_str(), kind)]
             );
-            assert!(links(&format!("[no](sandbox:/mnt/data/../{name})")).is_empty());
+            assert!(links(&format!("[no](artifacts/../{name})")).is_empty());
         }
-        let long = format!("[l](sandbox:/mnt/data/{}.csv)", "a".repeat(300));
+        let long = format!("[l](artifacts/{}.csv)", "a".repeat(300));
         assert!(links(&long).is_empty());
     }
 
     #[test]
     fn a_report_is_read_whole_or_not_at_all() {
         let dir = temp();
-        let root = dir.join("data");
+        let root = dir.join("artifacts");
         fs::create_dir(&root).unwrap();
-        let mut shown = Shown::new(&dir);
-        shown.reported = root.clone();
+        let shown = Shown::new(&dir);
         let id = |shown: &Shown, name: &str| {
-            let all = shown.linked(&format!("[r](sandbox:/mnt/data/{name})"));
+            let all = shown.linked(&format!("[r](artifacts/{name})"), &dir);
             all[0]["id"].as_str().unwrap().to_string()
         };
         // It has a name before there is a file, which is not looked at then.
@@ -700,10 +702,19 @@ mod tests {
         fs::remove_file(root.join("other.csv")).unwrap();
         assert!(shown.report(&a).is_ok());
 
-        // Nor through a link on the way.
-        symlink(&root, dir.join("way")).unwrap();
-        shown.reported = dir.join("way");
-        assert!(shown.report(&id(&shown, "a.csv")).is_err());
+        let other = dir.join("other");
+        fs::create_dir_all(other.join("artifacts")).unwrap();
+        fs::write(other.join("artifacts/a.csv"), "other").unwrap();
+        let link = "[r](artifacts/a.csv)";
+        assert!(shown.linked(link, Path::new(".")).is_empty());
+        let second = shown.linked(link, &other);
+        let b = second[0]["id"].as_str().unwrap();
+        assert_ne!(a, b);
+        assert_eq!(shown.report(b).ok().unwrap()["text"], "other");
+        // Replacing the directory with a link cannot redirect an outstanding receipt.
+        fs::rename(&root, dir.join("old")).unwrap();
+        symlink(other.join("artifacts"), &root).unwrap();
+        assert!(shown.report(&a).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 

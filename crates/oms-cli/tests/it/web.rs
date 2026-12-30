@@ -1412,7 +1412,7 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
             &json!({"machine": "gpu-1"}),
         )
     );
-    assert_eq!(done.as_object().unwrap().len(), 17, "{done}");
+    assert_eq!(done.as_object().unwrap().len(), 18, "{done}");
 
     // Without it the list is as ever: commands too, and all of a record.
     let every = web.read(&path);

@@ -201,7 +201,7 @@ class Entries {
       assistant: () => {
         const report = (f) => ["html", "csv", "xyz", "mol", "sdf", "js"].includes(f.kind);
         const link = (href, label) => {
-          const file = e.files?.find((f) => report(f) && href === `sandbox:/mnt/data/${f.name}`);
+          const file = e.files?.find((f) => report(f) && href === `artifacts/${f.name}`);
           return file && h("button.preview", { type: "button", title: file.name, onclick: () => this.preview(file) },
             label, h("span", null, file.kind.toUpperCase()));
         };

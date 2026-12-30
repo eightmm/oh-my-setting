@@ -19,18 +19,18 @@ A fake CLI behaves as the task says: `FAKE=crash`, or `FAKE=quota@codex` for one
 provider only. `tests/fixtures/streams` holds real captured streams with ids and
 paths removed; the Pi one is written after Pi's documentation.
 
-**Disposable implementation checks:** from a Git checkout, run e.g.
-`python3 scripts/scratch.py -- cargo test --locked -p oms-core --lib`.
-It checks out committed HEAD, not your working edits. The foreground command
-gets its own worktree, `TMPDIR` and `CARGO_TARGET_DIR` under
-`$XDG_CACHE_HOME/oms/scratch` (default `~/.cache/oms/scratch`). Keep anything
-you need outside the two disposable output directories. Only run trusted,
-synchronous commands; this isn't a sandbox or a launcher for services.
-After a successful command the helper removes its own clean detached checkout
-and both outputs. On failure, changed HEAD, staged, unstaged, ignored or new
-files it leaves the directory at the printed path for inspection. Save edits
-before disposing of it. No earlier worktree, shared cache, or system temp
-directory is swept. `git worktree list` includes retained worktrees.
+**In-place checks:** `scripts/check.sh` uses the current checkout, including edits.
+For one check: `python3 -I scripts/scratch.py --in-place cargo test --locked -p oms-core --lib`.
+The old `-- COMMAND` syntax is refused, not silently run on your files. Linux bubblewrap,
+Python 3.11+ and a checkout outside `/tmp` are required. Keep the checkout and its `target/`
+on real directories. Preinstall toolchains and dependencies: the host filesystem outside
+the checkout is mounted read-only apart from device and process interfaces. A fresh directory
+under `target/` backs the command's private `/tmp` (including short socket paths). It is
+removed on normal exit, including a nonzero exit. A timeout or interrupted check can leave a
+`target/check-*` directory for manual inspection. Build products stay in this checkout's
+`target/`. Keep named deliverables in `artifacts/`. This does not isolate the Git index,
+network or services: only use trusted foreground commands. No other worktrees or caches
+are created or swept by the helper.
 
 **Build identity:** keep a separate Cargo target directory per checkout for
 verification and installation. A reused build script reads the active checkout

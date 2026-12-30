@@ -5,6 +5,13 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 # A hook exports these, and they would point test repositories at this one.
 unset "${!GIT_@}"
 
+# Use a short private /tmp backed by this checkout. Never run the gate in a copy.
+if [[ ${1-} != --inside ]]; then
+    exec python3 -I scripts/scratch.py --in-place bash scripts/check.sh --inside
+fi
+[[ ${TMPDIR-} == /tmp && /tmp -ef ${OMS_CHECK_TEMP:-/dev/null} && $OMS_CHECK_TEMP == "$PWD"/target/check-* ]] || exit 1
+unset OMS_CHECK_TEMP
+
 want=v$(<.node-version) have=$(node --version || true)
 if [ "$have" != "$want" ]; then
     echo "check: Node $want is required, found ${have:-none} ($(command -v node || true))" >&2

@@ -2320,20 +2320,23 @@ esac
 
       const draft = page.locator(".write textarea");
       await draft.fill("keep this draft");
-      // Real Pi socket and report receipts; synthetic responses only, never read a host report.
-      const reports = [
+      // Real report reads, only from this test project's synthetic artifacts.
+      const folder = join(got.one, "artifacts");
+      mkdirSync(folder, { mode: 0o700 });
+      const writeReports = (files) => files.forEach(({ name, text }) => writeFileSync(join(folder, name), text, { flag: "wx", mode: 0o600 }));
+      writeReports([
         { name: "overview.html", kind: "html", text: '<style>body{display:none}</style><h1>Overview</h1><p style="color:red">Static</p><script>throw Error()</script><a href="/probe">Plain</a><img src="/probe"><iframe src="/probe"></iframe><table><tr><td>Cell</td></tr></table>' },
         { name: "results.csv", kind: "csv", text: '\uFEFFName,Value,Note\r\n"Sample, A",42,"line one\nline ""two"""\r\n=1+2,<b>x</b>,\r\n' },
-      ];
+      ]);
       const requests = [];
       let probes = 0;
       await page.route("**/probe", (route) => { probes++; return route.abort(); });
       await page.route("**/api/v1/report", async (route) => {
         const req = route.request();
         requests.push([req.method(), req.headers()["x-oms-act"], req.postDataJSON()]);
-        return route.fulfill({ json: reports[requests.length - 1] ?? {} });
+        return route.continue();
       });
-      pi.say("assistant", "[Overview](sandbox:/mnt/data/overview.html) · [Results](sandbox:/mnt/data/results.csv) · [Outside](sandbox:/mnt/data/../no.csv)");
+      pi.say("assistant", "[Overview](artifacts/overview.html) · [Results](artifacts/results.csv) · [Outside](artifacts/../no.csv) · [Legacy](sandbox:/mnt/data/results.csv)");
       const links = page.locator(".entries button.preview");
       await t.until("two report links, neither prefetched", async () => await links.count() === 2 && !requests.length);
       await links.first().click();
@@ -2361,10 +2364,10 @@ esac
 
       const fetched = () => page.evaluate(() => performance.getEntriesByType("resource").map((r) => new URL(r.name).pathname));
       ok("existing reports do not load artifact engines", !(await fetched()).some((p) => ["/structure.js", "/molecule.js", "/plot.js"].includes(p)));
-      reports.push({ kind: "xyz", name: "water.xyz", text: "3\nwater\nO 0 0 0\nH 0.9572 0 0\nH -0.24 0.9266 0" },
+      writeReports([{ kind: "xyz", name: "water.xyz", text: "3\nwater\nO 0 0 0\nH 0.9572 0 0\nH -0.24 0.9266 0" },
         { kind: "js", name: "wave.js", text: "export default (x, t) => Math.sin(x * t);" },
-        { kind: "js", name: "bad.js", text: 'fetch("/probe"); document.title = "not allowed";' });
-      pi.say("assistant", "[Water](sandbox:/mnt/data/water.xyz) [Plot](sandbox:/mnt/data/wave.js) [Source](sandbox:/mnt/data/bad.js)");
+        { kind: "js", name: "bad.js", text: 'fetch("/probe"); document.title = "not allowed";' }]);
+      pi.say("assistant", "[Water](artifacts/water.xyz) [Plot](artifacts/wave.js) [Source](artifacts/bad.js)");
       await links.filter({ hasText: "Water" }).click();
       const stage = page.locator(".molecule-stage");
       await stage.waitFor();

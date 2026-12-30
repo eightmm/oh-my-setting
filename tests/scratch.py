@@ -1,122 +1,72 @@
 #!/usr/bin/env python3
-import json, os, subprocess, sys, tempfile, unittest
+"""The check wrapper operates on this checkout, not a copy of committed HEAD."""
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
 
-HELPER = Path(__file__).resolve().parents[1] / "scripts" / "scratch.py"
-
-CHILD = """
-import json, os, pathlib, subprocess, sys
-cwd = pathlib.Path.cwd().resolve()
-tmp = pathlib.Path(os.environ["TMPDIR"]).resolve()
-cargo = pathlib.Path(os.environ["CARGO_TARGET_DIR"]).resolve()
-(tmp / "t.txt").write_text("tmp")
-(cargo / "c.txt").write_text("cargo")
-detached = subprocess.run(["git", "symbolic-ref", "-q", "HEAD"], capture_output=True).returncode != 0
-head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-pathlib.Path(sys.argv[1]).write_text(json.dumps({
-    "cwd": str(cwd), "tmp": str(tmp), "cargo": str(cargo), "arg": sys.argv[2],
-    "a": pathlib.Path("a.txt").read_text(), "detached": detached, "head": head,
-    "tmp_dir": tmp.is_dir(), "cargo_dir": cargo.is_dir(),
-}))
-act = sys.argv[3]
-if act == "clean":
-    (tmp / "link").symlink_to(pathlib.Path(sys.argv[1]).parent / "cache", target_is_directory=True)
-elif act == "hidden":
-    subprocess.run(["git", "update-index", "--assume-unchanged", "a.txt"], check=True)
-    pathlib.Path("a.txt").write_text("hidden\\n")
-    assert not subprocess.check_output(["git", "status", "--porcelain"])
-elif act == "dirty": pathlib.Path("a.txt").write_text("dirty\\n")
-elif act == "staged":
-    pathlib.Path("a.txt").write_text("staged\\n")
-    subprocess.run(["git", "add", "a.txt"], check=True)
-elif act == "untracked": pathlib.Path("u.txt").write_text("untracked\\n")
-elif act == "ignored": pathlib.Path("x.ign").write_text("ignored\\n")
-elif act == "commit": subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "next"], check=True)
-elif act == "missing": (tmp / "t.txt").unlink(); tmp.rmdir()
-elif act == "sibling": (cwd.parent / "stray").write_text("result")
-elif act == "fail": sys.exit(17)
-"""
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / 'scripts' / 'scratch.py'
 
 
 class ScratchTest(unittest.TestCase):
     def setUp(self):
-        td = tempfile.TemporaryDirectory()
+        parent = ROOT / 'target'
+        self.assertFalse(parent.is_symlink())
+        parent.mkdir(exist_ok=True)
+        td = tempfile.TemporaryDirectory(dir=parent)
         self.addCleanup(td.cleanup)
-        self.root = Path(td.name).resolve()
-        self.repo, self.cache, self.outer_tmp = self.root / "repo", self.root / "cache", self.root / "outer-tmp"
-        for d in (self.repo, self.cache, self.outer_tmp): d.mkdir()
-        self.keep = self.cache / "unrelated.txt"
-        self.keep.write_text("keep\n")
-        self.env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        self.env.update(HOME=str(self.root), XDG_CONFIG_HOME=str(self.root / 'config'),
-                        GIT_CONFIG_NOSYSTEM='1', XDG_CACHE_HOME=str(self.cache), TMPDIR=str(self.outer_tmp))
-        self.git("init", "-q")
-        for k, v in (("user.email", "t@example.com"), ("user.name", "Test"), ("commit.gpgsign", "false")):
-            self.git("config", k, v)
-        (self.repo / "a.txt").write_text("init\n")
-        (self.repo / ".git" / "info" / "exclude").write_text("*.ign\n")
-        self.git("add", "a.txt")
-        self.git("commit", "-q", "-m", "init")
-        self.head = self.git("rev-parse", "HEAD").stdout.strip()
+        self.outer = Path(td.name)
+        self.repo = self.outer / 'project'
+        self.repo.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_') and k != 'CARGO_TARGET_DIR'}
+        self.env.update(HOME=str(self.outer), TMPDIR=str(self.outer), GIT_CONFIG_NOSYSTEM='1')
+        subprocess.run(['git', 'init', '-q'], cwd=self.repo, env=self.env, check=True, timeout=10)
+        (self.repo / 'original').write_text('not committed')
 
-    def git(self, *args, cwd=None):
-        return subprocess.run(["git", *args], cwd=cwd or self.repo, env=self.env, check=True, text=True, capture_output=True, timeout=10)
+    def check_command(self, body, flag='--in-place'):
+        return subprocess.run([sys.executable, '-I', HELPER, flag, sys.executable, '-I', '-c', body],
+                              cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=20)
 
-    def run_scratch(self, action):
-        info_file = self.root / f"info-{action}.json"
-        cmd = [sys.executable, str(HELPER), "--", sys.executable, "-c", CHILD, str(info_file), "arg1", action]
-        res = subprocess.run(cmd, cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=90)
-        self.assertTrue(info_file.exists(), f"child did not run (rc={res.returncode}): {res.stderr}")
-        return res, json.loads(info_file.read_text())
+    def test_no_implicit_change_of_legacy_command_semantics(self):
+        result = self.check_command('open("original", "w")', '--')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((self.repo / 'original').read_text(), 'not committed')
 
-    def assert_run_env(self, info):
-        wt, tmp, cargo = Path(info["cwd"]), Path(info["tmp"]), Path(info["cargo"])
-        self.assertEqual((info["arg"], info["a"], info["detached"], info["head"]), ("arg1", "init\n", True, self.head))
-        self.assertTrue(info["tmp_dir"] and info["cargo_dir"])
-        self.assertEqual(len({self.repo, wt, tmp, cargo, self.outer_tmp}), 5)
-        self.assertFalse(tmp.is_relative_to(wt) or cargo.is_relative_to(wt))
-        self.assertFalse(tmp.is_relative_to(cargo) or cargo.is_relative_to(tmp))
-        self.assertEqual((self.keep.read_text(), (self.repo / "a.txt").read_text()), ("keep\n", "init\n"))
-        return wt, tmp, cargo
+    def test_same_checkout_private_temp_and_cleanup(self):
+        body = '''
+import os, pathlib, sys, tempfile
+P = pathlib.Path
+assert P('original').read_text() == 'not committed'
+assert P(os.environ['CARGO_TARGET_DIR']) == P.cwd() / 'target'
+scratch, = P('target').glob('check-*')
+assert scratch.samefile(tempfile.gettempdir()) and scratch.samefile('/tmp')
+P('/tmp/generated').write_text('private')
+P('/tmp/link').symlink_to(P.cwd() / 'original')
+try: (P.home() / 'outside').write_text('no')
+except OSError: pass
+else: raise AssertionError('home was writable')
+P('kept').write_text('in place')
+'''
+        for code in [0, 17]:
+            result = self.check_command(body + f'sys.exit({code})')
+            self.assertEqual(result.returncode, code, result.stderr)
+            self.assertEqual((self.repo / 'kept').read_text(), 'in place')
+            self.assertTrue((self.repo / 'original').is_file())
+            self.assertFalse(list((self.repo / 'target').iterdir()))
+            self.assertFalse((self.repo / '.git/worktrees').exists())
+            self.assertFalse((self.outer / 'outside').exists())
 
-    def test_clean_success_removes_scratch_and_worktree(self):
-        res, info = self.run_scratch("clean")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        wt, tmp, cargo = self.assert_run_env(info)
-        self.assertFalse(wt.exists() or tmp.exists() or cargo.exists() or wt.parent.exists())
-        lines = [l for l in self.git("worktree", "list", "--porcelain").stdout.splitlines() if l.startswith("worktree ")]
-        self.assertEqual(lines, [f"worktree {self.repo}"])
-        meta = self.repo / ".git" / "worktrees"
-        self.assertTrue(not meta.exists() or not any(meta.iterdir()))
-
-    def test_missing_tmp_keeps_other_paths_and_child_status(self):
-        res, info = self.run_scratch("missing")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        wt, tmp, cargo = self.assert_run_env(info)
-        self.assertFalse(tmp.exists())
-        self.assertTrue(wt.is_dir() and (cargo / "c.txt").is_file())
-
-    def test_preserves_on_dirty_states_and_failure(self):
-        self.git("config", "core.logAllRefUpdates", "false")
-        checks = [
-            ("dirty", 0, lambda wt: self.assertEqual((wt / "a.txt").read_text(), "dirty\n")),
-            ("hidden", 0, lambda wt: self.assertEqual((wt / "a.txt").read_text(), "hidden\n")),
-            ("staged", 0, lambda wt: self.assertEqual((wt / "a.txt").read_text(), "staged\n")),
-            ("untracked", 0, lambda wt: self.assertEqual((wt / "u.txt").read_text(), "untracked\n")),
-            ("ignored", 0, lambda wt: self.assertEqual((wt / "x.ign").read_text(), "ignored\n")),
-            ("commit", 0, lambda wt: self.assertNotEqual(self.git("rev-parse", "HEAD", cwd=wt).stdout.strip(), self.head)),
-            ("sibling", 0, lambda wt: self.assertEqual((wt.parent / "stray").read_text(), "result")),
-            ("fail", 17, lambda wt: self.assertEqual((wt / "a.txt").read_text(), "init\n")),
-        ]
-        for action, rc, check in checks:
-            with self.subTest(action=action):
-                res, info = self.run_scratch(action)
-                self.assertEqual(res.returncode, rc, res.stderr)
-                wt, tmp, cargo = self.assert_run_env(info)
-                self.assertTrue(wt.is_dir())
-                self.assertEqual(((tmp / "t.txt").read_text(), (cargo / "c.txt").read_text()), ("tmp", "cargo"))
-                check(wt)
+    def test_refuses_redirected_output(self):
+        self.env['CARGO_TARGET_DIR'] = str(self.outer)
+        self.assertNotEqual(self.check_command('pass').returncode, 0)
+        (self.repo / 'target').rmdir()
+        (self.repo / 'target').symlink_to(self.outer, target_is_directory=True)
+        del self.env['CARGO_TARGET_DIR']
+        self.assertNotEqual(self.check_command('pass').returncode, 0)
 
 
-if __name__ == "__main__":
+if __name__ == '__main__':
     unittest.main()

@@ -613,16 +613,17 @@ here: not for one on another machine, nor for a patch that was not applied.
 The viewer also opens molecular structures and JavaScript source.
 
 In a registered project's conversation, click a report link in a Pi answer, for example
-`[Overview](sandbox:/mnt/data/overview.html)` or `[Rows](sandbox:/mnt/data/results.csv)`.
+`[Overview](artifacts/overview.html)` or `[Rows](artifacts/results.csv)`.
 **Viewer** opens beside the conversation. Open up to six reports in tabs, expand the panel,
 scroll wide tables sideways and close each file with its own **×**. Switching tabs keeps the
 snapshot. Close and reopen the file to read it again. Closing the panel, changing conversations
 or losing access clears the previews. They are not stored in browser storage or sent to Pi.
 
-These files are **outside the project**. Reading one requires a login with web terminal access
+Reports belong to the **registered project**, not a shared host folder. Reading one requires a login with web terminal access
 on that request, but does not start a shell. The server recognizes up to 12 links per answer.
 Only a click requests the file (`POST /api/v1/report` with a server-issued ID, not a path).
-It must be on this web host directly in `/mnt/data`, owned by this user, regular, with no
+Save it directly in `artifacts/` at the project root. There is no fallback to a host-wide
+folder or the web server's working directory. It must be owned by this user, regular, with no
 symlink or extra hard link. Use letters, digits, dots, hyphens and underscores in a non-hidden
 name up to 200 bytes, ending in `.html`, `.csv`, `.xyz`, `.mol`, `.sdf` or `.js`. No remote fetch, subdirectories or URL
 encoding. Do not link sensitive data: name and secret checks cannot identify every secret.
@@ -633,7 +634,7 @@ resources, original styles, links and forms are not enabled. CSV uses the first 
 quoted line breaks are supported and formulas stay text. Very large tables and deeply nested
 reports may not fit the viewer's element limits.
 
-**Molecules.** Try `[Water](sandbox:/mnt/data/water.xyz)` with one XYZ frame (count,
+**Molecules.** Try `[Water](artifacts/water.xyz)` with one XYZ frame (count,
 comment, then `element x y z` in ångströms), or an MDL V2000 MOL or single SDF record.
 Drag or use arrow keys to rotate, **+**/**−** to zoom, **Labels** for element symbols and
 **Reset** for the initial view. This shows geometry, not a chemical validation: XYZ single
