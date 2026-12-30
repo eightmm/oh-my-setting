@@ -1387,11 +1387,18 @@ pub async fn show(
         }
         // Only known IDs, never command text or a URL supplied by a socket.
         let plans = oms_core::provider::pi::PLANS;
-        if !twice && let Some(ids) = page.signins.as_array().filter(|v| v.len() <= plans.len()) {
+        // Anthropic has native OAuth but is not a subscription route in Pi.
+        if !twice
+            && let Some(ids) = page
+                .signins
+                .as_array()
+                .filter(|v| v.len() <= plans.len() + 1)
+        {
             session["signins"] = json!(
                 plans
                     .iter()
                     .map(|p| p.0)
+                    .chain(["anthropic"])
                     .filter(|id| ids.iter().any(|v| v.as_str() == Some(id)))
                     .collect::<Vec<_>>()
             );

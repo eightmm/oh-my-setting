@@ -993,6 +993,16 @@ main:has(.console) { max-width: none; }
 .report-content.csv .report-table { max-height: 100%; }
 .report-content.csv { height: 100%; }
 .report-content.csv th { position: sticky; top: 0; }
+.molecule-stage, .script-source .plot { display: block; width: 100%; height: auto; border: 1px solid var(--line); border-radius: 14px; background: radial-gradient(var(--sheet), var(--raise)); }
+.molecule-stage { touch-action: none; cursor: grab; }
+.molecule-stage:active { cursor: grabbing; }
+.molecule-tools, .script-source label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 12px 0; }
+.molecule-tools > span { flex-basis: 100%; margin-bottom: 4px; font-weight: 600; }
+.molecule-tools button, .script-source button { min-width: 40px; min-height: 40px; }
+.molecule-tools button[aria-pressed=true] { background: var(--press); color: var(--accent); }
+.script-source input { flex: 1; min-width: 100px; accent-color: var(--accent); }
+.script-source output { min-width: 9ch; font-variant-numeric: tabular-nums; }
+.report-content.script-source pre { margin-top: 12px; padding: 12px; background: var(--raise); border-radius: 9px; overflow: auto; }
 .console-body section { margin-top: 18px; }
 .console-body > section:first-child { margin-top: 0; }
 .console-body h2 { font-size: 14px; }
@@ -1015,11 +1025,19 @@ main:has(.console) { max-width: none; }
 .console .console-empty .icon { width: 28px; height: 28px; color: var(--dim); }
 .console .team h3 { font-size: 13px; color: var(--ink); }
 .console .inside > .panel-top ~ section { margin-top: 6px; }
-.console :is(.team, .panel-top ~ section) .row { display: flex; flex-direction: column-reverse; align-items: stretch; gap: 4px; padding: 11px 13px; }
-.console :is(.team, .panel-top ~ section) .row > .side { flex-direction: row; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; }
-.console :is(.team, .panel-top ~ section) .row > .body { flex: none; }
-.console .team .row:has(> .side > .state > :is(.half, .ring)) { box-shadow: inset 3px 0 var(--accent); }
+.console :is(.team, .swarm, .panel-top ~ section) .row { display: flex; flex-direction: column-reverse; align-items: stretch; gap: 4px; padding: 11px 13px; }
+.console :is(.team, .swarm, .panel-top ~ section) .row > .side { flex-direction: row; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; }
+.console :is(.team, .swarm, .panel-top ~ section) .row > .body { flex: none; }
+.console :is(.team, .swarm) .row:has(> .side > .state > :is(.half, .ring)) { box-shadow: inset 3px 0 var(--accent); }
 .console .row .meta { margin-top: 3px; }
+/* The same agents by how they stand: one column, more where the panel is wide. */
+.agent-views { justify-self: start; }
+.swarm { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr)); align-items: start; gap: 10px; }
+.console .swarm > section { margin: 0; min-width: 0; padding: 8px; border-radius: 16px; background: var(--press); }
+.swarm h3 { display: flex; justify-content: space-between; gap: 8px; margin: 0; padding: 2px 6px 8px; font-size: calc(13px * var(--scale, 1)); }
+.swarm ul { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; margin: 0; padding: 0; list-style: none; }
+.swarm-id { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 10px; margin: 0; padding: 8px 13px 0; font: calc(11px * var(--scale, 1)) / 1.5 var(--mono); color: var(--dim); }
+.swarm-id span { min-width: 0; overflow-wrap: anywhere; }
 .row .meta .agent-model, .one header .agent-model { flex-basis: 100%; white-space: normal; overflow-wrap: anywhere; color: var(--ink); }
 .agent-model .agent-provider { color: var(--accent); }
 .agent-model .agent-selected { display: block; }

@@ -31,7 +31,7 @@ cargo fmt --check
 # The optional part first: what follows needs the plain build in target/debug.
 cargo clippy -p oms-cli --features web --all-targets --locked -- -D warnings
 cargo test -p oms-cli --features web --locked web
-node --test tests/web.mjs
+node --test tests/web.mjs tests/structure.mjs
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 

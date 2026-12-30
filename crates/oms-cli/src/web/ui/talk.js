@@ -199,7 +199,7 @@ class Entries {
     const kinds = {
       user: () => part(false, who("You"), userWords(e, this.onExpand), pictures(e), named(e.files), item.said),
       assistant: () => {
-        const report = (f) => f.kind === "html" || f.kind === "csv";
+        const report = (f) => ["html", "csv", "xyz", "mol", "sdf", "js"].includes(f.kind);
         const link = (href, label) => {
           const file = e.files?.find((f) => report(f) && href === `sandbox:/mnt/data/${f.name}`);
           return file && h("button.preview", { type: "button", title: file.name, onclick: () => this.preview(file) },
@@ -824,9 +824,10 @@ export function talk(id, draw) {
       h("div.tools", null,
         ids.length > 0 && h("select", { "aria-label": "OAuth provider", onchange: (e) => { signIn = { id: e.target.value }; draw(); } },
           h("option", { value: "", selected: !signIn.id }, "Choose in Pi"),
-          ids.map((id) => h("option", { "data-key": id, value: id, selected: id === signIn.id }, id))),
+          ids.map((id) => h("option", { "data-key": id, value: id, selected: id === signIn.id }, id === "anthropic" ? "Claude · metered" : id))),
         h("button", { type: "button", onclick: () => copyLogin(command) }, `${signIn.copied ? "Copied" : "Copy"} ${command}`),
         signIn.copied === false && h("span.quiet", { role: "status" }, `Clipboard unavailable. Type ${command} in Pi’s terminal.`)),
+      (signIn.id === "anthropic" || (!signIn.id && provider === "anthropic" && ids.includes(provider))) && note("warn", "Claude in Pi bills extra usage per token, not your plan. Signing in does not enable paid requests. For plan use, delegate to Claude Code."),
       h("p.quiet.login-note", null, "Do not paste login codes, tokens, or callback URLs here. Complete the browser or device sign-in directly with Pi."));
   }
 

@@ -4,7 +4,7 @@ import { count, h, icon, known, some, textSize } from "./dom.js";
 import { MESSAGE, post, use } from "./api.js";
 import { button } from "./act.js";
 import { here } from "./computers.js";
-import { command, doing, facts, flags, live, mark, note, part, project as projectOf, runRow, section, to } from "./parts.js";
+import { choice, command, doing, facts, flags, live, mark, note, part, project as projectOf, runRow, runStatus, section, to } from "./parts.js";
 import { changes, checkout, goals } from "./project.js";
 import { runView } from "./run.js";
 
@@ -69,6 +69,30 @@ function roster(runs) {
     h("div.rows", null, liveFirst(team).map(runRow))));
 }
 
+// Where a run stands, by its status alone: no progress is guessed. What is not listed here is unknown.
+const STAGES = [
+  ["failed", "Failed", "cross", ["failed", "timed_out", "verification_failed"]],
+  ["attention", "Attention", "bang", ["orphaned", "interrupted"]],
+  ["working", "Working", "half", ["starting", "running"]],
+  ["waiting", "Waiting", "ring", ["queued", "waiting"]],
+  ["unknown", "Unknown", "query", []],
+  ["stopped", "Stopped", "dash", ["cancelled"]],
+  ["succeeded", "Succeeded", "disc", ["succeeded"]],
+];
+function board(runs) {
+  const stages = Map.groupBy(runs, (run) => {
+    const status = runStatus(run);
+    return STAGES.find(([, , , all]) => all.includes(status))?.[0] ?? "unknown";
+  });
+  return h("div.swarm", { "data-key": "swarm", role: "group", "aria-label": "Swarm board" }, STAGES.filter(([id]) => stages.has(id)).map(([id, name, shape]) =>
+    h("section", { "data-key": `stage ${id}`, "data-stage": id, "aria-label": `${name}, ${some(stages.get(id).length, "agent")}` },
+      h("h3", null, mark(shape, name), h("span.quiet", null, count(stages.get(id).length))),
+      h("ul", null, stages.get(id).map((run) => {
+        const team = run.group ? `Team ${run.group}` : "Sent alone";
+        return h("li.rows", { "data-key": run.id }, h("p.swarm-id", null, h("span", null, team), h("span", null, `Run ${run.id}`)), runRow(run));
+      })))));
+}
+
 /// What a panel is about, in one line.
 const top = (name, more) => h("div.title.panel-top", null, h("h2", null, name), more);
 
@@ -77,6 +101,7 @@ export class Console {
     this.draw = draw;
     this.open = false;
     this.tab = "agents";
+    this.agentView = "list"; // as long as this page is loaded
     this.reports = [];
     this.pending = 0;
     this.notice = null;
@@ -737,7 +762,8 @@ export class Console {
       const [{ report }, data] = await Promise.all([import("./report.js"), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
       if (!this.reports.includes(doc)) return;
       if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error("Unexpected report response.");
-      doc.page.replaceChildren(report(data.kind, data.text));
+      const page = await report(data.kind, data.text);
+      if (this.reports.includes(doc)) doc.page.replaceChildren(page);
     } catch (error) {
       if (!this.reports.includes(doc)) return;
       doc.page.replaceChildren(note("bad", "Cannot preview this file: ", error.message),
@@ -779,7 +805,9 @@ export class Console {
         return h("div.inside", { onclick: (e) => this.follow(e) },
           top("Agents", agents.length > 0 && h("span.quiet", null,
             `${count(active)} active \u00b7 ${count(agents.length - active)} ended${this.before || next ? " on this page" : ""}`)),
-          agents.length ? roster(agents) : h("div.console-empty", null, icon("agents"),
+          agents.length > 0 && h("div.agent-views", { "data-key": "views" }, choice("Agent view", [["list", "List"], ["board", "Board"]],
+            this.agentView, (view) => { this.agentView = view; this.draw(); })),
+          agents.length ? (this.agentView === "board" ? board : roster)(agents) : h("div.console-empty", null, icon("agents"),
             note("quiet", this.before ? "No earlier agents." : "No subagents yet. Delegated tasks will appear here.")),
           commands.length > 0 && section("Commands", null, h("div.rows", null, commands.map(runRow))),
           next && button("Earlier", () => page(next)));

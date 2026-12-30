@@ -366,6 +366,10 @@ window. **Earlier** goes back; **Latest** returns to the newest page. This works
 logins too. It lists OMS runs with a matching session ID, not unlabelled runs or work started
 inside another app's own terminal.
 
+Switch from **List** to **Board** for a swarm board of the same page. It groups cards by
+status, including failed checks, keeps team and run IDs on each card and opens the same details.
+It doesn't request more runs or start workers. Success is an execution status, not acceptance.
+
 **Pi sign-in.** Open the conversation menu (the title arrow or **…** when there is no separate
 title) and choose **Sign in to Pi**, or type `/login`. This is separate from signing in to
 OMS or to a worker CLI. The current model's login method comes from Pi's local registry:
@@ -374,7 +378,10 @@ provider, proof that a token still works or permission to spend money. An older 
 need `/reload` in its original terminal to report it.
 
 1. Choose a provider, or leave **Choose in Pi**. The shortcuts are the native account
-   methods this Pi offers for plans OMS recognizes, not custom providers or API keys.
+   methods this Pi offers for plans OMS recognizes, plus **Claude · metered** when available.
+   `/login anthropic` is native Pi OAuth. Pi warns that it draws on per-token extra usage,
+   not Claude plan limits. Signing in neither permits spending nor adds it to the web model
+   picker. For plan work, ask Pi to delegate to the official Claude Code CLI instead.
    **Copy** copies only `/login` or `/login PROVIDER`. It doesn't send or run it.
 2. Enter it in **Pi's original terminal**, on the host or over SSH. For a session opened
    by OMS, the panel shows how to reattach. Choose **Sign in with an account** if asked.
@@ -600,6 +607,8 @@ here: not for one on another machine, nor for a patch that was not applied.
 
 ### HTML and CSV in the viewer
 
+The viewer also opens molecular structures and JavaScript source.
+
 In a registered project's conversation, click a report link in a Pi answer, for example
 `[Overview](sandbox:/mnt/data/overview.html)` or `[Rows](sandbox:/mnt/data/results.csv)`.
 **Viewer** opens beside the conversation. Open up to six reports in tabs, expand the panel,
@@ -612,7 +621,7 @@ on that request, but does not start a shell. The server recognizes up to 12 link
 Only a click requests the file (`POST /api/v1/report` with a server-issued ID, not a path).
 It must be on this web host directly in `/mnt/data`, owned by this user, regular, with no
 symlink or extra hard link. Use letters, digits, dots, hyphens and underscores in a non-hidden
-name up to 200 bytes, ending in `.html` or `.csv`. No remote fetch, subdirectories or URL
+name up to 200 bytes, ending in `.html`, `.csv`, `.xyz`, `.mol`, `.sdf` or `.js`. No remote fetch, subdirectories or URL
 encoding. Do not link sensitive data: name and secret checks cannot identify every secret.
 A report is read as UTF-8, up to 2 MiB, and rejected rather than truncated if too large.
 
@@ -620,6 +629,21 @@ HTML is a static text and table preview in the site's style, not a live page. Sc
 resources, original styles, links and forms are not enabled. CSV uses the first row as headings;
 quoted line breaks are supported and formulas stay text. Very large tables and deeply nested
 reports may not fit the viewer's element limits.
+
+**Molecules.** Try `[Water](sandbox:/mnt/data/water.xyz)` with one XYZ frame (count,
+comment, then `element x y z` in ångströms), or an MDL V2000 MOL or single SDF record.
+Drag or use arrow keys to rotate, **+**/**−** to zoom, **Labels** for element symbols and
+**Reset** for the initial view. This shows geometry, not a chemical validation: XYZ single
+bonds are estimated by distance for common elements only. V2000 uses explicit bonds; charges,
+stereo markers and metadata aren't depicted. Flat coordinates stay flat. Maximum 256 KiB,
+512 atoms and 1,024 bonds. No library or data is fetched from a third party.
+
+**JavaScript.** `.js` opens as text. **Plot function** reads a limited numeric expression
+such as `export default (x, t) => Math.sin(x * t);` with an adjustable `t`. It samples
+−10 ≤ x ≤ 10 and shows −5 ≤ y ≤ 5. Use numbers, x, t, `+ - * /`, parentheses, `Math.PI`,
+`Math.E` or one-argument `Math` functions (sin, cos, tan, abs, exp, log, log10, sqrt, floor,
+ceil, round). Up to 2,048 characters and 160 tokens. This is a plotter, not a JavaScript
+runtime: no imports, DOM, arbitrary code execution or script execution inside HTML.
 
 ## Notices
 

@@ -298,6 +298,7 @@ fn only_the_three_words_for_a_login_reach_a_page() {
     pi.said.lock().unwrap()["signins"] = json!([
         "openai-codex",
         "openai-codex",
+        "anthropic",
         "z; sh",
         "https://invalid/",
         "openai",
@@ -305,7 +306,7 @@ fn only_the_three_words_for_a_login_reach_a_page() {
     ]);
     let [list, shown] = rows();
     assert!(list.get("signins").is_none());
-    assert_eq!(shown["signins"], json!(["openai-codex"]));
+    assert_eq!(shown["signins"], json!(["openai-codex", "anthropic"]));
     pi.said.lock().unwrap()["signins"] = json!(vec!["meta"; 100]);
     assert!(rows()[1].get("signins").is_none());
     for word in ["oauth", "configured", "missing"] {

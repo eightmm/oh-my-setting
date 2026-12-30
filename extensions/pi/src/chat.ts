@@ -238,7 +238,8 @@ export interface ChatHost {
 
 /** Only native account sign-ins which this Pi actually offers. Not a billing decision. */
 function signins(registry: ExtensionContext["modelRegistry"]): string[] {
-	return Object.keys(PLANS).filter((id) => {
+	// Anthropic offers OAuth too, but it is metered. Never add it to PLANS.
+	return [...Object.keys(PLANS), "anthropic"].filter((id) => {
 		try {
 			return !registry.getRegisteredProviderConfig(id) && !registry.getRegisteredNativeProvider(id)
 				&& typeof registry.getProvider(id)?.auth.oauth?.login === "function";

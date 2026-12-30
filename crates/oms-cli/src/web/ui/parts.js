@@ -361,7 +361,8 @@ export function decision(run) {
 }
 
 /// A run that ended well while its check did not is no success to look at.
-export const outcome = (run) => state(run.status === "succeeded" && run.verified && !run.verified.passed ? "verification_failed" : run.status);
+export const runStatus = (run) => run.status === "succeeded" && run.verified && !run.verified.passed ? "verification_failed" : run.status;
+export const outcome = (run) => state(runStatus(run));
 
 /// Not an agent, but a command here or on another machine.
 export const command = (run) => run.action === "job" || run.action === "remote";

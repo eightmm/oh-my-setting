@@ -2,7 +2,7 @@
 //! conversation holds or is to get. A page says no path. It asks by the name that a file was given
 //! here when the text was shown, and a file outside the project is given none.
 //!
-//! The one exception: an HTML or CSV report that an answer links in `/mnt/data` may be read as
+//! The one exception: a supported artifact that an answer links in `/mnt/data` may be read as
 //! text by a login that has the terminal.
 use super::{
     Server, act,
@@ -112,7 +112,9 @@ impl Names {
 fn report_kind(name: &str) -> Option<&'static str> {
     let sign = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_' | '.');
     let (stem, kind) = name.rsplit_once('.')?;
-    let kind = ["html", "csv"].into_iter().find(|k| *k == kind)?;
+    let kind = ["html", "csv", "xyz", "mol", "sdf", "js"]
+        .into_iter()
+        .find(|k| *k == kind)?;
     (!stem.is_empty()
         && name.len() <= REPORT_NAME
         && !name.starts_with('.')
@@ -639,6 +641,14 @@ mod tests {
             links(text),
             [("a.html", "html"), ("\u{d45c}_1-b.csv", "csv")]
         );
+        for kind in ["js", "mol", "xyz", "sdf"] {
+            let name = format!("sample.{kind}");
+            assert_eq!(
+                links(&format!("[open](sandbox:/mnt/data/{name})")),
+                [(name.as_str(), kind)]
+            );
+            assert!(links(&format!("[no](sandbox:/mnt/data/../{name})")).is_empty());
+        }
         let long = format!("[l](sandbox:/mnt/data/{}.csv)", "a".repeat(300));
         assert!(links(&long).is_empty());
     }

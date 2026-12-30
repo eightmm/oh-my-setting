@@ -840,6 +840,23 @@ esac
     ok("the selected model stays with its own provider", selected.includes("codex") && selected.includes("review-fast (selected)") && !selected.includes("build-model"), selected);
     ok("the reported model is clearly distinguished", reported.includes("build-model-extended-context (reported)") && reported.includes("Selected: build-auto"), reported);
     await t.look("agents");
+    const views = page.getByRole("group", { name: "Agent view", exact: true });
+    await views.getByText("Board").click();
+    const board = page.locator(".swarm");
+    await board.waitFor();
+    ok("board separates failed checks and running agents on this page only", await board.locator('[data-stage="failed"] a.row').count() === 2
+      && await board.locator('[data-stage="working"] a.row').count() === 1 && await board.locator("a.row").count() === 3
+      && !(await board.innerText()).includes("A different session"));
+    const cards = await board.innerText();
+    ok("board identifies the team, run and models", ["gtest", "build-model-extended-context", "rverify", "review-fast"].every((s) => cards.includes(s)), cards);
+    if (opt.out) await page.screenshot({ path: join(opt.out, "swarm.png") });
+    await page.setViewportSize({ width: 320, height: 740 });
+    ok("board fits the narrow panel", await board.evaluate((el) => el.scrollWidth <= el.clientWidth + 1));
+    await board.locator('a.row[data-key="rfailed"]').click();
+    await page.getByRole("button", { name: "All agents" }).click();
+    await board.waitFor();
+    await views.getByText("List").click();
+    await agent("rverify").waitFor();
     for (const width of [320, 1040, 1440]) {
       await page.setViewportSize({ width, height: 740 });
       const visible = await page.locator(".console-head").evaluate((head) => {
@@ -1045,14 +1062,18 @@ esac
     await t.login(home.code("--control"));
     await t.go("#/session/s-open");
     await t.until("nor does the page know it", async () => (await box.inputValue()) === "");
-    pi.put({ auth: "missing", signins: ["openai-codex", "google-ai-ultra"] });
+    pi.put({ auth: "missing", signins: ["openai-codex", "google-ai-ultra", "anthropic"] });
     await box.fill("a draft");
     await page.click('[aria-label="About this conversation"]');
     await page.click('#about button:text-is("Sign in to Pi")');
     ok("the account panel replaces the menu", await page.locator("#about:popover-open").count() === 0);
     const login = page.locator(".login-panel");
     await t.until("Pi reports a missing login", async () => (await login.textContent()).includes("Auth: missing"));
+    await login.locator("select").selectOption("anthropic");
+    await t.until("Claude sign-in warns about metered use without sending", async () => (await login.textContent()).includes("Copy /login anthropic")
+      && (await login.textContent()).includes("extra usage per token") && !pi.got.length);
     await login.locator("select").selectOption("google-ai-ultra");
+    await t.until("the Claude warning follows the selected provider", async () => !(await login.textContent()).includes("extra usage per token"));
     pi.put({ auth: "oauth" });
     await t.until("the method changes without touching the draft", async () => (await login.textContent()).includes("Auth: OAuth"));
     ok("the chosen OAuth command stays local", (await login.textContent()).includes("Copy /login google-ai-ultra") && !pi.got.length && (await box.inputValue()) === "a draft");
@@ -2323,6 +2344,46 @@ esac
         && header === "1" && Object.keys(body).join() === "id" && /^[a-f0-9]{32}$/.test(body.id)) && requests[0][2].id !== requests[1][2].id && !pi.got.length && !probes);
       await page.setViewportSize({ width: 1440, height: 900 });
 
+      const fetched = () => page.evaluate(() => performance.getEntriesByType("resource").map((r) => new URL(r.name).pathname));
+      ok("existing reports do not load artifact engines", !(await fetched()).some((p) => ["/structure.js", "/molecule.js", "/plot.js"].includes(p)));
+      reports.push({ kind: "xyz", name: "water.xyz", text: "3\nwater\nO 0 0 0\nH 0.9572 0 0\nH -0.24 0.9266 0" },
+        { kind: "js", name: "wave.js", text: "export default (x, t) => Math.sin(x * t);" },
+        { kind: "js", name: "bad.js", text: 'fetch("/probe"); document.title = "not allowed";' });
+      pi.say("assistant", "[Water](sandbox:/mnt/data/water.xyz) [Plot](sandbox:/mnt/data/wave.js) [Source](sandbox:/mnt/data/bad.js)");
+      await links.filter({ hasText: "Water" }).click();
+      const stage = page.locator(".molecule-stage");
+      await stage.waitFor();
+      const pixels = () => stage.evaluate((el) => el.toDataURL());
+      const initial = await pixels();
+      ok("geometry includes inferred bonds", (await page.locator(".molecule").innerText()).includes("3 atoms · 2 bonds (inferred)") && initial.length > 5000);
+      await stage.press("ArrowRight");
+      ok("arrow rotates the canvas", (await pixels()) !== initial);
+      await page.getByRole("button", { name: "Reset view" }).click();
+      ok("reset returns to the same geometry", (await pixels()) === initial);
+      const rect = await stage.boundingBox();
+      await page.mouse.move(rect.x + 30, rect.y + 40);
+      await page.mouse.down(); await page.mouse.move(rect.x + 95, rect.y + 90); await page.mouse.up();
+      ok("drag rotates the canvas", (await pixels()) !== initial);
+      await page.getByRole("button", { name: "Labels", exact: true }).click();
+      if (opt.out) await page.screenshot({ path: join(opt.out, "water.png") });
+      await links.filter({ hasText: "Plot" }).click();
+      const plot = page.locator(".script-source");
+      await plot.waitFor();
+      ok("JS opens as source, not an active plot", !await plot.locator("canvas").count());
+      await plot.getByText("Plot function").click();
+      await plot.locator("canvas").waitFor();
+      await plot.getByRole("slider").press("ArrowRight");
+      ok("graph slider updates locally", await plot.locator("output").innerText() === "t = 1.05");
+      await links.filter({ hasText: "Source" }).click();
+      await plot.getByText("Plot function").click();
+      await plot.locator(".warn").waitFor();
+      ok("a script stays inert and never reaches the server", !probes && !pi.got.length && requests.length === 5 && await page.title() !== "not allowed");
+      await page.getByRole("button", { name: "Close bad.js" }).click();
+      await page.getByRole("button", { name: "Close wave.js" }).click();
+      await page.setViewportSize({ width: 320, height: 600 });
+      ok("structure fits a phone and does not reload", await stage.evaluate((el) => el.parentNode.scrollWidth <= el.parentNode.clientWidth + 1) && requests.length === 5);
+      await page.getByRole("button", { name: "Close water.xyz" }).click();
+      await page.setViewportSize({ width: 1440, height: 900 });
       const list = Promise.withResolvers();
       const actions = [];
       await page.route("**/projects/*/terminal", async (route) => {

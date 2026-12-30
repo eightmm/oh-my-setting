@@ -1,4 +1,4 @@
-// Static previews only. Never attach a parsed node, a URL, a style or an event handler.
+// Never attach a parsed node, URL, style or event handler supplied by a report.
 import { h } from "./dom.js";
 
 const MAX = 20_000;
@@ -84,6 +84,11 @@ export function report(kind, text) {
   if (typeof text !== "string" || new TextEncoder().encode(text).length > 2 * 1024 * 1024) throw Error("Expected text up to 2 MiB.");
   text = text.replace(/^\uFEFF/, "");
   if (!text.trim()) throw Error("The report is empty.");
+  if (kind === "js") return import("./plot.js").then(({ plot }) => plot(text));
+  if (["xyz", "mol", "sdf"].includes(kind)) {
+    return Promise.all([import("./structure.js"), import("./molecule.js")])
+      .then(([reader, view]) => view.molecule(reader.structure(kind, text)));
+  }
   if (kind === "csv") return csv(text);
   if (kind !== "html") throw Error("Unsupported report type.");
   const body = html(text);
