@@ -1115,7 +1115,20 @@ fn pi_is_opened_once_in_a_project_and_outlives_the_server() {
     assert_eq!(web.send("POST", &path, &theirs, "{}").status, 403);
 
     let open = |body: Value| post(&web, &format!("projects/{id}/open"), &body);
-    assert_eq!(open(json!({"directory": "/"})).status, 400);
+    for body in [
+        json!({"directory": "/"}),
+        json!({"fresh": 1}),
+        json!({"fresh": "true"}),
+        json!({"fresh": null}),
+        json!({"fresh": true, "name": "x"}),
+        json!([true]),
+    ] {
+        assert_eq!(open(body.clone()).status, 400, "{body}");
+    }
+    for body in ["", "{", r#"{"fresh":false,"fresh":true}"#] {
+        assert_eq!(web.send("POST", &path, &ours, body).status, 400, "{body}");
+    }
+    assert_eq!(desk.tmux.run(&["list-sessions"]), "");
     let got = post(&web, "projects/x/open", &json!({}));
     assert_eq!(got.refused().0, 404);
 
@@ -1168,8 +1181,34 @@ fn pi_is_opened_once_in_a_project_and_outlives_the_server() {
     assert!(desk.opened().contains(" pi "), "{}", desk.opened());
     // Limits apply to new panes, not an already open one.
     rig.put(".config/oms/config.toml", "[resources]\ncpus = 2\n");
-    assert_eq!(said(&open(json!({}))), (200, already));
+    assert_eq!(said(&open(json!({}))), (200, already.clone()));
+    assert_eq!(said(&open(json!({"fresh": false}))), (200, already));
+    // A new one that cannot be started is not stood in for by the open one.
+    let got = open(json!({"fresh": true})).refused();
+    assert!(got.2.contains("XDG_RUNTIME_DIR"), "{}", got.2);
+    assert_eq!(shown(), here);
     fs::remove_file(rig.home.join(".config/oms/config.toml")).unwrap();
+
+    let first = || {
+        let format = "#{session_id} #{pane_id} #{pane_pid} #{@oms-place} #{@oms-pane}";
+        desk.tmux
+            .run(&["list-panes", "-s", "-t", "=repo:", "-F", format])
+    };
+    let before = first();
+    for name in ["repo+2", "repo+3"] {
+        let got = said(&open(json!({"fresh": true})));
+        assert_eq!(got, (200, json!({"result": "opened", "terminal": name})));
+    }
+    eventually("three of Pi run", || desk.opened().lines().count() == 3);
+    assert_eq!(first(), before);
+    // Which of them was used last is a matter of seconds.
+    let got = said(&open(json!({})));
+    assert_eq!((got.0, &got.1["result"]), (200, &json!("already")));
+    let names = ["repo", "repo+2", "repo+3"];
+    assert!(names.iter().any(|n| got.1["terminal"] == *n), "{got:?}");
+    for target in ["=repo+2:", "=repo+3:"] {
+        desk.tmux.run(&["kill-session", "-t", target]);
+    }
     let got = said(&post(&web, &format!("projects/{other}/open"), &json!({})));
     assert_eq!(
         got,
@@ -1201,12 +1240,15 @@ fn pi_is_opened_once_in_a_project_and_outlives_the_server() {
             .run(&["new-session", "-d", "-s", &format!("s{n}"), "cat"]);
     }
     let web = Web::acting(rig);
-    let got = post(&web, &format!("projects/{id}/open"), &json!({})).refused();
-    assert!(
-        got.0 == 409 && got.2.starts_with("20 sessions are open"),
-        "{}",
-        got.2
-    );
+    // `s0` is no session of this place any more.
+    for body in [json!({}), json!({"fresh": true})] {
+        let got = post(&web, &format!("projects/{id}/open"), &body).refused();
+        assert!(
+            got.0 == 409 && got.2.starts_with("20 sessions are open"),
+            "{}",
+            got.2
+        );
+    }
 }
 
 /// A picture that is text as well, of so many pixels a side.
@@ -1427,6 +1469,198 @@ fn a_picture_goes_to_a_pi_that_takes_it_and_is_never_left_out() {
     assert!(!kept.exists());
     let got = web.send("POST", "/api/v1/pictures", &ours, &webp(5));
     assert_eq!(got.status, 403, "a login that only reads gives none");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_attachment_is_kept_privately_and_passed_by_reference_to_pi() {
+    let rig = Rig::new();
+    let pi = obeys(&rig, 4242);
+    let mut web = Web::acting(&rig);
+    let give = |web: &Web, headers: &str, body: &str| {
+        web.send("POST", "/api/v1/attachments", headers, body)
+    };
+    let ours = web
+        .ours()
+        .replace("application/json", "application/octet-stream");
+    let payload = "synthetic-attachment-payload-9f8e7d6c\n";
+    let got = give(&web, &ours, payload);
+    assert_eq!(got.status, 200, "{}", got.body);
+    let body = got.json();
+    let id = body["id"].as_str().unwrap();
+    let hex = id.strip_suffix(".bin").unwrap_or_default();
+    assert!(
+        hex.len() == 32 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{body}"
+    );
+    let dir = rig.home.join(STATE).join("web/attachments");
+    let kept = dir.join(id);
+    assert_eq!(fs::read(&kept).unwrap(), payload.as_bytes());
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!((mode(&kept), mode(&dir)), (0o600, 0o700));
+
+    // Attachments are never served back over GET.
+    for path in [
+        format!("/api/v1/attachments/{id}"),
+        "/api/v1/attachments".into(),
+    ] {
+        let got = web.get(&path);
+        assert!(matches!(got.status, 404 | 405), "{path}: {}", got.body);
+        assert!(!got.body.contains(payload), "{path}: {}", got.body);
+    }
+
+    // Same upload controls and bounds as pictures: nonempty, <= 8 MiB, octet-stream, act, origin.
+    for (headers, data, status) in [
+        (&*ours, "", 400),
+        (
+            &ours.replace("application/octet-stream", "text/plain"),
+            payload,
+            415,
+        ),
+        (&ours.replace("X-OMS-Act: 1\r\n", ""), payload, 403),
+        (&ours.replace("127.0.0.1", "localhost"), payload, 403),
+        (&ours, &"x".repeat(8 * 1024 * 1024 + 1), 413),
+    ] {
+        let got = give(&web, headers, data);
+        assert_eq!(got.status, status, "{headers}{}", got.body);
+    }
+
+    // Read-only login and unauthenticated requests are refused.
+    let writes = web.cookie.clone();
+    web.code = rig.json(&["web", "link"])["code"].as_str().unwrap().into();
+    web.log_in();
+    let got = give(&web, &ours, payload).refused();
+    assert_eq!((got.0, &*got.1), (403, "read_only"));
+    web.cookie.clear();
+    assert_eq!(give(&web, &ours, payload).status, 401);
+    web.cookie = writes;
+
+    // Session message with `files`: Pi gets original text + quoted filename + server file path,
+    // never the raw bytes or a `files` array, and the original name is never used as a path.
+    let send = format!("sessions/{S1}/send");
+    let send_with = |pictures: Option<Value>, files: Option<Value>| {
+        let mut body = sample()["http"]["send"].take();
+        if let Some(pictures) = pictures {
+            body["pictures"] = pictures;
+        }
+        if let Some(files) = files {
+            body["files"] = files;
+        }
+        post(&web, &send, &body)
+    };
+    let name = "report-notes.csv";
+    let got = send_with(None, Some(json!([{"id": id, "name": name}])));
+    assert_eq!(got.status, 200, "{}", got.body);
+    let heard = pi.heard().pop().unwrap();
+    assert!(heard.get("files").is_none(), "{heard}");
+    let text = heard["text"].as_str().unwrap();
+    assert!(text.contains("run the tests"), "{text}");
+    assert!(text.contains(&format!("\"{name}\"")), "{text}");
+    assert!(
+        text.contains(&format!("~/{STATE}/web/attachments/{id}")),
+        "{text}"
+    );
+    assert!(!heard.to_string().contains(payload), "{heard}");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert!(!dir.join(name).exists());
+
+    // Combined count of pictures and files is at most 6.
+    let pic_headers = web.ours().replace("application/json", "image/webp");
+    let pic_got = web.send("POST", "/api/v1/pictures", &pic_headers, &webp(5));
+    assert_eq!(pic_got.status, 200, "{}", pic_got.body);
+    let pic_id = pic_got.json()["id"].as_str().unwrap().to_string();
+    let mut five = vec![json!({"id": id, "name": name})];
+    for n in 0..4 {
+        let extra =
+            format!("{ours}Content-Disposition: attachment; filename=\"../evil-{n}.txt\"\r\n");
+        let got = give(&web, &extra, payload);
+        assert_eq!(got.status, 200, "{}", got.body);
+        let extra_id = got.json()["id"].as_str().unwrap().to_string();
+        assert!(dir.join(&extra_id).is_file());
+        assert!(
+            !rig.home
+                .join(STATE)
+                .join(format!("web/evil-{n}.txt"))
+                .exists()
+        );
+        five.push(json!({"id": extra_id, "name": format!("extra-{n}.txt")}));
+    }
+    let got = send_with(Some(json!([&pic_id])), Some(json!(five)));
+    assert_eq!(got.status, 200, "{}", got.body);
+    let heard = pi.heard().pop().unwrap();
+    assert_eq!(heard["pictures"], json!([&pic_id]));
+    assert!(heard.get("files").is_none(), "{heard}");
+
+    let count = pi.heard().len();
+    let one = json!({"id": id, "name": name});
+    for (pictures, files) in [
+        (None, json!(vec![one.clone(); 7])),
+        (Some(json!(vec![&pic_id; 4])), json!(vec![one.clone(); 3])),
+    ] {
+        let got = send_with(pictures, Some(files));
+        assert_eq!(got.status, 400, "{}", got.body);
+    }
+
+    // Invalid paths/ids and missing files are refused without reaching Pi.
+    for bad_id in [
+        "../server.json".to_string(),
+        "sub/file.bin".to_string(),
+        format!("{}.png", "0".repeat(32)),
+        format!("{}.bin", "A".repeat(32)),
+    ] {
+        let got = send_with(None, Some(json!([{"id": bad_id, "name": name}])));
+        assert_eq!(got.status, 400, "{bad_id}: {}", got.body);
+    }
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../sub",
+        "a\\b",
+        "a\nb",
+        ".env",
+        "cert.pem",
+        &"x".repeat(256),
+    ] {
+        let got = send_with(None, Some(json!([{"id": id, "name": bad}])));
+        assert_eq!(got.status, 400);
+    }
+    let missing = format!("{}.bin", "0".repeat(32));
+    let got = send_with(None, Some(json!([{"id": missing, "name": name}])));
+    let body = got.json();
+    assert_eq!(
+        (got.status, &body["result"]),
+        (409, &json!("refused")),
+        "{}",
+        got.body
+    );
+    assert_eq!(body["why"], "a file is no longer here; add it again");
+    let mut long = sample()["http"]["send"].take();
+    long["text"] = "x".repeat(16 * 1024).into();
+    long["files"] = json!([one]);
+    assert_eq!(post(&web, &send, &long).status, 409);
+    fs::remove_file(&kept).unwrap();
+    std::os::unix::fs::symlink(dir.parent().unwrap().join("server.json"), &kept).unwrap();
+    assert_eq!(send_with(None, Some(json!([one]))).status, 409);
+    assert_eq!(
+        pi.heard().len(),
+        count,
+        "nothing goes with invalid or missing files"
+    );
+
+    // Action log never records message text, attachment filename, or attachment bytes.
+    let log = rig.read(ACTIONS);
+    for secret in [payload, "run the tests", name] {
+        assert!(!log.contains(secret), "{secret}: {log}");
+    }
+
+    // A read-only server (without --control) also refuses uploads.
+    drop(web);
+    let web = Web::known(&rig);
+    let ro_ours = web
+        .ours()
+        .replace("application/json", "application/octet-stream");
+    assert_eq!(give(&web, &ro_ours, payload).status, 403);
 }
 
 #[test]

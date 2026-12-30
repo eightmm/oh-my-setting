@@ -309,7 +309,12 @@ class Tab {
   }
   async login(code) {
     this.quiet = true;
-    await this.page.goto(`${this.base}/#login=${code}`);
+    // On a change of login the previous page can already say Overview.
+    const [login] = await Promise.all([
+      this.page.waitForResponse((r) => r.url().endsWith("/api/v1/login") && r.request().method() === "POST"),
+      this.page.goto(`${this.base}/#login=${code}`),
+    ]);
+    if (!login.ok() || await login.finished()) throw Error("The test login did not complete");
     await this.until("logged in", async () => (await this.text()).includes("Overview"));
     this.quiet = false;
   }
@@ -777,6 +782,24 @@ esac
     await t.says("Which file is it?");
     await page.locator(".top .ways .signal").waitFor();
     const draft = page.locator(".write textarea");
+    await draft.fill("/ne");
+    await page.locator('.commands button:text-is("/new")').waitFor();
+    await draft.press("Tab");
+    ok("a single shortcut completes without starting anything", await draft.inputValue() === "/new" && !pi.got.length && !(await page.locator("#ask[open]").count()));
+    await draft.press("Enter");
+    await page.locator('#ask[open] button:text-is("Start new session")').waitFor();
+    await page.locator('#ask button:text-is("Go back")').click();
+    ok("cancelling /new stays in the original conversation", page.url().endsWith("/s-open") && !pi.got.length && await draft.inputValue() === "");
+    await draft.fill("/resu");
+    await page.locator('.commands button:text-is("/resume")').click();
+    await page.locator('[data-key="resume"] a[href="#/session/s-next"]').waitFor();
+    ok("resume lists other open sessions in the same project", !(await page.locator('[data-key="resume"] a[href="#/session/s-open"]').count()));
+    await page.keyboard.press("Escape");
+    await draft.fill("/model");
+    await draft.press("Enter");
+    await page.locator("#about:popover-open").waitFor();
+    ok("the session menu shows model and New session", (await t.text("#about")).includes("New session") && !pi.got.length);
+    await page.keyboard.press("Escape");
     await draft.fill("Do not send");
     ok("no agent history read before opening", !reads.length);
     await page.locator('.top [data-tab="agents"]').click();
@@ -784,6 +807,20 @@ esac
     const panel = await t.text(".console");
     ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "reads a.txt", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
     await t.look("agents");
+    for (const width of [320, 1040, 1440]) {
+      await page.setViewportSize({ width, height: 740 });
+      const visible = await page.locator(".console-head").evaluate((head) => {
+        const labels = [...head.querySelectorAll("[data-tab] span")];
+        return labels.map((el) => el.innerText).join() === "Agents,Project,Terminal"
+          && labels.every((el) => el.offsetWidth && el.getBoundingClientRect().right <= head.querySelector(".dismiss").getBoundingClientRect().left)
+          && head.scrollWidth <= head.clientWidth;
+      });
+      ok(`the panel tabs have room for their names at ${width}`, visible);
+    }
+    await page.locator('.console [data-tab="project"]').click();
+    await t.until("Project shows the current checkout and project link", async () => (await t.text(".console-body")).includes("nothing changed")
+      && (await page.locator(`.console-body a[href="#/project/${project}"]`).count()) === 1);
+    await page.locator('.console [data-tab="agents"]').click();
     await page.keyboard.press("Escape");
     await t.until("Escape returns to Agents", async () => !await page.locator(".console").count() && await page.locator('.top [data-tab="agents"]').evaluate((e) => document.activeElement === e));
     ok("the draft survived the panel", await draft.inputValue() === "Do not send" && !pi.got.length);
@@ -882,11 +919,15 @@ esac
     // A draft, while everything around it changes.
     const box = page.locator(".write textarea");
     await box.click();
-    await page.keyboard.type("look at a.txt");
-    await page.keyboard.press("Enter");
+    await box.fill("one two");
+    await box.evaluate((el) => el.setSelectionRange(3, 4));
+    await page.keyboard.press("Control+Enter");
+    ok("Ctrl+Enter replaces the selection with a line break", await box.inputValue() === "one\ntwo" && !pi.got.length);
+    await box.fill("look at a.txt");
+    await page.keyboard.press("Shift+Enter");
     await page.keyboard.type("and b.txt");
     for (let i = 0; i < 3; i++) { pi.say("assistant", `Meanwhile ${i}`); await page.keyboard.type("!"); await sleep(60); }
-    ok("Enter is a new line, and nothing is sent by it", (await box.inputValue()) === "look at a.txt\nand b.txt!!!" && !pi.got.length, await box.inputValue());
+    ok("Shift+Enter is a new line, and nothing is sent by it", (await box.inputValue()) === "look at a.txt\nand b.txt!!!" && !pi.got.length, await box.inputValue());
     ok("the field keeps the focus", await box.evaluate((e) => e === document.activeElement));
     await page.reload();
     await t.until("a draft survives a reload", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
@@ -938,17 +979,36 @@ esac
     await t.says("Entry 759");
     const top = (k) => page.evaluate((k) => document.querySelector(`.entries [data-key="${k}"]`).getBoundingClientRect().top, k);
     const held = () => page.locator('.entries > li[data-key]:not([data-key*=" "])').count();
+    ok("there is no button for what was before", (await page.locator('button:text-is("Show earlier")').count()) === 0);
+    // To the start, and where the first message there is, before anything comes.
+    const up = () => page.evaluate(() => {
+      scrollTo(0, 0);
+      const li = [...document.querySelectorAll(".entries > li[data-key]")].find((e) => !e.matches(".tool") && e.getBoundingClientRect().bottom > 60);
+      return [li.dataset.key, li.getBoundingClientRect().top];
+    });
+    // A page that fails is asked for again only by the reader.
+    let failed = 0;
+    const earlier = (url) => url.searchParams.has("before");
+    t.quiet = true;
+    await page.route(earlier, (route) => { failed++; return route.fulfill({ status: 500, contentType: "application/json", body: '{"error":{"kind":"internal","message":"broken"}}' }); });
+    const first = await held();
+    await up();
+    await t.says("Retry earlier messages");
+    await page.mouse.wheel(0, -900);
+    await page.keyboard.press("Home");
+    await sleep(300);
+    ok("a failed page is not asked for by itself", failed === 1 && (await held()) === first, `${failed}`);
+    await page.unroute(earlier);
+    t.quiet = false;
+    await page.click('button:text-is("Retry earlier messages")');
+    await t.until("the retry brings it", async () => (await held()) > first);
     for (let i = 0; (await held()) < 500 && i < 12; i++) {
-      await page.evaluate(() => scrollTo(0, 0));
-      await sleep(80);
-      const [n, key] = [await held(), await page.evaluate(() => document.querySelector(".entries li").dataset.key)];
-      const was = await top(key);
-      await page.click("text=Show earlier");
+      const n = await held();
+      const [key, was] = await up();
       await t.until("the page before", async () => (await held()) > n);
       ok("what is read stays where it is", Math.abs((await top(key)) - was) < 1.5, `${await top(key)} ${was}`);
     }
-    await page.evaluate(() => scrollTo(0, 0)); await sleep(80);
-    await page.click("text=Show earlier");
+    await up();
     await t.until("no more than 500 are held", async () => (await held()) === 500 && !(await t.main()).includes("Entry 759"));
     pi.say("assistant", "The very last");
     await sleep(300);
@@ -977,7 +1037,7 @@ esac
     const { home, f, t, pi, pis } = await talking(browser);
     const { page } = t;
     const box = page.locator(".write textarea");
-    const send = async (text, how) => { if (how) pi.next.push(how); await box.fill(text); await page.keyboard.press("Control+Enter"); };
+    const send = async (text, how) => { if (how) pi.next.push(how); await box.fill(text); await page.keyboard.press("Enter"); };
     const buttons = () => page.locator(".mine button").allInnerTexts();
     const shot = (name) => t.look(`state-${name}`);
     // Refused: the text stays, and goes with the same id.
@@ -1008,7 +1068,7 @@ esac
     await t.says("Newest");
     pi.next.push("lose");
     t.quiet = true;
-    await box.fill("from above"); await page.keyboard.press("Control+Enter");
+    await box.fill("from above"); await page.keyboard.press("Enter");
     await t.says("Pi has it and reads it after its current step.");
     t.quiet = false;
     const [note, edge] = await page.evaluate(() => [".mine .note", ".box"].map((s) => document.querySelector(s).getBoundingClientRect())).then(([a, b]) => [a.bottom, b.top]);
@@ -1028,7 +1088,7 @@ esac
     await page.click("text=Back into the box");
     await t.until("it is a draft again", async () => (await box.inputValue()) === "then commit" && !(await page.locator(".mine").count()));
     await page.keyboard.press("Tab");
-    await box.focus(); await page.keyboard.press("Control+Enter");
+    await box.focus(); await page.keyboard.press("Enter");
     await t.says("Pi has it.");
     ok("with an id of its own", pi.got.at(-1).id !== pi.got.at(-2).id);
     pi.now("lost", "Pi could not store it");
@@ -1061,7 +1121,7 @@ esac
     ok("the same id, and what is known of the first try", pi.got.at(-1).id === pi.got.at(-2).id && pi.got.at(-1).first?.boot === "a1b2c3d4" && pi.got.at(-1).first.age >= 2 && !pi.got.at(-2).first, JSON.stringify(pi.got.slice(-2)));
     pi.now("delivered"); pi.now("begun");
     pi.silent = true;
-    await box.fill("still there?"); await page.keyboard.press("Control+Enter");
+    await box.fill("still there?"); await page.keyboard.press("Enter");
     await t.says(/Not sent: .*does not answer/);
     ok("the text stays then too", (await box.inputValue()) === "still there?");
     await t.says(/No answer now: .*does not answer.*\. It is asked again/);
@@ -1237,7 +1297,7 @@ esac
     await t.says("Again:");
     ok("a picture that was made anew is seen as it is now", (await seen()).join() === "600,600,200", await seen());
     // A picture as the clipboard of a browser has it.
-    const paste = (width, height, words) => page.evaluate(async ([w, h, words]) => {
+    const paste = (width, height, words, drop = false) => page.evaluate(async ([w, h, words, drop]) => {
       const c = Object.assign(document.createElement("canvas"), { width: w, height: h });
       const pen = c.getContext("2d");
       pen.fillStyle = "#08637a"; pen.fillRect(0, 0, w, h); pen.fillStyle = "#fff"; pen.fillRect(w / 4, h / 4, w / 2, h / 2);
@@ -1247,8 +1307,13 @@ esac
       if (words) data.setData("text/plain", words);
       const box = document.querySelector(".write textarea");
       box.focus();
+      if (drop) {
+        const fire = (name) => box.dispatchEvent(new DragEvent(name, { dataTransfer: data, bubbles: true, cancelable: true }));
+        fire("dragenter");
+        return [fire("dragover"), fire("drop")];
+      }
       return box.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
-    }, [width, height, words]);
+    }, [width, height, words, drop]);
     const added = page.locator(".write .added img");
     await paste(3000, 1500);
     await t.until("a picture that is pasted is added", async () => (await added.count()) === 1);
@@ -1277,24 +1342,57 @@ esac
     const kept = readFileSync(join(home.state, "web/pictures", sent.pictures[0]));
     ok("without the place where it was taken", kept[0] === 0xff && !kept.includes("GPS") && !kept.includes("Exif"));
     ok("the box is empty again", (await added.count()) === 0);
+    // A local image dragged onto the composer adds it without losing the draft or sending.
+    const box = page.locator(".write textarea");
+    await box.fill("Keep this draft");
+    const [over, drop] = await paste(80, 40, null, true);
+    await t.until("a picture dragged onto the box is added", async () => (await added.count()) === 1);
+    ok("dropping a picture keeps the draft and does not send", !over && !drop && (await box.inputValue()) === "Keep this draft" && pi.got.length === 1);
+    await page.click('.write button[aria-label="Take picture 1 away"]');
+    await t.until("the dropped picture can be taken away", async () => (await added.count()) === 0);
+    const file = page.locator(".write .attached");
+    const prevented = await box.evaluate((el) => {
+      const data = new DataTransfer();
+      data.items.add(new File(["one,two\n1,2"], "테스트.csv", { type: "text/csv" }));
+      return !el.dispatchEvent(new DragEvent("drop", { dataTransfer: data, bubbles: true, cancelable: true }));
+    });
+    await t.until("the dropped document has a chip", async () => (await file.count()) === 1 && (await file.innerText()).includes("테스트.csv"));
+    await page.reload();
+    await file.waitFor();
+    ok("the file survives a reload without sending", prevented && pi.got.length === 1 && (await box.inputValue()) === "Keep this draft");
+    await page.click('.write button:text-is("Send")');
+    await t.until("only Send passes the reference to Pi", async () => pi.got.length === 2);
+    const text = pi.got[1].text;
+    const receipt = /web\/attachments\/([a-f0-9]{32}\.bin)/.exec(text);
+    ok("the file is intact and sent by reference", text.startsWith("Keep this draft") && text.includes("테스트.csv") && !text.includes("one,two") && receipt
+      && readFileSync(join(home.state, "web/attachments", receipt[1]), "utf8") === "one,two\n1,2");
+    pi.now("delivered");
+    await t.until("the document has left the box", async () => !await file.count());
     // One that is on its way holds up what is written meanwhile, also from another page.
     await page.route("**/api/v1/pictures", async (r) => { await sleep(1500); await r.continue(); });
     await paste(20, 20);
     await t.go("#/inbox");
     await t.go("#/session/s-open");
     await page.fill(".write textarea", "With it");
-    ok("nothing goes without its picture", (await page.locator('.write button:text-is("Send")').getAttribute("aria-disabled")) === "true" && /Adding the picture/.test(await t.main()), await t.main());
+    ok("nothing goes without its picture", (await page.locator('.write button:text-is("Send")').getAttribute("aria-disabled")) === "true" && /Adding attachment/.test(await t.main()), await t.main());
     await t.until("then it is there", async () => (await added.count()) === 1);
     await page.unroute("**/api/v1/pictures");
     for (let n = 2; n <= 6; n++) { await paste(20, 20); await t.until(`${n} pictures`, async () => (await added.count()) === n); }
-    pi.now("lost", "Pi went on");
+    Object.assign(pi.sent[0], { state: "lost", why: "Pi went on" });
+    pi.touch();
     await t.says("Not delivered");
     await page.click('button:text-is("Back into the box")');
     await t.says("1 of the pictures found no room");
     pi.put({ pictures: false });
-    await t.until("no picture for a model that sees none", async () => (await page.locator(".write input[type=file]").count()) === 0);
+    await t.until("no picture for a model that sees none", async () => !(await page.locator(".write.sees").count()));
+    await page.click('.write button[aria-label="Take picture 1 away"]');
     await paste(20, 20);
     await t.says("sees no pictures");
+    ok("an unsupported picture is not attached as a file", (await added.count()) === 5 && !await file.count());
+    await page.setInputFiles(".write input[type=file]", { name: "notes.md", mimeType: "text/markdown", buffer: Buffer.from("hello") });
+    await t.until("other files still work", async () => (await file.count()) === 1);
+    await page.click('.write button[aria-label="Take file 6 away"]');
+    await t.until("the file can be removed", async () => !await file.count() && (await added.count()) === 5);
     return [home, f];
   },
 
@@ -1302,6 +1400,25 @@ esac
     const { home, f, t, pi } = await talking(browser);
     const { page } = t;
     const box = page.locator(".write textarea");
+    // At rest the one-line Pi composer sits on the same row as attachment, mic and Send, then wraps for longer text.
+    for (const width of [320, 390, 1440]) {
+      await page.setViewportSize({ width, height: 900 });
+      const inline = await box.evaluate((el) => {
+        const row = [".add", "textarea", ".mic", "button.main"].map((q) => el.closest(".write").querySelector(q).getBoundingClientRect());
+        const y = row[1].top + row[1].height / 2;
+        return el.rows === 1 && row.every((r, i) => r.top < y && y < r.bottom && r.width > 0 && r.right <= innerWidth && (!i || row[i - 1].right <= r.left + 1));
+      });
+      ok(`one line with attachment, mic and Send at ${width}`, inline);
+    }
+    const rest = await box.boundingBox();
+    await box.fill("Longer draft text that wraps across multiple lines in the composer. ".repeat(4).trim());
+    await t.until("longer text wraps in the composer", async () => page.evaluate((base) => {
+      const el = document.querySelector(".write textarea");
+      return el.rows > 1 && el.getBoundingClientRect().height > base + 10 && el.scrollWidth - el.clientWidth <= 1;
+    }, rest.height));
+    await box.fill("");
+    await t.until("clearing the draft returns the composer to one line", async () => page.evaluate(() => document.querySelector(".write textarea").rows === 1));
+    await page.evaluate(() => document.activeElement?.blur?.());
     for (const [width, height] of [[390, 470], [800, 180]]) {
       await page.setViewportSize({ width, height });
       await box.click();
@@ -1328,7 +1445,7 @@ esac
       await cdp.send("Input.insertText", { text: "\uc548\ub155" });
       for (const part of ["\u314e", "\ud558", "\ud560"]) await compose(part);
       const el = await box.elementHandle();
-      await page.keyboard.press("Control+Enter");
+      await page.keyboard.press("Enter");
       await sleep(200);
       const heard = await page.evaluate(() => heard);
       ok("the browser says that it composes, or this proves nothing", heard.some((x) => x === "keydown Enter true"), heard);
@@ -1505,12 +1622,10 @@ esac
     await above.go("#/session/s-other");
     await above.says("Later 59");
     ok("nothing of them is there yet", (await above.page.locator(".math").count()) === 0);
-    await above.page.evaluate(() => scrollTo(0, 0));
     const mark = above.page.locator('.entries li:has-text("Later 12")');
     const place = async () => (await mark.boundingBox()).y;
-    await sleep(100);
-    const at = await place();
-    await above.page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Show earlier").click());
+    // Measured in the same turn as the scroll, which brings the page before.
+    const at = await above.page.evaluate(() => { scrollTo(0, 0); return [...document.querySelectorAll(".entries li")].find((e) => e.textContent.includes("Later 12")).getBoundingClientRect().y; });
     await above.until("they are drawn", async () => (await above.page.locator(".katex").count()) > 20);
     ok("what is read stays in its place", Math.abs((await place()) - at) < 1.5, `${await place()} ${at}`);
     // There is room for so many. The ones where the reader is have it.
@@ -1570,7 +1685,7 @@ esac
     ok("what was there stays", (await t.main()).includes("Which file is it?"));
     ok("the same field, with the focus", await el.evaluate((e) => e === document.activeElement && e.value === "half a thought"));
     await t.look("server-gone");
-    await page.keyboard.press("Control+Enter");
+    await page.keyboard.press("Enter");
     await t.says("Not known whether it arrived");
     await t.go("#/"); await t.look("server-gone-overview"); await t.go("#/session/s-open");
     const code = await home.up();
@@ -1676,7 +1791,66 @@ esac
     await page.locator(".write textarea").click();
     await t.until("outside click dismisses computer", async () => !await popup.count() && !await page.locator(".console").count());
     await page.setViewportSize({ width: 1440, height: 900 });
+    const draft = page.locator(".write textarea");
+    await draft.fill("Keep this draft");
     await page.locator('.top [data-tab="project"]').click();
+    const split = page.locator('.with-console [role="separator"]');
+    await t.until("desktop panel has a draggable divider", async () => await page.locator(".console").isVisible() && await split.isVisible());
+    const geometry = () => page.evaluate(() => {
+      const chat = document.querySelector(".with-console > .talk").getBoundingClientRect();
+      const panel = document.querySelector(".with-console .console").getBoundingClientRect();
+      return { chatWidth: chat.width, chatRight: chat.right, panelLeft: panel.left, panelWidth: panel.width, overflow: document.documentElement.scrollWidth > innerWidth };
+    });
+    const drag = async (by) => {
+      const box = await split.boundingBox();
+      const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x + by, y, { steps: 5 });
+      await page.mouse.up();
+    };
+    const base = await geometry();
+    await drag(-70);
+    let left = base;
+    await t.until("dragging the divider left widens the panel and narrows chat", async () => {
+      left = await geometry();
+      return left.panelWidth > base.panelWidth + 20 && left.chatRight < base.chatRight - 10
+        && left.chatWidth <= base.chatWidth + 1 && left.chatRight <= left.panelLeft + 1 && !left.overflow;
+    }, 2000);
+    await drag(70);
+    let right = left;
+    await t.until("dragging the divider right narrows the panel and widens chat", async () => {
+      right = await geometry();
+      return right.panelWidth < left.panelWidth - 20 && right.chatRight > left.chatRight + 10
+        && right.chatWidth >= left.chatWidth - 1 && right.chatRight <= right.panelLeft + 1 && !right.overflow;
+    }, 2000);
+    await split.press("ArrowLeft");
+    let keyLeft = right;
+    await t.until("ArrowLeft widens the panel", async () => {
+      keyLeft = await geometry();
+      return keyLeft.panelWidth > right.panelWidth + 1 && keyLeft.chatRight < right.chatRight - 1 && !keyLeft.overflow;
+    }, 2000);
+    await split.press("ArrowRight");
+    await t.until("ArrowRight narrows the panel", async () => {
+      const g = await geometry();
+      return g.panelWidth < keyLeft.panelWidth - 1 && g.chatRight > keyLeft.chatRight + 1 && !g.overflow;
+    }, 2000);
+    await drag(-70);
+    await t.until("divider moves before reset", async () => (await geometry()).panelWidth > base.panelWidth + 20, 2000);
+    await split.dblclick();
+    await t.until("double click resets the panel divider", async () => {
+      const g = await geometry();
+      return Math.abs(g.panelWidth - base.panelWidth) <= 2 && Math.abs(g.chatRight - base.chatRight) <= 2 && !g.overflow;
+    }, 2000);
+    ok("resizing keeps the draft and sends nothing", (await draft.inputValue()) === "Keep this draft" && !pis.some((p) => p.got.length));
+    await page.locator(".console .expand").click();
+    await t.until("expanded panel hides the divider", async () => (await page.locator(".console.expanded").count()) === 1 && !(await split.isVisible()), 2000);
+    await page.locator(".console .expand").click();
+    await t.until("restored panel shows the divider", async () => !(await page.locator(".console.expanded").count()) && await split.isVisible(), 2000);
+    await page.setViewportSize({ width: 360, height: 740 });
+    await t.until("mobile panel hides the divider", async () => await page.locator(".console").isVisible() && !(await split.isVisible()), 2000);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await t.until("desktop panel restores the divider", async () => await split.isVisible(), 2000);
     await page.locator(".console .dismiss").click();
     await visit(0, "terminal");
     await visit(0, "terminal", true);
@@ -1686,6 +1860,167 @@ esac
     await visit(0, "agents");
     await page.keyboard.press("Escape");
     await visit(1, null);
+    // Independent browser preferences, without opening a terminal or sending the draft.
+    await draft.fill("Font size draft");
+    await page.locator('.top [data-tab="project"]').click();
+    const fonts = async () => {
+      await page.locator(".console-body .facts dd").first().waitFor();
+      return page.evaluate(() => [".entries .words", ".console-body .facts dd"].map((q) => parseFloat(getComputedStyle(document.querySelector(q)).fontSize)));
+    };
+    const size = async (area, label) => {
+      if (!await page.locator(".menu[open]").count()) await page.locator(".menu > summary").click();
+      await page.getByLabel(`${area} text`, { exact: true }).selectOption({ label });
+      return fonts();
+    };
+    const [chatDefault, panelDefault] = await fonts();
+    const [chatBig, unchanged] = await size("Chat", "140%");
+    ok("chat scales on its own", chatBig > chatDefault && unchanged === panelDefault);
+    const [stillBig, panelBig] = await size("Panel", "125%");
+    ok("panel scales on its own", panelBig > panelDefault && stillBig === chatBig);
+    ok("terminal size leaves both alone", (await size("Terminal", "85%")).join() === [chatBig, panelBig].join());
+    await visit(1, "project", true);
+    ok("independent sizes and draft survive reload", (await fonts()).join() === [chatBig, panelBig].join() && await draft.inputValue() === "Font size draft"
+      && !pis.some((pi) => pi.got.length) && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    for (const area of ["Chat", "Panel", "Terminal"]) await size(area, "100%");
+    ok("100% restores both defaults", (await fonts()).join() === [chatDefault, panelDefault].join());
+    if (await page.locator(".menu[open]").count()) await page.locator(".menu > summary").click();
+    await draft.fill("");
+    await page.locator(".console .dismiss").click();
+    // Lazy sidebar popovers beside Computer: Clusters (#clusters) and Plans (#plans).
+    const now = Math.floor(Date.now() / 1000);
+    const machinesBody = {
+      local: { hardware: "8 cores, 32 GB memory", looked_at: now },
+      machines: [
+        {
+          name: "gpu-cluster",
+          state: "available",
+          last: { at: now - 300, state: "available" },
+          hardware: "24 cores",
+          role: "slurm-login",
+          scheduler: "slurm",
+          off: ["n4 is down (gpu, 2 GPUs)"],
+          looked_at: now - 300,
+          gpus: [{ kind: "a100", free: 2 }],
+          room: { cpus: [32, 128], memory_mb: [102_400, 512_000], gpus: [2, 8] },
+        },
+        {
+          name: "old-box",
+          state: "disabled",
+          last: { at: now - 3600, state: "available" },
+          hardware: "8 cores",
+          role: "development",
+          scheduler: null,
+          off: [],
+          looked_at: now - 3600,
+          gpus: [],
+          room: { cpus: [2, 8], memory_mb: [4096, 16_384], gpus: [0, 1] },
+        },
+        {
+          name: "past-box",
+          state: "expired",
+          last: { at: now - 7200, state: "available" },
+          hardware: "16 cores",
+          role: "slurm-login",
+          scheduler: "slurm",
+          off: [],
+          looked_at: now - 7200,
+          gpus: [],
+          room: { cpus: [4, 16], memory_mb: [8192, 32_768], gpus: [1, 2] },
+        },
+      ],
+    };
+    const plansBody = {
+      plans: [
+        { login: "codex", window: "weekly", last_used: 35, last_at: now - 60, resets_at: now + 7200 },
+        { login: "codex", window: "5h", last_used: 85, last_at: now - 300, resets_at: now - 60 },
+        { login: "claude", window: "weekly", last_used: 20, last_at: now - 60, resets_at: now + 10_800 },
+      ],
+      unreported: [],
+      summary: {
+        groups: [{ key: "codex", runs: 2, unmeasured: 0, input_tokens: 1200, output_tokens: 300 }],
+        quota: [],
+      },
+    };
+    let machinesGets = 0;
+    let plansGets = 0;
+    const popoverPosts = [];
+    page.on("request", (req) => {
+      const url = new URL(req.url());
+      if (req.method() === "POST") popoverPosts.push(url.pathname);
+      if (req.method() === "GET" && url.pathname === "/api/v1/machines") machinesGets++;
+      if (req.method() === "GET" && url.pathname === "/api/v1/usage"
+        && url.searchParams.get("days") === "7"
+        && url.searchParams.get("by") === "provider"
+        && url.searchParams.get("plans") === "1") plansGets++;
+    });
+    await page.route("**/api/v1/machines", (r) => r.fulfill({ json: machinesBody }));
+    await page.route("**/api/v1/usage*", (r) => r.fulfill({ json: plansBody }));
+    await visit(1, null, true);
+    await sleep(150);
+    const side = page.locator("#side-nav");
+    const clusters = side.getByRole("button", { name: "Clusters", exact: true });
+    const plans = side.getByRole("button", { name: "Plans", exact: true });
+    const clustersPop = page.locator("#clusters:popover-open");
+    const plansPop = page.locator("#plans:popover-open");
+    const fits = (loc) => loc.evaluate((e) => {
+      const r = e.getBoundingClientRect();
+      return r.width > 0 && r.left >= -1 && r.right <= innerWidth + 1
+        && e.scrollWidth <= e.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth;
+    });
+    ok("Clusters and Plans are native popover triggers in the sidebar",
+      await clusters.isVisible() && await plans.isVisible()
+      && (await clusters.getAttribute("popovertarget")) === "clusters"
+      && (await plans.getAttribute("popovertarget")) === "plans");
+    ok("closed sidebar popovers do not fetch machines or plans off overview",
+      machinesGets === 0 && plansGets === 0, `${machinesGets}, ${plansGets}`);
+
+    await clusters.click();
+    await t.until("Clusters popover loads and renders active cluster data", async () =>
+      (await clustersPop.count()) === 1 && (await clustersPop.innerText()).includes("gpu-cluster"));
+    const clustersText = await clustersPop.innerText();
+    ok("opening Clusters fetches GET /machines without fetching plans",
+      machinesGets >= 1 && plansGets === 0, `${machinesGets}, ${plansGets}`);
+    ok("Clusters shows CPU, Memory and GPU labels and usage",
+      /\bCPU\b/.test(clustersText) && /\bMemory\b/.test(clustersText) && /\bGPU\b/.test(clustersText)
+      && clustersText.includes("75%") && clustersText.includes("80%"), clustersText);
+    ok("Clusters excludes closed machines from active cluster rows",
+      !clustersText.includes("old-box") && !clustersText.includes("past-box"), clustersText);
+    ok("Clusters popover fits at 1440px", await fits(clustersPop));
+    await page.keyboard.press("Escape");
+    await t.until("Escape closes Clusters popover and keeps the conversation", async () =>
+      !(await clustersPop.count()) && page.url().endsWith("/s-a2"));
+
+    await plans.click();
+    await t.until("Plans popover loads and renders plan data", async () =>
+      (await plansPop.count()) === 1 && (await plansPop.innerText()).includes("codex"));
+    const plansText = await plansPop.innerText();
+    ok("opening Plans fetches GET /usage?days=7&by=provider&plans=1", plansGets >= 1, `${plansGets}`);
+    ok("Plans distinguishes remaining from expired windows",
+      plansText.includes("codex") && plansText.includes("claude")
+      && plansText.includes("65%") && plansText.includes("80%")
+      && !plansText.includes("15%") && /unknown|reset/i.test(plansText), plansText);
+    ok("Plans popover fits at 1440px", await fits(plansPop));
+    await page.keyboard.press("Escape");
+    await t.until("Escape closes Plans popover and keeps the conversation", async () =>
+      !(await plansPop.count()) && page.url().endsWith("/s-a2"));
+
+    await page.setViewportSize({ width: 320, height: 740 });
+    await computer.click();
+    await clusters.click();
+    await t.until("Clusters popover fits at 320px", async () => (await clustersPop.count()) === 1 && await fits(clustersPop));
+    await page.keyboard.press("Escape");
+    await t.until("Escape closes Clusters popover at 320px", async () => !(await clustersPop.count()));
+    await computer.click();
+    await plans.click();
+    await t.until("Plans popover fits at 320px", async () => (await plansPop.count()) === 1 && await fits(plansPop));
+    await page.keyboard.press("Escape");
+    await t.until("Escape closes Plans popover at 320px", async () => !(await plansPop.count()));
+    await page.setViewportSize({ width: 1440, height: 900 });
+
+    const [machinesBefore, plansBefore] = [machinesGets, plansGets];
+    await t.go("#/");
+    await t.until("Overview loads machines and plans", async () => machinesGets > machinesBefore && plansGets > plansBefore);
+    ok("sidebar popovers and overview send no POST requests", !popoverPosts.length, JSON.stringify(popoverPosts));
     ok("no automatic terminal launch or assets", !starts && !f.told.some(([, path]) => path.includes("/xterm/") || path === "/terminal.js"));
     return [home, f];
   },
@@ -1711,16 +2046,31 @@ esac
       const draft = page.locator(".write textarea");
       await draft.fill("keep this draft");
 
+      const list = Promise.withResolvers();
+      const actions = [];
+      await page.route("**/projects/*/terminal", async (route) => {
+        const { action } = route.request().postDataJSON();
+        if (action === "shells" || action === "open") actions.push(action);
+        if (action === "shells") await list.promise;
+        await route.continue();
+      });
       await page.locator(".top").getByRole("button", { name: "Terminal", exact: true }).click();
       const programs = page.locator(".console .programs");
       ok("no provider launch buttons", !(await programs.getByRole("button", { name: /Claude|Codex|AGY/ }).count()));
-      await programs.getByRole("button", { name: "Shell", exact: true }).click();
+      const first = programs.getByRole("button", { name: "Shell", exact: true });
+      try {
+        await t.until("listing the shells", async () => actions[0] === "shells");
+        await first.click({ timeout: 2500 });
+        await t.until("the first click registers even while listing", async () => await first.isDisabled() && await page.locator(".term-welcome [role=status]").count() === 1);
+      } finally { list.resolve(); }
       ok("Shell opens on one click", !(await page.getByRole("dialog").count()));
 
       const term = page.locator(".console .xterm");
       const termInput = term.locator("textarea.xterm-helper-textarea");
       const rows = term.locator(".xterm-rows");
       await t.until("terminal opens with xterm", async () => (await termInput.count()) === 1 && (await rows.count()) === 1);
+      ok("one explicit launch after discovery, ready to type", actions.join() === "shells,open" && await termInput.evaluate((el) => el === document.activeElement));
+      await page.unroute("**/projects/*/terminal");
       ok("no separate terminal input field", (await page.locator(".console .console-line, .console .console-send").count()) === 0
         && (await page.locator(".console input, .console textarea:not(.xterm-helper-textarea)").count()) === 0);
 
@@ -1842,6 +2192,20 @@ esac
         return size;
       };
       const s1 = await sttySize("S1");
+      const terminalSize = async (label, tag) => {
+        await page.locator(".menu > summary").click();
+        await page.getByLabel("Terminal text", { exact: true }).selectOption({ label });
+        await focusTerm();
+        await t.until(`the PTY refits at ${label}`, async () => {
+          const n = await rows.locator(":scope > div").count();
+          return label === "100%" ? n === s1[0] : n > 0 && n < s1[0];
+        });
+        return sttySize(tag);
+      };
+      const larger = await terminalSize("140%", "LARGE");
+      ok("larger terminal letters mean fewer rows and columns", larger[0] < s1[0] && larger[1] < s1[1]);
+      const restored = await terminalSize("100%", "NORMAL");
+      ok("reset restores the terminal geometry", restored.join() === s1.join(), `${restored} vs ${s1}`);
 
       const consoleEl = page.locator(".console");
       await consoleEl.getByRole("button", { name: "Expand" }).click();

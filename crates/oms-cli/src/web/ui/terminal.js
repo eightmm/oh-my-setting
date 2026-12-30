@@ -13,8 +13,13 @@ const styles = new Promise((resolve, reject) => {
 await styles;
 
 export function mount(host, send, resize, warn) {
+  const narrow = matchMedia("(max-width: 700px)");
+  const size = () => {
+    const scale = Number(getComputedStyle(document.documentElement).getPropertyValue("--terminal-scale")) || 1;
+    return Math.round((narrow.matches ? 13 : 14) * scale);
+  };
   const term = new Terminal({
-    fontSize: matchMedia("(max-width: 700px)").matches ? 13 : 14,
+    fontSize: size(),
     fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", monospace',
     lineHeight: 1.12, convertEol: true, cursorBlink: true, scrollback: 0,
     allowTransparency: false, disableStdin: false, allowProposedApi: false,
@@ -30,6 +35,17 @@ export function mount(host, send, resize, warn) {
   };
   const observer = new ResizeObserver(fit);
   observer.observe(host);
+  // A font change alters the cell dimensions even if the panel has not moved.
+  let refit;
+  const resizeText = () => {
+    const next = size();
+    if (next === term.options.fontSize) return;
+    term.options.fontSize = next;
+    cancelAnimationFrame(refit);
+    refit = requestAnimationFrame(fit);
+  };
+  addEventListener("oms-text-size", resizeText);
+  narrow.addEventListener("change", resizeText);
   let last, disposed = false;
   // One guard for native paste and the caller's Paste button. Refused text is never cut or partly sent.
   // Trailing line breaks are dropped: Enter is a separate, deliberate key.
@@ -76,6 +92,9 @@ export function mount(host, send, resize, warn) {
     dispose() {
       disposed = true;
       observer.disconnect();
+      cancelAnimationFrame(refit);
+      removeEventListener("oms-text-size", resizeText);
+      narrow.removeEventListener("change", resizeText);
       host.removeEventListener("paste", pasted, true);
       term.dispose();
       host.replaceChildren();

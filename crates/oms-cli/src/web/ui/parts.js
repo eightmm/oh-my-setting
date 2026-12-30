@@ -364,7 +364,7 @@ export const openIn = (p, state) => use("/sessions").data?.sessions.filter((s) =
 
 const PI = { asking: ["diamond", "Pi asks"], working: ["half", "Pi works"], busy: ["bang", "Pi is busy"], idle: ["ring", "Pi is idle"] };
 /// What goes on in a project: its Pi, what is at work or waits for a place, and what failed.
-function doing(p) {
+export function doing(p) {
   const c = p.now?.counts;
   const pi = Object.keys(PI).find((s) => openIn(p, s).length);
   const failed = (c?.failed || 0) + (c?.commands_failed || 0);

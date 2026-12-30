@@ -1,17 +1,17 @@
 // A conversation that is open in Pi: what was said, what Pi writes now, and the box to write to it.
 import { clean, count, h, icon, known, morph, some, stamp } from "./dom.js";
 import { act, get, use } from "./api.js";
-import { button } from "./act.js";
+import { Opening, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
-import { command, facts, mark, note, phone, project, reads, state, tell, tile, to } from "./parts.js";
+import { command, facts, mark, note, opens, part, phone, project, reads, sessionRow, state, tell, tile, to } from "./parts.js";
 import { Box } from "./box.js";
 import { Console } from "./console.js";
 import { chips, held, named } from "./shown.js";
 import { bring } from "./today.js";
 
 const PAGE = 50;
-/// Pages that are asked for by themselves until one has something that was said.
+/// Pages that are asked for in a row without another scroll up.
 const FAR = 4;
 /// Entries held at once: those at the other end go, and are asked for again.
 const HELD = 500;
@@ -19,7 +19,7 @@ const HELD = 500;
 const EVERY = 5000;
 /// The dialogs of Pi that pi-mobile shows too: those of an extension's own making stay in the terminal.
 const MIRRORED = ["select", "confirm", "input"];
-const SAFE_TERMINAL = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const SAFE_TERMINAL = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\+[1-9][0-9]?)?$/;
 const AUTH_SUMMARY = { oauth: "OAuth", configured: "configured", missing: "missing" };
 
 const clock = (at) => {
@@ -279,7 +279,7 @@ class Entries {
 /// Where the reader is on the page, in every browser alike: at the end, which is followed, or above
 /// it, where nothing may move.
 class Place {
-  constructor(list, changed) {
+  constructor(list, changed, earlier) {
     this.list = list;
     this.follow = true;
     this.y = scrollY;
@@ -291,7 +291,11 @@ class Place {
       this.y = scrollY;
       return was !== this.follow;
     };
-    const scrolled = () => { if (this.look()) changed(); };
+    const scrolled = () => {
+      const up = scrollY < this.y;
+      if (this.look()) changed();
+      if (up) earlier(true);
+    };
     // The keyboard of a phone takes its room from the page.
     const sized = () => { if (this.follow) this.end(); };
     addEventListener("scroll", scrolled, { passive: true });
@@ -307,7 +311,10 @@ class Place {
   hold() {
     this.look();
     if (this.follow) return () => {};
-    const seen = [...this.list.children].find((c) => c.getBoundingClientRect().bottom > 60);
+    // A leading tool result can move into its call when we prepend a page.
+    const rows = [...this.list.children];
+    const visible = (c) => c.getBoundingClientRect().bottom > 60;
+    const seen = rows.find((c) => !/(^| )(step|steps|tool)( |$)/.test(c.className) && visible(c)) ?? rows.find(visible);
     const top = seen?.getBoundingClientRect().top;
     return () => {
       const by = seen?.isConnected ? seen.getBoundingClientRect().top - top : 0;
@@ -322,7 +329,7 @@ export function talk(id, draw) {
   const list = new Entries();
   const now = h("div.now"); // what is written and done at this moment
   const slot = h("div", null, list.el, now);
-  const place = new Place(list.el, draw);
+  const place = new Place(list.el, draw, older);
   let row = null; // the session as it was last
   let last = null; // the last look
   let coming = []; // looks and earlier pages that the next draw takes in
@@ -333,7 +340,8 @@ export function talk(id, draw) {
   let busy = false;
   let again = false;
   let paging = false;
-  let back = 0; // pages asked for because none before had a word
+  let back = 0;
+  let due = null;
   let paged = null; // why an earlier page did not come
   let closed = false;
   let when = "now";
@@ -341,19 +349,82 @@ export function talk(id, draw) {
   let held = null;
   const box = new Box(id, `${path}/send`, draw, { twice: true, look: () => look(), goes: () => newest() });
   const side = new Console(draw);
+  side.resized = () => { if (place.follow) place.end(); };
   let inPanel = false;
+  const opening = new Opening(id, draw);
   let help = false;
+  let resume = false;
+  let hidden = null;
   let signIn = null;
   const closeSignIn = () => { signIn = null; };
-  const openSignIn = () => { help = false; box.closeVoice(); signIn = { id: "" }; draw(); };
-  const panel = (tab) => { help = false; closeSignIn(); side.show(tab); };
+  const openSignIn = () => { help = resume = false; box.closeVoice(); signIn = { id: "" }; draw(); };
+  const panel = (tab) => { help = resume = false; closeSignIn(); side.show(tab); };
+  const canStart = (p) => opens(p) && !p.archived && reads() === false && !opening.busy && !row?.twice && !error;
+  function start() {
+    const p = project(row.project_id);
+    if (!canStart(p)) { tell("A new session cannot be opened here now."); return; }
+    box.closeVoice();
+    opening.fresh(p, (s) => { location.hash = to.session(s.id); });
+  }
+  async function copyLast() {
+    const message = [...list.items.values()].findLast(({ e }) => e.kind === "assistant" && e.text)?.e;
+    if (apart || !message || message.cut) { tell("No complete recent reply to copy. Go to the newest messages."); return; }
+    try { await navigator.clipboard.writeText(message.text); tell("Copied Pi’s last reply."); }
+    catch { tell("Clipboard unavailable. Select the reply to copy it."); }
+  }
+  const about = () => document.getElementById("about")?.showPopover();
   const commands = new Map([
     ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => { help = false; closeSignIn(); document.getElementById("computer")?.showPopover(); }],
-    ["/login", openSignIn],
+    ["/login", openSignIn], ["/clusters", () => document.getElementById("clusters")?.showPopover()],
+    ["/plans", () => document.getElementById("plans")?.showPopover()], ["/new", start], ["/session", about], ["/model", about], ["/copy", copyLast],
+    ["/resume", () => { closeSignIn(); resume = true; }], ["/hotkeys", () => document.querySelector("button.help")?.click()],
     ["/status", () => { location.hash = "#/"; }],
     ...["usage", "jobs", "machines", "projects"].map((name) => [`/${name}`, () => { location.hash = `#/${name}`; }]),
   ]);
-  box.command = (word) => word === "/help" ? () => { help = true; } : commands.get(word);
+  const available = (word) => word !== "/new" || canStart(project(row?.project_id));
+  box.command = (word) => {
+    if (word === "/help") return () => { help = true; };
+    const run = available(word) && commands.get(word);
+    return run && (() => { help = resume = false; run(); });
+  };
+  const matches = () => {
+    const text = box.text();
+    if (box.way || box.dictating || hidden === text || !/^\/[a-z-]*$/.test(text)) return [];
+    return [...commands.keys(), "/help"].filter((word) => word.startsWith(text) && available(word));
+  };
+  box.shortcutKey = (e) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false;
+    if (e.key !== "Tab") return false;
+    const words = matches();
+    if (words.length === 1 && words[0] !== box.text()) {
+      box.el.value = words[0];
+      box.el.dispatchEvent(new Event("input"));
+      return true;
+    }
+    return false;
+  };
+
+  function suggestions() {
+    if (hidden !== box.text()) hidden = null;
+    const words = matches();
+    if (!words.length && !help) return null;
+    const list = words.length ? words : [...commands.keys()].filter(available);
+    return h("div.tools.commands", { "data-key": "commands", role: "group", "aria-label": "Commands" },
+      h("span.quiet", null, "Web only · not sent to Pi", words.length === 1 && words[0] !== box.text() ? " · Tab to complete" : ""),
+      list.map((word) => button(word, () => {
+        if (words.length) box.shortcut(word);
+        else { help = false; box.command(word)?.(); draw(); }
+      })));
+  }
+
+  function sessions() {
+    return h("div.login-panel", { "data-key": "resume", role: "region", "aria-label": "Open sessions" },
+      h("div.login-head", null, h("b", null, "Open sessions in this project"), button("Close", () => { resume = false; draw(); })),
+      part(use("/sessions"), ({ sessions }) => {
+        const others = sessions.filter((s) => row.project_id && s.project_id === row.project_id && s.id !== id);
+        return others.length ? h("div.rows", null, others.map((s) => sessionRow(s))) : note("quiet", "No other open session in this project.");
+      }), canStart(project(row.project_id)) && button("New session", start));
+  }
 
   async function copyLogin(command) {
     const request = signIn = { id: signIn.id };
@@ -406,7 +477,36 @@ export function talk(id, draw) {
     if (again) { again = false; look(); }
   }
 
+  // A scroll that cannot move any further may still be a request for more.
+  function older(moved = false) {
+    if (moved) back = 0;
+    if (closed || !earlier || paging || paged || due || back >= FAR) return;
+    due = setTimeout(() => {
+      due = null;
+      if (closed || !earlier || paging || paged || coming.length || document.visibilityState !== "visible"
+        || side.covers || side.expanded || document.querySelector?.("dialog[open], :popover-open")) return;
+      const short = innerHeight > 0 && document.documentElement.scrollHeight <= innerHeight + 40;
+      const near = !place.follow && scrollY < Math.max(400, innerHeight);
+      if (list.words && !short && !near) return;
+      back++;
+      page();
+    });
+  }
+  let finger = null;
+  const listeners = {
+    wheel: (e) => { if (e.deltaY < 0) older(true); },
+    touchstart: (e) => { finger = e.touches[0]?.clientY ?? null; },
+    touchmove: (e) => { if (finger !== null && e.touches[0]?.clientY > finger + 10) older(true); },
+    keydown: (e) => {
+      if (e.target?.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(e.target?.nodeName)) return;
+      if (["ArrowUp", "PageUp", "Home"].includes(e.key) || (e.key === " " && e.shiftKey)) older(true);
+    },
+    visibilitychange: () => older(),
+  };
+  for (const [name, hear] of Object.entries(listeners)) addEventListener(name, hear, { passive: true });
+
   async function page() {
+    if (closed || !earlier || paging) return;
     const from = earlier;
     paging = true;
     paged = null;
@@ -414,7 +514,7 @@ export function talk(id, draw) {
     try {
       const got = await get(`${path}?limit=${PAGE}&before=${encodeURIComponent(from)}`);
       if (from === earlier) coming.push(got.reset ? { got, newest: true } : { got, before: true });
-    } catch (e) { paged = e; }
+    } catch (e) { if (from === earlier) paged = e; }
     paging = false;
     if (!closed) draw();
   }
@@ -474,7 +574,7 @@ export function talk(id, draw) {
 
   /// Goes to the end, where a message that is sent and what becomes of it stand.
   function newest() {
-    fresh = 0;
+    fresh = back = 0;
     if (apart) look(true);
     else { place.end(); draw(); }
   }
@@ -529,8 +629,9 @@ export function talk(id, draw) {
     return h("div.box", { "data-key": `at ${id}` },
       (apart || !place.follow) && h("button.newest", { type: "button", "data-key": "newest", onclick: newest }, fresh ? `Newest (${count(fresh)} more)` : "Newest", icon("down")),
       read !== false && standing(),
-      help && h("div.tools.commands", { "data-key": "commands" }, h("span.quiet", null, "Web only · not sent to Pi"),
-        [...commands].map(([word, run]) => button(word, () => { help = false; run(); }))),
+      read === false && !gone() && !row.twice && suggestions(),
+      resume && sessions(),
+      (opening.busy || opening.said) && opening.told({}, "open"),
       signIn && loginPanel(),
       h("div", { "data-key": "why" },
         !gone() && row.asks && row.state === "asking" && note("warn", "Pi waits for an answer in its terminal: ", h("b", null, row.asks.title || row.asks.kind)),
@@ -555,7 +656,8 @@ export function talk(id, draw) {
       row && !side.open && side.tabs(active()),
       row && h("div.about", { id: "about", popover: "auto" }, facts([
         ["Project", row.project_id ? h("a", { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h("code", null, row.directory)],
-        ["Model", known(row.model).split("/").at(-1)],
+        ["Session", canStart(p) && h("button", { type: "button", popovertarget: "about", popovertargetaction: "hide", onclick: start }, "New session")],
+        ["Model", [known(row.model), h("div.quiet", null, "Change with /model in Pi’s terminal.")]],
         ["In a terminal", row.terminal && SAFE_TERMINAL.test(row.terminal) ? h("code", null, `oms --session ${row.terminal}`) : "not one that OMS opened"],
         ["Account", h("button", { type: "button", popovertarget: "about", popovertargetaction: "hide", onclick: openSignIn }, "Sign in to Pi")]])));
   }
@@ -570,7 +672,8 @@ export function talk(id, draw) {
     project: () => row?.project_id,
     up: () => (row?.project_id ? to.project(row.project_id) : "#/"),
     dismiss() {
-      if (help) { help = false; draw(); return true; }
+      if (help || matches().length) { help = false; hidden = box.text(); draw(); return true; }
+      if (resume) { resume = false; draw(); return true; }
       if (signIn) { closeSignIn(); draw(); return true; }
       if (!side.open) return false;
       side.back();
@@ -583,8 +686,6 @@ export function talk(id, draw) {
       const came = coming;
       coming = [];
       came.forEach(take);
-      // Work without a word says little of what it is for.
-      if (came.length && earlier && !paging && !list.words && back < FAR) { back++; setTimeout(page); }
       if (last) current();
       const failed = error && h("div.failed", null, gone() ? note("warn", "This conversation is not open in any Pi now.", elsewhere())
         : silent() ? note("warn", "No answer now: ", error.message, ". It is asked again every few seconds.")
@@ -598,8 +699,9 @@ export function talk(id, draw) {
       return h("div", { class: side.open ? "with-console" : null, "data-key": `desk ${id}` },
         h("div.talk", { "data-key": `talk ${id}` },
         head(),
-        h("div", { "data-key": "early" }, row && earlier && button(paging ? "Loading\u2026" : "Show earlier", page, paging),
-          paged && note("bad", "Could not load what was before: ", paged.message, ".")),
+        h("div", { "data-key": "early" }, row && earlier && (paged
+          ? [note("bad", "Could not load what was before: ", paged.message, "."), button("Retry earlier messages", page)]
+          : paging && h("p.quiet", { role: "status" }, "Loading\u2026"))),
         h("div", { "data-key": "list", "data-slot": "talk", role: "region", "aria-label": "Conversation" }),
         h("div.mines", { "data-key": "mine" }, (row || gone()) && box.messages({ idle: row?.state === "idle", off: gone() || row.twice })),
         h("div", { "data-key": "failed" }, failed || (!row && h("p.note.quiet", { role: "status" }, "Loading\u2026")),
@@ -622,6 +724,7 @@ export function talk(id, draw) {
       }
       if (place.follow) place.end();
       else held();
+      older();
     },
     event(name, e) {
       side.event(name, e);
@@ -632,6 +735,9 @@ export function talk(id, draw) {
     close() {
       closed = true;
       clearInterval(timer);
+      clearTimeout(due);
+      for (const [name, hear] of Object.entries(listeners)) removeEventListener(name, hear);
+      opening.close();
       closeSignIn();
       box.closeVoice();
       side.close();

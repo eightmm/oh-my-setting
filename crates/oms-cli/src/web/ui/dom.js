@@ -12,7 +12,7 @@ export function clean(text) {
     .replace(UNSEEN, (c) => `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
 }
 
-const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown"];
+const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown", "ondragover", "ondragleave", "ondrop"];
 
 /// h("a.row", {href}, "text", node, null): null and false are left out.
 export function h(what, attrs, ...children) {
@@ -43,6 +43,8 @@ const ICONS = {
   inbox: "M4 13l3-8h10l3 8v6H4zM4 13h5l1 3h4l1-3h5",
   projects: "M3 6h6l2 2h10v11H3z",
   machines: "M4 4h16v7H4zM4 13h16v7H4zM7.5 7.5h.01M7.5 16.5h.01",
+  clusters: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  plans: "M11 4a8.5 8.5 0 1 0 9 9h-9zM15 2a7 7 0 0 1 7 7h-7z",
   jobs: "M4 6h16M4 12h9M4 18h7M16 11l5 3.5-5 3.5z",
   usage: "M5 20V11M12 20V4M19 20v-6",
   down: "M7 10l5 5 5-5",

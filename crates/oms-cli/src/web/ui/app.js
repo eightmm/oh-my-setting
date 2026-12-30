@@ -9,7 +9,8 @@ import { mark, note, sidebar, title } from "./parts.js";
 import * as box from "./box.js";
 import { keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
-import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
+import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
+import { clusters } from "./computers.js";
 import { runView } from "./run.js";
 import { talk } from "./talk.js";
 
@@ -21,6 +22,8 @@ const LINKS = [["#/", "Overview", "o"], ["#/inbox", "Inbox", "i"], ["#/projects"
   ["#/machines", "Machines", "m"], ["#/jobs", "Jobs", "j"], ["#/usage", "Usage", "u"]];
 /// What is on screen is asked for again this often, as goals and sessions send no event.
 const EVERY = 60_000;
+/// The popovers beside the brand.
+const PANELS = ["computer", "clusters", "plans"];
 
 let view = null;
 let here = null; // the address the view was made for
@@ -50,7 +53,7 @@ function route() {
     return;
   }
   document.querySelector("#switcher:popover-open")?.hidePopover();
-  document.querySelector("#computer:popover-open")?.hidePopover();
+  for (const id of PANELS) document.querySelector(`#${id}:popover-open`)?.hidePopover();
   const next = parts();
   const same = here && next[0] === "run" && here[0] === "run" && next[1] === here[1];
   const from = here && `#/${here.map(encodeURIComponent).join("/")}`;
@@ -158,6 +161,25 @@ const theme = () => { try { return localStorage.getItem("oms-theme") || "system"
 function setTheme(name) {
   try { localStorage.setItem("oms-theme", name); } catch { /* it then lasts until the page is closed */ }
   document.documentElement.dataset.theme = name;
+}
+
+// Sizes of words, kept in this browser. Who draws the terminal hears the event and fits it anew.
+const SIZES = [["chat", "Chat text"], ["panel", "Panel text"], ["terminal", "Terminal text"]];
+const STEPS = [0.85, 0.95, 1, 1.1, 1.25, 1.4];
+const applySize = (key, size) => document.documentElement.style.setProperty(`--${key}-scale`, String(size));
+const sizes = Object.fromEntries(SIZES.map(([key]) => {
+  let kept;
+  try { kept = Number(localStorage.getItem(`oms-text-${key}`)); } catch { /* the usual size */ }
+  const size = STEPS.includes(kept) ? kept : 1;
+  applySize(key, size);
+  return [key, size];
+}));
+function setSize(key, size) {
+  sizes[key] = size;
+  try { localStorage.setItem(`oms-text-${key}`, String(size)); } catch { /* it then lasts until the page is closed */ }
+  applySize(key, size);
+  if (key === "terminal") dispatchEvent(new Event("oms-text-size"));
+  else draw();
 }
 
 /// The project that the page is about, also where it shows a conversation of it.
@@ -282,6 +304,12 @@ addEventListener("resize", () => {
   applySide();
 });
 
+/// A button and its popover, which is filled, and asks for anything, only while it is open.
+const panel = (id, name, about, drawing, content) => [
+  h("button.side-computer", { type: "button", popovertarget: id, "aria-label": name, title: name }, icon(drawing)),
+  h("div.computer", { id, popover: "auto", "aria-label": about, "data-key": id }, document.querySelector(`#${id}:popover-open`) && content()),
+];
+
 function frame() {
   const over = use("/overview").data;
   const projects = sidebar(over?.projects, inside(), here[0] === "session", here[0] === "session" ? here[1] : null);
@@ -304,9 +332,16 @@ function frame() {
       h("div.head", null,
         h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": "Projects and sessions" }, icon("sessions")),
         h("a.brand", { href: "#/" }, "OMS"),
-        h("button.side-computer", { type: "button", popovertarget: "computer", "aria-label": "Computer", title: "Computer" }, icon("machines")),
-        h("div.computer", { id: "computer", popover: "auto", "aria-label": "Computer resources", "data-key": "computer" },
-          document.querySelector("#computer:popover-open") && resources(inside())),
+        panel("computer", "Computer", "Computer resources", "machines", () => [
+          h("div.more-readings", null, [["clusters", "Clusters"], ["plans", "Plans"]].map(([id, name]) =>
+            h("button", { type: "button", onclick: () => {
+              document.getElementById("computer").hidePopover();
+              document.getElementById(id).showPopover();
+            } }, name))),
+          resources(inside()),
+        ]),
+        panel("clusters", "Clusters", "Clusters", "clusters", clusters),
+        panel("plans", "Plans", "Plans", "plans", remaining),
         h("button.side-toggle", {
           type: "button",
           "data-key": "side-toggle",
@@ -324,6 +359,8 @@ function frame() {
         h("div.tail", null,
           h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
             [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, word)))),
+          SIZES.map(([key, text]) => h("label", null, h("span", null, text), h("select", { "aria-label": text, onchange: (e) => setSize(key, Number(e.target.value)) },
+            STEPS.map((size) => h("option", { value: String(size), selected: size === sizes[key] }, `${Math.round(size * 100)}%`))))),
           h("button.help", { type: "button", onclick: help }, "Keys"),
           h("button", { type: "button", onclick: logout }, "Log out"))),
       h("div.side-resize", {
@@ -400,7 +437,7 @@ function say() {
 
 // Native light dismissal and Escape leave the terminal and its selection alone.
 document.addEventListener("toggle", (e) => {
-  if (e.target.id === "computer") draw();
+  if (PANELS.includes(e.target.id)) draw();
 }, true);
 
 // ---- Live
@@ -464,7 +501,7 @@ setInterval(() => {
 
 // ---- Keys
 
-const KEYS = [["/", "search"], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["j / k", "next, previous row"], ["Enter", "open the row"], ["Ctrl+Enter", "send to Pi"],
+const KEYS = [["/", "search"], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["j / k", "next, previous row"], ["Enter", "send in chat or open a row"], ["Ctrl+Enter / Shift+Enter", "new line in chat"],
   ["Esc", "leave the search, close this, or go up"], ["?", "this list"]];
 
 function help() {

@@ -54,7 +54,25 @@ export function here(reading = use("/resources")) {
 const machine = (m, told) => row("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, m.name,
   m.room && Object.values(m.room).some(Boolean) ? h("span.meters", null, used("CPU", m.room.cpus, (n, all) => `${count(n)} of ${count(all)}`),
     used("Memory", m.room.memory_mb, size), used("GPU", m.room.gpus, (n, all) => `${count(n)} of ${count(all)}`)) : h("span.what", null, said(m)),
-  [told, ill(m, false), m.last?.state !== "available" && stands(m), m.looked_at && h("span.stands", null, "as of ", when(m.looked_at))]);
+  [told, ill(m, false), (m.last?.state !== "available" || ["offline", "replaced"].includes(m.tailscale?.state)) && stands(m), m.looked_at && h("span.stands", null, "as of ", when(m.looked_at))]);
+
+/// The last saved readings, not a request to connect. A cluster's login node is not its capacity.
+export function clusters() {
+  return h("section", null,
+    h("div.title", null, h("h2", null, "Clusters & machines"), h("a", { href: "#/machines" }, "Machines")),
+    part(use("/machines"), ({ machines }) => {
+      const active = machines.filter((m) => !CLOSED.includes(m.state));
+      const off = machines.filter((m) => CLOSED.includes(m.state));
+      return [
+        !machines.length && empty("No machines registered."),
+        active.length > 0 && [h("p.quiet", null, "In use · last saved readings, not a live check"),
+          h("div.rows", null, active.toSorted((a, b) => Number(Boolean(b.scheduler)) - Number(Boolean(a.scheduler)))
+            .map((m) => machine(m, m.scheduler && h("span.tag", null, m.scheduler))))],
+        off.length > 0 && h("details", { "data-key": "inactive" }, h("summary", null, `Not in use (${count(off.length)})`),
+          h("div.rows", null, off.map((m) => h("a.row", { href: to.machine(m.name), "data-key": m.name }, h("b", null, m.name), h("span.quiet", null, m.state))))),
+      ];
+    }));
+}
 
 /// The look at all of them. It goes on, and is told of, wherever the reader is in the page.
 const round = { at: null, no: new Map(), why: null };

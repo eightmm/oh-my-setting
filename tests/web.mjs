@@ -1112,7 +1112,7 @@ async function talking({ post = () => chat.sent, read_only = false, now = {}, ke
   if (!read_only) await until("the box", () => draw().querySelector("textarea"));
   const field = () => page.querySelector("textarea");
   const type = (value) => { field().value = value; field().oninput({ target: field() }); };
-  const press = (more) => field().onkeydown({ key: "Enter", ctrlKey: true, preventDefault() {}, ...more });
+  const press = (more) => field().onkeydown({ key: "Enter", preventDefault() {}, ...more });
   const look = async () => { const n = looks.length; view.reset(); await until("a look", () => looks.length > n); await new Promise((r) => setTimeout(r, 5)); };
   return { view, state, draw, slot, text, field, type, press, look, looks, fail: (how) => { fail = how; },
     mine: () => { draw(); return page.find("mine").map((m) => m.textContent); } };
@@ -1265,6 +1265,18 @@ test("a look that began before a message was sent does not call it missing", asy
   state.sent = [];
   await look();
   assert.match(mine()[0], /Not known whether it arrived\. \u201cSend again\u201d/);
+  view.close();
+});
+
+test("Enter sends only once and not for modifiers, key repeat or IME", async () => {
+  const { type, press, view } = await talking();
+  type("First\nSecond");
+  for (const more of [{ shiftKey: true }, { altKey: true }, { repeat: true }, { isComposing: true }, { keyCode: 229 }]) press(more);
+  assert.deepEqual(sent, []);
+  press();
+  press({ repeat: true });
+  await until("one message", () => sent.length === 1);
+  assert.equal(sent[0].text, "First\nSecond");
   view.close();
 });
 
@@ -1486,7 +1498,12 @@ test("collapsed steps hide raw arguments and metadata while keeping counts, acti
   view.close();
 });
 
-test("a result whose call was on the page before joins it, and no more than 500 entries are held", async () => {
+test("a result whose call was on the page before joins it, and no more than 500 entries are held", async (t) => {
+  const handlers = new Map();
+  t.mock.method(globalThis, "addEventListener", (key, fn) => handlers.set(key, fn));
+  t.mock.method(globalThis, "removeEventListener", (key, fn) => { if (handlers.get(key) === fn) handlers.delete(key); });
+  t.after(() => { globalThis.innerHeight = 0; });
+  const up = () => { globalThis.innerHeight = 800; handlers.get("wheel")({ deltaY: -1 }); };
   const entry = (n) => (n % 2 ? { id: `n${n}`, at: 1, kind: "tool", call: `c${n - 1}`, tool: "bash", text: `out ${n}`, cut: 0, images: 0 }
     : { id: `n${n}`, at: 1, kind: "assistant", text: `text ${n}`, cut: 0, images: 0, calls: [{ id: `c${n}`, name: "bash", args: "command: ls" }] });
   const all = Array.from({ length: 700 }, (_, n) => entry(n));
@@ -1494,6 +1511,7 @@ test("a result whose call was on the page before joins it, and no more than 500 
   const pages = (path) => {
     const [, before] = /before=n(\d+)/.exec(path) ?? [];
     const [, after] = /after=n(\d+)/.exec(path) ?? [];
+    if (before) globalThis.innerHeight = 0; // The new rows have filled the viewport.
     const to = before ? Number(before) : all.length;
     const from = after ? Number(after) + 1 : Math.max(0, to - 49);
     return { ...state, entries: all.slice(from, to), more: from ? `n${from}` : null };
@@ -1507,14 +1525,16 @@ test("a result whose call was on the page before joins it, and no more than 500 
   assert.match(alone.textContent, /out 651/);
   alone.childNodes[0].open = true;
   alone.querySelector = () => alone.childNodes[0];
-  button(draw(), "Show earlier").onclick();
+  assert.ok(!button(draw(), "Show earlier"));
+  up();
   await until("the page before", () => (draw(), slot.textContent.includes("text 602")));
   assert.equal(slot.find("tool").filter((n) => n.textContent.includes("out 651")).length, 0);
   const call = slot.find("call").find((n) => n.textContent.includes("out 651"));
   assert.ok(call.open, "opened as it was");
   for (let i = 0; i < 10; i++) {
-    button(draw(), "Show earlier").onclick();
-    await until("another", () => button(draw(), "Show earlier"));
+    up();
+    const n = 602 - 49 * (i + 1);
+    await until("another", () => (draw(), slot.textContent.includes(`text ${n + n % 2}`)));
   }
   const last = () => slot.find("assistant").at(-1).textContent;
   assert.doesNotMatch(last(), /text 698/);
@@ -1526,6 +1546,7 @@ test("a result whose call was on the page before joins it, and no more than 500 
   await until("the newest", () => /the very last/.test(text()));
   assert.ok(slot.find("assistant").filter((n) => !n.className?.includes("step")).length < 30);
   view.close();
+  assert.equal(handlers.size, 0);
 });
 
 test("a conversation that Pi left names the one that is open there now", async () => {
@@ -2253,8 +2274,8 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
     assert.equal((draw(), field().value), "typed", "what may still change is not in the draft");
     heard.say(0, ["\uc548\ub155\ud558\uc138\uc694", true]);
     heard.say(0, ["\uc548\ub155\ud558\uc138\uc694", true]);
-    field().onkeydown({ key: "Enter", ctrlKey: true, preventDefault() {} });
-    assert.deepEqual(sent, [], "Ctrl+Enter cannot send a partial dictation");
+    field().onkeydown({ key: "Enter", preventDefault() {} });
+    assert.deepEqual(sent, [], "Enter cannot send a partial dictation");
     heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11", false]);
     tap();
     tap();
@@ -2697,6 +2718,41 @@ test("a terminal opens on one click without a modal, avoids duplicate launch, an
   assert.match(view.error, /Invalid terminal frame/);
 });
 
+test("a first Shell click during discovery connects once, and never follows a hidden or changed panel", async (t) => {
+  const { view, state, page, press, all, hide } = panel(t);
+  const begin = () => {
+    page();
+    view.show("terminal");
+    state.slow = Promise.withResolvers();
+    const listing = view.shell();
+    const shell = () => all(page(), "button").find((b) => b.textContent === "Shell");
+    assert.ok(!shell().hasAttribute("disabled"));
+    press("Shell");
+    assert.ok(shell().hasAttribute("disabled"));
+    press("Shell");
+    state.slow.resolve();
+    return listing;
+  };
+  await begin();
+  assert.deepEqual(sent.map((s) => s.action), ["shells", "open"]);
+  assert.equal(view.pane, "%1");
+  view.close();
+  state.shells = [{ slot: 3, pane: "a".repeat(32) }];
+  await begin();
+  assert.deepEqual(sent.slice(-2).map((s) => s.action), ["shells", "view"]);
+  assert.equal(view.pane, state.shells[0].pane);
+  for (const leave of [() => view.show("agents"), () => view.of("p2"), hide, () => view.close()]) {
+    view.close();
+    const before = sent.length;
+    const pending = begin();
+    leave();
+    await pending;
+    document.visibilityState = "visible";
+    assert.deepEqual(sent.slice(before).map((s) => s.action), ["shells"]);
+    assert.equal(view.pane, null);
+  }
+});
+
 test("shell tabs list only, switch by pane id and drop unflushed input before opening another", async (t) => {
   const { view, state, page, press } = panel(t);
   const pane = "a".repeat(32);
@@ -3067,4 +3123,185 @@ test("sidebar session titles avoid raw ids/paths, sanitize text, keep duplicate-
   assert.ok(directLinks.some((a) => a.href === "#/session/m-18" && a["aria-current"] === "page"));
   const cap = p2.find("proj-sessions-all")[0];
   assert.deepEqual([cap.href, cap.textContent], ["#/project/p2", "8 more on project page"]);
+});
+
+test("project page always offers New session for an eligible active project, with Open Pi permissions", async () => {
+  const check = async (open, options = {}, others = [], draftText = "") => {
+    const { view, state, draw, settled } = beside(() => project("p1", () => {}), open, { post: () => chat.opened, ...options });
+    state.others = others;
+    if (draftText) boxes.write("project p1", draftText);
+    await settled();
+    const all = draw();
+    view.close();
+    return { open: Boolean(button(all, "Open Pi here\u2026")), fresh: Boolean(button(all, "New session\u2026")) };
+  };
+  assert.deepEqual(await check([]), { open: true, fresh: false });
+  assert.deepEqual(await check([session()]), { open: false, fresh: true });
+  assert.deepEqual(await check([], {}, [{ terminal: "shop", project_id: "p1" }]), { open: false, fresh: true });
+  assert.deepEqual(await check([], {}, [], "Draft words"), { open: false, fresh: true });
+  assert.deepEqual(await check([], { read_only: true }), { open: false, fresh: false });
+  assert.deepEqual(await check([session()], { read_only: true }), { open: false, fresh: false });
+  assert.deepEqual(await check([], { place: { presence: "gone" } }), { open: false, fresh: false });
+  assert.deepEqual(await check([], { place: { replaced: true } }), { open: false, fresh: false });
+  assert.deepEqual(await check([session()], { place: { archived: true } }), { open: false, fresh: false });
+  assert.equal((await check([], { place: { archived: true } })).fresh, false);
+});
+
+test("New session asks first, sends {fresh:true}, preserves {} reuse, and navigates only to its exact same-project session", async () => {
+  // Default Open Pi still sends {}.
+  const reuse = beside(() => project("p1", () => {}), [], { post: () => ({ result: "opened", terminal: "shop" }) });
+  await reuse.settled();
+  button(reuse.draw(), "Open Pi here\u2026").onclick();
+  button(dialog, "Open Pi").onclick();
+  await until("reuse sent", () => sent.length === 1);
+  assert.deepEqual(sent[0], { path: "/projects/p1/open", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" } });
+  reuse.view.close();
+
+  // New session confirms before posting, sends {fresh:true}, ignores existing/other-project sessions, and opens the exact match.
+  const existing = session({ id: "old", terminal: "shop", project_id: "p1" });
+  const wrongProject = session({ id: "other-proj", terminal: "shop-2", project_id: "p2" });
+  const page = beside(() => project("p1", () => {}), [existing, wrongProject], { post: () => ({ result: "opened", terminal: "shop-2" }) });
+  await page.settled();
+  button(page.draw(), "New session\u2026").onclick();
+  assert.ok(dialog.open);
+  assert.match(dialog.textContent, /Start a new Pi session in shop\?.*\/work\/shop/);
+  assert.deepEqual([sent, location.hash], [[], ""]);
+  button(dialog, "Go back").onclick();
+  assert.ok(!dialog.open);
+  assert.deepEqual(sent, []);
+
+  button(page.draw(), "New session\u2026").onclick();
+  button(dialog, "Start new session").onclick();
+  await until("waiting for fresh terminal", () => /Started as shop-2\. Waiting for it to answer/.test(page.text()));
+  assert.deepEqual(sent, [{ path: "/projects/p1/open", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, fresh: true }]);
+  assert.equal(location.hash, "", "never navigates to existing or other-project session");
+
+  page.state.open = [existing, session({ id: "fresh-2", terminal: "shop-2", project_id: "p1" })];
+  await until("navigated to fresh session", () => location.hash === "#/session/fresh-2");
+  assert.equal(sent.length, 1, "never retries creation");
+  page.view.close();
+});
+
+test("Opening.fresh handles already, missing, duplicate, closed, and timeout without retrying or mis-navigating", async (t) => {
+  const { Opening } = await import(new URL("act.js", ui));
+  const proj = { id: "p1", name: "shop", root: "/work/shop" };
+  const existing = session({ id: "old", terminal: "shop", project_id: "p1" });
+
+  // already: refuses to navigate to reused terminal and does not retry.
+  {
+    const navigated = [];
+    const page = beside(() => project("p1", () => {}), [existing], { post: () => ({ result: "already", terminal: "shop" }) });
+    await page.settled();
+    const opening = new Opening("p1", () => {});
+    opening.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("already reported", () => opening.said?.tone === "warn");
+    assert.match(opening.said.text, /No new session was started: shop was already open/);
+    assert.deepEqual([navigated, sent.length], [[], 1]);
+    opening.close();
+    page.view.close();
+  }
+
+  // missing: reply without a terminal name warns and does not navigate or retry.
+  {
+    const navigated = [];
+    const page = beside(() => project("p1", () => {}), [existing], { post: () => ({ result: "opened", terminal: "  " }) });
+    await page.settled();
+    const opening = new Opening("p1", () => {});
+    opening.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("missing reported", () => opening.said?.tone === "warn");
+    assert.match(opening.said.text, /did not say which terminal/);
+    assert.deepEqual([navigated, sent.length], [[], 1]);
+    opening.close();
+    page.view.close();
+  }
+
+  // duplicate: two same-project conversations on the new terminal, mixed-project on the same terminal, or one marked twice.
+  for (const open of [
+    [existing, session({ id: "a", terminal: "shop-2", project_id: "p1" }), session({ id: "b", terminal: "shop-2", project_id: "p1" })],
+    [existing, session({ id: "a", terminal: "shop-2", project_id: "p1" }), session({ id: "b", terminal: "shop-2", project_id: "p2" })],
+    [existing, session({ id: "a", terminal: "shop-2", project_id: "p1", twice: true })],
+  ]) {
+    const navigated = [];
+    const page = beside(() => project("p1", () => {}), open, { post: () => ({ result: "opened", terminal: "shop-2" }) });
+    await page.settled();
+    const opening = new Opening("p1", () => {});
+    opening.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("duplicate reported", () => opening.said?.tone === "warn");
+    assert.match(opening.said.text.map((x) => (typeof x === "string" ? x : x.textContent)).join(""), /more than one conversation answers there.*oms --session shop-2/);
+    assert.deepEqual([navigated, sent.length], [[], 1]);
+    opening.close();
+    page.view.close();
+  }
+
+  // closed: closing during POST or during polling stops work and never navigates.
+  {
+    const gate = Promise.withResolvers();
+    const navigated = [];
+    const page = beside(() => project("p1", () => {}), [session({ id: "fresh-2", terminal: "shop-2", project_id: "p1" })], {
+      post: async () => { await gate.promise; return { result: "opened", terminal: "shop-2" }; },
+    });
+    await page.settled();
+    const opening = new Opening("p1", () => {});
+    opening.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("post in flight", () => sent.length === 1);
+    asked = [];
+    opening.close();
+    gate.resolve();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(navigated, []);
+    assert.equal(asked.filter((p) => p === "/sessions").length, 0, "does not poll after close");
+    page.view.close();
+
+    // Closed during polling.
+    const polling = beside(() => project("p1", () => {}), [existing], { post: () => ({ result: "opened", terminal: "shop-2" }) });
+    await polling.settled();
+    const opening2 = new Opening("p1", () => {});
+    opening2.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("polling started", () => /Waiting for it to answer/.test(opening2.busy?.text ?? ""));
+    opening2.close();
+    polling.state.open = [existing, session({ id: "fresh-2", terminal: "shop-2", project_id: "p1" })];
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(navigated, []);
+    polling.view.close();
+  }
+
+  // timeout: polling expires without navigating to existing session, and 504 server timeout warns without retrying.
+  {
+    const realTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...rest) => realTimeout(fn, ms === 1000 ? 0 : ms, ...rest);
+    t.after(() => { globalThis.setTimeout = realTimeout; });
+
+    const navigated = [];
+    const page = beside(() => project("p1", () => {}), [existing, session({ id: "other", terminal: "shop-2", project_id: "p2" })], {
+      post: () => ({ result: "opened", terminal: "shop-2" }),
+    });
+    await page.settled();
+    const opening = new Opening("p1", () => {});
+    opening.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("polling timed out", () => opening.said?.tone === "warn");
+    assert.match(opening.said.text.map((x) => (typeof x === "string" ? x : x.textContent)).join(""), /Started as shop-2\. It does not answer yet.*oms --session shop-2/);
+    assert.deepEqual([navigated, sent.length], [[], 1]);
+    opening.close();
+    page.view.close();
+
+    // Server 504 timeout on POST /open.
+    const slow = beside(() => project("p1", () => {}), [existing], {
+      post: () => ({ status: 504, error: { kind: "timeout", message: "tmux does not answer; Pi may have been opened all the same" } }),
+    });
+    await slow.settled();
+    const opening504 = new Opening("p1", () => {});
+    opening504.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("504 reported", () => opening504.said?.tone === "warn");
+    assert.match(opening504.said.text, /tmux does not answer/);
+    assert.deepEqual([navigated, sent.length], [[], 1]);
+    opening504.close();
+    slow.view.close();
+  }
 });

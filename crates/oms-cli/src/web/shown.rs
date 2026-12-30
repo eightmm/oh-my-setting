@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File, Metadata},
-    io::Cursor,
+    io::{Cursor, ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -47,6 +47,9 @@ const KINDS: [&str; 5] = [".pdf", ".png", ".jpg", ".jpeg", ".webp"];
 pub const PICTURE: usize = 3 * 1024 * 1024;
 const PICTURES: usize = 200;
 const DAYS: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Bytes of another file for a conversation, and how many are kept, for as long.
+const ATTACHMENT: usize = 8 * 1024 * 1024;
+const ATTACHMENTS: usize = 64;
 
 pub struct Shown {
     names: Mutex<Names>,
@@ -55,6 +58,9 @@ pub struct Shown {
     places: Arc<Semaphore>,
     /// Pictures for conversations.
     dir: PathBuf,
+    /// Other files have no download endpoint. Serialize eviction and creation.
+    attached: PathBuf,
+    saving: Mutex<()>,
 }
 
 #[derive(Default)]
@@ -142,8 +148,11 @@ impl Shown {
             names: Mutex::default(),
             places: Arc::new(Semaphore::new(PLACES)),
             dir: dir.join("pictures"),
+            attached: dir.join("attachments"),
+            saving: Mutex::new(()),
         };
-        shown.clear();
+        let _ = clear(&shown.dir, PICTURES, plain);
+        let _ = clear(&shown.attached, ATTACHMENTS, attachment_name);
         shown
     }
 
@@ -234,7 +243,7 @@ impl Shown {
         let mut dir = fs::DirBuilder::new();
         let made = dir.recursive(true).mode(0o700).create(&self.dir);
         made.map_err(Failure::from)?;
-        self.clear();
+        clear(&self.dir, PICTURES - 1, plain).map_err(Failure::from)?;
         let id = hex(&random::<16>().map_err(Refusal::from)?);
         let id = format!("{id}.{}", mime.trim_start_matches("image/"));
         write_atomic(&self.dir.join(&id), bytes).map_err(Refusal::from)?;
@@ -250,21 +259,95 @@ impl Shown {
         self.dir.join(id).is_file()
     }
 
-    /// Lets go of those that nobody sends any more.
-    fn clear(&self) {
-        let all = fs::read_dir(&self.dir).into_iter().flatten().flatten();
-        let made = |e: &fs::DirEntry| e.metadata().and_then(|m| m.modified()).ok();
-        let mut all: Vec<_> = all.filter_map(|e| Some((made(&e)?, e.path()))).collect();
-        all.sort();
-        let over = all.len().saturating_sub(PICTURES - 1);
-        let now = SystemTime::now();
-        let old = |at: SystemTime| now.duration_since(at).is_ok_and(|d| d > DAYS);
-        for (n, (at, path)) in all.into_iter().enumerate() {
-            if n < over || old(at) {
-                let _ = fs::remove_file(path);
-            }
+    /// Keeps another file for a conversation, and gives its name there.
+    fn store(&self, bytes: &[u8]) -> Result<Value, Refusal> {
+        let _guard = self.saving.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = &self.attached;
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(dir)
+            && e.kind() != ErrorKind::AlreadyExists
+        {
+            return Err(Failure::from(e).into());
+        }
+        let failed = |e: rustix::io::Errno| Refusal::from(Failure::from(std::io::Error::from(e)));
+        // Not through a link, and what is made goes into what was opened.
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let fd = at::open(dir, flags, Mode::empty()).map_err(failed)?;
+        if at::fstat(&fd).map_err(failed)?.st_mode & 0o077 != 0 {
+            return Err(Refusal::bad("the attachments directory must be private"));
+        }
+        clear(dir, ATTACHMENTS - 1, attachment_name).map_err(Failure::from)?;
+        let id = format!("{}.bin", hex(&random::<16>().map_err(Refusal::from)?));
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let file = at::openat(&fd, &id, flags, Mode::RUSR | Mode::WUSR).map_err(failed)?;
+        let mut file = File::from(file);
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_data()) {
+            let _ = at::unlinkat(&fd, &id, at::AtFlags::empty());
+            return Err(Failure::from(e).into());
+        }
+        Ok(json!({"id": id}))
+    }
+
+    /// Where another file for a conversation is, if it is still here: below `~` if it is there.
+    pub fn attachment(&self, id: &str) -> Option<String> {
+        let place = Place {
+            root: self.attached.clone(),
+            path: id.into(),
+        };
+        let (_, meta) = attachment_name(id).then(|| open(&place))??;
+        let made = meta.modified().ok()?;
+        if meta.nlink() != 1
+            || meta.mode() & 0o177 != 0
+            || !(1..=ATTACHMENT as u64).contains(&meta.len())
+            || made.elapsed().is_ok_and(|d| d > DAYS)
+        {
+            return None;
+        }
+        let path = place.root.join(&place.path);
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let home = home.filter(|h| h.is_absolute() && h.parent().is_some());
+        let below = home.and_then(|h| Some(Path::new("~").join(path.strip_prefix(h).ok()?)));
+        below.unwrap_or(path).to_str().map(Into::into)
+    }
+}
+
+/// Lets go of those that nobody sends any more, and of the oldest beyond `most`.
+fn clear(dir: &Path, most: usize, ours: fn(&str) -> bool) -> std::io::Result<()> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        return Err(std::io::Error::other("invalid attachment directory"));
+    }
+    let mut all = Vec::new();
+    for (n, entry) in fs::read_dir(dir)?.enumerate() {
+        if n >= 2 * PICTURES {
+            return Err(std::io::Error::other(
+                "too many files in the attachment directory",
+            ));
+        }
+        let entry = entry?;
+        if entry.file_name().to_str().is_some_and(ours) && entry.file_type()?.is_file() {
+            all.push((entry.metadata()?.modified()?, entry.path()));
         }
     }
+    all.sort();
+    let over = all.len().saturating_sub(most);
+    let now = SystemTime::now();
+    let old = |at: SystemTime| now.duration_since(at).is_ok_and(|d| d > DAYS);
+    for (n, (at, path)) in all.into_iter().enumerate() {
+        if (n < over || old(at))
+            && let Err(e) = fs::remove_file(path)
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// Whether it can be the name of another file for a conversation.
+pub fn attachment_name(id: &str) -> bool {
+    let digit = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    id.strip_suffix(".bin")
+        .is_some_and(|name| name.len() == 32 && name.bytes().all(digit))
 }
 
 /// Whether it can be the name of a picture for a conversation.
@@ -341,6 +424,23 @@ pub async fn take(
     let _place = act::begin(server, door, known, request.headers())?;
     let bytes = api::sent(request, PICTURE, "image/", api::PICTURE_WAIT).await?;
     let kept = reading(server, move |server| server.shown.keep(&bytes)).await?;
+    Ok(told(StatusCode::OK, kept))
+}
+
+/// Takes another file that a page is to give to a conversation.
+pub async fn attach(
+    server: &Arc<Server>,
+    door: Door,
+    known: &Known,
+    request: Request<Incoming>,
+) -> Result<Reply, Refusal> {
+    let _place = act::begin(server, door, known, request.headers())?;
+    let kind = "application/octet-stream";
+    let bytes = api::sent(request, ATTACHMENT, kind, api::PICTURE_WAIT).await?;
+    if bytes.is_empty() {
+        return Err(Refusal::bad("the file is empty"));
+    }
+    let kept = reading(server, move |server| server.shown.store(&bytes)).await?;
     Ok(told(StatusCode::OK, kept))
 }
 

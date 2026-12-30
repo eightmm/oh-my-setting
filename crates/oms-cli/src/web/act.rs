@@ -138,7 +138,8 @@ enum Act {
     Send(talk::Message),
     Halt(talk::Turn),
     Terminal(console::Action),
-    Open,
+    /// Whether another Pi is asked for, beside one that is open there.
+    Open(bool),
     /// Whether it is to be left out of the list.
     Archive(bool),
     Today,
@@ -147,6 +148,13 @@ enum Act {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Nothing {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Opening {
+    #[serde(default)]
+    fresh: bool,
+}
 
 /// Of the verdicts there are, those that a user gives.
 #[derive(Deserialize)]
@@ -190,7 +198,10 @@ impl Verb {
             Self::Cancel => parse(body, "{}").map(|Nothing {}| Act::Cancel),
             Self::Stop => parse(body, "{}").map(|Nothing {}| Act::Stop),
             Self::Look => parse(body, "{}").map(|Nothing {}| Act::Look),
-            Self::Open => parse(body, "{}").map(|Nothing {}| Act::Open),
+            Self::Open => {
+                let form = "{\"fresh\": true or false, or none}";
+                parse(body, form).map(|Opening { fresh }| Act::Open(fresh))
+            }
             Self::Today => parse(body, "{}").map(|Nothing {}| Act::Today),
             Self::Terminal => {
                 let action: console::Action = parse(body, "a terminal action")?;
@@ -224,7 +235,9 @@ impl Verb {
             Self::Send => {
                 let form = "{\"id\": 32 hex digits, \"text\": TEXT, \"when\": \"now\" or \"after\", \
                             \"first\": {\"boot\": BOOT, \"age\": SECONDS}, or none, \
-                            \"pictures\": 1 to 6 names, or none}";
+                            \"pictures\": 1 to 6 names, or none, \
+                            \"files\": 1 to 6 of {\"id\", \"name\"}, or none; \
+                            6 with the pictures at most}";
                 let what: talk::Message = parse(body, form)?;
                 what.read()?.map(Act::Send).ok_or_else(|| expected(form))
             }
@@ -254,7 +267,7 @@ impl Act {
             Self::Cancel => json!({"act": "cancel"}),
             Self::Stop => json!({"act": "stop"}),
             Self::Look => json!({"act": "look"}),
-            Self::Open => json!({"act": "open"}),
+            Self::Open(_) => json!({"act": "open"}),
             Self::Today => json!({"act": "today"}),
             Self::Terminal(_) => json!({"act":"terminal"}),
             Self::Archive(true) => json!({"act": "archive"}),
@@ -314,7 +327,7 @@ pub async fn act(
             talk::known(id)?;
             Some("session")
         }
-        Act::Open | Act::Archive(_) | Act::Terminal(console::Action::Open { .. }) => {
+        Act::Open(_) | Act::Archive(_) | Act::Terminal(console::Action::Open { .. }) => {
             project::project(server, id).await?;
             Some("project")
         }
@@ -547,7 +560,7 @@ async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
         Act::Tell(what) => talk::tell(server, id, what).await,
         Act::Send(what) => talk::send(server, id, what).await,
         Act::Halt(what) => talk::stop(server, id, what).await,
-        Act::Open => open(server, id).await,
+        Act::Open(fresh) => open(server, id, *fresh).await,
         Act::Archive(yes) => archive(server, id, *yes).await,
         Act::Today => today::ask(server),
     }
@@ -629,8 +642,9 @@ pub(super) fn root(server: &Server, id: &str) -> Result<PathBuf, Refusal> {
     Ok(root)
 }
 
-/// Opens Pi in a project, where OMS knows it to be, or says that it is open there.
-async fn open(server: &Server, id: &str) -> Done {
+/// Opens Pi in a project, where OMS knows it to be, or says that it is open there. A `fresh`
+/// one is another session of its own, or a refusal.
+async fn open(server: &Server, id: &str, fresh: bool) -> Done {
     let root = root(server, id)?;
     // A tmux that hangs takes this one place, and no more of those for all actions.
     let by = Instant::now() + OPEN;
@@ -639,7 +653,7 @@ async fn open(server: &Server, id: &str) -> Done {
         place.map_err(|_| Refusal::busy("another session is being opened; wait for that"))?;
     let work = tokio::task::spawn_blocking(move || {
         let _place = place;
-        session::open_at(&root)
+        session::open_at(&root, fresh)
     });
     let left = by.saturating_duration_since(Instant::now());
     let late = |_| {

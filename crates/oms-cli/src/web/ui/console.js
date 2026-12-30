@@ -1,10 +1,10 @@
 // The panel beside a conversation: its agents, its project, a terminal there and this computer.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
-import { h, icon, known, some } from "./dom.js";
+import { count, h, icon, known, some } from "./dom.js";
 import { post, use } from "./api.js";
 import { button } from "./act.js";
 import { here } from "./computers.js";
-import { command, facts, live, note, part, project as projectOf, runRow, section, to } from "./parts.js";
+import { command, doing, facts, flags, live, mark, note, part, project as projectOf, runRow, section, to } from "./parts.js";
 import { changes, checkout, goals } from "./project.js";
 import { runView } from "./run.js";
 
@@ -21,7 +21,7 @@ const free = (left, all) => `${size(left)} of ${size(all)}`;
 const percent = (n) => (typeof n === "number" ? `${n}%` : "unknown");
 
 const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"]];
-/// Store only the last 100 project choices, never a pane, run, session or terminal contents.
+/// Store only the last 100 project choices and widths, never a pane, run, session or terminal contents.
 const KEY = "oms-panels";
 const MOST = 100;
 let kept = new Map();
@@ -34,7 +34,7 @@ function takePanels() {
     const was = raw && raw.length <= 100000 ? JSON.parse(raw) : [];
     if (Array.isArray(was)) kept = new Map(was.slice(-MOST)
       .filter((e) => Array.isArray(e) && validId(e[0]) && TABS.some(([tab]) => tab === e[2]))
-      .map(([id, open, tab]) => [id, { open: open === true, tab }]));
+      .map(([id, open, tab, width]) => [id, { open: open === true, tab, width: Number.isSafeInteger(width) && width > 0 ? width : undefined }]));
   } catch { /* not stored */ }
 }
 takePanels();
@@ -43,25 +43,33 @@ export function keepPanel(project, panel) {
   if (panel) {
     if (!validId(project)) return;
     takePanels(); // another page of this browser may have written
+    const was = kept.get(project);
     kept.delete(project);
-    kept.set(project, panel);
+    kept.set(project, { ...was, ...panel });
     if (kept.size > MOST) kept.delete(kept.keys().next().value);
   }
   try {
-    localStorage.setItem(KEY, JSON.stringify([...kept].map(([id, { open, tab }]) => [id, open, tab])));
+    localStorage.setItem(KEY, JSON.stringify([...kept].map(([id, { open, tab, width }]) => (width ? [id, open, tab, width] : [id, open, tab]))));
     unsaved = false;
   } catch { unsaved = true; }
 }
 const wide = matchMedia("(min-width: 1001px)");
+// What the split leaves to each side, where the workspace has room for both.
+const LEAST_PANEL = 320;
+const LEAST_CHAT = 360;
 
 // Team membership comes from the run, not its provider, timing or task text. Those that were sent alone stand in one list.
 function roster(runs) {
   const teams = Map.groupBy(runs, (run) => run.group ?? "");
   const active = ([, team]) => team.some(live);
+  const liveFirst = (team) => team.toSorted((a, b) => Number(live(b)) - Number(live(a)));
   return [...teams].sort((a, b) => Number(active(b)) - Number(active(a))).map(([group, team]) => h("div.team", { "data-key": `team ${group}` },
     group && h("h3", { title: group }, "Team \u00b7 ", some(team.length, "agent")),
-    h("div.rows", null, team.map(runRow))));
+    h("div.rows", null, liveFirst(team).map(runRow))));
 }
+
+/// What a panel is about, in one line.
+const top = (name, more) => h("div.title.panel-top", null, h("h2", null, name), more);
 
 export class Console {
   constructor(draw) {
@@ -76,6 +84,9 @@ export class Console {
     this.id = null;
     this.allowed = false;
     this.heard = () => this.seen();
+    this.resized = () => {}; // the conversation got another width by the hand of the reader
+    this.loose = undefined; // the chosen width while no project is known
+    this.desk = this.watch = this.drag = null;
     this.forget();
   }
 
@@ -92,6 +103,7 @@ export class Console {
   unmount() {
     this.display?.dispose();
     this.display = this.slot = this.size = this.frame = null;
+    this.chooseFirst = false;
     this.clip = this.hint = null;
     this.keys = "";
     this.idle = 0;
@@ -118,6 +130,8 @@ export class Console {
   of(project) {
     if (project === this.id) return false;
     const chosen = this.chose; // keep an explicit choice made before the project arrived
+    this.stopDrag();
+    this.loose = undefined;
     if (!chosen) this.close();
     this.id = project;
     this.before = null;
@@ -140,9 +154,138 @@ export class Console {
       keepPanel(this.id, { open: false, tab: this.tab });
     }
     this.open = this.expanded = false;
+    this.unsplit();
     this.run?.view.close();
     this.run = null;
     this.forget();
+  }
+
+  /// The width that was chosen for this project. Without one the panel takes its usual share.
+  get splitWidth() { return validId(this.id) ? kept.get(this.id)?.width : this.loose; }
+
+  choose(width) {
+    if (!validId(this.id)) this.loose = width;
+    else keepPanel(this.id, { open: true, tab: this.tab, width });
+  }
+
+  /// The least and the most that the panel may take of the workspace. Where that is tight, both sides give.
+  bounds() {
+    const room = this.space - this.gap;
+    const min = Math.min(LEAST_PANEL, Math.floor(room / 2));
+    return [min, Math.max(min, Math.floor(room - Math.min(LEAST_CHAT, room / 2)))];
+  }
+
+  clamp(width) {
+    const [min, max] = this.bounds();
+    return Math.round(Math.min(max, Math.max(min, width)));
+  }
+
+  /// Whether there is a split to move: measured, and the panel beside the conversation.
+  get splits() { return Boolean(this.desk) && wide.matches && !this.expanded && this.space > 0; }
+
+  /// Puts the split in place from what was last measured. It draws nothing and reads no layout.
+  fit() {
+    if (!this.desk || !wide.matches || !(this.space > 0)) return this.stopDrag();
+    this.width = this.clamp(this.drag?.width ?? this.splitWidth ?? Math.max(340, this.space * .46));
+    document.documentElement.style.setProperty("--panel-w", `${this.width}px`);
+    const handle = this.desk.querySelector(".split-resize");
+    if (!handle) return;
+    const [min, max] = this.bounds();
+    handle.setAttribute("aria-valuemin", String(min));
+    handle.setAttribute("aria-valuemax", String(max));
+    handle.setAttribute("aria-valuenow", String(this.width));
+    handle.setAttribute("aria-valuetext", `${this.width} pixels`);
+  }
+
+  /// Follows the workspace that is drawn now, or none.
+  split(desk) {
+    if (desk !== this.desk) {
+      this.unsplit();
+      if (!desk || typeof ResizeObserver !== "function") return;
+      this.desk = desk;
+      // The workspace changes with the window and with the navigation at the left.
+      this.watch = new ResizeObserver(([entry]) => {
+        this.space = entry.contentRect.width;
+        this.gap = parseFloat(getComputedStyle(desk).columnGap) || 0;
+        this.fit();
+      });
+      this.watch.observe(desk);
+    }
+    const handle = this.desk?.querySelector(".split-resize");
+    if (!handle) return;
+    // Set here: a redraw leaves them on the node, which its key keeps.
+    handle.onpointerdown = (e) => this.startDrag(e);
+    handle.ondblclick = () => this.setSplit(undefined);
+    this.fit();
+  }
+
+  unsplit() {
+    this.stopDrag();
+    if (!this.desk) return;
+    this.watch.disconnect();
+    this.desk = this.watch = null;
+    this.space = 0;
+    document.documentElement.style.removeProperty("--panel-w");
+  }
+
+  startDrag(e) {
+    if (!this.splits || e.isPrimary === false || (e.pointerType === "mouse" && e.button !== 0)) return;
+    this.stopDrag();
+    e.preventDefault(); // the focus and the selection stay where they are
+    const handle = e.currentTarget;
+    const id = e.pointerId;
+    const from = e.clientX + this.width;
+    const controller = new AbortController();
+    const { signal } = controller;
+    handle.setPointerCapture(id);
+    this.drag = { id, handle, controller, width: this.width, moved: false };
+    document.documentElement.dataset.panelResizing = "true";
+    handle.addEventListener("pointermove", (ev) => {
+      if (ev.pointerId !== id || !this.drag) return;
+      const width = this.clamp(from - ev.clientX);
+      if (width === this.drag.width) return;
+      this.drag.width = width;
+      this.drag.moved = true;
+      this.fit();
+      this.resized();
+    }, { signal });
+    for (const name of ["pointerup", "pointercancel", "lostpointercapture"]) handle.addEventListener(name, (ev) => {
+      if (ev.pointerId === id) this.stopDrag(name === "pointercancel");
+    }, { signal });
+    addEventListener("blur", () => this.stopDrag(), { signal });
+  }
+
+  /// A cancelled drag, or a press that did not move, keeps what was chosen before.
+  stopDrag(cancel = false) {
+    if (!this.drag) return;
+    const { handle, id, controller, width, moved } = this.drag;
+    this.drag = null;
+    controller.abort();
+    if (handle.hasPointerCapture(id)) handle.releasePointerCapture(id);
+    delete document.documentElement.dataset.panelResizing;
+    if (!moved) return;
+    if (!cancel) return this.choose(width);
+    this.fit();
+    this.resized();
+  }
+
+  /// Takes a width at once, or the usual share again.
+  setSplit(width) {
+    this.stopDrag();
+    this.choose(width);
+    this.fit();
+    this.resized();
+  }
+
+  splitKey(e) {
+    if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || !this.splits) return;
+    const [min, max] = this.bounds();
+    const by = e.shiftKey ? 48 : 16;
+    // The separator goes the way of the arrow: to the left the panel grows.
+    const next = { ArrowLeft: this.width + by, ArrowRight: this.width - by, Home: min, End: max }[e.key];
+    if (next === undefined) return;
+    e.preventDefault();
+    this.setSplit(this.clamp(next));
   }
 
   /// One step back: from a run to the list, and from there out of the panel.
@@ -179,7 +322,7 @@ export class Console {
   get covers() { return this.open && !wide.matches; }
 
   seen() {
-    if (!visible()) { clearTimeout(this.timer); this.keys = ""; this.clip = null; }
+    if (!visible()) { clearTimeout(this.timer); this.keys = ""; this.clip = null; this.chooseFirst = false; }
     else if (this.tab !== "terminal" || !this.error) this.read();
   }
 
@@ -212,6 +355,7 @@ export class Console {
 
   /// The terminal owns its DOM, including the IME textarea. Morph leaves this slot alone.
   drawn(main) {
+    this.split(this.open ? main.querySelector(".with-console") : null);
     const panel = this.open && main.querySelector(".console-body");
     if (panel && this.run) this.run.view.drawn(panel);
     if (panel && this.placed !== this.run) {
@@ -230,6 +374,7 @@ export class Console {
     const slot = main.querySelector('[data-slot="pty"]');
     if (!slot) return;
     this.slot = slot;
+    if (!this.frame) this.read(); // Fetch the first screen while the emulator loads.
     import("./terminal.js").then(({ mount }) => {
       if (slot !== this.slot || !slot.isConnected) return;
       this.display = mount(slot, (data, paste) => this.type(data, paste), (cols, rows) => {
@@ -339,7 +484,15 @@ export class Console {
 
   /// No slot: list only. A tab selects a specific live pane, never a replacement in its slot.
   async shell(slot, pane) {
-    if (this.busy || !this.allowed || !this.open || !this.id || this.tab !== "terminal" || !visible()) return;
+    if (!this.allowed || !this.open || !this.id || this.tab !== "terminal" || !visible()) return;
+    if (this.busy) {
+      // A reader can press Shell before the list returns. Never guess which slot is free.
+      if (slot === 1 && !this.shells && !this.chooseFirst) {
+        this.chooseFirst = true;
+        this.draw();
+      }
+      return;
+    }
     if (pane && pane === this.pane && !this.error) return this.display?.focus();
     this.forget(this.shells);
     const epoch = this.epoch;
@@ -357,7 +510,14 @@ export class Console {
       if (e.status === 404 && pane) this.forget();
       else { this.shells = null; this.warn(`Could not access shells: ${e.message}.`); }
     });
-    if (epoch === this.epoch) this.busy = false;
+    if (epoch === this.epoch) {
+      this.busy = false;
+      if (!slot && this.chooseFirst && this.shells) {
+        const first = this.shells[0];
+        return this.shell(first?.slot ?? 1, first?.pane);
+      }
+      this.chooseFirst = false;
+    }
     this.draw();
   }
 
@@ -371,13 +531,16 @@ export class Console {
     const terminal = this.tab === "terminal";
     const expand = this.expanded ? "Restore" : "Expand";
     return h("div.console", { class: `${terminal ? "shell-panel" : ""}${this.expanded ? " expanded" : ""}`,
-      role: "complementary", "aria-label": "Session tools", "data-key": "console" },
+      id: "session-tools", role: "complementary", "aria-label": "Session tools", "data-key": "console" },
       h("div.console-head", null, this.tabs(active),
         h("button.expand", { type: "button", title: expand, "aria-label": expand, onclick: () => {
-          this.expanded = !this.expanded; this.draw(); this.display?.focus();
+          this.stopDrag(); this.expanded = !this.expanded; this.draw(); this.display?.focus();
         } }, icon(this.expanded ? "restore" : "expand")),
         h("button.dismiss", { type: "button", title: "Close", "aria-label": "Close", onclick: () => { this.close(true); this.draw(); } }, icon("close"))),
-      h("div.console-body", { "data-key": `${this.tab} ${this.run?.id ?? ""}` }, this[this.tab](session)));
+      h("div.console-body", { "data-key": `${this.tab} ${this.run?.id ?? ""}` }, this[this.tab](session)),
+      h("div.split-resize", { "data-key": "split-resize", role: "separator", tabindex: "0", "aria-orientation": "vertical",
+        "aria-label": "Resize session tools", "aria-controls": "session-tools",
+        title: "Drag or use arrow keys to resize, double-click to reset", onkeydown: (e) => this.splitKey(e) }));
   }
 
   /// The ways into the panel: in the head of the conversation, and in its own while it is open.
@@ -400,8 +563,12 @@ export class Console {
       part(use(path + older), ({ runs, next }) => {
         const mine = runs.filter((r) => r.session === session);
         const [agents, commands] = [mine.filter((r) => !command(r)), mine.filter(command)];
+        const active = agents.filter(live).length;
         return h("div.inside", { onclick: (e) => this.follow(e) },
-          agents.length ? roster(agents) : note("quiet", this.before ? "No earlier agents." : "No subagents yet. Delegated tasks will appear here."),
+          top("Agents", agents.length > 0 && h("span.quiet", null,
+            `${count(active)} active \u00b7 ${count(agents.length - active)} ended${this.before || next ? " on this page" : ""}`)),
+          agents.length ? roster(agents) : h("div.console-empty", null, icon("agents"),
+            note("quiet", this.before ? "No earlier agents." : "No subagents yet. Delegated tasks will appear here.")),
           commands.length > 0 && section("Commands", null, h("div.rows", null, commands.map(runRow))),
           next && button("Earlier", () => page(next)));
       })];
@@ -411,12 +578,13 @@ export class Console {
     if (!this.id) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
     if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.");
     const shells = this.shells ?? [];
+    const connecting = this.chooseFirst || (this.busy && Boolean(this.shells));
     const free = shells.findIndex((row, i) => row.slot !== i + 1);
     const next = (free < 0 ? shells.length : free) + 1;
     return [
       h("div.programs", { role: "group", "aria-label": "Shells", "data-key": "open" },
         h("div.shells", null, (shells.length ? shells : [{ slot: 1 }]).map(({ slot, pane }) =>
-          h("button", { type: "button", "data-key": `shell-${slot}`, disabled: this.busy || !this.shells,
+          h("button", { type: "button", "data-key": `shell-${slot}`, disabled: connecting || Boolean(this.error && !this.shells),
             "aria-pressed": String(Boolean(pane && this.pane === pane)), onclick: () => this.shell(slot, pane) },
             slot === 1 && shells.length < 2 ? "Shell" : `Shell ${slot}`))),
         shells.length > 0 && h("button.new-shell", { type: "button", title: "New shell", "aria-label": "New shell",
@@ -432,18 +600,32 @@ export class Console {
       this.pane ? h("div.term-view", { "data-key": this.pane, "data-slot": "pty", role: "region", "aria-label": "Terminal screen",
         onkeydown: (event) => event.stopPropagation() })
         : h("div.term-welcome", { "data-key": "none" }, icon("terminal"),
-            this.busy ? "Connecting…" : shells.length ? "Choose a shell above" : "Click Shell to start",
+            connecting ? h("span", { role: "status" }, "Connecting…") : shells.length ? "Choose a shell above"
+              : !this.error && button("Open shell", () => this.shell(1)),
             h("p.quiet", null, "Full access as your user on this computer."),
             h("details", null, h("summary", null, "Shell access and sign-in"), h("p", null, TERMINAL_NOTE))),
     ];
   }
 
-  /// Its files in Git, its goals and what was changed: the same as on its page.
+  /// What is at work in it, its files in Git, its goals and what was changed.
   project() {
+    if (!this.id) return note("quiet", "No project is linked to this conversation.");
     const p = projectOf(this.id);
-    if (!p) return note("quiet", "This conversation belongs to no project.");
+    return p ? this.summary(p) : part(use(`/projects/${encodeURIComponent(this.id)}`), ({ project }) => this.summary(project));
+  }
+
+  summary(p) {
+    const warnings = flags(p).filter(Boolean);
     const files = checkout(p);
-    return [files && facts([["Files", files]], "wide"), goals(p.id, p.root), changes(p.id, p.root), h("p", null, h("a", { href: to.project(p.id) }, "Open the project"))];
+    const aims = goals(p.id, p.root, true);
+    const done = changes(p.id, p.root, true);
+    return [
+      top(known(p.name), h("a", { href: to.project(p.id) }, "Open the project")),
+      warnings.length > 0 && h("div.panel-state", null, warnings),
+      h("div.panel-state", { role: "group", "aria-label": "Work" }, p.waiting > 0 && mark("diamond", some(p.waiting, "decision")), doing(p)),
+      files && facts([["Files", h("div", null, files)]], "wide"), done, aims,
+      !aims && !done && h("div.console-empty", null, icon("projects"), note("quiet", "No goals or recorded changes yet.")),
+    ];
   }
 }
 

@@ -134,7 +134,7 @@ function spent(groups) {
 }
 
 /// What is left of each plan and what a week used, above everything else on the main page.
-function remaining() {
+export function remaining() {
   return h("section.quota", { "data-key": "quota" },
     h("div.title", null, h("h2", null, "Left in your plans"), h("a", { href: "#/usage" }, "Usage")),
     part(use("/usage?days=7&by=provider&plans=1"), ({ summary: s, plans, unreported }) => {
@@ -368,7 +368,7 @@ export function project(id, draw) {
   const opening = new Opening(id, draw);
   const listed = new Actions(id, draw, `/projects/${encodeURIComponent(id)}`);
   let name = id;
-  /// The conversations that are open in it, and a way to open one where there is none.
+  /// The conversations that are open in it, and ways to open one or start a new one.
   const talks = (p) => section("Pi sessions", null, part(use("/sessions"), (d) => {
     const mine = d.sessions.filter((s) => s.project_id === id);
     const old = d.others.filter((o) => o.project_id === id);
@@ -376,13 +376,17 @@ export function project(id, draw) {
     const rest = (p.now?.sessions ?? []).filter((s) => !known.has(s.name));
     const none = !mine.length && !old.length && !rest.length;
     const words = offer(p, opening, draw);
+    const canOpen = !p.archived && opens(p) && reads() === false;
+    const fresh = !none || Boolean(words);
+    const go = (s) => { location.hash = to.session(s.id); };
     return [
       words,
       mine.length > 0 && h("div.rows", null, mine.map((s) => sessionRow(s))),
       old.map(unreached),
       rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at), ". No Pi answers there."))),
       none && empty("None open."),
-      none && !words && opens(p) && reads() === false && h("div.tools", null, button("Open Pi here\u2026", () => opening.ask(p, (s) => { location.hash = to.session(s.id); }), opening.busy)),
+      canOpen && h("div.tools", null, fresh ? button("New session\u2026", () => opening.fresh(p, go), opening.busy)
+        : button("Open Pi here\u2026", () => opening.ask(p, go), opening.busy)),
       opening.told({}, "open"),
       mobile(p),
     ];
