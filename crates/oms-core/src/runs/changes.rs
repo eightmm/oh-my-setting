@@ -164,7 +164,8 @@ impl Manager {
             };
             run.kept = None;
             let copy = Checkout::reopen(&copy, base);
-            let done = self.keep_change(&mut run, copy, None).await.is_ok();
+            let _ = self.keep_change(&mut run, copy, None).await;
+            let done = self.store.is_collected(&run.id);
             let _ = self.decide(&run.id, |saved| {
                 saved.kept = run.kept;
                 if done

@@ -406,8 +406,12 @@ pub async fn update(
     // read/modify/write, including both ends of a handoff, never a Git/CI call.
     let manager = manager.clone();
     crate::blocking(move || {
-        let _one = manager.store.hold("goals.lock", "is updating a goal")?;
-        apply(&manager, request, seen)
+        let one = manager.store.hold("goals.lock", "is updating a goal")?;
+        let mut theirs = None;
+        let done = apply(&manager, request, seen, &mut theirs);
+        drop(one);
+        crate::process::stop_others(theirs.as_slice());
+        done
     })
     .await
 }

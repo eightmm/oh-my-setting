@@ -658,7 +658,7 @@ impl Manager {
 
     /// `cancel` without the wait: with the worker that is left to stop, where the owner is
     /// another process.
-    fn tell(&self, id: &str) -> Result<(RunRecord, Option<ProcessId>)> {
+    pub(crate) fn tell(&self, id: &str) -> Result<(RunRecord, Option<ProcessId>)> {
         let mark = |own: bool| {
             self.store.request_cancel(id).map_err(|e| {
                 let state = if !own {
@@ -697,6 +697,8 @@ impl Manager {
         if run.status.is_live() {
             // Another process owns it: leave a marker, then stop its worker.
             mark(false)?;
+            // Read again: its owner saves the worker first and then looks for the marker.
+            let run = self.store.load(id)?;
             if run.owner.as_ref().is_some_and(process::is_alive) {
                 let child = run.child.clone();
                 return Ok((run, child));
