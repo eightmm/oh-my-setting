@@ -63,9 +63,12 @@ parameters, so that every provider's models can fill them in.
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
 `tool_search` on at the start of each session, since Pi leaves it off unless an
 MCP server needs it (the user's own deferred MCP tools become loadable too). A rule of
-`oms_status` names each of these tools, says to search the exact name with a `limit` of 1
-(Pi ranks an exact name first; without the limit the search finds all of them, by "oms"),
-and gives the rules they carry: earlier changes
+`oms_status` names each of these tools and says to search the exact name with a `limit` of 1
+(Pi ranks an exact name first; without the limit it also finds the others, by "oms").
+For an exact, not yet active OMS declaration, the `tool_call` hook supplies that limit
+when omitted on Pi's built-in search. It checks the current declaration against the
+registered schema; explicit limits, other searches and other extensions are left alone.
+It also explains when to use them: earlier changes
 are found there and not in Git, a handoff is proposed when the context is nearly
 full, and what the user asks to keep is kept and recalled before they are asked again. A rule of a deferred tool would reach the model only once it is loaded. A
 user's `--tools` still decides what is declared. Where Pi has no
