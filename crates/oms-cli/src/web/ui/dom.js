@@ -1,5 +1,5 @@
-// Building and updating the page. Every string from the server passes `clean` here, and
-// becomes a text node or a plain attribute: there is no innerHTML in this folder.
+// Building and updating the page. Server strings pass `clean` here and become text nodes
+// or plain attributes. Even static reports are rebuilt, never inserted as HTML into this page.
 
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[PX^_][^\x1b]*\x1b\\|\x1b[ -/]*[0-~]/g;
 // What `scrub::visible` in the core drops, shown here instead: it could hide words or turn them round.
@@ -12,7 +12,7 @@ export function clean(text) {
     .replace(UNSEEN, (c) => `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
 }
 
-const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown"];
+const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown", "ondragover", "ondragleave", "ondrop", "onbeforetoggle"];
 
 /// h("a.row", {href}, "text", node, null): null and false are left out.
 export function h(what, attrs, ...children) {
@@ -42,7 +42,10 @@ const ICONS = {
   home: "M4 11l8-7 8 7v9h-5v-6H9v6H4z",
   inbox: "M4 13l3-8h10l3 8v6H4zM4 13h5l1 3h4l1-3h5",
   projects: "M3 6h6l2 2h10v11H3z",
+  file: "M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h5",
   machines: "M4 4h16v7H4zM4 13h16v7H4zM7.5 7.5h.01M7.5 16.5h.01",
+  clusters: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+  plans: "M11 4a8.5 8.5 0 1 0 9 9h-9zM15 2a7 7 0 0 1 7 7h-7z",
   jobs: "M4 6h16M4 12h9M4 18h7M16 11l5 3.5-5 3.5z",
   usage: "M5 20V11M12 20V4M19 20v-6",
   down: "M7 10l5 5 5-5",
@@ -53,6 +56,7 @@ const ICONS = {
   more: "M5 12h.01M12 12h.01M19 12h.01",
   sessions: "M3 5h18v14H3zM9 5v14",
   panelClose: "M3 5h18v14H3zM9 5v14M16 9l-3 3 3 3",
+  paste: "M9 5H5v16h14V5h-4M9 3h6v4H9zM9 12h6M9 16h4",
   panelOpen: "M3 5h18v14H3zM9 5v14M14 9l3 3-3 3",
   agents: "M9 3h6v6H9zM12 9v3M5 15v-3h14v3M2 15h6v6H2zM16 15h6v6h-6z",
   mic: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",
@@ -104,6 +108,32 @@ export function morph(have, want) {
     at.remove();
     at = rest;
   }
+}
+
+// Settings and the shell toolbar edit the same browser preference, even in full screen.
+const STEPS = [0.85, 0.95, 1, 1.1, 1.25, 1.4];
+const sizes = {};
+function applySize(key, size) {
+  sizes[key] = size;
+  document.documentElement.style.setProperty(`--${key}-scale`, String(size));
+}
+export function restoreSize(key) {
+  let kept;
+  try { kept = Number(localStorage.getItem(`oms-text-${key}`)); } catch { /* the usual size */ }
+  applySize(key, STEPS.includes(kept) ? kept : 1);
+}
+export function textSize(key, label, draw) {
+  const change = (event) => {
+    const size = Number(event.target.value);
+    if (!STEPS.includes(size)) return;
+    applySize(key, size);
+    try { localStorage.setItem(`oms-text-${key}`, String(size)); } catch { /* for this page only */ }
+    if (key !== "terminal") return draw();
+    for (const picker of document.querySelectorAll('select[data-size="terminal"]')) picker.value = String(size);
+    dispatchEvent(new Event("oms-text-size"));
+  };
+  return h("select", { "data-size": key, "aria-label": label, title: label, onchange: change },
+    STEPS.map((size) => h("option", { value: String(size), selected: size === (sizes[key] ?? 1) }, `${Math.round(size * 100)}%`)));
 }
 
 // Ages are by the server's clock: this device's may differ.

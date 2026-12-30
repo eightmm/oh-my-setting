@@ -1307,8 +1307,26 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
     of(s1, queued);
     let mut failed = record(&rig, "r20", 20, RunStatus::Failed);
     failed.error = Some(oms_core::types::Failure::invalid("SECRET-error"));
+    failed.endpoint = Some("http://localhost/SECRET-address".into());
     of(s1, failed);
+    let git = rig.repo.join(".git").display().to_string();
     let mut done = record(&rig, "r60", 60, RunStatus::Succeeded);
+    done.provider = Some("codex-work".into());
+    done.model = Some("selected-model".into());
+    done.served_model = Some("served-model".into());
+    done.served_mismatch = true;
+    done.effort = Some("high".into());
+    done.endpoint = Some("http://127.0.0.1:8000/SECRET-endpoint".into());
+    done.provider_session = Some("SECRET-session-id".into());
+    done.remote = remote_job(&rig, "r60", 60).remote;
+    if let Some(remote) = done.remote.as_mut() {
+        remote.machine = "gpu-1".into();
+        remote.command = "SECRET-remote-args".into();
+        remote.directory = Some("/SECRET/path".into());
+        remote.computer = Some("SECRET-host".into());
+        remote.device = Some("SECRET-device".into());
+        remote.repository = Some(git.clone());
+    }
     done.task = "the gist\nSECRET-instructions".into();
     done.summary = "SECRET-report".into();
     done.evidence = vec!["SECRET-evidence".into()];
@@ -1325,7 +1343,6 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
     let mut there = remote_job(&rig, "m1", 2);
     there.status = RunStatus::Succeeded;
     // By this it is a job of this project.
-    let git = rig.repo.join(".git").display().to_string();
     there.remote.as_mut().unwrap().repository = Some(git);
     of(s1, there);
     of(
@@ -1363,12 +1380,37 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
         (&queued["status"], &queued["provider"]),
         (&json!("queued"), &Value::Null)
     );
+    assert_eq!(queued.as_object().unwrap().len(), 13, "{queued}");
+    for key in ["served_model", "served_mismatch", "effort", "remote"] {
+        assert!(queued.get(key).is_none(), "{key} in {queued}");
+    }
     assert_eq!(all["runs"][1]["status"], "failed");
+    assert_eq!(all["runs"][1]["local_endpoint"], true);
     assert_eq!(
-        (&done["task"], &done["verified"]["passed"], &done["session"]),
-        (&json!("the gist"), &json!(true), &json!("s-1.a_b"))
+        (
+            &done["task"],
+            &done["verified"]["passed"],
+            &done["session"],
+            &done["provider"],
+            &done["model"],
+            &done["served_model"],
+            &done["served_mismatch"],
+            &done["effort"],
+            &done["remote"],
+        ),
+        (
+            &json!("the gist"),
+            &json!(true),
+            &json!("s-1.a_b"),
+            &json!("codex-work"),
+            &json!("selected-model"),
+            &json!("served-model"),
+            &json!(true),
+            &json!("high"),
+            &json!({"machine": "gpu-1"}),
+        )
     );
-    assert_eq!(done.as_object().unwrap().len(), 13, "{done}");
+    assert_eq!(done.as_object().unwrap().len(), 17, "{done}");
 
     // Without it the list is as ever: commands too, and all of a record.
     let every = web.read(&path);

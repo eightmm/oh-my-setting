@@ -9,7 +9,7 @@ const SIDE = 2000;
 /// From this size on a drawing is sent as a photo, and the most that the server takes.
 const HEAVY = 1.5 * 1024 * 1024;
 const LARGEST = 3 * 1024 * 1024;
-/// Pictures of one message.
+/// Attachments of one message.
 export const MOST = 6;
 /// Files at the one line of some steps.
 const FEW = 4;
@@ -41,12 +41,22 @@ export const held = (session, e) => h("div.pictures", null, Array.from({ length:
 
 /// Those that wait in the box or were sent from it.
 export const added = (pictures, away) => pictures?.length > 0 && h("div.added", null, pictures.map((p, n) =>
-  h("figure", { "data-key": p.id }, image(`${BASE}/pictures/${p.id}`, `Picture ${n + 1} to send`, p),
-    away && h("button", { type: "button", "aria-label": `Take picture ${n + 1} away`, onclick: (e) => away(p, e) }, "\u00d7"))));
+  h("figure", { "data-key": p.id },
+    p.name ? h("figcaption.attached", null, h("b", { title: p.name }, p.name), h("span.quiet", null, bytes(p.size)))
+      : image(`${BASE}/pictures/${p.id}`, `Picture ${n + 1} to send`, p),
+    away && h("button", { type: "button", "aria-label": `Take ${p.name ? "file" : "picture"} ${n + 1} away`, onclick: (e) => away(p, e) }, "\u00d7"))));
 
 /// Gives a picture of the user to OMS, drawn anew: smaller, and without the place where a phone took
 /// it.
 export async function give(file) {
+  if (!file.type.startsWith("image/")) {
+    const { name, size } = file;
+    if (!size || size > 8 * 1024 * 1024) throw Error("Choose a non-empty file up to 8 MiB");
+    if (!name.trim() || /[\\/\x00-\x1f\x7f]/.test(name) || new TextEncoder().encode(name).length > 255) throw Error("Choose a shorter, plain file name");
+    const { id } = await send("/attachments", file.slice(0, size, "application/octet-stream"));
+    if (!/^[a-f0-9]{32}\.bin$/.test(id)) throw Error("The file receipt could not be read");
+    return { id, name, size };
+  }
   let from;
   try { from = await createImageBitmap(file); } catch { throw new Error(`${file.name || "it"} is no picture that this browser can read`); }
   const by = Math.min(1, SIDE / Math.max(from.width, from.height));

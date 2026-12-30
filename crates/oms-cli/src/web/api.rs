@@ -63,7 +63,12 @@ pub const PATCH_READ: usize = 8 * 1024 * 1024;
 /// What is sent and not read.
 pub fn posts(path: &str) -> bool {
     let path = path.strip_prefix(V1);
-    path.is_some_and(|p| matches!(p, "login" | "logout" | "pictures") || act::verb(p).is_some())
+    path.is_some_and(|p| {
+        matches!(
+            p,
+            "login" | "logout" | "pictures" | "attachments" | "report"
+        ) || act::verb(p).is_some()
+    })
 }
 
 pub async fn route(
@@ -106,6 +111,12 @@ pub async fn route(
     }
     if path == "pictures" {
         return shown::take(server, door, &known, request).await;
+    }
+    if path == "attachments" {
+        return shown::attach(server, door, &known, request).await;
+    }
+    if path == "report" {
+        return shown::report(server, door, &known, request).await;
     }
     if let Some((verb, id)) = act::verb(path).or(today.then_some((act::Verb::Today, ""))) {
         return act::act(server, door, known, verb, id, request).await;
@@ -357,7 +368,7 @@ async fn read(
             query.only(&[])?;
             talk::list(server).await
         }
-        ["sessions", id] => talk::show(server, id, &query).await,
+        ["sessions", id] => talk::show(server, id, &query, known).await,
         ["machines"] => {
             query.only(&[])?;
             reading(server, machines).await
@@ -776,13 +787,13 @@ pub async fn sent(
     let kind = kind.and_then(|k| k.to_str().ok()?.split(';').next());
     let kind = kind.unwrap_or_default().trim().to_ascii_lowercase();
     // A form of another page cannot send either.
-    if !kind.starts_with(of) {
+    if kind != of && !(of.ends_with('/') && kind.starts_with(of)) {
         return Err(Refusal::new(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            if of.ends_with('/') {
-                "no_picture"
-            } else {
-                "not_json"
+            match of {
+                "image/" => "no_picture",
+                "application/octet-stream" => "not_file",
+                _ => "not_json",
             },
             format!(
                 "send {of}{}",

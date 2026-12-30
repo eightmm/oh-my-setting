@@ -33,6 +33,7 @@ class Node {
   showModal() { this.open = true; }
   close() { this.open = false; }
   setAttribute(name, value) { this[name] = value; }
+  removeAttribute(name) { delete this[name]; }
   getBoundingClientRect() { return { top: 0 }; }
   get textContent() { return this.data ?? this.childNodes.map((n) => n.textContent).join(""); }
   set textContent(text) { this.replaceChildren(text); }
@@ -96,7 +97,7 @@ const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
 const { diff } = await import(new URL("diff.js", ui));
 const { talk } = await import(new URL("talk.js", ui));
-const { Console } = await import(new URL("console.js", ui));
+const { Console, resources } = await import(new URL("console.js", ui));
 const boxes = await import(new URL("box.js", ui));
 const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refresh, refreshShown, settle } = await import(new URL("api.js", ui));
@@ -1073,7 +1074,7 @@ const ID = chat.session.session.id;
 
 /// The page of a conversation. `now` is what is known there, `post` answers what is sent, and
 /// `reload` is what a browser does to the page.
-async function talking({ post = () => chat.sent, read_only = false, now = {}, keep = false } = {}) {
+async function talking({ post = () => chat.sent, read_only = false, now = {}, keep = false, expand } = {}) {
   sent = [];
   if (!keep) boxes.drop();
   const state = { session: { ...chat.session.session, state: "idle" }, entries: [], more: null, reset: false, live: null, tools: [], sent: [], ...now };
@@ -1085,6 +1086,7 @@ async function talking({ post = () => chat.sent, read_only = false, now = {}, ke
     if (path === "/sessions") return { sessions: state.others ?? [], silent: [], others: [] };
     if (path === "/pi") return { installed: true, answers: true, url: "https://pi.example/" };
     looks.push(path);
+    if (path.includes("?expand=")) return expand(path);
     if (fail) return typeof fail === "function" ? fail() : fail;
     const after = /after=([^&]+)/.exec(path)?.[1];
     const at = state.entries.findIndex((e) => e.id === after);
@@ -1112,7 +1114,7 @@ async function talking({ post = () => chat.sent, read_only = false, now = {}, ke
   if (!read_only) await until("the box", () => draw().querySelector("textarea"));
   const field = () => page.querySelector("textarea");
   const type = (value) => { field().value = value; field().oninput({ target: field() }); };
-  const press = (more) => field().onkeydown({ key: "Enter", ctrlKey: true, preventDefault() {}, ...more });
+  const press = (more) => field().onkeydown({ key: "Enter", preventDefault() {}, ...more });
   const look = async () => { const n = looks.length; view.reset(); await until("a look", () => looks.length > n); await new Promise((r) => setTimeout(r, 5)); };
   return { view, state, draw, slot, text, field, type, press, look, looks, fail: (how) => { fail = how; },
     mine: () => { draw(); return page.find("mine").map((m) => m.textContent); } };
@@ -1268,6 +1270,18 @@ test("a look that began before a message was sent does not call it missing", asy
   view.close();
 });
 
+test("Enter sends only once and not for modifiers, key repeat or IME", async () => {
+  const { type, press, view } = await talking();
+  type("First\nSecond");
+  for (const more of [{ shiftKey: true }, { altKey: true }, { repeat: true }, { isComposing: true }, { keyCode: 229 }]) press(more);
+  assert.deepEqual(sent, []);
+  press();
+  press({ repeat: true });
+  await until("one message", () => sent.length === 1);
+  assert.equal(sent[0].text, "First\nSecond");
+  view.close();
+});
+
 test("nothing is sent while a syllable is composed, and a press ends it first", async () => {
   const { type, press, field, view, draw } = await talking();
   field().heard.compositionstart();
@@ -1355,6 +1369,14 @@ test("messages that are not settled do not grow without an end", async () => {
 test("a turn is stopped by its number, and a message waits for its end if the user says so", async () => {
   let stopped = null;
   const { text, draw, type, press, view, state, look } = await talking({ now: { session: chat.session.session }, post: (_, path) => (path.endsWith("/stop") ? stopped : chat.sent) });
+  const stale = button(draw(), "Stop");
+  assert.equal(button(draw(), "Send"), undefined);
+  press();
+  type("keep this");
+  stale.onclick();
+  assert.deepEqual(sent, [], "neither an empty Enter nor a stale Stop button stops Pi");
+  assert.ok(button(draw(), "Send") && button(draw(), "Stop current response"));
+  type("");
   for (const [answered, words] of [[{ status: 409, result: "refused", why: "this conversation is open in two Pi processes" }, "It was not stopped: this conversation is open in two Pi processes."],
     [{ status: 409, result: "elsewhere", was: null }, "It was not stopped: another conversation is open there now."]]) {
     stopped = answered;
@@ -1373,6 +1395,7 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   assert.equal(reads.childNodes.length, 2);
   reads.onchange({ target: { value: "after" } });
   type("then commit");
+  assert.ok(button(draw(), "Queue"));
   press();
   await until("it is sent", () => sent.length === 2);
   assert.equal(sent[1].when, "after");
@@ -1389,6 +1412,16 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   await until("it can be written to then too", () => sent.length === 3);
   assert.equal(sent[2].when, "now", "the choice is for a turn that goes on");
   assert.doesNotMatch(text(), /asked to stop/);
+  state.session = { ...chat.session.session, turn: chat.stop.turn + 1 };
+  await look();
+  stale.onclick();
+  assert.equal(sent.length, 3, "a previous turn's Stop cannot target this one");
+  type("new turn");
+  button(draw(), "Send").onclick({ detail: 1 });
+  await until("the primary is Stop again", () => button(draw(), "Stop"));
+  button(draw(), "Stop").onclick({ detail: 1 });
+  assert.equal(sent.length, 4, "a second pointer click on Send cannot stop the reply");
+  assert.equal(sent[3].when, "now");
   view.close();
 });
 
@@ -1486,7 +1519,12 @@ test("collapsed steps hide raw arguments and metadata while keeping counts, acti
   view.close();
 });
 
-test("a result whose call was on the page before joins it, and no more than 500 entries are held", async () => {
+test("a result whose call was on the page before joins it, and no more than 500 entries are held", async (t) => {
+  const handlers = new Map();
+  t.mock.method(globalThis, "addEventListener", (key, fn) => handlers.set(key, fn));
+  t.mock.method(globalThis, "removeEventListener", (key, fn) => { if (handlers.get(key) === fn) handlers.delete(key); });
+  t.after(() => { globalThis.innerHeight = 0; });
+  const up = () => { globalThis.innerHeight = 800; handlers.get("wheel")({ deltaY: -1 }); };
   const entry = (n) => (n % 2 ? { id: `n${n}`, at: 1, kind: "tool", call: `c${n - 1}`, tool: "bash", text: `out ${n}`, cut: 0, images: 0 }
     : { id: `n${n}`, at: 1, kind: "assistant", text: `text ${n}`, cut: 0, images: 0, calls: [{ id: `c${n}`, name: "bash", args: "command: ls" }] });
   const all = Array.from({ length: 700 }, (_, n) => entry(n));
@@ -1494,6 +1532,7 @@ test("a result whose call was on the page before joins it, and no more than 500 
   const pages = (path) => {
     const [, before] = /before=n(\d+)/.exec(path) ?? [];
     const [, after] = /after=n(\d+)/.exec(path) ?? [];
+    if (before) globalThis.innerHeight = 0; // The new rows have filled the viewport.
     const to = before ? Number(before) : all.length;
     const from = after ? Number(after) + 1 : Math.max(0, to - 49);
     return { ...state, entries: all.slice(from, to), more: from ? `n${from}` : null };
@@ -1507,14 +1546,16 @@ test("a result whose call was on the page before joins it, and no more than 500 
   assert.match(alone.textContent, /out 651/);
   alone.childNodes[0].open = true;
   alone.querySelector = () => alone.childNodes[0];
-  button(draw(), "Show earlier").onclick();
+  assert.ok(!button(draw(), "Show earlier"));
+  up();
   await until("the page before", () => (draw(), slot.textContent.includes("text 602")));
   assert.equal(slot.find("tool").filter((n) => n.textContent.includes("out 651")).length, 0);
   const call = slot.find("call").find((n) => n.textContent.includes("out 651"));
   assert.ok(call.open, "opened as it was");
   for (let i = 0; i < 10; i++) {
-    button(draw(), "Show earlier").onclick();
-    await until("another", () => button(draw(), "Show earlier"));
+    up();
+    const n = 602 - 49 * (i + 1);
+    await until("another", () => (draw(), slot.textContent.includes(`text ${n + n % 2}`)));
   }
   const last = () => slot.find("assistant").at(-1).textContent;
   assert.doesNotMatch(last(), /text 698/);
@@ -1526,6 +1567,7 @@ test("a result whose call was on the page before joins it, and no more than 500 
   await until("the newest", () => /the very last/.test(text()));
   assert.ok(slot.find("assistant").filter((n) => !n.className?.includes("step")).length < 30);
   view.close();
+  assert.equal(handlers.size, 0);
 });
 
 test("a conversation that Pi left names the one that is open there now", async () => {
@@ -2253,8 +2295,8 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
     assert.equal((draw(), field().value), "typed", "what may still change is not in the draft");
     heard.say(0, ["\uc548\ub155\ud558\uc138\uc694", true]);
     heard.say(0, ["\uc548\ub155\ud558\uc138\uc694", true]);
-    field().onkeydown({ key: "Enter", ctrlKey: true, preventDefault() {} });
-    assert.deepEqual(sent, [], "Ctrl+Enter cannot send a partial dictation");
+    field().onkeydown({ key: "Enter", preventDefault() {} });
+    assert.deepEqual(sent, [], "Enter cannot send a partial dictation");
     heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11", false]);
     tap();
     tap();
@@ -2332,6 +2374,29 @@ test("a denied microphone is reported without the service text and a new attempt
   assert.deepEqual(sent, []);
 });
 
+test("a long Pi draft counts UTF-8 and is never sent in pieces; a worker still takes 16 KiB", async (t) => {
+  const page = await talking();
+  t.after(() => page.view.close());
+  const full = "가".repeat(87_380) + "😀";
+  page.type(full + "가");
+  assert.match(page.text(), /Over 256 KiB by 3 bytes/);
+  page.press();
+  assert.equal(page.field().value, full + "가");
+  assert.deepEqual(sent, []);
+  page.type(full);
+  assert.match(page.text(), /0 bytes left of 256 KiB/);
+  page.press();
+  await until("the whole draft sent", () => sent.length === 1);
+  assert.ok(sent[0].text === full);
+  const run = made(1, { status: "running", finished_at: null, session: ID, provider: "claude", instructions: [] });
+  const worker = beside(() => runView("r1", "report", () => {}), [session()], { run, post: () => chat.told });
+  t.after(() => worker.view.close());
+  await worker.settled();
+  worker.draw().querySelector("textarea").oninput({ target: { value: "가".repeat(5462) } });
+  assert.match(worker.text(), /Over 16 KiB by 2 bytes/);
+  assert.equal(button(worker.draw(), "Tell it")["aria-disabled"], "true");
+});
+
 test("voice input respects IME composition and the message byte limit", async (t) => {
   const page = await dictating(t);
   page.tap();
@@ -2342,13 +2407,13 @@ test("voice input respects IME composition and the message byte limit", async (t
   page.field().heard.compositionend();
   page.type("작성 중");
   await until("the last IME input and dictation", () => (page.draw(), page.field().value === "작성 중 추가"));
-  const long = "a".repeat(16380);
+  const long = "a".repeat(256 * 1024 - 4);
   page.type(long);
   page.tap();
   const more = page.running()[1];
   more.say(0, ["한글", true]);
   more.emit("end");
-  assert.match(page.text(), /exceed 16 KiB/);
+  assert.match(page.text(), /exceed 256 KiB/);
   assert.equal(page.field().value, long);
   assert.deepEqual(sent, []);
 });
@@ -2569,33 +2634,109 @@ function panel(t, project = "p1", allowed = true) {
     if (state.down) throw new TypeError("no server");
     if (path === "/gpu") return { state: "none", cards: [] };
     if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
-    if (["type", "resize"].includes(sent.at(-1)?.action)) state.seq++;
-    return { result: "ok", pane: "%1", seq: state.seq, screen: state.screen, program: "shell", cols: 80, rows: 24, x: 1, y: 1 };
+    if (["type", "paste", "resize"].includes(sent.at(-1)?.action)) state.seq++;
+    const req = sent.at(-1);
+    if (req?.action === "shells") return { result: "ok", shells: state.shells ?? [] };
+    if (req?.action === "close") return { result: "closed", pane: req.pane };
+    return { result: "ok", pane: req?.pane ?? `%${req?.slot}`, seq: state.seq, screen: state.screen, program: "shell", cols: 80, rows: 24, x: 1, y: 1 };
   };
   sent = [];
   asked = [];
+  dialog.replaceChildren();
+  dialog.open = false;
   const view = new Console(() => {});
   t.after(() => { view.close(); delete document.addEventListener; delete document.removeEventListener; delete document.querySelector; document.visibilityState = "visible"; });
-  const page = () => view.render(project, allowed);
+  view.of(project);
+  const page = () => view.render(allowed);
   const all = (node, name) => [...(node.nodeName === name ? [node] : []), ...node.childNodes.flatMap((n) => all(n, name))];
   const press = (text) => all(page(), "button").find((b) => b.textContent === text).onclick?.(); // one that is off has none
   const open = async () => {
     page();
     view.show("terminal");
-    press("Shell");
-    assert.match(dialog.textContent, /shell authority.*login codes.*callback URLs.*sensitive.*host or SSH terminal for \/login/);
-    assert.deepEqual(sent, []);
-    dialog.find("main")[0].onclick();
-    await until("it is open", () => view.pane && !view.flight);
+    await until("it is open", () => view.pane && !view.busy && !view.flight);
   };
-  return { view, state, page, all, press, open, type: (data) => view.type(data), hide: () => { document.visibilityState = "hidden"; listener(); } };
+  const choose = (tab) => all(view.tabs(), "button").find((b) => b["data-tab"] === tab).onclick();
+  // A restored panel is listed by the draw that follows it, not by a choice.
+  const restore = () => { view.show("terminal", true); view.drawn({ querySelector: () => null }); };
+  const actions = () => sent.map((s) => s.action);
+  return { view, state, page, all, press, open, choose, restore, actions, type: (data) => view.type(data), hide: () => { document.visibilityState = "hidden"; listener(); } };
 }
 
-test("a terminal is opened only after a question; resize and key batches have distinct sequences", async (t) => {
-  const { view, state, page, open, type, all } = panel(t);
+test("desktop panel choices belong to a project, not a login, session or a terminal process", async (t) => {
+  const old = globalThis.matchMedia;
+  const storage = globalThis.localStorage;
+  const wide = { matches: true };
+  t.after(() => { globalThis.matchMedia = old; globalThis.localStorage = storage; stored.delete("oms-panels"); stored.delete("oms-panel"); });
+  globalThis.matchMedia = () => wide;
+  stored.set("oms-panel", JSON.stringify({ open: true, tab: "terminal" }));
+  stored.set("oms-panels", JSON.stringify([["a", true, "unknown"], ["b", "true", "project"], null]));
+  const { Console: Desktop } = await import(new URL("console.js?desktop", ui));
+  panel(t, null);
+  const view = new Desktop(() => {});
+  view.of("a");
+  assert.equal(view.open, false, "neither the old global choice nor malformed storage is restored");
+  view.show("terminal");
+  view.pane = "private-pane";
+  view.keys = "private-input";
+  view.of("b");
+  assert.deepEqual([view.open, view.pane, view.keys], [false, null, ""]);
+  view.show("project");
+  view.close(true);
+  view.of("a");
+  assert.deepEqual([view.open, view.tab, view.pane], [true, "terminal", null]);
+  assert.doesNotMatch(stored.get("oms-panels"), /private/);
+  view.close();
+  const next = new Desktop(() => {});
+  next.of("a");
+  assert.deepEqual([next.open, next.tab], [true, "terminal"], "navigation did not save a dismissal");
+  next.of("b");
+  assert.deepEqual([next.open, next.tab], [false, "project"]);
+  wide.matches = false;
+  next.of("a");
+  assert.equal(next.open, false, "a restored panel never covers the conversation on a phone");
+  next.of(null);
+  next.show("agents");
+  wide.matches = true;
+  next.of("a");
+  assert.deepEqual([next.open, next.tab], [true, "agents"], "explicit choice before a late project wins");
+  assert.deepEqual(sent, [], "restoring a terminal never launches a program");
+  globalThis.localStorage = { getItem() { throw Error(); }, setItem() { throw Error(); } };
+  next.show("project");
+  next.of("b");
+  next.of("a");
+  assert.deepEqual([next.open, next.tab], [true, "project"]);
+  next.close();
+});
+
+test("choosing Terminal opens a shell without a second click or a modal, avoids duplicate launch, and keeps distinct sequences", async (t) => {
+  const { view, state, page, press, type, all, choose, actions } = panel(t);
   assert.equal(page(), null);
-  await open();
+  state.slow = Promise.withResolvers();
+  view.show("terminal");
+  assert.equal(dialog.open, false);
+  assert.equal(dialog.textContent, "");
+  assert.equal(view.busy, true);
+  const programs = all(page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent));
+  assert.deepEqual(programs.map((b) => b.textContent), ["Shell"]);
+  choose("terminal");
+  view.show("terminal");
+  press("Shell");
+  press("Shell");
+  await view.shell(2);
+  state.slow.resolve();
+  state.slow = null;
+  await until("it is open", () => view.pane && !view.flight && !view.busy);
+  assert.deepEqual(actions(), ["shells", "open"]);
+  let focused = 0;
+  view.display = { focus: () => { focused++; }, paint: () => false, dispose: () => {} };
+  press("Shell");
+  assert.equal(focused, 1);
+  choose("terminal");
+  await until("read again", () => !view.flight);
+  assert.deepEqual(actions(), ["shells", "open", "view"], "choosing it again only reads the screen");
+  assert.match(page().textContent, /host shell authority.*passwords.*login codes.*callback URLs.*host or SSH terminal for \/login/);
   assert.equal(all(page(), "input").length, 0);
+  const before = sent.length;
   view.size = { cols: 110, rows: 30 };
   state.slow = Promise.withResolvers();
   const first = view.read();
@@ -2605,8 +2746,8 @@ test("a terminal is opened only after a question; resize and key batches have di
   await view.read();
   type("\x1b[A"); type("\r");
   await view.read();
-  assert.deepEqual(sent.map(({ path, headers, ...body }) => body), [
-    { action: "open", program: "shell" },
+  assert.deepEqual([sent[1], ...sent.slice(before)].map(({ path, headers, ...body }) => body), [
+    { action: "open", program: "shell", slot: 1 },
     { action: "resize", cols: 110, rows: 30, pane: "%1", seq: 0 },
     { action: "type", data: "ls한", pane: "%1", seq: 1 },
     { action: "type", data: "\x1b[A\r", pane: "%1", seq: 2 },
@@ -2621,6 +2762,183 @@ test("a terminal is opened only after a question; resize and key batches have di
   assert.match(view.error, /Invalid terminal frame/);
 });
 
+test("discovery for a chosen Terminal connects once, and never follows a hidden, changed or logged out panel", async (t) => {
+  const { view, state, page, press, all, hide, choose, actions } = panel(t);
+  const begin = () => {
+    page();
+    state.slow = Promise.withResolvers();
+    choose("terminal");
+  };
+  const finish = async () => {
+    state.slow.resolve();
+    state.slow = null;
+    await until("settled", () => !view.flight && !view.busy);
+  };
+  const since = (before) => actions().slice(before);
+
+  begin();
+  const shell = () => all(page(), "button").find((b) => b.textContent === "Shell");
+  press("Shell");
+  assert.ok(shell().hasAttribute("disabled"));
+  press("Shell");
+  view.show("terminal");
+  await finish();
+  assert.deepEqual(actions(), ["shells", "open"]);
+  assert.equal(view.pane, "%1");
+
+  view.close();
+  state.shells = [{ slot: 3, pane: "a".repeat(32) }, { slot: 5, pane: "b".repeat(32) }];
+  let before = sent.length;
+  begin();
+  await finish();
+  assert.deepEqual(since(before), ["shells", "view"], "the first live shell, not a new one");
+  assert.equal(view.pane, state.shells[0].pane);
+  state.shells = [];
+
+  // Away and back while the list is on its way is still one discovery.
+  view.close();
+  before = sent.length;
+  begin();
+  choose("agents");
+  choose("terminal");
+  await finish();
+  assert.deepEqual(since(before), ["shells", "open"]);
+
+  // A discovery that waits behind a dropped one goes out after it, once.
+  view.close();
+  before = sent.length;
+  begin();
+  view.close();
+  choose("terminal");
+  choose("terminal");
+  assert.deepEqual(since(before), ["shells"], "one request at a time");
+  await finish();
+  await until("the queued discovery", () => view.pane && !view.flight && !view.busy);
+  assert.deepEqual(since(before), ["shells", "shells", "open"]);
+
+  const leaves = {
+    tab: () => choose("agents"), project: () => view.of("p2"), hidden: hide,
+    close: () => view.close(), logout: () => view.render(false),
+  };
+  for (const [name, leave] of Object.entries(leaves)) {
+    for (const queued of [false, true]) {
+      view.of("p1");
+      view.close();
+      before = sent.length;
+      begin();
+      if (queued) { view.close(); choose("terminal"); }
+      leave();
+      await finish();
+      document.visibilityState = "visible";
+      await new Promise((r) => setImmediate(r));
+      assert.deepEqual(since(before), ["shells"], `${name}, queued: ${queued}`);
+      assert.equal(view.pane, null, name);
+    }
+  }
+});
+
+test("a restored terminal lists only; shell tabs switch by pane id, drop unflushed input, and a choice reopens the first", async (t) => {
+  const { view, state, page, press, choose, restore, actions } = panel(t);
+  const pane = "a".repeat(32);
+  state.shells = [{ slot: 1, pane }, { slot: 3, pane: "b".repeat(32) }];
+  page();
+  restore();
+  await until("listed", () => view.shells && !view.busy);
+  assert.deepEqual(actions(), ["shells"]);
+  assert.equal(view.pane, null);
+  press("Shell 1");
+  await until("shell one", () => view.pane === pane && !view.busy);
+  view.type("discard");
+  press("+");
+  await until("new shell", () => view.pane === "%2" && !view.busy);
+  assert.equal(view.keys, "");
+  assert.deepEqual(view.shells.map((s) => s.slot), [1, 2, 3]);
+  press("Shell 1");
+  await until("first shell again", () => view.pane === pane && !view.busy);
+  press("Shell 3");
+  await until("third shell", () => view.pane === "b".repeat(32) && !view.busy);
+  assert.deepEqual(sent.slice(1).map(({ path, headers, ...body }) => body), [
+    { action: "view", pane }, { action: "open", program: "shell", slot: 2 }, { action: "view", pane }, { action: "view", pane: "b".repeat(32) },
+  ]);
+  let before = sent.length;
+  choose("agents");
+  choose("terminal");
+  await until("read", () => !view.flight && !view.busy);
+  assert.equal(view.pane, "b".repeat(32), "the selected shell stays");
+  assert.deepEqual(actions().slice(before), ["view"]);
+  view.close();
+  before = sent.length;
+  choose("terminal");
+  await until("reopened", () => view.pane === pane && !view.flight && !view.busy);
+  assert.deepEqual(actions().slice(before), ["shells", "view"]);
+  view.of("other");
+  assert.deepEqual([view.pane, view.shells, view.keys], [null, null, ""]);
+});
+
+test("a tab closes its own shell once, never by slot or by replay after a lost reply", async (t) => {
+  const { view, state, page, all, open, type, actions } = panel(t);
+  await open();
+  const close = (slot) => all(page(), "button").find((b) => b["aria-label"] === `Close shell ${slot}`).onclick;
+  const old = close(1);
+  state.slow = Promise.withResolvers();
+  type("x");
+  const write = view.read();
+  const end = old();
+  old();
+  state.slow.resolve();
+  await Promise.all([write, end]);
+  assert.deepEqual(actions(), ["shells", "open", "type", "close"]);
+  assert.equal(sent.at(-1).seq, 1, "wait for the write, then use its new sequence");
+  assert.equal(view.open, false);
+  await open();
+  old();
+  assert.deepEqual(actions().slice(4), ["shells", "open"], "old handler cannot close the replacement");
+  state.down = true;
+  await close(1)();
+  assert.match(view.error, /Could not confirm shell closure/);
+  state.down = false;
+  await view.read();
+  assert.deepEqual(actions().slice(-2), ["close", "view"]);
+});
+
+test("clipboard reads require a click and cannot arrive after typing, hiding or switching panels", async (t) => {
+  const { view, page, all, open, hide } = panel(t);
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+    else delete globalThis.navigator;
+  });
+  let reads = 0;
+  const pending = Promise.withResolvers();
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: {
+    readText: () => { reads++; return pending.promise; },
+  } } });
+  await open();
+  const received = [];
+  view.display = { focus() {}, paste: (value) => received.push(value), dispose() {} };
+  view.slot = { contains: () => true };
+  const paste = () => all(page(), "button").find((b) => b["aria-label"] === "Paste text").onclick();
+  assert.equal(reads, 0);
+  const first = paste();
+  await paste();
+  assert.equal(reads, 1, "a pending read is not repeated");
+  view.type("ok");
+  view.type("한".repeat(87_382), true);
+  assert.equal(view.keys, "ok");
+  assert.match(view.hint, /Nothing pasted/);
+  assert.equal(view.error, null);
+  const second = paste();
+  hide();
+  document.visibilityState = "visible";
+  const third = paste();
+  view.show("agents");
+  pending.resolve("late text");
+  await Promise.all([first, second, third]);
+  assert.deepEqual(received, []);
+  assert.equal(reads, 3);
+  assert.equal(sent.length, 2);
+});
+
 test("an input without an answer is discarded and is not sent again", async (t) => {
   const { view, state, page, press, open, type } = panel(t);
   await open();
@@ -2631,11 +2949,92 @@ test("an input without an answer is discarded and is not sent again", async (t) 
   assert.match(page().textContent, /may or may not have reached/);
   assert.equal(view.keys, "");
   type("\r");
-  assert.equal(sent.length, 2);
+  assert.equal(sent.length, 3);
   state.down = false;
   press("Read the screen again");
   await until("read", () => !view.error);
-  assert.deepEqual(sent.map((s) => s.action), ["open", "type", "view"]);
+  assert.deepEqual(sent.map((s) => s.action), ["shells", "open", "type", "view"]);
+});
+
+/// An open shell on a still clock: timers are only noted, and each look is asked for by hand.
+async function paced(t) {
+  const page = panel(t);
+  await page.open();
+  const clock = { now: 1000, delay: null };
+  t.mock.method(performance, "now", () => clock.now);
+  t.mock.method(globalThis, "setTimeout", (_, delay) => { clock.delay = delay; return 0; });
+  const look = async () => { await page.view.read(); return clock.delay; };
+  return { ...page, clock, look };
+}
+
+test("a long clipboard write stays between earlier and later keys, and is dropped on hide or failure", async (t) => {
+  const { view, look, type, actions, hide, state } = await paced(t);
+  const data = "한".repeat(87_381) + "!";
+  type("a");
+  view.type(data, true);
+  type("\r");
+  for (let i = 0; i < 3; i++) await look();
+  assert.deepEqual(actions().slice(-3), ["type", "paste", "type"]);
+  assert.ok(sent.at(-2).data === data && sent.at(-1).data === "\r");
+  view.type(data, true);
+  hide();
+  assert.equal(view.insert, null);
+  document.visibilityState = "visible";
+  state.down = true;
+  view.type(data, true);
+  type("\r");
+  await look();
+  assert.ok(view.error && !view.insert && !view.keys);
+});
+
+test("a stale write frame gets one quick look without chasing a quiet or streaming screen", async (t) => {
+  const { view, clock, look, type, hide } = await paced(t);
+  assert.equal(await look(), 170, "without input the backoff is as before");
+  type("x");
+  const delays = [await look()];
+  for (let i = 0; i < 7; i++) delays.push(await look());
+  assert.deepEqual(delays, [10, 150, 170, 255, 340, 425, 510, 595]);
+  for (let i = 0; i < 30; i++) await look();
+  assert.equal(clock.delay, 1500);
+  view.display = { paint: () => true, dispose() {}, focus() {} };
+  clock.now += 100;
+  type("y");
+  const busy = [await look()];
+  for (let i = 0; i < 30; i++) busy.push(await look());
+  assert.deepEqual(busy, Array(31).fill(85));
+  type("z");
+  await look();
+  hide();
+  assert.deepEqual([view.idle, view.keys], [0, ""]);
+});
+
+test("keys that waited go with the answer, apart from Ctrl+C, within the write rate and between sizes", async (t) => {
+  const { view, state, clock, look, type, actions } = await paced(t);
+  const during = async (act) => {
+    state.slow = Promise.withResolvers();
+    const reading = view.read();
+    act();
+    state.slow.resolve();
+    state.slow = null;
+    await reading;
+    return clock.delay;
+  };
+  type("a");
+  assert.equal(clock.delay, 8);
+  assert.equal(await during(() => { clock.now += 50; type("b"); }), 0, "queued behind a slow answer");
+  assert.equal(await during(() => { clock.now += 5; type("c"); }), 15, "20 ms from one write to the next");
+  clock.now += 100;
+  await look();
+  type("\x03");
+  type("after");
+  assert.equal(await during(() => { clock.now += 50; }), 20);
+  await look();
+  const before = actions().length;
+  view.size = { cols: 90, rows: 20 };
+  await during(() => { type("d"); view.size = { cols: 91, rows: 20 }; });
+  await look();
+  await look();
+  assert.deepEqual(actions().slice(before), ["resize", "type", "resize"]);
 });
 
 test("changing panels drops unsent keys and stale views cannot revive a revoked pane", async (t) => {
@@ -2647,11 +3046,11 @@ test("changing panels drops unsent keys and stale views cannot revive a revoked 
   state.slow = Promise.withResolvers();
   view.show("terminal");
   const reading = view.flight;
-  view.render("p1", false);
+  view.render(false);
   state.slow.resolve();
   await reading;
   assert.deepEqual([view.pane, view.frame, view.keys], [null, null, ""]);
-  assert.deepEqual(sent.map((s) => s.action), ["open", "view"]);
+  assert.deepEqual(sent.map((s) => s.action), ["shells", "open", "view"]);
 });
 
 test("a panel asks nothing while hidden or closed, and close forgets the terminal", async (t) => {
@@ -2674,7 +3073,7 @@ test("Agents uses just the visible session page, including on a read-only login"
     { ...run, id: "r1" }, { ...run, id: "r2", status: "succeeded", verified: { passed: false } },
     { ...run, id: "r3", session: "s-10", task: "Another session" }, { ...run, id: "r4", action: "remote", task: "A command" },
   ], next: "1.r2" } : { runs: [{ ...run, id: "r5", status: "cancelled" }], next: null };
-  const draw = () => { begin(); const node = view.render("p1", false, "s-1"); settle(); return node; };
+  const draw = () => { begin(); const node = view.render(false, "s-1"); settle(); return node; };
   assert.equal(draw(), null);
   assert.deepEqual(asked, []);
   view.show("agents");
@@ -2697,7 +3096,7 @@ test("a run is read in the panel, beside the conversation, and one step back lea
   const { view } = panel(t);
   const run = made(1, { id: "r1", session: "s-1", status: "succeeded", provider: "sample", task: "Review" });
   answer = (path) => (path.startsWith("/projects/p1/runs") ? { runs: [run], next: null } : path === "/runs/r1" ? { run, seq: 1 } : {});
-  const draw = () => { begin(); const node = view.render("p1", false, "s-1"); settle(); return node; };
+  const draw = () => { begin(); const node = view.render(false, "s-1"); settle(); return node; };
   view.show("agents");
   const press = (href, more = {}) => {
     let kept = true;
@@ -2723,11 +3122,21 @@ test("without permission or a project no terminal is offered, and unknown resour
   const denied = panel(t, "p1", false);
   denied.page();
   denied.view.show("terminal");
+  denied.choose("terminal");
+  denied.restore();
   assert.match(denied.page().textContent, /no permission/);
-  denied.view.render(null, true);
-  assert.match(denied.view.render(null, true).textContent, /no project/);
-  denied.view.show("resources");
-  const shown = () => { begin(); const { textContent } = denied.view.render(null, true); settle(); return textContent; };
+  assert.deepEqual(denied.all(denied.page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent)), []);
+  await denied.view.shell(1);
+  await denied.view.shell();
+  assert.equal(dialog.open, false);
+  denied.view.of(null);
+  denied.view.show("terminal");
+  assert.match(denied.view.render(true).textContent, /no project/);
+  denied.choose("terminal"); // permitted now, and still without a project
+  await denied.view.shell(1);
+  denied.view.show("agents");
+  await denied.view.shell(1);
+  const shown = () => { begin(); const textContent = resources(null).filter(Boolean).map((n) => n.textContent).join(" "); settle(); return textContent; };
   await until("read", () => /1, unknown, 3/.test(shown()));
   assert.match(shown(), /This computer.*Memory.*unknown.*Swap free.*unknown of unknown.*CPU unknown, I\/O unknown/);
   assert.deepEqual(sent, []);
@@ -2739,6 +3148,10 @@ test("a project is archived and restored only after a question, and not while it
   let readOnly = false;
   answer = (path, init) => {
     if (init.method === "POST") {
+      if (path.endsWith("pin")) {
+        place.pinned = path.endsWith("/pin");
+        return { result: place.pinned ? "pinned" : "unpinned" };
+      }
       place.archived = path.endsWith("/archive");
       return { result: place.archived ? "archived" : "restored" };
     }
@@ -2781,6 +3194,12 @@ test("a project is archived and restored only after a question, and not while it
   await offered("Archive\u2026");
   assert.deepEqual(sent.map((s) => [s.path, s.headers["X-OMS-Act"]]), [["/projects/p1/archive", "1"], ["/projects/p1/unarchive", "1"]]);
 
+  await (await offered("Pin project")).onclick();
+  await offered("Unpin project");
+  assert.match(draw().textContent, /cannot be archived while it is pinned/);
+  await (await offered("Unpin project")).onclick();
+  await offered("Pin project");
+  assert.deepEqual(sent.slice(2).map((s) => [s.path, s.headers["X-OMS-Act"]]), [["/projects/p1/pin", "1"], ["/projects/p1/unpin", "1"]]);
   open = [{ id: "s", project_id: "p1", pid: 1, state: "idle", directory: "/work" }];
   refreshShown();
   await until("why not", () => /cannot be archived while a session is open in it/.test(draw().textContent));
@@ -2824,7 +3243,7 @@ test("the sidebar nests session links with exact current state, status dots, and
   await until("sessions loaded", () => draw("p1", true, "s-idle").find("proj-session").length > 0);
   assert.deepEqual([...new Set(asked)].sort(), ["/overview", "/sessions"]);
 
-  const nav = draw("p1", true, "s-idle");
+  let nav = draw("p1", true, "s-idle");
   const row = (id) => nav.childNodes.find((n) => n["data-key"] === id);
 
   // Project link stays clickable and never contains nested links or summaries.
@@ -2864,6 +3283,27 @@ test("the sidebar nests session links with exact current state, status dots, and
   assert.equal(p4Fold.open, true);
   // Fresh render (as after navigating away and back) also recalls the unfolded state.
   assert.equal(draw("p2", false).childNodes.find((n) => n["data-key"] === "p4").find("proj-sessions-fold")[0].open, "");
+
+  // Folding does not navigate or hide a decision. A pin changes the order, not the fold key.
+  const redraw = () => { nav = draw("p1", true, "s-idle", { redraw }); };
+  redraw();
+  row("p1").find("proj-toggle")[0].onclick();
+  assert.equal(row("p1").find("proj-toggle")[0]["aria-expanded"], "false");
+  assert.equal(row("p1").find("proj-session").length, 0);
+  assert.match(row("p1").find("proj-status")[0].title, /1 asking.*1 run/);
+  assert.deepEqual(JSON.parse(stored.get("oms-projs-collapsed")), ["p1"]);
+  projects[1].pinned = true;
+  button(nav, "Collapse all").onclick();
+  assert.equal(nav.find("proj-session").length, 0);
+  assert.equal(nav.find("proj-link")[0].href, "#/project/p2");
+  assert.match(row("p2").find("proj-status")[0].title, /1 working/);
+  button(nav, "Current only").onclick();
+  assert.equal(nav.find("proj-session").length, 2);
+  assert.equal(row("p1").find("proj-session")[1]["aria-current"], "page");
+  button(nav, "Collapse all").onclick();
+  button(nav, "Expand all").onclick();
+  assert.equal(nav.find("proj-session").length, sessions.length);
+  assert.equal(stored.get("oms-projs-collapsed"), "[]");
 
   // Legacy 3-arg call never guesses a current session.
   const legacy = draw("p1", true);
@@ -2921,4 +3361,331 @@ test("sidebar session titles avoid raw ids/paths, sanitize text, keep duplicate-
   assert.ok(directLinks.some((a) => a.href === "#/session/m-18" && a["aria-current"] === "page"));
   const cap = p2.find("proj-sessions-all")[0];
   assert.deepEqual([cap.href, cap.textContent], ["#/project/p2", "8 more on project page"]);
+});
+
+test("project page always offers New session for an eligible active project, with Open Pi permissions", async () => {
+  const check = async (open, options = {}, others = [], draftText = "") => {
+    const { view, state, draw, settled } = beside(() => project("p1", () => {}), open, { post: () => chat.opened, ...options });
+    state.others = others;
+    if (draftText) boxes.write("project p1", draftText);
+    await settled();
+    const all = draw();
+    view.close();
+    return { open: Boolean(button(all, "Open Pi here\u2026")), fresh: Boolean(button(all, "New session\u2026")) };
+  };
+  assert.deepEqual(await check([]), { open: true, fresh: false });
+  assert.deepEqual(await check([session()]), { open: false, fresh: true });
+  assert.deepEqual(await check([], {}, [{ terminal: "shop", project_id: "p1" }]), { open: false, fresh: true });
+  assert.deepEqual(await check([], {}, [], "Draft words"), { open: false, fresh: true });
+  assert.deepEqual(await check([], { read_only: true }), { open: false, fresh: false });
+  assert.deepEqual(await check([session()], { read_only: true }), { open: false, fresh: false });
+  assert.deepEqual(await check([], { place: { presence: "gone" } }), { open: false, fresh: false });
+  assert.deepEqual(await check([], { place: { replaced: true } }), { open: false, fresh: false });
+  assert.deepEqual(await check([session()], { place: { archived: true } }), { open: false, fresh: false });
+  assert.equal((await check([], { place: { archived: true } })).fresh, false);
+});
+
+test("New session asks first, sends {fresh:true}, preserves {} reuse, and navigates only to its exact same-project session", async () => {
+  // Default Open Pi still sends {}.
+  const reuse = beside(() => project("p1", () => {}), [], { post: () => ({ result: "opened", terminal: "shop" }) });
+  await reuse.settled();
+  button(reuse.draw(), "Open Pi here\u2026").onclick();
+  button(dialog, "Open Pi").onclick();
+  await until("reuse sent", () => sent.length === 1);
+  assert.deepEqual(sent[0], { path: "/projects/p1/open", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" } });
+  reuse.view.close();
+
+  // New session confirms before posting, sends {fresh:true}, ignores existing/other-project sessions, and opens the exact match.
+  const existing = session({ id: "old", terminal: "shop", project_id: "p1" });
+  const wrongProject = session({ id: "other-proj", terminal: "shop-2", project_id: "p2" });
+  const page = beside(() => project("p1", () => {}), [existing, wrongProject], { post: () => ({ result: "opened", terminal: "shop-2" }) });
+  await page.settled();
+  button(page.draw(), "New session\u2026").onclick();
+  assert.ok(dialog.open);
+  assert.match(dialog.textContent, /Start a new Pi session in shop\?.*\/work\/shop/);
+  assert.deepEqual([sent, location.hash], [[], ""]);
+  button(dialog, "Go back").onclick();
+  assert.ok(!dialog.open);
+  assert.deepEqual(sent, []);
+
+  button(page.draw(), "New session\u2026").onclick();
+  button(dialog, "Start new session").onclick();
+  await until("waiting for fresh terminal", () => /Started as shop-2\. Waiting for it to answer/.test(page.text()));
+  assert.deepEqual(sent, [{ path: "/projects/p1/open", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, fresh: true }]);
+  assert.equal(location.hash, "", "never navigates to existing or other-project session");
+
+  page.state.open = [existing, session({ id: "fresh-2", terminal: "shop-2", project_id: "p1" })];
+  await until("navigated to fresh session", () => location.hash === "#/session/fresh-2");
+  assert.equal(sent.length, 1, "never retries creation");
+  page.view.close();
+});
+
+test("Opening.fresh handles already, missing, duplicate, closed, and timeout without retrying or mis-navigating", async (t) => {
+  const { Opening } = await import(new URL("act.js", ui));
+  const proj = { id: "p1", name: "shop", root: "/work/shop" };
+  const existing = session({ id: "old", terminal: "shop", project_id: "p1" });
+
+  // already: refuses to navigate to reused terminal and does not retry.
+  {
+    const navigated = [];
+    const page = beside(() => project("p1", () => {}), [existing], { post: () => ({ result: "already", terminal: "shop" }) });
+    await page.settled();
+    const opening = new Opening("p1", () => {});
+    opening.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("already reported", () => opening.said?.tone === "warn");
+    assert.match(opening.said.text, /No new session was started: shop was already open/);
+    assert.deepEqual([navigated, sent.length], [[], 1]);
+    opening.close();
+    page.view.close();
+  }
+
+  // missing: reply without a terminal name warns and does not navigate or retry.
+  {
+    const navigated = [];
+    const page = beside(() => project("p1", () => {}), [existing], { post: () => ({ result: "opened", terminal: "  " }) });
+    await page.settled();
+    const opening = new Opening("p1", () => {});
+    opening.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("missing reported", () => opening.said?.tone === "warn");
+    assert.match(opening.said.text, /did not say which terminal/);
+    assert.deepEqual([navigated, sent.length], [[], 1]);
+    opening.close();
+    page.view.close();
+  }
+
+  // duplicate: two same-project conversations on the new terminal, mixed-project on the same terminal, or one marked twice.
+  for (const open of [
+    [existing, session({ id: "a", terminal: "shop-2", project_id: "p1" }), session({ id: "b", terminal: "shop-2", project_id: "p1" })],
+    [existing, session({ id: "a", terminal: "shop-2", project_id: "p1" }), session({ id: "b", terminal: "shop-2", project_id: "p2" })],
+    [existing, session({ id: "a", terminal: "shop-2", project_id: "p1", twice: true })],
+  ]) {
+    const navigated = [];
+    const page = beside(() => project("p1", () => {}), open, { post: () => ({ result: "opened", terminal: "shop-2" }) });
+    await page.settled();
+    const opening = new Opening("p1", () => {});
+    opening.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("duplicate reported", () => opening.said?.tone === "warn");
+    assert.match(opening.said.text.map((x) => (typeof x === "string" ? x : x.textContent)).join(""), /more than one conversation answers there.*oms --session shop-2/);
+    assert.deepEqual([navigated, sent.length], [[], 1]);
+    opening.close();
+    page.view.close();
+  }
+
+  // closed: closing during POST or during polling stops work and never navigates.
+  {
+    const gate = Promise.withResolvers();
+    const navigated = [];
+    const page = beside(() => project("p1", () => {}), [session({ id: "fresh-2", terminal: "shop-2", project_id: "p1" })], {
+      post: async () => { await gate.promise; return { result: "opened", terminal: "shop-2" }; },
+    });
+    await page.settled();
+    const opening = new Opening("p1", () => {});
+    opening.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("post in flight", () => sent.length === 1);
+    asked = [];
+    opening.close();
+    gate.resolve();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(navigated, []);
+    assert.equal(asked.filter((p) => p === "/sessions").length, 0, "does not poll after close");
+    page.view.close();
+
+    // Closed during polling.
+    const polling = beside(() => project("p1", () => {}), [existing], { post: () => ({ result: "opened", terminal: "shop-2" }) });
+    await polling.settled();
+    const opening2 = new Opening("p1", () => {});
+    opening2.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("polling started", () => /Waiting for it to answer/.test(opening2.busy?.text ?? ""));
+    opening2.close();
+    polling.state.open = [existing, session({ id: "fresh-2", terminal: "shop-2", project_id: "p1" })];
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual(navigated, []);
+    polling.view.close();
+  }
+
+  // timeout: polling expires without navigating to existing session, and 504 server timeout warns without retrying.
+  {
+    const realTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = (fn, ms, ...rest) => realTimeout(fn, ms === 1000 ? 0 : ms, ...rest);
+    t.after(() => { globalThis.setTimeout = realTimeout; });
+
+    const navigated = [];
+    const page = beside(() => project("p1", () => {}), [existing, session({ id: "other", terminal: "shop-2", project_id: "p2" })], {
+      post: () => ({ result: "opened", terminal: "shop-2" }),
+    });
+    await page.settled();
+    const opening = new Opening("p1", () => {});
+    opening.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("polling timed out", () => opening.said?.tone === "warn");
+    assert.match(opening.said.text.map((x) => (typeof x === "string" ? x : x.textContent)).join(""), /Started as shop-2\. It does not answer yet.*oms --session shop-2/);
+    assert.deepEqual([navigated, sent.length], [[], 1]);
+    opening.close();
+    page.view.close();
+
+    // Server 504 timeout on POST /open.
+    const slow = beside(() => project("p1", () => {}), [existing], {
+      post: () => ({ status: 504, error: { kind: "timeout", message: "tmux does not answer; Pi may have been opened all the same" } }),
+    });
+    await slow.settled();
+    const opening504 = new Opening("p1", () => {});
+    opening504.fresh(proj, (s) => navigated.push(s));
+    button(dialog, "Start new session").onclick();
+    await until("504 reported", () => opening504.said?.tone === "warn");
+    assert.match(opening504.said.text, /tmux does not answer/);
+    assert.deepEqual([navigated, sent.length], [[], 1]);
+    opening504.close();
+    slow.view.close();
+  }
+});
+
+test("long and many-line outgoing user messages collapse to a plain-text preview and expand on demand", async () => {
+  const longText = `<b>raw</b> **md** ${"alpha beta ".repeat(35)}TAIL_SENTINEL`;
+  const multiLine = "line 1\nline 2\nline 3\nline 4\nline 5\nLINE_SIX_TAIL";
+  const shortText = "line 1\nline 2\nline 3\nline 4";
+  const cutText = `${"part ".repeat(70)}CUT_HEAD`;
+  const expandedCalls = [];
+  const entries = [
+    { id: "u-short", at: 1, kind: "user", text: shortText, cut: 0, images: 0 },
+    { id: "u-long", at: 2, kind: "user", text: longText, cut: 0, images: 0 },
+    { id: "u-lines", at: 3, kind: "user", text: multiLine, cut: 0, images: 0 },
+    { id: "u-cut", at: 4, kind: "user", text: cutText, cut: 4096, images: 0 },
+    { id: "a-long", at: 5, kind: "assistant", text: "assistant ".repeat(50), cut: 0, images: 0 },
+  ];
+  const { slot, state, look, draw, view } = await talking({
+    now: {
+      entries,
+      session: { ...chat.session.session, state: "asking", asks: { kind: "confirm", title: "Approve" }, confirmation: { id: "q1", title: "Approve", message: "confirm ".repeat(50) } },
+    },
+    expand: (path) => {
+      expandedCalls.push(path);
+      return expandedCalls.length === 1 ? { text: `${cutText} FETCHED_FULL`, cut: 0 } : { status: 502, error: { kind: "failed" } };
+    },
+  });
+  const page = draw();
+
+  // Short user message, assistant message, and confirmation stay uncollapsed.
+  const users = slot.find("user");
+  assert.equal(users.length, 4);
+  assert.equal(users[0].find("words-toggle").length, 0);
+  assert.equal(users[0].find("words")[0].textContent, shortText);
+  assert.equal(slot.find("assistant")[0].find("words-toggle").length, 0);
+  assert.equal(page.find("question")[0].find("words-toggle").length, 0);
+
+  // Long and many-line user bubbles start collapsed with cheap plain-text previews (tails not in DOM).
+  for (const [node, tail] of [[users[1], "TAIL_SENTINEL"], [users[2], "LINE_SIX_TAIL"], [users[3], "CUT_HEAD"]]) {
+    const words = node.find("words")[0];
+    const toggle = node.find("words-toggle")[0];
+    assert.ok(!words.textContent.includes(tail), `collapsed preview omits ${tail}`);
+    assert.ok(words.textContent.endsWith("\u2026"));
+    assert.equal(words.className, "words");
+    assert.equal(words.hasAttribute("tabindex"), false);
+    assert.equal(toggle.type, "button");
+    assert.equal(toggle["aria-expanded"], "false");
+    assert.equal(toggle.textContent, "Show more");
+  }
+  // Plain text only: no HTML or Markdown elements inside user words.
+  assert.equal(of("b", users[1].find("words")[0]).length, 0);
+  assert.equal(of("strong", users[1].find("words")[0]).length, 0);
+  assert.match(users[1].find("words")[0].textContent, /^<b>raw<\/b> \*\*md\*\*/);
+  assert.deepEqual(expandedCalls, []);
+
+  // Expand long bubble: full text appears, scroller class & keyboard tabindex set.
+  const longWords = users[1].find("words")[0];
+  const longToggle = users[1].find("words-toggle")[0];
+  longToggle.onclick();
+  assert.equal(longWords.textContent, longText);
+  assert.equal(longWords.className, "words expanded");
+  assert.equal(longWords.tabindex, "0");
+  assert.equal(longToggle["aria-expanded"], "true");
+  assert.equal(longToggle.textContent, "Show less");
+
+  // Stable across redraws when new entries arrive.
+  state.entries = [...state.entries, { id: "a-next", at: 6, kind: "assistant", text: "noted", cut: 0, images: 0 }];
+  await look();
+  draw();
+  assert.equal(slot.find("user")[1], users[1]);
+  assert.equal(longWords.textContent, longText);
+  assert.equal(longToggle["aria-expanded"], "true");
+  assert.equal(users[2].find("words-toggle")[0]["aria-expanded"], "false");
+
+  // Collapse again: full text removed from DOM and tabindex cleared.
+  longToggle.onclick();
+  assert.ok(!longWords.textContent.includes("TAIL_SENTINEL"));
+  assert.equal(longWords.className, "words");
+  assert.equal(longWords.hasAttribute("tabindex"), false);
+  assert.equal(longToggle["aria-expanded"], "false");
+  assert.equal(longToggle.textContent, "Show more");
+
+  const cutToggle = users[3].find("words-toggle")[0];
+  await cutToggle.onclick();
+  assert.deepEqual(expandedCalls, [`/sessions/${ID}?expand=u-cut&boot=${state.session.boot}`]);
+  assert.match(users[3].find("words")[0].textContent, /FETCHED_FULL$/);
+  await cutToggle.onclick();
+  assert.doesNotMatch(users[3].textContent, /FETCHED_FULL/);
+  assert.equal(expandedCalls.length, 1);
+  await cutToggle.onclick();
+  assert.match(users[3].textContent, /CUT_HEAD.*Only a preview/);
+
+  view.close();
+});
+
+test("pending .mine bubbles collapse long outgoing text, survive redraws without persisting state, and keep retry/recovery intact", async () => {
+  const longMine = `<b>pending</b> ${"word ".repeat(80)}MINE_TAIL`;
+  const { type, press, state, look, draw, field, view } = await talking();
+  type(longMine);
+  press();
+  await until("pending bubble shown", () => draw().find("mine").length === 1 && field().value === "");
+
+  const mineNode = () => draw().find("mine")[0];
+  assert.ok(!mineNode().find("words")[0].textContent.includes("MINE_TAIL"));
+  assert.equal(mineNode().find("words")[0].hasAttribute("tabindex"), false);
+  assert.equal(mineNode().find("words-toggle")[0]["aria-expanded"], "false");
+  assert.equal(mineNode().find("words-toggle")[0].textContent, "Show more");
+  assert.match(mineNode().textContent, /Not known whether it arrived\.|Pi has it\./);
+
+  // Expand pending .mine bubble and confirm state survives redraws and state transitions.
+  mineNode().find("words-toggle")[0].onclick();
+  assert.equal(mineNode().find("words")[0].textContent, longMine);
+  assert.equal(mineNode().find("words")[0].className, "words expanded");
+  assert.equal(mineNode().find("words")[0].tabindex, "0");
+  assert.equal(mineNode().find("words-toggle")[0]["aria-expanded"], "true");
+  assert.equal(mineNode().find("words-toggle")[0].textContent, "Show less");
+
+  // Transition to handed, then lost: expanded state survives, status/failure notes and recovery button stay intact.
+  state.sent = [{ id: sent[0].id, state: "handed", why: null, queued: false, entry: null }];
+  await look();
+  assert.equal(mineNode().find("words")[0].textContent, longMine);
+  assert.equal(mineNode().find("words-toggle")[0]["aria-expanded"], "true");
+  assert.match(mineNode().textContent, /Pi has it\./);
+
+  state.sent = [{ id: sent[0].id, state: "lost", why: "Pi could not store it", queued: false, entry: null }];
+  await look();
+  assert.equal(mineNode().find("words")[0].textContent, longMine);
+  assert.equal(mineNode().find("words-toggle")[0]["aria-expanded"], "true");
+  assert.match(mineNode().textContent, /Not delivered: Pi could not store it\./);
+  assert.ok(button(mineNode(), "Back into the box"));
+
+  // No expanded UI state is persisted in sessionStorage; a fresh Box starts collapsed.
+  const persisted = tab[`oms-box ${ID}`];
+  assert.ok(persisted && !persisted.includes('"open"'));
+  const fresh = new boxes.Box(ID, `/sessions/${ID}/send`, () => {}, { twice: true });
+  const freshMine = fresh.messages()[0];
+  assert.equal(freshMine.find("words-toggle")[0]["aria-expanded"], "false");
+  assert.ok(!freshMine.find("words")[0].textContent.includes("MINE_TAIL"));
+
+  // Collapse again and verify "Back into the box" restores the full text into the draft.
+  mineNode().find("words-toggle")[0].onclick();
+  assert.ok(!mineNode().find("words")[0].textContent.includes("MINE_TAIL"));
+  assert.equal(mineNode().find("words-toggle")[0]["aria-expanded"], "false");
+  button(mineNode(), "Back into the box").onclick();
+  assert.equal((draw(), field().value), longMine);
+  assert.equal(draw().find("mine").length, 0);
+
+  view.close();
 });

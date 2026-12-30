@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { args, type ChatHost, chat, cut, page } from "../src/chat.ts";
+import { Questions } from "../src/consent.ts";
 import { stateRoot } from "../src/core.ts";
 import { ask, dial, look, shortState } from "./rig.ts";
 
@@ -62,6 +63,7 @@ async function open(work: (r: {
 	given: Any[];
 	/** Pi's own settings. */
 	settings: Any;
+	api: Any;
 	emit(event: string, data?: object): Promise<Any>;
 }) => Promise<void>, entries = sample(), before: (path: string) => void = () => {}): Promise<void> {
 	const home = mkdtempSync(join(tmpdir(), "oms-chat-"));
@@ -93,7 +95,7 @@ async function open(work: (r: {
 	try {
 		before(path);
 		await emit("session_start", { reason: "startup" });
-		await work({ path, ctx, host, core, given, settings, emit });
+		await work({ path, ctx, host, core, given, settings, api, emit });
 	} finally {
 		await emit("session_shutdown", { reason: "quit" });
 		assert.equal(existsSync(path), false, "its own file goes with it");
@@ -112,6 +114,91 @@ const known = ({ pid, boot, rev, turn, ...rest }: Any) => {
 };
 const expected = ({ pid: _pid, boot: _boot, rev: _rev, turn: _turn, ...rest }: Any) => rest;
 
+test("only the waiting OMS confirmation can be answered; a command needs terminal access", async () => {
+	await open(async ({ path, host, ctx, emit, given }) => {
+		const questions = host.questions = new Questions();
+		ctx.ui.confirm = (_: string, _message: string, { signal }: { signal: AbortSignal }) =>
+			new Promise<boolean>((finish) => signal.addEventListener("abort", () => finish(false), { once: true }));
+		for (const command of [false, true]) {
+			const result = questions.ask(ctx as never, "Approve?", "Only in this session", { current: () => {}, command });
+			await emit("ui_prompt_start", { kind: "confirm", title: "Approve?" });
+			const { boot, turn, confirmation } = await ask(path, { op: "talk" });
+			assert.deepEqual(confirmation, questions.pending());
+			assert.ok(confirmation);
+			const answer = { op: "answer", id: confirmation.id, yes: true, boot, turn, terminal: command };
+			for (const wrong of [{ id: "bad" }, { turn: turn + 1 }, { boot: "bad" }, { yes: "yes" }, ...(command ? [{ terminal: false }] : [])]) {
+				assert.equal((await ask(path, { ...answer, ...wrong })).answered, false);
+			}
+			assert.equal((await ask(path, answer)).answered, true);
+			assert.equal(await result, true);
+			assert.equal((await ask(path, answer)).answered, false);
+			await emit("ui_prompt_end");
+		}
+		assert.deepEqual(given, []);
+	});
+});
+
+test("choose only a covered model and a level Pi offers, from the idle state the web saw", async () => {
+	const local = (id: string, reasoning = false) => ({ provider: "vllm", id, input: ["text"], baseUrl: "http://127.0.0.1:8000/v1", reasoning });
+	const paid = { ...local("big"), provider: "openai", baseUrl: "https://api.openai.com/v1" };
+	await open(async ({ path, ctx, api, emit, host, given }) => {
+		let effort = "off";
+		const calls: string[] = [];
+		ctx.model = local("a");
+		ctx.modelRegistry = {
+			hasConfiguredAuth: () => true,
+			isUsingOAuth: () => false,
+			getProviderAuthStatus: () => ({ configured: true, source: "environment", label: "SECRET_KEY" }),
+			getAvailable: () => [paid, local("x"), local("x"), local("b", true), ...Array.from({ length: 200 }, (_, i) => local(`m${i}`)), local("a")],
+		};
+		assert.ok(!(await ask(path, { op: "talk" })).selectable, "Pi lacks the setters");
+		Object.assign(api, {
+			getThinkingLevel: () => effort,
+			setThinkingLevel: (level: string) => { calls.push(level); effort = level; },
+			setModel: async (m: Any) => { calls.push(m.id); ctx.model = m; return true; },
+		});
+		const talk = await ask(path, { op: "talk" });
+		assert.deepEqual([talk.selectable, talk.effort], [true, "off"]);
+		const list = await ask(path, { op: "models" });
+		assert.deepEqual([list.model, list.effort, list.models.length, list.models[0]], ["vllm/a", "off", 128, { model: "vllm/a", levels: ["off"] }]);
+		assert.doesNotMatch(JSON.stringify(list), /openai|SECRET|127\.0|vllm\/x/);
+		let turn = talk.turn;
+		const choose = (more: object) => ask(path, { op: "choose", boot: talk.boot, turn, from: "vllm/a", previous: "off", model: "vllm/a", ...more });
+		for (const more of [{ boot: "x" }, { turn: 9 }, { from: "vllm/b" }, { previous: null }, { model: "openai/big" }, { effort: "high" }]) {
+			assert.equal((await choose(more)).ok, false, JSON.stringify(more));
+		}
+		ctx.isIdle = () => false;
+		assert.equal((await choose({ model: "vllm/b" })).ok, false);
+		ctx.isIdle = () => true;
+		await emit("input", { source: "interactive", text: "typed" });
+		assert.equal((await choose({ model: "vllm/b" })).why, "Pi is not idle");
+		await emit("before_agent_start");
+		turn++;
+		assert.equal((await choose({ session: "other" })).error.kind, "elsewhere");
+		assert.deepEqual(calls, []);
+		assert.deepEqual(await choose({ model: "vllm/b", effort: "high" }), { v: 1, ok: true, model: "vllm/b", effort: "high" });
+		const from = { from: "vllm/b", previous: "high", model: "vllm/b" };
+		assert.equal((await choose({ ...from, effort: "low" })).ok, true);
+		assert.deepEqual(calls, ["b", "high", "low"]);
+		from.previous = "low";
+		api.setThinkingLevel = () => {};
+		assert.equal((await choose({ ...from, effort: "high" })).ok, false);
+		const slow = Promise.withResolvers<boolean>();
+		const started = Promise.withResolvers<void>();
+		api.setModel = () => { started.resolve(); return slow.promise; };
+		assert.equal((await choose({ ...from, model: "vllm/a" })).ok, false, "no longer in the first 128");
+		const first = choose({ ...from, model: "vllm/m0" });
+		await Promise.race([started.promise, first.then((v) => assert.fail(`selection did not start: ${JSON.stringify(v)}`))]);
+		try {
+			assert.equal((await choose({ ...from, model: "vllm/m0" })).why, "Pi is not idle");
+		} finally { slow.resolve(false); }
+		assert.equal((await first).ok, false);
+		host.busy = () => true;
+		assert.equal((await choose(from)).ok, false);
+		assert.deepEqual(given, []);
+	});
+});
+
 test("greeting and page are the samples the web reads", async () => {
 	await open(async ({ path, ctx, emit }) => {
 		assert.equal(statSync(join(path, "..")).mode & 0o777, 0o700);
@@ -123,7 +210,7 @@ test("greeting and page are the samples the web reads", async () => {
 		const { sent: _sent, pane: _pane, ...working } = expected(samples.greeting.working);
 		const { pane, ...now } = known(await look(path));
 		// The stand-in's registry is that of an older Pi, so it cannot say how the model is logged in.
-		assert.deepEqual([now, pane], [{ ...working, sent: [], auth: null }, null]);
+		assert.deepEqual([now, pane], [{ ...working, sent: [], auth: null, max_text: 256 * 1024 }, null]);
 		assert.equal((await look(path)).turn, first.turn + 1);
 
 		await emit("ui_prompt_start", { kind: "custom" });
@@ -144,7 +231,7 @@ test("greeting and page are the samples the web reads", async () => {
 		await emit("agent_settled");
 		ctx.isIdle = () => true;
 		[ctx.model, ctx.sessionManager.getSessionName] = [undefined, () => undefined];
-		assert.deepEqual(known(await look(path)), { ...expected(samples.greeting.outside), auth: null });
+		assert.deepEqual(known(await look(path)), { ...expected(samples.greeting.outside), auth: null, max_text: 256 * 1024 });
 		assert.deepEqual([(await ask(path, { op: "talk" })).live, (await ask(path, { op: "talk" })).tools], [null, []]);
 	});
 });
@@ -237,6 +324,19 @@ test("pages follow the branch from an entry in both directions and say when one 
 	assert.equal(Buffer.byteLength(entries[0]?.text ?? "") + (entries[0]?.cut ?? 0), 60_000);
 });
 
+test("only expanding one user message reads past the page preview", async () => {
+	const full = "한".repeat(87_380) + "끝!";
+	await open(async ({ path }) => {
+		const talk = (expand?: string) => ask(path, { op: "talk", expand });
+		const preview = (await talk()).entries[0];
+		assert.ok(preview.cut > 0 && !preview.text.endsWith("끝!"));
+		const { expanded, entries } = await talk("a");
+		assert.deepEqual([expanded.id, expanded.text === full, expanded.cut, entries], ["a", true, 0, undefined]);
+		assert.equal((await talk("c")).expanded.cut, 3);
+		for (const id of ["b", "missing", "other"]) assert.equal((await talk(id)).error.kind, "failed");
+	}, session([["other", user("old branch")], ["a", { ...user(full), parentId: null }], ["b", assistant("not mine")], ["c", user(`${full}한`)]]));
+});
+
 test("a cut splits no character and arguments stay lines a key is found in", () => {
 	assert.deepEqual(cut("ab가나", 6), { text: "ab가", cut: 3 });
 	assert.deepEqual(cut("ab가나", 4, true), { text: "나", cut: 5 });
@@ -271,6 +371,7 @@ test("a line that is no request harms nobody: unknown, long, broken, late or in 
 		assert.deepEqual(await raw("null\n"), samples.answer.unsupported);
 		assert.equal((await raw('{"v":1,"op":"talk","ses', `sion":"${SESSION}"}\n{"v":1}\n`)).entries.length, 8);
 		assert.equal(await raw(`{"v":1,"op":"${"x".repeat(70_000)}"}\n`), undefined);
+		assert.equal(await raw(`{"v":1,"op":"send","text":"${"x".repeat(576 * 1024)}"}\n`), undefined);
 		const seventeen = Array.from({ length: 17 }, () => dial(path));
 		const greeted = await Promise.all(seventeen.map((line) => line.greeting()));
 		assert.equal(greeted.filter(Boolean).length, 16);
@@ -418,10 +519,13 @@ test("time decides about a message only when nothing else can", async (t) => {
 test("what Pi cannot take is refused with the reason, and a session that was left gets nothing", async () => {
 	await open(async ({ path, ctx, host, given, emit }) => {
 		const send = (n: number, more = {}) => ask(path, { op: "send", id: id(n), text: `say ${n}`, when: "now", ...more });
-		for (const bad of [{ id: "x" }, { text: "" }, { text: "가".repeat(6000) }, { when: "soon" }, { text: 5 }]) {
+		const full = "가".repeat(87_381) + "!";
+		for (const bad of [{ id: "x" }, { text: "" }, { text: full + "!" }, { when: "soon" }, { text: 5 }]) {
 			assert.equal((await send(31, bad)).error.kind, "failed");
 		}
-		assert.equal((await send(30, { text: "가".repeat(5461) })).state, "handed", "16 KiB");
+		assert.equal((await send(30, { text: full })).state, "handed", "256 KiB");
+		assert.equal((await send(30, { text: full })).state, "handed", "same id");
+		assert.ok(given.length === 1 && given[0]?.[0] === full, "the complete message was sent only once");
 		const refused = async (set: () => void, back: () => void, why: RegExp) => {
 			set();
 			const answer = await send(31);

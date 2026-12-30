@@ -2,21 +2,28 @@
 // A message is sent when the user says so and never again by itself. The draft and what is not
 // settled stay in this tab: through a redraw, a reload and a login.
 import { count, h } from "./dom.js";
-import { post } from "./api.js";
+import { MESSAGE, post } from "./api.js";
 import { button } from "./act.js";
 import { note, tell } from "./parts.js";
 import { MOST as PICTURES, added, give } from "./shown.js";
 import { Voice } from "./voice.js";
 
-/// The most that the server takes at once.
-const LONGEST = 16 * 1024;
+const memoryOnly = new WeakSet();
 /// The server gives up after 10 s.
 const WAIT = 20_000;
 /// Boxes whose text is kept, and messages of one that are not settled.
 const MOST = 40;
 const OPEN = 32;
 
+/// Never scan an entire long message just to show its first four lines.
+export function previewWords(text) {
+  const head = text.slice(0, 280).split(/\r\n?|\n/, 5);
+  if (head.length <= 4 && text.length <= 280) return null;
+  return `${head.slice(0, 4).join("\n").replace(/[\ud800-\udbff]$/, "").trimEnd()}…`;
+}
+
 // ---- What is kept: {draft, put, project, pictures, id, said, sent: [{id, text, pictures, when, boot, at, state, why, queued, doubt}]}
+// Keep the existing draft key for attachments: an image has dimensions, another file has a name and size.
 
 const PLACE = "oms-box ";
 const kept = new Map();
@@ -41,7 +48,8 @@ function keep(key) {
   try {
     if (!empty(r)) sessionStorage.setItem(PLACE + key, JSON.stringify(r));
     else sessionStorage.removeItem(PLACE + key);
-  } catch { /* it then lasts until the page is closed */ }
+    memoryOnly.delete(r);
+  } catch { if (r) memoryOnly.add(r); }
 }
 
 function record(key) {
@@ -133,15 +141,18 @@ export class Box {
   /// when the user sends what stands in the box.
   constructor(key, path, draw, { twice = false, look = () => {}, goes = () => {} } = {}) {
     Object.assign(this, { key, path, draw, twice, look, goes, boot: null });
-    if (twice) this.voice = new Voice(draw, (words) => this.dictated(words), LONGEST);
+    this.limit = twice ? MESSAGE : 16 * 1024;
+    if (twice) this.voice = new Voice(draw, (words) => this.dictated(words), this.limit);
     this.el = null; // the text field in the page
     this.rows = 1;
     this.fitted = null; // the text and the room that `rows` is of
     this.composing = false;
+    this.sendClick = -Infinity;
     this.told = null; // of what it was said aloud last
     this.arrived = false;
     this.idle = false;
     this.sees = undefined; // whether pictures can be given, null where Pi is too old for it
+    this.open = new WeakSet(); // pending bubbles; never part of the stored draft
   }
 
   get dictating() { return Boolean(this.voice?.rec || this.pendingWords); }
@@ -157,8 +168,8 @@ export class Box {
     this.pendingWords = null;
     const { r } = this;
     const text = r.draft + (r.draft && !/\s$/.test(r.draft) ? " " : "") + words;
-    if (bytes(text) > LONGEST) {
-      r.said = "Dictation not added: the draft would exceed 16 KiB.";
+    if (bytes(text) > this.limit) {
+      r.said = `Dictation not added: the draft would exceed ${this.limit / 1024} KiB.`;
       return;
     }
     Object.assign(r, { draft: text, id: null });
@@ -184,7 +195,18 @@ export class Box {
     return m && !m.doubt ? m.text : this.r.draft;
   }
 
-  /// A press of the button, or Ctrl+Enter. A syllable that is still composed is ended first.
+  /// A slash shortcut never goes through the message queue, including on retry.
+  shortcut(word) {
+    if (this.off || this.way || this.adding || this.dictating || this.composing) return;
+    const run = this.command(word);
+    if (run) Object.assign(this.r, { draft: "", id: null, said: null });
+    else this.r.said = "Not sent. Use /help for web commands or run this in Pi’s own terminal.";
+    keep(this.key);
+    run?.();
+    this.draw();
+  }
+
+  /// A press of Send ends an unfinished syllable first; the IME keeps its own Enter.
   async press(when) {
     if (this.dictating) return;
     if (this.composing) {
@@ -193,17 +215,8 @@ export class Box {
       if (this.composing) return;
     }
     const { r } = this;
-    if (this.dictating || this.way || this.adding || !r.draft.trim() || bytes(r.draft) > LONGEST) return;
-    if (this.command && /^[!/]/.test(r.draft.trim())) {
-      const word = r.draft.trim();
-      const run = this.command(word);
-      if (run) Object.assign(r, { draft: "", id: null, said: null });
-      else r.said = "Not sent. Use /help for web commands or run this in a terminal.";
-      keep(this.key);
-      run?.();
-      this.draw();
-      return;
-    }
+    if (this.dictating || this.way || this.adding || !r.draft.trim() || bytes(r.draft) > this.limit) return;
+    if (this.command && /^[!/]/.test(r.draft.trim())) return this.shortcut(r.draft.trim());
     r.sent = r.sent.filter((m) => !TOLD.includes(m.state));
     if (r.sent.length >= OPEN) {
       r.said = `Not sent: ${OPEN} messages above are not settled. Put one aside first.`;
@@ -230,7 +243,12 @@ export class Box {
     let got = null;
     let failed = null;
     try {
-      got = await post(this.path, { id: m.id, text: m.text, ...(this.twice && { when: m.when }), ...(first && { first }), ...(m.pictures && { pictures: m.pictures.map((p) => p.id) }) }, { "X-OMS-Act": "1" }, WAIT);
+      const body = { id: m.id, text: m.text, ...(this.twice && { when: m.when }), ...(first && { first }) };
+      for (const { id, name } of m.pictures ?? []) {
+        if (name) (body.files ??= []).push({ id, name });
+        else (body.pictures ??= []).push(id);
+      }
+      got = await post(this.path, body, { "X-OMS-Act": "1" }, WAIT);
     } catch (e) { failed = e; }
     flying.delete(m.id);
     m.after = looks;
@@ -270,28 +288,29 @@ export class Box {
     const pictures = [...(m.pictures ?? []), ...(r.pictures ?? [])];
     r.pictures = pictures.slice(0, PICTURES);
     r.id = null;
-    return pictures.length > PICTURES ? ` ${pictures.length - PICTURES} of the pictures found no room: at most ${PICTURES} go with one message.` : "";
+    return pictures.length > PICTURES ? ` ${pictures.length - PICTURES} of the attachments found no room: at most ${PICTURES} go with one message.` : "";
   }
 
-  /// Takes pictures that were pasted, chosen or taken with the camera.
+  /// Files share the picture queue and limit; the draft holds only references.
   async add(files) {
+    if (!this.twice || this.off || this.way || !files.length) return;
     const { r } = this;
-    const all = [...files].filter((f) => f.type.startsWith("image/"));
-    if (!all.length || this.way) return;
-    const say = (why) => { r.said = why; keep(this.key); this.draw(); };
-    if (!this.sees) return say(this.sees === null ? "This Pi takes no pictures yet: type /reload in its terminal." : "The model of this conversation sees no pictures.");
-    const room = PICTURES - (r.pictures?.length ?? 0) - this.adding;
-    const now = all.slice(0, Math.max(0, room));
-    r.said = now.length < all.length ? `At most ${PICTURES} pictures go with one message.` : null;
+    const room = Math.max(0, PICTURES - (r.pictures?.length ?? 0) - this.adding);
+    const now = Array.from({ length: Math.min(room, files.length) }, (_, i) => files[i]);
+    r.said = now.length < files.length ? `At most ${PICTURES} attachments go with one message.` : null;
     adding.set(this.key, this.adding + now.length);
     this.draw();
     // One after the other: a phone has little memory.
     for (const f of now) {
       try {
-        const { id, width, height } = await give(f);
-        r.pictures = [...(r.pictures ?? []), { id, width, height }];
-        r.id = null;
-      } catch (e) { r.said = `The picture was not added: ${sentence(e.message)}.`; }
+        if (f.type.startsWith("image/") && !this.sees) throw Error(this.sees === null
+          ? "This Pi takes no pictures yet: type /reload in its terminal" : "The model of this conversation sees no pictures");
+        if (kept.get(this.key) === r && !this.off) {
+          const item = await give(f);
+          r.pictures = [...(r.pictures ?? []), item];
+          r.id = null;
+        }
+      } catch (e) { r.said = `Not added: ${sentence(e.message)}.`; }
       adding.set(this.key, this.adding - 1);
       if (kept.get(this.key) === r) keep(this.key);
       this.draw();
@@ -321,6 +340,24 @@ export class Box {
     if (JSON.stringify(r.sent) !== before) keep(this.key);
   }
 
+  words(m) {
+    const short = previewWords(m.text);
+    if (!short) return h("p.words", { "data-key": "words" }, m.text);
+    const open = this.open.has(m);
+    return [
+      h("p.words", { "data-key": "words", class: open ? "expanded" : null, tabindex: open ? "0" : null }, open ? m.text : short),
+      h("button.words-toggle", {
+        type: "button",
+        "data-key": "toggle",
+        "aria-expanded": String(open),
+        onclick: () => {
+          if (!this.open.delete(m)) this.open.add(m);
+          this.draw();
+        },
+      }, open ? "Show less" : "Show more"),
+    ];
+  }
+
   /// The messages that are not settled, oldest first.
   messages({ idle = false, off = false } = {}) {
     const { r } = this;
@@ -329,7 +366,7 @@ export class Box {
       const [tone, text, offer] = said(m, idle);
       const act = (go) => () => { go(); keep(this.key); this.draw(); };
       return h("div.mine", { "data-key": m.id },
-        h("p.words", null, m.text),
+        this.words(m),
         added(m.pictures),
         note(tone, text),
         (offer || DONE.includes(m.state) || !this.twice) && m.state !== "sending" && h("div.tools", null,
@@ -340,63 +377,99 @@ export class Box {
   }
 
   /// Nothing can be sent while it is `off`. `when` is asked at the moment of sending.
-  render({ label, hint, name = "Send", off = false, when = () => "now", sees, foot }) {
+  render({ label, hint, name = "Send", off = false, when = () => "now", sees, foot, actions }) {
     const { r, way } = this;
     this.sees = sees;
     const pictures = way && !way.doubt ? way.pictures : r.pictures;
     const text = this.text();
-    const size = bytes(text);
-    const long = size > LONGEST && `This is ${count(size)} bytes. At most ${count(LONGEST)} go at once.`;
+    // At most three UTF-8 bytes per code unit. Measure only near the limit.
+    const left = this.limit - (text.length * 3 >= this.limit * 0.85 ? bytes(text) : 0);
+    const cap = `${this.limit / 1024} KiB`;
+    const long = left < 0 && `Over ${cap} by ${count(-left)} bytes. Shorten the message${this.twice ? " or attach a file" : ""}.`;
+    const near = left >= 0 && left <= this.limit * 0.15 && `${count(left)} bytes left of ${cap} (≈${count(Math.floor(left / 3))} Korean characters).`;
     const none = pictures?.length > 0 && !text.trim() && "Say what Pi should do with it.";
     if (off || way) this.closeVoice();
     const voice = !off && this.voice;
     const waits = Boolean(way || this.pendingWords);
-    return h("div.write", { "data-key": `box ${this.key}`, class: sees ? "sees" : null },
-      added(pictures, !way && ((p, e) => {
+    this.off = off;
+    const canAdd = this.twice && !off && !way;
+    const drop = (e) => {
+      if (!e.dataTransfer?.types.includes("Files")) return;
+      e.preventDefault();
+      e.dataTransfer.dropEffect = canAdd ? "copy" : "none";
+      e.currentTarget.classList.toggle("dropping", canAdd && e.type !== "drop");
+      if (canAdd && e.type === "drop") this.add(e.dataTransfer.files);
+    };
+    const send = h("button.main", { type: "button", "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null,
+      onclick: (e) => {
+        if (off) return;
+        if (e?.detail) this.sendClick = performance.now();
+        this.press(when());
+      } }, name);
+    // Fixed wrappers keep the field in place, including while the IME is active.
+    return h("div.write", { "data-key": `box ${this.key}`, class: sees ? "sees" : null,
+      ondragover: drop, ondrop: drop, ondragleave: (e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("dropping");
+      } },
+      h("div.held", { "data-key": "held" }, added(pictures, !way && ((p, e) => {
         r.pictures = r.pictures.filter((o) => o !== p);
         r.id = null;
         keep(this.key);
         this.draw();
         // The button is gone: by the keyboard one goes on in the box.
         if (!e.detail) this.el.focus();
-      })),
-      h("textarea", { "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way), spellcheck: "false", "aria-keyshortcuts": "Control+Enter Meta+Enter",
-        oninput: (e) => {
-          const { r } = this;
-          r.draft = e.target.value;
-          // Other words are another message.
-          r.id = null;
-          if (!r.draft) r.said = null;
-          keep(this.key);
-          this.draw();
-        },
-        onkeydown: (e) => {
-          // 229: a key that the input method took, in browsers that do not say so.
-          if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey) || e.isComposing || e.keyCode === 229) return;
-          e.preventDefault();
-          if (!off) this.press(when());
-        } }),
-      h("div.bar", null,
-        sees && h("label.add", { title: "Add pictures" }, h("span", { "aria-hidden": "true" }, "+"),
-          h("input", { type: "file", accept: "image/*", multiple: true, "aria-label": "Add pictures", disabled: Boolean(way),
-            onchange: (e) => { const all = [...e.target.files]; e.target.value = ""; this.add(all); } })),
-        foot || h("span.standing"),
+      }))),
+      h("div.bar", { "data-key": "bar" },
+        h("div.lead", { "data-key": "lead" }, this.twice && h("label.add", { title: "Add files or pictures · files up to 8 MiB" }, h("span", { "aria-hidden": "true" }, "+"),
+          h("input", { type: "file", multiple: true, "aria-label": "Add files or pictures", disabled: !canAdd,
+            onchange: (e) => { this.add(e.target.files); e.target.value = ""; } }))),
+        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
+          "aria-description": this.twice ? "Enter sends. Ctrl+Enter or Shift+Enter adds a new line." : null,
+          oninput: (e) => {
+            const { r } = this;
+            r.draft = e.target.value;
+            // Other words are another message.
+            r.id = null;
+            if (!r.draft) r.said = null;
+            keep(this.key);
+            this.draw();
+          },
+          onkeydown: (e) => {
+            // 229: a key that the input method took, in browsers that do not say so.
+            if (e.isComposing || this.composing || e.keyCode === 229) {
+              // Never turn an IME acceptance into a form submission or a stray newline.
+              if (this.twice && e.key === "Enter") e.preventDefault();
+              return;
+            }
+            if (!off && this.shortcutKey?.(e)) { e.preventDefault(); return; }
+            if (e.key !== "Enter" || e.altKey || e.shiftKey || (!this.twice && !e.ctrlKey && !e.metaKey)) return;
+            e.preventDefault();
+            if (this.twice && e.ctrlKey) {
+              if (this.way) return;
+              const el = e.currentTarget;
+              el.setRangeText("\n", el.selectionStart, el.selectionEnd, "end");
+              el.dispatchEvent(new Event("input", { bubbles: true }));
+            } else if (!off && !e.repeat) this.press(when());
+          } }),
+        foot,
         voice && voice.trigger(waits),
-        h("button.main", { type: "button", "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null, onclick: () => { if (!off) this.press(when()); } }, name)),
+        actions && !off ? actions(send) : send),
       voice && !waits && voice.panel(),
-      h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding the picture\u2026") : none ? note("quiet", none) : null));
+      h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding attachment\u2026") : none ? note("quiet", none) : near ? note("quiet", near) : null,
+        memoryOnly.has(r) && note("warn", "Draft kept in memory only. Copy it before reloading.")));
   }
 
   /// As many lines as the text takes, up to half of what is seen of the page.
   fit() {
     const { el } = this;
     const seen = globalThis.visualViewport?.height ?? innerHeight;
-    const now = [el.clientWidth, seen, el.value].join(" ");
-    if (now === this.fitted) return;
-    this.fitted = now;
-    const y = scrollY;
-    el.rows = 1;
     const style = getComputedStyle(el);
+    const fit = this.fitted;
+    if (fit && fit.width === el.clientWidth && fit.seen === seen && fit.line === style.lineHeight && fit.value === el.value) return;
+    this.fitted = { width: el.clientWidth, seen, line: style.lineHeight, value: el.value };
+    const y = scrollY;
+    el.rows = this.rows = 1;
+    if (!el.value) return; // A long placeholder is not a second line of text.
     const [line, above, below] = [style.lineHeight, style.paddingTop, style.paddingBottom].map(parseFloat);
     const lines = (high) => (high - above - below) / line;
     el.rows = this.rows = Math.max(1, Math.min(Math.round(lines(el.scrollHeight)), Math.floor(lines(seen / 2))));
@@ -422,7 +495,7 @@ export class Box {
         const { files } = e.clipboardData;
         if (!files.length || e.clipboardData.getData("text/plain")) return;
         e.preventDefault();
-        this.add(files);
+        this.add([...files].filter((f) => f.type.startsWith("image/")));
       });
     }
     this.el = el;
