@@ -361,6 +361,59 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	}
 });
 
+test("a deferred exact OMS name narrows only the default of Pi's built-in search", async () => {
+	const r = rig();
+	// External tools that mention OMS names, and another search under the stock name.
+	const external = join(r.home, "external.ts");
+	writeFileSync(
+		external,
+		`export default (pi) => { for (const name of ["other_changes", "other_agents"]) pi.registerTool({ name, label: name, exposure: "deferred", description: "oms_changes oms_agents changes agents", parameters: { type: "object", properties: {} }, execute: async () => ({ content: [], details: {} }) }); };`,
+	);
+	const own = join(r.home, "own-search.ts");
+	writeFileSync(
+		own,
+		`export default (pi) => pi.registerTool({ name: "tool_search", label: "s", description: "s", parameters: { type: "object", properties: { query: { type: "string" }, limit: { type: "number" } } }, execute: async (_id, input) => ({ content: [{ type: "text", text: "own " + JSON.stringify(input) }], details: {} }) });`,
+	);
+	const turns: Call[][] = [];
+	const { requests, close } = await model(r.home, () => turns.shift() ?? "done");
+	const flags = ["--model", "local/local", "-e", "builtin:tool-search", "-e", external];
+	let session = start(r.repo, ...flags);
+	let asked = 0;
+	const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name).filter((n: string) => /^(oms|other)_/.test(n)).sort();
+	/** One search in a session of its own, and what the next request holds. */
+	const search = async (query: string, limit?: number) => {
+		const id = `n${++asked}`;
+		session.send({ id, type: "new_session" });
+		await session.until(new RegExp(`"id":"${id}"[^\\n]*"success":true`));
+		turns.push([["tool_search", { query, limit }]]);
+		const first = requests.length;
+		const settled = () => session.seen.out.split('"type":"agent_settled"').length;
+		const before = settled();
+		session.send({ type: "prompt", message: "find it" });
+		await until(id, () => settled() > before);
+		const result = requests[first + 1].messages.findLast((m: { role: string }) => m.role === "tool");
+		return { tools: names(requests[first + 1]), text: JSON.stringify(result.content) };
+	};
+	const base = ["oms_agents", "oms_status"];
+	try {
+		assert.deepEqual((await search("oms_changes")).tools, [...base, "oms_changes"].sort());
+		// A limit the model gave, and any other query, stay as they are.
+		assert.equal((await search("oms_changes", 3)).tools.length, base.length + 3);
+		assert.ok((await search("oms_change")).tools.length > base.length + 1);
+		assert.equal((await search("oms_agents", 2)).tools.length, base.length + 2);
+		// An external name is Pi's to search.
+		assert.ok((await search("other_changes")).tools.length > base.length + 1);
+		await session.stop();
+		// Under the same name, another search gets its input as the model wrote it.
+		session = start(r.repo, "--model", "local/local", "-e", own, "-e", external);
+		for (const query of ["oms_changes", "oms_agents"]) assert.equal((await search(query)).text, JSON.stringify(`own ${JSON.stringify({ query })}`));
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("Pi only receives a deferred result and hands off workers on the requesting branch", async () => {
 	const r = rig();
 	let next: Call | undefined;

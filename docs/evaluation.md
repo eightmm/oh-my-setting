@@ -1323,6 +1323,19 @@ bytes without persisting text. Calls are joined to replies by tool-call ID.
 These counts exclude shell and worker reads and say nothing about whether
 rechecking a result was necessary. Older rows lack the second measurement.
 
+`inputEvidence` in new pilot rows keeps up to 64 assistant replies, with an
+omitted count and a separate `afterLast` interval. Each interval ends at the
+reported reply, not the start of a provider request. `usage.input` **includes**
+`uncached`, `cacheRead` and `cacheWrite`; do not add them again. Invalid or
+missing usage is null. RPC text sizes (UTF-8) cover tool outputs by name,
+user messages, `oms-result` notices and the task field of `oms_agents` when
+seen. They are not provider prompt bytes. `duplicateBytes` matches the exact
+sequence of text blocks of a previous tool result, even across tools; unknown
+on missing or non-text returns. `repeatedLookups` compares query and limit,
+not intent. No hashes, prompts or results are saved by these counters.
+`firstWorker` is a request, not an admission or proof of work. The pilot
+cannot see a worker's private file reads, provider-side retries or reasoning.
+
 For the separate B8 comparison, preview its complete matrix **offline** from
 `extensions/pi`. Do not add rows from the older 60-case pilot. Four families
 have three selected fixtures plus one reserved fixture each. The fixtures are
@@ -4362,6 +4375,173 @@ workers 286,131 and 320,806), most of them cached, so
 check of a new test against the original fault was killed, so what that test catches is unknown and
 the run is marked failed. A whole test run on the final files was seen only for native Pi in v08,
 so no OMS run here counts as passed.
+
+### Where the extra input appeared (2026-12-30)
+
+Reference `8034f9f0`, then `068d1305` (the CLI status line). This is a
+recalculation from [earlier live rows](evidence/adaptive-routing.jsonl),
+not new runs on either revision. Subtract the native run of the same task
+from each OMS run of `5eb4d74638`. Worker input is total minus main. Main
+cache reads are part of main input. The rows do not separate cache writes,
+so the remainder after reads is **not** a confirmed uncached count.
+
+| Task | Main increase | Of it cache reads | Worker input | Total / native | Wall seconds (native → OMS) |
+|---|---:|---:|---:|---:|---:|
+| v01 | 2,982 / 2,962 | 2,371 / 2,360 | 0 / 0 | 1.22 / 1.22 | 26 → 23 / 24 |
+| v07 | 29,480 / 26,019 | 23,892 / 20,781 | 0 / 0 | 2.03 / 1.90 | 46 → 47 / 48 |
+| v08 | 79,177 / 129,977 | 68,997 / 118,866 | 160,401 / 144,276 | 6.15 / 6.89 | 153 → 136 / 155 |
+
+In v08, workers accounted for 67% and 53% of **extra** input, not all of it.
+In [a different Astra comparison](evidence/incident-followup.jsonl) the
+candidate saw the three incident lines on reply 2, asked for workers on 4
+and 5, and made 20 requests to native's 10. Of 368,402 extra input tokens,
+664 came on the first main request, 123,104 on later main requests, and
+244,634 from workers. Main input excluding reads and writes was 9,810 →
+19,273. Neither application was a recorded verdict. Seeing an incident line
+is not the same as diagnosing it. These records do not identify a particular
+request as the start of a jump in usage.
+
+In that comparison's v07 **baseline**, no worker ran; 666 of 25,457 extra
+tokens were on the first request, 24,791 later. There was one extra reply
+and one search. The [other three-arm run](evidence/live-checks.jsonl) also
+had a search in each OMS arm, but not its arguments. The following experiment
+isolates a way a single search can increase every later request, **not**
+evidence that any of these past searches had those arguments.
+
+**Exact-name search.** Real Pi 1.10 and 1.12, local loopback Chat Completions
+fixture, no model or registered machine. On each version, `tool_search` for
+`oms_changes` with no limit loaded six declarations. On `339efbc45` it loaded
+just the requested one. Compact JSON bytes, once per version and condition:
+
+| What went over the wire | Stock default | Narrowed default |
+|---|---:|---:|
+| First tools | 5,318 | 5,318 |
+| Next tools (unchanged after a read) | 14,778 | 5,957 |
+| Tool result message | 3,871 | 418 |
+| Extra bytes saved per subsequent request retaining both | — | 12,274 |
+
+In both versions the initial OMS premium in `tests/context.ts` was unchanged:
+3,485 UTF-16 units (system 1,008, bash 63, agents 1,277, status 490, Pi search
+647). This is not the 10% token goal. The before capture used the parallel web
+branch `93b91da28` with the same declarations. The after capture used the
+`068d1305` line. The explicit one-result lookup gave the narrow result on
+both. Looking up an **already active** `oms_agents` still loaded unrelated
+tools. A proposed workaround suppressed an error after blocking the call;
+that would give inconsistent execution and transcript records and was rejected.
+
+To reproduce without a model, in `extensions/pi` run `node tests/context.ts`
+and `node --test --test-name-pattern='deferred exact OMS|tool_search finds' tests/load.test.ts`.
+For the wire sizes use `tests/rig.ts` as in `context.ts`: return `tool_search`
+with `{query:"oms_changes"}` on reply 1, `read` of `a.txt` on 2, then `ok`.
+Compare `Buffer.byteLength(JSON.stringify(...))` of each request's tools and
+second request's last message. Use an explicit limit of 8 for Pi's old default.
+
+**Speed among equal plans.** An offline `route.resolve` test on `068d1305`
+let a 15 s vs 3 s difference in documentation work change the first choice for
+analysis. `b350c14ee` keeps the original order in that case and still moves the
+slow plan back on comparable analysis evidence. It computes the evidence once
+per plan, not once for quality and again across categories for speed. Run
+`cargo test -p oms-cli --test it only_recent_judged_work_breaks_an_otherwise_equal_route`.
+This is a routing regression test, not a measured speedup on live providers.
+
+Release builds with `web`, `068d1305` → `28a05f170`, on one workstation:
+19,973,216 → 19,973,408 bytes. Rust source +8 lines and Pi source +10,
+no dependency change. `scripts/route-bench.py`'s `fixture`, `process` and
+`seed` with three allowed fallbacks, fake providers, two warm servers,
+`ask` with `subscription-only`, 24 observations per arm per row, alternating
+which went first. Same provider order on every pair in this timing fixture.
+Cold starts used a new process, not a cold filesystem. Times in ms:
+
+| Operation | Mean before → after | Median | p95 (nearest rank) | Max |
+|---|---:|---:|---:|---:|
+| `--json agents`, empty | 1.825 → 1.908 | 1.835 → 1.981 | 2.037 → 2.245 | 2.286 → 2.349 |
+| `route.resolve`, empty | .306 → .325 | .331 → .344 | .371 → .425 | .384 → .427 |
+| Same with category | .335 → .329 | .348 → .339 | .400 → .414 | .464 → .419 |
+| `route.resolve`, 10k plain rows | 11.385 → 11.824 | 10.945 → 10.512 | 13.953 → 16.951 | 15.690 → 17.362 |
+| Same with category | 11.452 → 11.204 | 10.796 → 10.808 | 15.473 → 15.522 | 15.544 → 16.277 |
+
+Sampled server peak RSS was 39,227,392 → 38,420,480 bytes. The small
+sample shows worse tail times on some paths, including 21% higher p95 on
+the unlabelled large fixture. No general speed or memory win is claimed.
+
+### Which costs were actually known (2026-12-30)
+
+Offline replay of the 30 earlier trials at `2d94178a`, **not** a new model
+comparison. [Reproduce either calculation](evidence/README.md#replaying-list-prices)
+with `price.py`. Both pi-ai versions
+reproduced the 45 published rows byte for byte and produced the same separate
+`--audit` output. Main API equivalents below use decimal rates before rounding;
+worker totals cannot be confirmed. These are neither charges nor measurements
+of remaining subscription time. The ledger does not show the monetary cost of
+local resources or an unchosen alternative.
+
+| Historical arm, 10 trials each | Main calls | Main USD sum | Mean / median / p95 | Worker rows without writes / without served ID | Passed / final suite confirmed of 8 required |
+|---|---:|---:|---:|---:|---:|
+| Native | 82 | 1.6394652 | .163947 / .105222 / .348324 | 0 / 0 | 2 / 2 |
+| Baseline | 129 | 2.2505124 | .225051 / .144764 / .494534 | 3 / 3 | 1 / 1 |
+| Candidate | 140 | 2.2159248 | .221592 / .167765 / .479210 | 5 / 4 | 1 / 0 |
+
+The seven workers priced on the requested model only add .1368758 and
+.1669879 respectively. The other eight were missing write counts: no total
+in the audit. At v03 the candidate main used 3,360 more tokens than native
+but cost .003658 less at list price (4,115 more cache reads). Native v08
+repeat 2 used 16,937 fewer tokens than repeat 1 but cost .0032416 more.
+These comparisons do not establish equivalent quality. In the five candidate
+trials with workers the main made 100 calls against native's 43; in the other
+five, 40 against 39. Different work and difficulty can affect both selection
+and cost; these are not savings attributed to delegation.
+
+At `a17990d98` a real core and two fake CLIs finished one group while Pi was
+busy. An explicit terminal result lookup used to leave a second 1,240-byte
+report and a `triggerTurn` queued. Now neither remains. Without that read the
+same fixture still delivered one report, as did a failed lookup. This measures
+Pi delivery requests, not actual model calls. `60b03b60e` also fixes a separate
+priority inversion: a kept reading had earned traffic because its reset was
+near. Kept, stale and future readings no longer earn this bonus. No account
+was drained to test the boundary.
+
+For the v08 evaluator, the reference boundary assertion on the original
+rates implementation took 51 ms. Adding one 100,000-row schedule with
+100,000 queries past its end took 15,998 ms; two such cases produced `killed`
+at 20,010 ms. The repair exited successfully in 40, 57 and 72 ms respectively.
+This reproduces a possible failure, not the cause of past kills. `19e7f18c9`
+adds per-package `mutationMs` for attempted phases only. The 20 s limit,
+assertion requirement and separate historical grades are unchanged.
+
+### Sharing ranking evidence within one request (2026-12-30)
+
+`a9f623c6b4e3` → `fe12b1a006f9`, release without web. One 28-day evidence
+table for the plan and the explanation, discarded with that request. A new
+request, even on the same controller, reads new observations. No cross-request
+cache. The detailed path used to build the same table twice when ranking used
+it. No CLI or RPC has been removed by this change.
+
+Use `scripts/route-bench.py`'s `fixture`, `process`, `seed` and `route_ok`,
+three allowed fallbacks, plain ledger, two warm fake-provider controllers.
+After `initialize` and `providers.list`, send `route.resolve` for subscription-only
+`ask`, with `details` false then true, each without a category then with
+`documentation`. Two warmup pairs then 40 measured pairs, alternating first
+caller. Three batches, reversing server launch order in batch 2. Matched
+provider order, detail ranks and evidence in 960 measured pairs, no errors.
+Time in ms (120 per arm per row; p95 nearest rank):
+
+| Rows, path | Mean | Median | p95 |
+|---|---:|---:|---:|
+| 0, plain | .237 → .237 | .275 → .280 | .322 → .315 |
+| 0, category | .209 → .214 | .176 → .173 | .323 → .335 |
+| 0, details | .363 → .371 | .323 → .342 | .567 → .556 |
+| 0, details + category | .331 → .310 | .299 → .288 | .528 → .401 |
+| 10k, plain | 10.813 → 10.507 | 10.585 → 10.313 | 14.054 → 12.854 |
+| 10k, category | 10.219 → 10.341 | 9.662 → 9.812 | 13.851 → 14.486 |
+| 10k, details | 10.712 → 10.367 | 10.073 → 10.056 | 14.410 → 14.102 |
+| 10k, details + category | 11.011 → 10.948 | 10.459 → 10.482 | 14.465 → 14.547 |
+
+For the 240 detailed calls per build on 10k rows: unchanged response bytes
+(2,133,360), sampled peak server RSS 37,265,408 → 30,920,704 bytes, sampled
+CPU 2,500 → 2,450 ms at 10 ms resolution. Overall peak across all paths was
+37,265,408 → 37,302,272 bytes. Binary 15,797,592 → 15,790,216 bytes. Batch 1
+alone showed *higher* plain 10k p95 (11.703 → 12.489). No general latency,
+RSS or end-to-end cost improvement is established.
 
 ### After the tool listing and one read of a review (2026-12-30)
 

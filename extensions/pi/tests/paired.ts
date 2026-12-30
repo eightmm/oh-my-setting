@@ -74,6 +74,12 @@ function passedTests(text: unknown) {
 	return footer ? Number(footer[1]) : null;
 }
 
+/** Observed between replies. Text bytes are not token counts or proof of provider delivery. */
+type Gap = { tools: Map<string, { calls: number; bytes: number | null }>; duplicateBytes: number | null; repeatedReads: number;
+	userBytes?: number; noticeBytes?: number; taskBytes?: number; repeatedLookups?: number };
+const gap = (): Gap => ({ tools: new Map(), duplicateBytes: 0, repeatedReads: 0 });
+const plain = ({ tools, ...counts }: Gap) => ({ tools: Object.fromEntries(tools), ...counts });
+
 /** Only report a *candidate* for a later decision. A real launch and a new
  * fact seen by the main in an earlier reply are necessary, never sufficient
  * to credit a useful delegation. No free-form model output goes in a row. */
@@ -98,6 +104,14 @@ export class Trial {
 	private readonly reads = new Set<string>();
 	private readonly reading = new Map<string, string>();
 	private readonly lastRead = new Map<string, string>();
+	private gap = gap();
+	private readonly inputs: object[] = [];
+	private omittedInputs = 0;
+	private readonly lookups = new Set<string>();
+	private firstWorker: { reply: number; ms: number } | null = null;
+	// A running call's tool name; null once its end has been recorded.
+	private readonly callIds = new Map<string, string | null>();
+	private readonly outputs = new Set<string>();
 	firstResultMs: number | undefined;
 	readonly observations = new Map<string, { reply: number; ms: number }>();
 	readonly launches = new Map<string, { reply: number; ms: number }>();
@@ -157,6 +171,23 @@ export class Trial {
 			}
 		}
 	}
+	private tool(name: string) {
+		let row = this.gap.tools.get(name);
+		if (!row) this.gap.tools.set(name, row = { calls: 0, bytes: 0 });
+		return row;
+	}
+	private unknownOutput(name: string) {
+		this.tool(name).bytes = null;
+		this.gap.duplicateBytes = null;
+	}
+	private unreturned() {
+		for (const name of this.callIds.values()) if (name) this.unknownOutput(name);
+	}
+	/** Row N holds what was returned after reply N-1; `afterLast` fed no reply. */
+	evidence() {
+		this.unreturned();
+		return { requests: this.inputs.slice(), omitted: this.omittedInputs, afterLast: plain(this.gap), firstWorker: this.firstWorker };
+	}
 	// First observed delivery, not the exit time or proof of model reasoning.
 	// Keep only structured terminal facts; never infer a result from printed text.
 	private delivered(run: Run | undefined, ms: number, via: "tool" | "notice") {
@@ -171,6 +202,13 @@ export class Trial {
 		const { type, message, result, args, toolName } = event;
 		if (type === "entry_appended" && event.entry?.customType === "oms-progress" && this.progress.length < 64)
 			this.progress.push({ reply: this.requests, ms });
+		if (type === "message_end" && (message?.role === "user" || (message?.role === "custom" && message.customType === "oms-result"))) {
+			const key = message.role === "user" ? "userBytes" : "noticeBytes";
+			const content = message.content;
+			const add = (s: string) => { this.gap[key] = (this.gap[key] ?? 0) + Buffer.byteLength(s); };
+			if (typeof content === "string") add(content);
+			else if (Array.isArray(content)) for (const p of content) if (p?.type === "text" && typeof p.text === "string") add(p.text);
+		}
 		if (type === "message_end" && message?.role === "custom" && message.customType === "oms-result" && Array.isArray(message.details?.runs)) {
 			for (const run of message.details.runs.slice(0, 512)) this.delivered(run, ms, "notice");
 		}
@@ -185,7 +223,16 @@ export class Trial {
 			for (const part of message.content) if (part.type === "text") this.answer += part.text;
 			const usage = message.usage;
 			const fields = [usage?.input, usage?.output, usage?.cacheRead, usage?.cacheWrite];
-			if (fields.every(n => Number.isSafeInteger(n) && n >= 0) && fields.some(n => n > 0)) {
+			const known = fields.every(n => Number.isSafeInteger(n) && n >= 0) && fields.some(n => n > 0)
+				&& Number.isSafeInteger(usage.input + usage.cacheRead + usage.cacheWrite);
+			this.unreturned();
+			if (this.inputs.length < 64) this.inputs.push({ reply: this.requests, ms,
+				usage: known ? { input: usage.input + usage.cacheRead + usage.cacheWrite, uncached: usage.input,
+					cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, output: usage.output } : null,
+				...plain(this.gap) });
+			else this.omittedInputs++;
+			this.gap = gap();
+			if (known) {
 				const input = this.input + usage.input + usage.cacheRead + usage.cacheWrite;
 				const output = this.output + usage.output;
 				if (!Number.isSafeInteger(input) || !Number.isSafeInteger(output)) return;
@@ -218,11 +265,29 @@ export class Trial {
 					this.timeline.push({ event: toolName, reply: this.requests, ms });
 				}
 			}
-			if (typeof toolName === "string" && /^[a-z_]{1,48}$/.test(toolName))
-				this.tools.set(toolName, (this.tools.get(toolName) ?? 0) + 1);
+			const named = typeof toolName === "string" && /^[a-z_]{1,48}$/.test(toolName);
+			if (named) this.tools.set(toolName, (this.tools.get(toolName) ?? 0) + 1);
+			const name: string = named ? toolName : "other";
+			const callId: string = typeof event.toolCallId === "string" && event.toolCallId.length <= 512 ? event.toolCallId : "";
+			// A start repeated while its call runs is the same event, not a call.
+			const replayed = !!callId && !!this.callIds.get(callId);
+			if (!replayed) {
+				this.tool(name).calls++;
+				// Without a fresh id, no end can be matched to this call alone.
+				if (!callId || this.callIds.has(callId)) this.unknownOutput(name);
+				else this.callIds.set(callId, name);
+				if (name === "tool_search" && typeof args?.query === "string") {
+					const key = hash([args.query, args.limit]);
+					if (this.lookups.has(key)) this.gap.repeatedLookups = (this.gap.repeatedLookups ?? 0) + 1;
+					this.lookups.add(key);
+				}
+				if (name === "oms_agents" && typeof args?.task === "string") this.gap.taskBytes = (this.gap.taskBytes ?? 0) + Buffer.byteLength(args.task);
+			}
 			if (typeof event.toolCallId === "string" && (toolName === "oms_agents" || toolName === "oms_team") &&
-				args?.action && !["result", "cancel"].includes(args.action))
+				args?.action && !["result", "cancel"].includes(args.action)) {
 				this.pending.set(event.toolCallId, { reply: this.requests, ms });
+				this.firstWorker ??= { reply: this.requests, ms };
+			}
 			if (toolName === "oms_agents" && typeof event.toolCallId === "string" && event.toolCallId &&
 				(args?.action === "cancel" || args?.action === "result") && typeof args.id === "string" && /^r[a-z0-9]{1,64}$/.test(args.id)) {
 				assert.ok(!this.followups.has(event.toolCallId), "duplicate follow-up call id");
@@ -265,13 +330,31 @@ export class Trial {
 			}
 			if (toolName === "read" && typeof args?.path === "string") {
 				const path = hash(args.path);
-				if (this.reads.has(path)) this.repeatedReads++;
+				if (this.reads.has(path)) {
+					this.repeatedReads++;
+					if (!replayed) this.gap.repeatedReads++;
+				}
 				this.reads.add(path);
 				if (typeof event.toolCallId === "string") this.reading.set(event.toolCallId, hash([path, args.offset, args.limit]));
 			}
 		}
 		if (type === "tool_execution_end") {
 			if (event.isError) this.toolErrors++;
+			// Errors are returned input too. Only the first end of a call counts.
+			const name = this.callIds.get(event.toolCallId);
+			let outputDigest: string | undefined;
+			if (name) {
+				this.callIds.set(event.toolCallId, null);
+				const content = result?.content;
+				if (toolName === name && Array.isArray(content) && content.every(p => p?.type === "text" && typeof p.text === "string")) {
+					const row = this.tool(name);
+					if (row.bytes !== null) for (const p of content) row.bytes += Buffer.byteLength(p.text);
+					// Match whole text blocks, not prefixes or adjacent blocks joined with invented separators.
+					outputDigest = hash(content.map(p => p.text));
+					if (!this.outputs.has(outputDigest)) this.outputs.add(outputDigest);
+					else if (this.gap.duplicateBytes !== null) for (const p of content) this.gap.duplicateBytes += Buffer.byteLength(p.text);
+				} else this.unknownOutput(name);
+			}
 			const write = this.orderWrites.get(event.toolCallId);
 			if (write !== undefined) {
 				this.orderWrites.delete(event.toolCallId);
@@ -284,7 +367,7 @@ export class Trial {
 			const parts = result?.content;
 			if (range && toolName === "read" && !event.isError && Array.isArray(parts) && parts.length &&
 				parts.every(p => p?.type === "text" && typeof p.text === "string")) {
-				const digest = hash(parts.map(p => p.text));
+				const digest = outputDigest ?? hash(parts.map(p => p.text));
 				if (this.lastRead.get(range) === digest) {
 					this.sameReadResults++;
 					for (const p of parts) this.sameReadBytes += Buffer.byteLength(p.text);
@@ -756,6 +839,7 @@ export async function pilot(task: Task, arm: typeof arms[number], root: string, 
 			requests: t.requests, firstInput: t.firstInput, laterInput: main && t.firstInput !== null && t.requests > 1 ? main.input - t.firstInput : null,
 			missingReplies: t.requests - t.reported, main, total, accounting: ledger,
 			repeatedReads: t.repeatedReads, sameReadResults: t.sameReadResults, sameReadBytes: t.sameReadBytes,
+			inputEvidence: t.evidence(),
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 			...(quality.suiteRequired ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, testForms: t.testForms, ...t.testMentions(), incidentLines: Object.fromEntries(t.incidents())} : {}),
 			firstIncidentMs: t.firstEvidenceMs(),

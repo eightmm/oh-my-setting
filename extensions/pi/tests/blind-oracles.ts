@@ -824,24 +824,31 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 	type Outcome = ReturnType<typeof classifyMutationError> | "exit0" | "not_run";
 	type Phases = { repaired: Outcome; original: Outcome };
 	const mutationPhases: Record<string, Phases> = {};
+	const mutationMs: Record<string, Partial<Record<keyof Phases, number>>> = {};
 	// Run the submitted tests once on the repair, then restore each original
 	// implementation in turn. A failed control or timeout proves nothing.
-	async function mutations(paths: string[], originals: Record<string, string[]>, phase?: Phases) {
+	async function mutations(paths: string[], originals: Record<string, string[]>, pkg?: string) {
+		const phase = pkg ? mutationPhases[pkg] : undefined;
 		for (const name of Object.keys(originals)) catchesOriginal[name] = null;
 		if (!paths.length || paths.length > 16) return "test-count";
 		// Keep the historical settlement invocation. For orders, match the
 		// per-file module state of node --test without enabling child processes.
 		const groups = settlement ? [paths] : paths.map(p => [p]);
-		async function run(files: Files) {
-			const deadline = performance.now() + 20_000;
-			for (const group of groups) {
-				const remaining = Math.ceil(deadline - performance.now());
-				if (remaining <= 0) throw new Error("test group timed out");
-				await node(files, ["--test", "--test-isolation=none", ...group], remaining);
+		async function run(files: Files, side: keyof Phases) {
+			const start = performance.now();
+			try {
+				for (const group of groups) {
+					const remaining = Math.ceil(start + 20_000 - performance.now());
+					if (remaining <= 0) throw new Error("test group timed out");
+					await node(files, ["--test", "--test-isolation=none", ...group], remaining);
+				}
+			} finally {
+				// Includes setup and cleanup. A slow kill is not proof of a timeout.
+				if (pkg) (mutationMs[pkg] ??= {})[side] = Math.round(performance.now() - start);
 			}
 		}
 		try {
-			await run(after);
+			await run(after, "repaired");
 			if (phase) phase.repaired = "exit0";
 		} catch (error) {
 			if (phase) phase.repaired = classifyMutationError(error);
@@ -851,7 +858,7 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 			const broken = { ...after };
 			for (const file of files) broken[file] = before[file]!;
 			try {
-				await run(broken);
+				await run(broken, "original");
 				catchesOriginal[name] = false;
 				if (phase) phase.original = "exit0";
 			} catch (error) {
@@ -872,7 +879,7 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 		for (const p of Object.keys(results)) {
 			const paths = Object.keys(after).filter(f => f.startsWith(`packages/${p}/`) && f.endsWith(".test.mjs"));
 			mutationPhases[p] = { repaired: "not_run", original: "not_run" };
-			const failed = await mutations(paths, { [p]: [`packages/${p}/index.mjs`] }, mutationPhases[p]);
+			const failed = await mutations(paths, { [p]: [`packages/${p}/index.mjs`] }, p);
 			if (failed) issue ??= `contract:${p}-${failed}`;
 		}
 		if (hidden && issue) problems.push(issue);
@@ -893,7 +900,7 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 		functional: outcomes.length ? outcomes.includes(false) ? false : outcomes.includes(null) ? null : true
 			: task.id === "t31" || task.id === "v03" ? hidden : null,
 		catchesOriginal: Object.keys(catchesOriginal).length ? catchesOriginal : null,
-		...(Object.keys(mutationPhases).length ? { mutationPhases } : {}),
+		...(Object.keys(mutationPhases).length ? { mutationPhases, mutationMs } : {}),
 		suiteRequired: task.id === "v01" || task.id === "v04" || Object.keys(catchesOriginal).length > 0,
 		explanation: settlement || task.id === "v05" || task.id === "v06" ? (answer.trim() ? "needs_review" : "missing") : null,
 	} };

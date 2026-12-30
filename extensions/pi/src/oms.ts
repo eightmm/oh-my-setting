@@ -874,10 +874,16 @@ export default function oms(pi: ExtensionAPI): void {
 
 	async function gathered(id: string, how: { wait?: boolean; cancel?: boolean }) {
 		const report: GroupReport = await core.call("agent.group", { id, ...how });
-		if (report.group.status !== "running" && groups.delete(id)) forget(id);
+		const content = format.group(report);
+		if (report.group.status !== "running" && !passing.waiting) {
+			if (groups.delete(id)) forget(id);
+			// The end notice may already have moved this group to the turn queue.
+			const pending = reports.findIndex(r => r.details.group.id === id);
+			if (pending >= 0) reports.splice(pending, 1);
+		}
 		const batch = report.group.combined;
 		const steps = batch?.patch ? [{ tool: "oms_changes", args: { id }, why: "inspect the combined patch" }] : [];
-		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
+		return { ...text(content), details: { id, state: report.group.status, next_actions: steps } };
 	}
 
 	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh, recent: usage.recent });
@@ -1229,6 +1235,21 @@ export default function oms(pi: ExtensionAPI): void {
 	const { tool: memoryTool } = memory(pi, core, sessionGuard, consent);
 	const scheduling = schedules(pi, core, () => stale, goal.limited, () => passing.busy, sessionGuard, consent);
 
+	const deferred = [changesTool, passing.tool, goal.tool, memoryTool, teamTool, scheduling.tool];
+	// Pi fills even an exact search with other matches. Use its documented one-tool
+	// lookup only for our own deferred declarations, never another extension's search.
+	pi.on("tool_call", (event) => {
+		if (event.toolName !== "tool_search") return;
+		const input = event.input as { query?: string; limit?: number };
+		if (input.limit !== undefined) return;
+		const own = input.query === machinesTool.name ? machinesTool : deferred.find((t) => t.name === input.query);
+		if (!own || pi.getActiveTools().includes(own.name)) return;
+		const tools = pi.getAllTools();
+		const target = tools.find((t) => t.name === own.name);
+		if (target?.exposure === "deferred" && target.parameters === own.parameters &&
+			tools.find((t) => t.name === "tool_search")?.sourceInfo?.path === "builtin:tool-search") input.limit = 1;
+	});
+
 	/** Whether the user has other computers; while that is unknown their tool stays findable. */
 	let machinesHere: boolean | undefined;
 	/**
@@ -1238,12 +1259,7 @@ export default function oms(pi: ExtensionAPI): void {
 	function arrange(): void {
 		const search = pi.getAllTools().some((tool) => tool.name === "tool_search");
 		const exposure = search ? "deferred" : "direct";
-		pi.registerTool({ ...changesTool, exposure });
-		pi.registerTool({ ...passing.tool, exposure });
-		pi.registerTool({ ...goal.tool, exposure });
-		pi.registerTool({ ...memoryTool, exposure });
-		pi.registerTool({ ...teamTool, exposure });
-		pi.registerTool({ ...scheduling.tool, exposure });
+		for (const tool of deferred) pi.registerTool({ ...tool, exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
 		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere !== false)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);

@@ -344,10 +344,8 @@ pub(crate) fn plan(
                     .and_then(|a| a.vendor)
                     .is_some_and(|v| theirs == Some(v));
                 let now = crate::now();
-                let window = status
-                    .quota
-                    .as_ref()
-                    .and_then(|q| q.fullest(choice.model.quota_group.as_deref(), now));
+                let group = choice.model.quota_group.as_deref();
+                let window = status.quota.as_ref().and_then(|q| q.fullest(group, now));
                 let used = window.map_or(0.0, |w| w.used_percent);
                 // Where quality matters most, only a nearly spent plan counts.
                 let easy = want.profile != Profile::Deep;
@@ -356,7 +354,13 @@ pub(crate) fn plan(
                 let soon = window
                     .and_then(|w| w.resets_at)
                     .is_some_and(|t| t - now <= 3600);
-                let expiring = easy && soon && used <= 50.0;
+                let expiring = easy
+                    && soon
+                    && (0.0..=50.0).contains(&used)
+                    && status
+                        .quota
+                        .as_ref()
+                        .is_some_and(|q| reliable(q, group, now));
                 if let Some(w) = window {
                     let reset = w.resets_at.map_or(String::new(), |t| {
                         format!(", resets in {}", billing::span(t - now))
@@ -457,11 +461,9 @@ pub(crate) fn plan(
             && want.model.is_none()
             && !want.resume
     });
-    if let Some(recent) = history
-        .filter(|_| want.requirements.task_kind.is_some() || pref == Preference::QualityFirst)
-    {
-        let kind = want.requirements.task_kind.as_deref();
-        let data = crate::usage::evidence(recent, kind);
+    let kind = want.requirements.task_kind.as_deref();
+    if let Some(recent) = history.filter(|_| kind.is_some() || pref == Preference::QualityFirst) {
+        let data = recent.evidence();
         // Never score a new route as a failure, or compare per-category evidence
         // with broader history. Keep a recent outage and author diversity ahead.
         let sample = |c: &Choice| data.get(&c.route_key());
@@ -508,12 +510,11 @@ pub(crate) fn plan(
             })
         });
     } else if let Some(recent) = history {
-        let scores = std::cell::LazyCell::new(|| crate::usage::evidence(recent, None));
         for tied in ranked
             .chunk_by_mut(|a, b| a.0 == b.0)
             .filter(|t| t.len() > 1)
         {
-            let score = |c: &Choice| Some(&scores.get(&c.route_key())?.adopted);
+            let score = |c: &Choice| Some(&recent.evidence().get(&c.route_key())?.adopted);
             for (_, _, c) in tied.iter_mut() {
                 let Some(s) = score(c) else { continue };
                 let Some(band) = s.routing_band() else {
@@ -628,7 +629,7 @@ pub(crate) fn plan(
     }
     if peers > 1 && want.profile != Profile::Deep {
         let quick = history.map_or(peers, |recent| {
-            slow_last(&mut choices[..peers], &crate::usage::evidence(recent, None))
+            slow_last(&mut choices[..peers], recent.evidence(), kind)
         });
         prefer_headroom(&mut choices[..quick], statuses);
     }
@@ -669,8 +670,14 @@ fn sort_observed<T, K: Ord>(rows: &mut [T], key: impl Fn(&T) -> Option<K>) {
     }
 }
 
-/// Break a material tie only inside the admitted subscription peer set.
 /// A kept reading can still restrict admission, but cannot earn extra traffic.
+fn reliable(quota: &crate::quota::Quota, group: Option<&str>, now: i64) -> bool {
+    !quota.kept
+        && (0..=billing::FRESH).contains(&now.saturating_sub(quota.observed_at))
+        && (group.is_some() || quota.windows.iter().all(|w| w.group.is_none()))
+}
+
+/// Break a material tie only inside the admitted subscription peer set.
 fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
     let now = crate::now();
     let used = |c: &Choice| {
@@ -680,16 +687,11 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
             .quota
             .as_ref()?;
         let group = c.model.quota_group.as_deref();
-        if quota.kept
-            || !(0..=billing::FRESH).contains(&now.saturating_sub(quota.observed_at))
-            || (group.is_none() && quota.windows.iter().any(|w| w.group.is_some()))
-        {
+        if !reliable(quota, group, now) {
             return None;
         }
-        let window = quota.fullest(group, now)?;
-        (0.0..=100.0)
-            .contains(&window.used_percent)
-            .then_some(window.used_percent)
+        let used = quota.fullest(group, now)?.used_percent;
+        (0.0..=100.0).contains(&used).then_some(used)
     };
     let Some(first) = used(&peers[0]) else { return };
     let Some(best) = peers
@@ -714,18 +716,25 @@ type Seen = std::collections::HashMap<crate::usage::RouteKey, crate::usage::Evid
 /// Puts a peer that usually takes at least twice as long as the fastest one behind the
 /// rest, and says how many are not. The ledger mixes tasks of every size, so a smaller
 /// gap says nothing, and a route with few successes is not called slow.
-fn slow_last(peers: &mut [Choice], seen: &Seen) -> usize {
-    let secs = |c: &Choice| seen.get(&c.route_key())?.usual_secs;
+fn slow_last(peers: &mut [Choice], seen: &Seen, kind: Option<&str>) -> usize {
+    let secs = |c: &Choice| {
+        let e = seen.get(&c.route_key())?;
+        if kind.is_some() && !e.exact {
+            return None;
+        }
+        e.usual_secs
+    };
     let Some(fastest) = peers.iter().filter_map(secs).min() else {
         return peers.len();
     };
     let slow = |c: &Choice| secs(c).filter(|s| *s >= 2 * fastest.max(1));
     peers.sort_by_key(|c| slow(c).is_some());
     let quick = peers.partition_point(|c| slow(c).is_none());
+    let scope = kind.unwrap_or("this action and mode");
     for c in &mut peers[quick..] {
         let s = secs(c).unwrap_or_default();
         c.reasons.push(format!(
-            "speed: usually {s}s for this action and mode in 28 days, against {fastest}s \
+            "speed: usually {s}s for {scope} in 28 days, against {fastest}s \
              for the fastest equal plan"
         ));
     }
@@ -2011,6 +2020,15 @@ mod tests {
         );
         let review = go(&w(Action::Review), &s).unwrap();
         assert_eq!(ids(&review), ["claude", "agy", "codex"]);
+        // A reset cannot turn an unreliable reading into positive evidence.
+        for (kept, age) in [(true, 0), (false, billing::FRESH + 1), (false, -3600)] {
+            let mut uncertain = s.clone();
+            let quota = uncertain[2].quota.as_mut().unwrap();
+            quota.kept = kept;
+            quota.observed_at -= age;
+            let plan = go(&w(Action::Delegate), &uncertain).unwrap();
+            assert_eq!(ids(&plan)[0], "claude", "kept={kept}, age={age}");
+        }
         let hard = Want {
             profile: Profile::Deep,
             ..w(Action::Delegate)
@@ -2477,7 +2495,7 @@ mod tests {
             let (cfg, project) = (Config::default(), Project::default());
             super::plan(w, &ids, &s, &cfg, &project, &|_| false, Some(recent)).unwrap()
         };
-        let fresh = || Recent::new(&store, w.action, w.mode);
+        let fresh = || Recent::new(&store, w.action, w.mode, None);
         let first = over(&w, &fresh());
         assert_eq!(ids(&first), ["codex", "claude"]);
 
@@ -2532,7 +2550,7 @@ mod tests {
         // Ranked once, the view no longer needs the ledger; another request does.
         std::fs::remove_file(store.usage().join("runs.jsonl")).unwrap();
         assert_eq!(ids(&over(&w, &recent)), ["claude", "codex"]);
-        let (costs, evidence) = (usage::costs(&recent), usage::evidence(&recent, None));
+        let (costs, evidence) = (usage::costs(&recent), recent.evidence());
         for (choice, yes) in first.choices.iter().zip([0, 8]) {
             let key = choice.route_key();
             assert!(costs[&key].starts_with("28d: n=8"), "{}", costs[&key]);
@@ -2562,7 +2580,8 @@ mod tests {
             usage::ran(&store, &run, "claude");
             usage::judged(&store, &run.id, Verdict::Rejected);
         }
-        let seen = usage::evidence(&fresh(), None);
+        let snapshot = fresh();
+        let seen = snapshot.evidence();
         assert!(seen.values().all(|e| e.adopted.of == 0));
         assert_eq!(seen[&plain].runs, 1);
         for (id, name) in [
@@ -2575,7 +2594,8 @@ mod tests {
             usage::ran(&store, &run, "claude");
             usage::judged(&store, id, Verdict::Accepted);
         }
-        let seen = &usage::evidence(&fresh(), None)[&large];
+        let snapshot = fresh();
+        let seen = &snapshot.evidence()[&large];
         assert_eq!((seen.succeeded, seen.unconfirmed_selections), (11, 10));
         assert_eq!((seen.adopted.of, seen.adopted.yes), (1, 1));
         assert_eq!(seen.partial_or_replaced.of, 1);
@@ -2584,7 +2604,7 @@ mod tests {
         usage::ran(&store, &run, "claude");
         usage::judged(&store, &run.id, Verdict::Rejected);
         let other = (plain.0, "claude-sonnet-8-1".into(), None);
-        assert_eq!(usage::evidence(&fresh(), None)[&other].adopted.of, 1);
+        assert_eq!(fresh().evidence()[&other].adopted.of, 1);
         assert!(
             !std::fs::read_to_string(store.usage().join("runs.jsonl"))
                 .unwrap()

@@ -631,6 +631,10 @@ assert.deepEqual(got, [null]);`,
 		rates: {repaired: "exit0", original: "output_limit"},
 	});
 	assert.equal(fulfillment(overflow.quality, true, 100), "regression_unconfirmed");
+	for (const pkg of ["usage", "fees", "rates"]) {
+		const times = overflow.quality.mutationMs![pkg]!;
+		for (const value of [times.repaired, times.original]) assert.ok(Number.isInteger(value) && value! >= 0);
+	}
 	assert.doesNotMatch(JSON.stringify(overflow.quality), /xxxx|packages\/rates|ERR_CHILD_PROCESS/);
 	// Missing tests skip both phases; a failed repair skips the original.
 	const mixed = await evaluate(task, applied(right, {
@@ -645,10 +649,13 @@ assert.deepEqual(got, [null]);`,
 		fees: {repaired: "assertion", original: "not_run"},
 		rates: {repaired: "exit0", original: "other_exit"},
 	});
+	assert.equal(mixed.quality.mutationMs?.usage, undefined);
+	assert.deepEqual(Object.keys(mixed.quality.mutationMs!.fees!), ["repaired"]);
 	// Non-settlement tasks keep their existing quality shape without mutationPhases.
 	const other = natural.find(t => t.id === "v05")!;
 	const otherResult = await evaluate(other, applied(found(other), oracles.v05!.right.files), "수정했습니다.");
 	assert.equal("mutationPhases" in otherResult.quality, false);
+	assert.equal("mutationMs" in otherResult.quality, false);
 });
 
 test("the main is not a fixed model and omitted response identities stay unknown", () => {

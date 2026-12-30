@@ -192,6 +192,28 @@ run("an account that gave no answer is not shown as an empty one, and a run that
 	assert.doesNotMatch(later, /Where they differ/, "one answer agrees with nobody");
 });
 
+for (const read of [true, false]) run(`a queued group is delivered once after a ${read ? "successful" : "failed"} result lookup`, async (r) => {
+	await r.emit("agent_start");
+	const calls = mock.method(Core.prototype, "call");
+	try {
+		const start = await r.tool("oms_team", { action: "independent", accounts: ["codex", "claude"], task: "FAKE=ok", background: true });
+		const id = /Started (g\w+)/.exec(body(start))![1]!;
+		// Wait in the core, not via the tool: let the end notice queue its report first.
+		const core = calls.mock.calls.find(c => c.arguments[0] === "agent.independent")!.this as Core;
+		await core.call("agent.group", { id, wait: true });
+		await r.tool("oms_status", {});
+		assert.equal(r.messages.length, 0);
+		const lookup = () => r.tool("oms_team", { action: "result", id });
+		if (read) assert.match(body(await lookup()), /2 answers requested · done/);
+		else {
+			calls.mock.mockImplementationOnce(() => Promise.reject(new Error("lookup failed")));
+			await assert.rejects(lookup(), /lookup failed/);
+		}
+		await r.emit("agent_settled", { aborted: false });
+		assert.deepEqual(r.messages.map(m => [m.message.details?.group?.id, m.options.triggerTurn]), read ? [] : [[id, true]]);
+	} finally { calls.mock.restore(); }
+});
+
 run("a late group result belongs to its launch, not the most recent prompt or a reminder", async (r) => {
 	await r.tool("oms_status", {});
 	const prompt = (prompt: string) => r.emit("before_agent_start", { messageType: "user", prompt });

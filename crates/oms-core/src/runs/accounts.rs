@@ -563,8 +563,12 @@ impl Manager {
                 .map(|url| async move { (url, crate::provider::pi::gauges(url).await) }),
         )
         .await;
-        let recent = Recent::new(&self.store, req.action, req.mode());
-        let recent = recent.load().await?;
+        let recent = self.recent(&req);
+        let recent = crate::blocking(move || {
+            recent.evidence();
+            Ok(recent)
+        })
+        .await?;
         let plan = self.plan(&req, ids, &wanted, &statuses, local, size, &recent);
         let mut result = match &plan {
             Ok(p) => {
@@ -583,9 +587,7 @@ impl Manager {
         };
         let project = Project::load(Path::new(&req.cwd))?;
         let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
-        let kind = req.requirements.task_kind.clone();
-        let evidence =
-            crate::blocking(move || Ok(crate::usage::evidence(&recent, kind.as_deref()))).await?;
+        let evidence = recent.evidence();
         // Page only the explanation rows. All candidates still participate in
         // the same plan, even those past the existing discovery bound.
         let from = offset.unwrap_or(0).min(MAX);
@@ -724,6 +726,15 @@ impl Manager {
         Ok((plan, statuses))
     }
 
+    fn recent(&self, req: &RunRequest) -> Recent {
+        Recent::new(
+            &self.store,
+            req.action,
+            req.mode(),
+            req.requirements.task_kind.clone(),
+        )
+    }
+
     /// With the runs it ranked over, read before the ranking if `load`.
     /// `diff`: bytes of the diff a review carries.
     pub(super) async fn route_over(
@@ -733,7 +744,7 @@ impl Manager {
         load: bool,
     ) -> Result<(Plan, Vec<Status>, Recent)> {
         let (ids, wanted) = self.wanted(req)?;
-        let mut recent = Recent::new(&self.store, req.action, req.mode());
+        let mut recent = self.recent(req);
         if load {
             recent = recent.load().await?;
         }
@@ -774,8 +785,7 @@ impl Manager {
         let found = |id: &str| statuses.iter().find(|s| s.id == id).cloned();
         let local = self.local(req, found, true);
         let diff = (req.action != Action::Review).then_some(0);
-        let recent = Recent::new(&self.store, req.action, req.mode());
-        self.plan(req, ids, &wanted, statuses, local, diff, &recent)
+        self.plan(req, ids, &wanted, statuses, local, diff, &self.recent(req))
     }
 
     /// The login whose models on computers of the user's may take `req` unnamed: one

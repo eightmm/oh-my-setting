@@ -1299,11 +1299,20 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
         run.session = session.map(Into::into);
         save(&store, &run);
     };
+    // All ages are relative to one instant. Crossing a second between saves
+    // otherwise ties adjacent timestamps, changing the order under test.
+    let now = oms_core::now();
+    let record = |rig: &Rig, id: &str, age: i64, status| {
+        let mut run = record(rig, id, 0, status);
+        run.created_at = now - age;
+        run.finished_at = Some(run.created_at);
+        run
+    };
     let s1 = Some("s-1.a_b");
     // Waiting for its turn, and one that ended before any provider was asked.
     let mut queued = at_work(&rig, "r10");
     queued.status = RunStatus::Queued;
-    queued.created_at -= 5;
+    queued.created_at = now - 10;
     of(s1, queued);
     let mut failed = record(&rig, "r20", 20, RunStatus::Failed);
     failed.error = Some(oms_core::types::Failure::invalid("SECRET-error"));
@@ -1341,6 +1350,7 @@ fn the_agents_of_a_session_are_listed_alone_and_without_what_they_were_told_or_m
     job.action = Action::Job;
     of(s1, job);
     let mut there = remote_job(&rig, "m1", 2);
+    there.created_at = now - 2;
     there.status = RunStatus::Succeeded;
     // By this it is a job of this project.
     there.remote.as_mut().unwrap().repository = Some(git);
