@@ -4414,7 +4414,8 @@ is because each needed a yes in a dialog that closes after two minutes, though n
 What runs once needs none now. One live
 trial, Astra as the main and Codex as the worker: asked in plain words to have a file checked in a
 minute and to end at once, the main set it without a dialog in 8 s and Pi was closed. The check
-began on time, found the planted rounding fault, and changed no file.
+began on time, found the planted rounding fault, and changed no file. Tool search was off there; a
+second trial with it on, as in real use, found the tool first and had it set in 11 s.
 
 ## Not measured
 
