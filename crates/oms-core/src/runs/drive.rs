@@ -10,7 +10,7 @@ use crate::types::{
 use crate::{cache, scrub, served, workspace};
 use std::path::Path;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::watch;
 
 /// A worker's places: held until dropped, or which of them were all taken.
@@ -25,8 +25,8 @@ impl Manager {
     pub(super) async fn drive(
         &self,
         id: &str,
-        // With whether the caller named the model and any immutable review diff.
-        (mut req, named, mut fixed): (RunRequest, bool, Option<workspace::Review>),
+        // With whether the caller named the model, and the review diff as admission read it.
+        (mut req, named, mut read): (RunRequest, bool, Option<(workspace::Review, Instant)>),
         mut resume: Option<String>,
         after: Option<watch::Receiver<bool>>,
         mut cancelled: watch::Receiver<bool>,
@@ -103,10 +103,15 @@ impl Manager {
             let Some(mut permit) = place(&mut cancelled).await else {
                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
             };
-            let placed = std::time::Instant::now();
+            let placed = Instant::now();
             let review = req.action == Action::Review;
-            let input = if let Some(frozen) = fixed.take() {
-                Ok(frozen)
+            // A fixed range stays as it was. The working tree is read again after a wait.
+            let still = |at: &Instant| at.elapsed() < Duration::from_secs(1);
+            let known = read
+                .take()
+                .filter(|(input, at)| input.pinned.is_some() || still(at));
+            let input = if let Some((input, _)) = known {
+                Ok(input)
             } else if review {
                 workspace::review_input(Path::new(&req.cwd), req.base.as_deref()).await
             } else {
@@ -169,7 +174,7 @@ impl Manager {
                         .unwrap_or(self.cfg.limits.timeout_secs)
                         .clamp(1, 7 * 24 * 3600),
                 );
-                let queued = std::time::Instant::now();
+                let queued = Instant::now();
                 let taken = loop {
                     let places = if at == 0 && plan.peers > 1 {
                         self.spread(&mut plan)
@@ -202,7 +207,7 @@ impl Manager {
                             if pass {
                                 break None;
                             }
-                            let since = pressure_since.get_or_insert_with(std::time::Instant::now);
+                            let since = pressure_since.get_or_insert_with(Instant::now);
                             if since.elapsed()
                                 >= Duration::from_secs(req.timeout_secs.unwrap_or(30).min(30))
                             {
