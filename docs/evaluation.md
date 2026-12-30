@@ -4363,6 +4363,55 @@ check of a new test against the original fault was killed, so what that test cat
 the run is marked failed. A whole test run on the final files was seen only for native Pi in v08,
 so no OMS run here counts as passed.
 
+### After the tool listing and one read of a review (2026-12-30)
+
+`634155f10` against native Pi, Astra as the main, live, one computer. v07 had 3 native and 6 OMS
+trials, v08 4 and 6. The limits were set before the runs: a median main input of at most 45,000
+tokens in v07, and in v08 at least 20% below the 165,000 seen before.
+
+| Task | Main input, native | Main input, OMS (median) | Wall time, native | Wall time, OMS | Limit |
+|---|---|---|---|---|---|
+| v07, one small fix | 24,712 to 28,982 | 30,188 to 77,496 (33,545) | 43 to 45 s | 40 to 79 s | met |
+| v08, three packages | 55,899 to 70,656 | 103,372 to 183,408 (139,340) | 124 to 180 s | 138 to 156 s | **missed**: 16% below |
+
+The two v07 trials near 70,000 gave the small fix to a worker. In v08 OMS always used two. Every
+trial repaired all three faults. In four of the six OMS trials the added test did not fail on the
+original `rates` fault but never ended there, and the grader killed it, so what it catches stays
+unknown and those trials count as failed; no native one did that.
+
+**Larger work.** Two tasks of our own, three trials each, no word about workers. `ask` is eight
+questions over this repository with proven answers; `write` is six modules from their specifications,
+graded by 90 hidden tests. The price is the main's alone, at list prices.
+
+| Task | Native: right, median time, median price | OMS: right, median time, median price | Workers |
+|---|---|---|---|
+| `ask` | 24 of 24, 58 s, $0.490 | 24 of 24, 62 s, $0.485 | none |
+| `write` | 270 of 270, 493 s, $1.238 | 270 of 270, 521 s, $1.636 | 2, 3 and 3 |
+
+So **delegation was no gain on six independent modules either**: no better, 6% slower and 32% dearer
+for the main before the workers are counted. `ask` shows that the tools alone cost nothing that
+can be seen. Work of hours, or for which another computer is needed, was not compared.
+[Each trial](evidence/large-tasks.csv).
+
+**A GPU in plain words.** A CUDA program was to run while this computer's GPU was taken, with no
+machine named. OMS found one on another computer in three of three trials, in about a minute
+each, and every total equalled the reference that a CPU had computed.
+
+### Ending a stage in a long goal (2026-12-30)
+
+251 compactions were in the user's own sessions, 231 of them in sessions with a goal. A model of
+the requests after 2026-12-24 says what a cut at the first end of a turn above 160,000 tokens
+would save: 10.8% of the list price with a summary as it is now, 12.8% with a handoff to a new
+session. That is an estimate and not a trial, and says nothing about what a cut loses. Two points
+are too little for a second way of doing the same, so a goal does not hand itself over;
+`oms_handoff` stays for when the user asks.
+
+What no goal could use was a scheduled agent: in 83 calls that set a schedule none had one, as each
+asked for a yes in a dialog that closes after two minutes. What runs once needs none now. One live
+trial, Astra as the main and Codex as the worker: asked in plain words to have a file checked in a
+minute and to end at once, the main set it without a dialog in 8 s and Pi was closed. The check
+began on time, found the planted rounding fault, and changed no file.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),
