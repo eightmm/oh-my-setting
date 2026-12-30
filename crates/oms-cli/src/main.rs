@@ -8,12 +8,13 @@ use oms_core::{
     quota::Overage,
     remote, rpc,
     runs::Manager,
-    schedule, scrub,
+    schedule, scrub, statusline,
     store::{PAGE, PART, Store},
     types::{
         Action, Failure, FailureKind, Mode, Profile, Result, RunRecord, RunRequest, RunStatus,
         Verdict,
     },
+    workspace,
 };
 use serde_json::json;
 use std::{
@@ -377,6 +378,20 @@ enum Command {
     /// Show what Pi draws in a side pane; the extension starts this itself.
     #[command(hide = true)]
     Pane { socket: PathBuf },
+    /// Print a status line for the session whose state Claude Code or agy gives on
+    /// standard input. The installer puts it in their settings, and Codex's own items in its.
+    #[command(hide = true)]
+    Statusline {
+        /// Instead: put it in the settings of each CLI that has none.
+        #[arg(long)]
+        set: bool,
+        /// Instead: take out what `--set` put in.
+        #[arg(long, conflicts_with = "set")]
+        unset: bool,
+        /// Only say what `--set` or `--unset` would do.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Print the environment a Pi worker gets for a folder; the extension's
     /// tests take its boundary from here.
     #[command(hide = true)]
@@ -730,6 +745,36 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         }
         Command::Limit { .. } => unreachable!("handled before starting the runtime"),
         Command::Pane { socket } => pane::show(&socket).await?,
+        Command::Statusline {
+            set,
+            unset,
+            dry_run,
+        } if set || unset => {
+            let paths = Paths::from_env()?;
+            let said = match set {
+                true => statusline::set(&paths, &std::env::current_exe()?, dry_run)?,
+                false => statusline::unset(&paths, dry_run)?,
+            };
+            for line in said {
+                say!("{line}");
+            }
+        }
+        Command::Statusline { .. } => {
+            let mut text = Vec::new();
+            std::io::stdin().take(1 << 20).read_to_end(&mut text)?;
+            let input: serde_json::Value = serde_json::from_slice(&text)
+                .map_err(|e| Failure::invalid(format!("no session state on input: {e}")))?;
+            let seen = match statusline::folder(&input) {
+                Some(dir) => workspace::overview(dir).await.unwrap_or_default(),
+                None => Default::default(),
+            };
+            let columns = std::env::var("COLUMNS").ok();
+            let width = statusline::width(&input, columns.as_deref());
+            say!(
+                "{}",
+                statusline::line(&input, &seen, width, oms_core::now())
+            );
+        }
         Command::Sandbox { dir, write } => {
             let paths = Paths::from_env()?;
             let cfg = oms_core::config::Config::load(&paths)?;

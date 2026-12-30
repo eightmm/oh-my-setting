@@ -222,6 +222,11 @@ packages() { # runs the --with and --without of the command line
     done
 }
 
+# The status lines of Codex, Claude Code and agy, where the user has none; an older oms has none.
+statuslines() { # OMS --set|--unset [--dry-run]
+    if ! { [ -x "$1" ] && "$1" statusline --help; } >/dev/null 2>&1; then return 1; fi
+    "$1" statusline "${@:2}" || failed=1
+}
 if [ "$uninstall" = 1 ]; then
     if [ -s "$owned" ]; then
         if command -v pi >/dev/null && command -v node >/dev/null; then
@@ -234,8 +239,10 @@ if [ "$uninstall" = 1 ]; then
         printf 'Remove if installed %s\n' "$bin" "$pi_dir"
         echo "$agent/settings.json would drop the OMS extension if Pi is available"
         echo "Stop the OMS user timer and \`oms web\` if present. Keep $config and $state"
+        statuslines "$bin" --unset --dry-run || true
         exit "$failed"
     fi
+    statuslines "$bin" --unset || true
     if [ -d "$pi_dir" ] && command -v pi >/dev/null; then
         pi remove "$pi_dir" >/dev/null 2>&1 || true
     fi
@@ -283,6 +290,9 @@ if [ "$preview" = 1 ]; then
     done
     echo "Keep configuration contents in $config/config.toml"
     if [ "$register" = 1 ]; then echo "$agent/settings.json would register $pi_dir through Pi"; fi
+    # The installed command knows the path that it has in the settings.
+    statuslines "$bin" --set --dry-run || statuslines "$built" --set --dry-run ||
+        echo "Codex, Claude Code and agy get a status line where they have none"
     [ ${#ops[@]} = 0 ] || packages "${ops[@]}"
     exit "$failed"
 fi
@@ -355,5 +365,6 @@ fi
 trap 'rm -rf "$stage" "$bundle.old"' EXIT
 echo "Installed $("$bin" --version) to $bin"
 if [ "$register" != 1 ]; then echo "To use it in Pi: pi install $pi_dir"; fi
+statuslines "$bin" --set || true
 [ ${#ops[@]} = 0 ] || packages "${ops[@]}"
 exit "$failed"

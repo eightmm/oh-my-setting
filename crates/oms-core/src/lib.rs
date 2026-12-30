@@ -30,6 +30,7 @@ pub mod schedule;
 pub mod scrub;
 pub mod served;
 pub mod slurm;
+pub mod statusline;
 pub mod store;
 pub mod tailscale;
 pub mod types;

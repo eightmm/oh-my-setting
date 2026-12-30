@@ -11,6 +11,23 @@ From a clean checkout on `main`, run `git pull --ff-only` and then `scripts/inst
 open Pi session. `scripts/install.sh --uninstall` removes OMS but keeps your
 settings and run records.
 
+### Status lines of the other CLIs
+
+Installing also gives Codex, Claude Code and agy a status line, if you use them and have set
+none: model, context used, what is left of the plan and when it resets, branch, changed lines
+and project. A narrow terminal leaves out the last ones first, and a value the CLI does not
+give is left out.
+
+```text
+Opus 5.6 high · context 12% used · 5h 80% left (2h) · week 67% left (3d) · main +12 -3 · my-project
+```
+
+Codex shows items of its own for this. Claude Code and agy run `oms statusline`, which reads
+what they hand it and local Git, no network and no login. agy keeps its own line above it, which has the
+model. A status line of your own stays as it is. To go without, delete `statusLine` from the
+settings (`status_line` in Codex's `config.toml`); an update does not bring it back.
+`scripts/install.sh --uninstall` removes only what OMS put in.
+
 ## From your other devices
 
 With tmux installed, Pi and its agents keep running when you close the terminal.
