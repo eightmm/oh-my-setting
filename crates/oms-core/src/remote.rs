@@ -34,7 +34,7 @@ use accounting::{
 pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
 pub use fetch::{Collected, Manifest, Row, fetch, kept, manifest, open, results};
-pub(crate) use fetch::{collection, pending, required_text};
+pub(crate) use fetch::{collection, listing, required_text};
 pub use preflight::reserved;
 pub(crate) use preflight::reserves;
 pub use records::{forget, load, matching, records};

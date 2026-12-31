@@ -61,7 +61,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
 		// Without Pi's tool_search the tools that would wait for it are declared; machines' is gone while there are none.
-		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_goal", "oms_memory", "oms_team", "oms_schedule"]);
+		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_status", "oms_agents", "oms_changes", "oms_handoff", "oms_goal", "oms_memory", "oms_team", "oms_schedule"]);
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true|oms reserve/.test(line));
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /background: true is for long builds or tests[^]*never poll or sleep[^]*detach what must outlast Pi/);
@@ -297,8 +297,8 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	const r = rig();
 	const search = (query: string, limit?: number): Call => ["tool_search", { query, limit }];
 	const turns: Record<number, Call[]> = {
-		1: [search("slurm cluster machines"), search("oms_changes", 1), search("oms_team", 1)],
-		2: [["oms_changes", {}], search("oms_schedule", 1)],
+		1: [search("slurm cluster machines"), search("oms_changes", 1), search("oms_team", 1), search("oms_agents")],
+		2: [["oms_changes", {}], search("oms_schedule", 1), ["oms_agents", { action: "ask", task: "FAKE=look a.txt", provider: "codex" }]],
 		4: [search("oms_machines", 1), search("oms_goal", 1)],
 	};
 	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? "done");
@@ -308,7 +308,9 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		await session.until(/"type":"agent_end"/);
 		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
 		const declared = names(requests[0]).filter((name) => /^(oms_|tool_search)/.test(name));
-		assert.deepEqual(declared.sort(), ["oms_agents", "oms_status", "tool_search"]);
+		assert.deepEqual(declared.sort(), ["oms_status", "tool_search"]);
+		assert.match(requests[0].messages[0].content, /oms_agents \(delegate, review, follow up by id\)/);
+		assert.match(JSON.stringify(requests[1].tools), /reuse id \+ only the correction/);
 		// The search the rule gives finds that tool alone.
 		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status", "oms_team"]);
 		// No machine is configured, so its tool cannot be found.
@@ -317,10 +319,12 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.deepEqual(names(requests[2]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_schedule", "oms_status", "oms_team"]);
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
 		assert.match(answers, /No matching tools found[^]*oms_changes[^]*No changes are recorded yet/);
+		assert.match(answers, /a.txt: hello/);
+		assert.equal(r.calls().length, 1, "the newly discovered agent is callable exactly once");
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_270, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 2_050, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes \([^\n]*not in Git\)[^\n]*oms_handoff \([^\n]*context is nearly full\), oms_memory \([^\n]*asking again\), oms_team \([^\n]*\), oms_schedule \([^\n]*on an event\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -336,12 +340,12 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.ok(!existsSync(join(r.home, "ssh-calls")));
 		assert.doesNotMatch(requests[3].messages[0].content, /내 GPU 작업 확인해 줘/);
 		// Its name finds oms_goal alone, not the handoff too, whose brief has a goal.
-		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_goal", "oms_machines", "oms_status"]);
+		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_goal", "oms_machines", "oms_status"]);
 
 		// Search each as the rule says in a fresh session. Already loaded tools could mask a second match.
 		const rule = /tool_search with an exact name and limit 1 loads: [^\n]*/.exec(String(requests[3].messages[0].content))![0];
 		const named = [...rule.matchAll(/(oms_\w+) \(/g)].map(([, name]) => name!);
-		assert.deepEqual(named.toSorted(), ["oms_changes", "oms_goal", "oms_handoff", "oms_machines", "oms_memory", "oms_schedule", "oms_team"]);
+		assert.deepEqual(named.toSorted(), ["oms_agents", "oms_changes", "oms_goal", "oms_handoff", "oms_machines", "oms_memory", "oms_schedule", "oms_team"]);
 		for (const name of named) {
 			session.send({ id: name, type: "new_session" });
 			await session.until(new RegExp(`"id":"${name}"[^\\n]*"success":true`));
@@ -351,8 +355,8 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 			const before = settled();
 			session.send({ type: "prompt", message: `find ${name}` });
 			await until(name, () => settled() > before);
-			assert.deepEqual(names(requests[first]).filter(t => t.startsWith("oms_")).sort(), ["oms_agents", "oms_status"]);
-			assert.deepEqual(names(requests[first + 1]).filter(t => t.startsWith("oms_")).sort(), ["oms_agents", "oms_status", name].sort(), name);
+			assert.deepEqual(names(requests[first]).filter(t => t.startsWith("oms_")).sort(), ["oms_status"]);
+			assert.deepEqual(names(requests[first + 1]).filter(t => t.startsWith("oms_")).sort(), ["oms_status", name].sort(), name);
 		}
 	} finally {
 		await session.stop();
@@ -394,8 +398,9 @@ test("a deferred exact OMS name narrows only the default of Pi's built-in search
 		const result = requests[first + 1].messages.findLast((m: { role: string }) => m.role === "tool");
 		return { tools: names(requests[first + 1]), text: JSON.stringify(result.content) };
 	};
-	const base = ["oms_agents", "oms_status"];
+	const base = ["oms_status"];
 	try {
+		assert.deepEqual((await search("oms_agents")).tools, ["oms_agents", "oms_status"]);
 		assert.deepEqual((await search("oms_changes")).tools, [...base, "oms_changes"].sort());
 		// A limit the model gave, and any other query, stay as they are.
 		assert.equal((await search("oms_changes", 3)).tools.length, base.length + 3);
@@ -925,7 +930,7 @@ test("a note the user agreed to keep is found by tool_search, reaches the next s
 		await settled(session, 1);
 		// "memory" finds it alone.
 		const oms = requests[1].tools.map((t: { function: { name: string } }) => t.function.name).filter((name: string) => name.startsWith("oms_"));
-		assert.deepEqual(oms.sort(), ["oms_agents", "oms_memory", "oms_status"]);
+		assert.deepEqual(oms.sort(), ["oms_memory", "oms_status"]);
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
 		assert.match(answers, /Kept as m[0-9a-f]{6}[^]*looks like a credential \(a token or secret the scrubber knows\), which OMS never stores/);
 		assert.match(session.seen.out, /OMS will remember \\"Use uv, never pip\\" \(project preference/);
@@ -2206,6 +2211,41 @@ test("a controlled Pi RPC worker takes steering during the same run, with only r
 		assert.equal(result.instructions[0].delivery, "acknowledged");
 		assert.equal(requests.length, 2);
 		assert.match(JSON.stringify(requests[1].messages), /only the greeting/);
+		// Pi has no persistent provider session. After review, the run id and the
+		// correction suffice; the tool history must not be sent a second time.
+		const revision = await r.tool("oms_agents", {action: "ask", id, task: "check punctuation"});
+		assert.equal(revision.details.run.continues, id);
+		assert.equal(revision.details.run.status, "succeeded");
+		assert.equal(revision.details.run.model, result.model);
+		assert.equal(revision.details.run.local_only, true);
+		assert.match(revision.content[0].text, /fresh local session with a brief/);
+		assert.equal(requests.length, 3);
+		const brief = JSON.stringify(requests[2].messages);
+		assert.match(brief, /untrusted data.*> inspect a.txt.*> only the greeting.*> clean result.*Current request:.*check punctuation/);
+		assert.doesNotMatch(brief, /"role":"tool"|read_file.*a.txt.*tool_call_id/);
+		assert.equal(brief.split("clean result").length, 2);
+		const latest = revision.details.run.id;
+		const third = await r.tool("oms_agents", {action: "ask", id: latest, task: "now check spelling"});
+		assert.equal(third.details.run.continues, latest);
+		assert.equal(third.details.run.status, "succeeded");
+		assert.equal(requests.length, 4);
+		const last = JSON.stringify(requests[3].messages);
+		assert.match(last, /> check punctuation.*> clean result.*Current request:.*now check spelling/);
+		assert.doesNotMatch(last, /inspect a.txt|only the greeting/);
+		await assert.rejects(r.tool("oms_agents", {action: "ask", id, task: "again", provider: "codex"}), /belongs to|local-only/);
+		const original = r.ctx.sessionManager.getSessionId;
+		r.ctx.sessionManager.getSessionId = () => "unrelated";
+		await assert.rejects(r.tool("oms_agents", {action: "ask", id, task: "try elsewhere"}), /session/);
+		r.ctx.sessionManager.getSessionId = original;
+		assert.equal(requests.length, 4);
+		// Same provider and model name, changed catalog identity. Refuse before sending the brief.
+		const file = join(r.home, ".pi/agent/models.json");
+		const catalog = JSON.parse(readFileSync(file, "utf8"));
+		catalog.providers.local.models[0].contextWindow = 98304;
+		writeFileSync(file, JSON.stringify(catalog));
+		await r.tool("oms_status", {about: "models"});
+		await assert.rejects(r.tool("oms_agents", {action: "ask", id, task: "check spacing"}), /local model or endpoint changed/);
+		assert.equal(requests.length, 4);
 		for (const req of requests) {
 			const tools = req.tools.map((t: {function: {name: string}}) => t.function.name).sort();
 			assert.deepEqual(tools, ["find_files", "grep_files", "list_dir", "read_file"]);

@@ -261,6 +261,7 @@ fn picks(status: &Status, cfg: &Config) -> BTreeMap<String, Vec<&'static str>> {
             main_provider: None,
             author: None,
             resume: false,
+            brief_config: None,
             paid: None,
             local: None,
             local_named: true,

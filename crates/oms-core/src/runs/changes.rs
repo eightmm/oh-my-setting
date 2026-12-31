@@ -90,16 +90,14 @@ impl Manager {
     }
 
     /// The runs that `id` goes on with, itself first. A lost one ends the row.
-    pub(crate) fn before(&self, id: &str) -> Vec<RunRecord> {
-        let mut row: Vec<RunRecord> = Vec::new();
+    pub(crate) fn before(&self, id: &str) -> impl Iterator<Item = RunRecord> {
         let mut next = Some(id.to_string());
-        while let Some(run) = next.take().and_then(|id| self.get(&id).ok())
-            && row.len() < 64
-        {
+        std::iter::from_fn(move || {
+            let run = self.get(&next.take()?).ok()?;
             next.clone_from(&run.continues);
-            row.push(run);
-        }
-        row
+            Some(run)
+        })
+        .take(64)
     }
 
     /// Patches this copy started with, newest first, and whether their authors are
@@ -210,14 +208,13 @@ impl Manager {
         if run.verdict == replaced || run.status != RunStatus::Succeeded || !run.check_satisfied() {
             let mut later = self.matching(None, 200, |r| r.continues.is_some())?;
             later.retain(|r| {
-                let row = || match run.patch {
-                    Some(_) => self.earlier_patches(r).0,
-                    None => self.before(&r.id),
-                };
                 r.status == RunStatus::Succeeded
                     && r.check_satisfied()
                     && r.verdict != replaced
-                    && row().iter().any(|earlier| earlier.id == id)
+                    && match run.patch {
+                        Some(_) => self.earlier_patches(r).0.iter().any(|old| old.id == id),
+                        None => self.before(&r.id).any(|old| old.id == id),
+                    }
             });
             let used = later.iter().position(|r| r.applied_at.is_some());
             if !later.is_empty() {
@@ -230,7 +227,7 @@ impl Manager {
     /// What a new worker needs to go on with the work of others: what was asked, the
     /// oldest first, and what the last one said.
     pub(super) fn story(&self, id: &str) -> String {
-        let row = self.before(id);
+        let row: Vec<_> = self.before(id).collect();
         let mut out = String::from(
             "You go on with the work of another worker. What it was asked, the oldest first:",
         );

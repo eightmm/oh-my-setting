@@ -609,7 +609,7 @@ pub(crate) async fn projected(
     let mut changed = names.lines().count();
     let new = names.lines().filter_map(|l| l.strip_prefix("A\t"));
     let private_new: Vec<_> = new.filter(|name| private(name)).collect();
-    let edited: HashSet<_> = names
+    let edited: Vec<_> = names
         .lines()
         .filter_map(|l| l.strip_prefix("M\t").or_else(|| l.strip_prefix("T\t")))
         .filter(|name| private_edit(name))
@@ -622,15 +622,18 @@ pub(crate) async fn projected(
         here = git(repo, &["write-tree"], &env).await?.trim().into();
     }
     if !edited.is_empty() {
-        // HEAD's entries go back in their place, names quoted as Git prints them.
-        let all = git(repo, &["ls-tree", "-r", head], &[]).await?;
-        let kept = all.lines().filter(|l| {
-            l.split_once('\t')
-                .is_some_and(|(_, name)| edited.contains(name))
-        });
-        let list: String = kept.map(|l| format!("{l}\n")).collect();
-        let args = ["update-index", "--index-info"];
-        git_with(repo, &args, &env, list.into_bytes()).await?;
+        // Restore only in the private index. Git reads its own quoted names;
+        // neither glob characters nor pathspec magic may select other files.
+        let args = [
+            "--literal-pathspecs",
+            "restore",
+            "--staged",
+            "--ignore-skip-worktree-bits",
+            "--source",
+            head,
+            "--pathspec-from-file=-",
+        ];
+        git_with(repo, &args, &env, edited.join("\n").into_bytes()).await?;
     }
     changed -= private_new.len() + edited.len();
     let tree = if edited.is_empty() {
@@ -640,9 +643,9 @@ pub(crate) async fn projected(
     };
     left_out.extend(private_new.into_iter().map(Into::into));
     // First what makes the code there differ from the code here, in Git's order.
-    let yours = names.lines().filter_map(|l| l.split_once('\t'));
-    let yours = yours.filter(|(_, name)| edited.contains(name));
-    let yours = yours.map(|(_, name)| format!("{} (your change to it)", readable(name)));
+    let yours = edited
+        .iter()
+        .map(|name| format!("{} (your change to it)", readable(name)));
     let left_out: Vec<String> = yours
         .chain(left_out.iter().map(|name| readable(name)))
         .collect();

@@ -271,6 +271,18 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
         String::from_utf8_lossy(&out.stderr).contains("quota_exhausted"),
         "{out:?}"
     );
+    // A malformed second window can bind even with ample weekly room.
+    let partial = limits(20, true).replace(r#""credits""#, r#""secondary":{},"credits""#);
+    rig.put("codex.limits", &partial);
+    let out = rig.cli(&["run", "--provider", "codex", "x"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("usage could not be read"));
+    assert_eq!(rig.model_calls().len(), 1);
+    let status = rig.cli(&["status"]);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(text.contains("window_unread blocked") && !text.contains("USED UP"));
+    let usage = rig.json(&["status", "--usage"]);
+    assert!(!usage["quota"].to_string().contains("window_unread"));
     // A workspace's spend control is named as such, without a reset of the plan's windows.
     let spent = limits(20, true).replace(r#""credits""#, r#""spendControlReached":true,"credits""#);
     rig.put("codex.limits", &spent);
@@ -2255,12 +2267,15 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     let stop = stopped.clone();
     let loaded = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(0));
     let waiting = loaded.clone();
+    let gauges = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let reads = gauges.clone();
     std::thread::spawn(move || {
         for mut stream in server.incoming().flatten() {
             use std::io::{Read, Write};
             let mut asked = [0; 1024];
             let _ = stream.read(&mut asked);
             let body = if asked.starts_with(b"GET /metrics ") {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 match waiting.load(std::sync::atomic::Ordering::SeqCst) {
                     1 => "vllm:num_requests_waiting{model_name=\"qwen-9-coder\"} 2.0\n",
                     2 => {
@@ -2416,6 +2431,20 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     details["details"] = json!(true);
     let plan = c.call("route.resolve", details.clone()).unwrap();
     assert_eq!(plan["routes"][0]["state"], "reachable", "{plan}");
+    // An empty explanation page and a subscription-only preview must not
+    // sample a local server's queue, even with a warm health reading.
+    let count = || gauges.load(std::sync::atomic::Ordering::SeqCst);
+    let before = count();
+    assert!(before > 0);
+    let mut next = details.clone();
+    next["offset"] = json!(16);
+    let page = c.call("route.resolve", next).unwrap();
+    assert_eq!(page["routes"], json!([]));
+    assert_eq!(page["choices"], plan["choices"]);
+    let mut plans = details.clone();
+    plans["requirements"]["preference"] = json!("subscription-only");
+    c.call("route.resolve", plans).unwrap();
+    assert_eq!(count(), before);
     assert!(
         plan["choices"][0]["reasons"]
             .to_string()
@@ -3044,6 +3073,20 @@ fn a_plan_that_runs_out_during_a_run_stops_it_and_keeps_the_work() {
             r#"{{"id":3,"result":{{"accountId":"acct-secret","rateLimits":{{"primary":{{"usedPercent":{used},"windowDurationMins":10080,"resetsAt":{hour}}},"credits":{{"hasCredits":{credits}}}}}}}}}"#
         )
     };
+    // A recheck takes longer than the polling interval. Both running
+    // workers must use that one probe, not merely merge duplicate receipts.
+    fs::create_dir(rig.home.join("real")).unwrap();
+    fs::rename(rig.home.join("bin/codex"), rig.home.join("real/codex")).unwrap();
+    rig.program(
+        "bin/codex",
+        r#"#!/bin/sh
+if [ "$1" = app-server ] && [ -e "$HOME/slow-limits" ]; then
+    echo probe >>"$HOME/rechecks"
+    sleep 1.1
+fi
+exec "$HOME/real/codex" "$@"
+"#,
+    );
     rig.config("[billing]\nrecheck_secs = 1\n");
     rig.put("codex.limits", &limits(97, true));
     let mut c = rig.serve();
@@ -3055,6 +3098,7 @@ fn a_plan_that_runs_out_during_a_run_stops_it_and_keeps_the_work() {
     crate::rig::eventually("both are at work", || {
         rig.read("edited").lines().count() == 2
     });
+    rig.put("slow-limits", "");
     rig.put("codex.limits", &limits(98, true));
     for id in [a, b] {
         let run = c.wait(&id);
@@ -3066,6 +3110,8 @@ fn a_plan_that_runs_out_during_a_run_stops_it_and_keeps_the_work() {
         );
         assert_eq!(run["changed_files"], json!(["M\ta.txt"]));
     }
+    assert_eq!(rig.read("rechecks").lines().count(), 1);
+    fs::remove_file(rig.home.join("slow-limits")).unwrap();
     // Read the ledger before status asks the CLI again. Both workers saw the same change.
     let usage = rig.json(&["status", "--usage"]);
     let week = usage["quota"]

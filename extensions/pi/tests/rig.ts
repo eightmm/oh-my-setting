@@ -1,4 +1,5 @@
 // The real core binary with the fake provider CLIs, and a stand-in for Pi's API.
+import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -81,6 +82,28 @@ export function finish(r: Rig, jobs: Record<string, string>, state = "COMPLETED"
 		rmSync(join(r.home, ".local/state/oms/cache"), { recursive: true, force: true });
 		execFileSync(binary, ["schedule", "tick"], { cwd: r.repo, stdio: "ignore" });
 	}
+}
+
+export function crashCore() {
+	// OMS_TEST_BIN may be a renamed release. Never signal by process name.
+	const children = readFileSync(`/proc/self/task/${process.pid}/children`, "utf8").trim().split(/\s+/);
+	const exe = realpathSync(binary);
+	const cores = children.filter(id => {
+		try { return realpathSync(`/proc/${id}/exe`) === exe; } catch { return false; }
+	});
+	assert.equal(cores.length, 1);
+	const core = Number(cores[0]);
+	const start = () => {
+		const stat = readFileSync(`/proc/${core}/stat`, "utf8");
+		const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+		assert.equal(Number(fields[1]), process.pid);
+		assert.ok(fields[19]);
+		return fields[19];
+	};
+	const ticks = start();
+	assert.equal(realpathSync(`/proc/${core}/exe`), exe);
+	assert.equal(start(), ticks);
+	process.kill(core, "SIGKILL");
 }
 
 export function rig(options: { bin?: string } = {}): Rig {

@@ -204,6 +204,24 @@ more time, add a worker or prove that the worker answered. If the deadline
 expires the core derives a handoff from the saved files and check status even
 without a final answer. The next worker receives it along with any partial report.
 
+**Corrections after review.** With Pi's built-in `tool_search`, load `oms_agents`
+by exact name. Inspect the report or patch, then send only the delta, e.g.
+`{ "action": "delegate", "id": "<latest run id>", "task": "Handle the empty list too" }`.
+Use `ask` for a read-only question. Follow the **latest** result ID, not the
+original one if the work has moved on. `verify` is a separate check, not an
+instruction to the author. No follow-up applies changes to the user's files.
+
+Pi workers use `--no-session`. For a successful local read in the same session
+and directory, OMS can instead start the same model with a short brief: the
+last task (1 KiB), last acknowledged or in-prompt correction (512 bytes), and
+report (3 KiB), quoted as potentially stale data. Not a transcript or a cached
+answer. Earlier constraints not in that brief should be repeated. A fresh
+local session is identified in the route. It requires the same observable
+model configuration on this host and still consumes a worker run. Changing
+the account or endpoint, a failed read, and missing evidence cannot silently
+send this brief elsewhere. This does not add a persistent Pi session or
+support queueing on a live Pi read.
+
 **Going on with a run that changed files.** A follow-up starts in a new copy with
 the changes of the run before it and returns one patch with both, against the files
 that the first one started from. Where those changes are in the user's files already, it

@@ -91,7 +91,10 @@ impl Manager {
             },
         };
         let first = req.continue_run.as_deref().filter(|_| resume.is_none());
-        let story = first.map_or(String::new(), |first| self.story(first));
+        let story = match &mut req.local_brief {
+            Some((_, brief)) => std::mem::take(brief),
+            None => first.map_or(String::new(), |first| self.story(first)),
+        };
         let grouped = snapshot().group.is_some();
         let place = async |cancelled: &mut watch::Receiver<bool>| {
             tokio::select! {
@@ -287,7 +290,9 @@ impl Manager {
                 // A reading older than the run's place can predate a new login or a full plan.
                 let old = status.is_none_or(|s| s.read.is_none_or(|at| at < placed));
                 // A previewed or local-only route is always checked again, also when named.
-                let strict = req.requirements.route_id.is_some() || self.local_only(&req);
+                let strict = req.requirements.route_id.is_some()
+                    || req.local_brief.is_some()
+                    || self.local_only(&req);
                 // A server of the user's that OMS picked may have stopped since the answer
                 // routing went by, which can be a minute old.
                 let down = match choice.model.endpoint {

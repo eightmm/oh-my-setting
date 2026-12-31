@@ -188,6 +188,10 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	assert.equal(text(edu, now + 7200), `${spent} · read 2h ago`);
 	assert.match(text(provider("codex", [["weekly", null, 100, now + 86400], ["ordinary_usage_off", null, 100, null]])), /codex plan usage off · only credits would run · reset unknown$/);
 	assert.doesNotMatch(describe({ ...edu, state: "exhausted" }), /used up/);
+	const unread = provider("claude", [["window_unread", null, 100, null]], { state: "exhausted" });
+	assert.match(text(unread), /limit unread · remaining allowance unknown/);
+	assert.match(describe(unread), /unknown: a plan limit/);
+	assert.doesNotMatch(describe(unread), /0%|used up|none:/);
 	// Refusals in the provider's own words, as the core names them.
 	assert.match(text(provider("codex", [["weekly", null, 20, now + 86400], ["reached:workspace_member_credits_depleted", null, 100, null]])), /codex limit reached · Codex: workspace member credits depleted · reset unknown$/);
 	assert.match(text(provider("claude", [["weekly", null, 20, now + 86400], ["locked:payment_failed", null, 100, null]])), /claude plan locked · Claude: payment failed · reset unknown$/);

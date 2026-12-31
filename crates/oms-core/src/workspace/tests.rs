@@ -87,6 +87,38 @@ async fn an_edit_of_a_private_file_is_not_sent_and_still_tells_runs_apart() {
         sh(&repo, &format!("git show {}:train.env", link.commit)),
         "one\n"
     );
+    // A private literal pathspec must not restore a matching public file.
+    let odd = ":(glob)*\n한글.env";
+    let names = [odd, ".env.*", ".env.example", "secret.env"];
+    for name in names {
+        std::fs::write(repo.join(name), "base").unwrap();
+    }
+    sh(&repo, "git add -A; git commit -qm names");
+    for name in names {
+        std::fs::write(repo.join(name), "edited").unwrap();
+    }
+    sh(
+        &repo,
+        "git add -A; rm secret.env; ln -s elsewhere secret.env",
+    );
+    let before = std::fs::read(repo.join(".git/index")).unwrap();
+    let odd_files = sendable(&repo, &index).await.unwrap();
+    assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(repo.join(odd)).unwrap(), "edited");
+    assert!(repo.join("secret.env").is_symlink());
+    for name in names {
+        let object = format!("{}:{name}", odd_files.commit);
+        let content = git(&repo, &["show", &object], &[]).await.unwrap();
+        assert_eq!(
+            content.trim(),
+            if name == ".env.example" {
+                "edited"
+            } else {
+                "base"
+            },
+            "{name}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

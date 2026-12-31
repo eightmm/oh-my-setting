@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Core } from "../src/core.ts";
-import { binary, onGitHub, type Rig, rig, until } from "./rig.ts";
+import { binary, crashCore, onGitHub, type Rig, rig, until } from "./rig.ts";
 
 const body = (result: { content: { text: string }[] }) => result.content.map((part) => part.text).join("\n");
 
@@ -499,7 +499,7 @@ run("a script is refused, and what a lost core does not know is not made up", as
 	assert.equal(await r.emit("tool_call", { ...call, parentToolCallId: undefined }), undefined);
 
 	await until("its output", () => r.status.at(-1)?.endsWith(": building") === true);
-	execFileSync("pkill", ["-KILL", "-P", `${process.pid}`, "-x", "oms"]);
+	crashCore();
 	await until("the message", () => r.messages.length === 1);
 	const { content, details } = r.messages[0]?.message ?? {};
 	assert.match(content, /the OMS core stopped[^]*What it printed until then: oms_agents result with its id\.$/);

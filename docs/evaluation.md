@@ -4597,6 +4597,92 @@ minute and to end at once, the main set it without a dialog in 8 s and Pi was cl
 began on time, found the planted rounding fault, and changed no file. Tool search was off there; a
 second trial with it on, as in real use, found the tool first and had it set in 11 s.
 
+## Adaptive execution follow-up: protocol before changes (aac5298c)
+
+Compare native Pi, unmodified main and candidate, alternating order within
+account, model, effort, permission, deadline, fixture revision and cache state.
+Keep development probes separate from held-out Korean prompts (no agent or
+machine names). Use the paired harness and hidden checks; count unsuccessful
+runs, retries and missing receipts. Start with 1–3 smoke trials; require at
+least five per key arm, ten if noisy, before claiming a win. No paid runs,
+quota exhaustion, publishing, or faults on other people's jobs. A shared dirty
+checkout is not a clean main baseline.
+
+* S01–05: edit, function, explanation, test and log. Target ≤10% median
+  overhead each for time, fresh input and comparable price; no planner turn.
+* M01–05 and L01–05: single vs emerging causes, independent bugs/modules,
+  tests, logs, dependent changes, debugging and changed requirements. Keep
+  quality fixed; target ≥15% time or cost improvement over main, ≥20% time
+  for parallel work. Compare direct vs autonomous, recording actual overlap,
+  rereads, integration, verdict and recheck separately from worker success.
+* R01–10: short/long/parallel CPU, CUDA vs CPU, contention, transfer, queue,
+  mixed work, reconnect and reuse. Include preparation through retrieval;
+  target ≥30% less fresh main input. No duplicate launch or foreign results.
+* C01–10: warm/cold, five cuts, quota boundaries, missing data, fallback,
+  model switch, concurrent projects and GPU contention. Separate measured
+  spend, allowance, resource occupancy and API equivalent; no invented zeros,
+  duplicate notices or lost outcomes. Use fixtures for unsafe boundaries.
+
+Record tool bytes, calls, cache reads/writes, output, first result and final
+wall time where available. Measure offline routing at 0/1k/10k/100k rows
+separately from live performance. Require the unchanged gate and no new
+production dependency. `scripts/size.py aac5298c`: 66,810 runtime Rust,
+10,441 Pi TS, 88,332 product, 77,680 test/fixture lines.
+
+### Development smoke, not a release comparison
+
+The checkout changed during the trials. There was no clean OMS control and
+no isolated final holdout. Four attempts in a read-only environment ended
+before any model request (one deadline and three RPC refusals). Of the 30
+live trials, two were earlier dirty OMS probes of v01 and 28 paired Native
+Pi with the later dirty extension. `paired.ts` used its own guard, disposable
+fixtures, 100 s deadline and no manually warmed cache. This is one run per
+model/task/arm; not repeated measurements of a stable build. Both models
+ran directly throughout. All 16 completed OMS request ledgers matched Pi's
+reported input and output, including failed tasks. These runs say nothing
+about the accuracy of delegated or remote totals.
+
+| Main, five simple cases | Graded | Median wall ms | Median fresh input | Median API equivalent USD |
+|---|---:|---:|---:|---:|
+| Local Qwen4, Native | 4/5 | 4868 | 6991 | unknown |
+| Local Qwen4, later OMS | 4/5 | 5716 | 10617 | unknown |
+| Codex gpt-6.2-sol, Native | 4/5 | 11795 | 1711 | .005481 |
+| Codex gpt-6.2-sol, later OMS | 4/5 | 10520 | 2338 | .0071309 |
+
+These are medians across v01, t01, t02, t04 and t09 **including failures**.
+Wall includes the harness's roughly three-second quiet period. Input excludes
+cache reads and writes. No local cache reads were reported. Cloud cache hits
+varied; the USD column uses the requested model in pi-ai 1.10.0, not an
+invoice or a measured subscription delta. The fresh-input target was missed
+on both models. In an offline Pi context fixture the extension added 3,539
+JSON UTF-16 units before and after a read, not 3,539 tokens.
+
+All six live v01 trials passed hidden checks without confirming a passing
+full suite on the final tree. Compound commands are not such evidence. All
+four v02 trials passed hidden checks but added package.json or edited the
+README outside scope. On t31 the local OMS repair passed in 48,969 ms;
+native failed hidden checks in 18,957 ms. Both Codex trials added an
+out-of-scope test. No oracle was relaxed. Across seven cases this gives
+8/14 Native and 9/14 later OMS, not a demonstrated quality improvement.
+
+Offline, `scripts/route-bench.py --baseline BEFORE --candidate AFTER
+--repeats 5` used two dirty release builds with fake providers. For 0, 1k,
+10k and 100k plain ledger rows, median `route.resolve` ms were respectively
+0.465/0.365, 2.057/2.119, 12.212/13.865 and 156.577/155.159 (earlier/later).
+At 100k, median sampled peak RSS was 72,302,592/72,380,416 bytes. Four fake
+workers took 1361/1400 ms. Do not attribute these differences to one edit.
+
+Git 2.43.0, synthetic index with one edited train.env, 10 alternating pairs
+after warm-up. Compare filtering `git ls-tree -r TREE` in Python and feeding
+`update-index --index-info` against `git --literal-pathspecs restore --staged
+--ignore-skip-worktree-bits --source TREE --pathspec-from-file=-` on an
+isolated index. Check equal `write-tree` results outside the timer. Median
+ms at 301/20,001/100,001 entries: 2.38/1.25, 15.92/8.51, 70.84/28.06. At
+100,001 entries that step returned 6,800,070/0 bytes of stdout in two/one
+Git processes. This measures one filtering step, **not** end-to-end Rust,
+Git history, code transfer or remote speedup. No live remote host or GPU
+was used for this test.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),

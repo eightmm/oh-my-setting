@@ -16,6 +16,8 @@ pub const SPEND_LIMIT: &str = "spend_limit";
 pub const ORDINARY_USAGE_OFF: &str = "ordinary_usage_off";
 /// Codex sets a member's own spend cap (`individualLimit`) without saying how much is left.
 pub const INDIVIDUAL_UNREAD: &str = "individual_unread";
+/// A reported window with unreadable usage may be the binding one.
+const UNREAD: &str = "window_unread";
 /// Codex names a limit that is reached (`rateLimitReachedType`): `reached:` and its words.
 pub const REACHED: &str = "reached:";
 /// Claude says the plan is locked (`locked_reason`): `locked:` and its words.
@@ -39,6 +41,7 @@ impl Window {
             ));
         }
         match id {
+            UNREAD => Some("a plan limit was reported but its usage could not be read".into()),
             SPEND_LIMIT => Some(
                 "Codex reports the workspace spend limit reached, which is the admin's setting; \
                  whether a run would still use what is left of the plan, or credits, is unknown, \
@@ -136,7 +139,10 @@ pub fn codex(result: &Value) -> Option<Quota> {
     let limits = result.get("rateLimits")?;
     let rows = |limits: &Value, group: Option<&str>| -> Vec<Window> {
         let window = |key: &str| {
-            let row = limits.get(key)?;
+            let row = limits.get(key).filter(|v| !v.is_null())?;
+            let Some(used_percent) = row["usedPercent"].as_f64().filter(|u| *u >= 0.0) else {
+                return Some(refusal(UNREAD, "", group));
+            };
             let minutes = row.get("windowDurationMins").and_then(Value::as_i64);
             let span = match minutes {
                 Some(10080) => "weekly".into(),
@@ -146,7 +152,7 @@ pub fn codex(result: &Value) -> Option<Quota> {
             Some(Window {
                 id: group.map_or(span.clone(), |g| format!("{g}-{span}")),
                 group: group.map(Into::into),
-                used_percent: row.get("usedPercent")?.as_f64()?,
+                used_percent,
                 resets_at: row.get("resetsAt").and_then(Value::as_i64),
             })
         };
@@ -159,7 +165,7 @@ pub fn codex(result: &Value) -> Option<Quota> {
             .get("individualLimit")
             .filter(|c| !c["limit"].is_null() && c["limit"] != "unlimited");
         if let Some(cap) = cap {
-            let left = cap.get("remainingPercent").and_then(Value::as_f64);
+            let left = cap["remainingPercent"].as_f64().filter(|n| *n <= 100.0);
             found.push(match left {
                 Some(left) => Window {
                     id: group.map_or("individual".into(), |g| format!("{g}-individual")),
@@ -283,23 +289,28 @@ pub fn claude_usage(reply: &Value) -> Option<Quota> {
         .iter()
         // A model's limit that does not apply now, where nothing could pay beyond it.
         .filter(|row| row["is_active"] != false || overage != Overage::Disabled)
-        .filter_map(|row| {
+        .map(|row| {
             let name = row.pointer("/scope/model/display_name");
             let group = name.and_then(Value::as_str).map(str::to_lowercase);
-            let span = match row.get("kind")?.as_str()? {
+            let percent = row.get("percent_precise").unwrap_or(&row["percent"]);
+            let (Some(kind), Some(used_percent)) =
+                (row["kind"].as_str(), percent.as_f64().filter(|u| *u >= 0.0))
+            else {
+                return refusal(UNREAD, "", group.as_deref());
+            };
+            let span = match kind {
                 "session" => "5h",
                 kind if kind.starts_with("weekly") => "weekly",
                 other => other,
             };
-            let percent = row.get("percent_precise").or_else(|| row.get("percent"));
-            Some(Window {
+            Window {
                 id: group
                     .as_ref()
                     .map_or(span.into(), |g| format!("{g}-{span}")),
                 group,
-                used_percent: percent?.as_f64()?,
+                used_percent,
                 resets_at: row.get("resets_at").and_then(Value::as_str).and_then(epoch),
-            })
+            }
         })
         .collect();
     let listed = limits.get("limits").and_then(Value::as_array);
@@ -325,7 +336,10 @@ pub fn kiro(report: &str) -> Option<(String, Quota)> {
     let window = Window {
         id: "monthly".into(),
         group: None,
-        used_percent: used.parse().ok()?,
+        used_percent: used
+            .parse()
+            .ok()
+            .filter(|n: &f64| n.is_finite() && *n >= 0.0)?,
         resets_at: epoch(&format!("{}T00:00:00Z", reset.trim())),
     };
     // Paid plans may hold add-on credits; the report does not say.
@@ -467,6 +481,27 @@ mod tests {
     }
 
     #[test]
+    fn an_unread_window_cannot_grant_the_other_windows_headroom() {
+        for bad in [json!(null), json!("?"), json!(-1)] {
+            let q = codex(&json!({"rateLimits": {
+                "primary": {"usedPercent": 10}, "secondary": {"usedPercent": bad}
+            }}))
+            .unwrap();
+            assert_eq!(q.fullest(None, crate::now()).unwrap().id, UNREAD);
+            let q = claude_usage(&json!({"rate_limits": {"limits": [
+                {"kind":"weekly", "percent":10}, {"kind":"session", "percent":bad,
+                 "scope":{"model":{"display_name":"Small"}}}
+            ]}}))
+            .unwrap();
+            assert_eq!(q.fullest(Some("small"), crate::now()).unwrap().id, UNREAD);
+            assert_eq!(
+                q.fullest(Some("other"), crate::now()).unwrap().used_percent,
+                10.0
+            );
+        }
+    }
+
+    #[test]
     fn agy_windows_apply_to_their_model_group_only() {
         let bucket = |id: &str, left: f64| {
             json!({"id": id, "remaining_fraction": left,
@@ -558,6 +593,7 @@ mod tests {
         assert_eq!(quota.windows[0].used_percent, 12.5);
         assert_eq!(quota.windows[0].resets_at, Some(4070908800));
         assert!(kiro("Usage is managed by your administrator").is_none());
+        assert!(kiro(&text.replace("12.5%", "NaN%")).is_none());
     }
 
     #[test]

@@ -97,7 +97,7 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 	const windows = [...p.quota.windows].sort((a, b) => b.used_percent - a.used_percent);
 	const parts = windows.slice(0, 3).map((w) => {
 		const refused = format.refusal(w.id);
-		if (refused) return `nothing left: ${refused.why}, ${refused.until}`;
+		if (refused) return `blocked: ${refused.why}, ${refused.until}`;
 		if (w.resets_at && w.resets_at <= now) return `${w.id} was reset`;
 		const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
 		const until = format.until(w.resets_at, now);
@@ -106,7 +106,7 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 	if (windows.length > 3) parts.push(`${windows.length - 3} more windows`);
 	const age = now - p.quota.observed_at;
 	const old = age > OLD ? `, read${format.until(now + age, now)} ago` : "";
-	const spent = p.state === "exhausted" ? ", plan used up" : "";
+	const spent = p.state === "exhausted" && !windows.some(w => format.refusal(w.id)) ? ", plan used up" : "";
 	return format.clean(`${p.id}: ${parts.join(", ") || "usage unknown"}${spent}${old}`);
 }
 
@@ -551,8 +551,8 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
  * Pi ranks an exact name first. Without the limit a name finds all of them, by "oms", and
  * another word may find a tool of the user's own first.
  */
-export const later = (machines: boolean): string =>
-	`tool_search with an exact name and limit 1 loads: oms_changes (earlier turns' changes, agents' patches: look there, not in Git), ` +
+export const later = (machines: boolean, agents: boolean): string =>
+	`tool_search with an exact name and limit 1 loads: ${agents ? "oms_agents (delegate, review, follow up by id), " : ""}oms_changes (earlier turns' changes, agents' patches: look there, not in Git), ` +
 	`oms_goal (work until checked), ` +
 	`oms_handoff (new session; propose it when context is nearly full), ` +
 	`oms_memory (keep, recall before asking again), ` +

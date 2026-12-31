@@ -1476,16 +1476,12 @@ pub fn row<'a>(store: &Store, record: &'a Record, machines: &[View]) -> Row<'a> 
         .find(|m| m.name == record.machine)
         .map(|m| m.state);
     let silent = state.filter(|s| !matches!(s, State::Available | State::Registered));
+    let (files, pending) = remote::listing(store, record);
     Row {
         record,
         saved_only: false,
         phase: phase(record),
-        line: work_line(
-            record,
-            silent,
-            remote::results(store, record),
-            remote::pending(store, record),
-        ),
+        line: work_line(record, silent, files, pending),
     }
 }
 

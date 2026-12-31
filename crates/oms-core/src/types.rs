@@ -321,7 +321,10 @@ pub struct RunRequest {
     pub mode: Option<Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
-    /// Continue the provider session of an earlier run with a follow-up task.
+    /// Only admission can supply a local endpoint identity and a prior report.
+    #[serde(skip)]
+    pub local_brief: Option<(String, String)>,
+    /// Continue an earlier run with a follow-up task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_run: Option<String>,
     /// Sent while the predecessor was live, even if it ended before admission.

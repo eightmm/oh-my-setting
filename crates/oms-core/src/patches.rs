@@ -301,8 +301,12 @@ impl Manager {
                 .collect()
         };
         // What it goes on with is its own work.
-        let own = run.continues.as_deref().map(|id| self.before(id));
-        let own = own.unwrap_or_default();
+        let own: BTreeSet<_> = run
+            .continues
+            .iter()
+            .flat_map(|id| self.before(id))
+            .map(|old| old.id)
+            .collect();
         // Bound the extra probes, and only pay for a shared file on two
         // completed patches. The caller's checkout never supplies the hunks.
         let mut inspected = 0;
@@ -317,7 +321,7 @@ impl Manager {
                     .is_none_or(|t| t > crate::now() - OPEN_SECS);
             // What a verifier writes is never adopted.
             if other.id == run.id
-                || own.iter().any(|r| r.id == other.id)
+                || own.contains(&other.id)
                 || other.root.as_ref() != Some(root)
                 || (other.mode, other.action) == (Mode::Write, Action::Verify)
                 || !open

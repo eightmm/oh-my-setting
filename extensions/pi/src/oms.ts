@@ -621,14 +621,12 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 	const reply = (body: string, run?: Run, steps = run ? next(run) : []) => text(body, run, steps);
 
-	pi.registerTool({
+	const agentsTool = defineTool({
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Agents see only task: give paths and limits. Check results. Review defaults to uncommitted. Cancel stops jobs. Remote result: timeout_minutes waits for change.",
-		promptGuidelines: [
-			"Do small or sequential work directly. For independent work as it emerges, oms_agents background:true reports back. Omit provider unless named.",
-		],
+			"Give paths and limits. After review reuse id + only the correction; verify starts an independent check. fast: lookup; deep: risky work. Review: uncommitted. Remote result: timeout_minutes waits for change.",
+		promptGuidelines: ["Check results. Omit provider unless named."],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
@@ -774,6 +772,8 @@ export default function oms(pi: ExtensionAPI): void {
 			return new Text(shown.join("\n") + (lines.length > shown.length ? "\n…" : ""), 0, 0);
 		},
 	});
+
+	pi.registerTool({ ...agentsTool, exposure: "deferred" });
 
 	const teamActions = ["independent", "batch", "result", "cancel"] as const;
 	const teamTool = defineTool({
@@ -1235,7 +1235,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const { tool: memoryTool } = memory(pi, core, sessionGuard, consent);
 	const scheduling = schedules(pi, core, () => stale, goal.limited, () => passing.busy, sessionGuard, consent);
 
-	const deferred = [changesTool, passing.tool, goal.tool, memoryTool, teamTool, scheduling.tool];
+	const deferred = [agentsTool, changesTool, passing.tool, goal.tool, memoryTool, teamTool, scheduling.tool];
 	// Pi fills even an exact search with other matches. Use its documented one-tool
 	// lookup only for our own deferred declarations, never another extension's search.
 	pi.on("tool_call", (event) => {
@@ -1257,11 +1257,14 @@ export default function oms(pi: ExtensionAPI): void {
 	 * they are not in every request. Without that tool they are declared as usual.
 	 */
 	function arrange(): void {
-		const search = pi.getAllTools().some((tool) => tool.name === "tool_search");
+		const search = pi.getAllTools().find((tool) => tool.name === "tool_search");
+		const builtin = search?.sourceInfo?.path === "builtin:tool-search";
 		const exposure = search ? "deferred" : "direct";
-		for (const tool of deferred) pi.registerTool({ ...tool, exposure });
+		for (const tool of deferred) pi.registerTool({ ...tool, exposure: tool === agentsTool && !builtin ? "direct" : exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
-		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere !== false)] : [])] });
+		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []),
+			"Prefer direct for known fixes. For independent work weigh overlap vs setup and review; oms_agents background:true reports back.",
+			...(search ? [later(machinesHere !== false, builtin)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
 		goal.declare();
 	}

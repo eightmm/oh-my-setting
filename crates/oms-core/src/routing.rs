@@ -25,6 +25,7 @@ pub struct Want<'a> {
     pub author: Option<Author<'a>>,
     /// The run continues an earlier session.
     pub resume: bool,
+    pub brief_config: Option<&'a str>,
     /// The account the user agreed to pay for.
     pub paid: Option<&'a str>,
     /// The login whose models on computers of the user's this request may go to
@@ -1028,7 +1029,10 @@ pub(crate) fn candidate(
             ),
         );
     }
-    if want.resume && !status.capabilities.usable(Capability::SessionResume) {
+    if want.resume
+        && want.brief_config.is_none()
+        && !status.capabilities.usable(Capability::SessionResume)
+    {
         return refuse(
             FailureKind::InvalidRequest,
             format!("{id} keeps no session to continue; start a new run"),
@@ -1075,6 +1079,14 @@ pub(crate) fn candidate(
         None => "provider chosen by OMS",
     };
     let mut reasons = vec![by.into()];
+    if let Some(config) = want.brief_config {
+        if !model.on_this_host() || model.local_config().as_deref() != Some(config) {
+            return Err(Failure::invalid(
+                "the local model or endpoint changed; start a new run",
+            ));
+        }
+        reasons.push("fresh local session with a brief, not the original conversation".into());
+    }
     reasons.extend(why);
     if project.denies(&status.provider, &model.id) {
         return denied(&format!(" for {}", model.id));
@@ -1385,6 +1397,7 @@ mod tests {
             main_provider: None,
             author: None,
             resume: false,
+            brief_config: None,
             paid: None,
             local: None,
             local_named: true,

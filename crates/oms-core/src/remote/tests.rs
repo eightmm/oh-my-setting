@@ -427,6 +427,9 @@ fn each_answered_try_doubles_the_wait_for_results_until_the_ninth() {
         }
         // Counted already.
         fetch::tried(&store, &run, 77);
+        let note = fetch::listing(&store, &run).1.unwrap();
+        assert_eq!(note.contains("not all here yet"), n < 9);
+        assert_eq!(note.contains("oms attach m1"), n >= 9);
         fetch::retry_in(&store, &run)
     });
     let waits: Vec<_> = waits.collect();
@@ -436,4 +439,6 @@ fn each_answered_try_doubles_the_wait_for_results_until_the_ninth() {
         assert!((want - 2..=want).contains(&got), "{got}, not {want}");
     }
     assert_eq!(waits[9..], [None, None]);
+    std::fs::write(store.remote().join("m1.read"), "").unwrap();
+    assert!(fetch::listing(&store, &run).1.is_none());
 }

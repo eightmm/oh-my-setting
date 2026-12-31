@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { Consent, PATIENCE } from "../src/consent.ts";
@@ -11,7 +11,7 @@ import { memory } from "../src/memory.ts";
 import { abroad, schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, DELIVERIES, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
-import { binary, body, finish, inHub, onCluster, rig, run, submit, until } from "./rig.ts";
+import { binary, body, crashCore, finish, inHub, onCluster, rig, run, submit, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
 const alive = (pid: string) => /^[^Z]/.test(spawnSync("ps", ["-o", "stat=", "-p", pid]).stdout.toString().trim());
@@ -511,6 +511,28 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	assert.match(checked, sealed ? /\nIts verify command passed in its copy: grep -q changed a\.txt\n/ : /\nverify did not run: /);
 });
 
+run("after inspecting a patch, a short correction continues its writer and reruns its check", async (r) => {
+	const first = await r.tool("oms_agents", { action: "delegate", provider: "codex", task: "original requirement FAKE=edit", write: true, verify: "grep -q changed a.txt" });
+	const { id } = first.details.run;
+	assert.match(body(first), new RegExp(`Revise: oms_agents delegate id ${id}, task = corrections only`));
+	assert.match(body(await r.tool("oms_changes", { id })), /\+changed/);
+	const next = await r.tool("oms_agents", { action: "delegate", id, task: "also b FAKE=put PUT=b.txt" });
+	assert.equal(next.details.run.continues, id);
+	assert.match(r.calls()[1]!, /resume s-codex/);
+	const sent = readFileSync(join(r.home, "task.codex"), "utf8");
+	assert.match(sent, /also b/);
+	assert.doesNotMatch(sent, /original requirement/);
+	const revision = body(await r.tool("oms_changes", { id: next.details.run.id }));
+	assert.match(revision, /\+changed/);
+	assert.match(revision, /\+\+\+ b\/b\.txt/);
+	if (spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0) {
+		assert.equal(next.details.run.verified?.command, "grep -q changed a.txt");
+		assert.equal(next.details.run.verified?.passed, true);
+	} else assert.match(body(next), /verify did not run/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+	assert.equal(r.calls().length, 2);
+});
+
 run("delegate rejects a verify it cannot run instead of dropping it", async (r) => {
 	const delegate = (params: object) => r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", ...params });
 	await assert.rejects(delegate({ verify: "true" }), /`verify` belongs to a write run/);
@@ -528,7 +550,7 @@ run("a writer that stops before its check keeps the patch behind a warning", asy
 });
 
 // A verify runs only in the OMS sandbox.
-for (const [outcome, verify] of [["failed", "exit 6"], ["passed", "grep -q changed a.txt"]] as const) {
+for (const [outcome, verify] of [["failed", "echo diagnostic; exit 6"], ["passed", "grep -q changed a.txt"]] as const) {
 	test(`a patch whose verify ${outcome} is not offered for application before inspection`, { skip: spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status !== 0 }, async () => {
 		const r = rig();
 		try {
@@ -540,6 +562,11 @@ for (const [outcome, verify] of [["failed", "exit 6"], ["passed", "grep -q chang
 			assert.deepEqual(next_actions[0].args, { id });
 			if (outcome === "failed") {
 				await assert.rejects(r.tool("oms_changes", { id, action: "apply" }), /verify command .* failed/);
+				assert.match(body(result), /\ndiagnostic\n/);
+				const receipt = body(await r.tool("oms_agents", { action: "result", id, verdict: "rejected" }));
+				assert.match(receipt, /verify command .*failed[^]*offset 0/);
+				assert.doesNotMatch(receipt, /\ndiagnostic\n/);
+				assert.match(body(await r.tool("oms_agents", { action: "result", id, offset: 0 })), /\ndiagnostic\n/);
 			}
 			assert.match(body(await r.tool("oms_changes", { id })), /\+changed/);
 			assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
@@ -555,28 +582,6 @@ for (const [outcome, verify] of [["failed", "exit 6"], ["passed", "grep -q chang
 			await r.close();
 		}
 	});
-}
-
-function crashCore() {
-	// OMS_TEST_BIN may be a renamed release. Never signal by process name.
-	const children = readFileSync(`/proc/self/task/${process.pid}/children`, "utf8").trim().split(/\s+/);
-	const exe = realpathSync(binary);
-	const cores = children.filter(id => {
-		try { return realpathSync(`/proc/${id}/exe`) === exe; } catch { return false; }
-	});
-	assert.equal(cores.length, 1);
-	const core = Number(cores[0]);
-	const start = () => {
-		const stat = readFileSync(`/proc/${core}/stat`, "utf8");
-		const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
-		assert.equal(Number(fields[1]), process.pid);
-		assert.ok(fields[19]);
-		return fields[19];
-	};
-	const ticks = start();
-	assert.equal(realpathSync(`/proc/${core}/exe`), exe);
-	assert.equal(start(), ticks);
-	process.kill(core, "SIGKILL");
 }
 
 run("a lost core without workers reconnects for the turn receipt alone", async (r) => {
