@@ -3532,6 +3532,11 @@ fn a_worker_that_ran_out_of_time_goes_on_with_its_files_and_conversation() {
         let call = rig.model_calls().pop().unwrap();
         assert!(!call.contains(&format!("s-{provider}")), "{call}");
         assert!(again["summary"].to_string().contains("a.txt: changed"));
+        // The parent is our own work. A sibling's patch must still be reported.
+        let notes = again["route"].to_string();
+        let sibling = run["id"].as_str().unwrap();
+        assert!(notes.contains(&format!("overlap: {sibling} ")), "{notes}");
+        assert!(!notes.contains(&format!("overlap: {id} ")), "{notes}");
         assert!(
             again["route"]
                 .to_string()

@@ -300,13 +300,20 @@ impl Manager {
                 .filter(|f| !ended || mine.contains(f))
                 .collect()
         };
-        // What it goes on with is its own work.
-        let own: BTreeSet<_> = run
-            .continues
-            .iter()
-            .flat_map(|id| self.before(id))
-            .map(|old| old.id)
-            .collect();
+        // The open-patch page usually already contains the whole chain. Fall
+        // back to disk when another session has pushed a parent off the page.
+        let recent = self.list(None, 50).unwrap_or_default();
+        let mut own = BTreeSet::new();
+        let mut next = run.continues.clone();
+        while let Some(id) = next.filter(|_| own.len() < Self::MAX_ANCESTORS) {
+            next = match recent.iter().find(|r| r.id == id) {
+                Some(r) => r.continues.clone(),
+                None => self.get(&id).ok().and_then(|r| r.continues),
+            };
+            if !own.insert(id) {
+                break;
+            }
+        }
         // Bound the extra probes, and only pay for a shared file on two
         // completed patches. The caller's checkout never supplies the hunks.
         let mut inspected = 0;
@@ -314,7 +321,7 @@ impl Manager {
         let mut probes = 0;
         let mut known = HashMap::new();
         let until = tokio::time::Instant::now() + Duration::from_secs(2);
-        for other in self.list(None, 50).unwrap_or_default() {
+        for other in recent {
             let open = !other.decided()
                 && other
                     .finished_at

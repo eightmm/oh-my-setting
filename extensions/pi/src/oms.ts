@@ -1263,7 +1263,7 @@ export default function oms(pi: ExtensionAPI): void {
 		for (const tool of deferred) pi.registerTool({ ...tool, exposure: tool === agentsTool && !builtin ? "direct" : exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
 		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []),
-			"Prefer direct for known fixes. For independent work weigh overlap vs setup and review; oms_agents background:true reports back.",
+			"Read named files directly. Overlap independent work if worth setup and review; oms_agents background:true reports back.",
 			...(search ? [later(machinesHere !== false, builtin)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
 		goal.declare();

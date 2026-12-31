@@ -90,15 +90,22 @@ impl Manager {
     }
 
     /// The runs that `id` goes on with, itself first. A lost one ends the row.
-    pub(crate) fn before(&self, id: &str) -> impl Iterator<Item = RunRecord> {
-        let mut next = Some(id.to_string());
+    fn before(&self, id: &str) -> impl Iterator<Item = RunRecord> {
+        self.ancestry(self.get(id).ok())
+    }
+
+    // Do not prefetch the next record: most callers stop at the first.
+    fn ancestry(&self, mut first: Option<RunRecord>) -> impl Iterator<Item = RunRecord> {
+        let mut next: Option<String> = None;
         std::iter::from_fn(move || {
-            let run = self.get(&next.take()?).ok()?;
+            let run = first.take().or_else(|| self.get(&next.take()?).ok())?;
             next.clone_from(&run.continues);
             Some(run)
         })
-        .take(64)
+        .take(Self::MAX_ANCESTORS)
     }
+
+    pub(crate) const MAX_ANCESTORS: usize = 64;
 
     /// Patches this copy started with, newest first, and whether their authors are
     /// all accounted for. A new base or a copy left empty ends the chain.
@@ -127,8 +134,8 @@ impl Manager {
 
     /// What kept Git from reading a copy when its run ended may be over: a follow-up of
     /// `id` tries once more. If that fails too, `worked` refuses as before.
-    pub(super) async fn recollect(&self, id: &str) {
-        for run in self.before(id) {
+    pub(super) async fn recollect(&self, first: RunRecord) {
+        for run in self.ancestry(Some(first)) {
             let copy = self.store.worktree(&run.id);
             if run.status.is_live()
                 || run.mode != crate::types::Mode::Write
@@ -180,8 +187,9 @@ impl Manager {
 
     /// The run whose files a follow-up of `id` goes on from: itself, or where it ended
     /// before it had a copy, the nearest one before it that had.
-    pub(super) fn worked(&self, id: &str) -> Result<RunRecord> {
-        for run in self.before(id) {
+    pub(super) fn worked(&self, first: RunRecord) -> Result<RunRecord> {
+        let id = first.id.clone();
+        for run in self.ancestry(Some(first)) {
             if !self.store.is_collected(&run.id) && self.store.worktree(&run.id).exists() {
                 return Err(Failure::invalid(format!(
                     "the changes of run {} could not be collected; see its result",
@@ -274,7 +282,7 @@ impl Manager {
     /// What a follow-up of `id` has to know of the files it goes on from.
     pub(super) fn unfinished(&self, id: &str) -> String {
         let mut out = String::new();
-        let Ok(run) = self.worked(id) else {
+        let Ok(run) = self.get(id).and_then(|r| self.worked(r)) else {
             return out;
         };
         if let Some(note) = run.checkpoint() {
@@ -327,14 +335,13 @@ impl Manager {
     /// Whether the user's files hold the patch of `id`, or what they made of it: then a
     /// follow-up starts from them as they are. The mark of applying it is not enough: Git
     /// may have taken all of it out since.
-    pub(super) async fn in_place(&self, id: &str) -> bool {
-        let Ok(run) = self.get(id) else { return false };
-        let Some(root) = run.root.filter(|_| run.patch.is_some()) else {
+    pub(super) async fn in_place(&self, run: &RunRecord) -> bool {
+        let Some(root) = run.root.as_ref().filter(|_| run.patch.is_some()) else {
             return false;
         };
         let mut look = history::Request {
-            id: id.into(),
-            cwd: root,
+            id: run.id.clone(),
+            cwd: root.clone(),
             forward: true,
             dry_run: true,
             ..Default::default()

@@ -182,7 +182,8 @@ impl Manager {
             let mut old = self.get(id)?;
             if old.mode == Mode::Write {
                 self.at_home(&old, &cwd).await?;
-                self.recollect(id).await;
+                self.recollect(old).await;
+                // Collection or a live predecessor may have just finished.
                 old = self.get(id)?;
             }
             match self.resumable(id, old, &mut req, None)? {
@@ -509,6 +510,7 @@ impl Manager {
     /// A change goes on from files of its own repository only.
     pub(super) async fn at_home(&self, old: &RunRecord, cwd: &Path) -> Result<()> {
         if old.mode == Mode::Write
+            && cwd != Path::new(&old.cwd)
             && workspace::root(cwd).await != workspace::root(Path::new(&old.cwd)).await
         {
             let id = &old.id;
@@ -569,7 +571,7 @@ impl Manager {
             }
             let pending = old.pending_verify.take();
             if !old.status.is_live() {
-                old = self.worked(id)?;
+                old = self.worked(old)?;
             }
             if req.verify.is_none() {
                 // A check may still be due, even if the worker ran out of time.

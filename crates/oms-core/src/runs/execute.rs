@@ -101,8 +101,8 @@ impl Manager {
                 let mut whole = None;
                 if let Some(id) = goes_on {
                     // The record or its base may have disappeared while this run waited.
-                    let first = self.worked(id)?;
-                    if self.in_place(&first.id).await {
+                    let first = self.worked(self.get(id)?)?;
+                    if self.in_place(&first).await {
                         left = "The changes so far were put into the original, and your copy \
                                 holds its files as they are now";
                     } else if let Some((files, original)) = self.files_of(&first, &at).await? {

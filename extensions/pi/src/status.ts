@@ -552,13 +552,13 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
  * another word may find a tool of the user's own first.
  */
 export const later = (machines: boolean, agents: boolean): string =>
-	`tool_search with an exact name and limit 1 loads: ${agents ? "oms_agents (delegate, review, follow up by id), " : ""}oms_changes (earlier turns' changes, agents' patches: look there, not in Git), ` +
+	`tool_search with an exact name and limit 1 loads: ${agents ? "oms_agents (delegate, review, follow up by id), " : ""}oms_changes (edits/patches, not in Git), ` +
 	`oms_goal (work until checked), ` +
-	`oms_handoff (new session; propose it when context is nearly full), ` +
-	`oms_memory (keep, recall before asking again), ` +
-	`oms_team (several agents, one question), ` +
+	`oms_handoff (suggest when context is nearly full), ` +
+	`oms_memory (save; recall before asking again), ` +
+	`oms_team (parallel agents), ` +
 	`oms_schedule (later, repeated, on an event)${
-		machines ? `, oms_machines (the user's other computers and Slurm clusters)` : ""
+		machines ? `, oms_machines (remote hosts, Slurm)` : ""
 	}.`;
 
 /** Providers and their models, then who a read-only ask and a write delegate would go to now, and why; no model is asked. */
@@ -635,14 +635,14 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Git, CI, PR, jobs, limits. recap after resume. models: accounts. routes: worker preview. revoke_paid only on request.",
+			"Git/CI/PR/jobs/limits. Resume: recap. models: accounts. revoke_paid only on request.",
 		promptGuidelines: [
-			"For status, progress or limits call oms_status once and answer from it alone.",
+			"Status/progress/limits: call oms_status once; use only its answer.",
 		],
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
 			revoke_paid: Type.Optional(Type.Boolean()),
-			route: Type.Optional(Type.Unsafe<Partial<RunRequest> & { offset?: number; write?: boolean; id?: string }>({ type: "object", description: "routes: agent fields, requirements, offset; provider + model for detail" })),
+			route: Type.Optional(Type.Unsafe<Partial<RunRequest> & { offset?: number; write?: boolean; id?: string }>({ type: "object", description: "routes: agent fields, offset; provider+model for detail" })),
 		}),
 		async execute(_id, { about, revoke_paid, route }, _signal, _onUpdate, ctx) {
 			// These are shown field by field, which a core kept from before an update may lack.
