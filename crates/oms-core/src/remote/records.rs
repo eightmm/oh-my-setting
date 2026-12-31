@@ -434,15 +434,26 @@ pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTr
     let head = head.as_str();
     let changed = || status.lines().filter(|s| !s.starts_with("# "));
     let only_head = commits.iter().all(|c| *c == head);
-    if changed().next().is_none() {
-        if only_head {
-            // Resolve the tree and recheck HEAD together. There is no other
-            // revision to compare, even when several jobs used this commit.
-            if workspace::history_tree(cwd, head).await.is_ok() {
-                matches.insert(commits[0]);
-            }
-            return matches;
+    let clean = changed().next().is_none();
+    // An edit can undo a staged edit. With only such paths, compare the
+    // working files directly: no new, deleted or private paths to filter.
+    if only_head && changed().all(|s| s.starts_with("1 MM N... ")) {
+        let args = [
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            head,
+            "--",
+        ];
+        if (clean || workspace::git(cwd, &args, &[]).await.is_ok())
+            && workspace::ensure_head(cwd, head).await.is_ok()
+        {
+            matches.insert(commits[0]);
         }
+        return matches;
+    }
+    if clean {
         let mut revisions = Vec::with_capacity(commits.len() + 1);
         revisions.push(head);
         revisions.extend_from_slice(commits);
