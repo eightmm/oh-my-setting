@@ -804,15 +804,35 @@ fn adoption(r: &Ran, verdict: Option<Verdict>) -> Option<bool> {
     }
 }
 
+// Only the middle pair matters. For even sizes the left partition is
+// unordered, so take its maximum, not its last element.
 fn median(v: &mut [u64]) -> u64 {
-    v.sort_unstable();
-    v[(v.len() - 1) / 2].midpoint(v[v.len() / 2])
+    let n = v.len();
+    let (left, middle, _) = v.select_nth_unstable(n / 2);
+    if n.is_multiple_of(2) {
+        middle.midpoint(*left.iter().max().unwrap())
+    } else {
+        *middle
+    }
+}
+
+/// Nonnegative intervals from `phases` or a checked timestamp difference.
+fn seconds(v: &mut [u64]) -> (Option<i64>, Option<i64>) {
+    if v.is_empty() {
+        return (None, None);
+    }
+    let mean = v.iter().map(|&s| u128::from(s)).sum::<u128>() / v.len() as u128;
+    (Some(median(v) as i64), Some(mean as i64))
 }
 
 impl Cost {
     fn describe(mut self) -> String {
         let n = self.elapsed.len();
-        let caution = if n < 8 { " (small sample)" } else { "" };
+        let caution = if n < ENOUGH as usize {
+            " (small sample)"
+        } else {
+            ""
+        };
         let seconds = median(&mut self.elapsed);
         let input = match self.input.len() {
             0 => "input unknown".into(),
@@ -952,11 +972,9 @@ impl Recent {
             for observation in history(&self.store, now - 4 * WEEK, |r| {
                 r.action == self.action
                     && r.mode == self.mode
-                    && !r.status.is_live()
+                    && ended(r, now)
                     && r.created >= 0
                     && r.created <= r.finished
-                    && r.finished <= now
-                    && r.task_kind.as_deref() != Some(TRIAL)
             }) {
                 if let Some(key) = route_key(&observation.0) {
                     routes.entry(key).or_insert_with(Vec::new).push(observation);
@@ -1105,8 +1123,8 @@ pub(crate) struct Evidence {
 #[derive(Default)]
 struct Observations {
     evidence: Evidence,
-    elapsed: Vec<i64>,
-    worked: Vec<i64>,
+    elapsed: Vec<u64>,
+    worked: Vec<u64>,
     failure_at: Option<(i64, String)>,
 }
 
@@ -1128,7 +1146,7 @@ impl Observations {
             && r.fallbacks == 0
             && let Some((_, worked)) = r.phases()
         {
-            self.worked.push(worked);
+            self.worked.push(worked as u64);
         }
         if r.unconfirmed_selection.is_some() {
             e.unconfirmed_selections += 1;
@@ -1141,9 +1159,8 @@ impl Observations {
         }
         if r.status == RunStatus::Succeeded {
             // Fast failures and cancellations aren't evidence of fast delivery.
-            if let Some(elapsed) = r.finished.checked_sub(r.created).filter(|t| *t >= 0) {
-                self.elapsed.push(elapsed);
-            }
+            // Recent excludes negative or reversed timestamps.
+            self.elapsed.push((r.finished - r.created) as u64);
             e.partial += u32::from(verdict == Some(Verdict::PartiallyAccepted));
             if verdict.is_some() {
                 e.partial_or_replaced.count(matches!(
@@ -1170,21 +1187,11 @@ impl Observations {
     }
 
     fn finish(mut self, scope: Scope) -> Evidence {
-        let middle = |all: &mut Vec<i64>| {
-            all.sort_unstable();
-            let n = all.len();
-            (n > 0).then(|| all[(n - 1) / 2].midpoint(all[n / 2]))
-        };
-        let n = self.elapsed.len();
         let e = &mut self.evidence;
         if self.worked.len() >= ENOUGH as usize {
-            e.usual_secs = middle(&mut self.worked);
+            e.usual_secs = Some(median(&mut self.worked) as i64);
         }
-        e.median_secs = middle(&mut self.elapsed);
-        if n > 0 {
-            let sum: i128 = self.elapsed.iter().map(|&s| i128::from(s)).sum();
-            e.mean_secs = Some((sum / n as i128) as i64);
-        }
+        (e.median_secs, e.mean_secs) = seconds(&mut self.elapsed);
         e.posterior_percent = e.adopted.posterior_percent();
         e.confidence_percent = e.adopted.confidence_percent();
         e.scope = scope;
@@ -1273,7 +1280,7 @@ fn grouped(
     by: By,
     runs: impl Iterator<Item = Observation>,
 ) -> Summary {
-    let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
+    let mut groups: BTreeMap<String, (Group, Vec<u64>, i64)> = BTreeMap::new();
     for (r, verdict, applied) in runs {
         let phases = r.phases();
         let key = match by {
@@ -1305,12 +1312,11 @@ fn grouped(
         }
         g.fell_back += u32::from(r.fallbacks > 0);
         if let Some((queue, execution)) = phases {
-            took.push(execution);
+            took.push(execution as u64);
             *waited += queue;
         }
         if let Some(passed) = r.verified {
-            g.verified.of += 1;
-            g.verified.yes += u32::from(passed);
+            g.verified.count(passed);
         }
         if r.patch {
             g.patches += 1;
@@ -1319,8 +1325,7 @@ fn grouped(
                 Some(Verdict::Accepted | Verdict::PartiallyAccepted)
             );
             if applied || verdict.is_some() {
-                g.adopted.of += 1;
-                g.adopted.yes += u32::from(taken || applied);
+                g.adopted.count(taken || applied);
             }
         }
         let empty = r.input_tokens == 0 && r.output_tokens == 0;
@@ -1351,15 +1356,12 @@ fn grouped(
             g.credits = Usage::add_credits(g.credits, c);
         }
     }
-    let mean = |v: &[i64]| (!v.is_empty()).then(|| v.iter().sum::<i64>() / v.len() as i64);
     let groups = groups
         .into_iter()
         .map(|(key, (mut g, mut took, waited))| {
             g.key = key;
             if !took.is_empty() {
-                took.sort_unstable();
-                g.median_secs = mean(&took[(took.len() - 1) / 2..=took.len() / 2]);
-                g.mean_secs = mean(&took);
+                (g.median_secs, g.mean_secs) = seconds(&mut took);
                 g.mean_wait_secs = Some(waited / took.len() as i64);
             }
             g
@@ -1916,6 +1918,18 @@ mod tests {
             assert!(ledger.contains(&format!("\"task_kind\":\"{kind}\"")));
         }
         let _ = fs::remove_dir_all(top);
+    }
+
+    #[test]
+    fn middle_pair_matches_a_sorted_copy_without_overflow() {
+        assert_eq!(seconds(&mut []), (None, None));
+        for n in 1..=100 {
+            let mut values: Vec<u64> = (0..n).map(|i| u64::MAX - (i * 17 % 73) as u64).collect();
+            let mut sorted = values.clone();
+            sorted.sort_unstable();
+            let expected = sorted[(n - 1) / 2].midpoint(sorted[n / 2]);
+            assert_eq!(median(&mut values), expected, "size {n}");
+        }
     }
 
     #[test]

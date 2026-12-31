@@ -356,12 +356,17 @@ pub(super) fn prune(store: &Store) {
     let day = Duration::from_secs(86_400);
     for file in std::fs::read_dir(store.remote()).into_iter().flatten() {
         let Ok(file) = file else { continue };
-        let name = file.file_name().to_string_lossy().into_owned();
-        let old = crate::store::age(&file).is_some_and(|age| age > day);
-        let marks =
-            name.ends_with(".gone") && crate::store::age(&file).is_some_and(|a| a > day * 7);
-        let part = [".index", ".tmp-"].iter().any(|p| name.contains(p)) || name.ends_with(".tar");
-        if marks || (old && part) {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        // Most entries are not temporary. Only stat a deletion candidate, once.
+        let keep = if name.contains(".index") || name.contains(".tmp-") || name.ends_with(".tar") {
+            day
+        } else if name.ends_with(".gone") {
+            day * 7
+        } else {
+            continue;
+        };
+        if crate::store::age(&file).is_some_and(|age| age > keep) {
             let _ = std::fs::remove_file(file.path());
         }
     }
