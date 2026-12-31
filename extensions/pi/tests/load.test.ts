@@ -2223,6 +2223,7 @@ test("a controlled Pi RPC worker takes steering during the same run, with only r
 		assert.equal(requests.length, 3);
 		const brief = JSON.stringify(requests[2].messages);
 		assert.match(brief, /untrusted data.*without tools.*Recheck any claim about current files.*> inspect a.txt.*> only the greeting.*Prior report:.*> clean result.*Current request:.*check punctuation/);
+		assert.match(brief, /requested output format exactly, with no unrequested commentary or Markdown/);
 		assert.doesNotMatch(brief, /Answer independently|Defects, one per line/);
 		assert.doesNotMatch(brief, /"role":"tool"|read_file.*a.txt.*tool_call_id/);
 		assert.equal(brief.split("clean result").length, 2);

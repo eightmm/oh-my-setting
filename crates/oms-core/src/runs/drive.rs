@@ -664,8 +664,8 @@ fn prompt(
 ) -> String {
     // A local correction, like a trial, may request just a reformatted answer.
     // Do not turn it back into a new independent investigation.
-    let exact = req.local_brief.is_some()
-        || req.requirements.task_kind.as_deref() == Some(crate::usage::TRIAL);
+    let trial = req.requirements.task_kind.as_deref() == Some(crate::usage::TRIAL);
+    let independent = !follow_up && !trial && req.local_brief.is_none();
     // The lead also keeps a CLI from reading a task as one of its slash commands.
     let mut out = if follow_up {
         String::from("Follow-up from the calling agent:\n\n")
@@ -677,8 +677,11 @@ fn prompt(
             }
         };
         let role = match req.action {
-            Action::Ask if exact => {
+            Action::Ask if trial => {
                 "Use the requested output format exactly, with no commentary or Markdown."
+            }
+            Action::Ask if !independent => {
+                "Use the requested output format exactly, with no unrequested commentary or Markdown."
             }
             Action::Ask => "Answer independently with evidence and limits.",
             // Nobody answers a part of a batch, and other parts build on it.
@@ -704,7 +707,7 @@ fn prompt(
         out.push_str("Re-review the current change. Say of each earlier finding whether it is fixed or still present, then list new ones. State limits.\n");
     }
     // Independent answers are compared by the locations of their findings.
-    if req.action == Action::Review || (!follow_up && !exact && req.action == Action::Ask) {
+    if req.action == Action::Review || (independent && req.action == Action::Ask) {
         out.push_str(
             "Defects, one per line: `- [high|medium|low] path:line what is wrong and why`.\n\n",
         );
