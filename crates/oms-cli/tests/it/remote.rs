@@ -5550,7 +5550,18 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
     );
     assert!(!current(), "same problem in the history");
     assert_eq!(rig.read("moved-to").lines().count(), 4);
+    // Another commit has the same tree. Do not let a late HEAD change
+    // during the object lookup confirm either the projected or clean view.
+    rig.program(
+        "bin/git",
+        "#!/bin/sh\nPATH=${PATH#*:}\ncase \" $* \" in *' cat-file '*)\n\
+           git \"$@\" && git -c user.name=test -c user.email=test@example.invalid commit --allow-empty -qm later && git rev-parse HEAD >> ~/moved-to; exit $?;;\n\
+         esac\nexec git \"$@\"\n",
+    );
+    assert!(!current(), "HEAD moved during dirty history lookup");
     fs::remove_file(rig.repo.join(".env")).unwrap();
+    assert!(!current(), "HEAD moved during clean history lookup");
+    assert_eq!(rig.read("moved-to").lines().count(), 6);
     fs::remove_file(rig.home.join("bin/git")).unwrap();
     assert!(current(), "a different commit but the same tree");
 }

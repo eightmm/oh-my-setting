@@ -229,7 +229,7 @@ impl Row {
 
 /// The rows of both files, the older first; a line that does not parse is skipped.
 fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
-    let _ = lines(file, |text| {
+    lines(file, |text| {
         if let Ok(row) = serde_json::from_str(text) {
             accept(row);
         }
@@ -238,10 +238,18 @@ fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
 
 /// The lines of both files, the older first, read one at a time. A line that is too
 /// long or not UTF-8 is skipped.
-fn lines(file: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
-    // Best-effort history can still use the other file. A request budget
-    // needs both reads to succeed before it can admit another worker.
-    scan(&file.with_extension("jsonl.1"), &mut accept).and(scan(file, accept))
+fn lines(file: &Path, mut accept: impl FnMut(&str)) {
+    // Best-effort history can still use the other file. Request budgets
+    // use pin_locked instead and require both reads to succeed.
+    for path in [&file.with_extension("jsonl.1"), file] {
+        if let Ok(Some(input)) = snapshot(path) {
+            let _ = scan_open(input, |line| {
+                if let Ok(text) = line {
+                    accept(text);
+                }
+            });
+        }
+    }
 }
 
 // Rotation renames files and appends to a new one. Pin both the inode and
@@ -252,17 +260,6 @@ fn snapshot(path: &Path) -> io::Result<Option<io::Take<fs::File>>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
-}
-
-fn scan(path: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
-    if let Some(input) = snapshot(path)? {
-        scan_open(input, |line| {
-            if let Ok(text) = line {
-                accept(text);
-            }
-        })?;
-    }
-    Ok(())
 }
 
 // Errors carry only the bounded prefix. Never count it as a receipt;
@@ -648,7 +645,7 @@ fn history(
     keep: impl Fn(&Ran) -> bool,
 ) -> impl Iterator<Item = Observation> {
     let mut h = History::default();
-    let _ = lines(&place(store, "runs.jsonl"), |text| {
+    lines(&place(store, "runs.jsonl"), |text| {
         if !request_only(text)
             && let Some(row) = Row::parse(text)
         {
@@ -680,11 +677,6 @@ struct History {
 
 impl History {
     fn add(&mut self, row: Row, since: i64, keep: impl Fn(&Ran) -> bool) {
-        let Self {
-            runs,
-            verdicts,
-            applied,
-        } = self;
         match row {
             // A run settled twice, as after a recovery, counts once, as it was last.
             // Its ID is only the key until every row is read.
@@ -693,9 +685,10 @@ impl History {
                 // last observation. A correction may retire an archived row.
                 if r.finished >= since && r.action != Action::Job && !r.login.is_empty() && keep(&r)
                 {
-                    runs.insert(std::mem::take(&mut r.id), Box::new(r));
+                    let id = std::mem::take(&mut r.id);
+                    self.runs.insert(id, Box::new(r));
                 } else {
-                    runs.remove(&r.id);
+                    self.runs.remove(&r.id);
                 }
             }
             Row::Turn(_)
@@ -704,26 +697,21 @@ impl History {
             | Row::Admission { .. }
             | Row::Attempt { .. } => {}
             Row::Verdict { id, verdict, .. } => {
-                verdicts.insert(id, verdict);
+                self.verdicts.insert(id, verdict);
             }
             Row::Applied { id, .. } => {
-                applied.insert(id);
+                self.applied.insert(id);
             }
             Row::Undone { id, .. } => {
-                applied.remove(&id);
+                self.applied.remove(&id);
             }
         }
     }
 
     fn observations(self) -> impl Iterator<Item = Observation> {
-        let Self {
-            runs,
-            verdicts,
-            applied,
-        } = self;
-        runs.into_iter().map(move |(id, mut r)| {
-            let judged = verdicts.get(&id).copied();
-            let used = applied.contains(&id);
+        self.runs.into_iter().map(move |(id, mut r)| {
+            let judged = self.verdicts.get(&id).copied();
+            let used = self.applied.contains(&id);
             r.id = id;
             (r, judged, used)
         })
@@ -1280,9 +1268,10 @@ fn grouped(
     by: By,
     runs: impl Iterator<Item = Observation>,
 ) -> Summary {
-    let mut groups: BTreeMap<String, (Group, Vec<u64>, i64)> = BTreeMap::new();
+    let mut groups: BTreeMap<String, (Group, Vec<u64>, u128)> = BTreeMap::new();
     for (r, verdict, applied) in runs {
         let phases = r.phases();
+        let usage = r.usage();
         let key = match by {
             By::Provider => r.provider.into(),
             By::Login => r.login,
@@ -1313,7 +1302,7 @@ fn grouped(
         g.fell_back += u32::from(r.fallbacks > 0);
         if let Some((queue, execution)) = phases {
             took.push(execution as u64);
-            *waited += queue;
+            *waited += queue as u128;
         }
         if let Some(passed) = r.verified {
             g.verified.count(passed);
@@ -1336,15 +1325,11 @@ fn grouped(
             && (r.output_incomplete || g.output_tokens.checked_add(r.output_tokens).is_none());
         g.input_tokens = g.input_tokens.saturating_add(r.input_tokens);
         g.output_tokens = g.output_tokens.saturating_add(r.output_tokens);
-        let read = r.cached_tokens.filter(|n| *n <= r.input_tokens);
-        if let Some(read) = read {
+        if let Some(read) = usage.cached_read_tokens() {
             g.cached_tokens = Some(g.cached_tokens.unwrap_or_default().saturating_add(read));
             g.cache_read_input = g.cache_read_input.saturating_add(r.input_tokens);
         }
-        if let Some(write) = r
-            .cache_write_tokens
-            .filter(|n| *n <= r.input_tokens - read.unwrap_or_default())
-        {
+        if let Some(write) = usage.valid_write() {
             g.cache_write_tokens = Some(
                 g.cache_write_tokens
                     .unwrap_or_default()
@@ -1362,7 +1347,7 @@ fn grouped(
             g.key = key;
             if !took.is_empty() {
                 (g.median_secs, g.mean_secs) = seconds(&mut took);
-                g.mean_wait_secs = Some(waited / took.len() as i64);
+                g.mean_wait_secs = Some((waited / took.len() as u128) as i64);
             }
             g
         })
@@ -2258,6 +2243,17 @@ mod tests {
             let line = format!("; {written} input tokens reported written to cache ({label})");
             assert!(said.contains(&line), "{name}: {said}");
         }
+        // Historical rows can predate normalization. Discard an impossible pair
+        // together, just as in request totals; do not give its write full room.
+        let store = Store::open(&top.join("total")).unwrap();
+        let ledger = place(&store, "runs.jsonl");
+        let raw = fs::read_to_string(&ledger).unwrap();
+        let invalid = raw.replace(r#""cached_tokens":10,"#, r#""cached_tokens":101,"#);
+        assert_ne!(raw, invalid);
+        fs::write(&ledger, invalid).unwrap();
+        let g = &summary(&store, WEEK, By::Login).groups[0];
+        assert_eq!((g.cache_read_input, g.cache_write_input), (900, 900));
+        assert_eq!(g.cache_write_tokens, Some(0));
         let (none, said) = group("none", [(100, Some(0), None), rest(None)]);
         assert!(none["cache_write_tokens"].is_null(), "unknown is not zero");
         assert_eq!(none["cache_write_input"], 0);

@@ -452,28 +452,9 @@ pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTr
             "--",
         ];
         if (clean || workspace::git(cwd, &args, &[]).await.is_ok())
-            && workspace::ensure_head(cwd, head).await.is_ok()
+            && workspace::history_tree(cwd, head).await.is_ok()
         {
             matches.insert(commits[0]);
-        }
-        return matches;
-    }
-    if clean {
-        let mut revisions = Vec::with_capacity(commits.len() + 1);
-        revisions.push(head);
-        revisions.extend_from_slice(commits);
-        let trees = trees(cwd, &revisions).await;
-        if let Some(now) = trees[0].as_ref() {
-            // Check HEAD again after looking up objects, including in linked worktrees.
-            if workspace::ensure_head(cwd, head).await.is_ok() {
-                matches.extend(
-                    commits
-                        .iter()
-                        .copied()
-                        .zip(&trees[1..])
-                        .filter_map(|(c, t)| (t.as_ref() == Some(now)).then_some(c)),
-                );
-            }
         }
         return matches;
     }
@@ -502,14 +483,21 @@ pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTr
     {
         return matches;
     }
-    if let Ok(now) = super::projected(store, cwd, head).await {
-        matches.extend(
-            commits
-                .iter()
-                .copied()
-                .zip(trees(cwd, commits).await)
-                .filter_map(|(c, t)| (t.as_ref() == Some(&now.here)).then_some(c)),
-        );
+    // Resolve recorded trees first. Both paths recheck HEAD after the lookup.
+    let past = trees(cwd, commits).await;
+    let here = if clean {
+        workspace::history_tree(cwd, head)
+            .await
+            .map(|(tree, _)| tree)
+    } else {
+        super::projected(store, cwd, head).await.map(|p| p.here)
+    };
+    if let Ok(here) = here {
+        for (&commit, tree) in commits.iter().zip(past) {
+            if tree.as_ref() == Some(&here) {
+                matches.insert(commit);
+            }
+        }
     }
     matches
 }
