@@ -133,6 +133,9 @@ impl Observed {
 pub struct ModelInfo {
     #[serde(skip)]
     pub(crate) observed: Observed,
+    /// A newer release on the maker's own route. Never persist this comparison.
+    #[serde(skip)]
+    pub(crate) behind_origin: bool,
     pub id: String,
     /// Version advertised for a floating selector, not proof of what a run served.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -30,6 +30,14 @@ export class Files {
   }
 
   drawn(main) {
+    if (this.returnTo != null) {
+      const rows = [...main.querySelectorAll(".came tr[data-key]")];
+      const row = rows.find((r) => r.dataset.key === this.returnTo);
+      this.returnTo = null;
+      const trigger = row?.querySelector("button") ?? main.querySelector(".came button");
+      trigger?.focus({ preventScroll: true });
+      trigger?.scrollIntoView({ block: "center" });
+    }
     const at = this.sought && main.querySelector(".came ~ section:not(:has([role=status]))");
     if (!at) return;
     this.sought = false;
@@ -79,7 +87,7 @@ export class Files {
         h("div.came", null, table("Fetched files", heads, d.files.map((f) => this.row(f, d.machine)))),
         d.files.some((f) => !f.withheld && !f.printed) && empty("A download is the file as it is. It may hold keys that the preview leaves out."),
         shown && h("section", { "data-key": `preview ${shown.from}` }, h("div.title", null, h("h2", null, "Preview of ", shown.printed ? "what it printed" : name(shown)),
-          h("button", { type: "button", onclick: () => { this.open = null; this.draw(); } }, "Close")), this.preview(shown)),
+          h("button", { type: "button", onclick: () => { this.returnTo = shown.from; this.sought = false; this.open = null; this.draw(); } }, "Close")), this.preview(shown)),
       ];
     });
   }

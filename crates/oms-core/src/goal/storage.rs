@@ -41,6 +41,31 @@ pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
         .map_err(|e| Failure::invalid(format!("the goal of this session cannot be read: {e}")))
 }
 
+/// One session's stored goal and the write time used to resolve project ownership.
+/// An absent, invalid or oversized record must not hide the session's runs.
+pub fn saved(manager: &Manager, session: &str) -> Option<(Goal, i64)> {
+    read_saved(goal_file(manager, session))
+}
+
+fn read_saved(path: PathBuf) -> Option<(Goal, i64)> {
+    use std::io::Read;
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > LARGEST {
+        return None;
+    }
+    let at = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    let mut bytes = Vec::new();
+    file.take(LARGEST + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > LARGEST {
+        return None;
+    }
+    Some((serde_json::from_slice(&bytes).ok()?, at.as_secs() as i64))
+}
+
 /// The goals of every session that are kept, and when each was last written: the newest
 /// first. One that cannot be read is left out.
 pub fn all(store: &Store) -> Vec<(Goal, i64)> {
@@ -63,11 +88,11 @@ pub fn all(store: &Store) -> Vec<(Goal, i64)> {
         })
         .collect();
     files.sort_by(|a, b| b.cmp(a));
-    let read = |(at, path): (i64, PathBuf)| {
-        let goal = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-        Some((goal, at))
-    };
-    files.into_iter().take(MOST).filter_map(read).collect()
+    files
+        .into_iter()
+        .take(MOST)
+        .filter_map(|(_, path)| read_saved(path))
+        .collect()
 }
 
 /// Admission needs both the limit and its owner from one read. A handoff

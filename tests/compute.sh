@@ -4,8 +4,13 @@
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")/fixtures/compute" && pwd)
 command -v g++ >/dev/null || { echo "compute: SKIP, no g++ here"; exit 0; }
-tmp=$(mktemp -d)
+# Standalone runs need the same project boundary as scripts/check.sh.
+target=$(cd "$here/../../.." && pwd -P)/target
+[[ ! -L $target ]] || { echo 'compute: target must not be a symlink' >&2; exit 1; }
+mkdir -p "$target"
+tmp=$(mktemp -d "$target/compute.XXXXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+export TMPDIR=$tmp TMP=$tmp TEMP=$tmp CUDA_CACHE_PATH=$tmp/cuda-cache
 cp "$here"/{data.h,cpu.cpp,gpu.cu,run.sh} "$tmp"
 cd "$tmp"
 unset OMS_DATASET SLURM_SUBMIT_DIR
@@ -73,6 +78,18 @@ FACTS
 # Without a list of programs nobody can tell what is free.
 judged=$(echo 'gpu~G1, A, 40960, 0, 0, 550.1, 40000' | choose | sed -n 's/^left~//p')
 [ "$judged" = 'G1~40000~' ] || fail "judge without programs: $judged"
+# Asking for less memory cannot pass a queued reservation. Keep the file key
+# and the GPU selection separate from the explanation shown to the user.
+for mb in all 1000; do
+    judged=$(choose 3-3 1 "$mb" - <<'FACTS'
+gpus~works~
+gpu~G1, A, 40000, 0, 0, 1, 40000
+claim~1-1~holds~a~1~all~-~0~0~G1
+claim~2-2~waits~b~1~all~-~0~0~-
+FACTS
+)
+    [ "$judged" = 'wait - 2-2 b (queued)' ] || fail "queue ($mb): $judged"
+done
 ! check_gpu gpus=2 2>/dev/null || fail "accepted too few devices"
 ! check_gpu vram_mb=1024 2>/dev/null || fail "accepted too little memory"
 cp libs/libcuda.so.1 libs/libcudart.so.456

@@ -190,8 +190,25 @@ export function runView(id, asked, draw, here) {
   let gone = false;
   let body = null;
   let unfolded = false;
-  let sought = false;
+  let sought = false, position = null;
   let watched = false;
+  let scrolling, lastTop;
+  // Activity is newest first; output is oldest first. Fetch only on movement toward
+  // the corresponding edge, not simply because a short run fits in the viewport.
+  function scrolled() {
+    const root = scrolling === window ? document.documentElement : scrolling;
+    const previous = lastTop;
+    lastTop = root.scrollTop;
+    if (document.hidden || !body || !root.isConnected) return;
+    if (tab() === "activity" && lastTop > previous && root.scrollHeight - lastTop - root.clientHeight < 200
+      && !activity.busy && !activity.error && activity.items?.[0]?.seq > 1) activity.earlier();
+    if (tab() === "output" && lastTop < previous && output?.el.isConnected && !output.atStart && !output.cut
+      && !output.busy && !output.poking && !output.error) {
+      const top = scrolling === window ? 0 : root.getBoundingClientRect().top;
+      const first = output.box.getBoundingClientRect().top - top;
+      if (first > -240 && first < root.clientHeight) output.earlier();
+    }
+  }
 
   const tab = () => asked || (body.run.action === "remote" ? "files" : command(body.run) ? "output" : live(body.run) ? "activity" : "report");
 
@@ -267,7 +284,10 @@ export function runView(id, asked, draw, here) {
       return watched ? `run=${encodeURIComponent(id)}` : "";
     },
     /// Another part of the same run: what was read of it stays.
-    tab(name) { asked = name; },
+    tab(name, y) {
+      asked = name;
+      if (!here) position = { y };
+    },
     placed() { if (output?.loaded && output.atEnd && tab() === "output") output.bottom(); },
     title: () => (body ? `${words(body.run.action)} ${id}` : id),
     up: () => (body?.project_id ? to.project(body.project_id) : "#/"),
@@ -306,6 +326,16 @@ export function runView(id, asked, draw, here) {
     drawn(main) {
       files.drawn(main);
       worker.drawn(main);
+      const root = body && ["activity", "output"].includes(tab())
+        ? (main.matches?.(".console-body") ? main : main.ownerDocument?.defaultView) : null;
+      if (scrolling !== root) {
+        scrolling?.removeEventListener("scroll", scrolled);
+        scrolling = root;
+        if (root) {
+          lastTop = root === window ? scrollY : root.scrollTop;
+          root.addEventListener("scroll", scrolled, { passive: true });
+        }
+      }
       const place = main.querySelector('[data-slot="output"]');
       if (place) {
         if (!output) {
@@ -315,7 +345,8 @@ export function runView(id, asked, draw, here) {
         }
         if (output.el.parentNode !== place) place.replaceChildren(output.el);
         if (sought && output.loaded) {
-          sought = false; output.bottom();
+          sought = false;
+          if (position?.y == null) output.bottom();
         }
         tools(main.querySelector('[data-slot="tools"]'));
       }
@@ -333,6 +364,20 @@ export function runView(id, asked, draw, here) {
         }
         if (patch.el.parentNode !== slot) slot.replaceChildren(patch.el);
       }
+      // A deep link may arrive before the run or its output. Place it once, not on live redraws.
+      if (position && body) {
+        if (position.y != null) {
+          if (place && !output.loaded && !output.error) return;
+          scrollTo(0, position.y);
+        } else {
+          const content = main.querySelector(".one .main");
+          if (!asked) scrollTo(0, 0);
+          else if (content && (content.getBoundingClientRect().top < 0 || matchMedia("(max-height: 480px)").matches))
+            content.scrollIntoView({ block: "start" });
+          this.placed();
+        }
+        position = null;
+      }
     },
     event(name, e) {
       if (e.id !== id) return;
@@ -340,7 +385,7 @@ export function runView(id, asked, draw, here) {
       else output?.poke(name === "output" ? e.end : undefined);
     },
     reset() { output?.again(); },
-    close() { output?.close(); actions.close(); opening.close(); },
+    close() { scrolling?.removeEventListener("scroll", scrolled); output?.close(); actions.close(); opening.close(); },
   };
 
   /// The place of the file and the numbers of its lines, no name: a worker chose that, and it would

@@ -129,7 +129,7 @@ impl Action {
     }
     pub fn default_profile(self) -> Profile {
         match self {
-            Self::Review => Profile::Deep,
+            Self::Delegate | Self::Review => Profile::Scoped,
             _ => Profile::Balanced,
         }
     }
@@ -148,18 +148,9 @@ pub enum Mode {
 #[serde(rename_all = "snake_case")]
 pub enum Profile {
     Fast,
+    Scoped,
     Balanced,
     Deep,
-}
-
-impl Profile {
-    pub fn effort(self) -> &'static str {
-        match self {
-            Self::Fast => "low",
-            Self::Balanced => "medium",
-            Self::Deep => "high",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

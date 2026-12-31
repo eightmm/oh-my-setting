@@ -108,12 +108,27 @@ function edit(lines: string[], answer: string): string {
 
 /** With what the user said last in the turn that is cut here, where the answer left that out: nothing else of the context has it.
  * What stands there stays, as "go on" is no new request. */
-function asked(summary: string, before: string, turn: SessionBeforeCompactEvent["preparation"]["turnPrefixMessages"]): string {
-	const words = serializeConversation(convertToLlm(turn.filter((m) => m.role === "user"))).slice(0, REQUEST);
-	const last = (text: string) => /^## Current Request[^]*?(?=\n## |$(?![^]))/m.exec(text)?.[0].trim();
-	const now = last(summary);
-	if (!words || (now && (now !== last(before) || now.includes(words)))) return summary;
-	return now ? summary.replace(now, () => `${now}\n${words}`) : `${summary}\n\n## Current Request\n${words}`;
+function asked(summary: string, turn: SessionBeforeCompactEvent["preparation"]["turnPrefixMessages"]): string {
+	const user = serializeConversation(convertToLlm(turn.filter((m) => m.role === "user")));
+	if (!user) return summary;
+	const at = summary.search(/^## Current Request[ \t]*$/m);
+	// An edit to the progress notes is not a copy of the request. Match whole lines,
+	// not e.g. "publish" inside "do not publish". Keep late corrections within the cap.
+	const gap = "\n[…]\n";
+	const words = user.length <= REQUEST ? user : (user.slice(0, REQUEST / 2 - gap.length) + gap + user.slice(-REQUEST / 2)).toWellFormed();
+	if (at < 0) return `${summary}\n\n## Current Request\n${words}`;
+	// The copy must start in this section, but may itself contain Markdown headings.
+	const tail = summary.slice(at) + "\n";
+	const end = tail.indexOf("\n## ");
+	const size = tail.slice(0, end < 0 ? -1 : end).trimEnd().length;
+	const contains = (copy: string) => {
+		const start = tail.indexOf(`\n${copy}\n`);
+		return start >= 0 && start < size;
+	};
+	if (contains(words)) return summary;
+	const body = user.replace(/^\[User\]: /, "");
+	if (body.length <= tail.length && (contains(body) || contains(`- ${body}`) || (user !== words && contains(user)))) return summary;
+	return `${summary.slice(0, at + size)}\n${words}${summary.slice(at + size)}`;
 }
 
 export async function update(event: SessionBeforeCompactEvent, ctx: ExtensionContext, thinking: string): Promise<SessionBeforeCompactResult | undefined> {
@@ -141,7 +156,7 @@ export async function update(event: SessionBeforeCompactEvent, ctx: ExtensionCon
 			answer = await ask();
 		}
 		if (answer.stopReason !== "stop") throw new Error(answer.errorMessage ?? `the answer ended with ${answer.stopReason}`);
-		const summary = asked(edit(lines, answer.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n")), previousSummary, turnPrefixMessages);
+		const summary = asked(edit(lines, answer.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n")), turnPrefixMessages);
 		const changed = new Set([...edited, ...written]);
 		const details = { readFiles: [...read].filter((path) => !changed.has(path)).sort(), modifiedFiles: [...changed].sort() };
 		return { compaction: { summary: summary + files(details), firstKeptEntryId, tokensBefore, usage: answer.usage, details } };

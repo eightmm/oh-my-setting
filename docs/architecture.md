@@ -56,8 +56,19 @@ parameters, so that every provider's models can fill them in.
 | `oms_goal` | `set` a goal worked on over many turns, `update` its progress (or go on after its plan reset), `tick` a criterion, `clear`, `status` | on demand, and while a goal is set or paused |
 | `oms_machines` | `machines`, `clusters` (Slurm jobs, or where a job of `gpus` could go) | on demand, and gone without machines |
 | `oms_memory` | `remember`, `recall`, `forget`, `update` notes kept across sessions ([Memory](#memory)) | on demand |
+| `oms_sessions` | `list` other Pi sessions here and their advisory file claims; `send`, `ask`, `reply`, `inbox`, `cancel`, `claim`, `release`, `post` and `feed` | on demand |
 | `oms_team` | `independent` answers of several accounts, compared; a `batch` of parts that write in parallel; `result`, `cancel` of such a group ([Groups](#groups-of-runs)) | on demand |
 | `oms_schedule` | `add` work for later, again and again, or on an event; `list` (with `id`, its fires), `pause`, `resume`, `cancel` ([Schedules](#schedules)) | on demand |
+
+**Pi peers.** `oms_sessions list` reads no conversation. A `target` binds the local PID, boot and session.
+`post` publishes to **every** open peer in the same directory; its required `target` (`all` or a peer address) chooses notification only. `feed` returns the local board, separate from private notes. A post neither starts a model turn nor inserts a peer notice into the next prompt. Web control uses the Pi boot and exact displayed roster, and does not forward sender fields from the client. The sender records once and reports missed receipts; reloads, late joiners and failures can leave different histories. These are untrusted messages between processes of the same OS user, not signed identities.
+
+`send` or `ask` takes that target and up to 2048 bytes of non-private `text`. `inbox` shows inbound and
+outbound notes; `received` is an acknowledgement, not proof of reading. `reply` takes `target` and the
+question's `reply_to` ID. Cancel a pending local question by `id` to reject late replies. Peer data is
+untrusted: arrival notifies Pi, never submits a user prompt or starts another turn. The core keeps at most
+64 notes and 32 exact relative file claims per session for 30 minutes, in memory only. `claim` tells you
+of visible conflicts rather than locking files. `release` takes the same `files`. No cross-host discovery.
 
 "On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
@@ -315,7 +326,10 @@ A run is `queued` for a place, `waiting` for the run it follows up or a place fo
 its login, `starting` until its worker says something, then `running`, and ends
 `succeeded`, `failed`, `timed_out`, `cancelled` or `interrupted`. `orphaned` is a
 run whose owner is gone and that no core has settled yet; its worker may still
-run. `RunStatus::allows` is the one table of which state may follow which; an
+run. When an instruction gets a turn of its own and that turn times out or crashes,
+a read-only run keeps the answer before it and `succeeded`, with a note in `route`. A
+write run does not: its patch holds what the lost turn had half done, so it ends as that
+turn did and supersedes no earlier patch. `RunStatus::allows` is the one table of which state may follow which; an
 ended run stays ended. There is no paused state: no provider can pause.
 
 Each run and background command keeps an append-only log, `events.jsonl`: one
@@ -651,7 +665,8 @@ the readings. `oms_agents` `result` compares the current
 Git content with matching job snapshots; a later difference does
 not alter the recorded command exit status or output.
 
-Ends that fall within 400 ms share one message. They start a turn in an idle session. While the model works they wait for the end of its
+Ends that fall within 400 ms share one message, of about 40,000 characters: past that,
+failures keep their report first and the others only their first line, with the ID. They start a turn in an idle session. While the model works they wait for the end of its
 current step (`turn_end`) and are sent there as one message with Pi's `steer`, so
 that every tool call has run, the next step reads them and what the user typed
 meanwhile comes first. Pi's `followUp` would hold them until the whole turn ends.
@@ -663,7 +678,8 @@ those from the current session and branch to that queue. Older or off-branch
 reports remain available by ID. Reload preserves the queue; changing sessions
 or quitting clears it. A successful Pi retry or a new user turn clears the limit guard. Reload keeps it
 with the outstanding work, including a group's integration check after its last
-worker exits. This does not make the interactive core survive quitting Pi.
+worker exits. News that comes between two sessions or during a handoff is held; it is let go in a
+`session_start` handler of its own, which Pi also calls when an earlier one threw. This does not make the interactive core survive quitting Pi.
 
 OMS records the Pi entry when a background job, agent or group is requested,
 not when the core replies with its ID. Moving to a branch that lacks that entry
@@ -1862,8 +1878,11 @@ ID as that of the schedule: it meets no limit, does not expire and is in no list
 core at a time. An `oms on` or `oms attach` of that session holds a shared lock on the file while it waits, and removes the file
 before it lets go once it has shown the end; the core tells only what it finds there under an exclusive lock. So one of the two
 tells it, and a client that died does not keep it back. `delivered` removes the file too, and `{"take": SESSION}` as `op` names another
-session in it, in place, as a client may hold it: a handoff does that. Pi puts ends that come within 400 ms into one message, and those that come while the model works
-wait in OMS for the end of its turn, as Escape empties the queue of Pi. What the model attached in that turn is left out.
+session in it, in place, as a client may hold it: a handoff does that. What the model attached in that turn is left out.
+
+Fires of schedules and such ends that come within 400 ms go into one message, and so into one turn. Those
+that come while the model works wait in OMS for the end of its turn, as Escape empties the queue of Pi. A
+reminder that came due several times unheard is told once, with how often and when last.
 
 Of schedules, only the originating session in the original directory receives automatic notices. `/new`
 and `/fork` do not inherit them. `/resume` there can recover pending notices. One core at a
@@ -1966,6 +1985,7 @@ type `/reload` once they have finished.
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session`, optional `expected_tree` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
+| `session.mail` | `session`, `op`: `prepare`, `sent`, `receive`, `inbox`, `post`, `feed`, `cancel`, `claims`, `claim`, `release` or `leave` | process-local notes and advisory file claims, bounded and expiring; no agent turn |
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
 | `usage.turn` | `request_root` and turn `id` (32 hex digits each), `started_ms`, `finished_ms`, `model`, optional `compaction` and Pi `usage` counts. For normal replies, `from_result` with `turn_origin`, `initial` with `turn_position`, `defer_budget` with `meter_before_workers`. | `recorded`, optional `budget` for new starts unless deferred. Repeated IDs in one request count once. |
 | `usage.budget` | `id` (request root) | Remaining admission `budget` or null without limits; read only. |

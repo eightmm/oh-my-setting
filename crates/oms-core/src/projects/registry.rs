@@ -688,6 +688,78 @@ fn removed(saved: [Vec<i64>; 2], lost: [bool; 2]) -> Option<i64> {
     last.max()
 }
 
+/// Explicit registration never redirects a user to a parent checkout, restores an
+/// archive, or evicts an older project to make room.
+pub fn register(store: &Store, directory: &str, now: i64) -> Result<Entry> {
+    let path = expand(Path::new(directory));
+    if directory.len() > 4096
+        || scrub::visible(directory, false) != directory
+        || !path.is_absolute()
+        || path.parent().is_none()
+        || path == expand(Path::new("~"))
+        || path
+            .components()
+            .any(|p| p == std::path::Component::ParentDir)
+    {
+        return Err(Failure::invalid(
+            "Use an absolute project directory or ~/folder",
+        ));
+    }
+    let registry = load(store)?;
+    registry.learn_roots();
+    let spot = registry
+        .there(&path)
+        .ok_or_else(|| Failure::invalid("Project directory not found or inaccessible"))?;
+    if spot.real != path || spot.root != path || spot.ident.is_none() {
+        return Err(Failure::invalid(
+            "Use the actual project root, not a link, Git subfolder or linked worktree",
+        ));
+    }
+    let _turn = turn(store)?;
+    let mut registry = registry.again(store)?;
+    if let Some(e) = registry.entries().find(|e| e.root.as_ref() == Some(&path)) {
+        if e.archived {
+            return Err(Failure::invalid(
+                "Project is archived. Restore it under Archived too",
+            ));
+        }
+        if registry.presence(e) != (Presence::Here, false) {
+            return Err(Failure::invalid(
+                "Project identity changed. Check the existing project first",
+            ));
+        }
+        return Ok(e.clone());
+    }
+    if registry.file.projects.len() >= MOST || registry.own(&path, now).is_some() {
+        return Err(Failure::invalid(
+            "Project list full or directory already belongs to a project",
+        ));
+    }
+    let seen = Seen {
+        path: path.clone(),
+        run: None,
+        job: None,
+        root: None,
+        label: true,
+        session: true,
+        at: now,
+        used: now,
+    };
+    let state = real(&store.cache().with_file_name(""));
+    let i = registry
+        .make(&state, &seen, &HashSet::new(), now)?
+        .ok_or_else(|| Failure::invalid("Not a project directory"))?;
+    let entry = registry.file.projects[i].clone();
+    if entry.archived
+        || entry.root.as_ref() != Some(&path)
+        || registry.presence(&entry) != (Presence::Here, false)
+    {
+        return Err(Failure::invalid("Cannot confirm the project root"));
+    }
+    registry.save(store)?;
+    Ok(entry)
+}
+
 /// The projects with what the records, goals, change lists and sessions tell of by now.
 /// What is new is saved; a later use alone only once an hour.
 pub fn discover(store: &Store, sessions: &[Session], now: i64) -> Result<Registry> {

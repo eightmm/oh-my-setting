@@ -220,7 +220,7 @@ fn the_conversations_of_open_sessions_are_listed_and_shown() {
     web.read(&format!("{path}?after=e1&limit=500"));
     web.read(&format!("{path}?before=e1"));
     let asked = sample()["request"].take();
-    let newest = json!({"v": 1, "op": "talk", "session": S1, "limit": 50});
+    let newest = json!({"v": 1, "op": "talk", "session": S1, "limit": 50, "context": true});
     assert_eq!(
         pi.heard(),
         [newest, asked["talk"].clone(), asked["earlier"].clone()]
@@ -234,6 +234,19 @@ fn the_conversations_of_open_sessions_are_listed_and_shown() {
         );
     }
     assert_eq!(pi.heard().len(), 3);
+
+    pi.said.lock().unwrap()["compacting"] = json!("overflow");
+    assert_eq!(
+        web.read("/sessions")["sessions"][0]["compacting"],
+        "overflow"
+    );
+    let context = json!({"window": 100000, "used": null});
+    pi.said.lock().unwrap()["context"] = context.clone();
+    let current = web.read(&path);
+    assert_eq!(current["session"]["compacting"], "overflow");
+    assert_eq!(current["session"]["context"], context);
+    pi.said.lock().unwrap()["compacting"] = Value::Null;
+    pi.said.lock().unwrap()["context"] = Value::Null;
 
     // A Pi that crashed, and what is no socket or none of a Pi.
     let dir = pi.path.parent().unwrap();
@@ -338,7 +351,7 @@ fn entry(text: &str, cut: u64) -> Value {
 }
 
 #[test]
-fn expanding_a_message_is_bound_to_one_user_entry_and_scrubs_the_tail() {
+fn expansion_is_bound_to_one_prompt_or_compaction_and_scrubs_the_tail() {
     let rig = Rig::new();
     let said = greeting(&rig, 7, json!({"boot": "a1b2c3d4"}));
     let _pi = Pi::open(&rig, said, |said, ask| {
@@ -346,7 +359,13 @@ fn expanding_a_message_is_bound_to_one_user_entry_and_scrubs_the_tail() {
             &format!("{} sk-ant-{} 끝", "한".repeat(80_000), "a1B2".repeat(8)),
             0,
         );
-        if ask["expand"] != "tool" {
+        if ask["expand"] == "compact" || ask["expand"] == "branch" {
+            item["kind"] = json!("summary");
+            item["id"] = ask["expand"].clone();
+            if ask["expand"] == "compact" {
+                item["tokens_before"] = json!(120000);
+            }
+        } else if ask["expand"] != "tool" {
             item["kind"] = json!("user");
         } else {
             item["id"] = json!("tool");
@@ -361,7 +380,13 @@ fn expanding_a_message_is_bound_to_one_user_entry_and_scrubs_the_tail() {
     assert_eq!(body["cut"], 0);
     assert!(body["text"] == format!("{} [redacted] 끝", "한".repeat(80_000)));
     assert!(body.get("entries").is_none());
+    // The two reads may straddle a clock tick. Only their payloads must agree.
+    let mut compact = get("compact&boot=a1b2c3d4").json();
+    assert!(body["now"].is_i64() && compact["now"].is_i64());
+    compact["now"] = body["now"].clone();
+    assert_eq!(compact, body);
     for query in [
+        "branch&boot=a1b2c3d4",
         "e1",
         "e1&boot=abcdef12",
         "e1&boot=a1b2c3d4&before=e2",
@@ -799,7 +824,12 @@ fn said(got: &Got) -> (u16, Value) {
 fn obeys(rig: &Rig, pid: u32) -> Pi {
     Pi::open(rig, greeting(rig, pid, json!({})), |_, asked| {
         let op = asked["op"].as_str().unwrap();
-        Some(format!("{}\n", sample()["answer"][op]))
+        let reply = if matches!(op, "targeted" | "during") {
+            "send"
+        } else {
+            op
+        };
+        Some(format!("{}\n", sample()["answer"][reply]))
     })
 }
 
@@ -808,6 +838,39 @@ fn log(rig: &Rig) -> Vec<Value> {
     let lines = rig.read(ACTIONS);
     let lines = lines.lines().map(|l| serde_json::from_str(l).unwrap());
     lines.collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_a_session_requires_terminal_access_and_never_accepts_a_path() {
+    let rig = Rig::new();
+    let pi = Pi::open(
+        &rig,
+        greeting(&rig, 4823, json!({"state":"idle"})),
+        |_, ask| Some(format!("{}\n", json!({"v":1,"accepted":ask["op"]}))),
+    );
+    let body = json!({"boot":"a1b2c3d4","turn":3});
+    let web = Web::acting(&rig);
+    for op in ["close", "delete"] {
+        assert_eq!(
+            post(&web, &format!("sessions/{S1}/{op}"), &body).status,
+            403
+        );
+    }
+    drop(web);
+    let mut web = Web::with(&rig, &["--control", "--terminal"]);
+    web.log_in();
+    for op in ["close", "delete"] {
+        let path = format!("sessions/{S1}/{op}");
+        assert_eq!(
+            post(&web, &path, &with(body.clone(), json!({"path":"no"}))).status,
+            400
+        );
+        assert_eq!(post(&web, &path, &body).json()["result"], "closing");
+        let got = pi.heard();
+        assert_eq!(got.last().unwrap()["op"], op);
+        assert_eq!(got.last().unwrap()["session"], S1);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -828,7 +891,16 @@ fn questions_and_models_are_scoped_to_control_and_do_not_send_chat_messages() {
             "models" => {
                 json!({"v":1,"ok":true,"model":row["model"],"effort":row["effort"],"models":[{"model":"local/test","levels":["low"],"other":"omitted"}]})
             }
+            "swarm" => {
+                let peer = format!("4823:{}", "a".repeat(32));
+                if let Some(post) = ask.get("post") {
+                    json!({"v":1,"result":"posted","from":peer,"limited":false,"members":post["members"],"id":post["id"],"unconfirmed":post["members"]})
+                } else {
+                    json!({"v":1,"result":"feed","from":peer,"members":[],"limited":false,"posts":[],"notes":["private"]})
+                }
+            }
             "choose" => json!({"v":1,"ok":true,"model":"local/test","effort":"low"}),
+            "rename" => json!({"v":1,"ok":true,"name":ask["name"]}),
             _ => return None,
         };
         Some(format!("{reply}\n"))
@@ -836,11 +908,15 @@ fn questions_and_models_are_scoped_to_control_and_do_not_send_chat_messages() {
     let path = format!("/sessions/{S1}");
     let send = |web: &Web, op: &str, body: Value| post(web, &format!("sessions/{S1}/{op}"), &body);
     let reply = json!({"id":id,"yes":false,"boot":"a1b2c3d4","turn":3});
+    let rename =
+        json!({"from":"old title","name":"private title","at":{"boot":"a1b2c3d4","turn":3}});
     let choice = json!({"from":"vllm/qwen4","previous":"medium","model":"local/test","effort":"low","boot":"a1b2c3d4","turn":3});
     let web = Web::known(&rig);
     assert!(!web.read(&path).to_string().contains("A private note"));
     for (op, body) in [
         ("models", json!({})),
+        ("swarm", json!({"boot":"a1b2c3d4"})),
+        ("rename", rename.clone()),
         ("choose", choice.clone()),
         ("answer", reply.clone()),
     ] {
@@ -865,6 +941,11 @@ fn questions_and_models_are_scoped_to_control_and_do_not_send_chat_messages() {
     pi.said.lock().unwrap()["confirmation"]["command"] = true.into();
     assert!(web.read(&path)["session"].get("confirmation").is_none());
     pi.said.lock().unwrap()["state"] = "idle".into();
+    assert_eq!(
+        send(&web, "rename", with(rename.clone(), json!({"name":"x\ny"}))).status,
+        400
+    );
+    assert_eq!(send(&web, "rename", rename).json()["result"], "renamed");
     let list = send(&web, "models", json!({})).json();
     assert_eq!(
         list["models"],
@@ -887,10 +968,27 @@ fn questions_and_models_are_scoped_to_control_and_do_not_send_chat_messages() {
         send(&web, "choose", with(choice, json!({"effort":"high"}))).status,
         409
     );
+    let board = json!({"boot":"a1b2c3d4"});
+    let feed = send(&web, "swarm", board.clone()).json();
+    assert_eq!(feed["posts"], json!([]));
+    assert!(feed.get("notes").is_none());
+    assert_eq!(
+        send(&web, "swarm", with(board.clone(), json!({"from":"user"}))).status,
+        400
+    );
+    let members = json!([format!("223:{}", "b".repeat(32))]);
+    let post = json!({"id":id,"target":"all","members":members,"text":"board message"});
+    assert_eq!(
+        send(&web, "swarm", with(board, json!({"post":post}))).json()["unconfirmed"],
+        members
+    );
     assert!(pi.heard().iter().all(|v| v["op"] != "send"));
     let logged = rig.read(ACTIONS);
+    assert!(!logged.contains("board message"));
     for hidden in [
         "A private note",
+        "private title",
+        "old title",
         &id,
         "local/test",
         "medium",
@@ -1578,6 +1676,25 @@ fn a_picture_goes_to_a_pi_that_takes_it_and_is_never_left_out() {
     };
     assert_eq!(with(json!([id])).status, 200);
     assert_eq!(pi.heard().last().unwrap()["pictures"], json!([id]));
+    let mut targeted = sample()["http"]["send"].take();
+    targeted["id"] = json!("b".repeat(32));
+    targeted["when"] = json!("now");
+    targeted["pictures"] = json!([id]);
+    targeted["target"] = json!({"boot":"a1b2c3d4", "turn":4, "model":"test/model"});
+    assert_eq!(post(&web, &send, &targeted).status, 200);
+    let heard = pi.heard().pop().unwrap();
+    assert_eq!(heard["op"], "targeted");
+    assert_eq!(heard["pictures"], json!([id]));
+    assert_eq!(heard["model"], "test/model");
+    targeted["when"] = json!("after");
+    assert_eq!(post(&web, &send, &targeted).status, 400);
+    targeted["target"]["working"] = json!(true);
+    targeted["id"] = json!("c".repeat(32));
+    assert_eq!(post(&web, &send, &targeted).status, 200);
+    let during = pi.heard().pop().unwrap();
+    assert_eq!(during["op"], "during");
+    assert_eq!(during["when"], "after");
+    assert_eq!(during["turn"], 4);
     for wrong in [json!([]), json!(["../server.json"]), json!(vec![id; 7])] {
         assert_eq!(with(wrong).status, 400);
     }
@@ -1612,7 +1729,7 @@ fn a_picture_goes_to_a_pi_that_takes_it_and_is_never_left_out() {
         .remove("pictures");
     let why = "this Pi takes no pictures yet; type /reload in its terminal";
     refused(with(json!([id])), why);
-    assert_eq!(pi.heard().len(), 1, "nothing goes without its picture");
+    assert_eq!(pi.heard().len(), 3, "nothing goes without its picture");
     drop(web);
     // Pictures that nobody sent do not stay for ever.
     let old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 3600);

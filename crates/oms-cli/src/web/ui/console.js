@@ -1,11 +1,12 @@
 // The panel beside a conversation: its agents, its project, a terminal there and this computer.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
-import { count, h, icon, known, some, textSize } from "./dom.js";
-import { MESSAGE, download, post, use } from "./api.js";
-import { mediaURL } from "./shown.js";
+import { count, h, icon, known, some, stamp, textSize } from "./dom.js";
+import { sheet, tool, tr } from "./desk.js";
+import { MESSAGE, download, get, post, use } from "./api.js";
+import { mediaURL, pictureLink } from "./shown.js";
 import { button } from "./act.js";
 import { here } from "./computers.js";
-import { choice, command, doing, facts, flags, live, mark, note, part, project as projectOf, runRow, runStatus, section, to } from "./parts.js";
+import { choice, command, doing, facts, flags, live, mark, note, part, project as projectOf, reads, runRow, runStatus, section, tell, to } from "./parts.js";
 import { changes, checkout, goals } from "./project.js";
 import { runView } from "./run.js";
 
@@ -23,12 +24,24 @@ const free = (left, all) => `${size(left)} of ${size(all)}`;
 const percent = (n) => (typeof n === "number" ? `${n}%` : "unknown");
 
 const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"]];
-/// Store only the last 100 project choices and widths, never a pane, run, session or terminal contents.
+/// Layout only, keyed by project and conversation. Never store a terminal handle or its contents.
+const reading = new Map(); // Markdown receipt IDs and offsets, never file names or bodies.
+const BOOKMARKS = "oms-reading";
+function saveReading() {
+  try {
+    if (reading.size) sessionStorage.setItem(BOOKMARKS, JSON.stringify([...reading]));
+    else sessionStorage.removeItem(BOOKMARKS);
+  } catch { /* memory only */ }
+}
+export function clearReading() {
+  reading.clear();
+  saveReading();
+}
 const KEY = "oms-panels";
 const MOST = 100;
 let kept = new Map();
 let unsaved = false; // what could not be written is newer than what is stored
-const validId = (id) => typeof id === "string" && id.length > 0 && id.length <= 128;
+const validId = (id) => typeof id === "string" && id.length > 0 && id.length <= 300;
 function takePanels() {
   if (unsaved) return;
   try {
@@ -36,12 +49,23 @@ function takePanels() {
     const was = raw && raw.length <= 100000 ? JSON.parse(raw) : [];
     if (Array.isArray(was)) kept = new Map(was.slice(-MOST)
       .filter((e) => Array.isArray(e) && validId(e[0]) && TABS.some(([tab]) => tab === e[2]))
-      .map(([id, open, tab, width]) => [id, { open: open === true, tab, width: Number.isSafeInteger(width) && width > 0 ? width : undefined }]));
+      .map(([id, open, tab, width, expanded]) => [id, { open: open === true, tab, expanded: expanded === true, width: Number.isSafeInteger(width) && width > 0 ? width : undefined }]));
   } catch { /* not stored */ }
 }
 takePanels();
+try {
+  const raw = sessionStorage.getItem(BOOKMARKS);
+  const entries = raw && raw.length <= 120000 ? JSON.parse(raw) : [];
+  if (Array.isArray(entries)) for (const pair of entries.slice(-MOST)) {
+    if (!Array.isArray(pair)) continue;
+    const [key, saved] = pair;
+    if (validId(key) && Array.isArray(saved?.docs) && saved.docs.length <= 6 && validId(saved.selected)
+      && saved.docs.every((d) => validId(d?.id) && Number.isFinite(d.top))) reading.set(key, saved);
+  }
+} catch { /* not stored */ }
 /// Without a project it only writes again what is held, as after a login.
 export function keepPanel(project, panel) {
+  if (!panel) clearReading();
   if (panel) {
     if (!validId(project)) return;
     takePanels(); // another page of this browser may have written
@@ -51,7 +75,7 @@ export function keepPanel(project, panel) {
     if (kept.size > MOST) kept.delete(kept.keys().next().value);
   }
   try {
-    localStorage.setItem(KEY, JSON.stringify([...kept].map(([id, { open, tab, width }]) => (width ? [id, open, tab, width] : [id, open, tab]))));
+    localStorage.setItem(KEY, JSON.stringify([...kept].map(([id, { open, tab, width, expanded }]) => [id, open, tab, width, expanded])));
     unsaved = false;
   } catch { unsaved = true; }
 }
@@ -62,43 +86,139 @@ const LEAST_CHAT = 360;
 
 const groupKey = (run) => run.group || "";
 const teamValue = (group) => (group ? `team:${group}` : "alone");
-const teamLabel = (group) => (group ? `Team ${group}` : "Sent alone");
+const teamLabel = (group) => (group ? tr(`Team ${group}`, `팀 ${group}`) : tr("Sent alone", "단독 작업"));
 function groupsOf(runs) {
   const teams = Map.groupBy(runs, groupKey);
   const active = ([, team]) => team.some(live);
   return [...teams].sort((a, b) => Number(active(b)) - Number(active(a)));
 }
 
-// Team membership comes from the run, not its provider, timing or task text. Those that were sent alone stand in one list.
-function roster(groups) {
-  const liveFirst = (team) => team.toSorted((a, b) => Number(live(b)) - Number(live(a)));
-  return groups.map(([group, team]) => h("div.team", { "data-key": `team ${group}` },
-    group && h("h3", { title: group }, "Team \u00b7 ", some(team.length, "agent")),
-    h("div.rows", null, liveFirst(team).map(runRow))));
+function stageOf(run) {
+  const status = runStatus(run);
+  if (status === "succeeded" && run.undecided) return "attention";
+  return STAGES.find(([, , , all]) => all.includes(status))?.[0] ?? "unknown";
+}
+
+const retryable = (run) => ["failed", "timed_out", "verification_failed"].includes(runStatus(run));
+export function outcomes(runs) {
+  const finished = runs.filter((r) => runStatus(r) === "succeeded" || retryable(r));
+  const timed = finished.filter((r) => Number.isFinite(r.started_at) && Number.isFinite(r.finished_at) && r.finished_at >= r.started_at);
+  return { completed: finished.length, passed: finished.filter((r) => !retryable(r)).length, measured: timed.length,
+    mean: timed.length ? timed.reduce((n, r) => n + r.finished_at - r.started_at, 0) / timed.length : null };
+}
+function inspectTeam(runs, pane) {
+  const rows = runs.slice(0, 500).map((r, i) => ({ r, check: h("input", { type: "checkbox", checked: i < 4 }) }));
+  const results = h("div.team-reports"), status = h("p.quiet", { role: "status" });
+  let busy = false;
+  const inspect = tool(tr("Review selected", "선택한 결과 검토"), async () => {
+    const selected = rows.filter(({ check }) => check.checked);
+    if (!selected.length || selected.length > 8) { status.textContent = tr("Choose 1–8 runs.", "1~8개 작업을 선택하세요."); return; }
+    if (busy) return;
+    busy = true; update(); results.replaceChildren();
+    const paths = new Map();
+    status.textContent = tr("Loading…");
+    const current = () => results.isConnected && dialog.open;
+    for (const { r } of selected) {
+      if (!current()) return;
+      const url = `/runs/${encodeURIComponent(r.id)}`;
+      const item = h("section", null, h("b", null, `${r.id} · ${r.model || "?"}`));
+      results.append(item);
+      try {
+        const body = await get(url);
+        if (!current()) return;
+        if (body.run.id !== r.id || body.run.session !== r.session) throw Error(tr("Run changed", "작업 변경됨"));
+        const text = body.report || body.run.summary || "";
+        item.append(h("pre.words", null, text.slice(0, 8000) || "—", (body.report_cut || text.length > 8000) && "…"));
+        if (body.run.patch) {
+          const patch = await get(`${url}/patch`);
+          if (!current()) return;
+          for (const { path } of (patch.files || []).slice(0, 300)) {
+            if (!paths.has(path)) paths.set(path, new Set());
+            paths.get(path).add(r.id);
+          }
+          if (patch.more_files || patch.files?.length > 300) item.append(h("small", null, tr("Partial path list", "일부 경로만 표시")));
+        }
+      } catch (e) { if (!current()) return; item.append(note("warn", e.message)); }
+    }
+    const conflicts = [...paths].filter(([, ids]) => ids.size > 1);
+    status.textContent = tr(`${conflicts.length} shared paths in returned patches · live edits are not visible`, `확인한 패치에 공통 경로 ${conflicts.length}개 · 실행 중 편집은 확인할 수 없습니다`);
+    for (const [path, ids] of conflicts.slice(0, 50)) results.prepend(note("warn", `${path} · ${[...ids].join(", ")}`));
+    busy = false; update();
+  });
+  const retry = reads() === false && pane.compose && tool(tr("Draft retry for selected failures", "선택한 실패 작업 재시도 초안"), () => {
+    const failed = rows.filter(({ r, check }) => check.checked && retryable(r)).map(({ r }) => r.id);
+    if (!failed.length || failed.length > 8) { status.textContent = tr("Select 1–8 failed runs.", "실패한 작업 1~8개를 선택하세요."); return; }
+    if (pane.compose(tr(`Check the latest status of these runs and retry only those still failed: ${failed.join(", ")}. Do not repeat successful work or enable paid routes.`, `이 작업들의 최신 상태를 확인하고 아직 실패한 작업만 재시도해 줘: ${failed.join(", ")}. 성공한 작업은 반복하지 말고 유료 경로는 사용하지 마.`))) dialog.close();
+    else status.textContent = tr("Draft unavailable", "초안을 사용할 수 없습니다");
+  });
+  const selected = h("span.quiet", { role: "status" });
+  const update = () => {
+    const chosen = rows.filter(({ check }) => check.checked);
+    selected.textContent = tr(`${chosen.length} of 8 selected`, `${chosen.length}개 선택 · 최대 8개`);
+    inspect.disabled = busy || !chosen.length || chosen.length > 8;
+    if (retry) retry.disabled = busy || !chosen.some(({ r }) => retryable(r)) || chosen.length > 8;
+  };
+  const choose = (test) => {
+    let left = 8;
+    for (const { check, r } of rows) {
+      check.checked = left > 0 && test(r);
+      if (check.checked) left--;
+    }
+    update();
+  };
+  const dialog = sheet(tr("Review results", "결과 검토"),
+    h("div.tools", null, selected, tool(tr("First 8 failures", "실패 최대 8개"), () => choose(retryable)), tool(tr("Clear selection", "선택 해제"), () => choose(() => false))),
+    h("div.tool-picks.review-picks", { onchange: update }, rows.map(({ check, r }) => {
+      const detail = [r.served_model || r.model, r.task?.slice(0, 100)].filter(Boolean).join(" · ");
+      return h("label", null, check, h("span", null, `${r.id} · ${tr(runStatus(r).replaceAll("_", " "))}`, h("small.quiet", null, detail)));
+    })),
+    h("div.tools", null, inspect, retry), status, results);
+  update();
+}
+function insights(runs, pane) {
+  const ended = runs.filter((r) => !live(r)).length;
+  const waiting = runs.filter((r) => ["queued", "waiting"].includes(r.status)).sort((a, b) => a.created_at - b.created_at);
+  const models = Map.groupBy(runs, (r) => r.served_model || r.model || "?");
+  return h("div.insights", null, h("b", null, tr(`${ended}/${runs.length} ended`, `${runs.length}개 중 ${ended}개 종료`)), h("progress", { max: runs.length, value: ended }),
+    waiting.length > 0 && note("warn", tr(`Waiting: ${waiting.length} · oldest ${waiting[0].id} since `, `대기 ${waiting.length}개 · 가장 오래된 작업 ${waiting[0].id} · `), stamp(waiting[0].created_at)),
+    tool(tr("Review results", "결과 검토"), () => inspectTeam(runs, pane)),
+    h("h3", null, tr("Outcomes by model", "모델별 결과")), h("small.quiet", null, tr("This page · successes / known outcomes · mean run time, not token speed", "현재 페이지 · 성공/확인된 결과 · 평균 실행 시간(토큰 속도 아님)")),
+    [...models].map(([model, rows]) => {
+      const { passed, completed, mean, measured } = outcomes(rows);
+      return h("p", null, h("b", null, model), " · ", completed ? `${passed}/${completed} (${Math.round(passed / completed * 100)}%)` : "—", " · ", measured ? `${mean.toFixed(1)}s (n=${measured})` : "—");
+    }), h("h3", null, tr("Team membership", "팀별 작업")), groupsOf(runs).map(([group, rows]) => h("section.team-tree", null, h("b", null, teamLabel(group)),
+      rows.map((r) => h("a", { href: to.run(r.id), "data-key": r.id }, `${r.id} · ${r.served_model || r.model || "?"} · ${tr(runStatus(r).replaceAll("_", " "))}`)))));
+}
+function timeline(runs) {
+  const events = runs.flatMap((r) => [[r.created_at, "Created"], [r.started_at, "Started"], [r.finished_at, runStatus(r)]]
+    .filter(([at]) => Number.isFinite(at)).map(([at, label]) => ({ at, label, r })));
+  return h("ol.agent-timeline", null, events.sort((a, b) => b.at - a.at).map(({ at, label, r }) =>
+    h("li", null, h("small.quiet", null, stamp(at), " · ", teamLabel(r.group)), h("a", { href: to.run(r.id), "data-key": `${r.id}:${label}:${at}` }, `${tr(label.replaceAll("_", " "))} · ${r.served_model || r.model || r.id} · ${r.id}`))));
 }
 
 // Where a run stands, by its status alone: no progress is guessed. What is not listed here is unknown.
 const STAGES = [
+  ["working", "Working", "half", ["starting", "running"]],
   ["failed", "Failed", "cross", ["failed", "timed_out", "verification_failed"]],
   ["attention", "Attention", "bang", ["orphaned", "interrupted"]],
-  ["working", "Working", "half", ["starting", "running"]],
   ["waiting", "Waiting", "ring", ["queued", "waiting"]],
   ["unknown", "Unknown", "query", []],
   ["stopped", "Stopped", "dash", ["cancelled"]],
   ["succeeded", "Succeeded", "disc", ["succeeded"]],
 ];
-function board(runs) {
-  const stages = Map.groupBy(runs, (run) => {
-    const status = runStatus(run);
-    if (status === "succeeded" && run.undecided) return "attention";
-    return STAGES.find(([, , , all]) => all.includes(status))?.[0] ?? "unknown";
+function board(runs, pane) {
+  const stages = Map.groupBy(runs, stageOf);
+  const draft = pane.compose && reads() === false && ((id) => {
+    const prompt = tr(`Check run ${id} and summarize its current status and next step. Do not retry or apply changes.`, `작업 ${id}의 현재 상태와 다음 단계를 요약해 줘. 재시도하거나 변경 사항을 적용하지 마.`);
+    if (!pane.compose(prompt)) tell(tr("Draft unavailable", "초안을 사용할 수 없습니다"));
   });
   return h("div.swarm", { "data-key": "swarm", role: "group", "aria-label": "Swarm board" }, STAGES.filter(([id]) => stages.has(id)).map(([id, name, shape]) =>
     h("section", { "data-key": `stage ${id}`, "data-stage": id, "aria-label": `${name}, ${some(stages.get(id).length, "agent")}` },
-      h("h3", null, mark(shape, name), h("span.quiet", null, count(stages.get(id).length))),
+      h("h3", null, mark(shape, tr(name)), h("span.quiet", null, count(stages.get(id).length))),
       h("ul", null, stages.get(id).map((run) => {
         const team = teamLabel(run.group);
-        return h("li.rows", { "data-key": `card ${run.id}` }, h("p.swarm-id", null, h("span", null, team), h("span", null, `Run ${run.id}`)), runRow(run));
+        return h("li.rows", { "data-key": `card ${run.id}` }, h("p.swarm-id", null, h("span", null, team), h("span", null, `Run ${run.id}`),
+          draft && h("button.swarm-draft", { type: "button", title: tr("Add to draft", "초안에 추가"), "aria-label": tr(`Ask Pi about ${run.id} · draft`, `${run.id}에 대해 Pi에 질문 · 초안`), onclick: () => draft(run.id) }, icon("reuse"), tr("Ask Pi", "Pi에 질문"))), runRow(run));
       })))));
 }
 
@@ -106,12 +226,13 @@ function board(runs) {
 const top = (name, more) => h("div.title.panel-top", null, h("h2", null, name), more);
 
 export class Console {
-  constructor(draw) {
+  constructor(draw, session) {
+    this.session = session;
     this.draw = draw;
     this.open = false;
     this.tab = "agents";
-    this.agentView = "list"; // as long as this page is loaded
-    this.team = "";
+    this.agentView = "board";
+    this.resetAgents();
     this.teamSession = null;
     this.reports = [];
     this.pending = 0;
@@ -141,6 +262,7 @@ export class Console {
   }
 
   unmount() {
+    this.previewScreen?.(null);
     this.display?.dispose();
     this.display = this.slot = this.size = this.frame = null;
     this.chooseFirst = false;
@@ -162,11 +284,10 @@ export class Console {
     if (tab === "viewer" && this.tab !== tab) this.previous = this.tab;
     this.open = true;
     this.tab = tab;
-    if (this.before) this.team = "";
-    this.before = null;
+    this.moreAgents = null;
     this.look(null);
-    this.chose = !this.id;
-    if (!restore && tab !== "viewer") keepPanel(this.id, { open: true, tab });
+    this.chose = !restore && !this.id;
+    if (!restore) this.saveLayout();
     // Only a deliberate Terminal selection (including /terminal) may start a shell.
     if (!restore && tab === "terminal" && !this.error) {
       if (!this.pane) return this.firstShell();
@@ -175,8 +296,57 @@ export class Console {
     this.read();
   }
 
-  /// The project of the conversation, which may come late or change. The panel is then as it was left for
-  /// that project, where it does not cover the conversation. True if it was another one.
+  get layout() { return this.id && this.session ? `${this.id}:${this.session}` : null; }
+
+  saveLayout() {
+    keepPanel(this.layout, { open: true, tab: this.tab === "viewer" ? this.previous : this.tab, expanded: !!this.expanded });
+  }
+
+  /// Remember only receipts. A fresh, authorised conversation must name the same documents again.
+  rememberDocs() {
+    if (this.layout) {
+      reading.delete(this.layout);
+      if (this.open && this.allowed && this.tab === "viewer" && this.selected?.markdown) {
+        // A navigation can beat the next scroll event. Detached tabs retain their last offset.
+        const docs = this.reports.filter((doc) => doc.markdown).map(({ id, page, top, pinned }) => ({
+          id, pinned: !!pinned, top: page.isConnected && page.scrollHeight > page.clientHeight ? page.scrollTop : top ?? 0,
+        }));
+        reading.set(this.layout, { docs, selected: this.selected.id });
+        if (reading.size > MOST) reading.delete(reading.keys().next().value);
+      }
+      saveReading();
+    }
+  }
+
+  leave() {
+    this.rememberDocs();
+    this.close();
+  }
+
+  resumeDocs(items) {
+    const saved = reading.get(this.layout);
+    if (!saved || !this.allowed || !this.open || this.reports.length || !wide.matches) return;
+    reading.delete(this.layout);
+    saveReading();
+    const named = [...items.values()].flatMap(({ e }) => e.kind === "assistant" ? e.files ?? [] : []);
+    const docs = saved.docs.map(({ id, top, pinned }) => {
+      const file = named.find((f) => f.id === id && f.kind === "markdown");
+      return file && { ...file, top, pinned: pinned === true };
+    }).filter(Boolean);
+    if (!docs.some((f) => f.id === saved.selected)) return;
+    const scope = this.reports;
+    queueMicrotask(() => {
+      if (!this.allowed || !this.open || scope !== this.reports || scope.length) return;
+      const expanded = this.expanded;
+      for (const file of docs) this.preview(file);
+      this.expanded = expanded;
+      this.saveLayout();
+      this.selected = scope.find((r) => r.id === saved.selected) ?? this.selected;
+      this.draw();
+    });
+  }
+
+  /// A project can arrive after the conversation.
   of(project) {
     if (project === this.id) return false;
     const chosen = this.chose; // keep an explicit choice made before the project arrived
@@ -184,40 +354,47 @@ export class Console {
     this.loose = undefined;
     if (!chosen) this.close();
     this.id = project;
-    this.before = null;
-    this.team = "";
+    this.resetAgents();
     this.chose = false;
-    if (chosen) this.read();
-    else {
+    if (chosen) {
+      if (this.open) this.show(this.tab);
+      else this.close(true);
+    } else {
       takePanels();
-      const was = kept.get(project);
+      const was = kept.get(this.layout);
       this.tab = was?.tab ?? "agents";
-      if (was?.open && wide.matches) this.show(was.tab, true);
+      if (was?.open && wide.matches) {
+        this.expanded = was.expanded;
+        this.show(was.tab, true);
+      }
     }
     return true;
   }
 
   /// `told` by the reader, or because the conversation is left.
   close(told) {
+    this.stopDrag(true);
     this.clearReports();
     if (this.open) document.removeEventListener("visibilitychange", this.heard);
     if (told) {
       this.chose = !this.id;
-      keepPanel(this.id, { open: false, tab: this.tab });
+      reading.delete(this.layout);
+      saveReading();
+      keepPanel(this.layout, { open: false, tab: this.tab, expanded: false });
     }
     this.open = this.expanded = false;
     this.unsplit();
     this.run?.view.close();
+    this.returnPoint = null;
     this.run = null;
     this.forget();
   }
 
-  /// The width that was chosen for this project. Without one the panel takes its usual share.
-  get splitWidth() { return validId(this.id) ? kept.get(this.id)?.width : this.loose; }
+  get splitWidth() { return validId(this.layout) ? kept.get(this.layout)?.width : this.loose; }
 
   choose(width) {
-    if (!validId(this.id)) this.loose = width;
-    else keepPanel(this.id, { open: true, tab: this.tab === "viewer" ? this.previous : this.tab, width });
+    if (!validId(this.layout)) this.loose = width;
+    else keepPanel(this.layout, { open: true, tab: this.tab === "viewer" ? this.previous : this.tab, width });
   }
 
   /// The least and the most that the panel may take of the workspace. Where that is tight, both sides give.
@@ -340,7 +517,7 @@ export class Console {
     this.setSplit(this.clamp(next));
   }
 
-  /// One step back: from a run to the list, and from there out of the panel.
+  /// One step back: from a run to the board, and from there out of the panel.
   back() {
     if (this.run) this.look(null);
     else { this.close(true); this.draw(); }
@@ -362,9 +539,12 @@ export class Console {
 
   /// A press on a run or on a part of it.
   follow(e) {
-    const [, id, tab] = /^#\/run\/([^/]+)(?:\/(\w+))?$/.exec(e.target.closest?.("a")?.getAttribute("href") ?? "") ?? [];
+    const link = e.target.closest?.("a");
+    const [, id, tab] = /^#\/run\/([^/]+)(?:\/(\w+))?$/.exec(link?.getAttribute("href") ?? "") ?? [];
     if (!id || e.ctrlKey || e.metaKey || e.shiftKey || e.button) return;
     e.preventDefault();
+    const panel = link.closest?.(".console-body");
+    if (!this.run && panel) this.returnPoint = { key: link.dataset.key, top: link.getBoundingClientRect().top - panel.getBoundingClientRect().top };
     this.look(decodeURIComponent(id), tab);
   }
 
@@ -375,6 +555,7 @@ export class Console {
 
   seen() {
     if (!visible()) {
+      this.previewScreen?.(null);
       clearTimeout(this.timer);
       this.keys = "";
       this.idle = 0;
@@ -423,6 +604,13 @@ export class Console {
     if (panel && this.run) this.run.view.drawn(panel);
     const team = panel && this.tab === "agents" && !this.run && panel.querySelector(".swarm-team");
     if (team && team.value !== this.team) team.value = this.team;
+    if (panel) {
+      const search = panel.querySelector(".agent-search");
+      if (search && search.value !== this.query) search.value = this.query;
+      panel.onscroll = this.tab === "agents" && !this.run ? () => {
+        if (panel.scrollTop > 0 && panel.scrollHeight - panel.scrollTop - panel.clientHeight < 220) this.moreAgents?.();
+      } : null;
+    }
     if (panel && this.tab === "viewer") {
       const slot = panel.querySelector('[data-slot="report"]');
       if (slot && slot.firstChild !== this.selected.page) {
@@ -430,13 +618,22 @@ export class Console {
         panel.querySelector('.documents [aria-pressed="true"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
         this.selected.page.scrollTop = this.selected.top ?? 0;
       }
+      this.jump(this.selected);
     }
-    if (panel && this.placed !== this.run) {
+    // Returning before the detail heading loaded still needs to restore the source card.
+    if (panel && (this.placed !== this.run || (!this.run && this.tab === "agents" && this.returnPoint))) {
       // The focus goes along: to what was opened, or back to where it was opened from.
-      const at = panel.querySelector(this.run ? "h1" : `[data-key="${this.left}"]`);
+      const point = !this.run && this.tab === "agents" && this.returnPoint;
+      const at = this.run ? panel.querySelector("h1") : this.tab === "agents" && this.left
+        ? [...panel.querySelectorAll("a[data-key]")].find((a) => a.dataset.key === (point?.key ?? this.left)) : null;
       if (at || !this.run) this.placed = this.run;
       if (this.run) panel.scrollTo(0, 0);
-      at?.focus({ preventScroll: Boolean(this.run) });
+      else {
+        this.returnPoint = null;
+        if (at && point) panel.scrollTop += at.getBoundingClientRect().top - panel.getBoundingClientRect().top - point.top;
+        else if (point) panel.querySelector(".agent-search")?.focus();
+      }
+      at?.focus({ preventScroll: Boolean(this.run || point) });
     }
     if (!this.open || this.tab !== "terminal" || !this.allowed || !this.id) return;
     if (this.past?.text !== undefined) {
@@ -535,6 +732,7 @@ export class Console {
   }
 
   warn(message) {
+    this.previewScreen?.(null);
     this.insert = this.clip = this.hint = this.wheel = this.past = null;
     this.error = message;
     this.keys = "";
@@ -562,13 +760,14 @@ export class Console {
     return true;
   }
 
-  read() {
+  read(acknowledged = false) {
     if (!this.open || this.flight || this.busy || !visible()) return;
     if (this.tab !== "terminal") {
       if (this.run && live(use(`/runs/${encodeURIComponent(this.run.id)}`).data?.run ?? {})) this.run.view.event("output", { id: this.run.id });
       return this.schedule();
     }
-    if (!this.pane || !this.allowed || this.past) return;
+    // Only the explicit retry may clear an uncertain input or sequence warning.
+    if (!this.pane || !this.allowed || this.past || (this.error && !acknowledged)) return;
     const current = this.shells.find((s) => s.pane === this.pane);
     const { pane, seq } = current;
     let value = { action: "view", pane };
@@ -602,6 +801,7 @@ export class Console {
       if (this.tab !== "terminal" || !visible()) return;
       this.frame = reply;
       const changed = this.display?.paint(reply);
+      if (changed) this.previewScreen?.(reply);
       // Borrow time from the next look rather than adding a polling burst after every key.
       if (writing) this.idle = changed ? 0 : -2;
       else if (this.idle === -2) this.idle = -1;
@@ -649,6 +849,7 @@ export class Console {
     this.busy = true;
     const { epoch } = this;
     const active = this.pane === target.pane;
+    const closing = !active && document.activeElement?.closest(".close-shell");
     if (active) { this.clip = this.insert = null; this.keys = ""; }
     this.draw();
     let closed = false;
@@ -671,6 +872,12 @@ export class Console {
       } else if (active && this.tab === "terminal" && visible()) {
         const next = this.shells[index] ?? this.shells[index - 1];
         return this.shell(next.slot, next.pane);
+      } else if (closing && this.tab === "terminal" && visible() &&
+          (document.activeElement === closing || document.activeElement === document.body)) {
+        // Restore the tab stop, not terminal input. Respect focus moved during the request.
+        this.draw(true);
+        document.querySelector('.console .shell-tab [aria-pressed="true"]')?.focus();
+        return;
       }
     }
     this.draw();
@@ -721,7 +928,7 @@ export class Console {
   render(allowed, session, active) {
     if (session !== this.teamSession) {
       this.teamSession = session;
-      this.team = "";
+      this.resetAgents();
     }
     if (Boolean(allowed) !== this.allowed) {
       this.allowed = Boolean(allowed);
@@ -730,35 +937,36 @@ export class Console {
     }
     if (!this.open) return null;
     const terminal = this.tab === "terminal";
-    const expand = this.expanded ? "Restore" : "Expand";
+    const expand = this.expanded ? tr("Restore", "원래 크기") : tr("Expand", "확대");
     return h("div.console", { class: `${terminal ? "shell-panel" : ""}${this.expanded ? " expanded" : ""}`,
-      id: "session-tools", role: "complementary", "aria-label": "Session tools", "data-key": "console" },
+      id: `session-tools-${this.session}`, role: "complementary", "aria-label": "Session tools", "data-key": "console" },
       h("div.console-head", null, this.tabs(active),
         h("button.expand", { type: "button", title: expand, "aria-label": expand, onclick: () => {
-          this.stopDrag(); this.expanded = !this.expanded; this.draw(); this.display?.focus();
+          this.stopDrag(); this.expanded = !this.expanded; this.saveLayout(); this.draw(); this.display?.focus();
         } }, icon(this.expanded ? "restore" : "expand")),
-        h("button.dismiss", { type: "button", title: "Close", "aria-label": "Close", onclick: () => { this.close(true); this.draw(); } }, icon("close"))),
+        h("button.dismiss", { type: "button", title: tr("Close"), "aria-label": tr("Close"), onclick: () => { this.close(true); this.draw(); } }, icon("close"))),
       h("div.console-body", { "data-key": `${this.tab} ${this.run?.id ?? ""}` }, this[this.tab](session)),
       h("div.split-resize", { "data-key": "split-resize", role: "separator", tabindex: "0", "aria-orientation": "vertical",
-        "aria-label": "Resize session tools", "aria-controls": "session-tools",
+        "aria-label": "Resize session tools", "aria-controls": `session-tools-${this.session}`,
         title: "Drag or use arrow keys to resize, double-click to reset", onkeydown: (e) => this.splitKey(e) }));
   }
 
   /// The ways into the panel: in the head of the conversation, and in its own while it is open.
-  tabs(active) {
+  tabs(active, show = (tab) => this.show(tab)) {
     const tabs = this.reports.length ? [...TABS, ["viewer", "Viewer", "file"]] : TABS;
-    return h("div.choice.ways", { role: "group", "aria-label": "Panel" }, tabs.map(([tab, text, sign]) =>
-      h("button", { type: "button", "data-tab": tab, title: tab === "terminal" ? "Open shell · full access as your user on this computer" : text,
+    return h("div.choice.ways", { role: "group", "aria-label": "Panel" }, tabs.map(([tab, label, sign]) => [tab, tr(label), sign]).map(([tab, text, sign]) =>
+      h("button", { type: "button", "data-tab": tab, title: tab === "terminal" ? "Open shell · Ctrl + ` · full access as your user on this computer" : text,
+        "aria-keyshortcuts": tab === "terminal" ? "Control+`" : null,
         "aria-description": tab === "terminal" ? TERMINAL_NOTE : null,
         "aria-label": tab === "agents" && active ? `${text}, at work` : text, "aria-pressed": String(this.open && tab === this.tab),
-        onclick: () => this.show(tab) }, icon(sign ?? tab), h("span", null, text), tab === "agents" && active && h("i.signal"))));
+        onclick: () => show(tab) }, icon(sign ?? tab), h("span", null, text), tab === "agents" && active && h("i.signal"))));
   }
 
-  // Only in this conversation. No paths, file contents or viewer tabs in browser storage.
+  // Drop all document DOM and any responses still in flight.
   clearReports() {
     if (this.tab === "viewer") this.tab = this.previous;
     this.reports = [];
-    this.selected = this.notice = null;
+    this.dragDoc = this.selected = this.notice = null;
   }
 
   async saveReport(file) {
@@ -779,6 +987,15 @@ export class Console {
     } finally { this.saving = false; this.draw(); }
   }
 
+  jump(doc) {
+    if (!doc?.anchor || !doc.page.isConnected || !doc.page.querySelector(".report")) return;
+    const slug = (s) => s.toLowerCase().trim().replace(/[^\p{L}\p{N}\p{M}_\s-]/gu, "").replace(/\s+/g, "-");
+    const heading = [...doc.page.querySelectorAll("h1,h2,h3,h4,h5,h6")].find((el) => slug(el.textContent) === doc.anchor);
+    doc.anchor = null;
+    if (heading) doc.page.scrollTop += heading.getBoundingClientRect().top - doc.page.getBoundingClientRect().top - 12;
+    doc.top = doc.page.scrollTop;
+  }
+
   async preview(file) {
     const warn = (message) => { this.notice = message; this.draw(); };
     this.notice = null;
@@ -786,19 +1003,24 @@ export class Console {
     let doc = this.reports.find((r) => r.id === file.id);
     if (!doc) {
       if (this.reports.length >= 6 || this.pending >= 6) return warn("Close a report or wait for one to finish loading.");
-      doc = { id: file.id, name: file.name, page: h("article.document", { tabindex: "0", "aria-label": file.name }) };
+      doc = { id: file.id, name: file.name, markdown: file.kind === "markdown", top: file.top, page: h("article.document", { tabindex: "0", "aria-label": file.name }) };
       doc.page.onscroll = () => { if (doc.page.isConnected) doc.top = doc.page.scrollTop; };
+      doc.pinned = doc.markdown && file.pinned === true;
       this.reports.push(doc);
     }
+    doc.anchor = file.anchor;
     this.selected = doc;
     this.show("viewer");
-    if (doc.page.firstChild) return;
     if (file.kind === "picture") {
       const url = mediaURL(file);
-      doc.page.append(h("a.save-file", { href: url, download: file.name }, "Download"),
-        h("a", { href: url, target: "_blank", rel: "noopener" }, h("img.artifact-image", { src: url, alt: file.name })));
+      if (doc.url === url) return;
+      doc.url = url;
+      doc.top = doc.page.scrollTop = 0;
+      doc.page.replaceChildren(h("a.save-file", { href: url, download: file.name }, "Download"),
+        pictureLink(url, file.name, h("img.artifact-image", { src: url, alt: file.name })));
       return;
     }
+    if (doc.page.firstChild) return this.jump(doc);
     const save = button("Download", () => this.saveReport(file));
     doc.page.append(note("quiet", "Loading…"));
     this.pending++;
@@ -816,6 +1038,8 @@ export class Console {
         bar.append(save);
         doc.page.replaceChildren(page);
       } else doc.page.replaceChildren(save, page);
+      if (file.top && doc.page.isConnected) doc.page.scrollTop = file.top;
+      this.jump(doc);
     } catch (error) {
       if (!this.reports.includes(doc)) return;
       doc.page.replaceChildren(save, note("bad", "Cannot preview this file: ", error.message),
@@ -823,7 +1047,16 @@ export class Console {
     } finally { this.pending--; }
   }
 
+  moveDoc(doc, target) {
+    const from = this.reports.indexOf(doc), to = this.reports.indexOf(target);
+    if (from < 0 || to < 0 || from === to || doc.pinned !== target.pinned) return;
+    this.reports.splice(from, 1);
+    this.reports.splice(to, 0, doc);
+    this.draw();
+  }
+
   drop(doc) {
+    if (doc.pinned) return;
     const index = this.reports.indexOf(doc);
     if (index === -1) return;
     this.reports.splice(index, 1);
@@ -835,54 +1068,120 @@ export class Console {
   }
 
   viewer() {
-    return [h("div.documents", { role: "group", "aria-label": "Open reports" }, this.reports.map((doc) =>
-      h("div", { "data-key": doc.id }, h("button", { type: "button", title: doc.name, "aria-pressed": String(doc === this.selected),
-        onclick: () => { this.selected = doc; this.draw(); } }, doc.name),
-      h("button", { type: "button", "aria-label": `Close ${doc.name}`, onclick: () => this.drop(doc) }, icon("close"))))),
+    return [h("div.documents", { role: "group", "aria-label": "Open reports" }, this.reports.map((doc, i) =>
+      h("div", { "data-key": doc.id, draggable: "true",
+        ondragstart: (e) => { this.dragDoc = doc; e.dataTransfer.setData("application/x-oms-tab", "move"); },
+        ondragend: () => { this.dragDoc = null; },
+        ondragover: (e) => { if (this.dragDoc?.pinned === doc.pinned) e.preventDefault(); },
+        ondrop: (e) => { e.preventDefault(); this.moveDoc(this.dragDoc, doc); this.dragDoc = null; } },
+      h("button", { type: "button", title: doc.name, "aria-pressed": String(doc === this.selected),
+        "aria-keyshortcuts": "Alt+ArrowLeft Alt+ArrowRight",
+        onkeydown: (e) => {
+          if (!e.altKey || !["ArrowLeft", "ArrowRight"].includes(e.key)) return;
+          e.preventDefault();
+          this.moveDoc(doc, this.reports[i + (e.key === "ArrowLeft" ? -1 : 1)]);
+        }, onclick: () => { this.selected = doc; this.draw(); } }, doc.name),
+      doc.markdown && h("button.pin-doc", { type: "button", title: doc.pinned ? "Unpin tab" : "Pin tab",
+        "aria-label": `${doc.pinned ? "Unpin" : "Pin"} ${doc.name}`, onclick: () => {
+          doc.pinned = !doc.pinned;
+          this.reports.sort((a, b) => Number(b.pinned) - Number(a.pinned));
+          this.draw();
+        } }, icon("pin")),
+      !doc.pinned && h("button", { type: "button", "aria-label": `Close ${doc.name}`, onclick: () => this.drop(doc) }, icon("close"))))),
     h("div.report-slot", { "data-slot": "report" })];
   }
 
   /// Only the visible page joins the same live updates as project history. No pane polling here.
+  resetAgents() {
+    this.query = this.stage = this.team = "";
+    this.pages = 1;
+    this.moreAgents = null;
+  }
+
   agents(session) {
+    this.moreAgents = null;
     if (!this.id || !session) return note("quiet", "No project is linked to this conversation.");
     if (this.run) return [
-      h("div.tools", null, button("All agents", () => this.look(null)), h("a", { href: to.run(this.run.id) }, "Open as a page")),
+      h("div.tools", null, button(tr("All agents", "전체 에이전트"), () => this.look(null)), h("a", { href: to.run(this.run.id) }, tr("Open as a page", "페이지로 열기"))),
       h("div.inside", { onclick: (e) => this.follow(e) }, this.run.view.render())];
     const path = `/projects/${encodeURIComponent(this.id)}/runs?session=${encodeURIComponent(session)}`;
-    const page = (before) => { this.before = before; this.team = ""; this.draw(); };
-    const older = this.before ? `&before=${encodeURIComponent(this.before)}` : "";
-    return [this.before && button("Latest", () => page(null)),
-      part(use(path + older), ({ runs, next }) => {
-        const mine = runs.filter((r) => r.session === session);
+    return part(use(path), ({ runs, next, goal }) => {
+        const seen = new Set();
+        let pending;
+        while (next && seen.size + 1 < this.pages && !seen.has(next)) {
+          seen.add(next);
+          const page = use(`${path}&before=${encodeURIComponent(next)}`);
+          if (!page.data || (page.error && page.error.kind !== "network")) { pending = part(page, () => null); break; }
+          runs = runs.concat(page.data.runs);
+          next = page.data.next;
+        }
+        if (next && !pending && !seen.has(next) && this.pages < 10) this.moreAgents = () => {
+          this.moreAgents = null;
+          this.pages++;
+          this.draw();
+        };
+        // Live updates can shift a page boundary. Prefer the first (newer) snapshot.
+        const unique = new Map();
+        for (const r of runs) if (r.session === session && !unique.has(r.id)) unique.set(r.id, r);
+        const mine = [...unique.values()];
         const [agents, commands] = [mine.filter((r) => !command(r)), mine.filter(command)];
         const active = agents.filter(live).length;
         const groups = groupsOf(agents);
-        const teams = groups.length > 1 ? groups : [];
-        const picked = teams.find(([group]) => teamValue(group) === this.team);
-        if (this.team && !picked) this.team = "";
-        const focused = this.agentView === "board" && picked;
-        const scope = focused ? (this.before || next ? " (all teams on this page)" : " (all teams)")
-          : (this.before || next ? " on this page" : "");
+        const picked = groups.find(([group]) => teamValue(group) === this.team);
+        if (this.team && !picked && !pending) this.team = "";
+        const teams = groups.length > 1 || this.team ? groups : [];
+        const words = this.query.toLowerCase().trim().split(/\s+/);
+        const matches = (this.team ? picked?.[1] ?? [] : agents).filter((r) => {
+          const text = [r.id, r.task, r.provider, r.model, r.served_model, r.group, runStatus(r)].join(" ").toLowerCase();
+          return words.every((word) => text.includes(word));
+        });
+        const rows = this.stage ? matches.filter((r) => stageOf(r) === this.stage) : matches;
+        const filtered = !!(this.stage || this.team || this.query);
+        const reset = () => { this.stage = this.query = this.team = ""; this.draw(); };
         return h("div.inside", { onclick: (e) => this.follow(e) },
-          top("Agents", agents.length > 0 && h("span.quiet", null,
-            `${count(active)} active \u00b7 ${count(agents.length - active)} ended${scope}`)),
+          top(tr("Agents"), [agents.length > 0 && h("span.quiet", null,
+            tr(`${count(active)} active · ${count(agents.length - active)} ended`, `진행 ${active} · 종료 ${agents.length - active}`)),
+            this.feed && tool(tr("Messages", "메시지"), this.feed)]),
+          goal && h("details.agent-goal", { "data-key": "session-goal" },
+            h("summary", null, [goal.state === "paused" ? tr("Goal paused", "목표 일시정지") : tr("Goal", "목표"),
+              goal.total && tr(`${goal.verified}/${goal.total} verified`, `${goal.verified}/${goal.total} 검증`),
+              goal.max_workers && tr(`Parallel limit: ${goal.max_workers}`, `동시 작업 한도: ${goal.max_workers}`),
+            ].filter(Boolean).join(" · ")),
+            goal.total > 0 && h("progress", { max: goal.total, value: goal.verified, "aria-label": tr("Verified criteria", "검증된 기준") }),
+            h("p", null, goal.objective), h("small", null, tr(`Turns: ${goal.turns}/${goal.max_turns}`, `턴: ${goal.turns}/${goal.max_turns}`))),
           agents.length > 0 && h("div.agent-views", { "data-key": "views" },
-            choice("Agent view", [["list", "List"], ["board", "Board"]],
+            choice("Agent view", [["board", tr("Board")], ["timeline", tr("Timeline")], ["insights", tr("Insights")]],
               this.agentView, (view) => { this.agentView = view; this.draw(); }),
-            this.agentView === "board" && teams.length > 0 && h("select.swarm-team", {
+            rows.length > 0 && this.agentView !== "insights" && tool(tr("Review results", "결과 검토"), () => inspectTeam(rows, this)),
+            h("input.agent-search", { "data-key": "search", type: "search", maxlength: 120,
+              "aria-label": tr("Search agents", "에이전트 검색"), placeholder: tr("Search agents", "에이전트 검색"), title: tr("Task, model, team or ID", "작업, 모델, 팀, ID 검색"),
+              oninput: (e) => { this.query = e.target.value; this.draw(); },
+              onkeydown: (e) => {
+                if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.repeat || !["Enter", "ArrowDown"].includes(e.key)) return;
+                const first = e.target.closest(".console-body").querySelector(".swarm a.row, .agent-timeline a, .team-tree a");
+                if (!first) return;
+                e.preventDefault();
+                if (e.key === "Enter") first.click(); else first.focus();
+              } }),
+            teams.length > 0 && h("select.swarm-team", {
               "data-key": "team", "aria-label": "Team", title: "Team",
               onchange: (e) => { this.team = e.target.value; this.draw(); },
             },
-              h("option", { "data-key": "all", value: "", selected: !this.team }, `All teams (${count(agents.length)})`),
+              h("option", { "data-key": "all", value: "", selected: !this.team }, `${tr("All teams", "전체 팀")} (${count(agents.length)})`),
               teams.map(([group, members]) => {
                 const value = teamValue(group);
                 return h("option", { "data-key": value, value, selected: this.team === value }, `${teamLabel(group)} (${count(members.length)})`);
-              }))),
-          agents.length ? (this.agentView === "board" ? board(focused ? picked[1] : agents) : roster(groups)) : h("div.console-empty", null, icon("agents"),
-            note("quiet", this.before ? "No earlier agents." : "No subagents yet. Delegated tasks will appear here.")),
+              })),
+            h("div.stage-picks", null, STAGES.map(([id, label]) => {
+              const n = matches.filter((r) => stageOf(r) === id).length;
+              return (n || this.stage === id) ? h("button", { type: "button", "data-key": id, "aria-pressed": String(this.stage === id),
+                onclick: () => { this.stage = this.stage === id ? "" : id; this.draw(); } }, `${tr(label)} ${n}`) : null;
+            }), filtered && button(tr("Clear filters", "필터 초기화"), reset))),
+          rows.length ? (this.agentView === "insights" ? insights(rows, this) : this.agentView === "timeline" ? timeline(rows) : board(rows, this)) : h("div.console-empty", null, icon("agents"),
+            note("quiet", agents.length ? tr("No matching agents", "일치하는 작업이 없습니다") : tr("No subagents yet. Delegated tasks will appear here.", "위임한 작업이 여기에 표시됩니다."))),
           commands.length > 0 && section("Commands", null, h("div.rows", null, commands.map(runRow))),
-          next && button("Earlier", () => page(next)));
-      })];
+          pending || (this.moreAgents ? button(tr("Load more agents", "더 불러오기"), this.moreAgents) : next && note("quiet", tr("Showing the latest 500 runs", "최근 작업 500개까지 표시"))));
+      });
   }
 
   terminal() {
@@ -908,6 +1207,8 @@ export class Console {
         shells.length > 0 && h("button.new-shell", { type: "button", title: "New shell", "aria-label": "New shell",
           disabled: this.busy || next > MAX_SHELLS, onclick: () => this.shell(next) }, "+"),
         textSize("terminal", "Shell text size", this.draw),
+        this.pane && this.shareScreen && h("button.share-screen", { type: "button", title: "Share terminal with Pi", "aria-label": "Share terminal with Pi",
+          disabled: Boolean(this.error || this.past || this.busy), onclick: () => this.shareScreen() }, icon("quote")),
         this.pane && h("button.paste", { type: "button", title: "Paste text", "aria-label": "Paste text", disabled: Boolean(this.error || this.past), onclick: () => this.paste() }, icon("paste")),
         this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": "About this terminal" }, icon("more")),
           h("div", null, h("p", null, TERMINAL_NOTE),
@@ -915,7 +1216,7 @@ export class Console {
             h("code", null, `tmux -L oms-web-${this.pane} attach`)))),
       this.hint && h("div.tty-error", { role: "status", "data-key": "hint" }, this.hint),
       this.error && h("div.tty-error", { role: "alert", "data-key": "told" }, this.error,
-        this.pane ? button("Read the screen again", () => this.read()) : button("Refresh shells", () => this.shell())),
+        this.pane ? button("Read the screen again", () => this.read(true)) : button("Refresh shells", () => this.shell())),
       this.past && h("div.term-past", { "data-key": "history", onkeydown: (e) => {
         e.stopPropagation();
         if (e.key === "Escape" || e.key === "End") { e.preventDefault(); this.resume(); }
@@ -925,7 +1226,9 @@ export class Console {
       this.pane ? h("div.term-view", { "data-key": this.pane, "data-slot": "pty", role: "region", "aria-label": "Terminal screen", inert: Boolean(this.past),
         onkeydown: (event) => event.stopPropagation() })
         : h("div.term-welcome", { "data-key": "none" }, icon("terminal"),
-            connecting ? h("span", { role: "status" }, "Connecting…") : shells.length ? "Choose a shell above"
+            connecting ? h("span", { role: "status" }, "Connecting…") : shells.length === 1 && !this.error
+              ? button(`Reconnect to Shell ${shells[0].slot}`, () => this.shell(shells[0].slot, shells[0].pane))
+              : shells.length ? "Choose a shell above"
               : !this.error && button("Open shell", () => this.shell(1)),
             h("p.quiet", null, "Full access as your user on this computer."),
             h("details", null, h("summary", null, "Shell access and sign-in"), h("p", null, TERMINAL_NOTE))),

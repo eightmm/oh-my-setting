@@ -792,10 +792,7 @@ fn single_task(job: &remote::Submitted) -> bool {
 impl Timing {
     /// The phases of one run that succeeded; of any other they are unknown.
     fn remote(store: &Store, slurm: bool, last: Option<&remote::Record>) -> Self {
-        let mut timing = Self {
-            queue_secs: (!slurm).then_some(0),
-            ..Self::default()
-        };
+        let mut timing = Self::default();
         if let Some(r) = last.filter(|r| !r.cancelled && r.progress == Progress::Ended(0)) {
             timing.example = Some(r.id.clone());
             // An unsafe JSON integer cannot be read exactly by Pi.
@@ -837,16 +834,16 @@ impl Timing {
             timing.transfer_secs = timing.transfer_ms.map(seconds);
             timing.collection_secs = timing.collection_ms.map(seconds);
             timing.execution_secs = r.ran_for();
-            if remote::reserves(&r.requirements) {
-                // It may have waited for others there, and nobody counted how long.
-                timing.queue_secs = None;
-            }
+            // Only a successful plain SSH example is known to have no queue.
+            // A reservation can wait without reporting how long.
             if let Some(job) = &r.slurm {
                 timing.queue_secs = job
                     .rows
                     .iter()
                     .filter_map(crate::slurm::Job::queue_seconds)
                     .max();
+            } else if !slurm && !remote::reserves(&r.requirements) {
+                timing.queue_secs = Some(0);
             }
             // A maximum across tasks need not describe any one task. Sum only
             // complete observations, rounding the controller's durations once.

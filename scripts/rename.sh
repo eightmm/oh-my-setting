@@ -103,7 +103,8 @@ for at in "$state" "$share" "$config" "$socket"; do
     fi
     $do mv -T "$at-v2.link" "$at-v2"
 done
-if old "$bin"; then $do mv "$bin-v2" "$bin"; elif [ -L "$bin-v2" ] && [ "$bin-v2" -ef "$bin" ]; then $do rm "$bin-v2"; fi
+# A link to the current command stays until install.sh commits the update.
+if old "$bin"; then $do mv "$bin-v2" "$bin"; fi
 # The name of a startup unit has a hash of the old folder, which no core takes any more.
 for unit in "${config%/*}"/systemd/user/oms-v2-schedule-*-restore.service; do
     name=${unit##*/}

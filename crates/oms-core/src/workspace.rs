@@ -477,8 +477,12 @@ pub fn is_private(name: &str) -> bool {
     ];
     let example = ["example", "sample", "template", "dist"].iter();
     let example = example.filter_map(|e| file.strip_suffix(e));
-    let env = (file.starts_with(".env.") || file.starts_with(".env_"))
-        && !example.into_iter().any(|f| f.ends_with(['.', '_']));
+    // A literal glob in a filename is not an example or a public template.
+    let env = file
+        .strip_prefix(".env")
+        .is_some_and(|tail| tail.starts_with(['*', '?', '[']))
+        || ((file.starts_with(".env.") || file.starts_with(".env_"))
+            && !example.into_iter().any(|f| f.ends_with(['.', '_'])));
     env || ending.iter().any(|e| file.ends_with(e)) || start.iter().any(|s| file.starts_with(s))
 }
 

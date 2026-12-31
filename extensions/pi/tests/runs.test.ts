@@ -1393,6 +1393,22 @@ run("the model writes only what changed in a summary, and Pi the whole one where
 	assert.deepEqual(await last("@@ 7-8\n- [x] both", text), ["[User]: 지금 요청"]);
 	assert.deepEqual(await last("@@ 1\n## Goal", `${text}\n## Current Request\n- 옛 요청\n- half of it`), ["- 옛 요청\n- half of it\n[User]: 지금 요청"], "which is no reason to drop the one before");
 	assert.deepEqual(await last("@@ 1\n## Goal", `${text}\n## Current Request\n[User]: 지금 요청\n- half of it`), ["[User]: 지금 요청\n- half of it"]);
+	// A status edit is not evidence that the user's correction survived the cut.
+	const changed = `${text}\n## Current Request\n- 옛 요청`;
+	assert.deepEqual(await last("@@ 12\n- tests pending", changed), ["- tests pending\n[User]: 지금 요청"]);
+	assert.deepEqual(await last("@@ 12\n- 지금 요청 아님", changed), ["- 지금 요청 아님\n[User]: 지금 요청"]);
+	const split = ["x".repeat(3991) + "🔬" + "y".repeat(4000), "작업 B만 취소"].map((content) => ({ role: "user", content, timestamp: 2 }));
+	const carried = (await compact("@@ 12\n- tests pending", {}, changed, split)).result.compaction.summary.split("- tests pending\n")[1].split("\n\n<")[0];
+	assert.match(carried, /^\[User\]: x+[^]*\[User\]: 작업 B만 취소$/);
+	assert.ok(carried.isWellFormed() && carried.length <= 4000);
+	const headed = [{ role: "user", content: `${"가".repeat(4200)}\n## 수정 사항\n작업 B만 취소`, timestamp: 2 }];
+	const repeat = async (before: string) => (await compact("@@ 1\n## Goal", {}, before, headed)).result.compaction.summary.split("\n\n<")[0];
+	const first = await repeat(changed);
+	assert.ok(first.endsWith("\n## 수정 사항\n작업 B만 취소"));
+	assert.equal(await repeat(first), first, "a heading in the request must not split a saved correction");
+	const empty = `${text}\n- keep ## Current Request short\n## Current Request`;
+	assert.equal((await compact("@@ 1\n## Goal", {}, empty)).result.compaction.summary.split("\n\n<")[0], `${empty}\n[User]: 지금 요청`);
+	assert.deepEqual(await last("@@ 1\n## Goal", `${changed}\n## Progress\n- 지금 요청`), ["- 옛 요청\n[User]: 지금 요청\n## Progress\n- 지금 요청"]);
 	// One failure that passes is asked again.
 	r.notes.length = 0;
 	const real = r.ctx.modelRegistry.streamSimple;

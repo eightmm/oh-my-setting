@@ -1,7 +1,7 @@
 // "What runs where" on the main page: each project with what it does, joined by a line to the
 // place where that runs. All of it is from records that the page reads anyway.
-import { age, h, known, some, when } from "./dom.js";
-import { CLOSED, first, jobName, line, mark, model, state, tile, to, tone } from "./parts.js";
+import { age, h, known, some, svg, when } from "./dom.js";
+import { CLOSED, first, jobName, line, mark, model, sessionState, state, tile, to, tone } from "./parts.js";
 
 /// Projects on the one side and places on the other, and the rows of one project.
 const MOST = 8;
@@ -20,7 +20,7 @@ const out = (m) => !CLOSED.includes(m.state) && (m.off?.length > 0 || DOWN.inclu
 function works({ live, sessions, jobs, machines, seen, at }) {
   const all = [];
   for (const s of sessions) if (s.state !== "idle")
-    all.push({ kind: "conversation", id: `${s.id} ${s.pid}`, project: s.project_id, directory: s.directory, place: "pi", state: s.state, text: s.name || "Conversation", more: model(s), href: to.session(s.id) });
+    all.push({ kind: "conversation", id: `${s.id} ${s.pid}`, project: s.project_id, directory: s.directory, place: "pi", state: sessionState(s), text: s.name || "Conversation", more: model(s), href: to.session(s.id) });
   for (const w of live) {
     // What runs on another machine is told by the jobs.
     if (w.action === "remote") continue;
@@ -125,13 +125,6 @@ export function wires({ projects, places, rows }) {
     const end = (places.findIndex((p) => p.key === row.place) + 0.5) * cell + (mates.indexOf(row) - (mates.length - 1) / 2) * Math.min(8, 28 / mates.length);
     return { row, width: Math.min(6, 2 + Math.log2(row.n)).toFixed(1), d: `M0 ${y.toFixed(1)}C50 ${y.toFixed(1)} 50 ${end.toFixed(1)} 100 ${end.toFixed(1)}` };
   }) };
-}
-
-function svg(tag, attrs, ...children) {
-  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-  for (const [name, value] of Object.entries(attrs)) if (value !== null) node.setAttribute(name, value);
-  node.append(...children);
-  return node;
 }
 
 const WORDS = { asking: () => mark("diamond", "asks you"), lost: () => mark("query", "result unknown", "warn"), login_required: () => mark("bang", "needs login") };

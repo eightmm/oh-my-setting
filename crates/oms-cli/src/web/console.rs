@@ -160,6 +160,7 @@ struct Pane {
     program: String,
     slot: u8,
     server: ProcessId,
+    key_flags: &'static str,
     directory: (u64, u64),
     limits: Option<String>,
     /// Changed only by whoever has the turn.
@@ -343,7 +344,7 @@ impl Panes {
                 // -p makes tmux add the delimiters only if the application requested them,
                 // even on releases too old to expose bracket_paste_flag to the browser.
                 let clipboard = matches!(action, Action::Paste { .. });
-                let flags = if clipboard { "-dpr" } else { "-dr" };
+                let flags = if clipboard { "-dpr" } else { pane.key_flags };
                 if data.contains("\x1b[200~") || (clipboard && data.contains(['\n', '\t'])) {
                     // The foreground program may have changed since the browser's last frame.
                     // Never deliver a wrapped paste as ordinary keystrokes (possibly Enter).
@@ -381,7 +382,7 @@ impl Panes {
                 let wheel = format!("\x1b[<{button};{};{}M", x + 1, y + 1);
                 bytes = wheel.repeat(lines.unsigned_abs().into()).into_bytes();
                 // tmux looks at the modes as it delivers: the browser's frame may be old.
-                paste = format!("paste-buffer -dr -b {buffer} -t %0");
+                paste = format!("paste-buffer {} -b {buffer} -t %0", pane.key_flags);
                 refuse = format!("delete-buffer -b {buffer}");
                 let key = if up { "PageUp" } else { "PageDown" };
                 page = format!("send-keys -t %0 {key}");
@@ -531,10 +532,25 @@ impl Pane {
         if let Some(expected) = &expected {
             args.extend(["--expected-limits", expected])
         }
-        args.push(program);
+        // Newer tmux renders keyboard control bytes as printable text unless
+        // -S is set. Ask the private server once, without a version guess or
+        // another process. Clipboard text stays on its guarded -p path.
+        args.extend([
+            program,
+            ";",
+            "list-commands",
+            "-F",
+            "#{command_list_usage}",
+            "paste-buffer",
+        ]);
         authorised(server, login)?;
         let started = tmux(&id, &root, args, Vec::new(), home).await?;
-        let server = started
+        let (identity, usage) = started.split_once('\n').unwrap_or((&started, ""));
+        let raw = usage
+            .strip_prefix("[-")
+            .and_then(|s| s.split_once(']'))
+            .is_some_and(|(flags, _)| flags.contains('S'));
+        let server = identity
             .trim()
             .strip_suffix(" %0")
             .and_then(|s| s.parse().ok())
@@ -548,6 +564,7 @@ impl Pane {
             program: program.to_string(),
             slot,
             server,
+            key_flags: if raw { "-drS" } else { "-dr" },
             directory,
             limits: expected,
             seq: AtomicU32::new(0),

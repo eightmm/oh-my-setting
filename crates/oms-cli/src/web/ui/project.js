@@ -1,8 +1,10 @@
 // What the page of a project shows besides its runs, and the page of one of its changes.
-import { age, count, h, known, some, stamp, when } from "./dom.js";
-import { get, use } from "./api.js";
+import { age, count, h, icon, known, some, stamp, when } from "./dom.js";
+import { act, get, refresh, use } from "./api.js";
+import { ask, button } from "./act.js";
 import { diff } from "./diff.js";
-import { empty, facts, mark, note, part, section, state, title, to, unheard } from "./parts.js";
+import { empty, facts, fold, mark, note, part, reads, section, state, title, to, unheard } from "./parts.js";
+import { tr } from "./desk.js";
 
 const at = (id, what) => `/projects/${encodeURIComponent(id)}/${what}`;
 
@@ -89,32 +91,68 @@ const changed = (id, root) => (c) => h("li", { "data-key": c.id },
   h("div.quiet", null, DID[c.kind] || known(c.kind), c.of && [" of ", source(c)], ", ", when(c.at), ", ", some(c.total, "file"), c.total > 0 && [": ", named(c)],
     c.directory !== root && [", in ", h("code", null, known(c.directory))], c.gone ? ". Its text is gone" : c.gone === null && ". It cannot be read while the directory of the project is not there"));
 
+// Keep the disclosure open across live updates and a trip to the detail page.
+export function journal(key, glyph, label, amount, recent, hint, ...children) {
+  return h("div.journal", { "data-key": key }, fold(key, false, [icon(glyph), h("b", null, label), h("span.journal-count", null, amount),
+    h("span.journal-recent", null, recent), hint], h("div.journal-body", null, children)));
+}
+
 const FEW = 5;
-/// What turns and patches changed in the files. They are only shown: Pi takes one back.
+/// What turns and patches changed in the files.
 export function changes(id, root, compact = false) {
   const r = use(at(id, "changes"));
   if (!r.error && !r.data?.total) return compact && !r.data ? part(r) : null;
-  return section("Changes", null, part(r, ({ changes: all, total }) => {
+  return part(r, ({ changes: all, total }) => {
     const list = (some) => h("ul.plain.changes", null, some.map(changed(id, root)));
-    return [
-      list(all.slice(0, FEW)),
-      all.length > FEW && h("details", null, h("summary", null, `${count(all.length - FEW)} before`), list(all.slice(FEW))),
-      total > all.length && empty(`The last ${count(all.length)} of ${count(total)}.`),
-    ];
-  }));
+    return journal(`changes ${id}`, "branch", tr("Changes", "변경 사항"), count(total), all.length ? what(all[0]) : "",
+      all.length && h("span.age", null, when(all[0].at)), list(all.slice(0, FEW)),
+      all.length > FEW && h("details", null, h("summary", null, tr(`${count(all.length - FEW)} before`, `이전 변경 ${count(all.length - FEW)}개`)), list(all.slice(FEW))),
+      total > all.length && empty(`The last ${count(all.length)} of ${count(total)}.`));
+  });
 }
 
 export function change(id, name, draw) {
   const path = at(id, `changes/${encodeURIComponent(name)}/patch`);
-  let shown = null; // {got, el}: drawn once, as a change stays what it is
+  let shown = null, checked; // Keep folds and loaded pages across identical refreshes.
+  let busy = false, status, closed = false;
+  async function undo(got, dry_run) {
+    if (closed || busy || reads() !== false || shown?.got !== got) return;
+    busy = true;
+    status = note("quiet", dry_run ? "Checking for conflicts…" : "Undoing…");
+    draw();
+    try {
+      const done = await act(at(id, "undo"), { change: name, tree: got.tree, before: got.before, dry_run });
+      if (closed) return;
+      if (shown?.got !== got) { busy = false; draw(); return; }
+      if (dry_run && done.result === "fits") {
+        status = null;
+        ask("Undo this change?", [h("p", null, "Reverse the reviewed diff in ", h("code", null, done.directory), ". No commit will be made. OMS records a new checkpoint."),
+          h("p", null, got.files.map((f) => f.path).join(", "))], "Undo change", () => undo(got, false));
+      } else if (done.result === "already") status = note("quiet", "The change is already absent.");
+      else if (done.result === "undone") {
+        status = note("good", "Change undone. See project changes for the reverse checkpoint.");
+        refresh(at(id, "changes"));
+      } else status = note("warn", "Undo not confirmed. Check the files.");
+    } catch (e) { status = note("warn", e.message, dry_run ? "" : " Check the files before retrying."); }
+    busy = false;
+    if (!closed) draw();
+  }
   return {
+    close() { closed = true; },
     title: () => (shown ? what(shown.got.change) : "Change"),
     up: () => to.project(id),
     render() {
       const r = use(path);
       if (unheard(r)) return [title("Change"), note("warn", "OMS keeps no such change of this project any more."), h("a", { href: to.project(id) }, "Go to the project")];
+      if (r.data && checked !== r.data) {
+        if (shown && JSON.stringify(shown.got) !== JSON.stringify(r.data)) {
+          shown = null;
+          status = note("warn", tr("Change updated. Review the new diff before undoing.", "변경 내용이 갱신됐습니다. 되돌리기 전에 새 차이를 확인하세요."));
+        }
+        checked = r.data;
+      }
       return [title(r.data ? what(r.data.change) : "Change"), part(r, ({ change: c }) => [
-        note("quiet", "What was changed then; the files can be others by now. To take it back, ask Pi."),
+        note("quiet", "What was changed then; the files can be different now.", !r.data.before && " To take it back, ask Pi."),
         facts([
           ["Came of", [DID[c.kind] || known(c.kind), c.of && [" of ", source(c)]]],
           ["When", when(c.at)],
@@ -123,6 +161,7 @@ export function change(id, name, draw) {
         ], "wide"),
         r.data.redacted && note("quiet", "Keys that OMS recognizes are left out here."),
         h("div", { "data-slot": "patch" }),
+        reads() === false && (r.data.before ? [button("Check undo…", () => undo(shown?.got, true), busy), status] : note("quiet", "Browser undo needs a complete text diff in the main worktree. Review other changes in Pi.")),
       ])];
     },
     drawn(main) {

@@ -57,11 +57,12 @@ export function mount(host, send, resize, warn, scroll) {
     while (end && (value[end - 1] === "\n" || value[end - 1] === "\r")) end--;
     const text = value.slice(0, end).replace(/\r\n?/g, "\n");
     if (!text || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(text)) return warn("Empty text or control characters. Nothing pasted.");
-    // The host, not the browser, adds paste delimiters if requested at delivery.
+    // Never turn code, TSV or a multi-line prompt into a different one-liner.
+    // The server also checks the foreground application's mode at delivery.
     if (!last?.bracketed && /[\t\n]/.test(text)) {
-      // Older tmux cannot report paste mode. Never send Enter or request tab completion.
-      if (send(text.replace(/[\t\n]/g, " "), true)) warn("Line breaks and tabs became spaces. Review before pressing Enter.");
-    } else send(text, true);
+      return warn("Nothing pasted. Line breaks and tabs need bracketed paste. Wait for the prompt or use a shell with tmux 3.7 or newer.");
+    }
+    send(text, true);
   };
   const pasted = (e) => {
     e.preventDefault();
@@ -150,6 +151,7 @@ export function mount(host, send, resize, warn, scroll) {
   term.focus();
   return {
     paste,
+    selection: () => term.getSelection(),
     paint(frame) {
       const { cols, rows, screen, x, y, cursor, application, bracketed } = frame;
       if (last && last.screen === screen && last.cols === cols && last.rows === rows && last.x === x && last.y === y

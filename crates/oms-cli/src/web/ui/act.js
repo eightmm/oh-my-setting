@@ -2,6 +2,7 @@
 // and what came of it is said beside the buttons: whether it was done, the run itself shows.
 import { count, h, known, some } from "./dom.js";
 import { withheld } from "./diff.js";
+import { tr } from "./desk.js";
 import { act, get, refresh } from "./api.js";
 import { command, live, note, to } from "./parts.js";
 
@@ -10,15 +11,15 @@ const MOST = 200;
 const NAMED = 10;
 
 /// One that is off keeps the focus, for when it is on again.
-export const button = (text, onclick, off) => h("button", { type: "button", "aria-disabled": off ? "true" : null, onclick: off ? null : onclick }, text);
+export const button = (text, onclick, off) => h("button", { type: "button", "aria-disabled": off ? "true" : null, onclick: off ? null : onclick }, typeof text === "string" ? tr(text) : text);
 const box = () => document.getElementById("ask");
 
 /// Asks before something is done; Enter and Escape are both no.
 export function ask(title, body, yes, go) {
   const back = () => box().close();
   box().replaceChildren(h("h2", { id: "ask-title" }, title), ...body, h("div.tools", null,
-    h("button", { type: "button", autofocus: true, onclick: back }, "Go back"),
-    h("button.main", { type: "button", onclick: () => { back(); go(); } }, yes)));
+    h("button", { type: "button", autofocus: true, onclick: back }, tr("Go back")),
+    h("button.main", { type: "button", onclick: () => { back(); go(); } }, tr(yes))));
   box().showModal();
 }
 
@@ -76,16 +77,21 @@ export class Actions {
       // Here even the server does not know.
       else if (e.status === 504) say("warn", `${e.message}.`);
       else say("bad", `${name} did not succeed: ${e.message}.`);
+      if (!e.told || e.status === 504) this.said.uncertain = true;
     }
     this.busy = null;
+    this.checkStatus();
+    return done;
+  }
+
+  checkStatus() {
     for (const path of [this.path, `${this.path}/patch`, "/overview", "/inbox"]) refresh(path);
     this.draw();
-    return done;
   }
 
   told(run, at) {
     const said = this.busy?.at === at ? { tone: "quiet", text: this.busy.text } : this.said?.at === at && (live(run) || !this.said.waits) ? this.said : null;
-    return h("div", { role: "status", "data-key": "told" }, said && note(said.tone, said.text));
+    return h("div", { role: "status", "data-key": "told" }, said && note(said.tone, said.text, said.uncertain && button("Check status", () => this.checkStatus())));
   }
 
   head(run, tab) {
@@ -230,7 +236,7 @@ export class Opening extends Actions {
       }
       const all = await get("/sessions").catch(() => null);
       if (this.closed) break;
-      if (fresh) {
+      if (fresh || project.result === "registered") {
         const onTerminal = (all?.sessions ?? []).filter((s) => s.terminal === name);
         const match = onTerminal.find((s) => project.id && s.project_id === project.id && s.id);
         if (match && (onTerminal.length > 1 || match.twice || all.sessions.some((s) => s !== match && s.id === match.id))) {

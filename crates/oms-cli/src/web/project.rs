@@ -122,7 +122,14 @@ pub async fn changes(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Resul
 }
 
 fn change_row(e: &Change) -> Value {
+    let added: Option<u64> = e.files.iter().map(|f| f.added).sum();
+    let deleted: Option<u64> = e.files.iter().map(|f| f.deleted).sum();
+    let complete = e.total == e.files.len();
     json!({
+        "session": e.session,
+        "reply": e.reply,
+        "added": added.filter(|_| complete),
+        "deleted": deleted.filter(|_| complete),
         "at": e.at,
         "label": e.label,
         "kind": e.kind,
@@ -132,6 +139,23 @@ fn change_row(e: &Change) -> Value {
         "left_out": e.left_out,
         "kept_until": e.kept_until,
     })
+}
+
+/// Only a complete, single-page text diff can be reviewed for browser undo.
+pub(super) fn reviewable(entry: &Change, page: &Value) -> bool {
+    entry.total > 0
+        && entry.total == entry.files.len()
+        && entry.left_out.is_empty()
+        && entry
+            .files
+            .iter()
+            .all(|f| f.added.is_some() && f.deleted.is_some())
+        && page["files"]
+            .as_array()
+            .is_some_and(|files| files.len() == entry.total)
+        && page["cut"] == 0
+        && page["redacted"] == false
+        && page["withheld"]["total"] == 0
 }
 
 /// What one of them did to the files, a page at a time.
@@ -169,6 +193,13 @@ pub async fn change(
         let mut said = patch_page(Handle::current().block_on(diff).map_err(refused)?, offset)?;
         if offset == 0 {
             said["change"] = change_row(&one);
+            if all
+                .iter()
+                .any(|p| p.root == root && name.starts_with(&format!("{}-", p.key)))
+                && reviewable(&one, &said)
+            {
+                said["before"] = json!(one.before);
+            }
         }
         Ok(said)
     })

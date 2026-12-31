@@ -110,7 +110,10 @@ async function compare(alone: Request, both: Request) {
 	await delta("conversation");
 	const [system, ...rest] = both.messages;
 	const lines: string[] = system.content.split("\n");
-	const guidelines = (line: string) => /oms_|tool_search|background: true/.test(line);
+	// Include the checkout and GPU instructions too. In this empty fixture,
+	// compare added bullets, not substrings that can also occur in Pi's text.
+	const native = new Set<string>(alone.messages[0].content.split("\n"));
+	const guidelines = (line: string) => line.startsWith("- ") && !native.has(line);
 	request.messages = [{ ...system, content: lines.filter((line) => !guidelines(line)).join("\n") }, ...rest];
 	const withoutRules = await size(request);
 	request.messages = both.messages;

@@ -114,6 +114,158 @@ const known = ({ pid, boot, rev, turn, ...rest }: Any) => {
 };
 const expected = ({ pid: _pid, boot: _boot, rev: _rev, turn: _turn, ...rest }: Any) => rest;
 
+test("model response counts come from Pi, not a guess from the text", async () => {
+	await open(async ({ path, ctx }) => {
+		ctx.sessionManager.add("known", assistant("reply", { usage: { totalTokens: 842, output: 82, cost: { total: 0.0123 } } }));
+		ctx.sessionManager.add("unknown", assistant("reply"));
+		const { entries } = await ask(path, { op: "talk" });
+		assert.equal(entries.at(-2).tokens, 842);
+		assert.equal(entries.at(-2).output_tokens, 82);
+		assert.equal(entries.at(-2).estimated_usd, 0.0123);
+		assert.equal("estimated_usd" in entries.at(-1), false);
+		assert.equal("tokens" in entries.at(-1), false);
+	});
+});
+
+test("web push allows only known HTTPS endpoints, sends no payload and drops expired devices", async () => {
+	const { webPush } = await import("../src/webpush.ts");
+	const push = webPush();
+	for (const url of ["http://fcm.googleapis.com/test", "https://localhost/test", "https://fcm.googleapis.com.invalid/test", "https://web.push.apple.com/../test"]) assert.throws(() => push.configure(url, true));
+	const url = "https://web.push.apple.com/test";
+	const { key } = push.configure(url, true);
+	assert.equal(key.length, 87);
+	const saved = globalThis.fetch;
+	let sent: RequestInit | undefined;
+	try {
+		globalThis.fetch = async (_input, init) => { sent = init; return new Response(null, { status: 410 }); };
+		await push.notify();
+		assert.ok(sent);
+		assert.equal(sent.body, undefined);
+		assert.equal(sent.redirect, "error");
+		assert.ok(new Headers(sent.headers).get("Authorization")?.endsWith(`k=${key}`));
+		assert.equal(push.configure(url, undefined).active, false);
+	} finally { globalThis.fetch = saved; }
+});
+
+test("editable follow-ups reject stale edits, respect ordering and pause on abort", async () => {
+	await open(async ({ path, ctx, given, emit }) => {
+		await emit("before_agent_start");
+		ctx.isIdle = () => false;
+		const { boot, turn } = await ask(path, { op: "talk" });
+		const queue = (version?: string, rows?: string[]) => ask(path, { op: "queue", boot, turn, version, rows });
+		const empty = await queue();
+		const first = await queue(empty.version, ["one", "two", "three"]);
+		assert.ok((await queue(empty.version, [])).error);
+		assert.ok((await queue(first.version, ["/login"])).error);
+		const edited = await queue(first.version, ["new three", "two"]);
+		assert.deepEqual(edited.rows, ["new three", "two"]);
+		assert.equal(given.length, 0);
+		ctx.isIdle = () => true;
+		await emit("message_end", { message: { role: "assistant", stopReason: "stop" } });
+		await emit("agent_settled", { aborted: true });
+		assert.equal((await queue()).paused, true);
+		assert.equal(given.length, 0);
+		await emit("before_agent_start");
+		ctx.isIdle = () => false;
+		const resumed = await ask(path, { op: "queue", boot, turn: turn + 1, version: edited.version, rows: edited.rows });
+		assert.equal(resumed.paused, false);
+		ctx.isIdle = () => true;
+		await emit("message_end", { message: { role: "assistant", stopReason: "stop" } });
+		await emit("agent_settled", { aborted: false });
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.deepEqual(given, [["new three", { deliverAs: "steer" }]]);
+	});
+});
+
+test("targeted questions refuse a changed model, process, turn or pending queue", async () => {
+	await open(async ({ path, ctx, given }) => {
+		const { boot, turn, model } = await ask(path, { op: "talk" });
+		const send = (more = {}) => ask(path, { op: "targeted", boot, turn, model, id: id(15), when: "now", text: "compare", ...more });
+		for (const change of [{ boot: "stale" }, { model: "other" }, { turn: turn + 1 }]) assert.equal((await send(change)).state, "refused");
+		ctx.hasPendingMessages = () => true;
+		assert.equal((await send()).state, "refused");
+		assert.equal(given.length, 0);
+		ctx.hasPendingMessages = () => false;
+		assert.equal((await send()).state, "handed");
+		assert.equal(given.length, 1);
+	});
+});
+
+test("split delivery steers or follows up only on the selected running turn", async () => {
+	await open(async ({ path, ctx, given, emit }) => {
+		const send = (row: Any, more = {}) => ask(path, { op: "during", boot: row.boot, turn: row.turn, model: row.model, id: id(31), text: "guide", when: "now", ...more });
+		const before = await look(path);
+		assert.equal((await send(before)).state, "refused");
+		ctx.isIdle = () => false;
+		await emit("before_agent_start");
+		const row = await look(path);
+		for (const change of [{ boot: "stale" }, { model: "other" }, { turn: before.turn }, { op: "targeted" }]) assert.equal((await send(row, change)).state, "refused");
+		assert.equal((await send(row)).state, "handed");
+		assert.equal((await send(row, { id: id(32), text: "later", when: "after" })).state, "handed");
+		assert.deepEqual(given, [["guide", { deliverAs: "steer" }], ["later", { deliverAs: "followUp" }]]);
+	});
+});
+
+test("web rename checks title and turn without interrupting idle or working Pi", async () => {
+	await open(async ({ path, ctx, api, given, emit }) => {
+		let name: string | undefined;
+		ctx.sessionManager.getSessionName = () => name;
+		api.setSessionName = (value: string) => { name = value; };
+		const { boot, turn, renameable } = await ask(path, { op: "talk" });
+		assert.equal(renameable, true);
+		const rename = (more = {}) => ask(path, { op: "rename", boot, turn, name: "새 제목", from: "a talk", ...more });
+		assert.equal((await look(path)).name, null);
+		assert.ok((await rename({ from: "project" })).error);
+		assert.equal((await rename({ from: null, name: "a talk" })).name, "a talk");
+		for (const invalid of [{ name: " " }, { name: "a\nb" }, { name: "x".repeat(241) }, { boot: "stale" }, { turn: turn + 1 }, { from: "other" }]) assert.ok((await rename(invalid)).error);
+		ctx.hasPendingMessages = () => true;
+		assert.ok((await rename()).error);
+		ctx.hasPendingMessages = () => false;
+		assert.equal((await rename()).name, "새 제목");
+		assert.equal((await look(path)).name, "새 제목");
+		assert.ok((await rename()).error);
+		ctx.isIdle = () => false;
+		await emit("before_agent_start");
+		const working = await look(path);
+		const change = { from: name, name: "작업 중", turn: working.turn };
+		assert.ok((await rename({ ...change, turn })).error);
+		await emit("session_before_compact", { reason: "threshold" });
+		assert.ok((await rename(change)).error);
+		await emit("session_compact_failed", { aborted: true });
+		assert.equal((await rename(change)).name, "작업 중");
+		const after = await look(path);
+		assert.deepEqual([after.name, after.state, after.turn], ["작업 중", "working", working.turn]);
+		assert.ok((await rename(change)).error);
+		assert.deepEqual(given, []);
+	});
+});
+
+test("web shutdown is pinned to an idle turn; only delete retires the current Pi-managed file", async () => {
+	for (const op of ["close", "delete"]) await open(async ({ path, ctx, host }) => {
+		const dir = stateRoot(), file = join(dir, `time_${SESSION}.jsonl`);
+		writeFileSync(file, "conversation");
+		ctx.sessionManager.getSessionDir = () => dir;
+		ctx.sessionManager.getSessionFile = () => file;
+		let exits = 0;
+		ctx.shutdown = () => exits++;
+		const { boot, turn } = await look(path);
+		const finish = (more = {}) => ask(path, { op, boot, turn, ...more });
+		assert.ok((await finish({ turn: turn + 1 })).error);
+		assert.ok((await finish({ boot: "stale" })).error);
+		ctx.hasPendingMessages = () => true;
+		assert.ok((await finish()).error);
+		ctx.hasPendingMessages = () => false;
+		host.working = () => true;
+		assert.ok((await finish()).error);
+		host.working = () => false;
+		assert.equal(exits, 0);
+		assert.equal((await finish()).accepted, op);
+		assert.equal(exits, 1);
+		assert.equal(existsSync(file), op === "close");
+		assert.ok((await finish()).error);
+	});
+});
+
 test("only the waiting OMS confirmation can be answered; a command needs terminal access", async () => {
 	await open(async ({ path, host, ctx, emit, given }) => {
 		const questions = host.questions = new Questions();
@@ -196,6 +348,50 @@ test("choose only a covered model and a level Pi offers, from the idle state the
 		host.busy = () => true;
 		assert.equal((await choose(from)).ok, false);
 		assert.deepEqual(given, []);
+	});
+});
+
+test("only a conversation reader asks Pi for context usage, once per leaf and model", async () => {
+	await open(async ({ ctx, path }) => {
+		let calls = 0;
+		ctx.getContextUsage = () => ({ contextWindow: 80_000, tokens: ++calls === 1 ? 6000 : null });
+		const read = async () => (await ask(path, { op: "talk", context: true })).context;
+		await look(path);
+		assert.equal((await ask(path, { op: "talk" })).context, undefined);
+		assert.equal(calls, 0);
+		assert.deepEqual(await read(), { window: 80_000, used: 6000 });
+		await read();
+		assert.equal(calls, 1);
+		const summary = "Earlier".repeat(6000);
+		ctx.sessionManager.add("more", { type: "compaction", tokensBefore: 6000, summary });
+		const page = await ask(path, { op: "talk", context: true });
+		assert.deepEqual(page.context, { window: 80_000, used: null });
+		assert.equal(page.entries.at(-1).tokens_before, 6000);
+		assert.ok(page.entries.at(-1).cut > 0);
+		assert.equal((await ask(path, { op: "talk", expand: "more" })).expanded.text, summary);
+		ctx.model = { ...model, id: "different" };
+		await read();
+		assert.equal(calls, 3);
+	});
+});
+
+test("automatic compaction changes the web revision without ending the turn", async () => {
+	await open(async ({ path, ctx, emit }) => {
+		ctx.isIdle = () => false;
+		await emit("before_agent_start");
+		const before = await look(path);
+		await emit("session_before_compact", { reason: "overflow" });
+		const during = await look(path);
+		assert.deepEqual([during.state, during.compacting, during.turn], ["working", "overflow", before.turn]);
+		assert.ok(during.rev > before.rev);
+		await emit("session_compact_failed", { aborted: true });
+		const after = await look(path);
+		assert.equal(after.compacting, undefined);
+		assert.ok(after.rev > during.rev);
+		await emit("session_before_compact", { reason: "threshold" });
+		assert.equal((await ask(path, { op: "talk" })).compacting, "threshold");
+		await emit("session_compact");
+		assert.equal((await look(path)).compacting, undefined);
 	});
 });
 

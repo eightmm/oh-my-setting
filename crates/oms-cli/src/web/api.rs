@@ -18,7 +18,7 @@ use hyper::{
 use oms_core::{
     cache::{self, Reading},
     config::{Config, Machine, Paths},
-    machines,
+    goal, machines,
     patches::Patch,
     projects::{self, registry},
     remote::{
@@ -648,6 +648,7 @@ async fn runs(server: &Arc<Server>, id: &str, query: Query<'_>) -> Result<Value,
         // One more says whether there is another page.
         let store = &server.manager.store;
         let (all, one) = (&now.registry, limit + 1);
+        let first = before.is_none();
         let mut found = match &session {
             Some(session) => registry::session_runs(store, all, &id, session, before, one)?,
             None => registry::runs(store, all, &id, before, one)?,
@@ -662,9 +663,36 @@ async fn runs(server: &Arc<Server>, id: &str, query: Query<'_>) -> Result<Value,
             None => rpc::view,
         };
         let runs: Vec<Value> = found.iter().map(row).collect();
-        Ok(json!({"runs": runs, "next": next}))
+        let mut page = json!({"runs": runs, "next": next});
+        if first
+            && let Some(session) = session
+            && let Some(goal) = session_goal(server, &now, &id, &session)
+        {
+            page["goal"] = goal;
+        }
+        Ok(page)
     })
     .await
+}
+
+/// The session key alone is not evidence that the goal belongs to this project.
+pub(super) fn session_goal(
+    server: &Server,
+    now: &Snapshot,
+    id: &str,
+    session: &str,
+) -> Option<Value> {
+    let (g, at) = goal::saved(&server.manager, session)?;
+    if !matches!(g.state, goal::State::Active | goal::State::Paused)
+        || now.registry.owner_of_goal(Path::new(&g.cwd), at)?.id != id
+    {
+        return None;
+    }
+    Some(json!({
+        "state": g.state, "objective": scrub::redact(&g.objective),
+        "verified": g.items.iter().filter(|c| c.verified).count(), "total": g.items.len(),
+        "turns": g.turns, "max_turns": g.max_turns, "max_workers": g.max_workers,
+    }))
 }
 
 /// Read only this machine's stored facts. A page never asks the daemon or

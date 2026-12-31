@@ -171,6 +171,27 @@ fn links(text: &str) -> Vec<(&str, &'static str)> {
             break;
         }
     }
+    for (at, prefix) in text.match_indices("](docs/") {
+        if all.len() == GIVEN {
+            break;
+        }
+        let rest = &text[at + prefix.len()..];
+        let Some(end) = rest
+            .bytes()
+            .take(2 * REPORT_NAME + 1)
+            .position(|b| b == b')')
+        else {
+            continue;
+        };
+        let href = &rest[..end];
+        let name = href.split_once('#').map_or(href, |(path, _)| path);
+        if name.ends_with(".md")
+            && report_kind(name).is_some()
+            && !all.contains(&(name, "markdown"))
+        {
+            all.push((name, "markdown"));
+        }
+    }
     all
 }
 
@@ -343,7 +364,8 @@ impl Shown {
         linked
             .into_iter()
             .filter_map(|(name, kind)| {
-                let (root, path) = (project.join(REPORTS), name.into());
+                let folder = if kind == "markdown" { "docs" } else { REPORTS };
+                let (root, path) = (project.join(folder), name.into());
                 let id = reports.give(Place { root, path })?;
                 Some(json!({"kind": kind, "id": id, "name": name}))
             })
@@ -361,6 +383,11 @@ impl Shown {
         let place = place.ok_or_else(gone)?;
         let name = place.path.to_str().ok_or_else(gone)?;
         let kind = report_kind(name).ok_or_else(gone)?;
+        let kind = if place.root.ends_with("docs") {
+            "markdown"
+        } else {
+            kind
+        };
         Ok((place, kind))
     }
 
@@ -417,6 +444,15 @@ impl Shown {
             let Some(id) = self.name(place.clone()) else {
                 break;
             };
+            // Echo only an exact artifact reference already present in the message. The
+            // browser matches it to a receipt; never expose the resolved path of a symlink.
+            let link = name.strip_prefix("artifacts/").filter(|tail| {
+                name.len() <= 1024
+                    && tail
+                        .split('/')
+                        .all(|s| !s.is_empty() && !s.starts_with('.'))
+                    && !tail.contains(['?', '#', '\\'])
+            });
             let name = place.path.file_name().unwrap_or_default();
             let mut said = json!({
                 "id": id,
@@ -426,7 +462,10 @@ impl Shown {
                 // A browser keeps the picture of an address, and this may be made anew.
                 "at": meta.mtime() * 1000 + meta.mtime_nsec() / 1_000_000,
             });
-            if place.path.parent() == Some(Path::new(REPORTS)) {
+            if let Some(tail) = link {
+                said["link"] = json!(format!("artifacts/{tail}"));
+            }
+            if link.is_some() || place.path.parent() == Some(Path::new(REPORTS)) {
                 said["artifact"] = json!(true);
             }
             if let Kind::Picture { width, height, .. } = kind {
@@ -733,6 +772,12 @@ mod tests {
 
     #[test]
     fn only_plain_links_name_reports() {
+        assert_eq!(
+            links(
+                "[a](docs/web.md#heading) [b](docs/web.md) [x](docs/../private.md) [y](docs/key.rs) [z](docs/.hidden.md)"
+            ),
+            vec![("web.md", "markdown")]
+        );
         let text = "[a](artifacts/a.html) [b](artifacts/\u{d45c}_1-b.csv) \
             [again](artifacts/a.html) artifacts/bare.csv [x](/mnt/data/x.csv) \
             [old](sandbox:/mnt/data/old.csv) [absolute](/artifacts/x.csv) \
@@ -792,6 +837,19 @@ mod tests {
             let all = shown.linked(&format!("[r](artifacts/{name})"), &dir);
             all[0]["id"].as_str().unwrap().to_string()
         };
+        let docs = dir.join("docs");
+        fs::create_dir(&docs).unwrap();
+        fs::write(docs.join("web.md"), "## Socket").unwrap();
+        let receipt = &shown.linked("[socket](docs/web.md#socket)", &dir)[0];
+        let doc = receipt["id"].as_str().unwrap();
+        assert_ne!(doc, id(&shown, "web.md"));
+        let page = shown.report(doc).ok().unwrap();
+        assert_eq!(page["kind"], "markdown");
+        assert_eq!(page["text"], "## Socket");
+        fs::remove_file(docs.join("web.md")).unwrap();
+        symlink(root.join("web.md"), docs.join("web.md")).unwrap();
+        fs::write(root.join("web.md"), "not the document").unwrap();
+        assert!(shown.report(doc).is_err());
         // It has a name before there is a file, which is not looked at then.
         let a = id(&shown, "a.csv");
         assert!(shown.report(&a).is_err());

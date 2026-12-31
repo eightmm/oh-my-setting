@@ -140,6 +140,9 @@ struct Greeting {
     /// Grows with all that a page could show.
     rev: u64,
     state: State,
+    compacting: Option<String>,
+    #[serde(default)]
+    context: Value,
     why: Option<String>,
     asks: Option<Asks>,
     turn: u64,
@@ -148,6 +151,8 @@ struct Greeting {
     effort: Value,
     #[serde(default)]
     selectable: Value,
+    #[serde(default)]
+    renameable: Value,
     /// Older extensions accept at most 16 KiB and close on a long request line.
     #[serde(default)]
     max_text: Value,
@@ -200,6 +205,17 @@ struct Entry {
     tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed: Option<bool>,
+    /// Total tokens reported by Pi for this model response, if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_tokens: Option<u64>,
+    /// Positive Pi estimate, not a charge to the user's account.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    estimated_usd: Option<f64>,
+    /// Only compaction summaries have a pre-compaction token count.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tokens_before: Option<u64>,
     /// The pictures and PDFs of the project that it names, and the reports that an answer links.
     /// OMS looks for them, not Pi.
     #[serde(skip_deserializing, skip_serializing_if = "Vec::is_empty")]
@@ -276,12 +292,23 @@ pub struct Message {
     pub id: String,
     pub text: String,
     when: When,
+    target: Option<Target>,
     /// Of one that is sent again: the process that may have had it, and how long ago.
     first: Option<First>,
     /// The names that they were given when the page sent them.
     pictures: Option<Vec<String>>,
     /// Other files: Pi is told where they are.
     files: Option<Vec<Attached>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    boot: String,
+    turn: u64,
+    model: String,
+    #[serde(default)]
+    working: bool,
 }
 
 #[derive(Deserialize)]
@@ -326,6 +353,124 @@ struct First {
 pub struct Turn {
     pub turn: u64,
     boot: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rename {
+    pub at: Turn,
+    from: Option<String>,
+    name: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Push {
+    boot: String,
+    endpoint: Option<String>,
+    enable: Option<bool>,
+}
+pub async fn push(server: &Server, session: &str, what: &Push) -> Done {
+    if !digits(&what.boot, 8)
+        || what
+            .endpoint
+            .as_ref()
+            .is_some_and(|s| s.len() > 2048 || !s.starts_with("https://"))
+    {
+        return Err(Refusal::bad("invalid push subscription"));
+    }
+    let request = json!({"v":1,"op":"push","boot":what.boot,"session":session,"endpoint":what.endpoint,"enable":what.enable});
+    #[derive(Deserialize)]
+    struct Subscription {
+        key: String,
+        active: bool,
+        failed: bool,
+    }
+    once(server, session, &request, TALK, |s: Subscription| {
+        if s.key.len() != 87
+            || !s
+                .key
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return refused("invalid application key");
+        }
+        (
+            StatusCode::OK,
+            json!({"result":"ok","key":s.key,"active":s.active,"failed":s.failed}),
+        )
+    })
+    .await
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Queue {
+    at: Turn,
+    version: Option<String>,
+    rows: Option<Vec<String>>,
+}
+impl Queue {
+    pub fn checked(mut self) -> Result<Self, Refusal> {
+        self.at = self.at.checked()?;
+        if let Some(rows) = &mut self.rows {
+            if rows.len() > 8 || !self.version.as_ref().is_some_and(|v| digits(v, 32)) {
+                return Err(Refusal::bad("invalid queue version or size"));
+            }
+            for text in rows {
+                *text = words_within(text, 4096)?;
+                if clean(text, 4100) != *text {
+                    return Err(Refusal::bad("cannot safely display this follow-up"));
+                }
+                if matches!(first(text), Some('/' | '!')) {
+                    return Err(Refusal::bad("commands cannot be queued"));
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
+pub async fn queue(server: &Server, session: &str, what: &Queue) -> Done {
+    let request = json!({"v":1,"op":"queue","session":session,"boot":what.at.boot,"turn":what.at.turn,"version":what.version,"rows":what.rows});
+    #[derive(Deserialize)]
+    struct Pending {
+        version: String,
+        rows: Vec<String>,
+        paused: bool,
+    }
+    once(server, session, &request, TALK, |p: Pending| {
+        if !digits(&p.version, 32)
+            || p.rows.len() > 8
+            || p.rows
+                .iter()
+                .any(|s| s.len() > 4096 || clean(s, 4100) != *s)
+        {
+            return refused("cannot safely display the pending queue");
+        }
+        (
+            StatusCode::OK,
+            json!({"result":"ok","rows":p.rows,"version":p.version,"paused":p.paused}),
+        )
+    })
+    .await
+}
+
+impl Rename {
+    pub fn checked(self) -> Result<Self, Refusal> {
+        if self.name.trim().is_empty()
+            || self.name.trim() != self.name
+            || self.name.len() > 240
+            || self.name.chars().any(char::is_control)
+            || self.from.as_ref().is_some_and(|s| s.len() > NAME)
+        {
+            return Err(Refusal::bad("expected a single line name up to 240 bytes"));
+        }
+        Ok(Self {
+            at: self.at.checked()?,
+            ..self
+        })
+    }
 }
 
 impl Turn {
@@ -461,6 +606,13 @@ impl Message {
             self.pictures.as_ref().map_or(0, Vec::len) + self.files.as_ref().map_or(0, Vec::len);
         if !digits(&self.id, 32)
             || !known
+            || self.target.as_ref().is_some_and(|t| {
+                !digits(&t.boot, 8)
+                    || t.model.is_empty()
+                    || t.model.len() > 1024
+                    || self.first.is_some()
+                    || (!t.working && !matches!(self.when, When::Now))
+            })
             || count > PICTURES
             || !self.pictures.as_ref().is_none_or(sound)
             || !self.files.as_ref().is_none_or(listed)
@@ -476,6 +628,104 @@ impl Message {
         }
         Ok(Some(self))
     }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Swarm {
+    boot: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    post: Option<BoardPost>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct BoardPost {
+    id: String,
+    target: String,
+    text: String,
+    members: Vec<String>,
+}
+
+fn audience(members: &[String]) -> bool {
+    members.len() <= 32 && members.iter().all(|s| oms_core::rpc::peer_address(s))
+}
+
+impl Swarm {
+    pub fn checked(mut self) -> Result<Self, Refusal> {
+        if !digits(&self.boot, 8) {
+            return Err(Refusal::bad("invalid Pi boot"));
+        }
+        if let Some(p) = &mut self.post {
+            p.text = words_within(&p.text, 2048)?;
+            if !digits(&p.id, 32)
+                || p.members.is_empty()
+                || !audience(&p.members)
+                || (p.target != "all" && !p.members.contains(&p.target))
+                || scrub::redact(&p.text) != p.text
+            {
+                return Err(Refusal::bad("invalid audience, post id or private text"));
+            }
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct BoardEntry {
+    id: String,
+    peer: String,
+    mention: String,
+    text: String,
+    at: i64,
+}
+
+#[derive(Deserialize)]
+struct BoardReply {
+    result: String,
+    from: String,
+    members: Vec<String>,
+    limited: bool,
+    posts: Option<Vec<BoardEntry>>,
+    id: Option<String>,
+    unconfirmed: Option<Vec<String>>,
+}
+
+/// The user's control action crosses exactly one boot-bound socket. Never proxy
+/// an inbox, peer greeting or arbitrary response fields back to the browser.
+pub async fn swarm(server: &Server, session: &str, what: &Swarm) -> Done {
+    let mut request = json!(what);
+    request["v"] = json!(1);
+    request["op"] = json!("swarm");
+    request["session"] = json!(session);
+    once(server, session, &request, SEND, |r: BoardReply| {
+        let invalid = || (StatusCode::OK, json!({"result":"unknown"}));
+        if !oms_core::rpc::peer_address(&r.from) || !audience(&r.members) {
+            return invalid();
+        }
+        if let Some(p) = &what.post {
+            let Some(missing) = r.unconfirmed else { return invalid() };
+            if r.result != "posted" || r.id.as_ref() != Some(&p.id) || p.members != r.members
+                || missing.len() > p.members.len() || missing.iter().any(|m| !p.members.contains(m))
+            {
+                return invalid();
+            }
+            return (StatusCode::OK, json!({"result":"posted", "id":p.id, "unconfirmed":missing}));
+        }
+        let Some(mut posts) = r.posts else { return invalid() };
+        if r.result != "feed" || posts.len() > 64 {
+            return invalid();
+        }
+        for post in &mut posts {
+            if !digits(&post.id, 32) || !oms_core::rpc::peer_address(&post.peer)
+                || (post.mention != "all" && !oms_core::rpc::peer_address(&post.mention))
+            {
+                return invalid();
+            }
+            cleaned(&mut post.text, 2052);
+        }
+        (StatusCode::OK, json!({"result":"feed", "from":r.from,"members":r.members,"limited":r.limited,"posts":posts}))
+    }).await
 }
 
 impl Instruction {
@@ -576,6 +826,15 @@ impl Greeting {
             // Two processes write one conversation and do not hear of each other.
             "twice": twice,
         });
+        if let Some(reason @ ("manual" | "threshold" | "overflow")) = self.compacting.as_deref() {
+            row["compacting"] = json!(reason);
+        }
+        if let Some(window) = self.context["window"].as_u64().filter(|n| *n > 0) {
+            row["context"] = json!({"window": window, "used": self.context["used"].as_u64()});
+        }
+        if self.renameable == true && !twice {
+            row["renameable"] = json!(true);
+        }
         if self.selectable == true && !twice {
             row["selectable"] = json!(true);
         }
@@ -960,6 +1219,11 @@ async fn once<T: DeserializeOwned>(
 ) -> Done {
     let (mut open, silent) = server.talk.find(session).await?;
     // Asleep, it can still have what is sent again here, and go on with it.
+    if request["op"] == "delete" && !silent.is_empty() {
+        return Ok(refused(
+            "A Pi process did not answer; cannot rule out another open copy.",
+        ));
+    }
     if request.get("first").is_some() && !silent.is_empty() {
         let why = format!("a Pi process (PID {silent}) does not answer and may have it");
         return Ok((StatusCode::OK, json!({"result": "unknown", "why": why})));
@@ -1045,6 +1309,13 @@ pub async fn send(server: &Server, session: &str, message: &Message) -> Done {
         "text": message.text,
         "when": message.when,
     });
+    if let Some(target) = &message.target {
+        // Older Pi installations must refuse rather than send to a different model.
+        request["op"] = json!(if target.working { "during" } else { "targeted" });
+        request["boot"] = json!(target.boot);
+        request["turn"] = json!(target.turn);
+        request["model"] = json!(target.model);
+    }
     if let Some(first) = &message.first {
         request["first"] = json!(first);
     }
@@ -1147,6 +1418,33 @@ pub async fn models(server: &Server, session: &str, choice: Option<&Choice>) -> 
             body["models"] = json!(models);
         }
         (StatusCode::OK, body)
+    })
+    .await
+}
+
+pub async fn rename(server: &Server, session: &str, what: &Rename) -> Done {
+    let request = json!({"v":1, "op":"rename", "session":session, "boot":what.at.boot,
+        "turn":what.at.turn, "from":what.from, "name":what.name});
+    once(server, session, &request, TALK, |reply: Value| {
+        if reply["ok"] == true && reply["name"] == what.name {
+            (StatusCode::OK, json!({"result":"renamed"}))
+        } else {
+            refused("Pi did not confirm the new name. Refresh the conversation before retrying.")
+        }
+    })
+    .await
+}
+
+/// Only Pi knows the current session file. The web never supplies a path or signals a PID.
+pub async fn finish(server: &Server, session: &str, what: &Turn, delete: bool) -> Done {
+    let op = if delete { "delete" } else { "close" };
+    let request = json!({"v":1, "op":op, "session":session, "turn":what.turn, "boot":what.boot});
+    once(server, session, &request, TALK, |reply: Value| {
+        if reply["accepted"] == op {
+            (StatusCode::OK, json!({"result":"closing"}))
+        } else {
+            refused("Pi did not confirm shutdown. Check the session before trying again.")
+        }
     })
     .await
 }
@@ -1298,7 +1596,9 @@ pub async fn show(
                     "Cannot read that message; try /reload in Pi when idle",
                 ));
             };
-            if e.id != entry || !matches!(e.kind, Kind::User) {
+            let allowed = matches!(e.kind, Kind::User)
+                || (matches!(e.kind, Kind::Summary) && e.tokens_before.is_some());
+            if e.id != entry || !allowed {
                 return Err(odd(met.pid));
             }
             part(&mut e.text, &mut e.cut, false, MESSAGE);
@@ -1309,6 +1609,9 @@ pub async fn show(
     query.only(&["after", "before", "limit"])?;
     let limit = query.count(PAGE, PAGE)?;
     let mut request = json!({"v": 1, "op": "talk", "session": id, "limit": limit});
+    if query.get("before").is_none() {
+        request["context"] = json!(true);
+    }
     let from = ["after", "before"].map(|name| (name, query.get(name)));
     if from.iter().all(|(_, entry)| entry.is_some()) {
         return Err(Refusal::bad("`after` or `before`, not both"));
@@ -1365,6 +1668,12 @@ pub async fn show(
             }
         }
         let mut session = said.row(twice, own.get(&*said.cwd), &terminals);
+        if !twice
+            && let (Some(now), Some(project)) = (&now, project)
+            && let Some(goal) = super::api::session_goal(server, now, &project.id, &id)
+        {
+            session["goal"] = goal;
+        }
         // Never approve text the reader did not see in full, or a command on a control-only login.
         if control
             && !twice

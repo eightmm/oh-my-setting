@@ -1,6 +1,7 @@
 // Pieces that several views share.
 import { age, apart, clean, count, h, icon, known, now, short, some, span, stamp, when } from "./dom.js";
 import { refresh, use } from "./api.js";
+import { pinned, projectStyle, sheet, tr, unread } from "./desk.js";
 
 /// Addresses in the page. Only these build one, so an id can never be more than an id.
 export const to = {
@@ -24,6 +25,7 @@ const STATES = {
   // Goals.
   active: ["active", "half"], paused: ["paused", "diamond"], met: ["met", "disc"], stopped: ["stopped", "dash"],
   // Sessions of Pi.
+  compacting: ["compacting", "half"],
   idle: ["idle", "ring"], working: ["working", "half"], asking: ["asks in its terminal", "diamond"], busy: ["busy", "bang"],
   // What waits.
   verification_failed: ["check failed", "cross"], patch_review: ["patch to review", "diamond"],
@@ -39,7 +41,7 @@ export function mark(shape, text, tone = TONES[shape]) {
 export function state(name) {
   // A state this page does not know yet is shown as it came.
   const [word, shape] = STATES[name] || [name ? String(name).replaceAll("_", " ") : "unknown", "query"];
-  return mark(shape, word);
+  return mark(shape, tr(word));
 }
 
 /// The colour of a state, as the class that gives it.
@@ -98,15 +100,15 @@ export const unheard = (r) => !r.data && (r.error?.status === 404 || r.error?.st
 const OLD = 120;
 export function taken(data) {
   if (!data) return null;
-  if (typeof data.snapshot_at !== "number") return h("span.quiet", null, "age unknown");
+  if (typeof data.snapshot_at !== "number") return h("span.quiet", null, tr("age unknown", "갱신 시각 미상"));
   const old = now() - data.snapshot_at > OLD;
-  const text = `${old ? "Old: " : ""}as of ${age(data.snapshot_at)}`;
+  const text = tr(`${old ? "Old: " : ""}as of ${age(data.snapshot_at)}`, `${old ? "오래된 정보 · " : ""}${age(data.snapshot_at)} 기준`);
   return old ? mark("bang", text) : h("span.quiet", { title: stamp(data.snapshot_at) }, text);
 }
 
-export const title = (text, ...more) => h("div.title", null, h("h1", { tabindex: "-1" }, text), more);
+export const title = (text, ...more) => h("div.title", null, h("h1", { tabindex: "-1" }, typeof text === "string" ? tr(text) : text), more);
 export const section = (text, more, ...body) =>
-  h("section", null, h("div.title", null, h("h2", null, text), more), body);
+  h("section", null, h("div.title", null, h("h2", null, typeof text === "string" ? tr(text) : text), more), body);
 export const empty = (...text) => h("p.note.quiet", null, text);
 
 const unfolded = new Map();
@@ -156,41 +158,58 @@ export function tile(id, name) {
     tiles.set(projects, new Map(order.map((p, i) => [p.id, { hue: `h${i % HUES}`, name: p.name }])));
   }
   const item = tiles.get(projects)?.get(id);
+  const { hue, glyph } = projectStyle(id);
   return !item && !name ? h("span.tile.plain", { "aria-hidden": "true" }, icon("projects"))
-    : h("span.tile", { class: item?.hue, "aria-hidden": "true" }, letters(name ?? item.name));
+    : h("span.tile", { class: /^h\d$/.test(hue) ? hue : item?.hue, "aria-hidden": "true" }, ["projects", "terminal", "branch", "agents", "jobs", "file"].includes(glyph) ? icon(glyph) : letters(name ?? item.name));
 }
 
-const SESSION_RANK = { asking: 0, working: 1, busy: 2, idle: 3 };
+// A display label only: a turn can still take a queued message during auto-compaction.
+export const sessionState = (s) => s.compacting && s.state !== "asking" ? "compacting" : s.state;
+export const canName = (s) => !s.twice && ["idle", "working"].includes(sessionState(s));
+const SESSION_RANK = { asking: 0, working: 1, compacting: 1, busy: 2, idle: 3 };
 const MAX_SESSIONS_PER_PROJECT = 12;
 
-function sessionItem(s, p, current, duplicate) {
-  const [word, shape] = STATES[s.state] ?? [known(s.state), "query"];
-  const title = s.name?.trim() || gist(s.last?.text ?? "") || (s.terminal !== p.name && s.terminal) || "Conversation";
+export function sessionItem(s, p, current, duplicate, draft, sessionMenu, pane = null) {
+  const status = sessionState(s);
+  const [word, shape] = STATES[status] ?? [known(status), "query"];
+  const title = s.name?.trim() || gist(s.last?.text ?? "") || (pane ? tr("Untitled session", "이름 없는 세션") : s.terminal !== p.name && s.terminal) || "Conversation";
   const label = title.length > 80 ? `${title.slice(0, 79)}…` : title;
   const extra = duplicate && `PID ${s.pid}`;
-  const aria = [label, extra, word].filter(Boolean).join(", ");
+  const pin = pinned(s.id), fresh = !current && unread(s);
+  const aria = [label, extra, word, draft && "Draft", pin && "Pinned", fresh && "Unread"].filter(Boolean).join(", ");
   return h("li", { "data-key": `session:${s.id}:${s.pid}` },
-    h("a.proj-session", { href: to.session(s.id), "data-state": known(s.state), title: aria,
+    h("a.proj-session", { href: to.session(s.id), "data-state": known(status), title: aria,
+      onclick: pane ? (e) => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button) return;
+        e.preventDefault(); pane.select();
+      } : null,
       "aria-current": current && !duplicate ? "page" : null, "aria-label": aria },
       h("i", { class: `proj-session-dot shape ${shape} ${TONES[shape]}`, "aria-hidden": "true" }),
-      h("span.proj-session-title", null, label),
-      s.state === "asking" && h("span.badge", null, "asks you"),
-      extra && h("span.proj-session-meta.quiet", null, extra)));
+      h("span.proj-session-title", null, pin && "★ ", draft && h("small", null, "Draft · "), fresh ? h("b", null, "● ", label) : label),
+      status === "asking" && h("span.badge", null, "asks you"),
+      status === "compacting" && h("span.proj-session-meta", null, word),
+      extra && h("span.proj-session-meta.quiet", null, extra),
+      pane?.project && h("span.split-project", { title: s.directory || pane.project }, pane.project)),
+    !duplicate && !s.twice && sessionMenu && h("button.session-more", {
+      type: "button", title: tr("Session actions"), "aria-label": `${tr("Session actions")}: ${label}`, "aria-haspopup": "dialog",
+      "aria-expanded": String(sessionMenu.id === s.id), onclick: (event) => sessionMenu.open(s, label, event.currentTarget) }, icon("more")),
+    !pane && !current && !duplicate && !s.twice && s.boot && sessionMenu?.split && h("button.session-split", {
+      type: "button", title: tr("Open side by side", "나란히 열기"), "aria-label": `${tr("Open side by side", "나란히 열기")}: ${label}`,
+      onclick: () => sessionMenu.split(s) }, "＋"));
 }
 
 /// Nested session links under a project: open for the active project or active sessions,
 /// and folded compactly when there are multiple inactive ones.
-function projectSessions(p, all = [], { activeProject, currentSessionId }) {
-  const runs = p.now?.counts.running;
-  if (!all.length) return runs > 0 ? h("p", null, mark("half", some(runs, "run"))) : null;
+function projectSessions(p, all = [], { activeProject, currentSessionId, hasDraft, sessionMenu }) {
+  if (!all.length) return null;
 
   const current = (s) => activeProject && s.id === currentSessionId;
-  const rank = (s) => SESSION_RANK[s.state] ?? 2;
+  const rank = (s) => pinned(s.id) ? -1 : unread(s) && s.state === "idle" ? 2 : SESSION_RANK[sessionState(s)] ?? 2;
   const sorted = all.toSorted((a, b) => rank(a) - rank(b) || (b.last?.at ?? 0) - (a.last?.at ?? 0));
   const shown = sorted.slice(0, MAX_SESSIONS_PER_PROJECT);
   const here = sorted.find(current);
   if (here && !shown.includes(here)) shown[shown.length - 1] = here;
-  const active = (s) => current(s) || s.state !== "idle";
+  const active = (s) => current(s) || pinned(s.id) || unread(s) || sessionState(s) !== "idle" || hasDraft?.(s.id);
   const idle = shown.filter((s) => !active(s));
   const direct = shown.filter(active);
   const n = activeProject ? 3 : 0;
@@ -198,9 +217,8 @@ function projectSessions(p, all = [], { activeProject, currentSessionId }) {
   const hidden = all.length - shown.length;
   const key = `sessions-${direct.length ? "more" : "fold"}:${p.id}`;
   const list = (rows) => h("ul.proj-sessions", { "aria-label": `Sessions in ${p.name}` }, rows.map((s) =>
-    sessionItem(s, p, current(s), all.some((other) => other !== s && other.id === s.id))));
-  return [runs > 0 && h("span.proj-runs", null, mark("half", some(runs, "run"))),
-    direct.length > 0 && list(direct),
+    sessionItem(s, p, current(s), all.some((other) => other !== s && other.id === s.id), hasDraft?.(s.id), sessionMenu)));
+  return [direct.length > 0 && list(direct),
     idle.length > 0 && h("details", { class: direct.length ? "proj-sessions-more" : "proj-sessions-fold", "data-key": key, open: unfolded.get(key) },
       h("summary", { onclick: (e) => remember(key, !e.currentTarget.parentNode.open) },
         direct.length ? `More sessions (${count(idle.length)})` : some(idle.length, "idle session")), list(idle)),
@@ -220,10 +238,10 @@ export function keepCollapsedProjects() {
 
 function activity(p, list) {
   const runs = p.now?.counts?.running || 0;
-  const by = Map.groupBy(list, (s) => s.state);
+  const by = Map.groupBy(list, sessionState);
   const labels = [...by].map(([state, items]) => `${items.length} ${known(state)}`);
   if (runs) labels.push(some(runs, "run"));
-  const shape = by.has("asking") ? "diamond" : by.has("busy") ? "bang" : runs || by.has("working") ? "half" : "ring";
+  const shape = by.has("asking") ? "diamond" : by.has("busy") ? "bang" : runs || by.has("working") || by.has("compacting") ? "half" : "ring";
   const label = labels.join(", ");
   return h("span.proj-status", { title: label, "aria-label": label }, h("i", { class: `shape ${shape} ${TONES[shape]}`, "aria-hidden": "true" }), list.length);
 }
@@ -232,7 +250,7 @@ function activity(p, list) {
 export function sidebar(projects = [], current = null, session = false, currentSessionId = null, add = null) {
   const open = new Map();
   if (projects.length) for (const s of use("/sessions").data?.sessions ?? []) {
-    if (!s?.id) continue;
+    if (!s?.id || (add?.panes?.has(s) && !add.nested.has(s.project_id))) continue;
     if (!open.has(s.project_id)) open.set(s.project_id, []);
     open.get(s.project_id).push(s);
   }
@@ -249,31 +267,154 @@ export function sidebar(projects = [], current = null, session = false, currentS
     add?.redraw?.();
   };
   const expand = ids.every((id) => collapsed.has(id));
-  const header = ids.length > 0 && h("header.projs-head", { "data-key": "projs-head" }, h("span.projs-title", null, "Projects"),
-    h("button.projs-act", { type: "button", onclick: () => fold(ids, () => !expand) }, expand ? "Expand all" : "Collapse all"),
-    ids.length > 1 && ids.includes(current) && h("button.projs-act", { type: "button", title: "Expand only the current project", onclick: () => fold(ids, (id) => id !== current) }, "Current only"));
+  const header = (ids.length > 0 || add?.panes?.size) && h("header.projs-head", { "data-key": "projs-head" }, h("span.projs-title", null, tr("Projects")),
+    ids.length > 0 && h("button.projs-act", { type: "button", onclick: () => fold(ids, () => !expand) }, expand ? tr("Expand all", "모두 펼치기") : tr("Collapse all", "모두 접기")),
+    ids.length > 1 && ids.includes(current) && h("button.projs-act", { type: "button", title: "Expand only the current project", onclick: () => fold(ids, (id) => id !== current) }, tr("Current only", "현재만")));
   const onSession = Boolean(session || currentSessionId);
   const link = (p) => {
     const list = open.get(p.id) ?? [];
     const activeProject = p.id === current;
+    const group = add?.nested?.get(p.id);
+    const rest = group ? list.filter((s) => !add.panes.has(s)) : list;
     const shut = list.length > 0 && collapsed.has(p.id);
     const cls = [activeProject && "here", list.length > 0 && "has-sessions", shut && "is-collapsed"].filter(Boolean).join(" ") || null;
     const above = apart(p, byName.get(p.name));
+    const runs = p.now?.counts?.running;
+    const running = runs > 0 && tr(`${some(runs, "run")} in this project · agents and local or remote jobs starting, running or no longer tracked. Excludes queued work and Pi sessions.`,
+      `프로젝트 작업 ${count(runs)}개 · 시작 중, 실행 중 또는 추적이 끊긴 에이전트와 로컬·원격 작업입니다. 대기 작업과 Pi 세션은 제외합니다.`);
     return h("div", { "data-key": p.id, class: cls },
       h("a.proj-link", { href: to.project(p.id), title: p.root, "aria-current": !activeProject ? null : onSession ? "true" : "page" },
         tile(p.id, p.name), h("span", null, p.name ?? "unknown", above && h("small", null, ` ${above}`)),
+        running && h("span.proj-runs.num", { title: running, "aria-label": running }, icon("jobs"), count(runs)),
         shut && activity(p, list), p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting) : null),
       list.length > 0 && h("button.proj-toggle", { type: "button", "data-key": "toggle", "aria-expanded": String(!shut),
         "aria-label": `${shut ? "Expand" : "Collapse"} sessions for ${known(p.name)}`, onclick: () => fold([p.id], () => !shut) }, icon("down")),
       add?.start && canOpenPi(p) && h("button.proj-add", { type: "button", "data-key": "add", title: "New session",
         "aria-label": `New session in ${known(p.name)}`, "aria-disabled": add.busy ? "true" : null,
         onclick: add.busy ? null : () => add.start(p) }, "+"),
-      !shut && projectSessions(p, list, { activeProject, currentSessionId }));
+      !shut && group,
+      !shut && projectSessions(p, rest, { activeProject, currentSessionId, hasDraft: add?.hasDraft, sessionMenu: add?.sessionMenu }));
   };
   const away = groups.get("Temporary");
   return h("nav.projs", { "aria-label": "Projects" }, header,
-    ["Pinned", "Other"].map((name) => groups.has(name) && [groups.has("Pinned") && h("span.projs-group", { "data-key": `group:${name}` }, name), groups.get(name).map(link)]),
+    ["Pinned", "Other"].map((name) => groups.has(name) && [groups.has("Pinned") && h("span.projs-group", { "data-key": `group:${name}` }, tr(name, name === "Pinned" ? "고정" : "기타")), groups.get(name).map(link)]),
     away && h("details", { "data-key": "temporary" }, h("summary", null, `Temporary (${away.length})`), away.map(link)));
+}
+
+/// Search a snapshot: live updates must not move the selection underneath Enter.
+export function quickSwitch(dialog, links, projects = [], sessions = [], hasDraft, { recent = [], current, commands = [], available = true, stale = false } = {}) {
+  const names = new Map(projects.map((p) => [p.id, p.name]));
+  let scope = "all";
+  const attention = h("small"), total = h("small.jump-total", { role: "status" });
+  const filters = [["all", tr("All", "전체")], ["recent", tr("Recent", "최근")], ["attention", tr("Unread or asking", "안 읽음·질문")],
+    ["busy", tr("Active", "진행 중")], ["draft", tr("Drafts", "초안")], ["pin", tr("Pinned", "고정")]];
+  if (commands.length) filters.push(["command", tr("Tools", "도구")]);
+  const choices = [
+    ...sessions.toSorted((a, b) => pinned(b.id) - pinned(a.id) || (b.last?.at ?? 0) - (a.last?.at ?? 0)).map((s) => ({
+      href: to.session(s.id), name: s.name?.trim() || gist(s.last?.text ?? "") || s.terminal || "Conversation",
+      detail: [pinned(s.id) && tr("Pinned", "고정"), unread(s) && tr("Unread", "읽지 않음"), hasDraft?.(s.id) && tr("Draft"), names.get(s.project_id) || s.directory, s.twice && `PID ${s.pid}`].filter(Boolean).join(" · "),
+      id: s.id, recent: recent.includes(s.id), attention: s.state === "asking" || unread(s),
+      busy: ["working", "compacting", "busy"].includes(sessionState(s)), draft: hasDraft?.(s.id), pin: pinned(s.id),
+      status: sessionState(s), image: "sessions", other: `session ${s.model ?? ""} ${s.id} ${s.terminal ?? ""} ${s.last?.text ?? ""}`,
+    })),
+    ...commands.map(([image, name, run, detail]) => ({ image, name: tr(name), other: name, command: true, run, detail })),
+    ...links.map(([href, name, key]) => ({ href, name: tr(name), other: name, detail: tr("Page", "페이지"), key, image: name === "Overview" ? "home" : name.toLowerCase() })),
+    ...projects.map((p) => ({ href: to.project(p.id), name: known(p.name), detail: p.root || "Project", image: "projects", other: "project" })),
+  ];
+  for (const c of choices) {
+    if (c.id && c.id === current) c.detail = [tr("Current", "현재"), c.detail].filter(Boolean).join(" · ");
+    c.search = clean([c.name, c.detail, c.status, c.other].join(" ")).toLowerCase();
+  }
+  quickList(dialog, {
+    label: tr("Quick switch"), placeholder: tr("Search OMS…", "OMS 검색…"), emptyText: tr("No matches. Change the filter or search.", "결과가 없습니다. 필터나 검색어를 바꿔보세요."),
+    tools(refresh) {
+      const name = tr("Filter results", "결과 필터");
+      const choose = (key) => {
+        scope = key;
+        compact.value = key;
+        buttons.forEach((button, i) => button.setAttribute("aria-pressed", String(filters[i][0] === scope)));
+        refresh();
+      };
+      const compact = h("select", { "aria-label": name, onchange: () => choose(compact.value) },
+        filters.map(([value, label]) => h("option", { value }, label)));
+      const buttons = filters.map(([key, label]) => h("button", { type: "button", "data-scope": key,
+        "aria-pressed": String(scope === key), onclick: () => choose(key) }, label, key === "attention" && attention));
+      return h("div.jump-filters", { role: "group", "aria-label": name }, buttons, compact, total,
+        (!available || stale) && h("small.jump-notice", { role: "status" }, !available
+          ? tr("Session list unavailable. Reopen after connecting.", "세션 목록을 불러오지 못했습니다. 연결 후 다시 여세요.")
+          : tr("Showing saved session status. Reopen after reconnecting.", "마지막 세션 상태입니다. 다시 연결한 뒤 열어 주세요.")));
+    },
+    search(query) {
+      const words = query.split(/\s+/).slice(0, 12);
+      const rank = (c) => c.name.toLowerCase() === query ? 0 : c.name.toLowerCase().startsWith(query) ? 1 : 2;
+      const order = (c) => c.id === current ? recent.length : recent.indexOf(c.id);
+      const hits = choices.filter((c) => words.every((w) => c.search.includes(w)));
+      const waiting = hits.filter((c) => c.attention).length;
+      attention.hidden = !waiting;
+      attention.textContent = waiting ? count(waiting) : "";
+      const matches = scope === "all" ? hits : hits.filter((c) => c[scope]);
+      const n = count(matches.length);
+      total.className = matches.length <= 40 && (matches.length || !hits.length) ? "jump-total brief" : "jump-total";
+      total.textContent = matches.length > 40 ? tr(`First 40 of ${n} · Refine search`, `${n}건 중 첫 40건 · 검색어를 더 입력하세요`)
+        : !matches.length && hits.length ? tr(`${count(hits.length)} in All`, `전체에서 ${count(hits.length)}건`) : tr(`${n} results`, `결과 ${n}건`);
+      return matches.sort((a, b) => rank(a) - rank(b) || (scope === "recent" ? order(a) - order(b) : 0)).slice(0, 40);
+    },
+    render: (c) => [icon(c.image), h("span", null, h("b", null, c.name), h("small", null, c.detail)), c.status ? state(c.status) : c.key && h("kbd", null, `g ${c.key}`)],
+    open: (c) => { if (c.command) c.run(); else location.hash = c.href; },
+  });
+}
+
+/// The keyboard and focus rules are the same for switching pages and finding messages.
+export function quickList(dialog, { label, placeholder, emptyText, search, render, open, tools }) {
+  dialog.setAttribute("aria-label", label);
+  let at = 0, matches = [];
+  const list = h("div.quick-list", { id: "destinations", role: "listbox", "aria-label": label });
+  // Native dialog dismissal restores focus, but not always the caret of a multiline draft.
+  const field = document.activeElement?.closest?.(".write textarea");
+  const caret = field && [field.selectionStart, field.selectionEnd, field.selectionDirection];
+  const close = () => {
+    dialog.close();
+    if (field && document.activeElement === field) field.setSelectionRange(...caret);
+  };
+  const go = (c) => { close(); open(c, input.value.trim().toLowerCase()); };
+  const select = (index) => {
+    list.children[at]?.setAttribute("aria-selected", "false");
+    at = index;
+    const option = list.children[at];
+    if (!option) return input.removeAttribute("aria-activedescendant");
+    input.setAttribute("aria-activedescendant", option.id);
+    option.setAttribute("aria-selected", "true");
+    option.scrollIntoView?.({ block: "nearest" });
+  };
+  const empty = h("p.quiet", { role: "status" }, emptyText);
+  const filter = () => {
+    const query = input.value.trim().toLowerCase();
+    matches = search(query);
+    list.replaceChildren(...matches.map((c, i) => h("div.destination", { id: `dest-${i}`, role: "option", onclick: () => go(c) }, render(c, query))));
+    empty.hidden = !!matches.length;
+    list.hidden = !matches.length;
+    input.setAttribute("aria-expanded", String(!list.hidden));
+    select(0);
+  };
+  const input = h("input", { type: "search", role: "combobox", value: "", maxlength: 200, autocomplete: "off", spellcheck: "false",
+    "aria-label": label, placeholder, "aria-controls": list.id, "aria-autocomplete": "list",
+    oninput: filter, onkeydown: (e) => {
+      if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      // A native search field consumes Escape to clear the query instead of closing the dialog.
+      if (e.key === "Escape") { e.preventDefault(); close(); return; }
+      if (!matches.length) return;
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") select((at + (e.key === "ArrowDown" ? 1 : -1) + matches.length) % matches.length);
+      else if (e.key === "Enter" && !e.repeat) go(matches[at]);
+      else return;
+      e.preventDefault();
+    } });
+  dialog.replaceChildren(h("div.quick-head", null, icon("search"), input,
+    h("button", { type: "button", "aria-label": tr("Close"), onclick: close }, icon("close"))),
+    tools?.(() => { filter(); input.focus(); }), list, empty,
+    h("div.quick-hint", null, tr("↑ ↓ Navigate · Enter Open · Esc Close", "↑ ↓ 이동 · Enter 열기 · Esc 닫기")));
+  filter();
+  dialog.showModal();
+  input.focus();
 }
 
 /// One thing in a list: a mark, what it is, less important facts below, and how it stands at the right.
@@ -314,11 +455,11 @@ export const lastly = (s) => s.last && [s.last.kind === "user" && h("span.quiet"
 export const model = (s) => h("span", { title: known(s.model) }, String(known(s.model)).split("/").at(-1));
 
 /// An open conversation of Pi, with the name of its project where the page does not say it.
-export const sessionRow = (s, where) => line("a.row.session", { class: where ? "" : "alone", href: to.session(s.id), "data-key": `${s.id} ${s.pid}`, title: s.directory }, {
+export const sessionRow = (s, where, split) => line("a.row.session", { class: `${where ? "" : "alone"}${split?.picked ? " picked" : ""}`, href: to.session(s.id), onclick: split?.onclick, "data-key": `${s.id} ${s.pid}`, title: s.directory }, {
   lead: where && tile(s.project_id, where),
-  text: [h("b", null, s.name || where || "Conversation"), (s.name || !where) && where && h("span.quiet", null, ` ${where}`)],
-  meta: [s.last && h("span.last", null, lastly(s)), model(s), s.terminal && `terminal ${s.terminal}`],
-  side: [state(s.state), s.last?.at > 0 && h("span.age", null, when(s.last.at))],
+  text: [h("b", null, s.name || where || tr("Conversation", "이름 없는 세션")), (s.name || !where) && where && h("span.quiet", null, ` ${where}`)],
+  meta: [split?.chip, s.last && h("span.last", null, lastly(s)), model(s), !split && s.terminal && `terminal ${s.terminal}`],
+  side: [state(sessionState(s)), s.last?.at > 0 && h("span.age", null, when(s.last.at))],
 });
 /// Whether Pi can be started in the directory of a project.
 export const opens = (p) => p?.presence === "here" && !p.replaced;
@@ -429,11 +570,12 @@ const PRESENCE = { gone: "directory gone", unreachable: "unreachable", unknown: 
 /// The conversations of Pi that are open in a project and, with a state, those that are in it.
 export const openIn = (p, state) => use("/sessions").data?.sessions.filter((s) => s.project_id === p.id && (!state || s.state === state)) ?? [];
 
-const PI = { asking: ["diamond", "Pi asks"], working: ["half", "Pi works"], busy: ["bang", "Pi is busy"], idle: ["ring", "Pi is idle"] };
+const PI = { asking: ["diamond", "Pi asks"], compacting: ["half", "Pi is compacting context"], working: ["half", "Pi works"], busy: ["bang", "Pi is busy"], idle: ["ring", "Pi is idle"] };
 /// What goes on in a project: its Pi, what is at work or waits for a place, and what failed.
 export function doing(p) {
   const c = p.now?.counts;
-  const pi = Object.keys(PI).find((s) => openIn(p, s).length);
+  const sessions = openIn(p).map(sessionState);
+  const pi = Object.keys(PI).find((s) => sessions.includes(s));
   const failed = (c?.failed || 0) + (c?.commands_failed || 0);
   const all = [
     // Until its Pi was asked, or where that failed, nobody knows.
@@ -477,15 +619,27 @@ const gauge = (q, left) => left !== null && h("progress", { max: 100, value: lef
 /// A reading as old as this says when it was made.
 const STALE = 1800;
 /// The plans of one login, a line each. The one with the least left comes first.
-function login(name, plans) {
+function login(name, plans, compact = false) {
   const all = plans.map((q) => ({ q, ...remains(q) })).sort((a, b) => (a.left ?? 101) - (b.left ?? 101));
   const oldest = Math.min(...plans.map((q) => q.last_at));
-  return h("article.login", { "data-key": name }, h("h3", null, name, now() - oldest > STALE && h("span.age", null, "read ", when(oldest))),
-    all.map(({ q, over, reset, left, words }) => h("div.window", { "data-key": q.window, title: reset === null ? "no reset known" : `${over ? "reset" : "resets"} ${stamp(reset).slice(0, 16)}` },
-      h("span.name", null, q.window), gauge(q, left) || h("span"), h("span.num", null, words), h("span.age", null, reset !== null && (over ? "reset" : age(reset))))));
+  let rows = all;
+  if (compact) {
+    // Show actual buckets, not an average of unrelated model groups.
+    const weekly = (r) => /\b(?:weekly|7d)\b/i.test(r.q.window);
+    const week = all.find(weekly);
+    const other = all.find((r) => !weekly(r));
+    rows = week && other ? [week, other] : all.slice(0, 2);
+  }
+  const hidden = compact ? all.filter((r) => !rows.includes(r)) : [];
+  const label = tr(`Show all ${all.length} limits for ${name}`, `${name} 한도 ${all.length}개 모두 보기`);
+  return h("article.login", { "data-key": name }, h("h3", null, name, now() - oldest > STALE && h("span.age", null, "read ", when(oldest)),
+    hidden.length > 0 && h("button.more-limits", { type: "button", title: label, "aria-label": label, "data-low": hidden.some((r) => r.left !== null && r.left < 15),
+      onclick: () => sheet(tr("All plan limits", "전체 구독 한도"), login(name, plans)) }, `+${hidden.length}`)),
+    rows.map(({ q, over, reset, left, words }) => h("div.window", { "data-key": q.window, title: reset === null ? "no reset known" : `${over ? "reset" : "resets"} ${stamp(reset).slice(0, 16)}` },
+      h("span.name", { title: q.window }, q.window), gauge(q, left) || h("span"), h("span.num", null, left === null ? tr("unknown", "미확인") : words), h("span.age", null, reset !== null && (over ? tr("reset", "초기화") : age(reset))))));
 }
 
-export const logins = (all) => h("div.logins", null, [...new Set(all.map((q) => q.login))].map((name) => login(name, all.filter((q) => q.login === name))));
+export const logins = (all, compact = false) => h("div.logins", null, [...new Set(all.map((q) => q.login))].map((name) => login(name, all.filter((q) => q.login === name), compact)));
 
 export function tokens(u) {
   if (!u) return null;

@@ -614,9 +614,10 @@ impl Collector<'_> {
 
     /// A later turn that dies does not take back the answer of a finished one.
     /// Only a timeout or a crash counts; a stop for money or an error the CLI
-    /// reported stays a failure.
+    /// reported stays a failure. So does a turn that could change files: the patch
+    /// holds what it had done by then, which the answer before it does not tell.
     fn outcome(&mut self, exit: &process::Exit, text: &str, limit: u64) -> Result<()> {
-        let kept = (self.done || self.answered)
+        let kept = (self.done || self.answered && self.call.req.mode() != Mode::Write)
             && !text.is_empty()
             && self.error.is_none()
             && !self.overage;

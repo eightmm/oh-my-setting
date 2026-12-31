@@ -1812,8 +1812,19 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     };
     // Unrelated slow history does not demote peers for a different task kind,
     // whether the requested kind has no history or exact comparable peers.
+    let cost = || {
+        let plan = rig.json(&["run", "--dry-run", "--task-kind", "analysis", "compare"]);
+        plan["choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["provider"] == "codex")
+            .unwrap()["reasons"]
+            .to_string()
+    };
     let unrelated_slow = typed_speed("documentation", 15);
     rig.put(ledger, &unrelated_slow);
+    assert!(cost().contains("28d: no samples"));
     let no_exact = resolve_kind("analysis", None, Some("action_mode"));
     assert_eq!(no_exact["choices"][0]["provider"], "codex", "{no_exact}");
     assert!(!no_exact["choices"].to_string().contains("speed:"));
@@ -1832,6 +1843,68 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     let insulated = resolve_kind("analysis", None, Some("exact"));
     assert_eq!(insulated["choices"][0]["provider"], "codex", "{insulated}");
     assert!(!insulated["choices"].to_string().contains("speed:"));
+    // Costs include rejected work, not just the seven accepted results. Neither
+    // replays nor a different category can inflate the numerator or sample size.
+    let priced = mixed
+        .lines()
+        .map(|line| {
+            let mut row: Value = serde_json::from_str(line).unwrap();
+            if row["task_kind"] == "analysis" {
+                row["selected_effort"] = json!("medium");
+                row["input_tokens"] = json!(if row["id"] == "r0x0" { 900 } else { 100 });
+                row["cached_tokens"] = json!(60);
+                row["cache_write_tokens"] = json!(10);
+                row["output_tokens"] = json!(20);
+            } else if row["id"] == "r0x0" && row["row"] == "verdict" {
+                row["verdict"] = json!("rejected");
+            }
+            format!("{row}\n")
+        })
+        .collect::<String>();
+    rig.put(ledger, &priced);
+    let text = cost();
+    assert!(
+        text.contains("28d: n=8") && text.contains("median wall 63s"),
+        "{text}"
+    );
+    assert!(
+        text.contains("7/8 accepted; worker totals 1600 in (480 read, 80 write), 160 out"),
+        "{text}"
+    );
+    assert!(
+        text.contains("per acceptance (rounded up) 229 in, 23 out"),
+        "{text}"
+    );
+    assert!(text.contains("selected medium: 7/8 accepted"), "{text}");
+    let old: Value = serde_json::from_str(
+        priced
+            .lines()
+            .find(|s| s.contains("r0x0") && s.contains("input_tokens"))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut changed = old.clone();
+    changed["selected_effort"] = json!("high");
+    rig.put(ledger, &format!("{priced}{changed}\n"));
+    assert!(!cost().contains("selected medium:"));
+    for (field, value) in [
+        ("input_incomplete", json!(true)),
+        ("output_incomplete", json!(true)),
+        ("fallbacks", json!(1)),
+        ("continues", json!("previous")),
+        ("input_tokens", json!(u64::MAX)),
+        ("input_tokens", json!(0)),
+    ] {
+        let mut row = old.clone();
+        row[field] = value;
+        rig.put(ledger, &format!("{priced}{row}\n"));
+        assert!(!cost().contains("worker totals"), "{field}");
+    }
+    rig.put(
+        ledger,
+        &priced.replace("\"cached_tokens\":60", "\"cached_tokens\":null"),
+    );
+    assert!(cost().contains("worker totals 1600 in (unknown read, 80 write), 160 out"));
     // Related (non-exact) samples also do not demote by speed.
     rig.put(ledger, &typed_speed("debugging", 15));
     let related_speed = resolve_kind("bug-fix", None, Some("related"));
@@ -1967,6 +2040,39 @@ esac
         assert_eq!(choices[0]["provider"], "agy", "{served}");
         assert!(choices[0]["reasons"].to_string().contains("8/8"));
     }
+}
+
+#[test]
+fn cheap_failures_cannot_lower_the_reservation_for_comparable_successes() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\ntokens = 50\n");
+    let plan = rig.json(&["run", "--dry-run", "--provider", "codex", "compare"]);
+    let now = oms_core::now();
+    let mut history = String::new();
+    for i in 0..17 {
+        let row = json!({"row":"run","id":format!("r{i}"),"provider":"codex","login":"codex",
+            "model":plan["choices"][0]["model"]["id"],"action":"ask","mode":"read_only",
+            "task_kind":"analysis", "status":if i < 9 { "failed" } else { "succeeded" },
+            "created":now-3,"started":now-2,"finished":now,"fallbacks":0,"patch":false,
+            "input_tokens":if i < 9 { 1 } else { 180 }, "output_tokens":20});
+        history.push_str(&format!("{row}\n"));
+    }
+    rig.put(".local/state/oms/usage/runs.jsonl", &history);
+    let mut c = rig.serve();
+    let ask = |kind: &str| json!({"request_root":"b".repeat(32),"provider":"codex", "requirements":{"task_kind":kind}});
+    let denied = c.finish("compare", ask("analysis"));
+    assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Estimated for this start: 200 tokens")
+    );
+    assert!(rig.model_calls().is_empty());
+    assert_eq!(
+        c.finish("different", ask("documentation"))["status"],
+        "succeeded"
+    );
 }
 
 #[test]
@@ -4245,6 +4351,79 @@ fn a_run_goes_on_watching_its_plan_after_a_group_stops_reading_it() {
 }
 
 #[test]
+fn a_scoped_spec_selects_the_live_middle_model_without_overriding_a_request() {
+    let rig = Rig::new();
+    let models: Vec<_> = ["gpt-9-sol", "gpt-9-terra", "gpt-9-luna"]
+        .into_iter()
+        .map(|slug| json!({"slug": slug, "visibility":"list", "supported_reasoning_levels":[{"effort":"low"},{"effort":"medium"}]}))
+        .collect();
+    rig.put("codex.models", &json!({"models":models}).to_string());
+    rig.config("order = [\"codex\"]\n");
+    let mut c = rig.serve();
+    for (profile, model, effort) in [
+        ("fast", "gpt-9-luna", "low"),
+        ("scoped", "gpt-9-terra", "medium"),
+        ("balanced", "gpt-9-sol", "medium"),
+    ] {
+        let plan = c
+            .call(
+                "route.resolve",
+                json!({"action":"delegate", "profile":profile, "task":"same task", "cwd":rig.repo}),
+            )
+            .unwrap();
+        let choice = &plan["choices"][0];
+        assert_eq!(choice["model"]["id"], model, "{plan}");
+        assert_eq!(choice["effort"], effort, "{plan}");
+    }
+    for action in ["delegate", "review"] {
+        let plan = c
+            .call(
+                "route.resolve",
+                json!({"action":action,"task":"same task", "cwd":rig.repo}),
+            )
+            .unwrap();
+        assert_eq!(plan["choices"][0]["model"]["id"], "gpt-9-terra", "{plan}");
+        assert_eq!(plan["choices"][0]["effort"], "medium");
+    }
+    let plan = c.call("route.resolve", json!({"action":"ask", "profile":"scoped", "task":"same task", "provider":"codex", "model":"gpt-9-sol", "effort":"low", "cwd":rig.repo})).unwrap();
+    assert_eq!(plan["choices"][0]["model"]["id"], "gpt-9-sol");
+    assert_eq!(plan["choices"][0]["effort"], "low");
+    let cli = rig.cli(&["run", "--dry-run", "--profile", "scoped", "x"]);
+    assert!(
+        cli.status.success() && String::from_utf8_lossy(&cli.stdout).contains("gpt-9-terra"),
+        "{cli:?}"
+    );
+}
+
+#[test]
+fn a_broker_cannot_automatically_reuse_an_older_origin_release() {
+    let rig = Rig::new();
+    rig.config("order = [\"kiro\", \"claude\"]\n");
+    rig.put("claude.models", &json!({"type":"control_response","response":{"request_id":"0","response":{"models":[{"value":"sonnet","displayName":"Sonnet 9.1"}]}}}).to_string());
+    let mut c = rig.serve();
+    let mut req = json!({"action":"ask","task":"explain", "cwd":rig.repo,"details":true});
+    let plan = c.call("route.resolve", req.clone()).unwrap();
+    assert_eq!(plan["choices"][0]["provider"], "claude", "{plan}");
+    req["provider"] = json!("kiro");
+    let plan = c.call("route.resolve", req.clone()).unwrap();
+    assert!(plan["refusal"].is_string(), "{plan}");
+    assert!(
+        plan["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["model"] == "claude-sonnet-9" && r["automatic_exclusion"].is_string()),
+        "{plan}"
+    );
+    req["model"] = json!("claude-sonnet-9");
+    let plan = c.call("route.resolve", req).unwrap();
+    assert_eq!(
+        plan["choices"][0]["model"]["id"], "claude-sonnet-9",
+        "{plan}"
+    );
+}
+
+#[test]
 fn superseded_models_are_removed_from_the_catalog_and_routing() {
     let rig = Rig::new();
     let old = "gpt-9.9-sol";
@@ -4301,7 +4480,7 @@ fn superseded_models_are_removed_from_the_catalog_and_routing() {
         assert!(!view.to_string().contains(old), "{view}");
         assert!(view.to_string().contains(newest), "{view}");
     }
-    for profile in ["fast", "balanced", "deep"] {
+    for profile in ["fast", "scoped", "balanced", "deep"] {
         let plan = c
             .call(
                 "route.resolve",
@@ -4324,9 +4503,10 @@ fn superseded_models_are_removed_from_the_catalog_and_routing() {
 fn softer_quota_headroom_breaks_an_equal_unnamed_delegate_tie() {
     let rig = Rig::new();
     rig.config("order = [\"codex\", \"agy\"]\n");
+    // 75% versus AGY's 0.95 remaining is exactly the 20-point boundary.
     rig.put(
         "codex.limits",
-        r#"{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":35,"windowDurationMins":10080,"resetsAt":4102444800},"credits":{"hasCredits":false}}}}"#,
+        r#"{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":25,"windowDurationMins":10080,"resetsAt":4102444800},"credits":{"hasCredits":false}}}}"#,
     );
     let agy_usage = |gemini_left: f64, three_p_left: f64| {
         json!({"status":"SUCCESS","command":{"data":{"groups":[

@@ -10,6 +10,7 @@ if [[ ${1-} != --inside ]]; then
     exec python3 -I scripts/scratch.py --in-place bash scripts/check.sh --inside
 fi
 [[ ${TMPDIR-} == /tmp && /tmp -ef ${OMS_CHECK_TEMP:-/dev/null} && $OMS_CHECK_TEMP == "$PWD"/target/check-* ]] || exit 1
+plain=$OMS_CHECK_TEMP/plain
 unset OMS_CHECK_TEMP
 
 want=v$(<.node-version) have=$(node --version || true)
@@ -43,8 +44,19 @@ node --test tests/web.mjs tests/structure.mjs
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
+# Another build can replace debug/oms during the Pi suite. Keep this gate's
+# plain binary for both Pi and the install checks, in the gate's own scratch.
+built=$CARGO_TARGET_DIR/debug/oms
+mkdir -p "$plain/debug"
+ln "$built" "$plain/debug/oms"
+if "$plain/debug/oms" web --help >/dev/null 2>&1; then
+    echo 'check: expected the plain CLI, but a web build replaced it' >&2
+    exit 1
+fi
+if [[ ${OMS_TEST_BIN:-$built} == "$built" ]]; then export OMS_TEST_BIN=$plain/debug/oms; fi
+
 cd extensions/pi
 [ -d node_modules ] || npm ci --ignore-scripts --no-audit --no-fund
 npm run --silent typecheck
 npm test --silent
-../../tests/install.sh
+CARGO_TARGET_DIR=$plain ../../tests/install.sh

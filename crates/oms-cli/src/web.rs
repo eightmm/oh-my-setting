@@ -43,6 +43,7 @@ mod picture;
 mod project;
 mod shown;
 mod snapshot;
+mod studio;
 mod tail;
 mod talk;
 mod today;

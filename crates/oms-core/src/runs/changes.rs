@@ -248,12 +248,36 @@ impl Manager {
             text
         };
         // The first and the last say most; long ones between them give way.
-        let mut tasks: Vec<String> = row.iter().rev().map(asked).collect();
-        while tasks.len() > 2 && tasks.iter().map(String::len).sum::<usize>() > MAX_TASK {
-            tasks.remove(1);
+        // Collapse only consecutive identical requests without steering or redaction.
+        // Keep the repeat count attached so trimming cannot leave a dangling reference.
+        let mut tasks = Vec::new();
+        for group in row
+            .chunk_by(|a, b| {
+                a.task.trim().len() > 48
+                    && a.task == b.task
+                    && a.instructions.is_empty()
+                    && b.instructions.is_empty()
+                    && !a.task.contains(scrub::MARK)
+            })
+            .rev()
+        {
+            let mut text = asked(&group[0]);
+            if group.len() > 1 {
+                text.push_str(&format!(
+                    "\n[Same request {} times in succession]",
+                    group.len()
+                ));
+            }
+            tasks.push(text);
         }
-        if tasks.len() < row.len() {
-            let gone = row.len() - tasks.len();
+        let mut bytes = tasks.iter().map(String::len).sum::<usize>();
+        let mut gone = 0;
+        while tasks.len() - gone > 2 && bytes > MAX_TASK {
+            gone += 1;
+            bytes -= tasks[gone].len();
+        }
+        if gone > 0 {
+            tasks.drain(1..=gone);
             tasks.insert(1, format!("\n\n({gone} later ones are left out here)"));
         }
         out.push_str(&tasks.concat());

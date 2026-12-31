@@ -1,5 +1,5 @@
 // Never attach a parsed node, URL, style or event handler supplied by a report.
-import { h } from "./dom.js";
+import { h, svg } from "./dom.js";
 
 const MAX = 20_000;
 const ALLOW = new Set(("div section article header footer h2 h3 h4 h5 h6 p blockquote pre hr figure figcaption " +
@@ -65,25 +65,72 @@ function csv(text) {
       while (i < text.length && !",\r\n".includes(text[i])) i++;
       value = text.slice(start, i);
     }
-    const tag = rows.length ? "td" : "th";
-    cells.push(h(tag, null, value));
+    cells.push(value);
     if (text[i] === ",") {
       if (++i < text.length) continue;
-      cells.push(h(tag));
+      cells.push("");
     }
     if (text[i] === "\r") i++;
     if (text[i] === "\n") i++;
-    rows.push(h("tr", null, cells));
+    rows.push(cells);
     cells = [];
     nodes++;
   }
-  return h("div.report-content.csv", null, table(h("table", null, h("thead", null, rows.shift()), h("tbody", null, rows))));
+  const headers = rows.shift();
+  const body = h("tbody"), stats = h("output"), chart = h("div.csv-plot");
+  const filter = h("input", { type: "search", maxlength: 160, placeholder: "Filter rows", "aria-label": "Filter rows" });
+  const metric = h("select", { "aria-label": "Plot column" }, h("option", null, "Plot column…"),
+    headers.map((s, i) => h("option", null, `${i + 1} · ${s.slice(0, 60)}`)));
+  let column = -1, ascending = true;
+  const headings = headers.map((label, i) => h("th", null, h("button", { type: "button", onclick: () => {
+    if (column !== i) { column = i; ascending = true; }
+    else if (ascending) ascending = false;
+    else column = -1;
+    display();
+  } }, label || `#${i + 1}`)));
+  function number(value) {
+    const s = value?.trim();
+    if (!s || !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?$/i.test(s)) return null;
+    return Number.isFinite(+s) ? +s : null;
+  }
+  function display() {
+    const q = filter.value.toLowerCase();
+    const visible = rows.filter((row) => !q || row.some((s) => s.toLowerCase().includes(q)));
+    headings.forEach((th, i) => th.setAttribute("aria-sort", i !== column ? "none" : ascending ? "ascending" : "descending"));
+    if (column >= 0) {
+      const numeric = visible.every((r) => !r[column]?.trim() || number(r[column]) !== null);
+      visible.sort((a, b) => {
+        const x = a[column], y = b[column];
+        if (!x?.trim() || !y?.trim()) return Number(!x?.trim()) - Number(!y?.trim());
+        return (ascending ? 1 : -1) * (numeric ? Number(x) - Number(y) : x.localeCompare(y));
+      });
+    }
+    body.replaceChildren(...visible.map((row) => h("tr", null, row.map((s) => h("td", null, s)))));
+    stats.textContent = `${visible.length}/${rows.length} rows`;
+    chart.replaceChildren();
+    if (!metric.selectedIndex) return;
+    const values = visible.map((r) => number(r[metric.selectedIndex - 1]));
+    const data = values.filter((n) => n !== null);
+    stats.textContent += ` · ${data.length} numeric`;
+    if (!data.length) return;
+    const min = Math.min(...data), max = Math.max(...data), scale = Math.max(Math.abs(min), Math.abs(max)) || 1;
+    const mean = data.reduce((s, n) => s + n / scale, 0) / data.length * scale;
+    stats.textContent += ` · min ${min} · mean ${Number(mean.toPrecision(6))} · max ${max}`;
+    const y = (n) => min === max ? 40 : 76 - 72 * (n / scale - min / scale) / (max / scale - min / scale);
+    const points = values.flatMap((n, i) => n === null ? [] : [svg("circle", { cx: 4 + 312 * i / Math.max(1, values.length - 1), cy: y(n), r: 2 }, svg("title", {}, `Row ${i + 1}: ${n}`))]);
+    chart.append(svg("svg", { viewBox: "0 0 320 80", role: "img", "aria-label": "Numeric values by displayed row, scaled from minimum to maximum" }, ...points));
+  }
+  filter.oninput = metric.onchange = display;
+  display();
+  return h("div.report-content.csv", null, h("div.csv-options", null, filter, metric), stats, chart,
+    table(h("table", null, h("thead", null, h("tr", null, headings)), body)));
 }
 
 export function report(kind, text) {
   if (typeof text !== "string" || new TextEncoder().encode(text).length > 2 * 1024 * 1024) throw Error("Expected text up to 2 MiB.");
   text = text.replace(/^\uFEFF/, "");
   if (!text.trim()) throw Error("The report is empty.");
+  if (kind === "markdown") return import("./md.js").then(({ markdown }) => markdown(text));
   if (kind === "text") return h("div.report-content", null, h("pre", { tabindex: "0" }, text));
   if (kind === "js") return import("./plot.js").then(({ plot }) => plot(text));
   if (["xyz", "mol", "sdf", "pdb", "cif"].includes(kind)) {

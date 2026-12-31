@@ -104,6 +104,9 @@ struct Ran {
     /// Cost route only, when the provider didn't identify the served variant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     unconfirmed_selection: Option<Box<str>>,
+    /// Requested reasoning level on the final route, not measured reasoning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selected_effort: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_config: Option<String>,
     action: Action,
@@ -367,6 +370,11 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         provider: provider.into(),
         model: model.map(Box::from),
         unconfirmed_selection: unconfirmed.map(Box::from),
+        selected_effort: run
+            .effort
+            .as_deref()
+            .filter(|s| s.len() <= 24 && identifier(s))
+            .map(Box::from),
         local_config: run.local_config.clone(),
         action: run.action,
         mode: run.mode,
@@ -730,6 +738,9 @@ struct Cost {
     elapsed: Vec<u64>,
     input: Vec<u64>,
     unsuccessful: usize,
+    judged: Share,
+    tokens: Option<Usage>,
+    efforts: std::collections::BTreeMap<Box<str>, Share>,
 }
 
 impl Share {
@@ -810,10 +821,43 @@ impl Cost {
                 median(&mut self.input)
             ),
         };
-        format!(
+        let mut text = format!(
             "28d: n={n}{caution}, {} unsuccessful, median wall {seconds}s, {input}",
             self.unsuccessful
-        )
+        );
+        // Include the cost of rejections. Never present a partial subtotal
+        // alongside a denominator that describes a different population.
+        if self.judged.of >= ENOUGH
+            && self.judged.of as usize == n
+            && let Some(t) = self.tokens
+            && !t.input_incomplete
+            && !t.output_incomplete
+        {
+            let show = |v: Option<u64>| v.map_or_else(|| "unknown".into(), |n| n.to_string());
+            text.push_str(&format!(
+                ", {}/{n} accepted; worker totals {} in ({} read, {} write), {} out",
+                self.judged.yes,
+                t.input_tokens,
+                show(t.cached_read_tokens()),
+                show(t.valid_write()),
+                t.output_tokens
+            ));
+            if self.judged.yes > 0 {
+                let accepted = u64::from(self.judged.yes);
+                text.push_str(&format!(
+                    "; per acceptance (rounded up) {} in, {} out",
+                    t.input_tokens.div_ceil(accepted),
+                    t.output_tokens.div_ceil(accepted)
+                ));
+            }
+        }
+        for (effort, share) in self.efforts.iter().filter(|(_, s)| s.of >= ENOUGH).take(6) {
+            text.push_str(&format!(
+                "; selected {effort}: {}/{} accepted",
+                share.yes, share.of
+            ));
+        }
+        text
     }
 }
 
@@ -823,6 +867,19 @@ pub(crate) type RouteKey = (String, String, Option<String>);
 type RouteCosts = HashMap<RouteKey, String>;
 
 impl Ran {
+    fn usage(&self) -> Usage {
+        Usage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            input_incomplete: self.input_incomplete,
+            output_incomplete: self.output_incomplete,
+            cached_tokens: self.cached_tokens.unwrap_or_default(),
+            cached_tokens_known: self.cached_tokens.map(|_| true),
+            cache_write_tokens: self.cache_write_tokens,
+            credits: self.credits,
+        }
+    }
+
     /// Wait and execution share one boundary. Neither is observable if
     /// start is missing or outside the recorded local interval.
     fn phases(&self) -> Option<(i64, i64)> {
@@ -912,13 +969,34 @@ impl Recent {
                 && !r.output_incomplete
                 && let Some(n) = r.input_tokens.checked_add(r.output_tokens)
             {
-                samples.entry(key).or_insert_with(Vec::new).push(n);
+                let (all, fresh) = samples
+                    .entry(key)
+                    .or_insert_with(|| (Vec::new(), Vec::new()));
+                all.push(n);
+                if r.status == RunStatus::Succeeded
+                    && r.continues.is_none()
+                    && r.fallbacks == 0
+                    && self
+                        .kind
+                        .as_deref()
+                        .is_none_or(|kind| r.task_kind.as_deref() == Some(kind))
+                {
+                    fresh.push(n);
+                }
             }
         }
         samples
             .into_iter()
-            .filter(|(_, v)| v.len() >= ENOUGH as usize)
-            .map(|(key, mut v)| (key, median(&mut v)))
+            .filter(|(_, (all, _))| all.len() >= ENOUGH as usize)
+            .map(|(key, (mut all, mut fresh))| {
+                // Cheap failures must not drown out the cost of doing the work.
+                // Never lower an existing reservation or add the two samples.
+                let mut estimate = median(&mut all);
+                if fresh.len() >= ENOUGH as usize && fresh.len() < all.len() {
+                    estimate = estimate.max(median(&mut fresh));
+                }
+                (key, estimate)
+            })
             .collect()
     }
 
@@ -932,8 +1010,31 @@ impl Recent {
 
 pub(crate) fn costs(recent: &Recent) -> RouteCosts {
     let mut costs = HashMap::new();
-    for (key, r, _, _) in recent.routes() {
+    for (key, r, verdict, _) in recent.routes() {
+        if recent.kind.is_some() && r.task_kind.as_deref() != recent.kind.as_deref() {
+            continue;
+        }
         let cost = costs.entry(key).or_insert_with(Cost::default);
+        // Only compare fresh, single-route work of the requested kind.
+        if recent.kind.is_some()
+            && r.continues.is_none()
+            && r.fallbacks == 0
+            && let Some(accepted) = adoption(r, verdict)
+        {
+            if let Some(level) = &r.selected_effort
+                && level.len() <= 24
+                && identifier(level)
+            {
+                cost.efforts
+                    .entry(level.clone())
+                    .or_default()
+                    .count(accepted);
+            }
+            if r.input_tokens > 0 {
+                cost.judged.count(accepted);
+                Usage::record(&mut cost.tokens, r.usage());
+            }
+        }
         cost.elapsed.push((r.finished - r.created) as u64);
         cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
         // Older rows used zero for an absent provider report.

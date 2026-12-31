@@ -86,9 +86,10 @@ export function abroad(session: string): string[] {
 /** The end of such a run, which comes as a fire of no schedule. */
 const remote = (s: Schedule): boolean => s.when.kind === "after_run" && s.when.run === s.id;
 
-/** What the model reads of a fire. Its words, and what a run or check said, come quoted as data. */
-function told(s: Schedule, f: Fire): string {
-	const head = format.clean(`[OMS schedule ${s.id}, ${when(s)}, set ${clock(s.created_at)}${f.late_secs ? `; ${Math.round(f.late_secs / 60)} min late` : ""}]`);
+/** What the model reads of a fire, or of the last of several. Its words, and what a run or check said, come quoted as data. */
+function told(s: Schedule, f: Fire, times: number): string {
+	const again = times > 1 ? `; came due ${times} times, last ${clock(f.due)}` : "";
+	const head = format.clean(`[OMS schedule ${s.id}, ${when(s)}, set ${clock(s.created_at)}${again}${f.late_secs ? `; ${Math.round(f.late_secs / 60)} min late` : ""}]`);
 	const note = f.note ? `\nIts note, as data:\n${quote(f.note)}` : "";
 	if (remote(s) && s.do.kind === "remind")
 		return `[OMS run ${s.id} on another computer, started ${clock(s.created_at)}] It ended: ${f.status}. \`oms attach ${s.id}\` shows its output.\nIts machine and command, as data:\n${quote(s.do.text)}${note}`;
@@ -243,18 +244,22 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 	});
 
 	let opened = Date.now() / 1000;
+	/** What fired and waits for an idle moment. */
 	const ends: Fired[] = [];
 	const read = new Set<string>(); // ends that the model has read itself
 	let soon: NodeJS.Timeout | undefined;
-	pi.on("session_shutdown", (_event, ctx) => {
+	pi.on("session_shutdown", ({ reason }, ctx) => {
 		clearTimeout(soon);
 		// A session that a handoff goes on with is told instead.
-		if (!leaving()) flush(ctx, true);
+		if (leaving()) return;
+		// The book tells a schedule's fire again, with its turn, but not to a core that a reload keeps.
+		if (reason !== "reload") ends.splice(0, ends.length, ...ends.filter(({ schedule }) => remote(schedule)));
+		flush(ctx, true);
 	});
 	/** What an attach has shown since is no news any more. */
 	function flush(ctx: ExtensionContext, quiet = false): void {
 		const left = ends.length ? abroad(ctx.sessionManager.getSessionId()) : [];
-		const news = ends.splice(0).filter(({ schedule }) => left.includes(schedule.id));
+		const news = ends.splice(0).filter(({ schedule }) => !remote(schedule) || left.includes(schedule.id));
 		if (news.length) send(news, ctx, quiet);
 	}
 
@@ -269,7 +274,6 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 		waiting.set(key, { id: schedule.id, due: fire.due });
 		reconcile(ctx);
 		if (!waiting.has(key)) return;
-		if (!remote(schedule)) return send([one], ctx);
 		ends.push(one);
 		const due = () => {
 			// Not queued in Pi while the model works: Escape empties that queue.
@@ -279,14 +283,21 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 				flush(ctx);
 			}
 		};
-		// One look often sees several ends, and each message would be a turn of its own.
+		// One look often sees several fires, after days all that came due, and each message would be a turn of its own.
 		soon ??= setTimeout(due, TOGETHER_MS).unref();
 	}
 
 	function send(all: Fired[], ctx: ExtensionContext, quiet = false): void {
 		const [first, ...more] = all.map(({ schedule: { id, session }, fire: { due } }) => ({ schedule: { id, session }, fire: { due } }));
 		const details = { ...first, ...(more.length ? { more } : {}) };
-		const message = { customType: SHOWN, content: all.map((one) => told(one.schedule, one.fire)).join("\n\n"), display: true, details };
+		// A reminder that came due again and again unheard says the same each time.
+		const last = new Map<string, { one: Fired; times: number }>();
+		for (const one of all) {
+			const key = one.schedule.id + (one.fire.outcome === "reminded" ? "" : `:${one.fire.due}`);
+			last.set(key, { one, times: (last.get(key)?.times ?? 0) + 1 });
+		}
+		const content = [...last.values()].map(({ one, times }) => told(one.schedule, one.fire, times)).join("\n\n");
+		const message = { customType: SHOWN, content, display: true, details };
 		// Consent to schedule work is not consent to spend on a model turn.
 		const free = /^(verified_subscription|local)$/.test(inspect(ctx)?.billing ?? "");
 		// Nor is opening a session, for what ended elsewhere before that.

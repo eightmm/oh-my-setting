@@ -627,9 +627,10 @@ impl Manager {
             )));
         }
         if same {
-            // As hard as before, unless the caller says otherwise.
+            // A new quality request should not be masked by the last turn's low effort.
             if req.effort.is_none()
                 && req.profile.is_none()
+                && req.requirements.preference != Some(crate::types::Preference::QualityFirst)
                 && (req.model.is_none() || req.model == old.model)
             {
                 req.effort = old.effort.take();

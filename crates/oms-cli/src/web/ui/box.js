@@ -28,9 +28,14 @@ export function previewWords(text) {
 const PLACE = "oms-box ";
 const kept = new Map();
 try {
-  for (const name of Object.keys(sessionStorage).filter((k) => k.startsWith(PLACE)))
-    kept.set(name.slice(PLACE.length), JSON.parse(sessionStorage.getItem(name)));
-} catch { /* then nothing was kept */ }
+  for (const name of Object.keys(sessionStorage).filter((k) => k.startsWith(PLACE))) {
+    try {
+      const r = JSON.parse(sessionStorage.getItem(name));
+      if (typeof r?.draft === "string" && Array.isArray(r.sent) && r.sent.every((m) => typeof m?.id === "string")
+        && (r.pictures == null || Array.isArray(r.pictures))) kept.set(name.slice(PLACE.length), r);
+    } catch { /* One damaged record must not hide other drafts. */ }
+  }
+} catch { /* session storage is unavailable */ }
 /// Messages on their way now. One that was so before a reload may have arrived.
 const flying = new Set();
 for (const { sent } of kept.values()) for (const m of sent) {
@@ -44,6 +49,8 @@ let looks = 0;
 
 const empty = (r) => !r.draft && !r.pictures?.length && !r.sent.length;
 function keep(key) {
+  // Split drafts belong to a specific Pi boot and never go into sessionStorage.
+  if (typeof key === "object") return;
   const r = kept.get(key);
   try {
     if (!empty(r)) sessionStorage.setItem(PLACE + key, JSON.stringify(r));
@@ -53,6 +60,7 @@ function keep(key) {
 }
 
 function record(key) {
+  if (typeof key === "object") return key;
   // The one used last stands last.
   const r = kept.get(key) ?? { draft: "", id: null, said: null, sent: [] };
   kept.delete(key);
@@ -66,11 +74,20 @@ function record(key) {
   return r;
 }
 
+/// Navigation only needs to know whether a draft exists. Never expose its contents.
+export function hasDraft(key) {
+  const r = kept.get(key);
+  return Boolean(r?.draft || r?.pictures?.length);
+}
+
 /// A login clears what the browser kept.
 export const putBack = () => [...kept.keys()].forEach(keep);
 /// Who logs out leaves no text behind.
 export function drop() {
-  for (const key of kept.keys()) try { sessionStorage.removeItem(PLACE + key); } catch { /* as above */ }
+  try {
+    // Include entries skipped during recovery, such as a damaged draft.
+    for (const name of Object.keys(sessionStorage)) if (name.startsWith(PLACE)) sessionStorage.removeItem(name);
+  } catch { /* as above */ }
   kept.clear();
 }
 
@@ -87,6 +104,13 @@ export function write(key, words, project) {
   if (project) r.project = project;
   keep(key);
   ready = key;
+}
+// A handoff must not overwrite, exceed the limit, or race a pending send in the other box.
+export function handoff(key, text) {
+  const target = record(key);
+  if (target.sent.some((m) => flying.has(m.id)) || bytes(join(target.draft, text)) > MESSAGE) return false;
+  write(key, text);
+  return true;
 }
 /// Takes what stands in one box to another.
 export function move(from, to, project) {
@@ -155,6 +179,12 @@ export class Box {
     this.open = new WeakSet(); // pending bubbles; never part of the stored draft
   }
 
+  discard() {
+    this.closeVoice();
+    Object.assign(this.r, { draft: "", pictures: [], sent: [], id: null, put: null, said: null });
+    keep(this.key);
+  }
+
   get dictating() { return Boolean(this.voice?.rec || this.pendingWords); }
 
   closeVoice() {
@@ -164,16 +194,15 @@ export class Box {
   }
 
   dictated(words) {
-    if (this.composing) { this.pendingWords = words; return; }
-    this.pendingWords = null;
     const { r } = this;
-    const text = r.draft + (r.draft && !/\s$/.test(r.draft) ? " " : "") + words;
-    if (bytes(text) > this.limit) {
-      r.said = `Dictation not added: the draft would exceed ${this.limit / 1024} KiB.`;
-      return;
-    }
+    const phrase = this.pendingWords ? `${this.pendingWords} ${words}` : words;
+    const text = spoken(r.draft, phrase);
+    if (bytes(text) > this.limit) return false;
+    if (this.composing || this.pendingWords) { this.pendingWords = phrase; return true; }
+    this.insert = this.past = null;
     Object.assign(r, { draft: text, id: null });
     keep(this.key);
+    return true;
   }
 
   /// The project of its conversation, which nobody can ask for once that is closed.
@@ -192,7 +221,53 @@ export class Box {
   /// What stands in the box: while it is sent for the first time, the message itself.
   text() {
     const m = this.way;
-    return m && !m.doubt ? m.text : this.r.draft;
+    return m && !m.doubt && !m.snapshot ? m.text : this.r.draft;
+  }
+
+  addPrompt(words, kind = "Prompt") {
+    const { r } = this;
+    if (!words) r.said = "Could not load the full prompt. Your draft is unchanged.";
+    else if (r.draft.endsWith(words)) { ready = this.key; tell(`${kind} already in draft.`); }
+    else if (bytes(join(r.draft, words)) > this.limit) r.said = `${kind} not added: the draft would exceed ${this.limit / 1024} KiB.`;
+    else {
+      const { draft, put } = r;
+      this.past = r.said = null;
+      write(this.key, words);
+      this.insert = { draft, put, after: r.draft, kind };
+      tell(`${kind} added to draft.`);
+    }
+    this.draw();
+    return !!words && r.draft.endsWith(words);
+  }
+
+  // One local undo only. Never replace edits, a different draft, or its current attachments.
+  undoInsert() {
+    const { r, insert } = this;
+    if (!insert || r.draft !== insert.after || this.off || this.way || this.composing || this.dictating) return;
+    Object.assign(r, { draft: insert.draft, put: insert.put, id: null });
+    this.insert = null;
+    keep(this.key);
+    ready = this.key;
+    this.draw();
+    tell("Draft restored.");
+  }
+
+  /// Browse only prompts already loaded in this conversation. Never keep another copy on disk.
+  recall(e) {
+    if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return false;
+    if (!this.history || this.way || this.dictating || this.adding || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return false;
+    const { r, el } = this;
+    if (!r.draft && e.key === "ArrowUp") this.past = { words: ["", ...this.history()], at: 0 };
+    const p = this.past;
+    if (!p || p.words[p.at] !== r.draft || (r.draft && (el.selectionStart !== el.selectionEnd || el.selectionEnd !== r.draft.length))) return false;
+    const at = p.at + (e.key === "ArrowUp" ? 1 : -1);
+    if (at < 0 || at >= p.words.length) return false;
+    p.at = at;
+    Object.assign(r, { draft: p.words[at], put: null, id: null, said: null });
+    keep(this.key);
+    ready = this.key;
+    this.draw();
+    return true;
   }
 
   /// A slash shortcut never goes through the message queue, including on retry.
@@ -216,7 +291,9 @@ export class Box {
     }
     const { r } = this;
     if (this.dictating || this.way || this.adding || !r.draft.trim() || bytes(r.draft) > this.limit) return;
+    if (this.off || r.busy) return;
     if (this.command && /^[!/]/.test(r.draft.trim())) return this.shortcut(r.draft.trim());
+    if (this.targeted) return this.targeted();
     r.sent = r.sent.filter((m) => !TOLD.includes(m.state));
     if (r.sent.length >= OPEN) {
       r.said = `Not sent: ${OPEN} messages above are not settled. Put one aside first.`;
@@ -226,14 +303,27 @@ export class Box {
     }
     const m = { id: r.id ?? random(), text: r.draft, ...(r.pictures?.length && { pictures: r.pictures }), at: Date.now(), ...(this.twice && { when, boot: this.boot }) };
     r.sent.push(m);
+    this.insert = this.past = null;
     Object.assign(r, { draft: "", pictures: [], id: null, said: null });
     this.goes();
     await this.send(m);
   }
 
+  /// Only the receipt survives a reload. Neither the draft nor the retry queue holds terminal output.
+  shareScreen(text, when) {
+    if (this.targeted || !this.twice || this.off || this.way || this.adding || this.dictating || this.composing || this.r.sent.length >= OPEN) return false;
+    if (!text || bytes(text) > this.limit) return false;
+    const m = { id: random(), text: "Terminal snapshot", snapshot: true, at: Date.now(), when, boot: this.boot };
+    this.r.said = null;
+    this.r.sent.push(m);
+    this.goes();
+    void this.send(m, text);
+    return true;
+  }
+
   /// Sends it once. An `m.doubt` tells that an earlier try may have arrived.
-  async send(m) {
-    if (this.way) return;
+  async send(m, snapshot) {
+    if (this.way || (m.snapshot && !snapshot)) return;
     const { r } = this;
     flying.add(m.id);
     m.state = "sending";
@@ -243,7 +333,7 @@ export class Box {
     let got = null;
     let failed = null;
     try {
-      const body = { id: m.id, text: m.text, ...(this.twice && { when: m.when }), ...(first && { first }) };
+      const body = { id: m.id, text: snapshot ?? m.text, ...(this.twice && { when: m.when }), ...(first && { first }) };
       for (const { id, name } of m.pictures ?? []) {
         if (name) (body.files ??= []).push({ id, name });
         else (body.pictures ??= []).push(id);
@@ -275,6 +365,11 @@ export class Box {
       Object.assign(m, { state: "unsure", looked: true, why });
       return;
     }
+    if (m.snapshot) {
+      this.aside(m);
+      this.r.said = `Terminal snapshot not sent: ${sentence(why)}.`;
+      return;
+    }
     const room = this.back(m);
     const same = this.r.draft === m.text && (this.r.pictures?.length ?? 0) === (m.pictures?.length ?? 0);
     Object.assign(this.r, { id: fresh || !same ? null : m.id, said: `Not sent: ${sentence(why)}.${room}` });
@@ -298,20 +393,21 @@ export class Box {
     const room = Math.max(0, PICTURES - (r.pictures?.length ?? 0) - this.adding);
     const now = Array.from({ length: Math.min(room, files.length) }, (_, i) => files[i]);
     r.said = now.length < files.length ? `At most ${PICTURES} attachments go with one message.` : null;
-    adding.set(this.key, this.adding + now.length);
+    if (now.length) adding.set(this.key, this.adding + now.length);
     this.draw();
     // One after the other: a phone has little memory.
     for (const f of now) {
       try {
         if (f.type.startsWith("image/") && !this.sees) throw Error(this.sees === null
           ? "This Pi takes no pictures yet: type /reload in its terminal" : "The model of this conversation sees no pictures");
-        if (kept.get(this.key) === r && !this.off) {
+        if ((this.key === r || kept.get(this.key) === r) && !this.off) {
           const item = await give(f);
           r.pictures = [...(r.pictures ?? []), item];
           r.id = null;
         }
       } catch (e) { r.said = `Not added: ${sentence(e.message)}.`; }
-      adding.set(this.key, this.adding - 1);
+      if (this.adding <= 1) adding.delete(this.key);
+      else adding.set(this.key, this.adding - 1);
       if (kept.get(this.key) === r) keep(this.key);
       this.draw();
     }
@@ -368,20 +464,21 @@ export class Box {
       return h("div.mine", { "data-key": m.id },
         this.words(m),
         added(m.pictures),
-        note(tone, text),
+        note(tone, m.snapshot && offer === "again" ? "Delivery uncertain. Check Pi before sharing again." : text),
         (offer || DONE.includes(m.state) || !this.twice) && m.state !== "sending" && h("div.tools", null,
-          offer === "again" && button("Send again", () => this.send(m), off || this.way || this.dictating),
-          offer === "back" && button("Back into the box", act(() => { r.said = this.back(m).trim() || null; }), this.way),
+          !m.snapshot && offer === "again" && button("Send again", () => this.send(m), off || this.way || this.dictating),
+          !m.snapshot && offer === "back" && button("Back into the box", act(() => { r.said = this.back(m).trim() || null; }), this.way),
           button(offer ? "Put aside" : "Close", act(() => this.aside(m)))));
     });
   }
 
   /// Nothing can be sent while it is `off`. `when` is asked at the moment of sending.
-  render({ label, hint, name = "Send", off = false, when = () => "now", sees, foot, actions }) {
+  render({ label, hint, name = "Send", off = false, when = () => "now", sees, actions }) {
     const { r, way } = this;
     this.sees = sees;
-    const pictures = way && !way.doubt ? way.pictures : r.pictures;
+    const pictures = way && !way.doubt && !way.snapshot ? way.pictures : r.pictures;
     const text = this.text();
+    if (this.insert && r.draft !== this.insert.after) this.insert = null;
     // At most three UTF-8 bytes per code unit. Measure only near the limit.
     const left = this.limit - (text.length * 3 >= this.limit * 0.85 ? bytes(text) : 0);
     const cap = `${this.limit / 1024} KiB`;
@@ -400,18 +497,18 @@ export class Box {
       e.currentTarget.classList.toggle("dropping", canAdd && e.type !== "drop");
       if (canAdd && e.type === "drop") this.add(e.dataTransfer.files);
     };
-    const send = h("button.main", { type: "button", "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null,
+    const send = h("button.main", { type: "button", disabled: this.targeted && (off || this.sendBlocked || this.dictating || this.adding || !!long || !text.trim()), "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null,
       onclick: (e) => {
         if (off) return;
         if (e?.detail) this.sendClick = performance.now();
         this.press(when());
       } }, name);
     // Fixed wrappers keep the field in place, including while the IME is active.
-    return h("div.write", { "data-key": `box ${this.key}`, class: sees ? "sees" : null,
+    return h("div.write", { "data-key": `box ${this.key.session ?? this.key}`, class: sees ? "sees" : null,
       ondragover: drop, ondrop: drop, ondragleave: (e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("dropping");
       } },
-      h("div.held", { "data-key": "held" }, added(pictures, !way && ((p, e) => {
+      h("div.held", { "data-key": "held" }, added(pictures, !way && !r.busy && ((p, e) => {
         r.pictures = r.pictures.filter((o) => o !== p);
         r.id = null;
         keep(this.key);
@@ -423,10 +520,13 @@ export class Box {
         h("div.lead", { "data-key": "lead" }, this.twice && h("label.add", { title: "Add files or pictures · files up to 8 MiB" }, h("span", { "aria-hidden": "true" }, "+"),
           h("input", { type: "file", multiple: true, "aria-label": "Add files or pictures", disabled: !canAdd,
             onchange: (e) => { this.add(e.target.files); e.target.value = ""; } }))),
-        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
+        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way || (this.targeted && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
           "aria-description": this.twice ? "Enter sends. Ctrl+Enter or Shift+Enter adds a new line." : null,
           oninput: (e) => {
             const { r } = this;
+            // Editing a visible partial phrase takes ownership of it; ignore late revisions.
+            if (this.previewing) { this.voice.close(); this.previewing = false; }
+            this.insert = this.past = null;
             r.draft = e.target.value;
             // Other words are another message.
             r.id = null;
@@ -441,7 +541,12 @@ export class Box {
               if (this.twice && e.key === "Enter") e.preventDefault();
               return;
             }
-            if (!off && this.shortcutKey?.(e)) { e.preventDefault(); return; }
+            if (this.insert && !off && (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === "z" || e.code === "KeyZ")) {
+              e.preventDefault();
+              this.undoInsert();
+              return;
+            }
+            if (!off && (this.shortcutKey?.(e) || this.recall(e))) { e.preventDefault(); return; }
             if (e.key !== "Enter" || e.altKey || e.shiftKey || (!this.twice && !e.ctrlKey && !e.metaKey)) return;
             e.preventDefault();
             if (this.twice && e.ctrlKey) {
@@ -451,11 +556,11 @@ export class Box {
               el.dispatchEvent(new Event("input", { bubbles: true }));
             } else if (!off && !e.repeat) this.press(when());
           } }),
-        foot,
-        voice && voice.trigger(waits),
+        voice && voice.trigger(waits, this.key.session ? `voice-settings-${this.key.session}` : "voice-settings"),
         actions && !off ? actions(send) : send),
       voice && !waits && voice.panel(),
       h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding attachment\u2026") : none ? note("quiet", none) : near ? note("quiet", near) : null,
+        this.insert && !off && !way && !this.dictating && h("div.undo-insert", null, `${this.insert.kind} added`, button("Undo", () => this.undoInsert())),
         memoryOnly.has(r) && note("warn", "Draft kept in memory only. Copy it before reloading.")));
   }
 
@@ -487,7 +592,10 @@ export class Box {
         this.composing = false;
         // The IME's last input event may come after compositionend.
         if (this.pendingWords) this.afterComposition = setTimeout(() => {
-          if (this.pendingWords) { this.dictated(this.pendingWords); this.draw(); }
+          const words = this.pendingWords;
+          this.pendingWords = null;
+          if (words && !this.dictated(words)) this.voice.fail(`Dictation would exceed ${this.limit / 1024} KiB.`);
+          this.draw();
         });
       });
       // Words that come with a picture of themselves, as from a table, stay words.
@@ -499,7 +607,17 @@ export class Box {
       });
     }
     this.el = el;
-    if (el && !this.composing && el.value !== this.text()) el.value = this.text();
+    if (el && !this.composing) {
+      const text = this.text();
+      const interim = !this.pendingWords && this.voice?.interim;
+      const preview = interim ? spoken(text, interim) : text;
+      this.previewing = !!interim && bytes(preview) <= this.limit;
+      const value = this.previewing ? preview : text;
+      if (el.value !== value) {
+        el.value = value;
+        if (this.dictating) el.scrollTop = el.scrollHeight;
+      }
+    }
     if (el) this.fit();
     if (el && ready === this.key) {
       ready = null;
@@ -524,4 +642,5 @@ export class Box {
   }
 }
 
+const spoken = (text, words) => text + (text && !/\s$/.test(text) ? " " : "") + words;
 const bytes = (text) => new TextEncoder().encode(text).length;

@@ -231,13 +231,16 @@ The follow-up inherits the requested `verify` command even when the worker stopp
 before the check ran. Supply a new command with `--verify` to replace it or if OMS
 could only keep a redacted copy. The worker sees the end of a failed check's output.
 With the same provider and model it also works at the same effort, unless the request
-names an effort or a profile.
+names an effort, a profile or `quality-first`.
 Claude and Codex go on in their conversation (tried with 2.1.352 and
 0.178.0: a killed session resumed in another folder of the repository and kept what
 it knew; `codex exec resume` starts its commands in the old folder unless `--cd` names
 the new one). agy (1.6.4) resumes too, but its shell stays in the folder that is gone.
 So there, as with Pi, with another provider or account, or once another run went on with
 the conversation, a new worker gets the files, what was asked so far and the last report.
+Consecutive identical long requests are quoted once with a repeat count, only
+when neither steering nor redaction could hide a difference. The current request
+and any failed check are separate.
 
 **Skills.** Codex and agy read `.agents/skills` in the repository and in the home
 directory by themselves, as Pi does for the main model. Claude would not, since OMS
@@ -555,6 +558,15 @@ prompt or the owners of reused parts. If an older group has no request ID,
 that turn remains unattributed. Results delivered inside an ongoing turn do
 not split that turn's usage.
 
+For workers with a recorded command check, `fresh_checks` and
+`continuation_checks` show passes (`yes`) out of checks (`of`) separately.
+A successful process with a failed check counts as a failed check. Missing
+checks, independent opinions and job exits are not passes or failures here.
+`failed_check_workers`, when present, is the usage of those entire worker
+runs, **already included** in worker totals. It can overlap retries and
+follow-ups. It measures neither avoidable waste nor final patch acceptance.
+A follow-up can be new work, not necessarily a correction.
+
 Identical text can be saved in two different Pi compactions. OMS uses the
 current branch's matching saved entry for both usage and the checkpoint,
 not a previous event with the same text. It checks the leaf and follows
@@ -721,7 +733,9 @@ that the next start will be admitted.
 With a request token limit, the core also reserves an estimate before each
 start. It uses the median reported input plus output of whole runs over the
 last 28 days for the same login, model, local configuration, action and mode.
-At least eight reports with positive input are required. A start that would
+At least eight reports with positive input are required. The whole-run median
+is a floor. With at least eight successful fresh starts without fallback (same
+category if requested), their median raises the estimate if higher. A start that would
 exceed the remaining allowance is refused. With too little history the estimate
 is unknown and only existing charges and estimates constrain the start.
 `pending_estimated_tokens` and `pending_without_estimate` describe outstanding
@@ -808,7 +822,7 @@ be observed:
 2. for opinions, reviews and checks, same vendor as the main model: later
 3. little of its plan left: later, from 90% used, or from 70% for work that is
    not `deep`
-4. at least half left in a window that resets within the hour: earlier, also not
+4. at least half left in every applicable active window, all resetting within the hour: earlier, also not
    for `deep` work. As in step 7, a kept, stale, future-dated or unresolved
    reading cannot earn this preference. It can still restrict admission
 5. only when all those rules tie (and no `task_kind` or `quality-first`
@@ -899,8 +913,20 @@ in the last 28 days. It gives the sample size, unsuccessful count (including
 cancellations), median seconds from request to finish including queueing and
 fallbacks, and median input tokens where reported. Zero on old rows cannot be
 distinguished from missing usage, so only positive counts enter that median.
-Fewer than eight runs are flagged as a small sample. Different tasks, machine
-loads and cache policies can be mixed. Of these figures only the time can change the
+With `--task-kind`, cost samples must match the category exactly, even when
+ranking has to use broader evidence. If all samples (at least eight) are fresh,
+single-route runs with confirmed models, complete token counts and explicit
+accept/reject judgments, the preview also shows acceptances and **worker totals**
+including rejections. With at least one acceptance it divides those totals by
+acceptances, rounding input and output up separately. Cache reads and writes are
+parts of input, not additions. For the same exact category the preview also
+reports accept/reject counts by **selected** effort (at least eight judgments
+per level, up to six levels). This is a request setting, not measured thinking.
+Missing token counts do not erase judgments, and missing effort on older runs
+is never inferred. These counts exclude continuations and fallbacks.
+An acceptance isn't proof of final verification or savings over direct work.
+Without a category, different tasks can be mixed. Loads and cache policies can
+still vary. Of these figures only the time can change the
 route, by rule 6. None predicts quality or price. Add the main session's preparation, integration,
 rework and verification costs when deciding whether delegation is worthwhile.
 Actual worker starts do not scan the ledger again for this explanation.
@@ -1098,6 +1124,15 @@ output, including elapsed seconds, tool count, input tokens when available and t
 local configuration fingerprint. These exercises sample specific behavior. A tool
 call count alone cannot establish which files were read or the model's context limit.
 
+Before registering a model, `python3 -I scripts/local-compare.py PORT MODEL` compares
+raw OpenAI-compatible servers on `127.0.0.1`. Use only a trusted local port. It sends six
+synthetic requests sequentially (temperature 0, 512 output tokens each; `--rounds 1` to `3`).
+No credentials, project files, real tools or conversation history are used. It checks the
+advertised and returned model ID, strict JSON answers and a simulated tool call. Timing is
+end-to-end per HTTP request, including the first one, not server startup. Compare like-for-like
+hardware, engine settings and load. This direct test does not use Pi, register a model, record
+worker experience or prove a real patch passes. Reserve compute before running it.
+
 For a load trial use `oms --json models --try MODEL --load` instead. It submits
 1, 2, 4 and 8 read-only questions on a loopback model, stopping after a failed
 round. The global, server and shared worker limits still apply. Each trial uses
@@ -1160,7 +1195,36 @@ the worker limit still applies. This does not reserve a GPU, stop other work,
 start a server or infer available VRAM from a model's name. A server that you start with
 [`oms reserve`](machines.md#reserve-what-a-run-needs) holds its GPU until it ends.
 
-agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
+### Picking a worker for a bounded task
+
+Do a known one-step fix directly. For independent work, choose the profile by
+what must be decided, not by the number of words in the request:
+
+| Work handed off | Profile | Built-in matches on Codex / Claude / agy |
+|---|---|---|
+| Locate a definition, extract specified facts, compare a short list against a source | `fast` | Luna / Haiku / Hydrogen |
+| Ordinary implementation or review (default for delegate and review) | `scoped` | Terra / Sonnet / Helium |
+| Investigate an uncertain cause or design a change | `balanced` | Sol then Terra / Sonnet / Neon |
+| Review a risky change or resolve conflicting evidence | `deep` | Astra / Opus / Neon |
+
+Choose reasoning separately. For example, two `scoped` reviews may use `--effort low` for a mechanical comparison and `--effort high` to explain conflicting test results. Reassess on follow-up, not on a timer. Explicit effort must be supported; it is not silently substituted. Without one, the core can use evidence from a failed check, quality preference and the selected model's advertised default. For a follow-up, requesting `quality-first` now overrides inherited effort, not an explicit effort on that follow-up. A check with missing-input hints, no exit code or an exit code outside 1–123 is not by itself a reason to raise effort. This does not change a running worker or start a retry.
+
+For example, `oms run --dry-run --profile scoped 'Implement the specified parser change'`
+previews the current choices. In Pi use `profile` on `oms_agents`. This is a
+selection hint, not a price list. The main model chooses whether to delegate;
+OMS does not classify prompt text, call a second router or send another job to
+compare costs. Bound the requested output and pass locations already found.
+In Pi, `/oms prices` (or `oms_status` with `about: "prices"`) shows the current Pi catalog's reference USD per million fresh input, output, cache-read and cache-write tokens, in that order. A `>N` row replaces the base rates above N input tokens **in one request**. The second ID is the comparison catalog, not proof of the served model. Claude family aliases require a reported version. Missing matches and all-zero plan tables show `?`, not free. Confirmed local execution with local billing counts as $0 marginal API spend; hardware and electricity are excluded. Remote endpoints do not inherit this assumption. Rates follow Pi's registry, including overrides; they are not a live vendor quote, a subscription debit or a spending grant. Compare equivalent work, including the worker's initial context and expected review. This lookup does not reorder routes or add prices to every turn.
+
+Routine delegates and reviews start at `scoped`. If the entire family is absent and neither profile was customized, an implicit request may use `balanced`; a named profile, an excluded model or an empty list cannot trigger that fallback. Ask and verify still default to `balanced`. Choose `deep` for a high-risk review, not simply because the action is review.
+
+Kiro and AGY may list older Claude or GPT releases even after their own catalogs have been deduplicated. OMS compares matching families with the original CLI's current or saved catalog (up to 30 minutes old), without a new probe. A known older release remains visible and explicitly selectable but is excluded from profile selection, including quota fallback. This is a catalog comparison, not a release-date estimate; absent evidence leaves the existing profile rules in force.
+An explicit model or effort still wins. The provider setting `scoped` overrides
+the built-in fragments; if only `balanced` is customized, scoped inherits that
+list. A missing match does not silently select a premium model. Account order,
+exclusions, permissions, quota checks and local eligibility still apply.
+
+agy uses Neon for both `balanced` and `deep`; the model alone does not fix effort. Carbon
 exists, but Google ranks it beside Neon, not above it, both draw on the same
 quota, and it has no `xhigh`. Name it if you want it.
 
@@ -1250,7 +1314,7 @@ show each account's models from the core's one view (`models` of
   `alias_version` in JSON is catalog metadata, not a served-model report. No
   version is inferred from a bare alias or an ambiguous label.
 - What automatic routing picks on that account for each profile by its settings
-  stays, marked `default` (an ask's profile), `fast` or `deep`; a spent plan keeps
+  stays, marked `default` (an ask's profile), `fast`, `scoped` or `deep`; a spent plan keeps
   these marks. So does a model that a run of that account last succeeded on in the
   past 30 days, as far as the kept run records go (`used 3d ago`). A model on this
   computer is marked `local`, and `only when named` where routing runs it only then.
@@ -1335,6 +1399,7 @@ groups = []                         # servers sharing one GPU
 
 [providers.agy]                     # name fragments, matched against the catalog
 fast = ["hydrogen"]
+scoped = ["helium"]
 balanced = ["neon"]
 deep = ["neon"]
 exclude = ["argon", "orchestrator"]                 # never automatic, still usable by name

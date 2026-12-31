@@ -6,17 +6,39 @@ import { machine } from "./machine.js";
 import { formulas } from "./math.js";
 import { change } from "./project.js";
 import { Opening } from "./act.js";
-import { keepCollapsedProjects, mark, note, sidebar, title, to } from "./parts.js";
+import { canName, keepCollapsedProjects, mark, note, quickSwitch, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
-import { keepPanel, resources } from "./console.js";
+import { appearance, clearIndex, forgetShelf, preferences, saveIndex, sheet, tool, tr } from "./desk.js";
+import { archive, clearSplits, savedGroups } from "./workspace.js";
+import { clearReading, keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
-import { clusters } from "./computers.js";
+import { checkDue, clearChecks, clusters } from "./computers.js";
 import { runView } from "./run.js";
 import { talk } from "./talk.js";
 
 const root = document.getElementById("app");
+// Mobile keyboards shrink the visual viewport without changing media queries or dvh.
+const viewport = window.visualViewport;
+function fitKeyboard() {
+  const page = document.documentElement;
+  const height = viewport.scale === 1 ? viewport.height : innerHeight;
+  const top = viewport.scale === 1 ? viewport.offsetTop : 0;
+  page.style.setProperty("--view-height", `${height}px`);
+  page.style.setProperty("--view-top", `${top}px`);
+  page.style.setProperty("--keyboard", `${Math.max(0, innerHeight - height - top)}px`);
+  page.toggleAttribute("data-short-view", height < 480);
+  page.toggleAttribute("data-split-tabs", height <= 630 || innerWidth <= 760);
+}
+if (viewport) {
+  fitKeyboard();
+  viewport.addEventListener("resize", fitKeyboard);
+  viewport.addEventListener("scroll", fitKeyboard);
+}
 const keys = document.getElementById("keys");
+appearance();
+const quick = document.getElementById("quick");
+quick.onclose = () => { if (!quick.open) quick.replaceChildren(); };
 const said = document.getElementById("said");
 
 const LINKS = [["#/", "Overview", "o"], ["#/inbox", "Inbox", "i"], ["#/projects", "Projects", "p"],
@@ -28,6 +50,7 @@ const PANELS = ["computer", "clusters", "plans"];
 
 let view = null;
 let here = null; // the address the view was made for
+let recent = []; // Session IDs visited in this tab, not server activity or message text.
 let session = "unknown"; // or "in" or "out"
 let trouble = null; // why a login failed
 let creation = new Opening("sidebar", draw);
@@ -42,10 +65,86 @@ function addSession(p) {
 
 const parts = () => location.hash.replace(/^#\/?/, "").split("/").map((p) => { try { return decodeURIComponent(p); } catch { return p; } });
 
-function make([name, id, tab]) {
+// Keep this intent out of the URL: a link or Back must never open a destructive prompt.
+let requested, menuFor;
+// A refresh can move a row even when the viewport has not changed. Measure after
+// drawing, and also when scrolling or the on-screen keyboard changes the view.
+let floating, actions;
+function placeMenu({ menu, trigger, side, drawerRect }) {
+  // showModal dismisses a mobile popover drawer before the dialog can be measured.
+  const rect = trigger.offsetWidth || !drawerRect ? trigger.getBoundingClientRect() : drawerRect;
+  const x = (viewport?.offsetLeft ?? 0) + 8, y = (viewport?.offsetTop ?? 0) + 8;
+  const right = x + (viewport?.width ?? document.documentElement.clientWidth) - 16;
+  const bottom = y + (viewport?.height ?? innerHeight) - 16;
+  if (!trigger.isConnected || !rect.width || rect.bottom < y || rect.top > bottom || rect.left > right || rect.right < x) {
+    if (side) menu.close(); else menu.hidePopover();
+    return;
+  }
+  const style = side ? menu.style : document.documentElement.style;
+  const set = (key, value) => style.setProperty(`--menu-${key}`, `${Math.round(value)}px`);
+  set('width', right - x);
+  const beside = side && rect.right + 6 + menu.offsetWidth <= right;
+  const above = rect.top - y - 6, below = bottom - rect.bottom - 6;
+  const up = !beside && (trigger.closest('.write') ? above >= menu.scrollHeight || above > below : below < menu.scrollHeight + 2 && above > below);
+  set('height', beside ? bottom - y : Math.max(64, up ? above : below));
+  const left = beside ? rect.right + 6 : side || trigger.closest('.write') ? rect.right - menu.offsetWidth : rect.left;
+  const top = beside ? rect.top - 8 : up ? rect.top - menu.offsetHeight - 6 : rect.bottom + 6;
+  set('x', Math.max(x, Math.min(left, right - menu.offsetWidth)));
+  set('y', Math.max(y, Math.min(top, bottom - menu.offsetHeight)));
+}
+function positionMenus() {
+  if (actions?.menu.open && actions.menu.querySelector('.session-options')) placeMenu(actions);
+  if (floating?.menu.matches(':popover-open')) placeMenu(floating);
+}
+const menuSize = new ResizeObserver(positionMenus);
+for (const target of [window, viewport]) {
+  target?.addEventListener('resize', positionMenus);
+  target?.addEventListener('scroll', (event) => {
+    if (!(event.target instanceof Node) || !(actions?.menu.contains(event.target) || floating?.menu.contains(event.target))) positionMenus();
+  }, true);
+}
+function sessionMenu(s, label, trigger) {
+  const switcher = document.querySelector("#switcher:popover-open");
+  const drawerRect = switcher && trigger.getBoundingClientRect();
+  const idle = sessionState(s) === "idle";
+  const terminal = last("/overview")?.terminal === true;
+  const option = (name, action) => tool([icon({ delete: "trash", close: "power", rename: "rename" }[action]), tr(name)], () => {
+    dialog.close();
+    switcher?.hidePopover();
+    const intent = { id: s.id, boot: s.boot, turn: s.turn, action };
+    const peer = view.companion?.(s.id);
+    if (peer) peer.sessionAction(intent);
+    else if (here[0] === "session" && here[1] === s.id) view.sessionAction(intent);
+    else {
+      requested = intent;
+      location.hash = to.session(s.id);
+    }
+  }, action === "rename" ? !s.boot || s.twice : !idle || !terminal);
+  const dialog = sheet("Session actions", h("p.session-label", null, label),
+    h("div.session-options", null,
+      here[0] === "session" && here[1] !== s.id && !view.companion?.(s.id) && s.boot && view.splitChat && tool([icon("sessions"), tr("Open side by side", "나란히 열기")], () => {
+        dialog.close(); switcher?.hidePopover(); view.splitChat(s);
+      }),
+      option("Rename session", "rename"), option("Close session", "close"), option("Delete chat", "delete")),
+    !idle ? note("quiet", canName(s) ? tr("Close or delete after the turn ends.", "작업이 끝난 뒤에 닫거나 삭제할 수 있습니다.") : tr("You can edit the name now and save when Pi is ready.", "지금 이름을 입력하고 대기 또는 작업 중에 저장할 수 있습니다.")) : !terminal && note("quiet", tr("Closing or deleting requires terminal access.")));
+  menuFor = s.id;
+  trigger.setAttribute("aria-expanded", "true");
+  dialog.addEventListener("close", () => {
+    menuFor = null;
+    if (actions?.trigger === trigger) { menuSize.unobserve(dialog); actions = null; }
+    trigger.setAttribute("aria-expanded", "false");
+    if (switcher && !switcher.matches(":popover-open") && document.activeElement === document.body) document.querySelector(".switcher")?.focus();
+  }, { once: true });
+  dialog.setAttribute("closedby", "any");
+  actions = { menu: dialog, trigger, side: true, drawerRect };
+  menuSize.observe(dialog);
+  placeMenu(actions);
+}
+
+function make([name, id, tab], intent) {
   if (name === "change" && tab) return change(id, tab, draw);
   if (name === "run" && id) return runView(id, tab, draw);
-  if (name === "session" && id) return talk(id, draw);
+  if (name === "session" && id) return talk(id, draw, intent?.id === id ? intent : null, jump);
   if (name === "machine" && id) return machine(id, draw);
   if (name === "project" && id) return project(id, draw);
   const simple = { "": overview, inbox, projects, machines, jobs, usage }[name];
@@ -53,6 +152,10 @@ function make([name, id, tab]) {
 }
 
 function route() {
+  const intent = requested;
+  requested = null;
+  quick.close();
+  document.getElementById("desk").close();
   const code = /^#login=(.+)$/.exec(location.hash);
   if (code) {
     // Out of the address and the history before anything else.
@@ -67,19 +170,18 @@ function route() {
   const same = here && next[0] === "run" && here[0] === "run" && next[1] === here[1];
   const from = here && `#/${here.map(encodeURIComponent).join("/")}`;
   if (!same) view?.close?.();
-  view = same ? view : make(next);
-  if (same) view.tab(next[2]);
+  view = same ? view : make(next, intent);
   here = next;
-  const y = history.state?.y ?? 0;
-  draw(true);
-  if (same) {
-    // Another part of the run begins at its beginning, below the tabs that stay in view.
-    const main = document.querySelector("#main .main");
-    if (main && main.getBoundingClientRect().top < 0) main.scrollIntoView();
-    view.placed();
-    return;
+  if (here[0] === "session" && here[1]) recent = [here[1], ...recent.filter((id) => id !== here[1])].slice(0, 20);
+  const y = history.state?.y;
+  if (view.tab) {
+    if (!same) scrollTo(0, 0);
+    view.tab(next[2], y);
   }
-  scrollTo(0, y);
+  draw(true);
+  if (same) return;
+  // A conversation restores its own entry and offset, not a page pixel in history.
+  if (here[0] !== "session" && !view.tab) scrollTo(0, y ?? 0);
   // Back in a list, the row that was opened has the focus again; else the heading.
   const row = from && [...document.querySelectorAll("a.row")].find((a) => from.startsWith(a.getAttribute("href")));
   (row || document.querySelector("#main h1"))?.focus({ preventScroll: true });
@@ -89,6 +191,7 @@ function route() {
 let noted = 0;
 addEventListener("scroll", () => {
   clearTimeout(noted);
+  if (here?.[0] === "session") return;
   noted = setTimeout(() => history.replaceState({ y: scrollY }, ""), 200);
 }, { passive: true });
 history.scrollRestoration = "manual";
@@ -97,6 +200,7 @@ addEventListener("hashchange", () => { clearTimeout(noted); route(); });
 // ---- Login
 
 async function login(code) {
+  clearChecks();
   creation.close();
   creation = new Opening("sidebar", draw);
   session = "asking";
@@ -112,6 +216,8 @@ async function login(code) {
     notices.putBack(put);
     keepCollapsedProjects();
     box.putBack();
+    saveIndex();
+    appearance();
     saveSide();
     keepPanel();
     session = "in";
@@ -133,16 +239,25 @@ async function logout() {
   }
   box.drop();
   leave();
+  clearIndex();
+  forgetShelf();
+  clearSplits();
+  navigator.serviceWorker?.getRegistration("/").then(async (r) => (await r?.pushManager?.getSubscription())?.unsubscribe()).catch(() => alert(tr("Could not turn off browser push. Check site permissions.")));
 }
 
 function leave() {
+  quick.close();
+  document.getElementById("desk").close();
   stopDrag(false);
   if (session === "out") return;
   session = "out";
+  clearChecks();
   creation.close();
   applySide();
   want(null);
   view?.close?.();
+  recent = [];
+  clearReading(); // Closing a conversation may have saved a reading position.
   view = null;
   here = null;
   forget();
@@ -303,44 +418,95 @@ addEventListener("resize", () => {
 });
 
 /// A button and its popover, which is filled, and asks for anything, only while it is open.
-const panel = (id, name, about, drawing, content) => [
-  h("button.side-computer", { type: "button", popovertarget: id, "aria-label": name, title: name }, icon(drawing)),
-  h("div.computer", { id, popover: "auto", "aria-label": about, "data-key": id }, document.querySelector(`#${id}:popover-open`) && content()),
+const panel = (id, name, about, drawing, content, current = false) => [
+  h("button.side-computer", { type: "button", popovertarget: id, "aria-current": current ? "page" : null, "aria-label": tr(name), title: tr(name) }, icon(drawing)),
+  h("div.computer", { id, popover: "auto", role: "dialog", "aria-label": tr(about), "data-key": id }, document.querySelector(`#${id}:popover-open`) && content()),
 ];
+
+const hasDraft = (id) => last("/overview")?.read_only === false && box.hasDraft(id);
+
+function jump() {
+  if (session !== "in" || quick.open) return;
+  document.querySelector("#switcher:popover-open")?.hidePopover();
+  const resource = use("/sessions");
+  const sessions = resource.data?.sessions;
+  quickSwitch(quick, LINKS, last("/overview")?.projects, sessions, hasDraft, {
+    recent, current: here[0] === "session" ? here[1] : null, available: !!sessions, stale: !!resource.error || !!net.lost,
+    commands: (view?.activeChat?.() ?? view)?.quickCommands?.() ?? [],
+  });
+}
 
 function frame() {
   const over = use("/overview").data;
-  const projects = sidebar(over?.projects, inside(), here[0] === "session", here[0] === "session" ? here[1] : null,
-    { start: addSession, busy: creation.busy, redraw: () => draw(true) });
+  const selected = view.splitSelection?.();
+  const menu = over?.read_only === false ? { open: sessionMenu, id: menuFor, split: !compact.matches && view.splitChat } : null;
+  const sessions = use("/sessions").data?.sessions ?? [];
+  const taken = new Set(), panes = new Set(), nested = new Map(), shared = [];
+  const activeRows = [];
+  const group = view.splitGroup?.(over?.projects, (s, active, pane) => {
+    taken.add(s.id);
+    activeRows.push(s);
+    const live = sessions.find((r) => !r.twice && r.id === s.id && r.boot === s.boot && r.project_id === s.project_id && r.directory === s.directory);
+    if (live) panes.add(live);
+    return sessionItem(live ?? s, null, active, false, pane.draft || (!view.companion(s.id) && hasDraft(s.id)), live && menu, pane);
+  });
+  const place = (box, rows) => {
+    const id = rows[0]?.project_id;
+    if (id && rows.every((s) => s?.project_id === id) && over?.projects?.some((p) => p.id === id)) nested.set(id, box);
+    else shared.push(box);
+  };
+  if (group) place(group, activeRows);
+  const resume = (primary) => {
+    if (here[0] === "session" && here[1] === primary.id) view.resumeSplit();
+    else location.hash = to.session(primary.id);
+  };
+  const savedItem = (s, pane) => sessionItem(s, null, here[0] === "session" && here[1] === s.id, false, hasDraft(s.id), menu, pane);
+  for (const { box, rows } of savedGroups(sessions, over?.projects, taken, resume, draw, savedItem)) {
+    for (const s of rows) if (s) panes.add(s);
+    place(box, rows);
+  }
+  const projects = sidebar(over?.projects, selected ? selected.project_id : inside(), here[0] === "session", selected?.id ?? (here[0] === "session" ? here[1] : null),
+    { start: addSession, busy: creation.busy, hasDraft, sessionMenu: menu, nested, panes, redraw: () => draw(true) });
   projects.id = "switcher";
-  if (compact.matches) projects.setAttribute("popover", "auto");
+  projects.prepend(...shared);
+  if (compact.matches) {
+    projects.setAttribute("popover", "auto");
+    projects.setAttribute("role", "dialog");
+    projects.setAttribute("aria-label", tr("Projects and sessions", "프로젝트와 세션"));
+  }
   const on = `#/${here.slice(0, 1).join("")}`;
   const collapsed = !compact.matches && side.collapsed;
+  const liveDot = !net.lost && stream.state === "open" && !(compact.matches && here[0] === "session");
   const [minW, maxW] = sideBounds();
-  const links = (what, attrs) => h(what, attrs, LINKS.map(([href, text]) =>
+  // Machines and Usage live in the resource popovers, but remain jump and key targets.
+  const links = (what, attrs) => h(what, attrs, LINKS.filter(([href]) => href !== "#/machines" && href !== "#/usage").map(([href, text]) =>
     h("a", {
       href,
       "aria-current": href === on || href === `${on}s` ? "page" : null,
-      title: collapsed ? text : null,
-      "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${text}, ${over.inbox_total} waiting` : text) : null,
-    }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
+      title: collapsed ? tr(text) : null,
+      "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${tr(text)}, ${over.inbox_total}` : tr(text)) : null,
+    }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, tr(text)),
       text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null)));
   if (compact.matches && here[0] === "session") projects.prepend(links("div.pages"));
+  const find = h("button.quick-open", { type: "button", onclick: jump, title: `${tr("Quick switch")} · Ctrl/⌘ K`, "aria-label": tr("Quick switch"), "aria-keyshortcuts": "Control+k Meta+k" },
+    icon("search"), !collapsed && h("span", null, tr("Quick switch")), !collapsed && !compact.matches && h("kbd", null, "Ctrl / ⌘ K"));
+  if (compact.matches) projects.prepend(find);
   return [
     h("div.side", { id: "side-nav" },
       h("div.head", null,
-        h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": "Projects and sessions" }, icon("sessions")),
-        h("a.brand", { href: "#/" }, "OMS"),
+        h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": tr("Projects and sessions", "프로젝트와 세션") }, icon("sessions")),
+        h("a.brand", { href: "#/" }, "OMS", liveDot && h("i.shape.disc.good", { title: "Live", "aria-hidden": "true" })),
+        compact.matches && here[0] !== "session" && h("button.mobile-switch", { type: "button", onclick: jump, "aria-label": tr("Quick switch") }, icon("search")),
         panel("computer", "Computer", "Computer resources", "machines", () => [
           h("div.more-readings", null, [["clusters", "Clusters"], ["plans", "Plans"]].map(([id, name]) =>
             h("button", { type: "button", onclick: () => {
               document.getElementById("computer").hidePopover();
               document.getElementById(id).showPopover();
-            } }, name))),
+            } }, tr(name)))),
           resources(inside()),
         ]),
-        panel("clusters", "Clusters", "Clusters", "clusters", () => clusters(draw)),
-        panel("plans", "Plans", "Plans", "plans", remaining),
+        panel("clusters", "Clusters", "Clusters", "clusters", () => clusters(draw), ["machine", "machines"].includes(here[0])),
+        panel("plans", "Plans", "Plans", "plans", remaining, here[0] === "usage"),
         h("button.side-toggle", {
           type: "button",
           "data-key": "side-toggle",
@@ -351,16 +517,19 @@ function frame() {
           title: side.collapsed ? "Expand navigation" : "Collapse navigation",
           onclick: toggleSide,
         }, icon(side.collapsed ? "panelOpen" : "panelClose")),
-        h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, "asked for once a minute"))),
+        !liveDot && h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, "asked for once a minute"))),
+      !compact.matches && find,
       links("nav.links", { "aria-label": "Main" }),
       projects,
-      h("details.menu", null, h("summary", { "aria-label": "Settings", title: collapsed ? "Settings" : null }, icon("more"), h("span", null, "Settings")),
+      h("details.menu", null, h("summary", { "aria-label": tr("Settings"), title: collapsed ? tr("Settings") : null }, icon("more"), h("span", null, tr("Settings"))),
         h("div.tail", null,
-          h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
-            [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, word)))),
-          SIZES.map(([key, text]) => h("label", null, h("span", null, text), textSize(key, text, draw))),
-          h("button.help", { type: "button", onclick: help }, "Keys"),
-          h("button", { type: "button", onclick: logout }, "Log out"))),
+          h("label", null, h("span", null, tr("Theme")), h("select", { "aria-label": tr("Theme"), onchange: (e) => setTheme(e.target.value) },
+            [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, tr(word))))),
+          SIZES.map(([key, text]) => h("label", null, h("span", null, tr(text)), textSize(key, tr(text), draw))),
+          h("button", { type: "button", onclick: () => preferences(draw) }, tr("Reading preferences")),
+          h("button", { type: "button", onclick: () => archive() }, tr("Saved conversations")),
+          h("button.help", { type: "button", onclick: help }, tr("Keys")),
+          h("button", { type: "button", onclick: logout }, tr("Log out")))),
       h("div.side-resize", {
         "data-key": "side-resize",
         role: "separator",
@@ -408,6 +577,7 @@ function draw(at) {
   const main = document.getElementById("main");
   formulas(main, draw, view.eye?.());
   view.drawn?.(main);
+  positionMenus();
   // A project of the sidebar that was put away, or taken out again, is another node now.
   const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector(
     focus.matches(".proj-add") ? ".proj-add" : focus.matches(".proj-toggle") ? ".proj-toggle" : "a");
@@ -439,6 +609,26 @@ function say() {
 // Native light dismissal and Escape leave the terminal and its selection alone.
 document.addEventListener("toggle", (e) => {
   if (PANELS.includes(e.target.id)) draw();
+  const menu = e.target;
+  if (menu.matches('.about[popover], .model-picker, .voice-settings, .delivery-options, #computer, #clusters, #plans')) {
+    if (e.newState === 'open' || floating?.menu === menu) {
+      if (floating) menuSize.unobserve(floating.menu);
+      floating = null;
+    }
+    if (e.newState === 'open' && menu.matches(':popover-open')) {
+      const chat = menu.closest('.talk');
+      let trigger = e.source ?? (chat ? chat.querySelector(menu.matches('.model-picker') ? '.model-pick' : `[popovertarget="${CSS.escape(menu.id)}"]`) : document.querySelector(`[popovertarget="${menu.id}"]`));
+      if (!chat && !trigger?.offsetWidth) trigger = document.querySelector('[popovertarget="computer"]');
+      if (trigger) {
+        floating = { menu, trigger };
+        menuSize.observe(menu);
+        placeMenu(floating);
+      }
+    }
+  }
+  if (e.target.id === "switcher" && e.newState === "open" && e.target.matches(":popover-open") && !e.target.contains(document.activeElement)) {
+    e.target.querySelector(".quick-open")?.focus({ preventScroll: true });
+  }
 }, true);
 
 // ---- Live
@@ -474,13 +664,29 @@ document.addEventListener("visibilitychange", () => {
   if (seen() && stream.state === "open") refreshShown();
   watch();
 });
+// Tab can leave the settings menu without a click. Do not keep blocking page shortcuts.
+document.addEventListener("focusin", (e) => {
+  const menu = document.querySelector(".menu[open]");
+  if (menu && !menu.contains(e.target)) menu.open = false;
+});
 /// The menu closes when something else is touched, or something in it was done.
 document.addEventListener("click", (e) => {
   const menu = document.querySelector(".menu[open]");
   if (menu && (!menu.contains(e.target) || e.target.closest("button"))) menu.open = false;
+  const link = e.target.closest("a[href]");
+  if (link && link.hash === location.hash && !e.defaultPrevented && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey)
+    link.closest("#switcher:popover-open, .computer:popover-open")?.hidePopover();
 });
 addEventListener("pagehide", () => { stopDrag(false); want(null); });
-addEventListener("pageshow", (e) => { if (e.persisted) watch(); });
+// Rebuild even an apparently open stream after a radio switch or bfcache restore.
+// Only reads are repeated by the stream's reset handler, never a pending write.
+function reconnect() {
+  if (session !== "in") return;
+  want(null);
+  watch();
+}
+addEventListener("online", reconnect);
+addEventListener("pageshow", (e) => { if (e.persisted) reconnect(); });
 const looked = () => seen() && session === "in";
 setInterval(() => {
   if (!looked()) {
@@ -494,6 +700,7 @@ setInterval(() => {
 // Ages move on; while the connection is lost, its seconds do.
 setInterval(() => {
   if (!looked()) return;
+  void checkDue(draw);
   // What a session does sends no event to those who do not watch it.
   refreshShown((path) => path === "/sessions");
   if (document.querySelector("#computer:popover-open")) refreshShown((path) => path === "/gpu" || path.startsWith("/resources"));
@@ -502,7 +709,7 @@ setInterval(() => {
 
 // ---- Keys
 
-const KEYS = [["/", "search"], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["j / k", "next, previous row"], ["Enter", "send in chat or open a row"], ["Ctrl+Enter / Shift+Enter", "new line in chat"],
+const KEYS = [["Ctrl / ⌘ K", "switch sessions, filter work or open tools"], ["g b", "previous open conversation"], ["Ctrl + `", "open or hide the terminal in a conversation"], ["Ctrl / ⌘ Shift F", "find a message in the open conversation"], ["Ctrl / ⌘ + /", "search conversation tools, bookmarks and headings"], ["↑ / ↓", "recall prompts from an empty chat box"], ["Ctrl / ⌘ Z", "undo adding a prompt or quote before editing"], ["/", "search"], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["j / k", "next, previous row"], ["Enter", "send in chat or open a row"], ["Ctrl+Enter / Shift+Enter", "new line in chat"],
   ["Esc", "leave the search, close this, or go up"], ["?", "this list"]];
 
 function help() {
@@ -521,21 +728,63 @@ function step(by) {
   next.scrollIntoView({ block: "nearest" });
 }
 
+// This one chord belongs to the panel even when xterm has focus.
+addEventListener("keydown", (e) => {
+  if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || (e.code !== "Backquote" && e.key !== "`")) return;
+  if (!view?.toggleTerminal || session !== "in" || e.defaultPrevented || e.isComposing || e.keyCode === 229
+      || document.querySelector("dialog[open], :popover-open, .menu[open]")) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (!e.repeat) (view.activeChat?.() ?? view).toggleTerminal();
+}, true);
+
 let went = 0; // when g was pressed
 addEventListener("keydown", (e) => {
   if (drag && e.key === "Escape") { e.preventDefault(); stopDrag(true); return; }
-  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || document.querySelector("dialog[open], :popover-open") || !view || session === "out") return;
+  if (e.defaultPrevented || e.altKey || e.isComposing || e.keyCode === 229 || document.querySelector("dialog[open], :popover-open") || !view || session !== "in") return;
+  const menu = document.querySelector(".menu[open]");
+  if (menu) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      menu.open = false;
+      menu.querySelector("summary").focus();
+    }
+    return;
+  }
+  if (e.key !== "Escape" && document.querySelector(compact.matches ? ".console" : ".console.expanded")) return;
+  if (e.ctrlKey || e.metaKey) {
+    if (e.target.closest?.(".shell-panel, .xterm")) return;
+    if (!e.shiftKey && view.workspace && (e.key === "/" || e.code === "Slash")) {
+      e.preventDefault();
+      if (!e.repeat) (view.activeChat?.() ?? view).workspace();
+    } else if (e.shiftKey && view.findText && (e.key === "F" || e.code === "KeyF")) {
+      e.preventDefault();
+      (view.activeChat?.() ?? view).findText();
+    } else if (!e.shiftKey && (e.key === "k" || e.code === "KeyK")) {
+      e.preventDefault();
+      jump();
+    }
+    return;
+  }
   const field = e.target.closest?.("input, select, textarea");
   if (e.key === "Escape") {
     if (field) {
       if (field.type === "search" && field.value) { field.value = ""; field.oninput({ target: field }); }
       field.blur();
-    } else if (!view.dismiss?.() && view.up) location.hash = view.up();
+    } else if (!view.activeChat?.()?.dismiss() && !view.dismiss?.() && view.up) location.hash = view.up();
     return;
   }
   if (field) return;
   if (went && performance.now() - went < 1500) {
     went = 0;
+    if (e.key === "b") {
+      const sessions = last("/sessions")?.sessions;
+      const back = recent.find((id) => !(here[0] === "session" && here[1] === id) && sessions?.some((s) => s.id === id && !s.twice));
+      if (back) location.hash = to.session(back);
+      else jump();
+      e.preventDefault();
+      return;
+    }
     const link = LINKS.find(([, , k]) => k === e.key);
     if (link) { location.hash = link[0]; e.preventDefault(); }
     return;
@@ -548,6 +797,7 @@ addEventListener("keydown", (e) => {
   else if (e.key === "/") {
     const search = document.querySelector("#main input[type=search]");
     if (search) search.focus();
+    else if (view.findText) (view.activeChat?.() ?? view).findText();
     else location.hash = "#/projects";
     e.preventDefault();
   }

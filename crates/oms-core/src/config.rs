@@ -145,6 +145,7 @@ pub struct Provider {
     pub home: Option<PathBuf>,
     /// Model name fragments, best first, matched against the live catalog.
     pub fast: Option<Vec<String>>,
+    pub scoped: Option<Vec<String>>,
     pub balanced: Option<Vec<String>>,
     pub deep: Option<Vec<String>>,
     /// Fragments that automatic routing never picks; explicit requests still may.
@@ -158,6 +159,7 @@ impl Provider {
     pub fn fragments(&self, profile: Profile) -> &[String] {
         match profile {
             Profile::Fast => &self.fast,
+            Profile::Scoped => &self.scoped,
             Profile::Balanced => &self.balanced,
             Profile::Deep => &self.deep,
         }
@@ -947,9 +949,10 @@ impl Config {
     /// User settings over the built-in preference table.
     pub fn provider(&self, id: &str) -> Provider {
         let words = |list: &[&str]| Some(list.iter().map(|s| s.to_string()).collect());
-        let (fast, balanced, deep, exclude) = match id {
+        let (fast, scoped, balanced, deep, exclude) = match id {
             "codex" => (
                 words(&["luna"]),
+                words(&["terra"]),
                 words(&["sol", "terra"]),
                 words(&["astra"]),
                 None,
@@ -957,16 +960,18 @@ impl Config {
             "claude" | "kiro" => (
                 words(&["haiku"]),
                 words(&["sonnet"]),
+                words(&["sonnet"]),
                 words(&["opus"]),
                 None,
             ),
             "agy" => (
                 words(&["hydrogen"]),
+                words(&["helium"]),
                 words(&["neon"]),
                 words(&["neon"]),
                 words(&["argon", "orchestrator"]),
             ),
-            _ => (None, None, None, None),
+            _ => (None, None, None, None, None),
         };
         let user = self.providers.get(id).cloned().unwrap_or_default();
         Provider {
@@ -974,6 +979,7 @@ impl Config {
             program: user.program,
             home: user.home,
             fast: user.fast.or(fast),
+            scoped: user.scoped.or_else(|| user.balanced.clone()).or(scoped),
             balanced: user.balanced.or(balanced),
             deep: user.deep.or(deep),
             exclude: user.exclude.or(exclude),
@@ -1213,6 +1219,14 @@ mod tests {
         assert!(cfg.billing.subscription_only && !cfg.metered_allowed());
         let agy = cfg.provider("agy");
         assert_eq!(agy.fragments(Profile::Fast), ["carbon"]);
+        assert_eq!(agy.fragments(Profile::Scoped), ["helium"]);
+        assert_eq!(
+            cfg.provider("claude").fragments(Profile::Scoped),
+            ["sonnet"]
+        );
+        let custom: Config =
+            toml::from_str("[providers.agy]\nbalanced = ['carbon']\nscoped = []").unwrap();
+        assert!(custom.provider("agy").fragments(Profile::Scoped).is_empty());
         assert_eq!(agy.fragments(Profile::Deep), ["neon"]);
         assert_eq!(agy.exclude.unwrap(), ["argon", "orchestrator"]);
         for workers in [0, 65] {

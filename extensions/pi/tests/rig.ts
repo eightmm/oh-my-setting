@@ -152,7 +152,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 				getAvailable: () => [],
 				find: () => undefined,
 			},
-			sessionManager: { getSessionId: () => "session-1", getSessionFile: () => undefined, buildSessionProjection: () => ({ messages: [] }), getBranch: () => [] },
+			sessionManager: { getSessionId: () => "session-1", getSessionFile: () => undefined, getLeafId: () => null, buildSessionProjection: () => ({ messages: [] }), getBranch: () => [] },
 			getContextUsage: () => ({ tokens: 45_000, contextWindow: 400_000, percent: 11.25 }),
 			getSystemPrompt: () => "p".repeat(400),
 			ui: {
@@ -176,14 +176,23 @@ export function rig(options: { bin?: string } = {}): Rig {
 		emit: async (event, data = {}) => {
 			if (event !== "session_start" && event !== "resources_discover") await ready;
 			let answer: Any;
-			for (const handler of handlers[event] ?? []) if ((answer = (await handler(data, self.ctx)) ?? answer)?.cancel) break;
+			const failed: unknown[] = [];
+			for (const handler of handlers[event] ?? []) {
+				// As Pi does: one that fails does not keep the next from its turn.
+				try {
+					if ((answer = (await handler(data, self.ctx)) ?? answer)?.cancel) break;
+				} catch (error) {
+					failed.push(error);
+				}
+			}
+			if (failed.length) throw failed[0];
 			return answer;
 		},
 		async replace(reason, session, between) {
 			await self.emit("session_shutdown", { reason });
 			between?.();
 			for (const event of Object.keys(handlers)) delete handlers[event];
-			self.ctx.sessionManager = { getSessionId: () => session, getSessionFile: () => undefined, getBranch: () => [] };
+			self.ctx.sessionManager = { getSessionId: () => session, getSessionFile: () => undefined, getLeafId: () => null, getBranch: () => [] };
 			oms(api);
 			await self.emit("session_start", { reason });
 			await self.emit("resources_discover");
@@ -200,7 +209,9 @@ export function rig(options: { bin?: string } = {}): Rig {
 	const api = {
 		registerTool: (tool: Any) => {
 			self.tools[tool.name] = tool;
-			if (tool.defaultActive ?? !["deferred", "codemode", "hidden"].includes(tool.exposure)) active.add(tool.name);
+			// Like Pi's loadout, a hidden declaration also removes an active tool.
+			if (tool.exposure === "hidden") active.delete(tool.name);
+			else if (tool.defaultActive ?? !["deferred", "codemode"].includes(tool.exposure)) active.add(tool.name);
 		},
 		registerCommand: (name: string, command: Any) => {
 			commands[name] = command;

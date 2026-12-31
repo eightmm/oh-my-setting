@@ -121,7 +121,7 @@ export class Trial {
 	private readonly seenFailure = new Map<string, { reply: number; ms: number }>();
 	private readonly applied = new Map<string, number>();
 	private readonly receipts = new Map<string, { reply: number; ms: number; via: "tool" | "notice" }>();
-	private readonly followups = new Map<string, { id: string; action: "cancel" | "result"; ms: number; verdict?: Run["verdict"] }>();
+	private readonly followups = new Map<string, { id: string; action: "cancel" | "result"; ms: number; pageOnly: boolean; verdict?: Run["verdict"] }>();
 	private readonly judgments = new Map<string, { ms: number; verdict: Run["verdict"] }>();
 	readonly progress: { reply: number; ms: number }[] = [];
 	readonly checks: {reply: number; startedMs: number; ms: number; failed: boolean | null}[] = [];
@@ -292,6 +292,7 @@ export class Trial {
 				(args?.action === "cancel" || args?.action === "result") && typeof args.id === "string" && /^r[a-z0-9]{1,64}$/.test(args.id)) {
 				assert.ok(!this.followups.has(event.toolCallId), "duplicate follow-up call id");
 				this.followups.set(event.toolCallId, { id: args.id, action: args.action, ms,
+					pageOnly: args.transcript === true || args.files !== undefined,
 					verdict: VERDICTS.includes(args.verdict) ? args.verdict : undefined });
 			}
 			// Only direct foreground invocations, optionally with literal paths.
@@ -427,7 +428,7 @@ export class Trial {
 					if (request && follow.id === id && request.requested <= follow.ms && follow.ms <= ms &&
 						run.status === "cancelled" && result.details.state === "cancelled") request.confirmed ??= ms;
 				} else if (follow ? follow.id === id && follow.ms <= ms : launch && launch.ms <= ms) {
-					if (!result.details.verdict_only) this.delivered(run, ms, "tool");
+					if (!follow?.pageOnly && !result.details.verdict_only) this.delivered(run, ms, "tool");
 					if (follow?.verdict && follow.verdict === run.verdict) this.judgments.set(id, { ms, verdict: follow.verdict });
 				}
 			}

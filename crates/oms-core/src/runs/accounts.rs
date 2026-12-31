@@ -223,7 +223,50 @@ impl Manager {
     pub async fn statuses(&self, wanted: &[&str], refresh: bool) -> Vec<Status> {
         let asked = Instant::now();
         let known = wanted.iter().filter_map(|id| self.login(id));
-        together(known.map(|(login, cached)| self.look(login, cached, asked, refresh))).await
+        let mut rows =
+            together(known.map(|(login, cached)| self.look(login, cached, asked, refresh))).await;
+        // A broker's latest model need not be the maker's latest. Reuse the
+        // current catalog or one recent saved reading, never start another CLI.
+        if rows
+            .iter()
+            .any(|s| matches!(s.provider.as_str(), "kiro" | "agy"))
+        {
+            let now = crate::now();
+            let (mut brokers, origins): (Vec<_>, Vec<_>) = rows
+                .iter_mut()
+                .partition(|s| matches!(s.provider.as_str(), "kiro" | "agy"));
+            for (maker, prefix) in [("claude", "claude-"), ("codex", "gpt-")] {
+                if !brokers
+                    .iter()
+                    .any(|s| s.models.iter().any(|m| m.id.starts_with(prefix)))
+                {
+                    continue;
+                }
+                let fresh = |s: &Status| {
+                    s.provider == maker
+                        && (0..=billing::FRESH).contains(&now.saturating_sub(s.checked_at))
+                };
+                let current = origins.iter().map(|s| &**s).find(|s| fresh(s));
+                let saved = if current.is_none() {
+                    self.login(maker)
+                        .and_then(|(login, _)| self.saved_login(login)?.value)
+                        .filter(fresh)
+                } else {
+                    None
+                };
+                let Some(origin) = current.or(saved.as_ref()) else {
+                    continue;
+                };
+                for m in brokers
+                    .iter_mut()
+                    .flat_map(|s| &mut s.models)
+                    .filter(|m| m.id.starts_with(prefix))
+                {
+                    m.behind_origin = crate::catalog::superseded(&m.id, &origin.models);
+                }
+            }
+        }
+        rows
     }
 
     /// Reads side by side the logins of requests that start one after another, so that
@@ -581,14 +624,14 @@ impl Manager {
                 .into_iter()
                 .take(8)
                 .map(|url| async move { (url, crate::provider::pi::gauges(url).await) }),
-        )
-        .await;
+        );
         let recent = self.recent(&req);
-        let recent = crate::blocking(move || {
+        let history = crate::blocking(move || {
             recent.evidence();
             Ok(recent)
-        })
-        .await?;
+        });
+        let (loads, recent) = tokio::join!(loads, history);
+        let recent = recent?;
         let context = self.route_context(&req)?;
         let plan = self.plan(
             &req, ids, &wanted, &statuses, local, size, &recent, &context,
@@ -660,7 +703,11 @@ impl Manager {
                     } else {
                         "discovered"
                     });
-                    if selected.is_none()
+                    if m.behind_origin {
+                        row["automatic_exclusion"] = json!(
+                            "newer release on the original provider; name this model explicitly"
+                        );
+                    } else if selected.is_none()
                         && local == Some(s.id.as_str())
                         && m.billing == Some(Billing::Local)
                         && let Some(reason) = routing::automatic_exclusion(&want, m)
@@ -694,7 +741,19 @@ impl Manager {
         // The dry run explains observed costs, so it needs the ledger anyway: read it
         // once, for the ranking too. Actual starts read it only if the ranking does.
         let (mut plan, statuses, recent) = self.route_over(&req, size, true).await?;
-        let costs = crate::blocking(move || Ok(crate::usage::costs(&recent))).await?;
+        let pressure = async {
+            match plan.local_option.as_ref()?.model.endpoint.as_deref() {
+                Some(url) => {
+                    crate::provider::pi::pressure(url, self.cfg.local.workers, false).await
+                }
+                None => Some("server unknown"),
+            }
+        };
+        let (busy, costs) = tokio::join!(
+            pressure,
+            crate::blocking(move || Ok(crate::usage::costs(&recent)))
+        );
+        let costs = costs?;
         for choice in plan.choices.iter_mut().chain(plan.local_option.iter_mut()) {
             let sample = costs.get(&choice.route_key());
             choice
@@ -703,12 +762,6 @@ impl Manager {
         }
         let chosen = &mut plan.choices[0];
         if let Some(local) = plan.local_option.take() {
-            let busy = match &local.model.endpoint {
-                Some(endpoint) => {
-                    crate::provider::pi::pressure(endpoint, self.cfg.local.workers, false).await
-                }
-                None => Some("server unknown"),
-            };
             if let Some(why) = busy {
                 chosen
                     .reasons
@@ -987,6 +1040,11 @@ impl Manager {
                 model: r.model.as_deref(),
                 served: r.served_model.as_deref(),
                 vendor: crate::provider::vendor_of(r),
+                // Missing sandbox inputs, shell launch errors, timeouts and
+                // signals are not evidence that reasoning was too shallow.
+                failed_check: r.verified.as_ref().is_some_and(|v| {
+                    !v.passed && v.hint.is_none() && matches!(v.exit_code, Some(1..=123))
+                }),
             }),
             // The files of a run that wrote can go to any worker.
             resume: req.continue_run.is_some() && req.mode() == Mode::ReadOnly,
