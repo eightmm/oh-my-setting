@@ -564,6 +564,8 @@ test("an explicit request to test is not fulfilled by the grader running the ref
 		const {quality, problems} = await evaluate(task, files, right.answer ?? "");
 		assert.deepEqual(problems, []);
 		assert.equal(fulfillment(quality, true, null), "suite_unconfirmed");
+		assert.match(files["README.md"]!, /only existing files in src\//i);
+		assert.match(files["README.md"]!, /node --test from the root/);
 		// A positive root pass count must be possible without adding an out-of-scope file.
 		for (const tree of [found(task), files]) {
 			const output = await node(tree, ["--test", "--test-isolation=none"]);

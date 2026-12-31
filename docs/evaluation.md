@@ -4766,6 +4766,14 @@ original bugs. Editing the smoke suite or leaving a new file is still out of
 scope. A run by the grader never counts as a run by the model. Use the same
 fixture revision in every arm; do not rescore a previous attempt.
 
+The first repaired fixture (`6af06da94`) still left the scope and root
+command implicit. In one round per task and arm on Qwen4 and Luna, all 12
+passed the functional probe but 11 changed files outside the allowed set;
+the remaining attempt lacked a confirmed full run. Treat this as a separate
+diagnostic, not a model ranking. Both READMEs now state the source-only rule
+and the final root command. The Korean requests, probes and grading rules
+are unchanged. Record a fresh block for this version too.
+
 At `8e74a7207` (Rust identical to `0ecf4cde6`), three paired captures with
 `context.ts --tokenize http://127.0.0.1:8000/tokenize qwen4` gave the same
 median overhead as `9776197a1`: 572 template tokens before and after a read.
