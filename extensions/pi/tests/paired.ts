@@ -133,6 +133,7 @@ export class Trial {
 	}>();
 	otherTestMentions = 0;
 	private failedShellMs: number | null = null;
+	private uncertainShellMs: number | null = null;
 	readonly testForms = { background: 0, pipe: 0, compound: 0, redirect: 0, other: 0 };
 	// Diagnostic only, never grading input: no command or call id in a row.
 	private readonly mentionRows: {form: "pipe" | "compound" | "redirect" | "other"; reply: number; startedMs: number; endedMs: number | null; exit: number | null}[] = [];
@@ -326,6 +327,7 @@ export class Trial {
 						else this.omittedMentions++;
 						const id = event.toolCallId;
 						if (typeof id === "string") this.shellMentions.set(id, !id || this.shellMentions.has(id) ? null : row);
+						else this.uncertainShellMs = ms;
 					}
 				}
 			}
@@ -399,9 +401,10 @@ export class Trial {
 				row.endedMs = ms;
 				row.exit = confirmed ? code : null;
 			}
-			// A failed shell can leave a check in doubt. Neither exit proves
-			// that the mentioned test command actually ran.
+			// Even exit zero can mask a failure (pipeline, `|| true`). A fresh
+			// stamped root run, not the wrapper's exit, resolves that uncertainty.
 			if ((mention || job?.kind === "shell") && confirmed && code !== 0) this.failedShellMs = ms;
+			else if (mention) this.uncertainShellMs = ms;
 			if (check && toolName === "bash") {
 				const {full, ...timing} = check;
 				this.checks.push({...timing, ms, failed: confirmed ? code !== 0 : null});
@@ -497,14 +500,16 @@ export class Trial {
 		});
 		// A red or indeterminate subset on this tree is conflicting evidence,
 		// even if another subset later passes. Only a fresh full run clears it.
-		const unconfirmed = this.testing.size ? "unfinished" : !clear ? "background" : !last ? "no_full_run"
+		const unfinished = this.testing.size + this.shellMentions.size;
+		const unconfirmed = unfinished ? "unfinished" : !clear ? "background" : !last ? "no_full_run"
 			: last.exit === null ? "unknown_exit" : last.exit !== 0 ? "nonzero_exit" : !last.passed ? "missing_pass_count"
 			: last.sameTree === null ? "unknown_tree" : !last.sameTree ? "changed_tree"
 			: this.failedShellMs !== null && this.failedShellMs >= last.startedMs ? "failed_shell"
+			: this.uncertainShellMs !== null && this.uncertainShellMs >= last.startedMs ? "unconfirmed_shell"
 			: this.checks.some(c => c.ms >= last.startedMs && c.failed !== false) ? "conflicting_check" : null;
 		return {
 			full, backgroundRequests: background.length, background, ...(backgroundShells.length ? { backgroundShells } : {}),
-			unfinished: this.testing.size, failedShellMs: this.failedShellMs,
+			unfinished, failedShellMs: this.failedShellMs,
 			unconfirmed, verifiedMs: !unconfirmed && last ? last.endedMs : null,
 		};
 	}

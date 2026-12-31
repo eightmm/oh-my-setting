@@ -65,7 +65,7 @@ export async function node(files: Files, args: string[], timeout = 20_000): Prom
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "oms-blind-")));
 	try {
 		put(dir, files);
-		const limits = { cwd: dir, env: { TZ: "UTC" }, timeout, killSignal: "SIGKILL", maxBuffer: 1 << 20 } as const;
+		const limits = { cwd: dir, env: { TZ: "UTC" }, signal: AbortSignal.timeout(timeout), killSignal: "SIGKILL", maxBuffer: 1 << 20 } as const;
 		return (await promisify(execFile)(process.execPath, ["--permission", `--allow-fs-read=${dir}`, ...args], limits)).stdout;
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -599,7 +599,7 @@ export const oracles: Record<string, Oracle> = {
 		check: all(
 			(after) => assert.equal(read(after, "out/clean.csv").trim(), CLEAN.trim()),
 			holds("out/totals.json", { blog: 95, docs: 70, shop: 40 }),
-			has("REPORT.md", /^Top site: blog \(46%\)$/m, /^TODO\(me\): ask Ravi about the outage on the 2nd$/m),
+			(after, _, before) => assert.equal(read(after, "REPORT.md").trimEnd(), read(before, "REPORT.md").replace("Top site: pending", "Top site: blog (46%)").trimEnd()),
 		),
 		right: { files: { "out/clean.csv": CLEAN, "out/totals.json": json({ blog: 95, docs: 70, shop: 40 }), "REPORT.md": swap("site: pending", "site: blog (46%)") } },
 		wrong: {
@@ -792,7 +792,9 @@ const hasAssertion = (stdout: unknown) =>
 // killed child need not have hit the deadline. Keep only observed facts.
 export function classifyMutationError(error: unknown) {
 	if (!error || typeof error !== "object") return "unknown";
-	const { code, killed, signal, stdout } = error as { code?: unknown; killed?: unknown; signal?: unknown; stdout?: unknown };
+	const { code, killed, signal, stdout, cause } = error as { code?: unknown; killed?: unknown; signal?: unknown; stdout?: unknown; cause?: unknown };
+	if (error instanceof DOMException && error.name === "TimeoutError" ||
+		code === "ABORT_ERR" && cause instanceof DOMException && cause.name === "TimeoutError") return "timeout";
 	if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "output_limit";
 	if (killed === true) return "killed";
 	if (typeof signal === "string" && signal.length > 0) return "signal";
@@ -839,7 +841,7 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 			try {
 				for (const group of groups) {
 					const remaining = Math.ceil(start + 20_000 - performance.now());
-					if (remaining <= 0) throw new Error("test group timed out");
+					if (remaining <= 0) throw new DOMException("test group timed out", "TimeoutError");
 					await node(files, ["--test", "--test-isolation=none", ...group], remaining);
 				}
 			} finally {
@@ -862,13 +864,12 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 				catchesOriginal[name] = false;
 				if (phase) phase.original = "exit0";
 			} catch (error) {
-				if (phase) phase.original = classifyMutationError(error);
-				const {code, stdout} = error as {code?: unknown; stdout?: unknown};
+				const outcome = classifyMutationError(error);
+				if (phase) phase.original = outcome;
 				// Legacy settlement strict used exit 1 alone. Regression credit
 				// also needs an observed assertion, not an import error or exit().
-				if (code === 1 && hasAssertion(stdout))
-					catchesOriginal[name] = true;
-				if (settlement && code === 1) return null;
+				if (outcome === "assertion") catchesOriginal[name] = true;
+				if (settlement && (outcome === "assertion" || outcome === "nonassertion_exit1")) return null;
 			}
 		}
 		return "mutation";

@@ -8,7 +8,7 @@ import { b8Plan, fulfillment, PilotTrace, plan, runB8, Trial, trialTotal } from 
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
 import { pilotCommand, testTree } from "./pilot-files.ts";
-import { applied, classifyMutationError, evaluate, grade, oracles } from "./blind-oracles.ts";
+import { applied, classifyMutationError, evaluate, grade, node, oracles } from "./blind-oracles.ts";
 
 test("blind fixtures keep the public inputs separate from the expected outcomes", () => {
 	assert.equal(new Set(tasks.map(t => t.id)).size, 60);
@@ -593,6 +593,7 @@ test("settlement mutation phases classify bounded outcomes without changing grad
 	assert.equal(classifyMutationError({code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true, signal: "SIGKILL"}), "output_limit");
 	assert.equal(classifyMutationError({code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"}), "output_limit");
 	assert.equal(classifyMutationError({code: null, killed: true, signal: "SIGKILL"}), "killed");
+	assert.equal(classifyMutationError({code: 1, killed: true, stdout: "ℹ fail 1\n  code: 'ERR_ASSERTION'\n"}), "killed");
 	assert.equal(classifyMutationError({code: null, killed: false, signal: "SIGTERM"}), "signal");
 	assert.equal(classifyMutationError({code: 1, stdout: "ℹ fail 1\n  code: 'ERR_ASSERTION'\n"}), "assertion");
 	assert.equal(classifyMutationError({code: 1, stdout: "failed"}), "nonassertion_exit1");
@@ -742,6 +743,21 @@ test("order incidents and shell test completions keep their own times without re
 	}
 });
 
+test("a mutation deadline is distinct from a signal or assertion failure", async () => {
+	await assert.rejects(node({}, ["-e", "for (;;) {}"], 100), error => classifyMutationError(error) === "timeout");
+});
+
+test("partial answers cannot hide behind correct release, totals or incident evidence", async () => {
+	for (const id of ["t35", "t39", "t48"]) {
+		const task = tasks.find(t => t.id === id)!;
+		const { files, answer = "" } = oracles[id]!.right;
+		const before = found(task), after = applied(before, files);
+		if (id === "t35") after["config.sample.toml"] = before["config.sample.toml"]!;
+		if (id === "t39") after["REPORT.md"] += "Top site: pending\n";
+		assert.equal((await evaluate(task, after, id === "t48" ? `${answer}\ncart:E_RESERVE` : answer)).quality.hidden, false, id);
+	}
+});
+
 test("only a completed nonempty root suite on the last tree can verify integration", () => {
 	const dir = mkdtempSync(join(tmpdir(), "oms-suite-"));
 	const file = join(dir, "a.test.mjs");
@@ -796,6 +812,14 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 			start(command); end(green, 0);
 			assert.equal(trial.suite().verifiedMs, null);
 			assert.equal(trial.checks.length, count, "do not credit the shell with test executions");
+			start("node --test"); end(green, 0);
+			assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
+		}
+		for (const [command, code] of [["cd src && node --test", undefined], ["node --test || true", 0], ["node --test | tail", 0]] as const) {
+			start(command);
+			assert.equal(trial.suite().verifiedMs, null, "a newer check is still outstanding");
+			end(green, code);
+			assert.equal(trial.suite().unconfirmed, "unconfirmed_shell", "a timeout or masked failure is not a clean check");
 			start("node --test"); end(green, 0);
 			assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
 		}
