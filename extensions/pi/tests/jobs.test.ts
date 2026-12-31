@@ -369,6 +369,33 @@ test("a core that is slow to answer holds up neither the start nor the end", asy
 	rmSync(dir, { recursive: true });
 });
 
+run("ordinary Pi startup skips the goal probe; the first check shares one answer", async (r) => {
+	const log = join(r.home, "probes");
+	writeFileSync(join(r.home, "bin/bwrap"), `#!/bin/sh\necho probe >> '${log}'\nexit 1\n`, { mode: 0o755 });
+	const core = new Core({ onNotice() {}, onLost() {}, onRecovered() {}, command: binary });
+	try {
+		await core.call("agent.list", {});
+		assert.equal(existsSync(log), false);
+		assert.deepEqual(await Promise.all([core.sandbox(), core.sandbox()]), [false, false]);
+		assert.equal(await core.sandbox(), false);
+		assert.equal(readFileSync(log, "utf8"), "probe\n");
+	} finally { await core.close(); }
+});
+
+run("an older protocol 6 core gives the eager answer after refusing only the new field", async (r) => {
+	const command = join(r.home, "legacy");
+	writeFileSync(command, `#!/bin/sh
+read -r first
+printf '%s\\n' '{"id":1,"error":{"code":-32602,"message":"unknown field \`defer_goal_probe\`"}}'
+read -r second
+case "$second" in *defer_goal_probe*) exit 1;; esac
+echo '{"id":2,"result":{"protocol_version":6,"goal_check_sandbox":false}}'
+cat >/dev/null
+`, { mode: 0o755 });
+	const core = new Core({ onNotice() {}, onLost() {}, onRecovered() {}, command });
+	try { assert.equal(await core.sandbox(), false); } finally { await core.close(); }
+});
+
 run("a program with nothing else to do still comes back from closing the core", async (r) => {
 	const core = join(import.meta.dirname, "../src/core.ts");
 	const script = `const { Core } = await import(${JSON.stringify(core)});

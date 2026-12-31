@@ -822,6 +822,7 @@ export interface Methods {
 	/** `wait` until it ends; `cancel` stops what still runs. */
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	"session.mail": [{ session: string; mention?: string; op: "post" | "feed" | "leave" | "receive" | "prepare" | "sent" | "claims" | "inbox" | "cancel" | "claim" | "release"; id?: string; peer?: string; text?: string; files?: string[]; kind?: string; reply_to?: string }, { posts?: { id: string; peer: string; mention: string; text: string; at: number }[]; claims?: Record<string, number>; notes?: unknown[]; duplicate?: boolean; id?: string; cancelled?: string }];
+	"goal.sandbox": [Record<string, never>, { sandbox: boolean }];
 	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
 	/** The notes seen from `cwd`, closest first: only those `query` matches, or those `prefer` matches first. `text` has a line for each that fits; `assessments` says what the core makes of each, by id. */

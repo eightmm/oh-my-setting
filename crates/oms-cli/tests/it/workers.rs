@@ -252,6 +252,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ("history.show", change.clone()),
         ("history.undo", change),
         ("session.mail", json!({"session": "s1", "op":"inbox"})),
+        ("goal.sandbox", json!({})),
         ("goal.get", json!({"session": "s1"})),
         ("goal.update", json!({"session": "s1", "op": "clear"})),
         ("memory.recall", json!({"cwd": cwd})),

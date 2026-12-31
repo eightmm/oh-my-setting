@@ -56,6 +56,7 @@ pub const METHODS: &[&str] = &[
     "history.show",
     "history.undo",
     "session.mail",
+    "goal.sandbox",
     "goal.get",
     "goal.update",
     "memory.recall",
@@ -81,6 +82,8 @@ const RECOVERY: std::time::Duration = std::time::Duration::from_secs(2);
 #[serde(deny_unknown_fields)]
 struct Initialize {
     protocol_version: u32,
+    #[serde(default)]
+    defer_goal_probe: bool,
     #[allow(dead_code)] // Accepted so that a client can name itself in captures.
     client: Option<String>,
 }
@@ -614,7 +617,7 @@ impl Server {
             "hud_mouse": manager.cfg.hud.mouse,
             "bash": manager.cfg.bash,
             "machines": !manager.cfg.machines.is_empty(),
-            "goal_check_sandbox": manager.check_sandbox().await,
+            "goal_check_sandbox": if asked.defer_goal_probe { None } else { Some(manager.check_sandbox().await) },
             // An extension not yet reloaded refuses a checked batch without it; goes with protocol 7.
             "batch_verify": true,
             // Older protocol 6 cores reject extra fields on usage.turn.
@@ -998,6 +1001,12 @@ impl Server {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .call(parse(params)?)?,
+            "goal.sandbox" => {
+                if params != json!({}) {
+                    return Err(Fault::Params("goal.sandbox takes no arguments".into()));
+                }
+                json!({"sandbox": manager.check_sandbox().await})
+            }
             "goal.get" => {
                 let p: GoalGet = parse(params)?;
                 let core = Arc::clone(manager);

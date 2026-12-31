@@ -40,6 +40,7 @@
     "history.show": ["files", "left_out", "text", "total"],
     "history.undo": ["already", "conflicts", "entry", "files", "left_out", "new_modes", "total"],
     "session.mail": ["claims", "notes"],
+    "goal.sandbox": ["sandbox"],
     "goal.get": ["elsewhere", "goal"],
     "goal.update": ["goal", "next"],
     "memory.recall": ["assessments", "entries", "text"],
