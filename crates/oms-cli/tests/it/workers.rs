@@ -3439,7 +3439,11 @@ fn a_follow_up_continues_the_provider_session() {
         task.contains("Answer independently with evidence and limits"),
         "{task}"
     );
-    // Independent asks, like reviews, compare findings by location.
+    // An exact reply is not a defect report. Keep the default for findings.
+    assert!(
+        task.contains("Use the requested output format exactly, with no extra text. Otherwise:")
+    );
+    assert!(task.contains("For defect reports only:"));
     assert!(task.contains("[high|medium|low] path:line"), "{task}");
     let run = c.finish("and why?", json!({"continue_run": first["id"]}));
     assert_eq!(run["provider"], "claude");

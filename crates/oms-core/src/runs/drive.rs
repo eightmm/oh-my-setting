@@ -683,7 +683,9 @@ fn prompt(
             Action::Ask if !independent => {
                 "Use the requested output format exactly, with no unrequested commentary or Markdown."
             }
-            Action::Ask => "Answer independently with evidence and limits.",
+            Action::Ask => {
+                "Use the requested output format exactly, with no extra text. Otherwise: Answer independently with evidence and limits."
+            }
             // Nobody answers a part of a batch, and other parts build on it.
             Action::Delegate if grouped => {
                 "Complete the task. Summarize results, checks and remaining limits."
@@ -706,10 +708,10 @@ fn prompt(
     if follow_up && req.action == Action::Review {
         out.push_str("Re-review the current change. Say of each earlier finding whether it is fixed or still present, then list new ones. State limits.\n");
     }
-    // Independent answers are compared by the locations of their findings.
+    // A question need not be a review. Keep locations comparable for findings only.
     if req.action == Action::Review || (independent && req.action == Action::Ask) {
         out.push_str(
-            "Defects, one per line: `- [high|medium|low] path:line what is wrong and why`.\n\n",
+            "For defect reports only: `- [high|medium|low] path:line what is wrong and why` per finding.\n\n",
         );
     }
     out.push_str(story);
