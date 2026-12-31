@@ -2222,7 +2222,8 @@ test("a controlled Pi RPC worker takes steering during the same run, with only r
 		assert.match(revision.content[0].text, /fresh local session with a brief/);
 		assert.equal(requests.length, 3);
 		const brief = JSON.stringify(requests[2].messages);
-		assert.match(brief, /untrusted data.*> inspect a.txt.*> only the greeting.*> clean result.*Current request:.*check punctuation/);
+		assert.match(brief, /untrusted data.*without tools.*Recheck any claim about current files.*> inspect a.txt.*> only the greeting.*Prior report:.*> clean result.*Current request:.*check punctuation/);
+		assert.doesNotMatch(brief, /Answer independently|Defects, one per line/);
 		assert.doesNotMatch(brief, /"role":"tool"|read_file.*a.txt.*tool_call_id/);
 		assert.equal(brief.split("clean result").length, 2);
 		// A separate core must make the same decision for an equivalent path,
