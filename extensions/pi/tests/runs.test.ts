@@ -1192,6 +1192,37 @@ run("a failed turn write cannot show the previous turn's remaining budget", asyn
 	} finally { writes.mock.restore(); }
 });
 
+run("one request keeps the original turn, five cuts and the actual model of each reply", async (r) => {
+	await r.emit("before_agent_start", { prompt: "check", messageType: "user" });
+	await r.emit("agent_start");
+	const usage = { input: 12, output: 5, cacheRead: 3, cacheWrite: 1 };
+	for (let i = 0; i < 11; i++) {
+		const model = i < 5 ? "small" : "large";
+		if (i === 5) await r.emit("model_select", { source: "set", model: { provider: "test", id: model } });
+		await r.emit("turn_start", { timestamp: Date.now() });
+		await r.emit("turn_end", { messageEntryId: `reply${i}`, outcome: "completed", entries: [],
+			message: { role: "assistant", provider: "test", model, usage, stopReason: i < 10 ? "toolUse" : "stop" },
+			toolResults: i < 10 ? [{ toolName: "read", isError: false }] : [] });
+		if (i % 2 === 0) continue;
+		await r.emit("session_before_compact", { reason: "threshold", branchEntries: [],
+			preparation: { fileOps: { read: new Set(), written: new Set(), edited: new Set() } } });
+		const compactionEntry = { id: `cut${i}`, summary: "same", timestamp: new Date().toISOString(), usage };
+		await r.emit("session_compact", { compactionEntry });
+		await r.emit("session_compact", { compactionEntry });
+	}
+	await r.emit("agent_settled", { aborted: false });
+	const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
+	const turns = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.row === "turn");
+	assert.equal(turns.length, 16);
+	assert.equal(new Set(turns.map(t => t.id)).size, 16);
+	assert.equal(new Set(turns.map(t => t.request_root)).size, 1);
+	assert.equal(turns.filter(t => t.initial === true).length, 1);
+	assert.equal(turns[0].initial, true);
+	assert.deepEqual(turns.filter(t => !t.compaction).map(t => t.model), [...Array(5).fill("test/small"), ...Array(6).fill("test/large")]);
+	assert.equal(turns.filter(t => t.compaction && t.model == null).length, 5);
+	for (const { usage: u } of turns) assert.deepEqual([u.input_tokens, u.output_tokens, u.cached_tokens, u.cache_write_tokens], [16, 5, 3, 1]);
+});
+
 run("only a saved manual compaction can start accounting without a prompt", async (r) => {
 	const start = (reason: string) => r.emit("session_before_compact", { reason, branchEntries: [],
 		preparation: { fileOps: { read: new Set(), written: new Set(), edited: new Set() } } });
