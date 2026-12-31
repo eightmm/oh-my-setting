@@ -472,6 +472,8 @@ test("t31 separates function, test additions and scope without relaxing strict",
 		assert.equal(quality.inScope, index < 2);
 		assert.equal(quality.newTests, Number(index === 1 || index === 2));
 		assert.equal(problems.length === 0, correct && index < 2);
+		assert.equal(fulfillment(quality, true, 100), correct && index < 2 ? "graded" : "failed",
+			"an adjusted score cannot waive scope or a missing repair");
 	}
 });
 

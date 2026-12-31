@@ -608,7 +608,7 @@ export function trialTotal(main: {input: number; output: number; cached: number;
 // Keep strict and the old path-adjusted score separate from fulfillment.
 // An independent reader, not a word count, must verify settlement prose.
 export function fulfillment(quality: Awaited<ReturnType<typeof evaluate>>["quality"], eligible: boolean, verifiedMs: number | null) {
-	if (!eligible) return "failed";
+	if (!eligible || !quality.inScope || !quality.hidden) return "failed";
 	if (quality.suiteRequired && verifiedMs === null) return "suite_unconfirmed";
 	if (quality.catchesOriginal && !Object.values(quality.catchesOriginal).every(caught => caught === true)) return "regression_unconfirmed";
 	return quality.explanation ?? "graded";
