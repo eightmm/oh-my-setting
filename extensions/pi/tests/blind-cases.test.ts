@@ -560,9 +560,19 @@ test("an explicit request to test is not fulfilled by the grader running the ref
 	for (const id of ["v01", "v04"]) {
 		const task = natural.find(t => t.id === id)!;
 		const right = oracles[id]!.right;
-		const {quality, problems} = await evaluate(task, applied(found(task), right.files), right.answer ?? "");
+		const files = applied(found(task), right.files);
+		const {quality, problems} = await evaluate(task, files, right.answer ?? "");
 		assert.deepEqual(problems, []);
 		assert.equal(fulfillment(quality, true, null), "suite_unconfirmed");
+		// A positive root pass count must be possible without adding an out-of-scope file.
+		for (const tree of [found(task), files]) {
+			const output = await node(tree, ["--test", "--test-isolation=none"]);
+			assert.match(output, id === "v01" ? /(?:ℹ|#) pass 1\b/ : /(?:ℹ|#) pass 3\b/, id);
+		}
+		assert.equal(fulfillment(quality, true, 100), "graded");
+		for (const path of ["test.mjs", "extra.test.mjs"]) {
+			assert.equal((await evaluate(task, {...files, [path]: ""}, "")).quality.inScope, false);
+		}
 	}
 });
 

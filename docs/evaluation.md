@@ -4755,3 +4755,23 @@ retry can finish it. Retain failed usage and the unknowns. A compound test
 command does not establish a clean suite, even with exit zero. Run the root
 suite by itself after the final edit. A signal or assertion is not, by
 itself, proof that a mutation timed out.
+
+**Fixture break after `8e74a7207`:** `v01` and `v04` required a positive
+pass count from `node --test` on the final tree, yet shipped no tests and
+allowed only source edits. Even the reference trees reported zero tests.
+Keep those runs, including scope failures, separate from new measurements.
+The new starting trees contain one and three public smoke tests respectively.
+They pass before as well as after repair; the private checks still reject the
+original bugs. Editing the smoke suite or leaving a new file is still out of
+scope. A run by the grader never counts as a run by the model. Use the same
+fixture revision in every arm; do not rescore a previous attempt.
+
+At `8e74a7207` (Rust identical to `0ecf4cde6`), three paired captures with
+`context.ts --tokenize http://127.0.0.1:8000/tokenize qwen4` gave the same
+median overhead as `9776197a1`: 572 template tokens before and after a read.
+Of those, 162 were Pi search and 143 the status tool. This is not billing.
+In one rotated round of `t07,t18,t20,t25,t32,t49` on each of two real mains,
+Native / merged / candidate passed 2/3/3 of six on local Qwen4 and 6/5/6 on
+Luna. None used workers. Luna's main-only catalogue equivalent for all six
+was $0.002503 / $0.003149 / $0.003499, not a bill or a quota reading.
+These small samples do not show a general improvement.

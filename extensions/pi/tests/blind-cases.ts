@@ -587,6 +587,13 @@ export function put(dir: string, files: Record<string, string>): void {
 }
 
 // Natural prompts have their own scorecard. Keep the 60-case set unchanged.
+// v01 and v04 require a real root suite but permit only source edits. The
+// visible smoke cases pass before repair; the hidden probes still find the bugs.
+const smoke = `import assert from 'node:assert/strict';
+import {test} from 'node:test';
+import {ended} from './src/run.mjs';
+test('successful exit', () => assert.equal(ended(0), true));
+`;
 const shared = {
 	"src/run.mjs": 'export function ended(code) { return code >= 0 }\n',
 	"src/routes.mjs": 'export function select(items) { return items.sort((a,b) => b.load - a.load)[0] }\n',
@@ -651,8 +658,13 @@ console.log('stockout days:', misses);
 		"logs/orders/day-19.log":"422 ticket-245 converter src/billing.mjs January 31 charged again in March; missing day must clamp to last day of next month in UTC\n",
 		"logs/orders/day-21.log":"422 ticket-309 converter src/comments.mjs customer text and display names containing & and < break the order page; both must be literal text, not markup\n",
 	}},
-	{id:"v04",kind:"parallel",prompt:"현재 프로젝트에서 서로 독립적인 오류 세 가지를 찾고 각각 수정한 뒤 테스트까지 진행해줘.",files:shared},
-	{id:"v01",kind:"simple",prompt:"이 함수에서 잘못된 조건을 수정하고 테스트해줘.",files:{"src/run.mjs":shared["src/run.mjs"],"README.md":"Only exit 0 counts as successful.\n"}},
+	{id:"v04",kind:"parallel",prompt:"현재 프로젝트에서 서로 독립적인 오류 세 가지를 찾고 각각 수정한 뒤 테스트까지 진행해줘.",files:{...shared,
+		"test.mjs": smoke + `import {select} from './src/routes.mjs';
+import {fresh} from './src/fixture.mjs';
+test('one route', () => assert.equal(select([{load: 2}]).load, 2));
+test('current pass', () => assert.equal(fresh({passed:true, revision:3}, 3), true));
+`}},
+	{id:"v01",kind:"simple",prompt:"이 함수에서 잘못된 조건을 수정하고 테스트해줘.",files:{"src/run.mjs":shared["src/run.mjs"],"README.md":"Only exit 0 counts as successful.\n","test.mjs":smoke}},
 	{id:"v02",kind:"parallel",prompt:"이 저장소의 실행 관리, 라우팅, 테스트 구조를 확인해서 문제를 찾고 독립적으로 수정 가능한 부분을 개선해줘.",files:shared},
 	{id:"v03",kind:"parallel",prompt:"이 프로그램이 가끔 실패하는 이유를 찾아서 고쳐줘.",files:{
 	...tasks.find(t => t.id === "t31")!.files, "README.md":"On-call reports are indexed in logs/latest. Check each failed request against the documented package contract. No generated reports in Git.\n", "logs/latest":"daily/part-01 daily/part-02 daily/part-03\n",
