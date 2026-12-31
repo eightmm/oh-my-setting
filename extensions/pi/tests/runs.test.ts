@@ -1173,6 +1173,29 @@ run("a stalled repository cannot erase the goal and stop rule at compaction", as
 	} finally { slow.mock.restore(); }
 });
 
+run("limited requests record every turn but only read balances for progress", async (r) => {
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "[limits.request]\ntokens = 500\n");
+	const call = Core.prototype.call;
+	const deferred: boolean[] = [];
+	const writes = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "usage.turn") deferred.push((args[1] as Methods["usage.turn"][0]).defer_budget === true);
+		return call.apply(this, args);
+	});
+	try {
+		await r.emit("before_agent_start", { prompt: "check", messageType: "user" });
+		const usage = { input: 12, output: 5, cacheRead: 3, cacheWrite: 0 };
+		for (const [i, toolName] of ["read", "bash", "bash", "oms_agents", "oms_team", ""].entries()) {
+			await r.emit("turn_start", { timestamp: Date.now() });
+			const result = await r.emit("turn_end", { messageEntryId: `entry${i}`, outcome: "completed", entries: [],
+				message: { role: "assistant", provider: "test", model: "small", usage, stopReason: toolName ? "toolUse" : "stop" },
+				toolResults: toolName ? [{ toolName, isError: i === 2 }] : [] });
+			if (i >= 2 && i <= 4) assert.match(JSON.stringify(result), new RegExp(`${500 - 20 * (i + 1)} tokens`));
+		}
+		assert.deepEqual(deferred, [true, true, false, false, false, true]);
+	} finally { writes.mock.restore(); }
+});
+
 run("a failed turn write cannot show the previous turn's remaining budget", async (r) => {
 	const call = Core.prototype.call;
 	let n = 0;

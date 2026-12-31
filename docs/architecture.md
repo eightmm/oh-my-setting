@@ -769,10 +769,12 @@ Pi persists the tool-requesting assistant message before executing tools, but
 the core advertises `meter_before_workers`. With a linked request, Pi records
 the requesting reply before it submits an agent or group. Parallel calls share
 one write. If the entry can't be identified or the write isn't confirmed, the
-extension doesn't start those workers. It reads the remaining budget after the
-tools instead of appending the same turn again. Other replies still use
-`turn_end`. No additional model request is involved. Older cores keep the
-previous order and can miss the requesting reply at admission.
+extension doesn't start those workers. For a progress update it reads the
+remaining budget after the tools instead of appending the same turn again.
+With `meter_before_workers`, ordinary reads, final replies and compactions
+record usage without rescanning the ledger for a balance Pi won't display.
+Admission still checks the ledger. No extra model request is involved.
+Older cores keep the previous order and can miss the requesting reply at admission.
 
 Within a request, the normalized turn (including times and origin) is
 immutable by turn ID. Attempt usage and endpoint class are immutable by

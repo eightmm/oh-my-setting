@@ -19,7 +19,7 @@ import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { installFooter } from "./footer.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
-import { meter } from "./usage.ts";
+import { meter, showsProgress } from "./usage.ts";
 import { memory } from "./memory.ts";
 import { type Deferred, deliveries, nextPrompt, ticket, waits } from "./notify.ts";
 import { schedules, TOGETHER_MS } from "./schedule.ts";
@@ -985,11 +985,8 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", ({ messageType }) => {
 		if (messageType === "user") reset();
 	});
-	pi.on("turn_end", ({ message, toolResults, entries, outcome }, ctx) => {
-		if (outcome !== "completed" || !toolResults?.length || message.role !== "assistant" || ctx.signal?.aborted) return;
-		// The result itself carries the evidence. Add only state Pi did not
-		// already see, not an interpretation of paths, source or diagnostics.
-		if (!toolResults.some(r => r.toolName === "oms_agents" || r.toolName === "oms_team" || (r.toolName === "bash" && r.isError))) return;
+	pi.on("turn_end", (event, ctx) => {
+		if (!showsProgress(event) || ctx.signal?.aborted) return;
 		if (progressRoot !== usage.root()) reset(); // queued follow-up
 		if (updates >= 6) return;
 		const running = onBranch(ctx.sessionManager.getSessionId());
@@ -1002,7 +999,7 @@ export default function oms(pi: ExtensionAPI): void {
 		lastUpdate = content;
 		updates++;
 		return {
-			entries: [...entries, {
+			entries: [...event.entries, {
 				type: "custom_message", customType: "oms-progress", display: false,
 				content,
 			}],
