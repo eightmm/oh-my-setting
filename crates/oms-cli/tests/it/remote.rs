@@ -8158,7 +8158,9 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     let unrelated = timing(command);
     assert!(unrelated["example"].is_null(), "{unrelated}");
     assert_eq!(unrelated["latest_failure"]["exit"], 9);
+    assert!(unrelated["queue_secs"].is_null(), "{unrelated}");
     rig.put(&older, &original);
+    assert_eq!(timing(command)["queue_secs"], 0);
     for (progress, cancelled, status) in [
         (json!({"state":"lost"}), false, "interrupted"),
         (json!({"state":"never"}), false, "failed"),

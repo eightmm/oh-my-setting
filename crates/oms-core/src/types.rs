@@ -129,7 +129,7 @@ impl Action {
     }
     pub fn default_profile(self) -> Profile {
         match self {
-            Self::Review => Profile::Deep,
+            Self::Delegate | Self::Review => Profile::Scoped,
             _ => Profile::Balanced,
         }
     }
@@ -148,18 +148,9 @@ pub enum Mode {
 #[serde(rename_all = "snake_case")]
 pub enum Profile {
     Fast,
+    Scoped,
     Balanced,
     Deep,
-}
-
-impl Profile {
-    pub fn effort(self) -> &'static str {
-        match self {
-            Self::Fast => "low",
-            Self::Balanced => "medium",
-            Self::Deep => "high",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,7 +312,10 @@ pub struct RunRequest {
     pub mode: Option<Mode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
-    /// Continue the provider session of an earlier run with a follow-up task.
+    /// Only admission can supply a local endpoint identity and a prior report.
+    #[serde(skip)]
+    pub local_brief: Option<(String, String)>,
+    /// Continue an earlier run with a follow-up task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_run: Option<String>,
     /// Sent while the predecessor was live, even if it ended before admission.

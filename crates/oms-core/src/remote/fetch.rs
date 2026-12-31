@@ -851,6 +851,17 @@ pub(crate) fn collection(store: &Store, record: &Record) -> Option<Manifest> {
         .filter(|m| m.collected == Collected::Complete && m.belongs_to(record))
 }
 
+/// Whether automatic collection can try again, independently of its backoff timer.
+fn retry_count(record: &Record, manifest: Option<&Manifest>, now: i64) -> Option<u32> {
+    let tries = match manifest {
+        Some(m) if !m.belongs_to(record) => return None,
+        Some(m) if m.tries.is_none() && record.seen_at < now - 86_400 => return None,
+        Some(m) => m.tries.unwrap_or(0),
+        None => 0,
+    };
+    (tries < TRIED && record.seen_at >= now - OWED).then_some(tries)
+}
+
 /// In how many seconds the named results of a run that has ended may be tried again by
 /// themselves, 0 for now; None when they are here or are given up. Each try that the
 /// machine answered doubles the wait. One that it did not says nothing about the run: then
@@ -866,16 +877,7 @@ pub(super) fn retry_in(store: &Store, record: &Record) -> Option<i64> {
     }
     let to = directory(store, record).0;
     let manifest = manifest_at(&to);
-    let tries = match &manifest {
-        // Nothing of this run may take its place.
-        Some(m) if !m.belongs_to(record) => return None,
-        Some(m) if m.tries.is_none() && record.seen_at < now - 86_400 => return None,
-        Some(m) => m.tries.unwrap_or(0),
-        None => 0,
-    };
-    if tries >= TRIED {
-        return None;
-    }
+    let tries = retry_count(record, manifest.as_ref(), now)?;
     let known = to.with_extension("json");
     let tried = known.metadata().and_then(|m| m.modified()).ok();
     let tried = tried.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
@@ -1125,12 +1127,16 @@ pub(super) fn collected(store: &Store, record: &Record) -> Option<Collected> {
 }
 
 fn gathered(record: &Record, to: &Path, manifest: Option<&Manifest>) -> Option<Collected> {
-    let named = !record.results.is_empty() && record.progress != Progress::Never;
-    named.then(|| match manifest {
+    (!record.results.is_empty() && record.progress != Progress::Never)
+        .then(|| completeness(record, to, manifest))
+}
+
+fn completeness(record: &Record, to: &Path, manifest: Option<&Manifest>) -> Collected {
+    match manifest {
         None => Collected::None,
         Some(m) if !m.belongs_to(record) || !required_ok(record, to, m) => Collected::Partial,
         Some(m) => m.collected,
-    })
+    }
 }
 
 /// Fetches the log and the named results of a run that has ended. True when none of
@@ -1178,32 +1184,38 @@ pub(super) async fn collect(
 /// Where the files are that came of a run, while they are there, and whether some of its
 /// named results did not, or are too large to.
 pub fn results(store: &Store, record: &Record) -> Option<(PathBuf, bool)> {
-    let to = directory(store, record).0;
-    let manifest = manifest_at(&to).filter(|m| to.is_dir() && m.belongs_to(record))?;
-    let stay = |r: &Row| r.level == Level::RemoteOnly;
-    let some = manifest.collected == Collected::Partial
-        || manifest.files.iter().any(stay)
-        || !required_ok(record, &to, &manifest);
-    Some((to, some))
+    listing(store, record).0
 }
 
-/// What is said of named results that are not all here; None when nothing is missing. When
-/// they come is not told: that needs a timer or an open Pi.
-pub(crate) fn pending(store: &Store, record: &Record) -> Option<String> {
-    let read = store.remote().join(format!("{}.read", record.id));
+/// One snapshot per displayed run. A listing needs no timer or second integrity scan.
+pub(crate) fn listing(store: &Store, record: &Record) -> (Option<(PathBuf, bool)>, Option<String>) {
+    let to = directory(store, record).0;
+    let manifest = manifest_at(&to);
+    let here = completeness(record, &to, manifest.as_ref());
+    let files = manifest
+        .as_ref()
+        .filter(|m| m.belongs_to(record) && to.is_dir())
+        .map(|m| {
+            let some =
+                here == Collected::Partial || m.files.iter().any(|r| r.level == Level::RemoteOnly);
+            (to, some)
+        });
     if record.live()
-        || matches!(collected(store, record), None | Some(Collected::Complete))
-        || read.exists()
+        || record.results.is_empty()
+        || record.progress == Progress::Never
+        || here == Collected::Complete
+        || store.remote().join(format!("{}.read", record.id)).exists()
     {
-        return None;
+        return (files, None);
     }
-    Some(match retry_in(store, record) {
+    let note = match retry_count(record, manifest.as_ref(), crate::now()) {
         Some(_) => "results not all here yet".into(),
         None => format!(
             "results did not all come; `oms attach {}` tries again or says why",
             record.id
         ),
-    })
+    };
+    (files, Some(note))
 }
 
 /// Where all of it is that came before, as when nobody was there to be told.

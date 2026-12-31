@@ -477,8 +477,12 @@ pub fn is_private(name: &str) -> bool {
     ];
     let example = ["example", "sample", "template", "dist"].iter();
     let example = example.filter_map(|e| file.strip_suffix(e));
-    let env = (file.starts_with(".env.") || file.starts_with(".env_"))
-        && !example.into_iter().any(|f| f.ends_with(['.', '_']));
+    // A literal glob in a filename is not an example or a public template.
+    let env = file
+        .strip_prefix(".env")
+        .is_some_and(|tail| tail.starts_with(['*', '?', '[']))
+        || ((file.starts_with(".env.") || file.starts_with(".env_"))
+            && !example.into_iter().any(|f| f.ends_with(['.', '_'])));
     env || ending.iter().any(|e| file.ends_with(e)) || start.iter().any(|s| file.starts_with(s))
 }
 
@@ -609,7 +613,7 @@ pub(crate) async fn projected(
     let mut changed = names.lines().count();
     let new = names.lines().filter_map(|l| l.strip_prefix("A\t"));
     let private_new: Vec<_> = new.filter(|name| private(name)).collect();
-    let edited: HashSet<_> = names
+    let edited: Vec<_> = names
         .lines()
         .filter_map(|l| l.strip_prefix("M\t").or_else(|| l.strip_prefix("T\t")))
         .filter(|name| private_edit(name))
@@ -622,15 +626,18 @@ pub(crate) async fn projected(
         here = git(repo, &["write-tree"], &env).await?.trim().into();
     }
     if !edited.is_empty() {
-        // HEAD's entries go back in their place, names quoted as Git prints them.
-        let all = git(repo, &["ls-tree", "-r", head], &[]).await?;
-        let kept = all.lines().filter(|l| {
-            l.split_once('\t')
-                .is_some_and(|(_, name)| edited.contains(name))
-        });
-        let list: String = kept.map(|l| format!("{l}\n")).collect();
-        let args = ["update-index", "--index-info"];
-        git_with(repo, &args, &env, list.into_bytes()).await?;
+        // Restore only in the private index. Git reads its own quoted names;
+        // neither glob characters nor pathspec magic may select other files.
+        let args = [
+            "--literal-pathspecs",
+            "restore",
+            "--staged",
+            "--ignore-skip-worktree-bits",
+            "--source",
+            head,
+            "--pathspec-from-file=-",
+        ];
+        git_with(repo, &args, &env, edited.join("\n").into_bytes()).await?;
     }
     changed -= private_new.len() + edited.len();
     let tree = if edited.is_empty() {
@@ -640,9 +647,9 @@ pub(crate) async fn projected(
     };
     left_out.extend(private_new.into_iter().map(Into::into));
     // First what makes the code there differ from the code here, in Git's order.
-    let yours = names.lines().filter_map(|l| l.split_once('\t'));
-    let yours = yours.filter(|(_, name)| edited.contains(name));
-    let yours = yours.map(|(_, name)| format!("{} (your change to it)", readable(name)));
+    let yours = edited
+        .iter()
+        .map(|name| format!("{} (your change to it)", readable(name)));
     let left_out: Vec<String> = yours
         .chain(left_out.iter().map(|name| readable(name)))
         .collect();
@@ -976,18 +983,15 @@ pub(crate) async fn uncovered(
 }
 
 /// Puts a patch on exactly the files it was made from, so that every hunk is in
-/// its place. Only the private index `env` names is written.
-pub(crate) async fn patched(
-    repo: &Path,
-    base: &str,
-    patch: &Path,
-    env: &[(&str, &Path)],
-) -> Result<()> {
+/// its place. Return the tree made in the private index, not a re-diff of it.
+pub(crate) async fn patched(repo: &Path, base: &str, patch: &Path, index: &Path) -> Result<String> {
+    let env = &[("GIT_INDEX_FILE", index)];
     git(repo, &["read-tree", base], env).await?;
     let patch = patch.display().to_string();
     let args = ["apply", "--cached", "--whitespace=nowarn"];
     let args = [&args[..], &["--no-ignore-whitespace", &patch]].concat();
-    git(repo, &args, env).await.map(drop)
+    git(repo, &args, env).await?;
+    Ok(git(repo, &["write-tree"], env).await?.trim().into())
 }
 
 /// Git accepts a patch truncated between files. Replay it into a separate index
@@ -999,10 +1003,7 @@ pub(crate) async fn check_patch(
     index: &Path,
     expected: &str,
 ) -> Result<()> {
-    let env = [("GIT_INDEX_FILE", index)];
-    patched(repo, base, patch, &env).await?;
-    let actual = git(repo, &["write-tree"], &env).await?;
-    if actual.trim() != expected.trim() {
+    if patched(repo, base, patch, index).await? != expected.trim() {
         return Err(Failure::invalid(
             "the patch does not reproduce the complete tree",
         ));

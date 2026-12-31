@@ -42,7 +42,6 @@ impl Manager {
     pub(super) async fn files_of(
         &self,
         author: &RunRecord,
-        at: &Path,
     ) -> Result<Option<(workspace::Base, String)>> {
         let of = &author.id;
         let Some(patch) = author.patch.as_deref() else {
@@ -61,46 +60,44 @@ impl Manager {
             commit: commit.trim().to_string(),
             ..Default::default()
         };
-        let (index, out) = (at.with_extension("of-index"), at.with_extension("of.patch"));
-        let stacked = base.stack(&repo, &[Path::new(patch)], &index, &out).await;
-        let _ = std::fs::remove_file(&out);
-        let stacked = stacked.map_err(|e| {
-            Failure::invalid(format!(
-                "the files run {of} started from could not be made: {}",
-                e.message
-            ))
-        });
-        match stacked? {
-            (files, misfits) if misfits.iter().all(Option::is_none) => {
-                if let Some(expected) = &author.patch_identity
-                    && (expected.base != base.commit
-                        || expected.tree != workspace::tree(&repo, &files.commit).await?)
-                {
-                    return Err(Failure::invalid(
-                        "the worker patch no longer matches its recorded change",
-                    ));
-                }
-                Ok(Some((files, base.commit)))
-            }
-            (_, misfits) => Err(Failure::invalid(format!(
-                "the patch of run {of} does not fit the files it started from: {}",
-                misfits.into_iter().flatten().collect::<Vec<_>>().join("; ")
-            ))),
+        // Only a batch needs a combined patch. For one author, reconstruct
+        // the complete tree once and commit that exact object after checking it.
+        let index = history::Temp::new(&self.store.history());
+        let tree = workspace::patched(&repo, &base.commit, Path::new(patch), &index.0)
+            .await
+            .map_err(|e| {
+                Failure::invalid(format!(
+                    "the patch of run {of} does not fit the files it started from: {}",
+                    e.message
+                ))
+            })?;
+        if let Some(expected) = &author.patch_identity
+            && (expected.base != base.commit || expected.tree != tree)
+        {
+            return Err(Failure::invalid(
+                "the worker patch no longer matches its recorded change",
+            ));
         }
+        Ok(Some((base.with_tree(&repo, &tree).await?, base.commit)))
     }
 
     /// The runs that `id` goes on with, itself first. A lost one ends the row.
-    pub(crate) fn before(&self, id: &str) -> Vec<RunRecord> {
-        let mut row: Vec<RunRecord> = Vec::new();
-        let mut next = Some(id.to_string());
-        while let Some(run) = next.take().and_then(|id| self.get(&id).ok())
-            && row.len() < 64
-        {
-            next.clone_from(&run.continues);
-            row.push(run);
-        }
-        row
+    fn before(&self, id: &str) -> impl Iterator<Item = RunRecord> {
+        self.ancestry(self.get(id).ok())
     }
+
+    // Do not prefetch the next record: most callers stop at the first.
+    fn ancestry(&self, mut first: Option<RunRecord>) -> impl Iterator<Item = RunRecord> {
+        let mut next: Option<String> = None;
+        std::iter::from_fn(move || {
+            let run = first.take().or_else(|| self.get(&next.take()?).ok())?;
+            next.clone_from(&run.continues);
+            Some(run)
+        })
+        .take(Self::MAX_ANCESTORS)
+    }
+
+    pub(crate) const MAX_ANCESTORS: usize = 64;
 
     /// Patches this copy started with, newest first, and whether their authors are
     /// all accounted for. A new base or a copy left empty ends the chain.
@@ -129,8 +126,8 @@ impl Manager {
 
     /// What kept Git from reading a copy when its run ended may be over: a follow-up of
     /// `id` tries once more. If that fails too, `worked` refuses as before.
-    pub(super) async fn recollect(&self, id: &str) {
-        for run in self.before(id) {
+    pub(super) async fn recollect(&self, first: RunRecord) {
+        for run in self.ancestry(Some(first)) {
             let copy = self.store.worktree(&run.id);
             if run.status.is_live()
                 || run.mode != crate::types::Mode::Write
@@ -182,8 +179,9 @@ impl Manager {
 
     /// The run whose files a follow-up of `id` goes on from: itself, or where it ended
     /// before it had a copy, the nearest one before it that had.
-    pub(super) fn worked(&self, id: &str) -> Result<RunRecord> {
-        for run in self.before(id) {
+    pub(super) fn worked(&self, first: RunRecord) -> Result<RunRecord> {
+        let id = first.id.clone();
+        for run in self.ancestry(Some(first)) {
             if !self.store.is_collected(&run.id) && self.store.worktree(&run.id).exists() {
                 return Err(Failure::invalid(format!(
                     "the changes of run {} could not be collected; see its result",
@@ -210,14 +208,13 @@ impl Manager {
         if run.verdict == replaced || run.status != RunStatus::Succeeded || !run.check_satisfied() {
             let mut later = self.matching(None, 200, |r| r.continues.is_some())?;
             later.retain(|r| {
-                let row = || match run.patch {
-                    Some(_) => self.earlier_patches(r).0,
-                    None => self.before(&r.id),
-                };
                 r.status == RunStatus::Succeeded
                     && r.check_satisfied()
                     && r.verdict != replaced
-                    && row().iter().any(|earlier| earlier.id == id)
+                    && match run.patch {
+                        Some(_) => self.earlier_patches(r).0.iter().any(|old| old.id == id),
+                        None => self.before(&r.id).any(|old| old.id == id),
+                    }
             });
             let used = later.iter().position(|r| r.applied_at.is_some());
             if !later.is_empty() {
@@ -230,7 +227,7 @@ impl Manager {
     /// What a new worker needs to go on with the work of others: what was asked, the
     /// oldest first, and what the last one said.
     pub(super) fn story(&self, id: &str) -> String {
-        let row = self.before(id);
+        let row: Vec<_> = self.before(id).collect();
         let mut out = String::from(
             "You go on with the work of another worker. What it was asked, the oldest first:",
         );
@@ -251,12 +248,36 @@ impl Manager {
             text
         };
         // The first and the last say most; long ones between them give way.
-        let mut tasks: Vec<String> = row.iter().rev().map(asked).collect();
-        while tasks.len() > 2 && tasks.iter().map(String::len).sum::<usize>() > MAX_TASK {
-            tasks.remove(1);
+        // Collapse only consecutive identical requests without steering or redaction.
+        // Keep the repeat count attached so trimming cannot leave a dangling reference.
+        let mut tasks = Vec::new();
+        for group in row
+            .chunk_by(|a, b| {
+                a.task.trim().len() > 48
+                    && a.task == b.task
+                    && a.instructions.is_empty()
+                    && b.instructions.is_empty()
+                    && !a.task.contains(scrub::MARK)
+            })
+            .rev()
+        {
+            let mut text = asked(&group[0]);
+            if group.len() > 1 {
+                text.push_str(&format!(
+                    "\n[Same request {} times in succession]",
+                    group.len()
+                ));
+            }
+            tasks.push(text);
         }
-        if tasks.len() < row.len() {
-            let gone = row.len() - tasks.len();
+        let mut bytes = tasks.iter().map(String::len).sum::<usize>();
+        let mut gone = 0;
+        while tasks.len() - gone > 2 && bytes > MAX_TASK {
+            gone += 1;
+            bytes -= tasks[gone].len();
+        }
+        if gone > 0 {
+            tasks.drain(1..=gone);
             tasks.insert(1, format!("\n\n({gone} later ones are left out here)"));
         }
         out.push_str(&tasks.concat());
@@ -277,7 +298,7 @@ impl Manager {
     /// What a follow-up of `id` has to know of the files it goes on from.
     pub(super) fn unfinished(&self, id: &str) -> String {
         let mut out = String::new();
-        let Ok(run) = self.worked(id) else {
+        let Ok(run) = self.get(id).and_then(|r| self.worked(r)) else {
             return out;
         };
         if let Some(note) = run.checkpoint() {
@@ -330,14 +351,13 @@ impl Manager {
     /// Whether the user's files hold the patch of `id`, or what they made of it: then a
     /// follow-up starts from them as they are. The mark of applying it is not enough: Git
     /// may have taken all of it out since.
-    pub(super) async fn in_place(&self, id: &str) -> bool {
-        let Ok(run) = self.get(id) else { return false };
-        let Some(root) = run.root.filter(|_| run.patch.is_some()) else {
+    pub(super) async fn in_place(&self, run: &RunRecord) -> bool {
+        let Some(root) = run.root.as_ref().filter(|_| run.patch.is_some()) else {
             return false;
         };
         let mut look = history::Request {
-            id: id.into(),
-            cwd: root,
+            id: run.id.clone(),
+            cwd: root.clone(),
             forward: true,
             dry_run: true,
             ..Default::default()
@@ -699,6 +719,9 @@ impl Manager {
         }
         let history = self.history(&ask.cwd).await?;
         let step = self.step(&history, &ask.id).await?;
+        if ask.dry_run {
+            return history.revert(step, ask).await;
+        }
         // Before the new entry, which can push the oldest one out.
         let moved = history.patch_of(&ask.id, ask.forward);
         let done = history.revert(step, ask).await?;

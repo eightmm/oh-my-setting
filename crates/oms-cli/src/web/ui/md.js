@@ -6,7 +6,7 @@ import { finder, formula } from "./math.js";
 
 const ADDRESS = /https?:\/\/[\x21\x23-\x3b\x3d\x3f-\x7e]*[A-Za-z0-9\/]/y;
 /// [words](address "title"), where words and address may hold a pair of brackets.
-const LINK = /\[((?:\\.|[^\[\]\\\n]|\[[^\[\]\\\n]*\])+)\]\(((?:https?:\/\/|artifacts\/)(?:[^\s()<>"]|\([^\s()<>"]*\))+)(?: +"[^"\n]*")?\)/y;
+const LINK = /\[((?:\\.|[^\[\]\\\n]|\[[^\[\]\\\n]*\])+)\]\(((?:https?:\/\/|artifacts\/|docs\/)(?:[^\s()<>"]|\([^\s()<>"]*\))+)(?: +"[^"\n]*")?\)/y;
 const BREAK = /<br ?\/?>\n?/iy;
 const CODE = /`[^`\n]+`|```(?:[^`\n]|``?(?!`))+```|``(?:[^`\n]|`(?!`))+``/y;
 const ticks = (text) => /^`+/.exec(text)[0].length;
@@ -27,7 +27,7 @@ const RIGHT = /[\w\uac00-\ud7a3-]{0,12}(?![\w\uac00-\ud7a3-])[.,;:!?)\]\u2026]{0
 
 const address = (href, ...body) => h("a", { href, target: "_blank", rel: "noopener noreferrer" }, body);
 function link([all, words, href], links) {
-  if (href.startsWith("artifacts/")) {
+  if (href.startsWith("artifacts/") || href.startsWith("docs/")) {
     // Only an assistant entry with a matching server receipt can offer a preview.
     return typeof links === "function" ? links(href, words) ?? all : all;
   }

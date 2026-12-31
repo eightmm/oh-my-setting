@@ -79,6 +79,16 @@ conflict() { echo "not replacing $1; resolve the conflict before installing OMS"
 # discovered in PATH or the install location to find out who owns it.
 core() { [ -f "$1" ] && [ ! -L "$1" ] && LC_ALL=C grep -azEq '^oms(-v2)? build [^ ]+ [^ ]+$' "$1"; }
 if exists "$bin" && ! core "$bin"; then conflict "$bin"; fi
+# The previous release shipped this symlink. A failed build or registration
+# must leave it usable; a link replaced while Pi runs no longer belongs to us.
+old_link() {
+    if [ -L "$bin-v2" ] && [ "$bin-v2" -ef "$bin" ]; then stat -c '%d:%i:%z' -- "$bin-v2"; fi
+}
+legacy=$(old_link)
+retire_link() {
+    [ -n "$legacy" ] && [ "$legacy" = "$(old_link)" ] || return 0
+    if [ "$preview" = 1 ]; then echo "Rename: rm $bin-v2"; else rm -- "$bin-v2"; fi
+}
 if [ "$preview" = 1 ]; then "$root/scripts/rename.sh" --dry-run; else "$root/scripts/rename.sh"; fi
 pi_dir=$share/pi
 if exists "$pi_dir"; then
@@ -236,6 +246,7 @@ if [ "$uninstall" = 1 ]; then
         fi
     fi
     if [ "$preview" = 1 ]; then
+        retire_link
         printf 'Remove if installed %s\n' "$bin" "$pi_dir"
         echo "$agent/settings.json would drop the OMS extension if Pi is available"
         echo "Stop the OMS user timer and \`oms web\` if present. Keep $config and $state"
@@ -252,6 +263,7 @@ if [ "$uninstall" = 1 ]; then
         [ -z "$unit" ] || systemctl --user stop "$unit.timer" >/dev/null 2>&1 || true
     fi
     if [ -x "$oms_bin" ]; then "$oms_bin" web stop >/dev/null 2>&1 || true; fi
+    retire_link
     rm -f "$bin"
     if [ -d "$pi_dir" ]; then
         old=$(mktemp -d "$pi_dir.XXXXXXXX")
@@ -285,6 +297,7 @@ if [ "$web" = 0 ] && [ -x "$bin" ] && "$bin" web --help >/dev/null 2>&1; then
 fi
 if [ "$preview" = 1 ]; then
     [ -z "$built" ] || core "$built" || { echo "not an OMS build: $built" >&2; exit 1; }
+    retire_link
     for dest in "$bin" "$pi_dir"; do
         if exists "$dest"; then echo "Update $dest"; else echo "Create $dest"; fi
     done
@@ -363,6 +376,7 @@ if [ "$register" = 1 ]; then
     pi install "$pi_dir"
 fi
 trap 'rm -rf "$stage" "$bundle.old"' EXIT
+retire_link
 echo "Installed $("$bin" --version) to $bin"
 if [ "$register" != 1 ]; then echo "To use it in Pi: pi install $pi_dir"; fi
 statuslines "$bin" --set || true

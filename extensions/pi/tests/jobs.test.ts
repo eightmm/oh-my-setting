@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Core } from "../src/core.ts";
-import { binary, onGitHub, type Rig, rig, until } from "./rig.ts";
+import { binary, crashCore, onGitHub, type Rig, rig, until } from "./rig.ts";
 
 const body = (result: { content: { text: string }[] }) => result.content.map((part) => part.text).join("\n");
 
@@ -385,6 +385,43 @@ run("a program with nothing else to do still comes back from closing the core", 
 	assert.equal(told(deaf), "closed null\n");
 });
 
+run("a session start that fails still tells what ended meanwhile, in one message of bounded size", async (r) => {
+	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo done; exit 4");
+	// A core kept over /reload since before 2026-12-26 had no `machines`; its session heard nothing for three days.
+	await assert.rejects(r.replace("reload", "session-1", () => {
+		const { core } = (globalThis as Record<symbol, any>)[Symbol.for("oms.kept")];
+		core.machines = () => {
+			throw new TypeError("core.machines is not a function");
+		};
+	}), /core\.machines/);
+	writeFileSync(join(r.home, "open"), "");
+	await until("the message", () => r.messages.length === 1);
+	const [run] = r.messages[0]!.message.details.runs;
+	assert.equal(run.id, id);
+
+	// 200 ends that nobody could take, the only failure among them last.
+	const hold = await start(r, "while [ ! -e ../shut ]; do sleep 0.05; done");
+	await assert.rejects(r.replace("reload", "session-1", () => {
+		const { missed, background } = (globalThis as Record<symbol, any>)[Symbol.for("oms.kept")];
+		for (let i = 0; i < 200; i++) {
+			const one = { ...run, id: `r${i}x`, summary: `${"long ".repeat(200)}\nend of ${i}`, ...(i < 199 ? { status: "succeeded", exit_code: 0, error: null } : {}) };
+			background.add(one.id);
+			missed.push((next: any) => next.onNotice({ method: "agent.finished", params: { run: one } }));
+		}
+	}), /core\.machines/);
+	await until("the ends", () => r.messages.length === 2);
+	const { content, details } = r.messages[1]!.message;
+	assert.equal(details.runs.length, 200);
+	assert.ok(content.length < 80_000, String(content.length));
+	assert.match(content, /^1\d\d of these 200 only by their first line; oms_agents result with the id reads one\.\n/);
+	for (let i = 0; i < 200; i++) assert.ok(content.includes(`[r${i}x · job`), `r${i}x is named`);
+	assert.match(content, /end of 0\b[^]*end of 199\b/);
+	assert.doesNotMatch(content, /end of 198\b/);
+	writeFileSync(join(r.home, "shut"), "");
+	await until("the last", () => r.messages.length === 3);
+	assert.equal(r.messages[2]?.message.details.runs[0].id, hold);
+});
+
 run("commands go on over /new, and an end in between reaches the session that asked", async (r) => {
 	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; exit 4");
 	await r.replace("new", "session-2");
@@ -499,7 +536,7 @@ run("a script is refused, and what a lost core does not know is not made up", as
 	assert.equal(await r.emit("tool_call", { ...call, parentToolCallId: undefined }), undefined);
 
 	await until("its output", () => r.status.at(-1)?.endsWith(": building") === true);
-	execFileSync("pkill", ["-KILL", "-P", `${process.pid}`, "-x", "oms"]);
+	crashCore();
 	await until("the message", () => r.messages.length === 1);
 	const { content, details } = r.messages[0]?.message ?? {};
 	assert.match(content, /the OMS core stopped[^]*What it printed until then: oms_agents result with its id\.$/);

@@ -710,15 +710,33 @@ pub async fn health(store: &crate::store::Store, model: &ModelInfo, anew: bool) 
     Some(health_of(model, &listed, observed_at))
 }
 
-/// The last answer about the server of a model, however old, without asking it.
-pub fn kept_health(store: &crate::store::Store, model: &ModelInfo) -> Option<Health> {
+fn kept_listing(store: &crate::store::Store, model: &ModelInfo) -> Option<(Listed, i64)> {
     let name = crate::cache::name("local", &[model.endpoint.as_deref()?]);
     let reading = crate::cache::peek::<Listed>(store, &name)?;
-    Some(health_of(
-        model,
-        reading.value.as_ref()?,
-        reading.observed_at,
-    ))
+    Some((reading.value?, reading.observed_at))
+}
+
+/// The last answer about the server of a model, however old, without asking it.
+pub fn kept_health(store: &crate::store::Store, model: &ModelInfo) -> Option<Health> {
+    let (listed, at) = kept_listing(store, model)?;
+    Some(health_of(model, &listed, at))
+}
+
+/// Read each saved listing once without retaining other servers' listings.
+pub(crate) fn fill_health(store: &crate::store::Store, models: &mut [ModelInfo]) {
+    let mut local: Vec<_> = models
+        .iter_mut()
+        .filter(|m| m.endpoint.is_some() || m.health.is_some())
+        .collect();
+    local.sort_unstable_by(|a, b| a.endpoint.cmp(&b.endpoint));
+    for group in local.chunk_by_mut(|a, b| a.endpoint == b.endpoint) {
+        let reading = kept_listing(store, group[0]);
+        for model in group {
+            model.health = reading
+                .as_ref()
+                .map(|(listed, at)| health_of(model, listed, *at));
+        }
+    }
 }
 
 /// The ids a server of the user's lists at `GET {base}/models`, the OpenAI-style list
@@ -1530,7 +1548,14 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let single = health(&store, &models[0], false).await.unwrap();
         assert_eq!(single, models[0].health.clone().unwrap());
-        assert_eq!(kept_health(&store, &models[0]), Some(single));
+        let expected = models.clone();
+        models[0].health = None;
+        models[1].health = Some(single);
+        fill_health(&store, &mut models);
+        assert_eq!(models[0].health, kept_health(&store, &models[0]));
+        assert_eq!(models[0].health, expected[0].health);
+        assert_eq!(models[1].health, expected[1].health);
+        assert_eq!(models[2].health, None);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(dir);
     }

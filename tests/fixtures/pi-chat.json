@@ -86,6 +86,7 @@
       "op": "talk",
       "session": "0199aa00-0000-7000-8000-000000000001",
       "after": "e1",
+      "context": true,
       "limit": 50
     },
     "earlier": {

@@ -223,7 +223,18 @@ export class Output {
         const all = new TextEncoder().encode(page.text);
         page = { ...page, text: new TextDecoder().decode(all.slice(0, Math.max(0, all.length - extra))), next: until };
       }
-      if (page.text) this.put(page, true);
+      if (page.text) {
+        const anchor = this.pages[0]?.el;
+        const top = anchor?.isConnected ? anchor.getBoundingClientRect().top : null;
+        this.put(page, true);
+        // The session panel disables native scroll anchoring. Compensate only for
+        // the displacement the browser did not already absorb on a standalone page.
+        if (top !== null) {
+          for (const c of page.chunks.slice(-2)) c.show();
+          const delta = anchor.getBoundingClientRect().top - top;
+          if (delta) this.root().scrollTop += delta;
+        }
+      }
       this.cut = page.cut;
       while (this.pages.length > HELD) this.drop(false);
     });
@@ -289,7 +300,7 @@ export class Output {
     const root = this.root();
     let at = 0;
     const down = () => {
-      if (root.scrollTop < at) return;
+      if (!this.el.isConnected || root.scrollTop < at) return;
       root.scrollTop = root.scrollHeight;
       at = root.scrollTop;
     };

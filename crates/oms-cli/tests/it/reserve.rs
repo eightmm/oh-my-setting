@@ -182,10 +182,7 @@ fn a_run_elsewhere_gets_a_gpu_for_itself_and_gives_it_back_when_stopped() {
     );
     for (said, why) in [
         (&all[1].1, format!("waits for {one}\n")),
-        (
-            &all[2].1,
-            format!("waits for {two}; vram_mb=N shares a GPU\n"),
-        ),
+        (&all[2].1, format!("waits for {two} (queued)\n")),
     ] {
         assert!(said.contains(&why), "{why}\n{said}");
     }

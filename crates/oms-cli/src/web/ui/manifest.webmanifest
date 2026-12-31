@@ -1,6 +1,13 @@
 {
   "name": "OMS",
+  "id": "/",
+  "short_name": "OMS",
   "start_url": "/",
+  "shortcuts": [
+    { "name": "Projects", "url": "/#/projects" },
+    { "name": "Inbox", "url": "/#/inbox" },
+    { "name": "Jobs", "url": "/#/jobs" }
+  ],
   "scope": "/",
   "display": "standalone",
   "background_color": "#14181b",

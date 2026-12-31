@@ -7,6 +7,8 @@ const FAILURES = ["agent_failed", "command_failed", "timed_out", "interrupted", 
 const LEVELS = {
   off: ["off", []],
   decisions: ["decisions", DECISIONS],
+  failed: ["failures only", FAILURES],
+  completed: ["successful runs only", []],
   failures: ["decisions and failures", [...DECISIONS, ...FAILURES]],
   ends: ["decisions, failures and every end", [...DECISIONS, ...FAILURES]],
 };
@@ -60,7 +62,10 @@ export function heard(e) {
   if (live(e)) {
     working.add(e.id);
     if (working.size > MOST) working.delete(working.values().next().value);
-  } else if (working.delete(e.id) && level() === "ends") over.set(e.id, e);
+  } else if (working.delete(e.id) && (level() === "ends" || (level() === "completed" && e.status === "succeeded"))) {
+    over.set(e.id, e);
+    if (over.size > MOST) over.delete(over.keys().next().value);
+  }
 }
 
 /// Tells what is in this inbox and was not in the one before. The first is only remembered.
@@ -74,7 +79,7 @@ export function look(inbox, names) {
   }
   for (const [id, e] of over)
     // Else the inbox tells of it, and better.
-    if (!inbox.items.some((i) => i.run === id)) show(`${names(e.project_id) ?? "OMS"}: run ${e.status.replaceAll("_", " ")}`, `end ${id}`, to.run(id));
+    if ((level() === "ends" || (level() === "completed" && e.status === "succeeded")) && !inbox.items.some((i) => i.run === id && wanted.includes(i.kind))) show(`${names(e.project_id) ?? "OMS"}: run ${e.status.replaceAll("_", " ")}`, `end ${id}`, to.run(id));
   over = new Map();
   before = { inbox, keys: new Set(inbox.items.map(key)), cut: inbox.total > inbox.items.length, at: inbox.snapshot_at };
 }

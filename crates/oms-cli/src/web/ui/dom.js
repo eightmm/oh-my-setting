@@ -12,7 +12,7 @@ export function clean(text) {
     .replace(UNSEEN, (c) => `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
 }
 
-const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown", "ondragover", "ondragleave", "ondrop", "onbeforetoggle"];
+const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown", "ondragstart", "ondragend", "ondragover", "ondragleave", "ondrop", "onbeforetoggle"];
 
 /// h("a.row", {href}, "text", node, null): null and false are left out.
 export function h(what, attrs, ...children) {
@@ -40,6 +40,17 @@ function put(node, children) {
 
 const ICONS = {
   home: "M4 11l8-7 8 7v9h-5v-6H9v6H4z",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0zM15 15l6 6",
+  copy: "M8 8h12v13H8zM15 5V3H3v13h2",
+  quote: "M4 6h6v6H4zM10 12q0 5-5 6M14 6h6v6h-6zM20 12q0 5-5 6",
+  check: "M4 12l5 5L20 6",
+  scout: "M17 5a8 8 0 1 0 3 6M3 16C-2 22 22 13 22 8M18 2v5m-2.5-2.5h5M12 11v2m-1-1h2",
+  pin: "M8 3h8M9 3v6l-4 5v1h14v-1l-4-5V3M12 15v6",
+  alert: "M12 3L2 20h20L12 3zM12 9v4m0 3v.2",
+  branch: "M6 4v12m0 0a2.5 2.5 0 1 0 0 5 2.5 2.5 0 0 0 0-5M6 16q0-5 6-5t6-4m0 0a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5",
+  handoff: "M3 12h17m-6-6 6 6-6 6",
+  bell: "M5 15l1-2V9a6 6 0 0 1 12 0v4l2 4H4zM10 20q2 2 4 0",
+  reuse: "M10 5l-6 6 6 6M4 11h9q7 0 7 8",
   inbox: "M4 13l3-8h10l3 8v6H4zM4 13h5l1 3h4l1-3h5",
   projects: "M3 6h6l2 2h10v11H3z",
   file: "M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h5",
@@ -57,6 +68,9 @@ const ICONS = {
   expand: "M9 4H4v5M15 4h5v5M4 15v5h5M20 15v5h-5",
   restore: "M4 9h5V4M20 9h-5V4M9 20v-5H4M15 20v-5h5",
   more: "M5 12h.01M12 12h.01M19 12h.01",
+  rename: "M4 16L16 4l4 4L8 20H4zM13 7l4 4M12 20h8",
+  power: "M12 3v9M7 5a9 9 0 1 0 10 0",
+  trash: "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
   sessions: "M3 5h18v14H3zM9 5v14",
   panelClose: "M3 5h18v14H3zM9 5v14M16 9l-3 3 3 3",
   paste: "M9 5H5v16h14V5h-4M9 3h6v4H9zM9 12h6M9 16h4",
@@ -64,16 +78,16 @@ const ICONS = {
   agents: "M9 3h6v6H9zM12 9v3M5 15v-3h14v3M2 15h6v6H2zM16 15h6v6h-6z",
   mic: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",
 };
+export function svg(tag, attrs, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attrs)) if (value !== null) node.setAttribute(name, value);
+  node.append(...children);
+  return node;
+}
+
 /// A drawing of our own beside a word that says the same.
 export function icon(name) {
-  const make = (tag, attrs) => {
-    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
-    return node;
-  };
-  const svg = make("svg", { class: "icon", viewBox: "0 0 24 24", "aria-hidden": "true" });
-  svg.append(make("path", { d: ICONS[name] }));
-  return svg;
+  return svg("svg", { class: "icon", viewBox: "0 0 24 24", "aria-hidden": "true" }, svg("path", { d: ICONS[name] }));
 }
 
 const key = (node) => node.dataset?.key;

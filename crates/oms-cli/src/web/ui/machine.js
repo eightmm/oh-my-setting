@@ -1,7 +1,7 @@
-// One machine: what OMS keeps of it and how old that is. Only its button connects to it.
+// One machine: what OMS keeps of it and how old that is.
 import { count, h, known, some, when } from "./dom.js";
 import { refresh, use } from "./api.js";
-import { Actions, ask, button } from "./act.js";
+import { Actions, button } from "./act.js";
 import { empty, facts, ill, jobTable, note, omsState, part, reads, section, stands, tailscale, title, unheard } from "./parts.js";
 
 /// Where nothing may be started nothing is looked at either.
@@ -18,7 +18,6 @@ export function machine(name, draw) {
       (result === "looked" ? ["good", "This is what it says now."] : ["warn", `It gave no answer: ${message}.`]));
     refresh("/machines");
   };
-  const sure = () => ask(`Look at ${name} now?`, [h("p", null, "OMS connects to it once, with your SSH, and reads its hardware, load, programs, disks and queue. It starts nothing there. What it said within the last minute is not asked for again.")], "Look now", look);
   return {
     title: () => name,
     up: () => "#/machines",
@@ -30,8 +29,8 @@ export function machine(name, draw) {
         const may = reads() === false && !CLOSED[m.state];
         return [
           !CLOSED[m.state] && m.off?.length > 0 && note("warn", ill(m)),
-          note("quiet", CLOSED[m.state] || (may ? "As OMS last saw it. This page connects to it only when you say so." : "As OMS last saw it. This page does not connect to it.")),
-          may && h("div.tools", null, button("Look now\u2026", sure, actions.busy)),
+          note("quiet", CLOSED[m.state] || (may ? "As OMS last saw it. Visible control pages check enabled machines via SSH every five minutes." : "As OMS last saw it. This page does not connect to it.")),
+          may && h("div.tools", null, button("Look now", look, actions.busy)),
           actions.told({}, "look"),
           facts([
             ["Tailscale", m.tailscale && [tailscale(m.tailscale),

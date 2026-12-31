@@ -30,6 +30,56 @@ pub fn names(value: &Value) -> BTreeSet<String> {
 }
 
 #[test]
+fn session_mail_is_bounded_scoped_and_rejects_late_answers() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let mut mail = |req| c.call("session.mail", req);
+    let peer = format!("123:{}", "b".repeat(32));
+    let id = "a".repeat(32);
+    let post =
+        json!({"session":"one", "op":"post", "peer":peer,"mention":"all","id":id,"text":"public"});
+    assert_eq!(mail(post.clone()).unwrap()["duplicate"], false);
+    assert_eq!(mail(post.clone()).unwrap()["duplicate"], true);
+    for (key, value) in [
+        ("text", "changed"),
+        ("mention", "ambiguous"),
+        ("peer", "user"),
+    ] {
+        let mut bad = post.clone();
+        bad[key] = json!(value);
+        assert!(mail(bad).is_err());
+    }
+    assert_eq!(
+        mail(json!({"session":"two", "op":"feed"})).unwrap()["posts"],
+        json!([])
+    );
+    let question = json!({"session":"one", "op":"prepare", "peer":peer, "kind":"ask", "id":id, "text":"done?"});
+    assert_eq!(mail(question.clone()).unwrap()["duplicate"], false);
+    assert_eq!(mail(question).unwrap()["duplicate"], true);
+    assert!(mail(json!({"session":"two", "op":"cancel", "id":id})).is_err());
+    mail(json!({"session":"one", "op":"cancel", "id":id})).unwrap();
+    assert!(mail(json!({"session":"one", "op":"receive", "peer":peer, "kind":"reply", "id":"c".repeat(32), "text":"late", "reply_to":id})).is_err());
+    for file in ["../a.rs", "/work/a.rs", ".git/config", "x/.env", "a//b"] {
+        assert!(mail(json!({"session":"one", "op":"claim", "files":[file]})).is_err());
+    }
+    assert!(mail(json!({"session":"one", "op":"receive", "peer":peer, "kind":"send", "id":"d".repeat(32), "text":"x".repeat(2049)})).is_err());
+    let feed = mail(json!({"session":"one", "op":"feed"})).unwrap();
+    assert_eq!(feed["posts"][0]["text"], "public");
+    assert!(!feed.to_string().contains("done?"));
+    let inbox = json!({"session":"one", "op":"inbox"});
+    assert!(!mail(inbox.clone()).unwrap().to_string().contains("public"));
+    assert_eq!(
+        mail(inbox.clone()).unwrap()["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    mail(json!({"session":"one", "op":"leave"})).unwrap();
+    assert_eq!(mail(inbox).unwrap()["notes"], json!([]));
+}
+
+#[test]
 fn every_method_and_notification_keeps_its_contract() {
     let contract = contract();
     let rig = Rig::new();
@@ -201,6 +251,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ),
         ("history.show", change.clone()),
         ("history.undo", change),
+        ("session.mail", json!({"session": "s1", "op":"inbox"})),
         ("goal.get", json!({"session": "s1"})),
         ("goal.update", json!({"session": "s1", "op": "clear"})),
         ("memory.recall", json!({"cwd": cwd})),
@@ -665,6 +716,40 @@ fn a_request_does_not_invent_local_phase_times() {
     assert_eq!(mixed["remote_execution_seconds"], 71);
     assert_eq!(mixed["damaged_receipts"], true);
     assert_eq!(read(&[row("r1", 0, Some(0), 0)])["wall_ms"], 0);
+}
+
+#[test]
+fn request_checks_distinguish_a_failed_check_from_a_failed_worker() {
+    let rig = Rig::new();
+    let root = "c".repeat(32);
+    let row = |id: &str, prior: Option<&str>, checked: Option<bool>, input: u64| {
+        json!({"row":"run", "id":id, "continues":prior, "request_root":root, "login":"codex", "provider":"codex",
+            "action":"delegate","mode":"write","status":"succeeded","created":10,"started":11,"finished":12,
+            "fallbacks":0,"patch":true,"verified":checked,"input_tokens":input,"output_tokens":3})
+    };
+    let first = row("r1", None, Some(false), 90);
+    let second = row("r2", Some("r1"), Some(true), 30);
+    let unchecked = row("r3", None, None, 10);
+    rig.put(
+        ".local/state/oms/usage/runs.jsonl",
+        &format!("{first}\n{second}\n{first}\n{unchecked}\n"),
+    );
+    let all = rig.json(&["status", "--usage", "--request", &root]);
+    assert_eq!(all["fresh_checks"], json!({"of":1,"yes":0}));
+    assert_eq!(all["continuation_checks"], json!({"of":1,"yes":1}));
+    assert_eq!(all["failed_check_workers"]["input"], 90);
+    assert_eq!(all["main_and_workers"]["input"], 130);
+    let report = rig
+        .serve()
+        .call("usage.summary", json!({"request_root":root}))
+        .unwrap();
+    assert_eq!(report["summary"]["request"], all);
+    let text = report["text"].as_str().unwrap();
+    assert!(
+        text.contains("Worker checks (fresh): 0/1 passed.")
+            && text.contains("Worker checks (follow-up): 1/1 passed."),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1833,7 +1918,7 @@ fn a_review_gets_the_diff_and_another_vendor() {
     assert_eq!(run["provider"], "claude");
     assert_eq!(
         (&run["model"], &run["effort"]),
-        (&json!("opus"), &json!("high"))
+        (&json!("sonnet"), &json!("medium"))
     );
     let prompt = rig.read("task.claude");
     assert!(
@@ -2850,6 +2935,23 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
         String::from_utf8_lossy(&shown.stdout).contains("token counts are partial"),
         "{shown:?}"
     );
+    // A valid prefix applies cleanly but omits the second file. Neither
+    // verification nor a correction may start from that incomplete tree.
+    let patch = Path::new(author["patch"].as_str().unwrap());
+    let original = fs::read_to_string(patch).unwrap();
+    let (partial, _) = original.split_once("\ndiff --git ").unwrap();
+    fs::write(patch, format!("{partial}\n")).unwrap();
+    let calls = rig.model_calls().len();
+    for request in [verify(json!({})), json!({"continue_run":of})] {
+        let failed = c.finish("FAKE=look", request);
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(
+            failed["error"]["message"],
+            "the worker patch no longer matches its recorded change"
+        );
+    }
+    assert_eq!(rig.model_calls().len(), calls);
+    fs::write(patch, original).unwrap();
     // Files that are not the author's are never checked in its name.
     let dir = Path::new(other["patch"].as_str().unwrap())
         .parent()
@@ -3353,6 +3455,14 @@ fn a_follow_up_continues_the_provider_session() {
     assert_eq!(c.finish("on", more(json!({})))["effort"], "high");
     let quick = c.finish("quickly", more(json!({"profile": "fast"})));
     assert_eq!(quick["effort"], "low");
+    let quality =
+        json!({"continue_run":quick["id"], "requirements":{"preference":"quality-first"}});
+    let deeper = c.finish("reassess", quality.clone());
+    assert_eq!(deeper["model"], quick["model"]);
+    assert_eq!(deeper["effort"], "high", "{deeper}");
+    let mut exact = quality;
+    exact["effort"] = json!("low");
+    assert_eq!(c.finish("quick check", exact)["effort"], "low");
     // A review again, after a fix: with what it found before.
     let review = json!({"action": "review", "provider": "claude"});
     let first = c.finish("look", review.clone());
@@ -3532,6 +3642,11 @@ fn a_worker_that_ran_out_of_time_goes_on_with_its_files_and_conversation() {
         let call = rig.model_calls().pop().unwrap();
         assert!(!call.contains(&format!("s-{provider}")), "{call}");
         assert!(again["summary"].to_string().contains("a.txt: changed"));
+        // The parent is our own work. A sibling's patch must still be reported.
+        let notes = again["route"].to_string();
+        let sibling = run["id"].as_str().unwrap();
+        assert!(notes.contains(&format!("overlap: {sibling} ")), "{notes}");
+        assert!(!notes.contains(&format!("overlap: {id} ")), "{notes}");
         assert!(
             again["route"]
                 .to_string()
@@ -3985,6 +4100,23 @@ fn a_follow_up_goes_on_from_the_run_that_worked_and_is_told_what_happened() {
     );
     assert!(task.contains("No changes were left so far"), "{task}");
 
+    // A retry followed by a provider switch only needs one copy of the task.
+    let repeated = format!(
+        "FAKE=ok identical retry {}",
+        "keep the manifest intact. ".repeat(100)
+    );
+    let initial = c.finish(&repeated, write("claude"));
+    let retry = c.finish(&repeated, json!({"continue_run": initial["id"]}));
+    let next = c.finish(
+        "inspect FAKE=ok",
+        json!({"continue_run": retry["id"], "provider": "codex"}),
+    );
+    assert_eq!(next["status"], "succeeded", "{next}");
+    let task = given(&rig, "codex");
+    assert_eq!(task.matches("identical retry").count(), 1);
+    assert!(task.contains("Same request 2 times in succession"));
+    assert!(task.contains("inspect FAKE=ok"));
+
     // A named model is met or refused here as anywhere.
     let named = json!({"continue_run": first, "provider": "agy", "model": "gemini-9-neon"});
     let run = c.finish("x FAKE=ok SERVED=claude-sonnet-5-5-low", named);
@@ -4182,6 +4314,28 @@ fn a_later_turn_that_dies_keeps_the_answer_before_it() {
     assert!(run["summary"].as_str().unwrap().starts_with("let through"));
     let route = run["route"].to_string();
     assert!(route.contains("a later instruction failed"), "{route}");
+}
+
+#[test]
+fn a_write_whose_last_turn_is_cut_off_is_no_success_and_keeps_its_patch() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let write =
+        json!({"provider": "claude", "action": "delegate", "mode": "write", "timeout_secs": 4});
+    let id = c.run("FAKE=gateput PUT=half", write);
+    eventually("it takes input", || rig.model_calls().len() == 1);
+    let steer = json!({"id": id, "text": "more HANG"});
+    delivered(|| c.call("agent.steer", steer.clone()));
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!(
+        (&run["status"], kind(&run)),
+        (&json!("timed_out"), "timeout"),
+        "{run}"
+    );
+    // What it said and did by then is still there to look at.
+    assert!(run["summary"].as_str().unwrap().starts_with("put"));
+    assert!(run["patch"].is_string(), "{run}");
 }
 
 #[test]

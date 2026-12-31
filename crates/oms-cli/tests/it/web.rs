@@ -1197,6 +1197,98 @@ fn project(web: &Web, rig: &Rig) -> String {
 }
 
 #[test]
+fn studio_requires_terminal_and_checks_history_marks_and_replacements() {
+    let rig = Rig::new();
+    rig.git(&["config", "user.name", "Studio test"]);
+    rig.git(&["config", "user.email", "studio@example.invalid"]);
+    save(&store(&rig), &record(&rig, "r1", 50, RunStatus::Succeeded));
+    let plain = Web::acting(&rig);
+    let id = project(&plain, &rig);
+    let path = format!("/api/v1/projects/{id}/studio");
+    let request = |w: &Web, b: Value| w.send("POST", &path, &w.ours(), &b.to_string());
+    assert_eq!(request(&plain, json!({"op":"marks"})).status, 403);
+    drop(plain);
+    let mut web = Web::with(&rig, &["--control", "--terminal"]);
+    web.log_in();
+    let ask = |b| request(&web, b);
+    let get = |b| {
+        let res = ask(b);
+        assert_eq!(res.status, 200, "{}", res.body);
+        res.json()
+    };
+    let row = json!({"id":"s1","stars":["e1"],"pin":true,"seen":12});
+    let save = json!({"op":"marks","revision":0,"rows":[row]});
+    assert_eq!(get(save.clone())["revision"], 1);
+    assert_eq!(ask(save).status, 409);
+    assert_eq!(get(json!({"op":"marks"}))["rows"][0], row);
+    let dir = rig.home.join(".pi/agent/sessions").join(format!(
+        "--{}--",
+        rig.repo.display().to_string()[1..].replace('/', "-")
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    for (file, cwd) in [("one", &rig.repo), ("other", &rig.home)] {
+        let head = json!({"type":"session","id":file,"cwd":cwd});
+        let msg = json!({"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"a saved answer"},{"type":"thinking","text":"saved"}]}});
+        fs::write(
+            dir.join(format!("{file}.jsonl")),
+            format!("{head}\n{msg}\n"),
+        )
+        .unwrap();
+    }
+    let history = get(json!({"op":"history","query":"Saved","offset":0}));
+    assert_eq!(history["hits"].as_array().unwrap().len(), 1, "{history}");
+    assert_eq!(history["hits"][0]["session"], "one");
+    let message = json!({"type":"message","message":{"role":"user","content":format!("{} needle", "İ".repeat(800))}});
+    let header = json!({"type":"session","id":"long","cwd":rig.repo});
+    fs::write(
+        dir.join("zzz.jsonl"),
+        format!("{header}\n{}", format!("{message}\n").repeat(101)),
+    )
+    .unwrap();
+    let first = get(json!({"op":"history","query":"needle","offset":0}));
+    assert_eq!(first["hits"].as_array().unwrap().len(), 100);
+    assert!(
+        first["hits"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("needle")
+    );
+    let last = get(
+        json!({"op":"history","query":"needle","offset":first["next"],"position":first["position"]}),
+    );
+    assert_eq!(last["hits"].as_array().unwrap().len(), 1);
+    let files = get(json!({"op":"files","offset":0,"filter":"a.txt"}));
+    assert_eq!(files["paths"], json!(["a.txt"]));
+    std::os::unix::fs::symlink(rig.home.join("oms"), rig.repo.join("escape.txt")).unwrap();
+    for path in ["../oms", "escape.txt", ".git/config"] {
+        assert_ne!(ask(json!({"op":"read","path":path})).status, 200);
+    }
+    let open = get(json!({"op":"read","path":"a.txt"}));
+    assert_eq!(open["text"], "hello\n");
+    let edit = json!({"op":"save","path":"a.txt","stamp":open["stamp"],"text":"edited\n"});
+    get(edit.clone());
+    assert_eq!(ask(edit).status, 409);
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
+        "edited\n"
+    );
+    let review = get(json!({"op":"review"}));
+    assert!(review["work"].as_str().unwrap().contains("+edited"));
+    assert_ne!(
+        ask(json!({"op":"branch","head":"stale","name":"oms/test"})).status,
+        200
+    );
+    get(json!({"op":"branch","head":review["head"],"name":"oms/test"}));
+    let changed = get(json!({"op":"read","path":"a.txt"}));
+    get(json!({"op":"stage","path":"a.txt","stamp":changed["stamp"]}));
+    let review = get(json!({"op":"review"}));
+    assert!(review["tree"].is_string());
+    let commit = json!({"op":"commit","branch":review["branch"],"head":review["head"],"tree":review["tree"],"subject":"test: saved"});
+    get(commit.clone());
+    assert_ne!(ask(commit).status, 200);
+}
+
+#[test]
 fn a_run_is_shown_with_its_project_events_output_and_a_patch_without_keys() {
     let rig = Rig::new();
     let mut client = rig.serve();
@@ -1844,7 +1936,11 @@ fn the_goals_of_a_project_are_shown_as_they_are_kept() {
     let criteria = json!([
         {"text": "it builds", "command": "make"}, {"text": "it is fast"}, {"text": "it is small"},
     ]);
-    set("s1", &rig.repo, json!({"criteria": criteria, "turns": 7}));
+    set(
+        "s1",
+        &rig.repo,
+        json!({"criteria": criteria, "turns": 7, "workers": 2}),
+    );
     set("s2", &other, json!({"check": "make"}));
     let pause = json!({"op": "pause", "session": "s1", "reason": "it needs a decision"});
     client.call("goal.update", pause).unwrap();
@@ -1874,6 +1970,27 @@ fn the_goals_of_a_project_are_shown_as_they_are_kept() {
     save(&store, &run);
     let web = Web::known(&rig);
     let id = project(&web, &rig);
+    let runs = format!("/projects/{id}/runs");
+    let page = web.read(&format!("{runs}?session=s1"));
+    let _own = talk::Pi::talks(&rig, talk::greeting(&rig, 4242, json!({"session":"s1"})));
+    let _foreign = talk::Pi::talks(&rig, talk::greeting(&rig, 4243, json!({"session":"s2"})));
+    assert_eq!(web.read("/sessions/s1")["session"]["goal"], page["goal"]);
+    assert!(web.read("/sessions/s2")["session"].get("goal").is_none());
+    assert_eq!(
+        page["goal"],
+        json!({
+            "objective": "goal s1", "state": "paused", "turns": 0, "max_turns": 7,
+            "verified": 1, "total": 3, "max_workers": 2,
+        })
+    );
+    for query in [
+        "",
+        "?session=s2",
+        "?session=s1&before=5.r1",
+        "?session=unknown",
+    ] {
+        assert!(web.read(&format!("{runs}{query}")).get("goal").is_none());
+    }
     let got = web.read(&format!("/projects/{id}/goals"));
     assert_eq!(got["total"], 1, "{got:#}");
     let goal = &got["goals"][0];
@@ -4110,6 +4227,67 @@ fn the_checkout_of_a_project_is_read_and_left_alone() {
     assert_eq!(web.read(&path)["checkout"], Value::Null);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn browser_undo_checks_reviewed_trees_and_later_edits_before_reversing_a_checkpoint() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let original = repo(&rig, "a.txt");
+    let since = client
+        .call("workspace.changes", json!({"cwd":rig.repo}))
+        .unwrap();
+    rig.put("repo/a.txt", "after\n");
+    client
+        .call(
+            "history.record",
+            json!({"cwd":rig.repo,"since":since["tree"],"label":"change","session":"one","reply":"e3"}),
+        )
+        .unwrap();
+    drop(client);
+    save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let web = Web::known(&rig);
+    let id = project(&web, &rig);
+    let changes = format!("/projects/{id}/changes");
+    let c = &web.read(&changes)["changes"][0];
+    assert_eq!(c["session"], "one");
+    assert_eq!(c["reply"], "e3");
+    assert_eq!(c["added"], 1);
+    let name = c["id"].as_str().unwrap();
+    let patch = web.read(&format!("{changes}/{name}/patch"));
+    assert!(patch["before"].is_string(), "{patch}");
+    let mut body =
+        json!({"change":name,"tree":patch["tree"],"before":patch["before"],"dry_run":true});
+    let undo = |web: &Web, body: &Value| {
+        web.send(
+            "POST",
+            &format!("/api/v1/projects/{id}/undo"),
+            &web.ours(),
+            &body.to_string(),
+        )
+    };
+    assert_eq!(undo(&web, &body).status, 403);
+    drop(web);
+    let web = Web::acting(&rig);
+    let mut bad = body.clone();
+    bad["cwd"] = json!(rig.home);
+    assert_eq!(undo(&web, &bad).status, 400);
+    bad = body.clone();
+    bad["before"] = json!("0".repeat(40));
+    assert_eq!(undo(&web, &bad).status, 409);
+    let trial = undo(&web, &body);
+    assert_eq!(trial.json()["result"], "fits", "{}", trial.body);
+    assert_eq!(repo(&rig, "a.txt"), "after\n");
+    body["dry_run"] = false.into();
+    rig.put("repo/a.txt", "later\n");
+    assert_eq!(undo(&web, &body).status, 409);
+    assert_eq!(repo(&rig, "a.txt"), "later\n");
+    rig.put("repo/a.txt", "after\n");
+    assert_eq!(undo(&web, &body).json()["result"], "undone");
+    assert_eq!(repo(&rig, "a.txt"), original);
+    assert_eq!(undo(&web, &body).json()["result"], "already");
+    assert_eq!(web.read(&changes)["total"], 2);
+}
+
 #[test]
 fn the_changes_of_a_project_are_shown_and_nothing_is_written_for_it() {
     let rig = Rig::new();
@@ -4217,6 +4395,11 @@ fn the_changes_of_a_project_are_shown_and_nothing_is_written_for_it() {
         )
     };
     let shown = web.read(&path(one));
+    assert!(
+        shown.get("before").is_none(),
+        "no browser undo for a binary or redacted diff"
+    );
+    assert!(one["added"].is_null());
     let names = shown["files"].as_array().unwrap().iter();
     let names: Vec<_> = names
         .map(|f| (f["path"].as_str().unwrap(), &f["added"]))
@@ -4446,7 +4629,15 @@ fn a_machine_is_looked_at_only_when_somebody_says_so() {
     let mine = web.cookie.clone();
     web.code = rig.json(&["web", "link"])["code"].as_str().unwrap().into();
     web.log_in();
-    let got = looked(&web, "lab");
+    let automatic = |web: &Web| {
+        web.send(
+            "POST",
+            "/api/v1/machines/lab/look",
+            &web.ours(),
+            r#"{"automatic":true}"#,
+        )
+    };
+    let got = automatic(&web);
     assert_eq!((got.status, got.kind()), (403, "read_only".into()));
     web.cookie = mine;
     assert_eq!(calls(), 0);
@@ -4454,11 +4645,12 @@ fn a_machine_is_looked_at_only_when_somebody_says_so() {
     // It does not answer, which is no failure of the page, and is asked again at once.
     let why = "ssh: connect to host lab.invalid port 22: No route to host";
     rig.put("far.fail", &format!("{why}\n"));
-    let got = looked(&web, "lab");
+    let got = automatic(&web);
     assert_eq!(
         (got.status, &got.json()["result"]),
         (200, &json!("no_answer"))
     );
+    assert_eq!(automatic(&web).json()["result"], "recent");
     assert_eq!(calls(), 1);
     let away = page(&web);
     assert_eq!(away["state"], "unreachable", "{away:#}");
@@ -4506,6 +4698,8 @@ fn a_machine_is_looked_at_only_when_somebody_says_so() {
             begun,
             ("lab", Some("no_answer")),
             begun,
+            ("lab", Some("recent")),
+            begun,
             begun,
             ("lab", Some("failed")),
             looked_at,
@@ -4514,6 +4708,11 @@ fn a_machine_is_looked_at_only_when_somebody_says_so() {
         ]
     );
     assert!(log.iter().all(|l| l["act"] == "look" && l["run"].is_null()));
+    // A second browser's timer reuses the last attempt, even across logins.
+    let before = calls();
+    let auto = automatic(&web);
+    assert_eq!(auto.json()["result"], "recent");
+    assert_eq!(calls(), before);
 }
 
 #[cfg(target_os = "linux")]

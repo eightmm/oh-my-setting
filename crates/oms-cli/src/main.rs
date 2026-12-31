@@ -434,7 +434,7 @@ struct Run {
     #[arg(long)]
     effort: Option<String>,
     /// How thorough, where no model or effort is named.
-    #[arg(long, value_parser = one_of::<Profile>(&["fast", "balanced", "deep"]))]
+    #[arg(long, value_parser = one_of::<Profile>(&["fast", "scoped", "balanced", "deep"]))]
     profile: Option<Profile>,
     /// Let the agent change files in a disposable copy; returns a patch.
     #[arg(long)]

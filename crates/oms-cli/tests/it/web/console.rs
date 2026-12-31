@@ -119,6 +119,35 @@ fn another(rig: &Rig, web: &Web, flags: &[&str]) -> Web {
     other
 }
 
+#[test]
+fn adding_a_project_requires_host_authority_and_reuses_the_exact_directory() {
+    let rig = Rig::new();
+    let web = terminals(&rig);
+    let control = another(&rig, &web, &["--control"]);
+    let dir = rig.home.join("project 한 글");
+    std::fs::create_dir(&dir).unwrap();
+    let add = |w: &Web, path: &str| {
+        w.send(
+            "POST",
+            "/api/v1/projects/add",
+            &w.ours(),
+            &json!({"directory":path}).to_string(),
+        )
+    };
+    let path = "~/project 한 글";
+    assert_eq!(add(&control, path).status, 403);
+    for bad in ["/", "~", "relative", "~/missing", "~/project 한 글/.."] {
+        assert_eq!(add(&web, bad).status, 409);
+    }
+    let got = add(&web, path);
+    assert_eq!(got.status, 200, "{}", got.body);
+    let id = got.json()["id"].as_str().unwrap().to_owned();
+    assert_eq!(add(&web, dir.to_str().unwrap()).json()["id"], id);
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    let list = web.get("/api/v1/projects").json();
+    assert!(list.to_string().contains(&id));
+}
+
 fn terminal(web: &Web, project: &str, body: &Value) -> Got {
     let path = format!("/api/v1/projects/{project}/terminal");
     web.send("POST", &path, &web.ours(), &body.to_string())
@@ -683,7 +712,14 @@ fn pty_view_type_resize_and_privacy() {
     assert!(refused.body.contains("nothing pasted"));
     let now = view(&web, &project, &at.id);
     assert_eq!(now.seq, at.seq + 1);
-    at.seq = now.seq;
+    let refused = terminal(
+        &web,
+        &project,
+        &json!({"action":"paste", "pane":at.id, "seq":now.seq, "data":"first\n\tsecond"}),
+    );
+    assert_eq!(refused.status, 409, "{}", refused.body);
+    assert!(refused.body.contains("nothing pasted"));
+    at.seq = now.seq + 1;
     pty_type(&web, &project, &mut at, "still-waiting\r");
     shows_view(&web, &project, &at.id, "<read:still-waiting>");
 
@@ -1152,7 +1188,23 @@ fn a_long_paste_reaches_the_application_once_without_enter() {
             &json!({"action":"paste", "pane":at.id, "seq":seq, "data":data}),
         )
     };
-    let long = "명세".repeat(43_690) + "end!";
+    // The legacy server cannot attest to the mode. Check both versions with
+    // the same 256 KiB limit, including tabs, indentation and an empty line.
+    let socket = format!("oms-web-{}", at.id);
+    let supported = desk.tmux(
+        &socket,
+        &["display-message", "-p", "-t", "%0", "#{bracket_paste_flag}"],
+    );
+    assert!(supported.status.success());
+    let layout = match supported.stdout.as_slice() {
+        b"1\n" => {
+            assert_eq!(view_raw(&web, &project, &at.id).json()["bracketed"], true);
+            "\n\n\t   끝!"
+        }
+        b"\n" => "plain text",
+        other => panic!("unexpected paste mode: {other:?}"),
+    };
+    let long = "명세".repeat(43_689) + layout;
     assert_eq!(long.len(), 256 * 1024);
     for bad in [
         "",

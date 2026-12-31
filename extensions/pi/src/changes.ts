@@ -19,7 +19,7 @@ const MANY = 40;
 /** These tools don't edit the checkout. Notes and schedules live in OMS
  * state; team writers return patches from copies. Applying one is separate. */
 export const HARMLESS =
-	/^(read|grep|find|ls|tool_search|oms_(agents|status|handoff|machines|goal|memory|schedule|team)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
+	/^(read|grep|find|ls|tool_search|oms_(agents|status|handoff|machines|goal|memory|schedule|team|sessions)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
 
 export function changes(pi: ExtensionAPI, core: Core) {
 	/** For a batch, which parts its patch holds and which it leaves out: it is never silently partial. */
@@ -72,11 +72,14 @@ export function changes(pi: ExtensionAPI, core: Core) {
 	}
 
 	/** Records what changed since `before`, if anything could have. */
-	async function record(ctx: ExtensionContext): Promise<void> {
+	async function record(ctx: ExtensionContext, ended: boolean): Promise<void> {
 		const since = before;
 		if (!since) return;
 		before = undefined;
-		const turn = { cwd: ctx.cwd, since, label, session: ctx.sessionManager.getSessionId(), by_tool: [...edited] };
+		const leaf = ended && ctx.sessionManager.getLeafId();
+		const last = leaf && ctx.sessionManager.getEntry(leaf);
+		const reply = last && last.type === "message" && last.message.role === "assistant" ? last.id : undefined;
+		const turn = { cwd: ctx.cwd, since, label, session: ctx.sessionManager.getSessionId(), reply, by_tool: [...edited] };
 		edited.clear();
 		const seen = await patiently(ctx, core.call("history.record", turn));
 		if (seen?.entry) missed = undefined;
@@ -101,11 +104,11 @@ export function changes(pi: ExtensionAPI, core: Core) {
 			edited.add(resolve(ctx.cwd, path.replace(/^@/, "").replace(/^~(?=\/)/, homedir())));
 		}
 	});
-	const settle = (ctx: ExtensionContext) => {
-		settling = record(ctx);
+	const settle = (ctx: ExtensionContext, ended = false) => {
+		settling = record(ctx, ended);
 		return settling;
 	};
-	pi.on("agent_settled", (_event, ctx) => settle(ctx));
+	pi.on("agent_settled", (_event, ctx) => settle(ctx, true));
 	// A turn that quitting cut short has changed files too.
 	pi.on("session_shutdown", (_event, ctx) => settle(ctx));
 
@@ -124,7 +127,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 		executionMode: "sequential",
 		async execute(_id, { id, files, action }, _signal, _onUpdate, ctx) {
 			// What this turn did so far is a change of its own, not part of an undo.
-			await record(ctx);
+			await record(ctx, false);
 			const { cwd } = ctx;
 			if (action === "resume") {
 				retryAt = 0;

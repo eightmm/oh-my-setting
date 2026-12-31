@@ -300,9 +300,20 @@ impl Manager {
                 .filter(|f| !ended || mine.contains(f))
                 .collect()
         };
-        // What it goes on with is its own work.
-        let own = run.continues.as_deref().map(|id| self.before(id));
-        let own = own.unwrap_or_default();
+        // The open-patch page usually already contains the whole chain. Fall
+        // back to disk when another session has pushed a parent off the page.
+        let recent = self.list(None, 50).unwrap_or_default();
+        let mut own = BTreeSet::new();
+        let mut next = run.continues.clone();
+        while let Some(id) = next.filter(|_| own.len() < Self::MAX_ANCESTORS) {
+            next = match recent.iter().find(|r| r.id == id) {
+                Some(r) => r.continues.clone(),
+                None => self.get(&id).ok().and_then(|r| r.continues),
+            };
+            if !own.insert(id) {
+                break;
+            }
+        }
         // Bound the extra probes, and only pay for a shared file on two
         // completed patches. The caller's checkout never supplies the hunks.
         let mut inspected = 0;
@@ -310,14 +321,14 @@ impl Manager {
         let mut probes = 0;
         let mut known = HashMap::new();
         let until = tokio::time::Instant::now() + Duration::from_secs(2);
-        for other in self.list(None, 50).unwrap_or_default() {
+        for other in recent {
             let open = !other.decided()
                 && other
                     .finished_at
                     .is_none_or(|t| t > crate::now() - OPEN_SECS);
             // What a verifier writes is never adopted.
             if other.id == run.id
-                || own.iter().any(|r| r.id == other.id)
+                || own.contains(&other.id)
                 || other.root.as_ref() != Some(root)
                 || (other.mode, other.action) == (Mode::Write, Action::Verify)
                 || !open

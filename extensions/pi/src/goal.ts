@@ -108,11 +108,12 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	let unreadable: string | undefined;
 
 	const session = () => context?.sessionManager.getSessionId() ?? "";
+	const pending = () => goal?.state === "active" || goal?.state === "paused";
 	/** Where `tool_search` finds it, it is declared only while a goal runs: its schema costs every request. */
 	const declare = () => {
 		if (!pi.getAllTools().some((tool) => tool.name === "tool_search")) return;
 		const tools = pi.getActiveTools();
-		const wanted = goal?.state === "active" || goal?.state === "paused";
+		const wanted = pending();
 		if (tools.includes(NAME) !== wanted) pi.setActiveTools(wanted ? [...tools, NAME] : tools.filter((name) => name !== NAME));
 	};
 	const show = (next: Goal | null | undefined, doing?: string) => {
@@ -477,6 +478,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		tool,
 		declare,
 		limited: () => limited,
+		blocksShutdown: () => pending() || !!unreadable,
 		line: (): string | undefined => (goal ? describe(goal, note) : unreadable),
 
 		/** For the Agent Hub: pause or resume, and stop. */

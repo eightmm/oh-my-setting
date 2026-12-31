@@ -28,7 +28,7 @@ export const PUBLISHES = new RegExp(`${PUSHES.source}|\\bgh\\s+(pr|run|workflow)
 const ARRIVED = /^ (  [0-9a-f]+\.\.|\+ [0-9a-f]+\.\.\.|\* \[new branch\]).* -> |\/pull\/\d+$|#\d+ is marked as "ready/m;
 /** Where a program of this computer finds an NVIDIA card; the second is WSL's. */
 const NVIDIA = ["/dev/nvidiactl", "/dev/dxg"];
-const RESERVE = "Run GPU programs as `oms reserve --require vram_mb=N -- COMMAND` (gpus=1 instead: all that is left of a card), so that no other session gets that memory.";
+const RESERVE = "GPU: use `oms reserve --require vram_mb=N -- COMMAND` (or gpus=1: one card's free VRAM).";
 /** What a line of help may cost. */
 const HINT = 2_000;
 

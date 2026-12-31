@@ -1,4 +1,5 @@
 // The real core binary with the fake provider CLIs, and a stand-in for Pi's API.
+import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
@@ -83,6 +84,28 @@ export function finish(r: Rig, jobs: Record<string, string>, state = "COMPLETED"
 	}
 }
 
+export function crashCore() {
+	// OMS_TEST_BIN may be a renamed release. Never signal by process name.
+	const children = readFileSync(`/proc/self/task/${process.pid}/children`, "utf8").trim().split(/\s+/);
+	const exe = realpathSync(binary);
+	const cores = children.filter(id => {
+		try { return realpathSync(`/proc/${id}/exe`) === exe; } catch { return false; }
+	});
+	assert.equal(cores.length, 1);
+	const core = Number(cores[0]);
+	const start = () => {
+		const stat = readFileSync(`/proc/${core}/stat`, "utf8");
+		const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
+		assert.equal(Number(fields[1]), process.pid);
+		assert.ok(fields[19]);
+		return fields[19];
+	};
+	const ticks = start();
+	assert.equal(realpathSync(`/proc/${core}/exe`), exe);
+	assert.equal(start(), ticks);
+	process.kill(core, "SIGKILL");
+}
+
 export function rig(options: { bin?: string } = {}): Rig {
 	const home = realpathSync(mkdtempSync(join(tmpdir(), "oms-pi-")));
 	const repo = join(home, "repo");
@@ -129,7 +152,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 				getAvailable: () => [],
 				find: () => undefined,
 			},
-			sessionManager: { getSessionId: () => "session-1", getSessionFile: () => undefined, buildSessionProjection: () => ({ messages: [] }), getBranch: () => [] },
+			sessionManager: { getSessionId: () => "session-1", getSessionFile: () => undefined, getLeafId: () => null, buildSessionProjection: () => ({ messages: [] }), getBranch: () => [] },
 			getContextUsage: () => ({ tokens: 45_000, contextWindow: 400_000, percent: 11.25 }),
 			getSystemPrompt: () => "p".repeat(400),
 			ui: {
@@ -153,14 +176,23 @@ export function rig(options: { bin?: string } = {}): Rig {
 		emit: async (event, data = {}) => {
 			if (event !== "session_start" && event !== "resources_discover") await ready;
 			let answer: Any;
-			for (const handler of handlers[event] ?? []) if ((answer = (await handler(data, self.ctx)) ?? answer)?.cancel) break;
+			const failed: unknown[] = [];
+			for (const handler of handlers[event] ?? []) {
+				// As Pi does: one that fails does not keep the next from its turn.
+				try {
+					if ((answer = (await handler(data, self.ctx)) ?? answer)?.cancel) break;
+				} catch (error) {
+					failed.push(error);
+				}
+			}
+			if (failed.length) throw failed[0];
 			return answer;
 		},
 		async replace(reason, session, between) {
 			await self.emit("session_shutdown", { reason });
 			between?.();
 			for (const event of Object.keys(handlers)) delete handlers[event];
-			self.ctx.sessionManager = { getSessionId: () => session, getSessionFile: () => undefined, getBranch: () => [] };
+			self.ctx.sessionManager = { getSessionId: () => session, getSessionFile: () => undefined, getLeafId: () => null, getBranch: () => [] };
 			oms(api);
 			await self.emit("session_start", { reason });
 			await self.emit("resources_discover");
@@ -177,7 +209,9 @@ export function rig(options: { bin?: string } = {}): Rig {
 	const api = {
 		registerTool: (tool: Any) => {
 			self.tools[tool.name] = tool;
-			if (tool.defaultActive ?? !["deferred", "codemode", "hidden"].includes(tool.exposure)) active.add(tool.name);
+			// Like Pi's loadout, a hidden declaration also removes an active tool.
+			if (tool.exposure === "hidden") active.delete(tool.name);
+			else if (tool.defaultActive ?? !["deferred", "codemode"].includes(tool.exposure)) active.add(tool.name);
 		},
 		registerCommand: (name: string, command: Any) => {
 			commands[name] = command;

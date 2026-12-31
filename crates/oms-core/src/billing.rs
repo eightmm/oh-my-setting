@@ -310,7 +310,9 @@ fn state_for(cfg: &Config, status: &Status, model: &ModelInfo, now: i64) -> Stat
     match quota.fullest(model.quota_group.as_deref(), now) {
         None => State::QuotaUnknown,
         Some(w) if w.used_percent >= limit(cfg, quota.overage) => State::Exhausted,
-        Some(_) if now - quota.observed_at > FRESH => State::QuotaStale,
+        Some(_) if !(0..=FRESH).contains(&now.saturating_sub(quota.observed_at)) => {
+            State::QuotaStale
+        }
         Some(_) => State::Available,
     }
 }
@@ -338,7 +340,7 @@ pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'stat
     }
     match state_for(cfg, status, model, crate::now()) {
         State::QuotaUnknown => Some("quota unknown, so use beyond the plan cannot be ruled out"),
-        State::QuotaStale => Some("the last quota reading is old"),
+        State::QuotaStale => Some("the last quota reading is old or dated in the future"),
         _ => None,
     }
 }
@@ -573,6 +575,11 @@ mod tests {
             ),
             (
                 status(Plan, 50.0, Disabled, 3600),
+                State::QuotaStale,
+                [None, blocked, None],
+            ),
+            (
+                status(Plan, 10.0, Disabled, -3600),
                 State::QuotaStale,
                 [None, blocked, None],
             ),

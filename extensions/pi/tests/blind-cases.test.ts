@@ -927,6 +927,12 @@ test("worker notices distinguish failure delivery from worker exit and later ver
 	trial.observe({...call, isError: true}, 2800);
 	trial.observe({...call, isError: false}, 2900);
 	assert.equal(row("succeeded", {id: "r2"}).receipt, null, "unmatched terminal event");
+	for (const page of [{transcript: true}, {files: 0}]) {
+		const toolCallId = Object.keys(page)[0]!;
+		trial.observe({type: "tool_execution_start", toolName: "oms_agents", toolCallId, args: {action: "result", id: "r2", ...page}}, 2950);
+		trial.observe({...call, toolCallId, isError: false}, 2960);
+		assert.equal(row("succeeded", {id: "r2"}).receipt, null, "log and file pages are not reports");
+	}
 	trial.observe({type: "tool_execution_start", toolName: "oms_agents", toolCallId: "lookup", args: {action: "result", id: "r2"}}, 3000);
 	trial.observe({...call, toolCallId: "lookup", isError: false}, 3100);
 	const joined = row("succeeded", {id: "r2", verdict: "accepted"});

@@ -25,6 +25,7 @@ pub struct Want<'a> {
     pub author: Option<Author<'a>>,
     /// The run continues an earlier session.
     pub resume: bool,
+    pub brief_config: Option<&'a str>,
     /// The account the user agreed to pay for.
     pub paid: Option<&'a str>,
     /// The login whose models on computers of the user's this request may go to
@@ -32,7 +33,7 @@ pub struct Want<'a> {
     pub local: Option<&'a str>,
     /// Naming `local` reaches that login, not another account the session switched to.
     pub local_named: bool,
-    /// The caller chose the profile: a review is deep only by default.
+    /// The caller chose a model profile rather than accepting the action default.
     pub profile_named: bool,
     /// Bytes of the task, and of the diff a review carries; None when not known.
     pub task_bytes: usize,
@@ -42,6 +43,7 @@ pub struct Want<'a> {
 /// The account, model and vendor of a result under check.
 #[derive(Clone, Copy, Debug)]
 pub struct Author<'a> {
+    pub failed_check: bool,
     pub login: &'a str,
     pub model: Option<&'a str>,
     pub served: Option<&'a str>,
@@ -149,8 +151,15 @@ impl Choice {
         project: &Project,
         fallback: bool,
     ) -> Result<()> {
+        let automatic = want.model.is_none();
         want.model = Some(&self.model.id);
         let fresh = candidate(&want, after, cfg, project, fallback)?;
+        if automatic && fresh.model.behind_origin {
+            return Err(Failure::new(
+                FailureKind::UnsupportedModel,
+                "newer release on the original provider; name this model explicitly",
+            ));
+        }
         // Who pays, or which account does.
         let billing = before.account != after.account
             || before.billing != after.billing
@@ -351,16 +360,18 @@ pub(crate) fn plan(
                 let easy = want.profile != Profile::Deep;
                 let low = used >= 90.0;
                 let tight = u8::from(low) + u8::from(low || easy && used >= 70.0);
-                let soon = window
-                    .and_then(|w| w.resets_at)
-                    .is_some_and(|t| t - now <= 3600);
+                // A short window resetting does not replenish the weekly one.
                 let expiring = easy
-                    && soon
-                    && (0.0..=50.0).contains(&used)
-                    && status
-                        .quota
-                        .as_ref()
-                        .is_some_and(|q| reliable(q, group, now));
+                    && window.is_some()
+                    && status.quota.as_ref().is_some_and(|q| {
+                        reliable(q, group, now)
+                            && q.active(group, now).all(|w| {
+                                (0.0..=50.0).contains(&w.used_percent)
+                                    && w.cause().is_none()
+                                    && w.resets_at
+                                        .is_some_and(|t| t > now && t <= now.saturating_add(3600))
+                            })
+                    });
                 if let Some(w) = window {
                     let reset = w.resets_at.map_or(String::new(), |t| {
                         format!(", resets in {}", billing::span(t - now))
@@ -694,17 +705,20 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
         (0.0..=100.0).contains(&used).then_some(used)
     };
     let Some(first) = used(&peers[0]) else { return };
-    let Some(best) = peers
+    let Some(best) = peers[1..]
         .iter()
         .try_fold(first, |best, c| Some(best.min(used(c)?)))
     else {
         return;
     };
     const GAP: f64 = 20.0;
-    if first - best >= GAP {
+    // Converting remaining fractions to percentages can lose a few ulps.
+    // Allow roundoff at the scale of 100%, only for this tie-break.
+    let roomier = |n: f64| first - n >= GAP - 100.0 * f64::EPSILON;
+    if roomier(best) {
         let previous = peers[0].provider.clone();
         // Stable partition, not a pairwise tolerance comparator (not transitive).
-        peers.sort_by_key(|c| used(c).is_none_or(|n| first - n < GAP));
+        peers.sort_by_key(|c| !used(c).is_some_and(roomier));
         peers[0].reasons.push(format!(
             "quota: at least {GAP} percentage points more remaining than {previous} among equal plans"
         ));
@@ -1028,7 +1042,10 @@ pub(crate) fn candidate(
             ),
         );
     }
-    if want.resume && !status.capabilities.usable(Capability::SessionResume) {
+    if want.resume
+        && want.brief_config.is_none()
+        && !status.capabilities.usable(Capability::SessionResume)
+    {
         return refuse(
             FailureKind::InvalidRequest,
             format!("{id} keeps no session to continue; start a new run"),
@@ -1075,11 +1092,19 @@ pub(crate) fn candidate(
         None => "provider chosen by OMS",
     };
     let mut reasons = vec![by.into()];
+    if let Some(config) = want.brief_config {
+        if !model.on_this_host() || model.local_config().as_deref() != Some(config) {
+            return Err(Failure::invalid(
+                "the local model or endpoint changed; start a new run",
+            ));
+        }
+        reasons.push("fresh local session with a brief, not the original conversation".into());
+    }
     reasons.extend(why);
     if project.denies(&status.provider, &model.id) {
         return denied(&format!(" for {}", model.id));
     }
-    let effort = pick_effort(want, &model, &mut reasons)?;
+    let effort = pick_effort(want, &model, want.requirements.preferred(cfg), &mut reasons)?;
     billing::admit(cfg, status, &model, fallback, want.agreed())?;
     reasons.extend(billing::cost(status, &model).map(Into::into));
     reasons.extend(billing::caveat(cfg, status, &model).map(Into::into));
@@ -1161,13 +1186,31 @@ fn pick_model(
     let own = |m: &ModelInfo| crate::catalog::elsewhere(status, m).is_none();
     // A verify passes over the model that made the result under check.
     let author = want.author.filter(|a| a.login == status.id);
-    let omitted = |m: &ModelInfo| excluded.iter().any(|x| m.id.contains(x.as_str()));
+    let omitted =
+        |m: &ModelInfo| m.behind_origin || excluded.iter().any(|x| m.id.contains(x.as_str()));
     let fits = |m: &ModelInfo| {
         !want.made_by(&status.id, &m.id)
             && fits_task(want, m, m.billing.unwrap_or(status.billing)).is_ok()
     };
     let usable = |m: &&ModelInfo| own(m) && !omitted(m) && fits(m);
-    for fragment in settings.fragments(want.profile) {
+    // Older catalogs may lack the efficient family entirely. Only an implicit
+    // default may then use balanced, never a custom/empty or denied selection.
+    let profile = if want.profile == Profile::Scoped
+        && !want.profile_named
+        && cfg
+            .providers
+            .get(&status.provider)
+            .is_none_or(|p| p.scoped.is_none() && p.balanced.is_none())
+        && !settings
+            .fragments(Profile::Scoped)
+            .iter()
+            .any(|f| status.models.iter().any(|m| m.id.contains(f.as_str())))
+    {
+        Profile::Balanced
+    } else {
+        want.profile
+    };
+    for fragment in settings.fragments(profile) {
         let hit = status
             .models
             .iter()
@@ -1182,8 +1225,10 @@ fn pick_model(
                 );
                 return Ok((other.clone(), vec![why]));
             }
-            let mut why =
-                vec![format!("{:?} profile matches `{fragment}`", want.profile).to_lowercase()];
+            let mut why = vec![format!("{profile:?} profile matches `{fragment}`").to_lowercase()];
+            if profile != want.profile {
+                why.push("no scoped family listed".into());
+            }
             let out = status.models.iter().filter(|m| {
                 own(m) && omitted(m) && fits(m) && !project.denies(&status.provider, &m.id)
             });
@@ -1279,6 +1324,7 @@ fn elsewhere<'a>(
 fn pick_effort(
     want: &Want<'_>,
     model: &ModelInfo,
+    preference: Preference,
     reasons: &mut Vec<String>,
 ) -> Result<Option<String>> {
     let supported = |e: &str| model.efforts.iter().any(|x| x == e);
@@ -1299,8 +1345,29 @@ fn pick_effort(
         }
         return Ok(Some(effort.into()));
     }
-    let wanted = want.profile.effort();
+    // A profile chooses the family. Reasoning can change without moving
+    // the request to a different model or parsing the user's prose.
+    let (wanted, why) = if want.author.is_some_and(|a| a.failed_check) {
+        ("high", "prior check failed")
+    } else if preference == Preference::QualityFirst {
+        ("high", "quality first")
+    } else if want.profile == Profile::Deep {
+        ("high", "deep request")
+    } else if want.profile == Profile::Fast {
+        ("low", "fast request")
+    } else if want.mode == Mode::ReadOnly
+        && matches!(want.action, Action::Ask | Action::Delegate)
+        && !want.resume
+        && model.default_effort.as_deref() == Some("low")
+    {
+        ("low", "model default for a fresh read")
+    } else {
+        ("medium", "no stronger signal")
+    };
     if supported(wanted) {
+        if wanted != "medium" {
+            reasons.push(format!("{wanted} effort: {why}"));
+        }
         return Ok(Some(wanted.into()));
     }
     if let Some(default) = &model.default_effort {
@@ -1385,6 +1452,7 @@ mod tests {
             main_provider: None,
             author: None,
             resume: false,
+            brief_config: None,
             paid: None,
             local: None,
             local_named: true,
@@ -1524,6 +1592,17 @@ mod tests {
         };
         let p = go(&w, &all()).unwrap();
         assert_eq!(ids(&p), ["claude", "agy", "codex"]);
+        assert_eq!(p.choices[0].model.id, "sonnet");
+        assert_eq!(p.choices[0].effort.as_deref(), Some("medium"));
+        let p = go(
+            &Want {
+                profile: Profile::Deep,
+                profile_named: true,
+                ..w
+            },
+            &all(),
+        )
+        .unwrap();
         assert_eq!(p.choices[0].model.id, "opus");
         assert_eq!(p.choices[0].effort.as_deref(), Some("high"));
         // Delegated work has no such preference.
@@ -1535,9 +1614,42 @@ mod tests {
     }
 
     #[test]
+    fn the_same_model_can_change_reasoning_without_changing_profiles() {
+        let mut s = all().remove(0);
+        for m in &mut s.models {
+            m.default_effort = Some("low".into());
+        }
+        let mut w = want(Action::Delegate);
+        w.provider = Some("codex");
+        w.mode = Mode::ReadOnly;
+        let pick = |w: &Want<'_>| go(w, std::slice::from_ref(&s)).unwrap().choices.remove(0);
+        let first = pick(&w);
+        assert_eq!(first.effort.as_deref(), Some("low"));
+        w.mode = Mode::Write;
+        assert_eq!(pick(&w).effort.as_deref(), Some("medium"));
+        w.requirements.preference = Some(Preference::QualityFirst);
+        let strong = pick(&w);
+        assert_eq!(first.model.id, strong.model.id);
+        assert_eq!(strong.effort.as_deref(), Some("high"));
+        w.requirements.preference = None;
+        w.action = Action::Verify;
+        w.author = Some(Author {
+            login: "other",
+            failed_check: true,
+            model: None,
+            served: None,
+            vendor: None,
+        });
+        assert_eq!(pick(&w).effort.as_deref(), Some("high"));
+        w.effort = Some("low");
+        assert_eq!(pick(&w).effort.as_deref(), Some("low"));
+    }
+
+    #[test]
     fn a_verify_keeps_the_authors_model_out_and_its_vendor_after_the_main_models() {
         let author = |login, model, vendor| {
             Some(Author {
+                failed_check: false,
                 login,
                 model: Some(model),
                 served: None,
@@ -1820,6 +1932,7 @@ mod tests {
         low[0] = used(low[0].clone(), 75.0);
         let by_openai = Want {
             author: Some(Author {
+                failed_check: false,
                 login: "other",
                 model: None,
                 served: None,
@@ -1853,6 +1966,13 @@ mod tests {
             assert_eq!(p.peers, 3);
             assert!(p.excluded.is_empty());
         }
+        // AGY reports fractions remaining. A 20-point gap can land just below 20.
+        let fraction = |left: f64| Some(100.0 * (1.0 - left));
+        for (left, leader) in [(0.98, "claude"), (0.979999999999, "codex")] {
+            let s = with([fraction(0.78), fraction(left), fraction(left)]);
+            let p = go(&base, &s).unwrap();
+            assert_eq!(ids(&p)[0], leader, "{left} remaining");
+        }
         // A smaller gap, or no quota data, leaves the configured order.
         for percents in [[Some(21.0), Some(2.0), Some(2.0)], [Some(32.0), None, None]] {
             let p = go(&base, &with(percents)).unwrap();
@@ -1871,6 +1991,31 @@ mod tests {
         quota.kept = false;
         quota.observed_at -= billing::FRESH + 1;
         assert_eq!(ids(&go(&base, &s).unwrap())[0], "codex");
+    }
+
+    #[test]
+    fn a_near_reset_cannot_hide_a_longer_window() {
+        let mut s = all();
+        let now = crate::now();
+        for (item, delay) in s.iter_mut().zip([7200, 600, 7200]) {
+            *item = used(item.clone(), 30.0);
+            item.quota.as_mut().unwrap().windows[0].resets_at = Some(now + delay);
+        }
+        let leader = |s: &[Status]| {
+            go(&want(Action::Delegate), s).unwrap().choices[0]
+                .provider
+                .clone()
+        };
+        assert_eq!(leader(&s), "claude");
+        let mut longer = s[0].quota.as_ref().unwrap().windows[0].clone();
+        longer.id = "long".into();
+        longer.used_percent = 10.0;
+        let q = s[1].quota.as_mut().unwrap();
+        q.windows[0].used_percent = 29.0;
+        q.windows.push(longer);
+        assert_eq!(leader(&s), "codex");
+        s[1].quota.as_mut().unwrap().windows[1].resets_at = None;
+        assert_eq!(leader(&s), "codex");
     }
 
     #[test]
@@ -2019,7 +2164,13 @@ mod tests {
             "{why}"
         );
         let review = go(&w(Action::Review), &s).unwrap();
-        assert_eq!(ids(&review), ["claude", "agy", "codex"]);
+        assert_eq!(ids(&review), ["agy", "claude", "codex"]);
+        let deep = Want {
+            profile: Profile::Deep,
+            profile_named: true,
+            ..w(Action::Review)
+        };
+        assert_eq!(ids(&go(&deep, &s).unwrap()), ["claude", "agy", "codex"]);
         // A reset cannot turn an unreliable reading into positive evidence.
         for (kept, age) in [(true, 0), (false, billing::FRESH + 1), (false, -3600)] {
             let mut uncertain = s.clone();
@@ -2638,6 +2789,14 @@ mod tests {
         let mut fresh = before.clone();
         fresh.models.reverse();
         check(&fresh).unwrap();
+        let mut retired = fresh.clone();
+        for model in &mut retired.models {
+            model.behind_origin = true;
+        }
+        assert_eq!(
+            check(&retired).unwrap_err().kind,
+            FailureKind::UnsupportedModel
+        );
         let mut relabelled = before.clone();
         let mut previous = choice.identity(&before);
         for version in ["9.2", "9.3"] {
@@ -2712,7 +2871,7 @@ mod tests {
         s[2] = agy_with_groups(100.0, 0.0);
         let p = go(&w, &s).unwrap();
         let at = |id| ids(&p).iter().position(|x| *x == id).unwrap();
-        assert_eq!(p.choices[at("agy")].model.id, "claude-opus-5-5");
+        assert_eq!(p.choices[at("agy")].model.id, "claude-sonnet-5-5");
         assert!(at("codex") < at("agy"), "{:?}", ids(&p));
     }
 }

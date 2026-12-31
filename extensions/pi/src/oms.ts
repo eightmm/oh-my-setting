@@ -5,10 +5,11 @@ import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionCont
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { changes } from "./changes.ts";
-import { chat } from "./chat.ts";
+import { chat, chatBoot } from "./chat.ts";
+import { sessions } from "./sessions.ts";
 import { update } from "./compact.ts";
 import { type Approval, Consent, denied, Questions, type SessionGuard } from "./consent.ts";
-import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, replaced } from "./core.ts";
+import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, onUpgrade, replaced } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Revision, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
@@ -22,7 +23,7 @@ import { meter } from "./usage.ts";
 import { memory } from "./memory.ts";
 import { type Deferred, deliveries, nextPrompt, ticket, waits } from "./notify.ts";
 import { schedules, TOGETHER_MS } from "./schedule.ts";
-import { bridge, later, status } from "./status.ts";
+import { bridge, later, priceTable, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
@@ -67,6 +68,9 @@ function heightIn(args: string): HudHeight | undefined {
 	const rows = /^\d+$/.test(word) ? Number(word) : 0;
 	return rows >= 2 && rows <= 60 ? rows : undefined;
 }
+
+/** Characters of one message about ended runs. Only many at once, after a time without a listener, come near it. */
+const TOLD = 40_000;
 
 const KEPT: unique symbol = lasting("kept") as never;
 /** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
@@ -580,12 +584,20 @@ export default function oms(pi: ExtensionAPI): void {
 		looks.delete(id);
 	}
 
-	const message = (runs: Run[]) => ({
-		customType: "oms-result",
-		content: runs.map((run) => [format.report(run), notes.get(run.id)].filter(Boolean).join("\n")).join("\n\n"),
-		display: true,
-		details: { runs },
-	});
+	const message = (runs: Run[]) => {
+		const told = new Map(runs.map((run) => [run, [format.report(run), notes.get(run.id)].filter(Boolean).join("\n")]));
+		let room = TOLD;
+		let short = 0;
+		// Failures have the first claim on the room. The first line of the others says which run it was and how it ended.
+		for (const run of [...runs].sort((a, b) => Number(a.status === "succeeded") - Number(b.status === "succeeded"))) {
+			const full = told.get(run)!;
+			if ((room -= full.length) >= 0) continue;
+			short++;
+			told.set(run, full.split("\n", 1)[0]!);
+		}
+		const more = short ? [`${short} of these ${runs.length} only by their first line; oms_agents result with the id reads one.`] : [];
+		return { customType: "oms-result", content: [...more, ...told.values()].join("\n\n"), display: true, details: { runs } };
+	};
 
 	function lost(reason: string): void {
 		context?.ui.notify(`${reason}. Its running agents and commands are stopped; the next call starts a new core.`, "warning");
@@ -621,14 +633,15 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 	const reply = (body: string, run?: Run, steps = run ? next(run) : []) => text(body, run, steps);
 
-	pi.registerTool({
+	const effortSchema = Type.Optional(Type.String({
+		description: "Choose per task, not model tier: low for mechanical checks, high for ambiguous or risky reasoning. Reassess after findings. Omit if unsure.",
+	}));
+	const agentsTool = defineTool({
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Agents see only task: give paths and limits. Check results. Review defaults to uncommitted. Cancel stops jobs. Remote result: timeout_minutes waits for change.",
-		promptGuidelines: [
-			"Do small or sequential work directly. For independent work as it emerges, oms_agents background:true reports back. Omit provider unless named.",
-		],
+			"Give paths and limits. After review reuse id + only the correction; verify starts an independent check. fast: lookup; deep: risky work. Review: uncommitted. Remote result: timeout_minutes waits for change.",
+		promptGuidelines: ["Check results. Omit provider unless named."],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
@@ -638,7 +651,7 @@ export default function oms(pi: ExtensionAPI): void {
 				Type.String({ description: "Paid only on request" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
-			effort: Type.Optional(Type.String()),
+			effort: effortSchema,
 			profile: Type.Optional(choice(PROFILES)),
 			requirements: requirementsSchema,
 			write: Type.Optional(Type.Boolean({ description: "Return a patch" })),
@@ -775,6 +788,8 @@ export default function oms(pi: ExtensionAPI): void {
 		},
 	});
 
+	pi.registerTool({ ...agentsTool, exposure: "deferred" });
+
 	const teamActions = ["independent", "batch", "result", "cancel"] as const;
 	const teamTool = defineTool({
 		name: "oms_team",
@@ -805,7 +820,7 @@ export default function oms(pi: ExtensionAPI): void {
 			provider: Type.Optional(Type.String({ description: "batch: one account for all parts; omit to let OMS choose" })),
 			verify: Type.Optional(Type.String({ description: "batch: sandboxed check on each part and again on the combined patch" })),
 			profile: Type.Optional(choice(PROFILES)),
-			effort: Type.Optional(Type.String()),
+			effort: effortSchema,
 			requirements: requirementsSchema,
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
@@ -895,10 +910,9 @@ export default function oms(pi: ExtensionAPI): void {
 		}
 		const judged = verdict && await core.call("agent.verdict", { id, verdict });
 		if (transcript) {
-			// The transcript is a separate stream; don't fetch the report or its checks.
+			// A log page neither fetches nor acknowledges the final report and its checks.
 			const { run } = judged ?? await core.call("agent.get", { id });
 			const { page, more } = await output(run, offset);
-			known(run);
 			return reply(`${format.line(run)}\n${page}`, run, more === undefined ? next(run) : [{ tool: "oms_agents", args: { action: "result", id, transcript: true, offset: more }, why: "the next part" }]);
 		}
 		if (judged && offset === undefined && judged.run.action !== "job" && judged.run.status === "succeeded" && !judged.run.error) {
@@ -1138,15 +1152,40 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off [account]], footer oms|pi, hud auto|compact|minimal|sidebar|off, hud height auto|N",
+		description: "Agent Hub: agents, projects, quota, models [all], prices, doctor, cancel <id>, use <account>, paid [off [account]], footer oms|pi, hud auto|compact|minimal|sidebar|off, hud height auto|N",
 		getArgumentCompletions: (prefix) =>
-			["agents", "projects", "quota", "models", "models all", "doctor", "cancel", "use", "paid", "paid off", "footer oms", "footer pi", ...HUDS.map((m) => `hud ${m}`), "hud height auto"]
+			["agents", "projects", "quota", "models", "models all", "prices", "doctor", "cancel", "use", "paid", "paid off", "footer oms", "footer pi", ...HUDS.map((m) => `hud ${m}`), "hud height auto"]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
 			const [verb = "agents", value] = args.trim().split(/\s+/).filter(Boolean);
 			try {
-				if (verb === "cancel" && value) {
+				if (verb === "reload-installed") {
+					if (!dispatched) return;
+					dispatched = false;
+					if (canReload() && ctx.isIdle() && !ctx.hasPendingMessages() && !ctx.ui.getEditorText()) {
+						pendingUpgrade = false;
+						await ctx.reload();
+					} else if (pendingUpgrade && !departing && retries > 0) {
+						retry = setTimeout(() => upgrade(retries - 1), 5000).unref();
+					}
+					return;
+				}
+				if (verb === "fork") {
+					// Only a Pi command may replace the session. A web request never calls fork.
+					const entry = args.trim().split(/\s+/)[2];
+					if (ctx.mode !== "tui" || typeof ctx.fork !== "function") throw new Error("Fork needs an interactive Pi terminal.");
+					const valid = () => ctx.isIdle() && !ctx.hasPendingMessages() && value === ctx.sessionManager.getSessionId()
+						&& ctx.sessionManager.getBranch().some((e) => e.id === entry && e.type === "message" && e.message.role === "user");
+					if (!entry || !valid()) throw new Error("Choose a question on this branch of an idle session: /oms fork SESSION ENTRY");
+					const leaf = ctx.sessionManager.getLeafId();
+					if (!await ctx.ui.confirm("Fork in Pi?", `Switch to a new session before question ${entry}? The original history stays on disk. Files are not restored.`)) return;
+					if (!valid() || leaf !== ctx.sessionManager.getLeafId()) throw new Error("The conversation changed. Choose the question again.");
+					await ctx.fork(entry, { position: "before" });
+				} else if (verb === "prices") {
+					const { providers } = await core.call("providers.list", { refresh: false, local_health: false });
+					ctx.ui.notify(priceTable(providers, ctx.modelRegistry), "info");
+				} else if (verb === "cancel" && value) {
 					await core.call("agent.cancel", { id: value });
 				} else if (verb === "use" && value) {
 					await use(ctx, value);
@@ -1171,7 +1210,7 @@ export default function oms(pi: ExtensionAPI): void {
 					if (TABS.includes(tab as Tab) && tab !== "memory" && tab !== "schedules") {
 						await open(ctx, tab as Tab, tab === "models" && value === "all");
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off], footer oms|pi, hud ${HUDS.join("|")}, hud height auto|N`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models [all], prices, doctor, cancel <id>, use <account>, paid [off], footer oms|pi, hud ${HUDS.join("|")}, hud height auto|N`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -1202,6 +1241,7 @@ export default function oms(pi: ExtensionAPI): void {
 		branch(ctx);
 		inbox(ctx);
 	});
+	let handed = false;
 	pi.on("session_start", async (event, ctx) => {
 		context = ctx;
 		departing = false;
@@ -1223,8 +1263,11 @@ export default function oms(pi: ExtensionAPI): void {
 			if (chosen.footer && ctx.mode === "tui") installFooter(ctx, pi);
 			hud.pointer();
 		});
-		const handed = await passing.arrive(ctx, (from) => goal.arrive(ctx, from));
+		handed = await passing.arrive(ctx, (from) => goal.arrive(ctx, from));
 		if (!handed) void goal.arrive(ctx, undefined, event.reason === "reload");
+	});
+	// On its own: Pi goes on to it when something above failed. News was held back for days after such a failure.
+	pi.on("session_start", () => {
 		if (!kept) return;
 		// After a handoff the brief comes first, then the results.
 		if (!handed) release();
@@ -1235,7 +1278,8 @@ export default function oms(pi: ExtensionAPI): void {
 	const { tool: memoryTool } = memory(pi, core, sessionGuard, consent);
 	const scheduling = schedules(pi, core, () => stale, goal.limited, () => passing.busy, sessionGuard, consent);
 
-	const deferred = [changesTool, passing.tool, goal.tool, memoryTool, teamTool, scheduling.tool];
+	const sessionsTool = sessions(core, sessionGuard, chatBoot);
+	const deferred = [agentsTool, changesTool, passing.tool, goal.tool, memoryTool, teamTool, scheduling.tool, sessionsTool];
 	// Pi fills even an exact search with other matches. Use its documented one-tool
 	// lookup only for our own deferred declarations, never another extension's search.
 	pi.on("tool_call", (event) => {
@@ -1257,11 +1301,14 @@ export default function oms(pi: ExtensionAPI): void {
 	 * they are not in every request. Without that tool they are declared as usual.
 	 */
 	function arrange(): void {
-		const search = pi.getAllTools().some((tool) => tool.name === "tool_search");
+		const search = pi.getAllTools().find((tool) => tool.name === "tool_search");
+		const builtin = search?.sourceInfo?.path === "builtin:tool-search";
 		const exposure = search ? "deferred" : "direct";
-		for (const tool of deferred) pi.registerTool({ ...tool, exposure });
+		for (const tool of deferred) pi.registerTool({ ...tool, exposure: tool === agentsTool && !builtin ? "direct" : exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
-		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []), ...(search ? [later(machinesHere !== false)] : [])] });
+		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []),
+			"Prefer direct for known fixes. For independent work weigh overlap vs setup and review; oms_agents background:true reports back.",
+			...(search ? [later(machinesHere !== false, builtin)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
 		goal.declare();
 	}
@@ -1283,7 +1330,7 @@ export default function oms(pi: ExtensionAPI): void {
 		// A check can take long; Pi need not wait for it.
 		void goal.settled(ctx, aborted);
 	});
-	pi.on("session_shutdown", async (event) => {
+	pi.on("session_shutdown", async (event, ctx) => {
 		context = undefined;
 		await goal.leave();
 		hud.stop(event.reason !== "quit");
@@ -1296,10 +1343,42 @@ export default function oms(pi: ExtensionAPI): void {
 		hold();
 		// A group can still be checking its integrated patch after its final worker left.
 		if (event.reason === "quit" || (!live.size && !groups.size)) return core.close();
+		if (event.reason !== "reload" && core.started) {
+			await core.call("session.mail", { session: ctx.sessionManager.getSessionId(), op: "leave" }).catch((e) => warn(`Could not clear session mail: ${e.message}`));
+		}
 		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, anchors, missed };
 	});
 	// Last: Pi asks its handlers in order, and this one has to see what the others let through.
-	chat(pi, core, { session: activeSession, barred, busy: () => passing.busy, questions });
+	const chatIdle = chat(pi, core, {
+		session: activeSession, barred, busy: () => passing.busy, questions,
+		working: (id) => [...live.values()].some((r) => owner(r) === id) || goal.blocksShutdown(),
+	});
+	// Only installed interactive sessions. Never type into a terminal, enqueue a model
+	// prompt or interrupt a worker. Pi runs extension commands after settled handlers.
+	let unwatch: (() => void) | undefined;
+	let pendingUpgrade = false, dispatched = false, retries = 0;
+	let retry: NodeJS.Timeout | undefined;
+	const canReload = () => pendingUpgrade && context?.mode === "tui" && !departing && !working && !hub && !passing.busy
+		&& !live.size && !groups.size && !ready.size && !reports.length && !goal.blocksShutdown() && chatIdle() && !context.ui.getEditorText();
+	function upgrade(left = 12): void {
+		if (!pendingUpgrade || dispatched || departing) return;
+		clearTimeout(retry);
+		if (!canReload()) {
+			if (left) retry = setTimeout(() => upgrade(left - 1), 5000).unref();
+			return;
+		}
+		const ours = pi.getCommands().find((c) => c.name === "oms");
+		if (ours?.source !== "extension" || ours.sourceInfo.path !== import.meta.filename) return;
+		retries = left;
+		dispatched = true;
+		pi.sendUserMessage("/oms reload-installed", { expandPromptTemplates: true });
+	}
+	pi.on("session_start", (_, ctx) => {
+		unwatch?.();
+		unwatch = ctx.mode === "tui" ? onUpgrade(() => { pendingUpgrade = true; upgrade(); }) : undefined;
+	});
+	pi.on("agent_settled", () => upgrade());
+	pi.on("session_shutdown", () => { pendingUpgrade = dispatched = false; clearTimeout(retry); unwatch?.(); unwatch = undefined; });
 	// After every refusal and preparation of the others, as this one asks the model.
 	pi.on("session_before_compact", (event, ctx) => update(event, ctx, pi.getThinkingLevel()));
 }

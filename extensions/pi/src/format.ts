@@ -174,7 +174,7 @@ export function facts(run: Run, mode?: "whole" | "verdict"): string {
 	const replaced = run.verdict === "superseded";
 	if (checked) {
 		out.push(`Its verify command ${checkOutcome(checked)} in its copy: ${checked.command.replace(/\s+/g, " ").slice(0, 200)}`);
-		if (!checked.passed && checked.tail) out.push(quote(checked.tail, run));
+		if (mode !== "verdict" && !checked.passed && checked.tail) out.push(quote(checked.tail, run));
 		if (checked.hint) out.push(checked.hint);
 	} else if (warning && !run.route.some((r) => r.startsWith("verify did not run: "))) {
 		out.push(`Its verify command ${warning}.`);
@@ -206,9 +206,9 @@ export function facts(run: Run, mode?: "whole" | "verdict"): string {
 			out.push(`Inspect with oms_changes id ${run.id} from ${run.root}. Only if authorized: action apply after review. Conflicts block it.`);
 		}
 	}
-	const undone = !replaced && (run.root || run.continues) && (run.status !== "succeeded" || warning);
-	if (run.action === "delegate" && run.mode === "write" && !isLive(run) && undone) {
-		out.push("What is left can go to this run's id: it goes on with its files and conversation, or its files with another provider.");
+	if (run.action === "delegate" && run.mode === "write" && !isLive(run) && !replaced && mode !== "verdict"
+		&& (run.root || run.continues) && !run.applied_at && !run.partially_applied) {
+		out.push(`Revise: oms_agents delegate id ${run.id}, task = corrections only. Keeps files and check; resumes when possible.`);
 	}
 	if (run.kept && !run.left_out?.length) {
 		out.push(`Its changes were not collected and are in ${run.kept}`);
@@ -231,7 +231,7 @@ export function facts(run: Run, mode?: "whole" | "verdict"): string {
 	const told = run.instructions ?? [];
 	const unread = told.filter((t) => t.delivery !== "acknowledged" && t.delivery !== "in_prompt").map((t) => t.delivery);
 	if (unread.length) out.push(`Instructions given while it ran: ${told.length}; not acknowledged by its CLI: ${unread.length} (${[...new Set(unread)].join(", ")}).`);
-	for (const note of run.route.filter((r) => /^(no diff|overlap: |continues |verify did not run|independen|not independent|incomplete recording:)/.test(r))) out.push(note);
+	for (const note of run.route.filter((r) => /^(no diff|overlap: |continues |fresh local session|verify did not run|independen|not independent|incomplete recording:)/.test(r))) out.push(note);
 	for (const scope of run.route.filter((r) => r.startsWith("review scope: "))) out.push(`${scope} File list: oms_agents result with id ${run.id} and files 1.`);
 	const counts = new Map<string, number>();
 	for (const { severity } of run.findings) counts.set(severity, (counts.get(severity) ?? 0) + 1);
@@ -281,7 +281,8 @@ export function provider(p: Provider, notes = false): string {
 		? `left ${p.quota.windows
 				.map((w) => {
 					const refused = refusal(w.id);
-					return refused ? `none: ${refused.why}, ${refused.until}` : `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`;
+					if (refused) return `${w.id.endsWith("_unread") ? "unknown" : "none"}: ${refused.why}, ${refused.until}`;
+					return `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`;
 				})
 				.join(", ")}`
 		: p.provider === "pi"
@@ -319,6 +320,12 @@ export function refusal(id: string): Refusal | undefined {
 }
 
 const REFUSALS: Record<string, Refusal> = {
+	window_unread: {
+		short: "limit unread",
+		note: "remaining allowance unknown",
+		why: "a plan limit was reported but its usage could not be read",
+		until: "reset unknown",
+	},
 	spend_limit: {
 		short: "spend limit reached",
 		note: "admin's setting; may bill credits",

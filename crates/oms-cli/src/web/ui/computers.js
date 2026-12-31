@@ -1,7 +1,8 @@
 // How much of each computer is in use: its processors, memory and GPUs, side by side.
 import { count, h, icon, now, some, when } from "./dom.js";
-import { act, refresh, use } from "./api.js";
-import { ask, button } from "./act.js";
+import { act, get, last, refresh, use } from "./api.js";
+import { button } from "./act.js";
+import { tr } from "./desk.js";
 import { CLOSED, empty, ill, line, note, part, reads, section, stands, tell, to } from "./parts.js";
 
 const share = (n, all) => (Number.isFinite(n) && all > 0 ? Math.min(100, Math.max(0, (100 * n) / all)) : null);
@@ -59,57 +60,100 @@ const machine = (m, told) => row("a.row.machine", { href: to.machine(m.name), "d
 /// The last saved readings, not a request to connect. A cluster's login node is not its capacity.
 export function clusters(draw) {
   const r = use("/machines");
-  const loading = r.busy || r.timer;
-  return section("Clusters & machines", button(loading ? "Refreshing…" : "Refresh", () => { refresh(r.path); draw(); }, loading),
-    part(r, ({ machines }) => {
-      const active = machines.filter((m) => !CLOSED.includes(m.state));
+  const active = r.data?.machines.filter((m) => !CLOSED.includes(m.state)) ?? [];
+  return section(h("a.resource-page", { href: "#/machines", title: tr("All machines") }, tr("Machines")), update(r, active, draw),
+    stopped(active),
+    r.error && note("warn", tr(r.data ? "Showing older readings. Refresh failed: " : "Could not load machines: "), r.error.message),
+    !(r.error && !r.data) && part(r.error ? { data: r.data } : r, ({ machines }) => {
       const off = machines.filter((m) => CLOSED.includes(m.state));
       return [
-        !machines.length && empty("No machines registered."),
-        active.length > 0 && [h("p.quiet", null, "In use · last saved readings, not a live check"),
+        !machines.length && empty(tr("No machines registered.")),
+        active.length > 0 && [h("p.quiet", null, `${count(active.length)} ${tr("in use · saved readings")}`, countdown()),
           h("div.rows", null, active.toSorted((a, b) => Number(Boolean(b.scheduler)) - Number(Boolean(a.scheduler)))
             .map((m) => machine(m, [m.scheduler && h("span.tag", null, m.scheduler), progress(m)])))],
-        h("div.tools", null, h("a", { href: "#/machines" }, "Machines"), check(active, draw, "Check live…")),
-        round.why && note("warn", round.why),
-        off.length > 0 && h("details", { "data-key": "inactive" }, h("summary", null, `Not in use (${count(off.length)})`),
+        off.length > 0 && h("details", { "data-key": "inactive" }, h("summary", null, `${tr("Not in use")} (${count(off.length)})`),
           h("div.rows", null, off.map((m) => h("a.row", { href: to.machine(m.name), "data-key": m.name }, h("b", null, m.name), h("span.quiet", null, m.state))))),
       ];
     }));
 }
 
 /// The look at all of them. It goes on, and is told of, wherever the reader is in the page.
-const round = { at: null, no: new Map(), why: null };
+const emptyRound = () => ({ at: null, no: new Map(), stop: null });
+let round = emptyRound();
+const PERIOD = 5 * 60_000;
+let next = Date.now() + PERIOD;
+
+function countdown() {
+  if (last("/overview")?.read_only !== false || round.at !== null) return null;
+  const left = Math.max(0, Math.ceil((next - Date.now()) / 1000));
+  return ` · ${tr("Next check")} ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+}
+
+// Called by the visible page's existing clock, even with the popover closed.
+const canCheck = () => document.visibilityState === "visible" && last("/overview")?.read_only === false;
+export async function checkDue(draw) {
+  if (Date.now() < next || round.at !== null || !canCheck()) return;
+  const current = round;
+  next = Date.now() + PERIOD;
+  let data;
+  try { data = await get("/machines"); }
+  catch { if (current === round) refresh("/machines"); return; }
+  if (current !== round || !canCheck()) return;
+  const names = data.machines.filter((m) => !CLOSED.includes(m.state)).map((m) => m.name);
+  if (names.length) await look(names, draw, true);
+}
+// A reply can arrive after the next login. It must not trigger another SSH request.
+export function clearChecks() { round = emptyRound(); next = Date.now() + PERIOD; }
+
+function stopped(active) {
+  const stop = round.stop;
+  const one = stop && active.find((m) => m.name === stop.name);
+  return one && !(one.looked_at > stop.at) && note("warn", stop.text);
+}
 
 /// One after the other: OMS looks at one machine at a time.
-async function look(names, draw) {
-  round.no.clear();
-  round.why = null;
-  tell(`Asking ${some(names.length, "machine")}, one after the other.`);
+async function look(names, draw, automatic = false) {
+  const current = round = emptyRound();
+  if (!automatic) tell(`Asking ${some(names.length, "machine")}, one after the other.`);
   for (const name of names) {
+    if (automatic && !canCheck()) break;
     round.at = name;
     draw();
     const path = `/machines/${encodeURIComponent(name)}`;
     try {
-      const { result, message } = await act(`${path}/look`, {});
-      if (result !== "looked") round.no.set(name, { at: now(), text: message });
+      const { result, message } = await act(`${path}/look`, automatic ? { automatic: true } : {});
+      if (current !== round) return;
+      if (result !== "looked" && result !== "recent") round.no.set(name, { at: now(), text: message });
     } catch (e) {
+      if (current !== round) return;
       // This one took too long. Whatever else is refused or lost would be so for the next one too.
+      if (automatic && e.status === 503 && e.kind === "busy") { refresh("/machines"); break; }
       if (e.told && e.status === 504) round.no.set(name, { at: now(), text: e.message });
-      else { round.why = `Stopped at ${name}: ${e.told ? e.message : "OMS did not answer"}.`; break; }
-    } finally {
-      refresh("/machines");
-      refresh(path);
+      else round.stop = { name, at: now(), text: `Stopped at ${name}: ${e.told ? e.message : "OMS did not answer"}.` };
     }
+    refresh("/machines");
+    refresh(path);
+    if (round.stop) break;
   }
   round.at = null;
-  tell(round.why ?? `The machines were asked${round.no.size ? `; ${count(round.no.size)} did not answer` : ""}.`);
+  next = Date.now() + PERIOD;
+  if (!automatic) tell(round.stop?.text ?? `The machines were asked${round.no.size ? `; ${count(round.no.size)} did not answer` : ""}.`);
   draw();
 }
 
-function check(on, draw, label) {
-  if (!on.length || reads() !== false) return null;
-  const names = on.map((m) => m.name);
-  return button(label, () => ask("Look at all machines now?", [h("p", null, `OMS connects once to each of ${names.join(", ")}, one after the other, with your SSH, and reads its load, memory, GPUs and queue. It starts nothing there.`)], "Look now", () => look(names, draw)), round.at !== null);
+function check(on, draw) {
+  if (round.at === null && reads() === false) return look(on.map((m) => m.name), draw);
+}
+
+function update(r, active, draw) {
+  if (round.at !== null) return button(tr("Checking…"), null, true);
+  if (r.busy || r.timer) return button(tr("Refreshing…"), null, true);
+  const reload = () => { refresh(r.path); draw(); };
+  if (r.error) return button(tr("Retry loading"), reload);
+  if (!active.length || reads() !== false) return button(tr("Refresh"), reload);
+  const live = button(tr("Refresh"), () => check(active, draw));
+  live.title = tr("Check enabled machines via SSH");
+  return live;
 }
 
 function progress(one) {
@@ -121,10 +165,10 @@ export function computers(machines, draw) {
   return part(machines, (m) => {
     const on = m.machines.filter((one) => !CLOSED.includes(one.state));
     const off = m.machines.length - on.length;
-    const action = check(on, draw, "Look at the machines now\u2026");
+    const action = on.length > 0 && reads() === false && button("Look at the machines now", () => check(on, draw), round.at !== null);
     return section("Computers in use", m.machines.length > 0 && h("a", { href: "#/machines" }, `All ${count(m.machines.length)}`),
       h("div.rows", null, here(), on.map((one) => machine(one, progress(one)))),
       off > 0 && empty(`${some(off, "machine")} not in use by OMS.`),
-      action && [h("div.tools", null, action), round.why && note("warn", round.why)]);
+      action && [h("div.tools", null, action), stopped(on)]);
   });
 }

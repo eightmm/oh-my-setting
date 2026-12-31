@@ -90,7 +90,12 @@ judge() {
 		for (i = 1; i <= n; i++) if (v[i] == ids[c] || number(v[i]) && v[i] + 1 == c) return 1
 		return 0
 	}
-	function blame(name) { if (!(name in blamed)) { blamed[name] = 1; names = names (names == "" ? "" : ",") name; runs = runs (runs == "" ? "" : ", ") run[name] } }
+	function blame(name) {
+		if (name in blamed) return
+		blamed[name] = 1
+		names = names (names == "" ? "" : ",") name
+		runs = runs (runs == "" ? "" : ", ") run[name] (name in queued ? " (queued)" : "")
+	}
 	function whose(id,   i, n, text) {
 		for (i = 1; i <= programs && n < 8; i++) if (at[i] == id && !mine[i]) text = text (n++ ? ", " : " (pid ") pid[i]
 		return text (foreign[id] > n ? ", ..." : "") ")"
@@ -180,7 +185,7 @@ judge() {
 				named++; told = told "; " state(id)
 				if (!could(id, mb, kind)) continue
 				possible++
-				if (id in first) { blame(first[id]); continue }
+				if (id in first) { ahead++; blame(first[id]); continue }
 				if (fits(id, mb)) now[++free] = id; else blame(last[id])
 			}
 			if (possible < count) {
@@ -196,7 +201,7 @@ judge() {
 					for (i = 1; i <= free; i++) if (now[i] != "" && (!best || left[now[i]] > left[now[best]])) best = i
 					given = given (given == "" ? "" : ",") now[best]; now[best] = ""
 				}
-			} else if (mb == "all") hint = "; vram_mb=N shares a GPU"
+			} else if (mb == "all" && possible - ahead >= count) hint = "; vram_mb=N shares a GPU"
 		}
 		lack = given ~ /^-/
 		if (cpus) {

@@ -2,6 +2,7 @@
 // colours tell comments, strings, numbers and words of the language apart and know no grammar.
 import { h } from "./dom.js";
 import { tell } from "./parts.js";
+import { downloadText, tr } from "./desk.js";
 
 /// More than this is shown in one colour.
 const MOST = 20_000;
@@ -62,18 +63,32 @@ function coloured(text, name) {
 }
 
 async function copy(button, text) {
-  let said = "Copied";
-  try { await navigator.clipboard.writeText(text); } catch { said = "Not copied"; }
+  let said = tr("Copied", "복사됨");
+  try { await navigator.clipboard.writeText(text); } catch { said = tr("Not copied", "복사 실패"); }
   button.textContent = said;
   tell(`${said}.`);
-  setTimeout(() => { button.textContent = "Copy"; }, 2000);
+  setTimeout(() => { button.textContent = tr("Copy"); }, 2000);
 }
 
 /// A block of code. `language` is as the author named it, and may be anything.
 export function listing(text, language) {
   const name = language.toLowerCase();
+  const pre = h("pre", { tabindex: "0" }, coloured(text, own(NAMES, name) ?? name));
+  const lines = text.split("\n").length;
+  const ext = /^(py|rs|ts|js|css|json|toml|yaml|md|sql|diff|c|cpp|java|go)$/.test(name) ? name : "txt";
   return h("div.listing", null,
     h("div.bar", null, h("span", null, language.slice(0, 24)),
-      h("button", { type: "button", "aria-label": `Copy this code${language && `, ${language.slice(0, 24)}`}`, onclick: (e) => copy(e.currentTarget, text) }, "Copy")),
-    h("pre", { tabindex: "0" }, coloured(text, own(NAMES, name) ?? name)));
+      h("button", { type: "button", title: tr("Collapse or expand code", "코드 접기 또는 펼치기"), "aria-expanded": "true", onclick: (e) => {
+        pre.hidden = !pre.hidden;
+        e.currentTarget.setAttribute("aria-expanded", String(!pre.hidden));
+        e.currentTarget.textContent = pre.hidden ? tr(`Show ${lines} lines`, `${lines}줄 보기`) : tr("Fold", "접기");
+      } }, tr("Fold", "접기")),
+      lines > 1 && lines <= 2000 && h("button", { type: "button", title: tr("Line numbers", "줄 번호"), "aria-label": tr("Line numbers", "줄 번호"), "aria-pressed": "false", onclick: (e) => {
+        const on = pre.classList.toggle("numbered");
+        if (on) pre.setAttribute("data-lines", Array.from({ length: lines }, (_, i) => i + 1).join("\n"));
+        e.currentTarget.setAttribute("aria-pressed", String(on));
+      } }, "#"),
+      h("button", { type: "button", title: tr("Download code", "코드 다운로드"), onclick: () => downloadText(`snippet.${ext}`, text) }, tr("Save")),
+      h("button", { type: "button", "aria-label": `${tr("Copy this code", "코드 복사")}${language && `, ${language.slice(0, 24)}`}`, onclick: (e) => copy(e.currentTarget, text) }, tr("Copy"))),
+    pre);
 }

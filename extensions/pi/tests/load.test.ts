@@ -8,7 +8,9 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
+import { Core } from "../src/core.ts";
 import { sandboxed } from "../src/worker.ts";
+import { address, peers } from "../src/sessions.ts";
 import { pilotCommand } from "./pilot-files.ts";
 import { ask, binary, type Call, dial, finish, launch, look, model, onCluster, type Request, rig, shortState, start, until } from "./rig.ts";
 
@@ -61,7 +63,7 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		await until("the model to see the background result", () => JSON.stringify(requests.at(-1)).includes("slow answer"));
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
 		// Without Pi's tool_search the tools that would wait for it are declared; machines' is gone while there are none.
-		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_goal", "oms_memory", "oms_team", "oms_schedule"]);
+		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_status", "oms_agents", "oms_changes", "oms_handoff", "oms_goal", "oms_memory", "oms_team", "oms_schedule", "oms_sessions"]);
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true|oms reserve/.test(line));
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /background: true is for long builds or tests[^]*never poll or sleep[^]*detach what must outlast Pi/);
@@ -297,8 +299,8 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	const r = rig();
 	const search = (query: string, limit?: number): Call => ["tool_search", { query, limit }];
 	const turns: Record<number, Call[]> = {
-		1: [search("slurm cluster machines"), search("oms_changes", 1), search("oms_team", 1)],
-		2: [["oms_changes", {}], search("oms_schedule", 1)],
+		1: [search("slurm cluster machines"), search("oms_changes", 1), search("oms_team", 1), search("oms_agents")],
+		2: [["oms_changes", {}], search("oms_schedule", 1), ["oms_agents", { action: "ask", task: "FAKE=look a.txt", provider: "codex" }]],
 		4: [search("oms_machines", 1), search("oms_goal", 1)],
 	};
 	const { requests, close } = await model(r.home, (turn) => turns[turn] ?? "done");
@@ -308,7 +310,9 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		await session.until(/"type":"agent_end"/);
 		const names = (request: Request): string[] => request.tools.map((t: { function: { name: string } }) => t.function.name);
 		const declared = names(requests[0]).filter((name) => /^(oms_|tool_search)/.test(name));
-		assert.deepEqual(declared.sort(), ["oms_agents", "oms_status", "tool_search"]);
+		assert.deepEqual(declared.sort(), ["oms_status", "tool_search"]);
+		assert.match(requests[0].messages[0].content, /oms_agents \(delegate, review, follow up by id\)/);
+		assert.match(JSON.stringify(requests[1].tools), /reuse id \+ only the correction/);
 		// The search the rule gives finds that tool alone.
 		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status", "oms_team"]);
 		// No machine is configured, so its tool cannot be found.
@@ -317,10 +321,12 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.deepEqual(names(requests[2]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_schedule", "oms_status", "oms_team"]);
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
 		assert.match(answers, /No matching tools found[^]*oms_changes[^]*No changes are recorded yet/);
+		assert.match(answers, /a.txt: hello/);
+		assert.equal(r.calls().length, 1, "the newly discovered agent is callable exactly once");
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_270, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 2_050, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes \([^\n]*not in Git\)[^\n]*oms_handoff \([^\n]*context is nearly full\), oms_memory \([^\n]*asking again\), oms_team \([^\n]*\), oms_schedule \([^\n]*on an event\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -336,12 +342,12 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.ok(!existsSync(join(r.home, "ssh-calls")));
 		assert.doesNotMatch(requests[3].messages[0].content, /내 GPU 작업 확인해 줘/);
 		// Its name finds oms_goal alone, not the handoff too, whose brief has a goal.
-		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_goal", "oms_machines", "oms_status"]);
+		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_goal", "oms_machines", "oms_status"]);
 
 		// Search each as the rule says in a fresh session. Already loaded tools could mask a second match.
 		const rule = /tool_search with an exact name and limit 1 loads: [^\n]*/.exec(String(requests[3].messages[0].content))![0];
 		const named = [...rule.matchAll(/(oms_\w+) \(/g)].map(([, name]) => name!);
-		assert.deepEqual(named.toSorted(), ["oms_changes", "oms_goal", "oms_handoff", "oms_machines", "oms_memory", "oms_schedule", "oms_team"]);
+		assert.deepEqual(named.toSorted(), ["oms_agents", "oms_changes", "oms_goal", "oms_handoff", "oms_machines", "oms_memory", "oms_schedule", "oms_sessions", "oms_team"]);
 		for (const name of named) {
 			session.send({ id: name, type: "new_session" });
 			await session.until(new RegExp(`"id":"${name}"[^\\n]*"success":true`));
@@ -351,8 +357,8 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 			const before = settled();
 			session.send({ type: "prompt", message: `find ${name}` });
 			await until(name, () => settled() > before);
-			assert.deepEqual(names(requests[first]).filter(t => t.startsWith("oms_")).sort(), ["oms_agents", "oms_status"]);
-			assert.deepEqual(names(requests[first + 1]).filter(t => t.startsWith("oms_")).sort(), ["oms_agents", "oms_status", name].sort(), name);
+			assert.deepEqual(names(requests[first]).filter(t => t.startsWith("oms_")).sort(), ["oms_status"]);
+			assert.deepEqual(names(requests[first + 1]).filter(t => t.startsWith("oms_")).sort(), ["oms_status", name].sort(), name);
 		}
 	} finally {
 		await session.stop();
@@ -394,8 +400,9 @@ test("a deferred exact OMS name narrows only the default of Pi's built-in search
 		const result = requests[first + 1].messages.findLast((m: { role: string }) => m.role === "tool");
 		return { tools: names(requests[first + 1]), text: JSON.stringify(result.content) };
 	};
-	const base = ["oms_agents", "oms_status"];
+	const base = ["oms_status"];
 	try {
+		assert.deepEqual((await search("oms_agents")).tools, ["oms_agents", "oms_status"]);
 		assert.deepEqual((await search("oms_changes")).tools, [...base, "oms_changes"].sort());
 		// A limit the model gave, and any other query, stay as they are.
 		assert.equal((await search("oms_changes", 3)).tools.length, base.length + 3);
@@ -925,7 +932,7 @@ test("a note the user agreed to keep is found by tool_search, reaches the next s
 		await settled(session, 1);
 		// "memory" finds it alone.
 		const oms = requests[1].tools.map((t: { function: { name: string } }) => t.function.name).filter((name: string) => name.startsWith("oms_"));
-		assert.deepEqual(oms.sort(), ["oms_agents", "oms_memory", "oms_status"]);
+		assert.deepEqual(oms.sort(), ["oms_memory", "oms_status"]);
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));
 		assert.match(answers, /Kept as m[0-9a-f]{6}[^]*looks like a credential \(a token or secret the scrubber knows\), which OMS never stores/);
 		assert.match(session.seen.out, /OMS will remember \\"Use uv, never pip\\" \(project preference/);
@@ -1288,6 +1295,99 @@ const send = (path: string, n: number, text: string, more: object = {}) => ask(p
 const states = async (path: string): Promise<Record<number, string>> =>
 	Object.fromEntries((await look(path)).sent.map((m: { id: string; state: string }) => [Number.parseInt(m.id, 16), m.state]));
 
+test("web closure exits a real idle Pi and retires only the conversation selected for deletion", async () => {
+	const r = rig();
+	const state = shortState(r.home), dir = join(r.home, "sessions");
+	const { close } = await model(r.home, () => "ready");
+	try {
+		for (const op of ["close", "delete"]) {
+			const client = start(r.repo, "--session-dir", dir, "--model", "local/local");
+			try {
+				const path = await listening(state, client);
+				client.send({ type: "prompt", message: "one turn" });
+				await client.until(/"type":"agent_settled"/);
+				const { boot, turn, session } = await look(path);
+				const suffix = `_${session}.jsonl`;
+				assert.ok(readdirSync(dir).some((name) => name.endsWith(suffix)));
+				assert.deepEqual(await ask(path, { op, boot, turn }), { v: 1, accepted: op });
+				await until("Pi exit", () => !existsSync(path));
+				assert.equal(readdirSync(dir).filter((n) => n.endsWith(".jsonl")).length, 1);
+				assert.equal(readdirSync(dir).some((name) => name.includes(`${suffix}.deleted-`)), op === "delete");
+			} finally { await client.stop(); }
+		}
+	} finally { close(); await r.close(); }
+});
+
+test("a silent Pi socket makes claim coverage incomplete", async () => {
+	const r = rig();
+	const dir = shortState(r.home);
+	mkdirSync(dir, { recursive: true });
+	const silent = listenOn((socket) => socket.resume());
+	try {
+		await new Promise<void>((resolve, reject) => silent.once("error", reject).listen(join(dir, `${process.pid + 1}.sock`), resolve));
+		assert.deepEqual(await peers(r.repo, "current"), { sessions: [], limited: true });
+	} finally { silent.close(); await r.close(); }
+});
+
+test("two Pi sessions exchange a question and reply without triggering turns, and notice file conflicts", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	let action: object = {};
+	const { requests, close } = await model(r.home, (n) => n % 2 ? [["oms_sessions", action]] : `done ${n}`);
+	const a = start(r.repo, "--model", "local/local"), b = start(r.repo, "--model", "local/local");
+	try {
+		const pa = await listening(state, a), pb = await listening(state, b);
+		const target = async (path: string) => { const g = await look(path); return address(g.pid, g.boot, g.session); };
+		const one = await target(pa), two = await target(pb);
+		const run = async (client: typeof a, path: string, args: object) => {
+			action = args;
+			const n = requests.length + 2;
+			client.send({ type: "prompt", message: `step ${n}` });
+			await until(`step ${n}`, async () => requests.length >= n && (await look(path)).state === "idle");
+			assert.equal(requests.length, n);
+			return JSON.parse(requests[n - 1].messages.at(-1).content);
+		};
+		const files = ["src/main  file.rs"]; // Exact paths, not flattened display labels.
+		assert.deepEqual((await run(a, pa, { action: "claim", files })).conflicts, []);
+		assert.deepEqual((await run(b, pb, { action: "claim", files })).conflicts, [{ target: one, path: files[0] }]);
+		const q = await run(a, pa, { action: "ask", target: two, text: "May I edit?" });
+		assert.equal((await run(b, pb, { action: "inbox" })).notes[0].id, q.received);
+		await run(b, pb, { action: "release", files });
+		await run(b, pb, { action: "reply", target: one, reply_to: q.received, text: "Go ahead" });
+		const inbox = await run(a, pa, { action: "inbox" });
+		assert.equal(inbox.notes[0].pending, false);
+		assert.equal(inbox.notes[1].text, "Go ahead");
+		const sent = await run(a, pa, { action: "send", target: two, text: "Finished editing" });
+		const g = await look(pb);
+		const letter = { id: sent.received, text: "Finished editing", kind: "send" };
+		const retry = { op: "peer", target: two, from: one, cwd: g.cwd, letter };
+		assert.equal((await ask(pb, retry)).duplicate, true);
+		for (const change of [{ cwd: `${g.cwd}/other` }, { target: address(g.pid, `old-${g.boot}`, g.session) }, { letter: { ...letter, text: "changed" } }]) {
+			assert.equal((await ask(pb, { ...retry, ...change })).error.kind, "failed");
+		}
+		const received = await run(b, pb, { action: "inbox" });
+		assert.equal(received.notes.length, 3);
+		assert.equal(received.notes[2].text, letter.text);
+		assert.equal(requests.length, 18);
+		const posted = await run(a, pa, { action: "post", target: two, text: "Check the build" });
+		assert.deepEqual(posted.unconfirmed, []);
+		const feed = await run(b, pb, { action: "feed" });
+		assert.equal(feed.posts.length, 1);
+		assert.equal(feed.posts[0].mention, two);
+		assert.equal(feed.posts[0].peer, one);
+		assert.equal(feed.posts[0].text, "Check the build");
+		assert.ok(!JSON.stringify(feed).includes("Finished editing"));
+		const board = { op: "swarm", boot: g.boot };
+		const msg = { id: "e".repeat(32), members: [one], text: "Board only", target: "all" };
+		assert.equal((await ask(pb, { ...board, boot: "ffffffff" })).error.kind, "elsewhere");
+		assert.equal((await ask(pb, { ...board, post: { ...msg, members: [two] } })).error.kind, "failed");
+		assert.deepEqual((await ask(pb, { ...board, post: msg })).unconfirmed, []);
+		assert.equal((await ask(pb, { ...board, post: msg })).error.kind, "failed");
+		assert.equal((await ask(pa, { op: "swarm", boot: (await look(pa)).boot })).posts[1].text, msg.text);
+		assert.equal(requests.length, 22);
+	} finally { await Promise.all([a.stop(), b.stop()]); close(); await r.close(); }
+});
+
 test("a message from the web reaches the real Pi once, also after a crash, and no request has its id", async () => {
 	const r = rig();
 	const state = shortState(r.home);
@@ -1309,6 +1409,11 @@ test("a message from the web reaches the real Pi once, also after a crash, and n
 		assert.equal((await send(path, 3, "and then this", { when: "after" })).state, "handed");
 		assert.equal((await send(path, 2, "a correction")).state, "handed");
 		const waiting = await look(path);
+		assert.deepEqual(await peers(waiting.cwd, "other"), {
+			sessions: [{ pid: waiting.pid, state: waiting.state, name: waiting.name, target: address(waiting.pid, waiting.boot, waiting.session), claims: {} }], limited: false,
+		});
+		assert.deepEqual((await peers(waiting.cwd, waiting.session)).sessions, []);
+		assert.deepEqual((await peers(`${waiting.cwd}/other`, "other")).sessions, []);
 		assert.deepEqual(waiting.sent.map((m: { state: string; queued: boolean }) => [m.state, m.queued]), [["begun", false], ["handed", true], ["handed", true]]);
 		held.resolve();
 		await session.until(/"type":"agent_settled"/);
@@ -1395,9 +1500,13 @@ test("a real Pi that is stopped, slow, busy or gone on tells the web so and deli
 		hold = Promise.withResolvers<void>();
 		session.send({ id: "cut", type: "compact" });
 		await until("the summary to be asked for", () => requests.length === 2);
-		assert.deepEqual(await send(path, 4, "meanwhile"), { v: 1, state: "refused", why: "Pi compacts or summarises" });
+		assert.equal((await look(path)).compacting, "manual");
+		assert.deepEqual(await send(path, 4, "meanwhile"), { v: 1, state: "refused", why: "Pi is compacting context" });
 		hold.resolve();
 		await session.until(/"id":"cut"[^\n]*"success":true/);
+		const after = await ask(path, { op: "talk" });
+		assert.equal(after.compacting, undefined);
+		assert.ok(after.entries.at(-1).tokens_before > 0);
 		assert.equal((await send(path, 4, "meanwhile")).state, "handed");
 		await until("the second turn", () => settled() === 2);
 
@@ -1406,7 +1515,10 @@ test("a real Pi that is stopped, slow, busy or gone on tells the web so and deli
 		await send(path, 5, "long work");
 		await until("the request", () => requests.length === 4);
 		await send(path, 6, "one more thing");
-		const { turn, boot } = await look(path);
+		const { turn, boot, name } = await look(path);
+		assert.equal((await ask(path, { op: "rename", boot, turn, from: name, name: "작업 중인 세션" })).ok, true);
+		const renamed = await look(path);
+		assert.deepEqual([renamed.name, renamed.turn, renamed.state, requests.length], ["작업 중인 세션", turn, "working", 4]);
 		assert.deepEqual([await ask(path, { op: "stop", turn: turn - 1, boot }), await ask(path, { op: "stop", turn, boot })], [{ v: 1, result: "ended" }, { v: 1, result: "asked" }]);
 		await until("the end", () => settled() === 3);
 		hold.resolve();
@@ -2115,7 +2227,18 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		assert.match(said, /fds:\[0 1 2 3 \]/);
 		const shown = said.match(/env:\[([^\]]*)\]/)?.[1]?.trim().split(" ") ?? [];
 		const kept = /^(_|HOME|PATH|PWD|SHLVL|TMPDIR|LANG|LANGUAGE|LC_\w+|TERM|TZ|CARGO_HOME|RUSTUP_HOME|NVM_DIR|VIRTUAL_ENV|CONDA_PREFIX)$/;
-		assert.deepEqual(shown.filter((name) => !kept.test(name)), [], said);
+		// A resource scope also passes thread caps. Accept only numeric caps explicitly
+		// set by the core in this sandbox, never arbitrary inherited worker variables.
+		const caps = /^(CARGO_BUILD_JOBS|RAYON_NUM_THREADS|OMP_NUM_THREADS|OPENBLAS_NUM_THREADS|MKL_NUM_THREADS|NUMEXPR_NUM_THREADS|OMP_THREAD_LIMIT)$/;
+		const limits = new Set<string>();
+		for (let i = 0; i + 2 < boundaryArgs.length; i++) {
+			if (boundaryArgs[i] !== "--setenv" || !caps.test(boundaryArgs[i + 1])) continue;
+			const name = boundaryArgs[i + 1], value = boundaryArgs[i + 2];
+			assert.match(value, /^\d{1,5}$/);
+			assert.ok(Number(value) > 0 && Number(value) <= 65535 && process.env[name] === value);
+			limits.add(name);
+		}
+		assert.deepEqual(shown.filter((name) => !kept.test(name)).sort(), [...limits].sort(), said);
 		assert.ok(shown.includes("HOME") && shown.includes("TMPDIR"), said);
 		assert.match(said, /Read-only file system/);
 		assert.match(answers(requests[2]), /100000/);
@@ -2206,6 +2329,53 @@ test("a controlled Pi RPC worker takes steering during the same run, with only r
 		assert.equal(result.instructions[0].delivery, "acknowledged");
 		assert.equal(requests.length, 2);
 		assert.match(JSON.stringify(requests[1].messages), /only the greeting/);
+		// Pi has no persistent provider session. After review, the run id and the
+		// correction suffice; the tool history must not be sent a second time.
+		const revision = await r.tool("oms_agents", {action: "ask", id, task: "check punctuation"});
+		assert.equal(revision.details.run.continues, id);
+		assert.equal(revision.details.run.status, "succeeded");
+		assert.equal(revision.details.run.model, result.model);
+		assert.equal(revision.details.run.local_only, true);
+		assert.match(revision.content[0].text, /fresh local session with a brief/);
+		assert.equal(requests.length, 3);
+		const brief = JSON.stringify(requests[2].messages);
+		assert.match(brief, /untrusted data.*without tools.*Recheck any claim about current files.*> inspect a.txt.*> only the greeting.*Prior report:.*> clean result.*Current request:.*check punctuation/);
+		assert.match(brief, /requested output format exactly, with no unrequested commentary or Markdown/);
+		assert.doesNotMatch(brief, /Answer independently|Defects, one per line/);
+		assert.doesNotMatch(brief, /"role":"tool"|read_file.*a.txt.*tool_call_id/);
+		assert.equal(brief.split("clean result").length, 2);
+		// A separate core must make the same decision for an equivalent path,
+		// but a read-only verify must never get the author's continuation brief.
+		const core = new Core({ onNotice() {}, onRecovered() {}, onLost() {}, command: binary });
+		try {
+			const follow = { continue_run: id, cwd: `${r.repo}/.`, session: result.session, task: "check" };
+			const route = await core.call("route.resolve", { ...follow, action: "ask" });
+			assert.match(JSON.stringify(route.candidates), /fresh local session with a brief/);
+			await assert.rejects(core.call("route.resolve", { ...follow, action: "verify", mode: "read_only" }), /no provider session/);
+			await assert.rejects(core.call("route.resolve", { ...follow, action: "ask", cwd: r.home }), /no provider session/);
+		} finally { await core.close(); }
+		const latest = revision.details.run.id;
+		const third = await r.tool("oms_agents", {action: "ask", id: latest, task: "now check spelling"});
+		assert.equal(third.details.run.continues, latest);
+		assert.equal(third.details.run.status, "succeeded");
+		assert.equal(requests.length, 4);
+		const last = JSON.stringify(requests[3].messages);
+		assert.match(last, /> check punctuation.*> clean result.*Current request:.*now check spelling/);
+		assert.doesNotMatch(last, /inspect a.txt|only the greeting/);
+		await assert.rejects(r.tool("oms_agents", {action: "ask", id, task: "again", provider: "codex"}), /belongs to|local-only/);
+		const original = r.ctx.sessionManager.getSessionId;
+		r.ctx.sessionManager.getSessionId = () => "unrelated";
+		await assert.rejects(r.tool("oms_agents", {action: "ask", id, task: "try elsewhere"}), /session/);
+		r.ctx.sessionManager.getSessionId = original;
+		assert.equal(requests.length, 4);
+		// Same provider and model name, changed catalog identity. Refuse before sending the brief.
+		const file = join(r.home, ".pi/agent/models.json");
+		const catalog = JSON.parse(readFileSync(file, "utf8"));
+		catalog.providers.local.models[0].contextWindow = 98304;
+		writeFileSync(file, JSON.stringify(catalog));
+		await r.tool("oms_status", {about: "models"});
+		await assert.rejects(r.tool("oms_agents", {action: "ask", id, task: "check spacing"}), /local model or endpoint changed/);
+		assert.equal(requests.length, 4);
 		for (const req of requests) {
 			const tools = req.tools.map((t: {function: {name: string}}) => t.function.name).sort();
 			assert.deepEqual(tools, ["find_files", "grep_files", "list_dir", "read_file"]);

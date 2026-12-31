@@ -33,6 +33,7 @@ function open() {
   const mine = new EventSource(`/api/v1/stream${wanted ? `?${wanted}` : ""}`);
   source = mine;
   mine.onopen = () => {
+    if (source !== mine) return;
     set("open");
     // Something may have changed while there was no stream.
     told("reset", {});
@@ -49,6 +50,7 @@ function open() {
   };
   for (const name of ["run", "output", "gone", "talk", "sessions", "reset"])
     mine.addEventListener(name, (e) => {
+      if (source !== mine) return;
       let data = {};
       try { data = JSON.parse(e.data) || {}; } catch { /* a hint that cannot be read is none */ }
       told(name, data);

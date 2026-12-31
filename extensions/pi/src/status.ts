@@ -97,7 +97,7 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 	const windows = [...p.quota.windows].sort((a, b) => b.used_percent - a.used_percent);
 	const parts = windows.slice(0, 3).map((w) => {
 		const refused = format.refusal(w.id);
-		if (refused) return `nothing left: ${refused.why}, ${refused.until}`;
+		if (refused) return `blocked: ${refused.why}, ${refused.until}`;
 		if (w.resets_at && w.resets_at <= now) return `${w.id} was reset`;
 		const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
 		const until = format.until(w.resets_at, now);
@@ -106,7 +106,7 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 	if (windows.length > 3) parts.push(`${windows.length - 3} more windows`);
 	const age = now - p.quota.observed_at;
 	const old = age > OLD ? `, read${format.until(now + age, now)} ago` : "";
-	const spent = p.state === "exhausted" ? ", plan used up" : "";
+	const spent = p.state === "exhausted" && !windows.some(w => format.refusal(w.id)) ? ", plan used up" : "";
 	return format.clean(`${p.id}: ${parts.join(", ") || "usage unknown"}${spent}${old}`);
 }
 
@@ -551,13 +551,13 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
  * Pi ranks an exact name first. Without the limit a name finds all of them, by "oms", and
  * another word may find a tool of the user's own first.
  */
-export const later = (machines: boolean): string =>
-	`tool_search with an exact name and limit 1 loads: oms_changes (earlier turns' changes, agents' patches: look there, not in Git), ` +
-	`oms_goal (work until checked), ` +
+export const later = (machines: boolean, agents: boolean): string =>
+	`tool_search with an exact name and limit 1 loads: ${agents ? "oms_agents (delegate, review, follow up by id), " : ""}oms_changes (past edits and patches, not in Git), ` +
+	`oms_sessions (nearby Pi), oms_goal (work until checked), ` +
 	`oms_handoff (new session; propose it when context is nearly full), ` +
 	`oms_memory (keep, recall before asking again), ` +
 	`oms_team (several agents, one question), ` +
-	`oms_schedule (later, repeated, on an event)${
+	`oms_schedule (later, repeat, on an event)${
 		machines ? `, oms_machines (the user's other computers and Slurm clusters)` : ""
 	}.`;
 
@@ -599,6 +599,53 @@ async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Pr
 	return out.join("\n");
 }
 
+/** Reference rates only. Never use an API equivalent as the cost of a login or a permission to spend. */
+export function priceTable(providers: Provider[], registry: ExtensionContext["modelRegistry"]): string {
+	const lines = ["Pi catalog · reference USD per 1M tokens: input/output/cache read/write. >N means per-request input. Not plan charges or quota. ? unknown."];
+	const seen = new Set<string>();
+	for (const p of providers.slice(0, 64)) for (const m of p.models.slice(0, 256)) {
+		const local = m.execution_location === "local" && (m.billing ?? p.billing) === "local";
+		const name = `${p.provider}/${m.id}${local ? " (local)" : ""}`;
+		if (seen.has(name)) continue;
+		if (seen.size === 128) return [...lines, "Further models omitted."].join("\n");
+		seen.add(name);
+		if (local) {
+			lines.push(`${oneLine(name, 100)} $0 marginal API spend; compute excluded`);
+			continue;
+		}
+		let source = "", id = m.id;
+		if (p.provider === "pi") {
+			const slash = id.indexOf("/");
+			if (slash > 0) { source = id.slice(0, slash); id = id.slice(slash + 1); }
+		} else if (p.provider === "codex") source = "openai-codex";
+		else if (p.provider === "claude" && /^(haiku|sonnet|opus|fable)$/.test(id) && /^\d+(?:\.\d+)*$/.test(m.alias_version ?? "")) {
+			source = "anthropic";
+			id = `claude-${id}-${m.alias_version!.replaceAll(".", "-")}`;
+		} else if (p.provider === "agy" || p.provider === "kiro" || p.provider === "claude") {
+			if (id.startsWith("claude-")) { source = "anthropic"; id = id.replaceAll(".", "-"); }
+			else if (id.startsWith("gemini-")) source = "google";
+			else if (id.startsWith("gpt-")) source = "openai";
+			else if (id.startsWith("grok-")) source = "xai";
+			else if (id.startsWith("kimi-")) source = "moonshotai";
+		}
+		const model = source && (m.billing ?? p.billing) !== "local" ? registry.find(source, id) : undefined;
+		const cost = model?.id === id && model.provider === source ? model.cost : undefined;
+		const rates = (c: NonNullable<typeof cost>) => {
+			const values = [c.input, c.output, c.cacheRead, c.cacheWrite];
+			return values.every((n) => Number.isFinite(n) && n >= 0) && values.some((n) => n > 0) ? values.join("/") : "?";
+		};
+		let price = "?";
+		if (cost && rates(cost) !== "?" && (cost.tiers?.length ?? 0) <= 8) {
+			const tiers = cost.tiers ?? [];
+			if (tiers.every((t) => Number.isSafeInteger(t.inputTokensAbove) && t.inputTokensAbove >= 0)) {
+				price = [`${source}/${id}`, rates(cost), ...tiers.map((t) => `>${t.inputTokensAbove} ${rates(t)}`)].join(" ");
+			}
+		}
+		lines.push(`${oneLine(name, 100)} ${oneLine(price, 640)}`);
+	}
+	return lines.join("\n");
+}
+
 /** What the last 28 days showed of one route, as OMS counted it; no samples is no evidence, not a zero. */
 const evidence28d = (e: RouteEvidence | null | undefined): string => {
 	if (!e) return "";
@@ -623,7 +670,7 @@ const routeRow = (c: RouteRow): string =>
 	}`;
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
-	const abouts = ["work", "projects", "recap", "models", "all_models", "routes", "usage", "context"] as const;
+	const abouts = ["work", "projects", "recap", "models", "all_models", "prices", "routes", "usage", "context"] as const;
 	// Pi tells of its skills when a run starts, not in a tool call. Handlers after this one may still
 	// change them, and Pi builds the prompt from this same object, so it is kept rather than copied.
 	let prompt: { skills: Skill[] } | undefined;
@@ -635,7 +682,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Git, CI, PR, jobs, limits. recap after resume. models: accounts. routes: worker preview. revoke_paid only on request.",
+			"Git/CI/PR/jobs/limits. recap on resume. models: accounts. routes: preview. revoke_paid only on request.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it alone.",
 		],
@@ -647,6 +694,10 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		async execute(_id, { about, revoke_paid, route }, _signal, _onUpdate, ctx) {
 			// These are shown field by field, which a core kept from before an update may lack.
 			if (about === "routes" || about === "models" || about === "all_models") host.fresh();
+			if (about === "prices") {
+				const { providers } = await host.core.call("providers.list", { refresh: false, local_health: false });
+				return { content: [{ type: "text", text: priceTable(providers, ctx.modelRegistry) }], details: { about } };
+			}
 			if (about === "routes") {
 				const { action = "ask", task = "", provider, model, profile, effort, mode, write, of, id, continue_run, base, requirements, offset = 0, ...extra } = route ?? {};
 				const other = Object.keys(extra);

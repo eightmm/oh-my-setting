@@ -55,6 +55,7 @@ pub const METHODS: &[&str] = &[
     "history.record",
     "history.show",
     "history.undo",
+    "session.mail",
     "goal.get",
     "goal.update",
     "memory.recall",
@@ -448,6 +449,7 @@ pub async fn serve(
         client: Default::default(),
         notify,
         watching: std::sync::Mutex::default(),
+        mail: std::sync::Mutex::default(),
     });
     let mut lines = Lines::default();
     let mut chunk = vec![0u8; 32 * 1024];
@@ -538,7 +540,11 @@ pub async fn serve(
     Ok(())
 }
 
+mod mail;
+pub use mail::address as peer_address;
+
 struct Server {
+    mail: std::sync::Mutex<mail::Mail>,
     manager: Result<Arc<Manager>>,
     out: mpsc::Sender<Value>,
     slots: Arc<Semaphore>,
@@ -987,6 +993,11 @@ impl Server {
                 moved(manager, ask.cwd, done.entry.as_ref());
                 json!(done)
             }
+            "session.mail" => self
+                .mail
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .call(parse(params)?)?,
             "goal.get" => {
                 let p: GoalGet = parse(params)?;
                 let core = Arc::clone(manager);

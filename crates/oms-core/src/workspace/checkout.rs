@@ -238,16 +238,16 @@ impl Base {
         let checked = check_patch(repo, &before, out, index, &tree).await;
         let _ = std::fs::remove_file(index);
         checked?;
+        Ok((self.with_tree(repo, &tree).await?, misfits))
+    }
+
+    pub(crate) async fn with_tree(&self, repo: &Path, tree: &str) -> Result<Self> {
         let date = git(repo, &["log", "-1", "--format=%ct", &self.commit], &[]).await?;
-        let commit = commit_tree(repo, &tree, &self.commit, date.trim()).await?;
-        Ok((
-            Self {
-                commit,
-                head: self.head.clone(),
-                skipped: self.skipped.clone(),
-            },
-            misfits,
-        ))
+        let commit = commit_tree(repo, tree, &self.commit, date.trim()).await?;
+        Ok(Self {
+            commit,
+            ..self.clone()
+        })
     }
 }
 

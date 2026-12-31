@@ -3,13 +3,13 @@
 //! run's record is the truth about it, and not the reply. Some are for no run: to look at a
 //! machine now, to open Pi in a project, to write to a conversation in Pi, which is asked
 //! for it (see `talk`), and to ask what to do next (see `today`).
-use super::console;
 use super::{
     Server, api,
     http::{Refusal, Reply, told},
     login::{Door, Known, acts},
     project, talk, today,
 };
+use super::{console, studio};
 use crate::session;
 use hyper::{
     HeaderMap, Request, StatusCode,
@@ -72,6 +72,8 @@ pub struct Acts {
     open: Arc<Semaphore>,
     /// `actions.jsonl`, written by one at a time.
     log: Mutex<PathBuf>,
+    studio: Semaphore,
+    marks: PathBuf,
 }
 
 #[derive(Clone, Copy)]
@@ -85,11 +87,20 @@ pub enum Verb {
     /// To a conversation, and the end of its turn.
     Send,
     Halt,
+    Rename,
+    Queue,
+    Push,
+    Close,
+    Delete,
     Models,
+    Swarm,
     Choose,
+    Undo,
     Answer,
     Terminal,
+    Studio,
     Open,
+    Add,
     Listing(Listing),
     Today,
 }
@@ -106,11 +117,16 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
     if let Some(name) = path.strip_prefix("machines/") {
         return Some((Verb::Look, name.strip_suffix("/look")?));
     }
+    if path == "projects/add" {
+        return Some((Verb::Add, ""));
+    }
     if let Some(rest) = path.strip_prefix("projects/") {
         let (id, verb) = rest.split_once('/')?;
         let verb = match verb {
             "terminal" => Verb::Terminal,
+            "studio" => Verb::Studio,
             "open" => Verb::Open,
+            "undo" => Verb::Undo,
             "archive" | "unarchive" => Verb::Listing(Listing::Archive(verb == "archive")),
             "pin" | "unpin" => Verb::Listing(Listing::Pin(verb == "pin")),
             _ => return None,
@@ -121,7 +137,13 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
         return match rest.split_once('/')? {
             (id, "send") => Some((Verb::Send, id)),
             (id, "stop") => Some((Verb::Halt, id)),
+            (id, "rename") => Some((Verb::Rename, id)),
+            (id, "queue") => Some((Verb::Queue, id)),
+            (id, "push") => Some((Verb::Push, id)),
+            (id, "close") => Some((Verb::Close, id)),
+            (id, "delete") => Some((Verb::Delete, id)),
             (id, "models") => Some((Verb::Models, id)),
+            (id, "swarm") => Some((Verb::Swarm, id)),
             (id, "choose") => Some((Verb::Choose, id)),
             (id, "answer") => Some((Verb::Answer, id)),
             _ => None,
@@ -145,16 +167,24 @@ enum Act {
     Stop,
     Verdict(Verdict),
     Apply(Apply),
-    Look,
+    Undo(Undo),
+    Look(Check),
     Tell(talk::Instruction),
     Send(talk::Message),
     Halt(talk::Turn),
+    Rename(talk::Rename),
+    Queue(talk::Queue),
+    Push(talk::Push),
+    Finish(talk::Turn, bool),
     Models,
+    Swarm(talk::Swarm),
     Choose(talk::Choice),
     Answer(talk::Answer),
     Terminal(console::Action),
+    Studio(studio::Request),
     /// Whether another Pi is asked for, beside one that is open there.
     Open(bool),
+    Add(String),
     Listing(Listing),
     Today,
 }
@@ -165,9 +195,22 @@ struct Nothing {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Check {
+    #[serde(default)]
+    automatic: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Opening {
     #[serde(default)]
     fresh: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Folder {
+    directory: String,
 }
 
 /// Of the verdicts there are, those that a user gives.
@@ -197,6 +240,15 @@ struct Apply {
     dry_run: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Undo {
+    change: String,
+    before: String,
+    tree: String,
+    dry_run: bool,
+}
+
 impl Apply {
     fn sound(&self) -> bool {
         let hash = |t: &str| matches!(t.len(), 40 | 64) && t.bytes().all(|b| b.is_ascii_hexdigit());
@@ -211,12 +263,16 @@ impl Verb {
         match self {
             Self::Cancel => parse(body, "{}").map(|Nothing {}| Act::Cancel),
             Self::Stop => parse(body, "{}").map(|Nothing {}| Act::Stop),
-            Self::Look => parse(body, "{}").map(|Nothing {}| Act::Look),
+            Self::Look => parse(body, "{automatic?: boolean}").map(Act::Look),
+            Self::Add => {
+                parse(body, "a project directory").map(|Folder { directory }| Act::Add(directory))
+            }
             Self::Open => {
                 let form = "{\"fresh\": true or false, or none}";
                 parse(body, form).map(|Opening { fresh }| Act::Open(fresh))
             }
             Self::Today => parse(body, "{}").map(|Nothing {}| Act::Today),
+            Self::Studio => parse(body, "a workspace action").map(Act::Studio),
             Self::Terminal => {
                 let action: console::Action = parse(body, "a terminal action")?;
                 action.check()?;
@@ -230,6 +286,22 @@ impl Verb {
                     Said::Accepted => Verdict::Accepted,
                     Said::Rejected => Verdict::Rejected,
                 }))
+            }
+            Self::Undo => {
+                let form = "the change, before, tree and dry_run";
+                let undo: Undo = parse(body, form)?;
+                let hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+                if !undo
+                    .change
+                    .split_once("-c")
+                    .is_some_and(|(key, c)| key.len() == 16 && hex(key) && c.len() <= 16 && hex(c))
+                    || ![&undo.tree, &undo.before]
+                        .iter()
+                        .all(|s| matches!(s.len(), 40 | 64) && hex(s))
+                {
+                    return Err(expected(form));
+                }
+                Ok(Act::Undo(undo))
             }
             Self::Apply => {
                 let form = "{\"project\": ID, \"tree\": TREE, \"files\": 1 to 200 names, or none \
@@ -255,6 +327,9 @@ impl Verb {
                 what.read()?.map(Act::Send).ok_or_else(|| expected(form))
             }
             Self::Models => parse(body, "{}").map(|Nothing {}| Act::Models),
+            Self::Swarm => parse::<talk::Swarm>(body, "a board request")?
+                .checked()
+                .map(Act::Swarm),
             Self::Choose => {
                 let form = "a session model and optional effort";
                 let choice: talk::Choice = parse(body, form)?;
@@ -270,6 +345,17 @@ impl Verb {
                     .valid()
                     .then_some(Act::Answer(answer))
                     .ok_or_else(|| expected(form))
+            }
+            Self::Push => parse::<talk::Push>(body, "a push subscription").map(Act::Push),
+            Self::Queue => parse::<talk::Queue>(body, "a Pi queue")?
+                .checked()
+                .map(Act::Queue),
+            Self::Rename => parse::<talk::Rename>(body, "a turn, previous name and new name")?
+                .checked()
+                .map(Act::Rename),
+            Self::Close | Self::Delete => {
+                let what: talk::Turn = parse(body, "an idle session turn and boot")?;
+                Ok(Act::Finish(what.checked()?, matches!(self, Self::Delete)))
             }
             Self::Halt => {
                 let what: talk::Turn = parse(body, "{\"turn\": NUMBER, \"boot\": BOOT}")?;
@@ -296,9 +382,11 @@ impl Act {
         match self {
             Self::Cancel => json!({"act": "cancel"}),
             Self::Stop => json!({"act": "stop"}),
-            Self::Look => json!({"act": "look"}),
+            Self::Look(check) => json!({"act": "look", "automatic": check.automatic}),
             Self::Open(_) => json!({"act": "open"}),
+            Self::Add(_) => json!({"act": "add_project"}),
             Self::Today => json!({"act": "today"}),
+            Self::Studio(req) => json!({"act":"studio", "operation": req.name()}),
             Self::Terminal(what) => json!({"act": "terminal", "what": match what {
                 console::Action::Open { .. } => "open",
                 console::Action::Close { .. } => "close",
@@ -311,14 +399,24 @@ impl Act {
             }
             Self::Listing(Listing::Pin(yes)) => json!({"act": if *yes { "pin" } else { "unpin" }}),
             Self::Verdict(verdict) => json!({"act": "verdict", "verdict": verdict}),
+            Self::Undo(undo) => {
+                json!({"act":"undo","change":undo.change,"tree":undo.tree,"dry_run":undo.dry_run})
+            }
             Self::Apply(apply) => {
                 let files = apply.files.as_ref().map(Vec::len);
                 json!({"act": "apply", "tree": apply.tree, "files": files})
             }
             Self::Tell(what) => json!({"act": "tell", "id": what.id, "bytes": what.text.len()}),
             Self::Send(what) => json!({"act": "send", "id": what.id, "bytes": what.text.len()}),
+            Self::Finish(what, delete) => {
+                json!({"act": if *delete { "delete" } else { "close" }, "turn": what.turn})
+            }
             Self::Halt(what) => json!({"act": "stop", "turn": what.turn}),
+            Self::Push(_) => json!({"act":"push"}),
+            Self::Queue(_) => json!({"act":"queue"}),
+            Self::Rename(what) => json!({"act":"rename", "turn":what.at.turn}),
             Self::Models => json!({"act": "models"}),
+            Self::Swarm(_) => json!({"act": "swarm"}),
             Self::Choose(_) => json!({"act": "choose"}),
             Self::Answer(_) => json!({"act": "answer"}),
         }
@@ -337,7 +435,11 @@ pub async fn act(
     request: Request<Incoming>,
 ) -> Result<Reply, Refusal> {
     allowed(server, door, &known, request.headers())?;
-    if matches!(verb, Verb::Terminal) && !(server.terminal && known.terminal) {
+    if matches!(
+        verb,
+        Verb::Terminal | Verb::Studio | Verb::Push | Verb::Close | Verb::Delete | Verb::Add
+    ) && !(server.terminal && known.terminal)
+    {
         return Err(Refusal::new(
             StatusCode::FORBIDDEN,
             "terminal_required",
@@ -368,8 +470,8 @@ pub async fn act(
     }
     let of = match act {
         // It is for all projects.
-        Act::Today => None,
-        Act::Look => {
+        Act::Today | Act::Add(_) => None,
+        Act::Look(_) => {
             let name = id.to_string();
             // Only the configuration names a machine, never a page.
             let known = api::reading(server, move |_| {
@@ -381,11 +483,24 @@ pub async fn act(
             Some("machine")
         }
         // Whether it is open is asked when something is sent to it, and not before.
-        Act::Send(_) | Act::Halt(_) | Act::Answer(_) | Act::Models | Act::Choose(_) => {
+        Act::Send(_)
+        | Act::Halt(_)
+        | Act::Rename(_)
+        | Act::Queue(_)
+        | Act::Push(_)
+        | Act::Finish(..)
+        | Act::Answer(_)
+        | Act::Models
+        | Act::Swarm(_)
+        | Act::Choose(_) => {
             talk::known(id)?;
             Some("session")
         }
-        Act::Open(_) | Act::Listing(_) | Act::Terminal(console::Action::Open { .. }) => {
+        Act::Open(_)
+        | Act::Studio(_)
+        | Act::Listing(_)
+        | Act::Undo(_)
+        | Act::Terminal(console::Action::Open { .. }) => {
             project::project(server, id).await?;
             Some("project")
         }
@@ -494,6 +609,8 @@ impl Acts {
             look: Semaphore::new(1),
             open: Arc::new(Semaphore::new(1)),
             log: Mutex::new(dir.join("actions.jsonl")),
+            studio: Semaphore::new(1),
+            marks: dir.join("reading.json"),
         }
     }
 
@@ -574,7 +691,11 @@ fn logged(server: &Server, mut line: Value, run: impl FnOnce() -> Done) -> Done 
     line["at"] = oms_core::now().into();
     line["step"] = "ended".into();
     // Pi may repeat what it was sent, and nobody's words are kept here.
-    let talks = line["session"].is_string() || line["act"] == "tell" || line["act"] == "terminal";
+    let talks = line["session"].is_string()
+        || line["act"] == "tell"
+        || line["act"] == "terminal"
+        || line["act"] == "add_project"
+        || line["act"] == "studio";
     match &done {
         Ok((_, body)) => line["result"] = body["result"].clone(),
         Err(e) => {
@@ -622,16 +743,38 @@ async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
         Act::Stop => stop(server, id).await,
         Act::Verdict(verdict) => judge(server, id, *verdict),
         Act::Apply(what) => apply(server, id, what).await,
-        Act::Look => look(server, id).await,
+        Act::Undo(what) => undo(server, id, what).await,
+        Act::Look(check) => look(server, id, check.automatic).await,
         Act::Tell(what) => talk::tell(server, id, what).await,
         Act::Send(what) => talk::send(server, id, what).await,
         Act::Halt(what) => talk::stop(server, id, what).await,
+        Act::Rename(what) => talk::rename(server, id, what).await,
+        Act::Queue(what) => talk::queue(server, id, what).await,
+        Act::Push(what) => talk::push(server, id, what).await,
+        Act::Finish(what, delete) => talk::finish(server, id, what, *delete).await,
         Act::Models => talk::models(server, id, None).await,
+        Act::Swarm(what) => talk::swarm(server, id, what).await,
         Act::Choose(choice) => talk::models(server, id, Some(choice)).await,
         Act::Answer(answer) => talk::answer(server, id, answer, login).await,
+        Act::Add(directory) => {
+            let entry = registry::register(&server.manager.store, directory, oms_core::now())
+                .map_err(refused)?;
+            Ok((
+                StatusCode::OK,
+                json!({"result":"registered", "id":entry.id}),
+            ))
+        }
         Act::Open(fresh) => open(server, id, *fresh).await,
         Act::Listing(change) => listing(server, id, *change).await,
         Act::Today => today::ask(server),
+        Act::Studio(req) => {
+            let _permit = server
+                .acts
+                .studio
+                .try_acquire()
+                .map_err(|_| Refusal::busy("another workspace operation is running"))?;
+            studio::run(&root(server, id)?, &server.acts.marks, req).await
+        }
     }
 }
 
@@ -682,10 +825,20 @@ async fn answer<T>(
 
 /// Reads anew what a machine has, over one connection, as `oms machines NAME` does: not
 /// again within a minute, and never where no work may go.
-async fn look(server: &Server, name: &str) -> Done {
+async fn look(server: &Server, name: &str, automatic: bool) -> Done {
     let one = server.acts.look.try_acquire();
     let _one = one.map_err(|_| Refusal::busy("OMS looks at a machine already; wait for that"))?;
     let (store, cfg) = (&server.manager.store, settings()?);
+    // Check after acquiring the permit: other tabs and devices share the same
+    // last attempt, including failures. An explicit retry still works as before.
+    if automatic {
+        let machine = machines::allowed(&cfg, name, false).map_err(refused)?;
+        if remote::facts::kept(store, name, machine)
+            .is_some_and(|k| k.tried_ago() < Duration::from_secs(300))
+        {
+            return Ok((StatusCode::OK, json!({"result": "recent"})));
+        }
+    }
     let done = machines::detail(store, &cfg, name, Path::new("/"));
     let done = answer(server, name, LOOK, done).await;
     let late = |why| Refusal::new(StatusCode::GATEWAY_TIMEOUT, "timeout", why);
@@ -789,6 +942,10 @@ pub(super) fn in_use(row: &Row) -> Option<&'static str> {
     if row.pinned {
         return Some("it is pinned");
     }
+    busy_project(row)
+}
+
+fn busy_project(row: &Row) -> Option<&'static str> {
     if row.waiting > 0 {
         return Some("something in it waits for you");
     }
@@ -856,6 +1013,81 @@ fn judge(server: &Server, id: &str, verdict: Verdict) -> Done {
     };
     let body = json!({"result": result, "verdict": verdict});
     Ok((StatusCode::OK, body))
+}
+
+/// Only the registered worktree, never a browser-supplied directory or a run id.
+async fn undo(server: &Server, id: &str, what: &Undo) -> Done {
+    let store = &server.manager.store;
+    let root = root(server, id)?;
+    let known = registry::load(store).map_err(refused)?;
+    let stale = || {
+        Refusal::new(
+            StatusCode::CONFLICT,
+            "refused",
+            "reopen the complete change in its original project",
+        )
+    };
+    let (key, change) = what.change.split_once('-').ok_or_else(stale)?;
+    let entry = oms_core::past::all(store)
+        .into_iter()
+        .find(|p| p.root == root && p.key == key)
+        .and_then(|p| p.entries.into_iter().find(|e| e.id == change))
+        .filter(|e| {
+            e.before == what.before
+                && e.after == what.tree
+                && known.owner(&root, e.at).is_some_and(|p| p.id == id)
+        })
+        .ok_or_else(stale)?;
+    let patch = oms_core::past::diff(&root, &entry, api::PATCH_READ)
+        .await
+        .map_err(refused)?;
+    if !project::reviewable(&entry, &api::patch_page(patch, 0)?) {
+        return Err(stale());
+    }
+    let rows = registry::board(store, &known, "", session::sessions(), oms_core::now());
+    let row = rows.iter().find(|r| r.id == id).ok_or_else(stale)?;
+    if busy_project(row).is_some()
+        || server.consoles.active(id)
+        || server.talk.in_project(&known, id).await?
+    {
+        return Err(Refusal::new(
+            StatusCode::CONFLICT,
+            "refused",
+            "project is in use; finish work and close sessions before undo",
+        ));
+    }
+    if self::root(server, id)? != root {
+        return Err(stale());
+    }
+    let request = history::Request {
+        cwd: root.to_str().ok_or_else(stale)?.to_owned(),
+        id: change.into(),
+        files: Vec::new(),
+        expected_tree: Some(what.tree.clone()),
+        forward: false,
+        dry_run: what.dry_run,
+        session: None,
+    };
+    // The core rechecks conflicts under its write lock and records a reverse checkpoint.
+    let done = server.manager.revert(&request).await.map_err(refused)?;
+    if !done.conflicts.is_empty() {
+        return Err(Refusal::new(
+            StatusCode::CONFLICT,
+            "conflict",
+            format!("later edits conflict: {}", done.conflicts.join(", ")),
+        ));
+    }
+    let result = if done.already {
+        "already"
+    } else if what.dry_run {
+        "fits"
+    } else {
+        "undone"
+    };
+    Ok((
+        StatusCode::OK,
+        json!({"result":result,"directory":request.cwd,"total":done.total}),
+    ))
 }
 
 /// Puts a patch into the files of the user, or says what that would do.

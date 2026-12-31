@@ -22,7 +22,7 @@ export type Delivery = (typeof DELIVERIES)[number];
 export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
 /** `job` is a shell command in the background, `remote` one on another computer; no agent does either. */
 export const RUN_ACTIONS = [...ACTIONS, "job", "remote"] as const;
-export const PROFILES = ["fast", "balanced", "deep"] as const;
+export const PROFILES = ["fast", "scoped", "balanced", "deep"] as const;
 export const ROUTE_PREFERENCES = ["balanced", "prefer-local", "local-only", "quality-first", "subscription-only"] as const;
 export type RoutePreference = (typeof ROUTE_PREFERENCES)[number];
 
@@ -515,6 +515,7 @@ export interface Change {
 	id: string;
 	at: number;
 	session: string | null;
+	reply?: string;
 	label: string;
 	kind: "turn" | "undo" | "apply";
 	of: string | null;
@@ -807,7 +808,7 @@ export interface Methods {
 	"history.keep": [{ cwd: string; id: string; release: boolean }, { kept_until: number | null }];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
 	"history.record": [
-		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },
+		{ cwd: string; since: string; label?: string; session?: string; reply?: string; by_tool?: string[] },
 		Changes & { entry: Change | null },
 	];
 	"history.show": [{ cwd: string; id: string; files?: string[] }, Pick<Change, "files" | "total" | "left_out"> & { text: string }];
@@ -820,6 +821,7 @@ export interface Methods {
 	"agent.batch": [Receipt & { request: RunRequest; tasks: Part[]; retry_of?: string }, GroupReport];
 	/** `wait` until it ends; `cancel` stops what still runs. */
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
+	"session.mail": [{ session: string; mention?: string; op: "post" | "feed" | "leave" | "receive" | "prepare" | "sent" | "claims" | "inbox" | "cancel" | "claim" | "release"; id?: string; peer?: string; text?: string; files?: string[]; kind?: string; reply_to?: string }, { posts?: { id: string; peer: string; mention: string; text: string; at: number }[]; claims?: Record<string, number>; notes?: unknown[]; duplicate?: boolean; id?: string; cancelled?: string }];
 	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];
 	/** The notes seen from `cwd`, closest first: only those `query` matches, or those `prefer` matches first. `text` has a line for each that fits; `assessments` says what the core makes of each, by id. */

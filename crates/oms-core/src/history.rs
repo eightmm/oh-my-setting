@@ -52,6 +52,9 @@ pub struct Entry {
     pub id: String,
     pub at: i64,
     pub session: Option<String>,
+    /// Pi's final assistant entry, only for a turn that ended on that reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
     /// The head of the request that led to it.
     pub label: String,
     pub kind: Kind,
@@ -131,6 +134,7 @@ pub struct Turn {
     pub since: String,
     pub label: String,
     pub session: Option<String>,
+    pub reply: Option<String>,
     /// Paths the agent's own edit tools were called with.
     pub by_tool: Vec<String>,
 }
@@ -581,6 +585,13 @@ impl History {
             id: String::new(),
             at: crate::now(),
             session: turn.session.clone(),
+            reply: turn.reply.clone().filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 128
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            }),
             label: label(&turn.label),
             kind: Kind::Turn,
             of: None,
@@ -765,14 +776,12 @@ impl History {
             ))
         })?;
         let index = Temp::new(&self.dir);
-        let env = [("GIT_INDEX_FILE", &*index.0)];
-        workspace::patched(&self.root, &before, patch, &env).await?;
-        let after = git(&self.root, &["write-tree"], &env).await?;
+        let after = workspace::patched(&self.root, &before, patch, &index.0).await?;
         Ok(Step {
             check: Integration::NotRequested,
             label,
             before,
-            after: after.trim().into(),
+            after,
             by_tool: HashSet::new(),
             left_out: Vec::new(),
             moved: Vec::new(),
@@ -976,6 +985,7 @@ impl History {
             id: String::new(),
             at: crate::now(),
             session: request.session.clone(),
+            reply: None,
             label: step.label.clone(),
             kind: match request.forward {
                 true => Kind::Apply,

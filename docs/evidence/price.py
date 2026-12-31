@@ -38,25 +38,38 @@ def parts(row, rates):
     # Only the original frozen comparison treated missing writes as plain input.
     counts = []
     for key in ("input", "cached", "write", "output"):
-        value = row[key]
+        value = row.get(key)
+        if not value and audit:
+            counts.append(None)
+            continue
         if not value and not audit and key == "write" and row["provider"] == "agy":
             value = "0"
         if not re.fullmatch(r"[0-9]{1,20}", value or "") or int(value) >= 2**64:
             raise ValueError(f"unknown or invalid {key}")
         counts.append(int(value))
     total, read, write, output = counts
-    fresh = total - read - write
-    if fresh < 0:
+    fresh = total - read - write if None not in (total, read, write) else None
+    if total is not None and (read or 0) + (write or 0) > total:
         raise ValueError("cache exceeds input")
     if audit:
+        if total is None and rates.get("tiers"):
+            raise ValueError("unknown per-request tier")
         tiers = [t for t in rates.get("tiers", ()) if total > t["inputTokensAbove"]]
         if tiers and row.get("requests") != "1":
             raise ValueError("unknown per-request tier")
         rates = max(tiers, key=lambda t: t["inputTokensAbove"], default=rates)
-        if not all(type(rates.get(k)) in (int, Decimal) and rates[k] >= 0 for k in KINDS):
-            raise ValueError("unknown price component")
-    million = Decimal(1000000) if audit else 1e6
-    return [t * rates[k] / million for t, k in zip((fresh, read, write, output), KINDS)]
+        # An all-zero catalogue (common for plans and local endpoints) is
+        # not evidence that an API equivalent exists. Never infer a missing
+        # write count from the rest of the prompt. Independent parts survive.
+        prices = [rates.get(k) for k in KINDS]
+        valid = [p if type(p) in (int, Decimal) and p >= 0 else None for p in prices]
+        if not any(valid):
+            raise ValueError("unknown price")
+        coverage = ("missing counters" if None in counts else
+                    "unknown price component" if None in valid else "complete counters")
+        return [Decimal(t) * p / 1000000 if t is not None and p is not None else None
+                for t, p in zip((fresh, read, write, output), valid)], coverage
+    return [t * rates[k] / 1e6 for t, k in zip((fresh, read, write, output), KINDS)]
 
 def bounds(row, price):
     """Low: the base tier, uncached input as plain input. High: all of it written to a cache, and
@@ -88,9 +101,8 @@ if audit:
             try:
                 if not rates:
                     raise ValueError("unknown price")
-                usd = parts(row, rates)
-                result.update(zip(added[1:], [*usd, sum(usd)]))
-                coverage = "complete counters"
+                usd, coverage = parts(row, rates)
+                result.update(zip(added[1:], [*usd, sum(usd) if None not in usd else None]))
             except ValueError as error:
                 coverage = str(error)
             writer.writerow(result | dict(price=name, basis=basis, coverage=coverage))

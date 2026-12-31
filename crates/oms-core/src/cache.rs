@@ -32,10 +32,10 @@ pub struct Reading<T> {
 impl<T> Reading<T> {
     /// Each failure in a row doubles the time to the next attempt.
     fn pause(&self, now: i64) -> i64 {
-        if self.failures == 0 {
+        if self.failures == 0 || self.tried_at > now {
             return 0;
         }
-        self.wait() - (now - self.tried_at)
+        self.wait() - now.saturating_sub(self.tried_at)
     }
     fn wait(&self) -> i64 {
         (FIRST_RETRY << self.failures.saturating_sub(1).min(6)).min(LAST_RETRY)
@@ -55,7 +55,7 @@ impl<T> Reading<T> {
     }
     /// How long ago the attempt that gave `value` began.
     pub fn tried_ago(&self) -> Duration {
-        Duration::from_millis((millis() - self.tried_at).max(0) as u64)
+        Duration::from_millis(millis().saturating_sub(self.tried_at).max(0) as u64)
     }
     /// Seconds until a failed read is worth another try.
     pub fn retry_secs(&self) -> Option<i64> {
@@ -94,7 +94,12 @@ pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
     let load = || peek::<T>(store, name);
     let asked = millis();
     let good = |kept: &Reading<T>| {
-        let age = crate::now() - kept.observed_at;
+        // A clock rollback must not make an observation fresh or extend a
+        // failed attempt's backoff indefinitely.
+        let age = crate::now().saturating_sub(kept.observed_at);
+        if age < 0 || kept.tried_at > millis() {
+            return false;
+        }
         // One that began after the question answers it.
         let ours = now_please && kept.tried_at < asked;
         let usable = kept.value.as_ref().is_some_and(|v| fresh(v, age));
@@ -197,6 +202,11 @@ mod tests {
             failures: 0,
             tried_at: millis(),
         };
+        assert_eq!(kept.rest(), 0);
+        kept.failures = 1;
+        kept.tried_at = i64::MAX;
+        assert_eq!(kept.pause(millis()), 0);
+        kept.tried_at = i64::MIN;
         assert_eq!(kept.rest(), 0);
         let mut spread = std::collections::BTreeSet::new();
         for (failures, wait) in [(1, 60), (2, 120), (5, 900), (40, 900)] {

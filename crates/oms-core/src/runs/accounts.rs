@@ -25,11 +25,10 @@ const STANDS: &str = "this reading failed (";
 /// Whether a session may answer with a reading it holds, asked at `asked`.
 fn reusable(s: &Status, failed: u32, asked: i64) -> bool {
     let unsure = s.installed() && (s.billing == Billing::Unknown || s.auth == Auth::Unknown);
-    let expired = s
-        .quota
-        .as_ref()
-        .is_some_and(|q| q.kept && q.observed_at + KEPT <= asked);
-    asked - s.checked_at <= keep_for(failed, unsure) && !expired
+    (0..=keep_for(failed, unsure)).contains(&asked.saturating_sub(s.checked_at))
+        && s.quota.as_ref().is_none_or(|q| {
+            q.observed_at <= asked && (!q.kept || asked.saturating_sub(q.observed_at) < KEPT)
+        })
 }
 
 /// Seconds a session keeps a reading: an inconclusive one is worth repeating soon;
@@ -46,9 +45,11 @@ fn keep_for(failed: u32, unsure: bool) -> i64 {
 
 /// Seconds the limits of `s` may still stand in for a reading that failed.
 fn kept_for(s: &Status) -> i64 {
+    let now = crate::now();
     s.quota
         .as_ref()
-        .map_or(0, |q| q.observed_at + KEPT - crate::now())
+        .filter(|q| q.observed_at <= now)
+        .map_or(0, |q| KEPT - now.saturating_sub(q.observed_at))
 }
 
 /// How often one run waits for a reset before it fails with the refusal.
@@ -190,6 +191,7 @@ impl Manager {
 
     /// Notes on each model when a run of this login on it last succeeded. No CLI is asked.
     fn verify(&self, status: &mut Status) {
+        crate::provider::pi::fill_health(&self.store, &mut status.models);
         let mut seen = lock(&self.verified);
         if seen
             .as_ref()
@@ -213,16 +215,58 @@ impl Manager {
             let found = seen.of(&status.id, model);
             model.observed = found.unwrap_or_default();
             model.last_verified_at = found.map(|f| f.ran);
-            model.health = crate::provider::pi::kept_health(&self.store, model);
         }
     }
 
     /// States of the wanted logins in that order, probed in parallel and reused
     /// while fresh. A provider nobody asks about is never started.
     pub async fn statuses(&self, wanted: &[&str], refresh: bool) -> Vec<Status> {
-        let asked = (crate::now(), Instant::now());
+        let asked = Instant::now();
         let known = wanted.iter().filter_map(|id| self.login(id));
-        together(known.map(|(login, cached)| self.look(login, cached, asked, refresh))).await
+        let mut rows =
+            together(known.map(|(login, cached)| self.look(login, cached, asked, refresh))).await;
+        // A broker's latest model need not be the maker's latest. Reuse the
+        // current catalog or one recent saved reading, never start another CLI.
+        if rows
+            .iter()
+            .any(|s| matches!(s.provider.as_str(), "kiro" | "agy"))
+        {
+            let now = crate::now();
+            let (mut brokers, origins): (Vec<_>, Vec<_>) = rows
+                .iter_mut()
+                .partition(|s| matches!(s.provider.as_str(), "kiro" | "agy"));
+            for (maker, prefix) in [("claude", "claude-"), ("codex", "gpt-")] {
+                if !brokers
+                    .iter()
+                    .any(|s| s.models.iter().any(|m| m.id.starts_with(prefix)))
+                {
+                    continue;
+                }
+                let fresh = |s: &Status| {
+                    s.provider == maker
+                        && (0..=billing::FRESH).contains(&now.saturating_sub(s.checked_at))
+                };
+                let current = origins.iter().map(|s| &**s).find(|s| fresh(s));
+                let saved = if current.is_none() {
+                    self.login(maker)
+                        .and_then(|(login, _)| self.saved_login(login)?.value)
+                        .filter(fresh)
+                } else {
+                    None
+                };
+                let Some(origin) = current.or(saved.as_ref()) else {
+                    continue;
+                };
+                for m in brokers
+                    .iter_mut()
+                    .flat_map(|s| &mut s.models)
+                    .filter(|m| m.id.starts_with(prefix))
+                {
+                    m.behind_origin = crate::catalog::superseded(&m.id, &origin.models);
+                }
+            }
+        }
+        rows
     }
 
     /// Reads side by side the logins of requests that start one after another, so that
@@ -236,13 +280,7 @@ impl Manager {
         self.statuses(&ids, false).await;
     }
 
-    async fn look(
-        &self,
-        login: &Login,
-        cached: &Cached,
-        (asked, since): (i64, Instant),
-        refresh: bool,
-    ) -> Status {
+    async fn look(&self, login: &Login, cached: &Cached, since: Instant, refresh: bool) -> Status {
         let mut slot = cached.lock().await;
         let failed = self
             .unread
@@ -252,7 +290,7 @@ impl Manager {
             .copied()
             .unwrap_or(0);
         let fresh = |s: &Status| {
-            reusable(s, failed, asked)
+            reusable(s, failed, crate::now())
                 // Share only a reading begun after the request, not a failed
                 // probe's stand-in stamped at completion.
                 && (!refresh || (!s.standing_in() && s.read.is_some_and(|at| at >= since)))
@@ -367,7 +405,11 @@ impl Manager {
         let fresh = |s: &Status, age: i64| {
             let settled =
                 s.auth == Auth::Ok && s.billing == Billing::Subscription && !s.standing_in();
-            age <= if settled { STATUS_TTL } else { 15 } && !(s.standing_in() && kept_for(s) <= 0)
+            age <= if settled { STATUS_TTL } else { 15 }
+                && s.quota
+                    .as_ref()
+                    .is_none_or(|q| q.observed_at <= crate::now())
+                && !(s.standing_in() && kept_for(s) <= 0)
         };
         // A command such as `status` asks the CLIs itself, and keeps what it read for
         // the sessions and for `doctor`.
@@ -464,25 +506,24 @@ impl Manager {
         let cached = call.cached;
         loop {
             tokio::time::sleep(Duration::from_secs(every)).await;
-            let Some(mut status) = cached.lock().await.clone() else {
+            // Serialize the bounded limits probe with this login's other
+            // readers. Never overwrite a more recent reading after a race.
+            let mut slot = cached.lock().await;
+            let Some(status) = slot.as_mut() else {
                 continue;
             };
             let Some(last) = &status.quota else { continue };
             if last.overage == Overage::Disabled || self.cfg.billing.allow_credit_overage {
                 continue;
             }
-            // Runs side by side share a reading.
-            if crate::now() - last.observed_at >= every as i64 {
+            if !(0..every as i64).contains(&crate::now().saturating_sub(last.observed_at)) {
                 let limits = Kind::limits(call.login, &self.cfg, &self.paths, call.program);
                 let Some(quota) = limits.await else { continue };
                 crate::usage::read(&self.store, &call.login.id, &quota);
                 status.quota = Some(quota);
-                if let Some(kept) = &mut *cached.lock().await {
-                    kept.quota.clone_from(&status.quota);
-                }
             }
             let paid = call.req.consent();
-            if let Err(e) = billing::admit(&self.cfg, &status, &call.choice.model, false, paid)
+            if let Err(e) = billing::admit(&self.cfg, status, &call.choice.model, false, paid)
                 && e.kind == FailureKind::QuotaExhausted
             {
                 let text = format!(
@@ -501,20 +542,22 @@ impl Manager {
             let bytes = crate::verify::claim(&author).len();
             return Ok((req, Some(bytes)));
         }
+        let mut told = 0;
         if let Some(id) = &req.continue_run {
             let id = id.clone();
             let cwd = crate::directory(&req.cwd)?;
-            self.at_home(&self.get(&id)?, &cwd).await?;
-            if let super::admission::Resume::Files = self.resumable(&id, &mut req, None)? {
-                let bytes = self.story(&id).len() + self.unfinished(&id).len();
-                return Ok((req, Some(bytes)));
+            req.cwd = cwd.display().to_string();
+            let old = self.get(&id)?;
+            self.at_home(&old, &cwd).await?;
+            if let super::admission::Resume::Context = self.resumable(&id, old, &mut req, None)? {
+                told = self.context_bytes(&req, &id);
             }
         }
         let diff = match req.action {
             Action::Review => workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await,
             _ => Ok(None),
         };
-        let size = diff.map(|d| d.map_or(0, |d| d.len()));
+        let size = diff.map(|d| told.saturating_add(d.map_or(0, |d| d.len())));
         Ok((req, size.ok()))
     }
 
@@ -546,30 +589,53 @@ impl Manager {
         let mut statuses = self.routing_statuses(&names, local, &req, true).await?;
         // Discovery without an automatic local lane may still show the
         // loopback catalog. Do not overwrite the planner's health readings.
-        if local.is_none() && req.requirements.preferred(&self.cfg) != Preference::SubscriptionOnly
-        {
+        let plans_only = req.requirements.preferred(&self.cfg) == Preference::SubscriptionOnly;
+        if local.is_none() && !plans_only {
             crate::provider::pi::panel_health(&mut statuses).await;
         }
-        let endpoints: std::collections::BTreeSet<_> = statuses
-            .iter()
-            .flat_map(|s| &s.models)
-            .filter(|m| m.on_this_host() && m.health.as_ref().is_some_and(|h| h.up))
-            .filter_map(|m| m.endpoint.as_deref())
-            .collect();
+        // Plan over all candidates, but only ask for load gauges we can display.
+        let from = offset.unwrap_or(0).min(MAX);
+        let end = offset.map_or(MAX, |_| (from + PAGE).min(MAX));
+        let mut total = 0;
+        let mut page = Vec::new();
+        let mut endpoints = std::collections::BTreeSet::new();
+        for s in &statuses {
+            for m in &s.models {
+                if only && m.billing != Some(Billing::Local)
+                    || req.model.as_ref().is_some_and(|id| *id != m.id)
+                {
+                    continue;
+                }
+                if (from..end).contains(&total) {
+                    page.push((s, m));
+                    if !plans_only
+                        && m.on_this_host()
+                        && m.health.as_ref().is_some_and(|h| h.up)
+                        && let Some(url) = m.endpoint.as_deref()
+                    {
+                        endpoints.insert(url);
+                    }
+                }
+                total += 1;
+            }
+        }
         let loads = together(
             endpoints
                 .into_iter()
                 .take(8)
                 .map(|url| async move { (url, crate::provider::pi::gauges(url).await) }),
-        )
-        .await;
+        );
         let recent = self.recent(&req);
-        let recent = crate::blocking(move || {
+        let history = crate::blocking(move || {
             recent.evidence();
             Ok(recent)
-        })
-        .await?;
-        let plan = self.plan(&req, ids, &wanted, &statuses, local, size, &recent);
+        });
+        let (loads, recent) = tokio::join!(loads, history);
+        let recent = recent?;
+        let context = self.route_context(&req)?;
+        let plan = self.plan(
+            &req, ids, &wanted, &statuses, local, size, &recent, &context,
+        );
         let mut result = match &plan {
             Ok(p) => {
                 let mut info = p.json();
@@ -585,100 +651,81 @@ impl Manager {
             }
             Err(e) => json!({"candidates":[], "refusal":e.message}),
         };
-        let project = Project::load(Path::new(&req.cwd))?;
-        let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
+        let (project, author) = context;
         let evidence = recent.evidence();
-        // Page only the explanation rows. All candidates still participate in
-        // the same plan, even those past the existing discovery bound.
-        let from = offset.unwrap_or(0).min(MAX);
-        let end = if offset.is_some() {
-            (from + PAGE).min(MAX)
-        } else {
-            MAX
-        };
         let mut routes = Vec::new();
         let now = crate::now();
-        let mut total = 0;
-        for s in &statuses {
-            for m in &s.models {
-                if only && m.billing != Some(Billing::Local) {
-                    continue;
-                }
-                if req.model.as_ref().is_some_and(|id| *id != m.id) {
-                    continue;
-                }
-                total += 1;
-                if total <= from || total > end {
-                    continue;
-                }
-                let mut want = Self::want(&req, Some(&s.id), author.as_ref(), local, size);
-                want.model = Some(&m.id);
-                let choice = routing::candidate(&want, s, &self.cfg, &project, false);
-                let selected = plan.as_ref().ok().and_then(|p| {
-                    p.choices
+        for (s, m) in page {
+            let mut want = Self::want(&req, Some(&s.id), author.as_ref(), local, size);
+            want.model = Some(&m.id);
+            let choice = routing::candidate(&want, s, &self.cfg, &project, false);
+            let selected = plan.as_ref().ok().and_then(|p| {
+                p.choices
+                    .iter()
+                    .position(|c| c.provider == s.id && c.model.id == m.id)
+            });
+            let window = s
+                .quota
+                .as_ref()
+                .and_then(|q| q.fullest(m.quota_group.as_deref(), now));
+            let mut row = json!({
+                "provider":s.id, "harness":s.provider, "model":m.id, "vendor":m.vendor,
+                "billing":m.billing.unwrap_or(s.billing), "location":m.execution_location,
+                "endpoint":m.endpoint, "health":m.health, "efforts":m.efforts,
+                "context_window":m.context_window, "observed":m.last_verified_at.map(|_|m.observed),
+                "checked_at":s.checked_at, "source":s.models_source, "quota":window,
+                "read":s.capabilities.get(Capability::ReadOnly),
+                "write":s.capabilities.get(Capability::Write), "rank":selected.map(|i|i+1)
+            });
+            if let Some(url) = m.endpoint.as_deref() {
+                row["server_workers"] = json!(self.cfg.local.workers);
+                let server = crate::provider::pi::server(url);
+                row["shared_group"] = json!(self.cfg.local.group_slot(&server));
+                row["load"] = json!(
+                    loads
                         .iter()
-                        .position(|c| c.provider == s.id && c.model.id == m.id)
-                });
-                let window = s
-                    .quota
-                    .as_ref()
-                    .and_then(|q| q.fullest(m.quota_group.as_deref(), now));
-                let mut row = json!({
-                    "provider":s.id, "harness":s.provider, "model":m.id, "vendor":m.vendor,
-                    "billing":m.billing.unwrap_or(s.billing), "location":m.execution_location,
-                    "endpoint":m.endpoint, "health":m.health, "efforts":m.efforts,
-                    "context_window":m.context_window, "observed":m.last_verified_at.map(|_|m.observed),
-                    "checked_at":s.checked_at, "source":s.models_source, "quota":window,
-                    "read":s.capabilities.get(Capability::ReadOnly),
-                    "write":s.capabilities.get(Capability::Write), "rank":selected.map(|i|i+1)
-                });
-                if let Some(url) = m.endpoint.as_deref() {
-                    row["server_workers"] = json!(self.cfg.local.workers);
-                    let server = crate::provider::pi::server(url);
-                    row["shared_group"] = json!(self.cfg.local.group_slot(&server));
-                    row["load"] = json!(
-                        loads
-                            .iter()
-                            .find(|(u, _)| *u == url)
-                            .and_then(|(_, v)| v.as_ref())
-                    );
-                }
-                match choice {
-                    Ok(c) => {
-                        let sample = evidence.get(&c.route_key());
-                        row["evidence_28d"] = json!(sample);
-                        row["state"] = json!(if m.health.as_ref().is_some_and(|h| !h.up) {
-                            "unavailable"
-                        } else if sample.is_some_and(|e| e.adopted.of > 0) {
-                            "quality-observed"
-                        } else if m.last_verified_at.is_some() {
-                            "task-tested"
-                        } else if m.health.as_ref().is_some_and(|h| h.up) {
-                            "reachable"
-                        } else {
-                            "discovered"
-                        });
-                        if selected.is_none()
-                            && local == Some(s.id.as_str())
-                            && m.billing == Some(Billing::Local)
-                            && let Some(reason) = routing::automatic_exclusion(&want, m)
-                        {
-                            row["automatic_exclusion"] = json!(reason);
-                        }
-                        row["route_id"] = json!(c.identity(s));
-                        row["effort"] = json!(c.effort);
-                        row["reasons"] = json!(c.reasons);
-                        if let Some(h) = &m.health
-                            && !h.up
-                        {
-                            row["excluded"] =
-                                json!(h.why.as_deref().unwrap_or("server unavailable"));
-                        }
-                    }
-                    Err(e) => row["excluded"] = json!(e.message),
-                }
-                routes.push(row);
+                        .find(|(u, _)| *u == url)
+                        .and_then(|(_, v)| v.as_ref())
+                );
             }
+            match choice {
+                Ok(c) => {
+                    let sample = evidence.get(&c.route_key());
+                    row["evidence_28d"] = json!(sample);
+                    row["state"] = json!(if m.health.as_ref().is_some_and(|h| !h.up) {
+                        "unavailable"
+                    } else if sample.is_some_and(|e| e.adopted.of > 0) {
+                        "quality-observed"
+                    } else if m.last_verified_at.is_some() {
+                        "task-tested"
+                    } else if m.health.as_ref().is_some_and(|h| h.up) {
+                        "reachable"
+                    } else {
+                        "discovered"
+                    });
+                    if m.behind_origin {
+                        row["automatic_exclusion"] = json!(
+                            "newer release on the original provider; name this model explicitly"
+                        );
+                    } else if selected.is_none()
+                        && local == Some(s.id.as_str())
+                        && m.billing == Some(Billing::Local)
+                        && let Some(reason) = routing::automatic_exclusion(&want, m)
+                    {
+                        row["automatic_exclusion"] = json!(reason);
+                    }
+                    row["route_id"] = json!(c.identity(s));
+                    row["effort"] = json!(c.effort);
+                    row["reasons"] = json!(c.reasons);
+                    if let Some(h) = &m.health
+                        && !h.up
+                    {
+                        row["excluded"] = json!(h.why.as_deref().unwrap_or("server unavailable"));
+                    }
+                }
+                Err(e) => row["excluded"] = json!(e.message),
+            }
+            routes.push(row);
         }
         if offset.is_some() {
             result["next_offset"] = json!((end < total.min(MAX)).then_some(end));
@@ -694,7 +741,19 @@ impl Manager {
         // The dry run explains observed costs, so it needs the ledger anyway: read it
         // once, for the ranking too. Actual starts read it only if the ranking does.
         let (mut plan, statuses, recent) = self.route_over(&req, size, true).await?;
-        let costs = crate::blocking(move || Ok(crate::usage::costs(&recent))).await?;
+        let pressure = async {
+            match plan.local_option.as_ref()?.model.endpoint.as_deref() {
+                Some(url) => {
+                    crate::provider::pi::pressure(url, self.cfg.local.workers, false).await
+                }
+                None => Some("server unknown"),
+            }
+        };
+        let (busy, costs) = tokio::join!(
+            pressure,
+            crate::blocking(move || Ok(crate::usage::costs(&recent)))
+        );
+        let costs = costs?;
         for choice in plan.choices.iter_mut().chain(plan.local_option.iter_mut()) {
             let sample = costs.get(&choice.route_key());
             choice
@@ -703,12 +762,6 @@ impl Manager {
         }
         let chosen = &mut plan.choices[0];
         if let Some(local) = plan.local_option.take() {
-            let busy = match &local.model.endpoint {
-                Some(endpoint) => {
-                    crate::provider::pi::pressure(endpoint, self.cfg.local.workers, false).await
-                }
-                None => Some("server unknown"),
-            };
             if let Some(why) = busy {
                 chosen
                     .reasons
@@ -749,16 +802,25 @@ impl Manager {
             recent = recent.load().await?;
         }
         // A model that never ran can only be named by a refusal, so it is asked about then.
-        for unused in [false, true] {
-            let local = self.local(req, |id| self.kept_status(id), unused);
-            let asked: Vec<&str> = wanted.iter().copied().chain(local).collect();
+        let mut local = self.local(req, |id| self.kept_status(id), false);
+        let mut unused = false;
+        loop {
+            let extra = local.filter(|id| !wanted.contains(id));
+            let asked: Vec<&str> = wanted.iter().copied().chain(extra).collect();
             let statuses = self.routing_statuses(&asked, local, req, unused).await?;
-            match self.plan(req, ids, &wanted, &statuses, local, diff, &recent) {
-                Err(_) if !unused && req.provider.is_none() => {}
-                plan => return Ok((plan?, statuses, recent)),
+            let context = self.route_context(req)?;
+            let plan = self.plan(req, ids, &wanted, &statuses, local, diff, &recent, &context);
+            if !unused
+                && plan.is_err()
+                && req.provider.is_none()
+                && let Some(id) = self.local(req, |id| self.kept_status(id), true)
+            {
+                local = Some(id);
+                unused = true;
+                continue;
             }
+            return Ok((plan?, statuses, recent));
         }
-        unreachable!("the second look returns")
     }
 
     async fn routing_statuses(
@@ -785,7 +847,16 @@ impl Manager {
         let found = |id: &str| statuses.iter().find(|s| s.id == id).cloned();
         let local = self.local(req, found, true);
         let diff = (req.action != Action::Review).then_some(0);
-        self.plan(req, ids, &wanted, statuses, local, diff, &self.recent(req))
+        self.plan(
+            req,
+            ids,
+            &wanted,
+            statuses,
+            local,
+            diff,
+            &self.recent(req),
+            &self.route_context(req)?,
+        )
     }
 
     /// The login whose models on computers of the user's may take `req` unnamed: one
@@ -969,9 +1040,15 @@ impl Manager {
                 model: r.model.as_deref(),
                 served: r.served_model.as_deref(),
                 vendor: crate::provider::vendor_of(r),
+                // Missing sandbox inputs, shell launch errors, timeouts and
+                // signals are not evidence that reasoning was too shallow.
+                failed_check: r.verified.as_ref().is_some_and(|v| {
+                    !v.passed && v.hint.is_none() && matches!(v.exit_code, Some(1..=123))
+                }),
             }),
             // The files of a run that wrote can go to any worker.
             resume: req.continue_run.is_some() && req.mode() == Mode::ReadOnly,
+            brief_config: req.local_brief.as_ref().map(|(config, _)| config.as_str()),
             paid: req.consent(),
             local,
             local_named: true,
@@ -979,6 +1056,11 @@ impl Manager {
             task_bytes: req.task.len(),
             diff_bytes: diff,
         }
+    }
+
+    fn route_context(&self, req: &RunRequest) -> Result<(Project, Option<RunRecord>)> {
+        let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
+        Ok((Project::load(Path::new(&req.cwd))?, author))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -991,14 +1073,13 @@ impl Manager {
         local: Option<&str>,
         diff: Option<usize>,
         recent: &Recent,
+        (project, author): &(Project, Option<RunRecord>),
     ) -> Result<Plan> {
-        let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
         let provider = req.provider.as_ref().map(|_| wanted[0]);
         let mut want = Self::want(req, provider, author.as_ref(), local, diff);
         want.local_named = self
             .switched(LOCAL_LOGIN, &req.accounts)
             .is_ok_and(|id| id == LOCAL_LOGIN);
-        let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
         let shaky = |id: &str| {
             lock(&self.health)
@@ -1010,7 +1091,7 @@ impl Manager {
             wanted,
             statuses,
             &self.cfg,
-            &project,
+            project,
             &shaky,
             Some(recent),
         )?;
@@ -1230,6 +1311,10 @@ mod tests {
         });
         assert!(reusable(&s, 3, 10_099));
         assert!(!reusable(&s, 3, 10_100));
+        assert!(!reusable(&s, 3, 9_999));
+        s.quota.as_mut().unwrap().observed_at = i64::MAX;
+        assert!(!reusable(&s, 3, 10_001));
+        assert_eq!(kept_for(&s), 0);
         // A configured payer does not make a failed catalog probe conclusive.
         let mut pi = Status::new("pi", "pi");
         pi.program = Some("pi".into());

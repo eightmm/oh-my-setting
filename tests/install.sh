@@ -53,7 +53,11 @@ printf '#!/bin/sh\nexit 6\n' >"$home/refuse/pi"
 chmod +x "$home/refuse/pi"
 echo old >"$home/.local/share/oms/pi/marker"
 printf 'old\0' >>"$home/.local/bin/oms"
+# Older releases also installed a relative link. Keep it until Pi accepts the update.
+ln -s oms "$home/.local/bin/oms-v2"
+grep -Fxq "Rename: rm $home/.local/bin/oms-v2" <<<"$(scripts/install.sh --dry-run --pi --binary "$binary")"
 refute env PATH="$home/refuse:$PATH" scripts/install.sh --pi --binary "$binary" >/dev/null 2>&1
+[ "$(readlink "$home/.local/bin/oms-v2")" = oms ]
 test -f "$home/.local/share/oms/pi/marker"
 test "$(stat -c %s "$home/.local/bin/oms")" -eq "$(( $(stat -c %s "$binary") + 4 ))"
 # Registration may fail after somebody changed the new files. Never roll
@@ -84,6 +88,28 @@ PI
 )
 scripts/install.sh --binary "$binary" >/dev/null
 refute test -e "$home/.local/share/oms/pi/marker"
+refute test -L "$home/.local/bin/oms-v2"
+# An independently replaced link is not the one present at admission, even
+# when it still points to the same binary. An unchanged alias goes on uninstall.
+(
+    export HOME=$home/alias
+    scripts/install.sh --binary "$binary" >/dev/null
+    ln -s oms "$HOME/.local/bin/oms-v2"
+    mkdir "$HOME/tools"
+    printf '#!/bin/sh\nln -sfT ./oms "$HOME/.local/bin/oms-v2"\n' >"$HOME/tools/pi"
+    chmod +x "$HOME/tools/pi"
+    PATH=$HOME/tools:$PATH scripts/install.sh --pi --binary "$binary" >/dev/null
+    [ "$(readlink "$HOME/.local/bin/oms-v2")" = ./oms ]
+    grep -Fxq "Rename: rm $HOME/.local/bin/oms-v2" <<<"$(scripts/install.sh --dry-run --uninstall)"
+    scripts/install.sh --uninstall >/dev/null
+    refute test -L "$HOME/.local/bin/oms-v2"
+    # A link to a different program is never ours, even under the old name.
+    ln -s "$HOME/tools/pi" "$HOME/.local/bin/oms-v2"
+    scripts/install.sh --binary "$binary" >/dev/null
+    refute grep -Fq 'Rename: rm ' <<<"$(scripts/install.sh --dry-run --uninstall)"
+    scripts/install.sh --uninstall >/dev/null
+    [ "$(readlink "$HOME/.local/bin/oms-v2")" = "$HOME/tools/pi" ]
+)
 # A CLI without a status line gets one, which goes with OMS.
 (
     export HOME=$home/lines
@@ -138,7 +164,10 @@ installs() { grep -c '^npm install' "$home/calls" || true; }
 pi install npm:mine@1.0.0 >/dev/null
 pi install npm:pi-mobile@0.3.0 >/dev/null
 node -e 'const f=process.argv[1],j=require(f);j.keep="me";require("fs").writeFileSync(f,JSON.stringify(j))' "$settings"
+# Packages alone do not replace the CLI or retire its old name.
+ln -s oms "$home/.local/bin/oms-v2"
 out=$(scripts/install.sh --dry-run --with lsp --with mobile --with charts)
+refute grep -Fxq "Rename: rm $home/.local/bin/oms-v2" <<<"$out"
 grep -q 'absent -> npm:@ian-pascoe/pi-lsp' <<<"$out"
 grep -q 'lsp: 10 tools.*schema characters' <<<"$out"
 grep -q 'charts: Unicode charts; no tools' <<<"$out"
@@ -147,6 +176,8 @@ grep -q 'mobile:.*yours.*cost unknown.*not stopped' <<<"$out"
 grep -q 'charts:.*0 schema characters' <<<"$out"
 refute test -e "$owned"
 out=$(scripts/install.sh --with lsp --with mobile)
+[ "$(readlink "$home/.local/bin/oms-v2")" = oms ]
+rm "$home/.local/bin/oms-v2"
 grep -q '^lsp: installed npm:@ian-pascoe/pi-lsp@0.15.6$' <<<"$out"
 grep -q '^mobile: npm:pi-mobile@0.3.0 is yours; left alone$' <<<"$out"
 [ "$(cat "$owned")" = npm:@ian-pascoe/pi-lsp@0.15.6 ]

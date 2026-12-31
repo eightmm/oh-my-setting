@@ -1,0 +1,440 @@
+// Navigation state belongs to this browser tab. No conversation text in the index.
+import { clean, count, h, icon, stamp } from "./dom.js";
+import { get } from "./api.js";
+
+const KEY = "oms-reading-list";
+const index = new Map();
+const text = (s) => typeof s === "string" && s.length > 0 && s.length <= 256;
+try {
+  const raw = sessionStorage.getItem(KEY);
+  const saved = raw && raw.length < 512000 && JSON.parse(raw);
+  if (Array.isArray(saved)) for (const pair of saved.slice(-100)) {
+    if (!Array.isArray(pair)) continue;
+    const [id, r] = pair;
+    if (text(id) && r && Array.isArray(r.stars)) index.set(id, {
+      pin: r.pin === true, seen: Number.isFinite(r.seen) ? r.seen : 0, stars: r.stars.filter(text).slice(-50),
+      anchor: text(r.anchor) && Number.isFinite(r.top) ? r.anchor : null, top: r.top,
+    });
+  }
+} catch { /* Storage is optional. */ }
+export function saveIndex() {
+  try {
+    if (index.size) sessionStorage.setItem(KEY, JSON.stringify([...index]));
+    else sessionStorage.removeItem(KEY);
+  } catch { /* Keep using the in-memory index. */ }
+}
+let destination;
+export function clearIndex() { index.clear(); destination = null; saveIndex(); }
+export function marks() {
+  return [...index].map(([id, r]) => ({ id, pin: !!r.pin, stars: r.stars, seen: Math.max(0, Math.floor(r.seen || 0)) }));
+}
+export function loadMarks(rows) {
+  const anchors = new Map(index);
+  index.clear();
+  for (const { id, ...row } of rows) index.set(id, { ...anchors.get(id), ...row });
+  saveIndex();
+}
+export const pinned = (id) => !!index.get(id)?.pin;
+export const unread = (s) => !!index.get(s.id)?.seen && s.last?.at > index.get(s.id).seen && s.last.kind !== "user";
+export const bookmarked = (id, key) => index.get(id)?.stars.includes(key) ?? false;
+export const anchor = (id) => index.get(id)?.anchor;
+export function remember(id, changes) {
+  const old = index.get(id) ?? { stars: [] };
+  if (Object.keys(changes).every((key) => old[key] === changes[key])) return;
+  index.delete(id);
+  index.set(id, { ...old, ...changes });
+  if (index.size > 100) index.delete([...index.keys()].find((key) => !pinned(key) && key !== id) ?? index.keys().next().value);
+  saveIndex();
+}
+export function star(id, key) {
+  const stars = index.get(id)?.stars ?? [];
+  remember(id, { stars: stars.includes(key) ? stars.filter((k) => k !== key) : [...stars, key].slice(-50) });
+}
+export function landing(id) {
+  const hit = destination;
+  destination = null;
+  if (hit?.id === id) return hit;
+  const saved = index.get(id);
+  return saved?.anchor && { entry: saved.anchor, top: saved.top };
+}
+export const rawTool = (label, onclick, disabled = false) => h("button", { type: "button", onclick, disabled }, label);
+export const tool = (label, onclick, disabled) => rawTool(typeof label === "string" ? tr(label) : label, onclick, disabled);
+export function sheet(title, ...children) {
+  const dialog = document.getElementById("desk");
+  dialog.removeAttribute("closedby");
+  dialog.oncancel = null;
+  dialog.onclose = () => {
+    if (!dialog.open) { dialog.oncancel = null; dialog.replaceChildren(); }
+  };
+  dialog.replaceChildren(h("div.desk-title", null, h("h2", { id: "desk-title" }, tr(title)),
+    h("button", { type: "button", "aria-label": tr("Close"), onclick: () => {
+      if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
+    } }, icon("close"))), ...children.flat().filter(Boolean));
+  if (!dialog.open) dialog.showModal();
+  dialog.scrollTop = 0;
+  return dialog;
+}
+// Search only the controls already available to this login and links in the loaded conversation.
+export function toolbox(...sections) {
+  const groups = sections.filter(Boolean);
+  let saved = [];
+  try { const keys = JSON.parse(sessionStorage.getItem("oms-favorites")); if (Array.isArray(keys)) saved = keys.slice(-8); } catch { /* memory only */ }
+  const available = groups.flatMap((g) => [...g.querySelectorAll("button[data-tool]")]);
+  const starred = h("div.tool-grid");
+  const favorites = h("div.tool-group", null, h("h3", null, tr("Favorites", "즐겨찾기")), starred);
+  const edit = tool(tr("Favorites", "즐겨찾기"), () => {
+    const picks = available.map((b) => {
+      const check = h("input", { type: "checkbox", checked: saved.includes(b.dataset.tool) });
+      return { check, name: b.dataset.tool, label: h("label", null, check, " ", b.textContent) };
+    });
+    const status = h("p", { role: "status" });
+    sheet(tr("Favorites", "즐겨찾기"), h("div.tool-picks", null, picks.map((p) => p.label)), status, tool("Save", () => {
+      const keys = picks.filter((p) => p.check.checked).map((p) => p.name);
+      if (keys.length > 8) { status.textContent = tr("Choose up to eight.", "8개까지 선택하세요."); return; }
+      try { sessionStorage.setItem("oms-favorites", JSON.stringify(keys)); } catch { status.textContent = tr("Storage unavailable", "저장할 수 없습니다"); return; }
+      toolbox(...sections);
+    }));
+  });
+  // Move rather than clone: every command has a single keyboard stop and search result.
+  const places = [];
+  for (const name of saved) {
+    const button = available.find((b) => b.dataset.tool === name);
+    if (button) { places.push([button, button.parentNode, button.nextSibling]); starred.append(button); }
+  }
+  if (places.length) groups.unshift(favorites);
+  edit.addEventListener("click", () => { for (const [button, parent, next] of places.reverse()) parent.insertBefore(button, next); }, { capture: true, once: true });
+  const fold = (s) => s.normalize("NFC").toLowerCase();
+  const rows = groups.flatMap((group) => [...group.querySelectorAll("button")].map((button) => {
+    const name = button.dataset.tool;
+    const text = name ? `${name} ${korean[name] || ""}` : button.textContent;
+    return { button, text: fold(`${group.firstChild.textContent} ${text}`) };
+  }));
+  const label = tr("Search tools, bookmarks & headings", "도구, 북마크, 목차 검색");
+  const input = h("input", { type: "search", maxlength: 100, placeholder: label, "aria-label": label, autocomplete: "off" });
+  const total = h("span", { role: "status" });
+  const empty = h("p.quiet", { hidden: true }, tr("No matches. Try a shorter search.", "일치하는 결과가 없습니다. 더 짧게 검색해 보세요."));
+  const list = h("div.tool-results", null, groups, empty);
+  const bar = h("div.tool-filter", null, icon("search"), input, total, edit);
+  const dialog = sheet("Conversation tools", h("div.toolbox", null, bar, list));
+  for (const group of groups) group.hidden = false;
+  for (const { button } of rows) button.hidden = false;
+  function filter() {
+    const query = fold(input.value.trim()).split(/\s+/);
+    let count = 0;
+    for (const { button, text } of rows) {
+      button.hidden = !query.every((word) => text.includes(word));
+      if (!button.hidden) count++;
+    }
+    for (const group of groups) group.hidden = !!query[0] && !group.querySelector("button:not([hidden])");
+    total.textContent = query[0] ? tr(`${count} found`, `결과 ${count}개`) : "";
+    empty.hidden = !!count;
+    list.scrollTop = 0;
+  }
+  input.oninput = filter;
+  dialog.querySelector(".toolbox").onkeydown = (event) => {
+    if (event.isComposing || event.keyCode === 229 || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+    if (event.key === "Escape" && input.value) {
+      event.preventDefault(); event.stopPropagation();
+      input.value = ""; filter(); input.focus(); return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Enter"].includes(event.key)) return;
+    const active = rows.filter(({ button }) => !button.hidden && !button.disabled);
+    if (event.key === "Enter") {
+      if (event.target === input && input.value.trim() && active.length === 1) {
+        event.preventDefault(); active[0].button.click();
+      }
+      return;
+    }
+    event.preventDefault();
+    const i = active.findIndex(({ button }) => button === event.target);
+    const next = event.key === "ArrowDown" ? i + 1 : (i < 0 ? active.length : i) - 1;
+    (active[next]?.button || input).focus();
+  };
+  if (matchMedia("(min-width: 800px) and (pointer: fine)").matches) input.focus();
+  return dialog;
+}
+export function downloadText(name, text) {
+  const url = URL.createObjectURL(new Blob([text], { type: "text/plain;charset=utf-8" }));
+  try { h("a", { href: url, download: name }).click(); }
+  finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
+}
+const roles = { user: "You", assistant: "Pi", summary: "Summary" };
+export function transcript(messages) {
+  return messages.filter((e) => Object.hasOwn(roles, e.kind) && e.text).map((e) =>
+    `## ${roles[e.kind]} · ${stamp(e.at)}\n\n${clean(e.text)}${e.cut ? "\n\n[…preview only]" : ""}`).join("\n\n");
+}
+
+// A bounded explicit search. Keep only snippets, not a second transcript cache. Sessions
+// that could not be read count separately. Never poll or resubmit on a connection error.
+export function searchOpen(sessions, here, jump) {
+  const input = h("input", { type: "search", maxlength: 120, required: true, placeholder: "Words in recent messages", "aria-label": "Search open sessions" });
+  const status = h("p.quiet", { role: "status" });
+  const list = h("div.desk-list");
+  const run = h("button.main", { type: "submit" }, tr("Search"));
+  const all = sessions.filter((s) => s.id && !s.twice).slice(0, 20);
+  const form = h("form.tools", { onsubmit: async (event) => {
+    event.preventDefault();
+    const q = input.value.trim().toLowerCase();
+    if (run.disabled || !q) return;
+    run.disabled = input.disabled = true;
+    list.replaceChildren();
+    let errors = 0, found = 0, cursor = 0, done = 0;
+    const next = async () => {
+      while (form.isConnected && dialog.open && cursor < all.length && found < 80) {
+        const s = all[cursor++];
+        try {
+          const data = await get(`/sessions/${encodeURIComponent(s.id)}?limit=50`);
+          if (!form.isConnected || !dialog.open) return;
+          for (const e of data.entries.reverse()) {
+            if (found >= 80 || !Object.hasOwn(roles, e.kind) || !e.text) continue;
+            const at = e.text.toLowerCase().indexOf(q);
+            if (at < 0) continue;
+            found++;
+            const key = e.id;
+            list.append(tool([h("small", null, s.name || s.terminal || s.id, " · ", roles[e.kind], " · ", stamp(e.at)),
+              h("span", null, e.text.slice(Math.max(0, at - 35), at), h("mark", null, e.text.slice(at, at + q.length)), e.text.slice(at + q.length, at + q.length + 90))], () => {
+              dialog.close();
+              if (s.id === here) jump(key, q);
+              else { destination = { id: s.id, entry: key, query: q }; location.hash = `#/session/${encodeURIComponent(s.id)}`; }
+            }));
+          }
+        } catch { errors++; }
+        status.textContent = `${++done}/${all.length} sessions · ${found} matches · ${errors} unavailable`;
+      }
+    };
+    status.textContent = "Searching…";
+    await Promise.all([next(), next()]);
+    if (!form.isConnected || !dialog.open) return;
+    if (found >= 80) status.textContent += " · first 80 results";
+    run.disabled = input.disabled = false;
+  } }, input, run);
+  const dialog = sheet("Search open sessions", h("p.quiet", null, `Recent 50 entries per session · ${all.length} of ${sessions.length} open · no tool outputs`), form, status, list);
+  input.focus();
+}
+
+export function failures(messages, open, retry) {
+  const rows = messages.filter((e) => e.failed || e.error).reverse();
+  const dialog = sheet("Failures", h("p.quiet", null, "Failed tools and replies in loaded messages. Locations are hints from their output; no commands are run."),
+    !rows.length && h("p", null, "No failures reported."), h("div.desk-list", null, rows.map((e) => {
+      const links = new Map();
+      const text = String(e.text || e.error || "");
+      for (const m of text.matchAll(/(?:^|[\s(])([\w./-]{1,256}\.[a-zA-Z0-9]{1,10}):([1-9]\d{0,7})\b/gm)) {
+        const path = m[1].replace(/^\.\//, ""), line = Number(m[2]);
+        links.set(`${path}:${line}`, { path, line });
+        if (links.size >= 10) break;
+      }
+      return h("div", null, h("b", null, e.tool || e.error || e.kind, " · ", stamp(e.at)),
+        h("pre", null, text.slice(0, 4096)), h("div.tools", null, retry && tool("Draft a diagnosis", () => { if (retry(e)) dialog.close(); else alert("Draft busy, stale or full."); }), [...links].map(([label, where]) => tool(label, () => { dialog.close(); open(where); }))));
+    })));
+}
+
+export function transfer(messages, targets, add) {
+  const field = h("textarea", { rows: 8, "aria-label": "Handoff text" });
+  field.value = transcript(messages.filter((e) => e.text && Object.hasOwn(roles, e.kind)).slice(-4));
+  const status = h("p.quiet", { role: "status" }, targets.length ? "" : "Open a second session in this project first.");
+  const dialog = sheet("Hand off to another session", h("p.quiet", null, "Review the last four loaded messages. Choose a session to append text to its draft, not send it. You can change its model there."), field, status,
+    h("div.desk-list", null, targets.map((s) => tool([s.name || s.id, h("small", null, s.model || "Unknown model", " · ", s.id)], () => {
+      if (field.value.trim() && add(s, `Handoff for reference:\n\n${field.value}`)) dialog.close();
+      else status.textContent = "Check the text and destination. Target unavailable, busy or over the draft limit.";
+    }))));
+}
+
+// Local outbox and templates. A saved item can only be copied back to a draft, not sent.
+export function prompts(key = "oms-templates") {
+  let rows = [];
+  try {
+    const raw = sessionStorage.getItem(key);
+    const values = raw && raw.length < 400000 && JSON.parse(raw);
+    if (Array.isArray(values)) rows = values.filter((s) => typeof s === "string" && s.length <= 8192).slice(0, 20);
+  } catch { /* allow recovery by saving a new list */ }
+  return rows;
+}
+export function shelf(box, templates) {
+  const key = templates ? "oms-templates" : `oms-outbox ${box.key.session ?? box.key}`;
+  let rows = prompts(key);
+  const field = h("textarea", { rows: 5, maxlength: 8192, "aria-label": tr("Prompt text", "프롬프트 내용"), placeholder: tr("Type a prompt or copy the draft here", "프롬프트를 입력하거나 초안을 복사하세요") });
+  const status = h("p.quiet", { role: "status" });
+  const list = h("div.desk-list");
+  let editing = -1;
+  const save = (next, clear = false) => {
+    try {
+      if (next.length) sessionStorage.setItem(key, JSON.stringify(next));
+      else sessionStorage.removeItem(key);
+    } catch { status.textContent = "Cannot save in this tab. Nothing changed."; return false; }
+    rows = next;
+    editing = -1;
+    if (clear) field.value = "";
+    status.textContent = "Saved in this tab.";
+    render();
+    return true;
+  };
+  const add = tool("Save", () => {
+    if (!field.value.trim() || field.value.length > 8192) { status.textContent = "Enter 1–8,192 characters."; return; }
+    if (editing < 0 && rows.length >= 20) { status.textContent = "Remove one of the 20 prompts first."; return; }
+    save(editing < 0 ? [...rows, field.value] : rows.with(editing, field.value), true);
+  });
+  function render() {
+    add.textContent = editing < 0 ? tr("Save") : tr("Update", "수정");
+    list.replaceChildren(...rows.map((s, i) => {
+      const shift = (by) => save(rows.with(i, rows[i + by]).with(i + by, s));
+      return h("div", null, templates && i < 9 && h("kbd", null, `Alt + ${i + 1}`), h("p.words", null, s.slice(0, 240), s.length > 240 && "…"), h("div.tools", null,
+        tool("Add to draft", () => { dialog.close(); box.addPrompt(s); }),
+        tool("Edit", () => { editing = i; field.value = s; render(); field.focus(); }),
+        tool("↑", () => shift(-1), i === 0 || editing >= 0), tool("↓", () => shift(1), i === rows.length - 1 || editing >= 0),
+        tool("Remove", () => save(rows.filter((_, n) => n !== i)), editing >= 0)));
+    }));
+  }
+  const dialog = sheet(templates ? "Prompt templates" : "Outbox", h("p.quiet", null, templates ? tr("Reusable text in this tab. No attachments.", "이 탭에서만 재사용하는 텍스트입니다. 첨부는 제외됩니다.") : tr("Unsent text for this session. Nothing goes to Pi automatically. Messages already handed to Pi stay in Pi’s queue.", "이 세션의 미전송 텍스트입니다. 자동 전송하지 않으며 이미 전달한 메시지는 Pi 대기열에 남습니다.")),
+    field, h("div.tools", null, add, tool("Copy draft here", () => { field.value = box.text(); field.focus(); }), tool("Clear editor", () => { editing = -1; field.value = ""; render(); })), status, list);
+  render();
+}
+
+export function saveKeys(field, save) {
+  save.title = "Ctrl / ⌘ S";
+  save.className = "main";
+  field.onkeydown = (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && !e.altKey && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      if (!e.repeat) save.click();
+    }
+  };
+}
+export function editor(box) {
+  const field = h("textarea.large-draft", { "aria-label": tr("Full draft", "전체 초안"), placeholder: tr("Ask") });
+  field.value = box.text();
+  const before = field.value;
+  const status = h("p.quiet", { role: "status" });
+  const save = tool("Save draft", () => {
+    if (box.text() !== before || box.way || box.off || box.dictating || box.composing) { status.textContent = tr("The draft changed or is busy. Copy your edits before closing.", "초안이 변경됐거나 사용 중입니다. 닫기 전에 수정한 내용을 복사하세요."); return; }
+    dialog.close();
+    box.el.value = field.value;
+    box.el.dispatchEvent(new Event("input", { bubbles: true }));
+    box.el.focus();
+  });
+  const canLeave = () => field.value === before || confirm(tr("Discard your edits?"));
+  const dialog = sheet("Edit draft", field, status, h("div.tools", null, save, tool("Cancel", () => { if (canLeave()) dialog.close(); })));
+  dialog.oncancel = (e) => { if (!canLeave()) e.preventDefault(); };
+  saveKeys(field, save);
+  field.oninput = () => {
+    const bytes = new TextEncoder().encode(field.value).length;
+    save.disabled = bytes > box.limit;
+    const help = save.disabled ? tr("Draft too large", "초안 크기 초과") : tr("Ctrl / ⌘ S saves without sending.", "Ctrl / ⌘ S로 전송 없이 저장합니다.");
+    status.textContent = `${help} · ${(bytes / 1024).toFixed(2)} / ${box.limit / 1024} KiB`;
+  };
+  field.oninput();
+  field.focus();
+}
+
+export function estimate(s) {
+  // Heuristic only, not a tokenizer or a context budget.
+  return Math.ceil(new TextEncoder().encode(s).length / 3);
+}
+const choices = [
+  ["lang", "Navigation", [["en", "English"], ["ko", "한국어"]]],
+  ["font", "Chat font", [["default", "System"], ["serif", "Serif"], ["mono", "Monospace"]]],
+  ["leading", "Line spacing", [["normal", "Normal"], ["compact", "Compact"], ["roomy", "Roomy"]]],
+  ["width", "Conversation width", [["normal", "Normal"], ["wide", "Wide"], ["full", "Full"]]],
+];
+const options = {};
+try {
+  const raw = localStorage.getItem("oms-appearance");
+  const saved = raw && raw.length < 500 && JSON.parse(raw);
+  for (const [key, , values] of choices) if (values.some(([v]) => v === saved?.[key])) options[key] = saved[key];
+} catch { /* use defaults */ }
+export function appearance() {
+  document.documentElement.lang = options.lang === "ko" ? "ko" : "en";
+  for (const [key, value] of Object.entries(options)) document.documentElement.setAttribute(`data-${key}`, value);
+  try { localStorage.setItem("oms-appearance", JSON.stringify(options)); } catch { /* memory only */ }
+}
+// Translate only interface labels, never text from a session, a model or the disk.
+const korean = {
+  Project: "프로젝트", Terminal: "터미널", Viewer: "뷰어", Working: "작업 중", Failed: "실패", Attention: "확인 필요", Waiting: "대기 중", Unknown: "알 수 없음", Stopped: "중지됨", Succeeded: "성공",
+  queued: "대기열", waiting: "대기 중", starting: "시작 중", running: "실행 중", succeeded: "성공", failed: "실패", "timed out": "시간 초과", cancelled: "취소됨", interrupted: "중단됨", "owner gone": "담당 프로세스 종료", unknown: "알 수 없음",
+  available: "사용 가능", "never connected": "연결 기록 없음", offline: "오프라인", unreachable: "연결 불가", "login required": "로그인 필요", disabled: "비활성화", expired: "만료됨", "not configured any more": "설정에서 제거됨",
+  active: "활성", paused: "일시 정지", met: "달성", stopped: "중지됨", compacting: "컨텍스트 압축 중", idle: "대기", working: "작업 중", "asks in its terminal": "터미널에서 응답 대기", busy: "사용 중",
+  "check failed": "검증 실패", "verification failed": "검증 실패", "patch to review": "패치 검토 필요", "agent failed": "에이전트 실패", "command failed": "명령 실패", "waits for usage reset": "사용량 초기화 대기", "goal paused": "목표 일시 정지", "asks you": "응답 필요", "connection lost": "연결 끊김", "files missing": "파일 누락", Created: "생성", Started: "시작",
+  "Prompt templates": "프롬프트 템플릿", "Add prompt text to draft": "초안에 질문 추가", "Copy prompt text": "질문 복사", "Copy reply as Markdown": "마크다운으로 답변 복사", "Quote reply or selected text in draft": "답변 또는 선택한 내용을 초안에 인용", "Bookmark message": "메시지 북마크", "Remove bookmark": "북마크 해제",
+  "Focus mode": "집중 모드", "Exit focus": "집중 모드 종료", "Reply history": "답변 기록 및 비교", "Edit and resend": "수정 후 다시 보내기", "Tool timeline": "도구 실행 기록", "Connection check": "연결 진단", "Preview server": "서버 미리보기", "Project style": "프로젝트 스타일", "Since last visit": "지난 방문 이후", "Suggest title": "제목 추천", "Copy paragraph": "문단 복사", "On this reply": "답변 목차", "Saved model": "저장된 모델", "Remember for project": "프로젝트에 기억", "Remembered": "저장됨", "Loading…": "불러오는 중…", "Agents": "에이전트", "Insights": "분석", "Timeline": "시간순", "Board": "보드", "List": "목록", "No matches": "일치 없음", "All messages": "모든 메시지", "Message type": "메시지 종류", "Summary": "요약", "You": "나", "Search loaded messages…": "불러온 메시지 검색…", "No matches here. Scroll up to load older messages.": "일치하는 메시지가 없습니다. 위로 스크롤해 이전 대화를 불러오세요.",
+  "Share terminal with Pi": "Pi에 터미널 화면 공유", "Freeze and edit": "화면 고정 후 편집", "Send snapshot to Pi": "Pi에 한 번 보내기",
+  "What should Pi check?": "무엇을 확인할까요?", "No terminal text to send.": "보낼 터미널 내용이 없습니다.", "Over limit by": "전송 한도 초과:",
+  "Only the frozen text is sent. Remove secrets first. Pi keeps the message in chat history.": "고정한 내용만 한 번 보냅니다. 대화 기록에 남으니 비밀값은 먼저 지워 주세요.",
+  "Not sent. Check the chat or shorten the excerpt.": "전송하지 못했습니다. 채팅 상태를 확인하거나 내용을 줄여 주세요.",
+  "Explain this terminal output and suggest the next step.": "이 터미널 출력을 설명하고 다음 단계를 제안해 줘.",
+  Overview: "개요", Inbox: "받은 편지함", Projects: "프로젝트", Machines: "머신", Jobs: "작업", Usage: "사용량",
+  Computer: "컴퓨터", Clusters: "클러스터", Plans: "구독 플랜", "Computer resources": "컴퓨터 자원",
+  "No machines registered.": "등록된 머신이 없습니다.", "in use · saved readings": "대 사용 중 · 저장된 상태", "Not in use": "사용 안 함",
+  "Next check": "다음 점검", "Check enabled machines via SSH": "사용 중인 머신을 SSH로 점검",
+  "Clusters & machines": "클러스터 및 머신", "All machines": "모든 머신", Refresh: "새로고침",
+  "Checking…": "점검 중…", "Refreshing…": "불러오는 중…", "Retry loading": "다시 불러오기",
+  "Showing older readings. Refresh failed: ": "이전 상태를 표시합니다. 새로고침 실패: ", "Could not load machines: ": "머신 목록을 불러오지 못했습니다: ",
+  "Chat text": "대화 글자 크기", "Panel text": "패널 글자 크기", "Terminal text": "터미널 글자 크기",
+  "As the device": "기기 설정 사용", Light: "밝게", Dark: "어둡게", "Go back": "돌아가기",
+  Settings: "설정", Theme: "테마", Keys: "단축키", "Log out": "로그아웃", "Quick switch": "빠른 전환",
+  "Conversation tools": "대화 도구", "Find in conversation": "대화 검색", "New session": "새 세션",
+  "Model & effort": "모델 및 추론 수준", "Let Pi choose": "Pi가 선택", "Check status": "상태 다시 확인",
+  "Search loaded questions": "불러온 질문 검색", "No matching questions": "일치하는 질문이 없습니다",
+  "Jump to question": "질문으로 이동", "Questions changed. Open the list again.": "질문이 바뀌었습니다. 목록을 다시 열어 주세요.",
+  "Session actions": "세션 관리", "Session name": "세션 이름", Rename: "이름 변경",
+  "Close session": "세션 닫기", "Close session…": "세션 닫기…", "Close this session?": "이 세션을 닫을까요?",
+  "Hand off before closing…": "닫기 전에 인계…", "Wait for this session to become idle.": "진행 중인 작업이 끝나면 다시 시도하세요.",
+  "Closing or deleting requires terminal access.": "닫기와 삭제에는 터미널 권한이 필요합니다.",
+  "This session cannot be renamed.": "이 세션은 이름을 변경할 수 없습니다.",
+  "Session changed or busy. Review it again.": "세션이 바뀌었거나 작업 중입니다. 다시 확인하세요.",
+  "Exit this Pi process, including its terminal. Saved history stays available in Pi’s session picker.": "터미널을 포함해 이 Pi 세션을 종료합니다. 저장된 대화는 Pi 세션 목록에 남습니다.",
+  "Delete chat": "대화 삭제", "Delete chat…": "대화 삭제…", "Delete this chat?": "이 대화를 삭제할까요?",
+  "Close Pi and remove this chat and its draft. The session file is kept for recovery. Project files and agent records stay.": "Pi를 종료하고 대화와 초안을 목록에서 삭제합니다. 세션 파일은 복구할 수 있도록 보관하며 프로젝트 파일과 에이전트 기록은 유지합니다.",
+  "Reading preferences": "읽기 설정", Navigation: "탐색 메뉴", "Chat font": "대화 글꼴", "Line spacing": "줄 간격",
+  "Conversation width": "대화 너비", Send: "전송", Queue: "대기열에 추가", Ask: "질문 입력", Expand: "확대",
+  "Pin session": "세션 고정", "Unpin session": "고정 해제", "Rename session": "세션 이름 변경", "Search open sessions": "열린 세션 검색",
+  "Export loaded Markdown": "불러온 대화 내보내기 (.md)", "Files & changes": "파일 및 변경 사항", Failures: "실패 목록",
+  "Session activity": "세션 활동", "Agent board": "에이전트 보드", "Edit draft": "초안 편집", Templates: "템플릿",
+  Outbox: "보낼 편지함", "Hand off": "작업 인계", "Branch into new draft": "새 세션에서 초안 편집", Bookmarks: "북마크", Headings: "목차",
+  "Project files": "프로젝트 파일", "Pi history": "Pi 대화 기록", "Sync reading list": "읽기 목록 동기화", "Ask two models": "두 모델에 질문", "Git & PRs": "Git 및 PR", "Fork in Pi": "Pi에서 분기", "Compare sessions": "세션 비교", "Split chat": "분할 대화", Gallery: "결과물 모아보기", "Project notes": "프로젝트 메모", "Task progress": "작업 진행률", "Saved conversations": "저장한 대화",
+  "Stage this file": "이 파일 스테이징", "Working…": "처리 중…", "Search saved Pi messages": "저장된 Pi 메시지 검색", "Filter project paths": "프로젝트 경로 검색", "Working tree": "작업 폴더 변경", "Staged changes": "스테이징된 변경", "No tracked changes": "추적 중인 파일에 변경이 없습니다", "Nothing staged": "스테이징된 변경이 없습니다", "Commit subject": "커밋 제목", "Base branch": "대상 브랜치", "Draft PR title": "초안 PR 제목", "PR description": "PR 설명", "Create draft PR for an already pushed branch": "이미 푸시한 브랜치에서 초안 PR 만들기", "Discard your edits?": "수정 내용을 버릴까요?", "No open PRs": "열린 PR이 없습니다", "Save and reopen before staging.": "먼저 저장한 뒤 파일을 다시 열어 스테이징하세요.",
+  "Editable queue": "편집 가능한 대기열", "Mobile push": "모바일 푸시 알림", "Save queue": "대기열 저장", "Add draft": "초안 추가", "Send to both": "두 모델에 전송", "Compare replies": "답변 비교",
+  "Enable push": "푸시 알림 켜기", "Turn off on this device": "이 기기에서 끄기", "Could not turn off browser push. Check site permissions.": "푸시 알림을 끄지 못했습니다. 사이트 권한을 확인하세요.",
+  "Use server copy": "서버 목록 가져오기", "Publish this tab": "현재 탭 목록 올리기", "Search next files": "다음 파일 검색", "Save to project": "프로젝트에 저장", "More files": "파일 더 보기", "Commit staged": "스테이징한 변경 커밋", "Create & switch": "브랜치 생성 및 전환", "Refresh Git": "Git 새로고침", "List GitHub PRs": "GitHub PR 목록", "Create draft PR": "초안 PR 생성",
+  Add: "추가", Back: "뒤로", Previous: "이전", Close: "닫기", Cancel: "취소", Copy: "복사", Undo: "실행 취소", Edit: "편집", Remove: "제거", Save: "저장", Reset: "초기화", Export: "내보내기", Download: "다운로드", Attach: "첨부", Search: "검색", Filter: "필터", Rename: "이름 변경", Draft: "초안", Restore: "복원", Trash: "휴지통", Archive: "보관함", Retry: "재시도", Dismiss: "닫기", Earlier: "이전", Latest: "최신", Start: "시작", End: "종료", Yes: "예", No: "아니요",
+  "Save loaded text": "불러온 대화 저장", "Move to trash": "휴지통으로 이동", "Delete permanently": "영구 삭제", "Clear editor": "편집기 비우기", "Save draft": "초안 저장", "Copy draft here": "여기로 초안 복사", "Copy command": "명령어 복사", "Add to draft": "초안에 추가", "Copy current draft to the other session": "다른 세션에 현재 초안 복사", "Add path": "경로 추가", "Attach file": "파일 첨부", "Draft a diagnosis": "원인 분석 요청 초안 작성", "Edit a copy": "사본 편집", "Download edited copy": "편집한 사본 다운로드", "Hand off to another session": "다른 세션에 인계", "Actual size": "원본 크기", Fit: "화면에 맞추기",
+  "All agents": "모든 에이전트", "Open shell": "셸 열기", "Refresh shells": "셸 새로고침", "Back to live": "실시간으로 돌아가기", "Look now": "지금 확인", "Look at the machines now": "지금 머신 확인", "Reload list": "목록 새로고침", "Try again": "다시 시도", "Send again": "다시 전송", "Show earlier": "이전 내용 보기", "Retry earlier messages": "이전 메시지 다시 불러오기", "Back into the box": "입력창으로 복원", "Put aside": "따로 보관", "Ask Pi to try again": "Pi에 재시도 요청", "Ask Pi what became of it": "Pi에 처리 결과 확인", "Follow up in Pi": "Pi에서 계속", "Read the screen again": "화면 다시 읽기", "Check undo…": "되돌리기 검토…", "Open Pi here…": "여기서 Pi 열기…", "New session…": "새 세션…", "Accept…": "승인…", "Reject…": "거절…", "Apply…": "적용…", "Cancel…": "취소…",
+  "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 컴퓨터", Ended: "종료됨", Goals: "목표", "Left in your plans": "플랜 잔여량", "Needs you": "확인 필요", "Not ended": "진행 중", "Pi sessions": "Pi 세션", "Project limits": "프로젝트 제한", "Project list": "프로젝트 목록", Runs: "실행 기록", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "This computer": "이 컴퓨터", "What it had done": "이전 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
+  Stop: "중지", "Stop current response": "현재 답변 중지", loaded: "개 불러옴",
+  System: "시스템 기본", Serif: "명조", Monospace: "고정폭", Normal: "기본", Compact: "좁게", Roomy: "여유 있게", Wide: "넓게", Full: "전체",
+};
+export const tr = (label, translation) => options.lang === "ko" && typeof label === "string" ? (translation ?? (Object.hasOwn(korean, label) ? korean[label] : label)) : label;
+export function preferences(draw) {
+  return sheet(tr("Reading preferences"), ...choices.map(([key, title, values]) => h("label.tools", null, tr(title),
+    h("select", { "data-pref": key, onchange: (e) => {
+      options[key] = e.target.value;
+      appearance();
+      draw();
+      if (key === "lang") preferences(draw).querySelector('[data-pref="lang"]').focus();
+    } },
+      values.map(([v, label]) => h("option", { value: v, selected: options[key] === v }, tr(label)))))));
+}
+
+let projectPrefs;
+export function projectStyle(id, update) {
+  if (!id) return {};
+  try {
+    if (!projectPrefs) {
+      const raw = sessionStorage.getItem("oms-project-prefs");
+      const saved = raw && raw.length < 100000 && JSON.parse(raw);
+      projectPrefs = new Map(Array.isArray(saved) ? saved.slice(-60) : []);
+    }
+    const map = projectPrefs;
+    const style = map.get(id) || {};
+    if (update) {
+      map.delete(id); map.set(id, { ...style, ...update });
+      if (map.size > 60) map.delete(map.keys().next().value);
+      sessionStorage.setItem("oms-project-prefs", JSON.stringify([...map]));
+    }
+    return map.get(id) || {};
+  } catch { return {}; }
+}
+export function forgetShelf() {
+  projectPrefs = undefined;
+  try {
+    for (const key of Object.keys(sessionStorage)) if (["oms-project-prefs", "oms-favorites", "oms-branches", "oms-templates"].includes(key) || key === "oms-snapshots" || key.startsWith("oms-notes ") || key.startsWith("oms-board ") || key.startsWith("oms-outbox ")) sessionStorage.removeItem(key);
+  } catch { /* unavailable */ }
+}

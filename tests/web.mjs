@@ -25,10 +25,11 @@ class Node {
   querySelector(what) { return this.childNodes.map((n) => (n.nodeName === what ? n : n.querySelector(what))).find(Boolean) ?? null; }
   querySelectorAll(what) { return what === ".math" ? this.find("math") : []; }
   focus() {}
+  scrollIntoView() { this.scrolled = true; }
   /// A field of one column: a line of 20 for each of its text.
   get scrollHeight() { return 20 * String(this.value ?? "").split("\n").length; }
   blur() { this.heard?.compositionend?.({}); }
-  setSelectionRange() {}
+  setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
   remove() { if (this.parentNode) this.parentNode.childNodes = this.parentNode.childNodes.filter((n) => n !== this); this.parentNode = null; }
   showModal() { this.open = true; }
   close() { this.open = false; }
@@ -97,9 +98,45 @@ const { machine } = await import(new URL("machine.js", ui));
 const { runView } = await import(new URL("run.js", ui));
 const { diff } = await import(new URL("diff.js", ui));
 const { talk } = await import(new URL("talk.js", ui));
-const { Console, resources } = await import(new URL("console.js", ui));
+const { Console, resources, outcomes } = await import(new URL("console.js", ui));
+const { diffPairs, reviewHunks } = await import(new URL("studio.js", ui));
+test("Git review keeps file headers and hunk boundaries separate from quoted patch text", () => {
+  const hunks = reviewHunks("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+diff --git a/x b/x\n@@ -8,2 +8,2 @@ name\n keep\n-old\n+new\ndiff --git a/b b/b\n@@ -0,0 +1 @@\n+한글");
+  assert.equal(hunks.length, 3);
+  assert.equal(hunks[0].lines.at(-1), "+diff --git a/x b/x");
+  assert.equal(hunks[1].file, "diff --git a/a b/a");
+  assert.equal(hunks[1].lines.at(-1), "+new");
+  assert.equal(hunks[2].file, "diff --git a/b b/b");
+  assert.equal(reviewHunks("Diff withheld: hidden or private paths changed.").length, 0);
+});
+
+test("a split diff pairs changes only within one hunk, even for lines that look like headers", () => {
+  assert.deepEqual(diffPairs("--- a/f\n+++ b/f\n@@ -1 +1 @@\n--- name\n+++ name\n+extra\n keep\n-drop\n@@ -8 +8 @@\n+new"), [
+    ["--- a/f"], ["+++ b/f"], ["@@ -1 +1 @@"], ["--- name", "+++ name"], [undefined, "+extra"], [" keep"], ["-drop", undefined], ["@@ -8 +8 @@"], [undefined, "+new"],
+  ]);
+});
+
+test("agent outcomes count failed verification, never infer a duration or a passing cancellation", () => {
+  const run = (status, extra) => ({ status, started_at: 10, finished_at: 13, ...extra });
+  assert.deepEqual(outcomes([run("succeeded"), run("succeeded", { verified: { passed: false }, finished_at: 17 }), run("timed_out", { started_at: null }),
+    run("failed", { finished_at: 4 }), run("running"), run("orphaned"), run("cancelled")]), { completed: 4, passed: 1, measured: 2, mean: 5 });
+  assert.equal(outcomes([]).mean, null);
+});
 const boxes = await import(new URL("box.js", ui));
 const notices = await import(new URL("notices.js", ui));
+const desk = await import(new URL("desk.js", ui));
+const { checklist } = await import(new URL("workspace.js", ui));
+
+test("task totals use the last real plan, not examples, tool output or previous versions", () => {
+  const plan = [
+    { id: "a", kind: "user", text: "- [ ] older" },
+    { id: "b", kind: "assistant", text: "- [X] ready\n  * [ ] next" },
+    { id: "c", kind: "tool", text: "- [x] tool" },
+    { id: "d", kind: "assistant", text: "````md\n```\n- [x] example\n~~~\n- [ ] another\n````" },
+  ];
+  assert.deepEqual(checklist(plan), [{ id: "b", done: true, label: "ready" }, { id: "b", done: false, label: "next" }]);
+  assert.equal(checklist([{ kind: "assistant", text: "- [ ] task\n".repeat(101) }]).length, 100);
+});
 const { begin, forget, refresh, refreshShown, settle } = await import(new URL("api.js", ui));
 
 test("a table and a quote in a report look like one", () => {
@@ -114,6 +151,27 @@ test("a table and a quote in a report look like one", () => {
 const { finder, given } = await import(new URL("math.js", ui));
 const of = (name, node) => [...(node.nodeName === name ? [node] : []), ...node.childNodes.flatMap((n) => of(name, n))];
 /// The formulas in a text, as their sources.
+test("a documentation link uses a receipt and the viewer jumps inside the document", async () => {
+  const { report } = await import(new URL("report.js", ui));
+  const anchor = "the-socket-of-a-pi-session";
+  const path = `docs/web.md#${anchor}`;
+  const source = `[Pi 세션 소켓](${path})`;
+  assert.equal(markdown(source, true).textContent, source);
+  assert.equal(markdown(source, (href, label) => href === path ? label : null).textContent, "Pi 세션 소켓");
+  const body = await report("markdown", "## The socket of a Pi session\n\n[No navigation](https://example.org)");
+  assert.equal(of("a", body).length, 0);
+  const heading = of("h4", body)[0];
+  heading.getBoundingClientRect = () => ({ top: 400 });
+  const page = new Node();
+  page.scrollTop = 0;
+  page.querySelector = () => body;
+  page.querySelectorAll = () => [heading];
+  const doc = { page, anchor };
+  Console.prototype.jump(doc);
+  assert.equal(page.scrollTop, 388);
+  assert.equal(doc.anchor, null);
+});
+
 const math = (text) => markdown(text, true).find("math").map((m) => m["data-tex"]);
 
 test("a report with a line that patterns stumble over is drawn at once", () => {
@@ -186,7 +244,8 @@ test("lists hold what stands below their items", () => {
   const all = markdown("1. one\n\n   more\n   ```bash\nls $HOME\n   ```\n2. two\n   - [x] in\n     - deep\n   - [ ] out\n\nafter\n\n> - q\n> - r");
   const [list, , quote] = all.childNodes;
   assert.deepEqual(list.childNodes.map((n) => n.find("dot")[0].textContent), ["1.", "2."]);
-  assert.match(list.childNodes[0].textContent, /^1\.onemorebashCopyls \$HOME$/);
+  assert.match(list.childNodes[0].textContent, /^1\.onemorebash/);
+  assert.equal(of("pre", list.childNodes[0])[0].textContent, "ls $HOME");
   assert.deepEqual(list.find("tick").map((n) => n["aria-label"]), ["done", "to do"]);
   assert.equal(of("ul", list).length, 3);
   assert.deepEqual([quote.nodeName, of("li", quote).length], ["blockquote", 2]);
@@ -238,7 +297,7 @@ test("code has its language, a button and a few colours", async () => {
   assert.equal(all.find("bar")[0].childNodes[0].textContent, "py");
   let copied;
   Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async (text) => { copied = text; } } } });
-  const press = of("button", all)[0];
+  const press = of("button", all).find((b) => b["aria-label"] === "Copy this code, py");
   press.onclick({ currentTarget: press });
   await until("it is copied", () => press.textContent === "Copied");
   assert.equal(copied, "if x:\n    y");
@@ -386,9 +445,10 @@ test("a project says when the inbox does not list all that waits there", async (
   await until("the rest", () => draw().textContent.includes("5 decisions in all"));
   // Where every decision is there, only the failures can be more.
   const more = listed([made(1)], { items: [...items, { ...items[0], kind: "timed_out", why: "timeout", run: "r2" }], total: 230 }, 1);
-  await until("the failures", () => more.draw().find("group").length === 2);
+  const news = () => more.draw().find("group").find((g) => g["data-key"] === "news p1");
+  await until("the failures", news);
   assert.doesNotMatch(more.draw().textContent, /in all here/);
-  assert.match(more.draw().find("group")[1].textContent, /^At least 1 failedreview patchtimed out/, "and its reason is not told twice");
+  assert.match(news().textContent, /^Inbox · At least 1 failedreview patchtimed out/, "and its reason is not told twice");
 });
 
 test("the page of a project leads with what is to be decided, and does not repeat its name in the rows", async () => {
@@ -400,7 +460,7 @@ test("the page of a project leads with what is to be decided, and does not repea
   answer = (path) => (path === "/overview" ? { projects: [], live: [{ ...work, id: "r9" }, { ...work, id: "r8", action: "job", task: "make" }, { ...work, id: "m1", action: "remote" }, { ...work, id: "r7", project_id: "p2" }] } : plain(path));
   await until("all of it", () => draw().find("at").length === 2 && draw().find("goal").length === 2);
   const page = draw();
-  assert.match(page.textContent, /Needs you.*Pi sessions.*At work.*1 failed.*Goals.*Runs/);
+  assert.match(page.textContent, /Needs you.*Pi sessions.*At work.*1 failed.*Goals.*Run history/);
   const [goal, failure] = page.find("wait");
   assert.match(goal.textContent, /^make it smallgoal paused/);
   assert.equal(goal.href, undefined, "the page is here already");
@@ -437,7 +497,9 @@ test("the changes of a project are listed, and one is read", async () => {
   const all = [7, 6, 5, 4, 3, 2].map((n) => row(n));
   all[0] = row(7, { kind: "apply", of: "r9", gone: true });
   const { draw } = listed([made(1)], undefined, 0, [], all);
-  await until("the changes", () => /Changes/.test(draw().textContent));
+  await until("the changes", () => draw().find("journal").length === 2);
+  assert.deepEqual(draw().find("journal").map((j) => j.find("group")[0].open), [undefined, undefined]);
+  assert.deepEqual(draw().find("journal-count").map((n) => n.textContent), ["6", "1"]);
   assert.match(draw().textContent, /turn 7a patch put in of r9, .*5 files: a, b, c and 2 more, in \/linked\. Its text is gone/);
   assert.match(draw().textContent, /1 beforeturn 2/);
   const links = (node) => [...(node.href?.startsWith("#/change") ? [node.href] : []), ...node.childNodes.flatMap(links)];
@@ -457,6 +519,12 @@ test("the changes of a project are listed, and one is read", async () => {
   assert.match(page.textContent, /turn 6.*To take it back, ask Pi\..*Not in it\.env.*Keys that OMS recognizes/);
   assert.match(slot.textContent, /^The text of \.env is not shown here: files with such names often hold keys\..*2 files.*\+x/s);
   assert.equal(slot.find("pick").length, 0, "nothing is chosen here");
+  const original = answer();
+  answer = () => ({ ...original, change: row(6, { label: "updated snapshot" }), tree: "new", text: original.text.replace("+x", "+changed") });
+  refresh("/projects/p1/changes/k-c6/patch");
+  await until("new change metadata", () => { show(); return page.textContent.includes("updated snapshot"); });
+  assert.match(slot.textContent, /\+changed/);
+  assert.doesNotMatch(slot.textContent, /\+x/);
 });
 
 test("a goal tells what is verified from what is only said", async () => {
@@ -691,6 +759,9 @@ test("an action whose answer is lost is not sent again and not called a failure"
     await until("it is told", () => text().includes("No answer came. The action may have been carried out"));
     assert.doesNotMatch(text(), /did not succeed/);
     await until("the run is read again", () => asked.includes("/runs/r1"));
+    asked = [];
+    await press("Check status");
+    await until("a status check only reads the run", () => asked.includes("/runs/r1"));
     await new Promise((r) => setTimeout(r, 1200));
     assert.equal(sent.length, 1);
   }
@@ -820,22 +891,21 @@ test("a machine is looked at only where that is allowed, and says what came of i
     const view = machine("lab", () => {});
     return { view, draw: () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; } };
   };
-  for (const [more, read_only, all] of [[{}, false, ["Look now\u2026"]], [{}, true, []], [{ state: "disabled" }, false, []], [{ state: "expired" }, false, []], [{ state: "unreachable" }, false, ["Look now\u2026"]]]) {
+  for (const [more, read_only, all] of [[{}, false, ["Look now"]], [{}, true, []], [{ state: "disabled" }, false, []], [{ state: "expired" }, false, []], [{ state: "unreachable" }, false, ["Look now"]]]) {
     const { draw } = open(more, read_only);
     draw();
     await until("the machine", () => /CPU x/.test(draw().textContent));
     await new Promise((r) => setTimeout(r, 20));
-    assert.deepEqual(offered(draw), all, JSON.stringify([more, read_only]));
+    assert.deepEqual(buttons(draw()).filter((b) => b.startsWith("Look now")), all, JSON.stringify([more, read_only]));
   }
   const { draw } = open({ off: ["n4 is down"], tailscale: { state: "offline", at: 9 }, jobs: [{ id: "m1", phase: "succeeded", live: false }, { id: "m2", phase: "running", live: true }] });
-  await until("the button", () => button(draw(), "Look now\u2026"));
+  await until("the button", () => button(draw(), "Look now"));
   assert.match(draw().textContent, /^labavailable .* ago, offline on Tailscale .* agon4 is down, .* ago/, "what is wrong with it stands at the top");
   assert.deepEqual(draw().find("job").map((j) => j["data-key"]), ["m2", "m1"], "what still runs comes first");
-  button(draw(), "Look now\u2026").onclick();
   assert.deepEqual(sent, []);
-  button(dialog, "Look now").onclick();
+  button(draw(), "Look now").onclick();
   assert.match(draw().textContent, /Asking lab/);
-  assert.equal(button(draw(), "Look now\u2026"), undefined, "not twice");
+  assert.equal(button(draw(), "Look now"), undefined, "not twice");
   await until("the answer", () => /It gave no answer: no route\./.test(draw().textContent));
   assert.deepEqual(sent.map((s) => s.path), ["/machines/lab/look"]);
 });
@@ -1000,7 +1070,31 @@ test("an end is told once, and not of a run that is only judged", async () => {
   await noticing("decisions");
   for (const status of ["running", "succeeded"]) event("r3", status);
   assert.deepEqual(told(box([])), []);
+  await noticing("completed");
+  for (const status of ["running", "succeeded"]) event("r4", status);
+  assert.deepEqual(told(box([waiting("agent_failed", "r5", 7)])), ["repo: run succeeded"]);
+  await noticing("failed");
+  for (const status of ["running", "succeeded"]) event("r6", status);
+  assert.deepEqual(told(box([waiting("agent_failed", "r7", 8), waiting("patch_review", "r6", 8)])), ["repo: see agent_failed"]);
   await noticing("off");
+});
+
+test("reading state is bounded, draft-free and cleared independently of the transcript", () => {
+  desk.clearIndex();
+  desk.remember("pinned", { pin: true, seen: 10, anchor: "e1", top: -30 });
+  for (let i = 0; i < 105; i++) desk.remember(`s${i}`, { seen: 10 });
+  assert.ok(desk.pinned("pinned"));
+  assert.deepEqual(desk.landing("pinned"), { entry: "e1", top: -30 });
+  const newer = (id, kind) => desk.unread({ id, last: { kind, at: 11 } });
+  assert.ok(!newer("s0", "assistant") && newer("s104", "assistant") && !newer("s104", "user"));
+  for (let i = 0; i < 51; i++) desk.star("pinned", `e${i}`);
+  assert.ok(!desk.bookmarked("pinned", "e0") && desk.bookmarked("pinned", "e50"));
+  desk.clearIndex();
+  assert.ok(!desk.bookmarked("pinned", "e50") && !desk.pinned("pinned"));
+  assert.equal(desk.estimate("한글"), 2);
+  const md = desk.transcript([{ kind: "tool", text: "hidden" }, { kind: "user", at: 1, text: "visible", cut: 1 }]);
+  assert.match(md, /visible\n\n\[…preview only\]/);
+  assert.doesNotMatch(md, /hidden/);
 });
 
 /// What the server says of a conversation; the samples are those that Pi and the server are tested with.
@@ -1009,7 +1103,7 @@ const ID = chat.session.session.id;
 
 /// The page of a conversation. `now` is what is known there, `post` answers what is sent, and
 /// `reload` is what a browser does to the page.
-async function talking({ post = () => chat.sent, read_only = false, now = {}, keep = false, expand } = {}) {
+async function talking({ post = () => chat.sent, read_only = false, terminal = false, now = {}, keep = false, expand } = {}) {
   sent = [];
   if (!keep) boxes.drop();
   const state = { session: { ...chat.session.session, state: "idle" }, entries: [], more: null, reset: false, live: null, tools: [], sent: [], ...now };
@@ -1017,7 +1111,7 @@ async function talking({ post = () => chat.sent, read_only = false, now = {}, ke
   let fail = null;
   answer = (path, init) => {
     if (init.method === "POST") return post(JSON.parse(init.body), path);
-    if (path === "/overview") return { read_only, projects: [{ id: "p1", name: "shop" }] };
+    if (path === "/overview") return { read_only, terminal, projects: [{ id: "p1", name: "shop" }] };
     if (path === "/sessions") return { sessions: state.others ?? [], silent: [], others: [] };
     if (path === "/pi") return { installed: true, answers: true, url: "https://pi.example/" };
     looks.push(path);
@@ -1054,6 +1148,91 @@ async function talking({ post = () => chat.sent, read_only = false, now = {}, ke
   return { view, state, draw, slot, text, field, type, press, look, looks, fail: (how) => { fail = how; },
     mine: () => { draw(); return page.find("mine").map((m) => m.textContent); } };
 }
+
+test("a new Pi boot reloads the same leaf instead of keeping stale entry handles or losing the draft", async (t) => {
+  const entry = { id: "same-leaf", kind: "user", text: "old preview", at: 100 };
+  const page = await talking({ now: { entries: [entry] } });
+  t.after(() => page.view.close());
+  page.type("보존할 초안");
+  assert.match(page.text(), /old preview/);
+  page.state.session.boot = "different";
+  page.state.entries = [{ ...entry, text: "resumed preview" }];
+  await page.look();
+  assert.match(page.looks.at(-1), /\?limit=50$/);
+  assert.match(page.text(), /resumed preview/);
+  assert.doesNotMatch(page.text(), /old preview/);
+  assert.equal(page.field().value, "보존할 초안");
+});
+
+test("returning shows a dot in About, never a recap row over the composer", async (t) => {
+  desk.remember(ID, { seen: 1 });
+  const { view, draw } = await talking({ now: { entries: chat.session.entries } });
+  t.after(() => { view.close(); desk.clearIndex(); });
+  const page = draw();
+  assert.equal(page.find("visit-dot").length, 1);
+  const about = page.find("about")[0];
+  assert.ok(button(about, "Since last visit"));
+  assert.doesNotMatch(page.find("box")[0].textContent, /Since last visit/);
+  button(about, "Dismiss").onclick();
+  assert.equal(draw().find("visit-dot").length, 0);
+});
+
+test("the question rail jumps to a loaded prompt and shows a preview on focus", async (t) => {
+  const entries = [chat.session.entries[0], chat.session.entries[1], { ...chat.session.entries[0], id: "next", text: "다음 질문" }];
+  const { slot, view } = await talking({ now: { entries } });
+  t.after(() => view.close());
+  const marks = slot.find("turn-mark");
+  assert.equal(marks.length, 2);
+  assert.equal(marks[1]["aria-current"], "location");
+  marks[1].heard.focus();
+  assert.match(slot.find("turn-peek")[0].textContent, /다음 질문/);
+  let jumped;
+  slot.find("user")[0].scrollIntoView = (options) => { jumped = options.block; };
+  marks[0].onclick();
+  assert.equal(jumped, "start");
+  assert.deepEqual(sent, []);
+});
+
+test("sidebar refuses stale targets and a close confirmed during compaction", async (t) => {
+  const { view, state, look, draw } = await talking({ terminal: true });
+  t.after(() => { dialog.close(); view.close(); });
+  const target = { action: "close", id: ID, boot: state.session.boot, turn: state.session.turn };
+  for (const wrong of [{ id: "other" }, { boot: "old" }, { turn: target.turn + 1 }, { action: "unknown" }]) {
+    view.sessionAction({ ...target, ...wrong });
+    assert.match(dialog.textContent, /changed or busy/);
+    dialog.close();
+  }
+  view.sessionAction(target);
+  assert.match(dialog.textContent, /Close this session/);
+  state.session = { ...state.session, compacting: "threshold" };
+  await look();
+  draw();
+  of("button", dialog).at(-1).onclick();
+  assert.deepEqual(sent, []);
+});
+
+test("close and delete require confirmation and target the displayed session only", async (t) => {
+  const before = globalThis.location;
+  t.after(() => { globalThis.location = before; });
+  globalThis.location = { hash: "#/" };
+  for (const op of ["close", "delete"]) {
+    const { view, draw, state, type } = await talking({ terminal: true, post: () => ({ result: "closing" }) });
+    type("unsent draft");
+    globalThis.location.hash = "#/session/current";
+    try {
+      const choice = of("button", draw()).find((b) => b.textContent === (op === "delete" ? "Delete chat…" : "Close session…"));
+      choice.onclick();
+      assert.equal(dialog.open, true);
+      assert.equal(sent.length, 0);
+      of("button", dialog).at(-1).onclick();
+      await until("finish", () => sent.length === 1 && globalThis.location.hash !== "#/session/current");
+      assert.equal(boxes.hasDraft(ID), op === "close");
+      assert.equal(sent[0].path, `/sessions/${ID}/${op}`);
+      assert.equal(sent[0].boot, state.session.boot);
+      assert.equal(sent[0].turn, state.session.turn);
+    } finally { view.close(); }
+  }
+});
 
 test("each state of a message has its words, and those that failed go back into the box", async () => {
   const post = () => ({ ...chat.sent });
@@ -1267,6 +1446,31 @@ test("a draft survives a redraw, another page, a reload and a login, and a logou
   assert.deepEqual(Object.keys(tab), []);
 });
 
+test("terminal sharing never persists output, retries a receipt or replaces a draft", async () => {
+  boxes.drop();
+  sent = [];
+  let jumps = 0;
+  const box = new boxes.Box(ID, "/share", () => {}, { twice: true, goes: () => jumps++ });
+  box.r.draft = "my draft";
+  answer = () => { throw Error("uncertain delivery"); };
+  assert.equal(box.shareScreen("private excerpt", "now"), true);
+  assert.equal(box.text(), "my draft");
+  assert.equal(box.shareScreen("repeat", "now"), false);
+  assert.equal(jumps, 1, "follow the newest reply only on a valid share");
+  await until("uncertain", () => box.r.sent[0]?.state === "unsure");
+  assert.doesNotMatch(JSON.stringify(tab), /private excerpt/);
+  const { Box } = await import(new URL("box.js?snapshot", ui));
+  const again = new Box(ID, "/share", () => {}, { twice: true });
+  again.learn(again.begin(), []);
+  const receipt = again.messages()[0].textContent;
+  assert.match(receipt, /Delivery uncertain/);
+  assert.doesNotMatch(receipt, /Send again|Back into the box/);
+  await again.send(again.r.sent[0]);
+  assert.deepEqual(sent.map((s) => s.text), ["private excerpt"]);
+  assert.equal(again.text(), "my draft");
+  boxes.drop();
+});
+
 test("a login that only reads, and a conversation that is open twice, cannot write", async () => {
   const reader = await talking({ read_only: true });
   await until("it is told", () => /This login only reads\. oms web link --control prints one that may write\./.test(reader.text()));
@@ -1360,11 +1564,196 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   view.close();
 });
 
+test("context meter distinguishes unknown after compaction from an empty context", async (t) => {
+  const { view, state, look, draw } = await talking({ read_only: true });
+  t.after(view.close);
+  assert.equal(draw().find("context").length, 0);
+  for (const [used, label, detail] of [[7500, "CTX 75%", /7,500 of 10,000 tokens used · 2,500 left/], [null, "CTX ?", /Usage unknown/], [0, "CTX 0%", /10,000 left/]]) {
+    state.session = { ...state.session, context: { window: 10000, used } };
+    await look();
+    const meter = draw().find("context")[0];
+    assert.equal(meter.textContent, label);
+    assert.match(meter.title, detail);
+    assert.equal(meter.popovertarget, "about");
+  }
+});
+
+test("recall and reuse put complete text into the draft; copy uses Markdown, not rendered text", async (t) => {
+  const entries = [chat.session.entries[0], { ...chat.session.entries[0], id: "u2", text: "다음 질문" },
+    { ...chat.session.entries[0], id: "u3", text: "preview…", cut: 2000 }, { ...chat.session.entries[1], text: "**Done**" }];
+  const { field, draw, type, slot, view } = await talking({ now: { entries }, expand: () => ({ text: "whole prompt", cut: 0 }) });
+  t.after(view.close);
+  const key = (key, extra) => { field().onkeydown({ key, preventDefault() {}, ...extra }); draw(); return field().value; };
+  assert.equal(key("ArrowUp", { isComposing: true }), "");
+  assert.equal(key("ArrowUp"), "다음 질문");
+  assert.equal(key("ArrowUp"), "run the tests");
+  assert.equal(key("ArrowDown"), "다음 질문");
+  assert.equal(key("ArrowDown"), "");
+  type("keep this draft");
+  assert.equal(key("ArrowUp"), "keep this draft");
+  const click = (title, at = 0) => {
+    const target = slot.find("message-action").filter((b) => b.title === title)[at];
+    return target.onclick({ currentTarget: target });
+  };
+  await click("Add prompt text to draft", 2);
+  draw();
+  assert.equal(field().value, "keep this draft\n\nwhole prompt");
+  assert.equal(key("z", { ctrlKey: true, isComposing: true }), "keep this draft\n\nwhole prompt");
+  assert.equal(key("z", { ctrlKey: true }), "keep this draft");
+  await click("Quote reply or selected text in draft");
+  assert.ok(button(draw(), "Undo"));
+  assert.equal(field().value, "keep this draft\n\n> **Done**\n\n");
+  type("keep my edits");
+  assert.equal(key("z", { metaKey: true }), "keep my edits");
+  assert.ok(!button(draw(), "Undo"));
+  type("x".repeat(256 * 1024));
+  await click("Add prompt text to draft", 1);
+  assert.match(draw().textContent, /Prompt not added/);
+  assert.equal(field().value, "x".repeat(256 * 1024));
+  const before = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => Object.defineProperty(globalThis, "navigator", before));
+  let copied;
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async (s) => { copied = s; } } } });
+  await click("Copy prompt text", 1);
+  assert.equal(copied, "다음 질문");
+  await click("Copy reply as Markdown");
+  assert.equal(copied, "**Done**");
+  assert.deepEqual(sent, []);
+});
+
+test("find searches loaded prompts, replies and summaries without opening tools, sending or editing", async (t) => {
+  const entries = [chat.session.entries[0], { ...chat.session.entries[1], text: "다음 Tests <script>" },
+    chat.session.entries[2], { ...chat.session.entries[5], text: "Tests before" }];
+  const { slot, view, type, field, looks } = await talking({ now: { entries } });
+  t.after(view.close);
+  type("unchanged draft");
+  const requests = looks.length;
+  view.findText();
+  const input = dialog.querySelector("input"), filter = dialog.querySelector("select");
+  const search = (word) => { input.value = word; input.oninput(); return dialog.find("hit"); };
+  assert.equal(search("no such host").length, 0);
+  assert.equal(search("TESTS").length, 3);
+  assert.equal(search("다음")[0].querySelector("mark").textContent, "다음");
+  assert.equal(search("<script>")[0].querySelector("script"), null);
+  filter.value = "summary";
+  filter.onchange();
+  assert.equal(search("tests").length, 1);
+  input.onkeydown({ key: "Enter", isComposing: true });
+  assert.equal(dialog.open, true);
+  input.onkeydown({ key: "Enter", preventDefault() {} });
+  assert.equal(dialog.open, false);
+  assert.equal(slot.find("summary")[0].scrolled, true);
+  assert.equal(slot.find("summary")[0].querySelector("details").open, true);
+  assert.equal(field().value, "unchanged draft");
+  assert.equal(looks.length, requests);
+  assert.deepEqual(sent, []);
+});
+
+test("read-only chat can find and copy visible output but cannot quote or reuse", async (t) => {
+  const { view, slot } = await talking({ read_only: true, now: { entries: chat.session.entries } });
+  t.after(view.close);
+  const actions = slot.find("message-action").filter((b) => !b.hidden);
+  assert.ok(actions.every((b) => b.title.startsWith("Copy")));
+  const output = actions.find((b) => b.title === "Copy visible text: Command and output");
+  const before = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  t.after(() => Object.defineProperty(globalThis, "navigator", before));
+  let copied;
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { clipboard: { writeText: async (s) => { copied = s; } } } });
+  await output.onclick({ currentTarget: output });
+  assert.equal(copied, chat.session.entries[4].text);
+  view.findText();
+  assert.ok(dialog.find("hit").length);
+  dialog.close();
+  assert.deepEqual(sent, []);
+});
+
+test("quick switch searches sessions, projects and pages; typing and IME Enter never navigate", async (t) => {
+  const { quickSwitch } = await import(new URL("parts.js", ui));
+  const before = globalThis.location;
+  t.after(() => { globalThis.location = before; });
+  globalThis.location = { hash: "#/" };
+  const modal = new Node();
+  quickSwitch(modal, [["#/jobs", "Jobs", "j"]], [{ id: "p1", name: "Lab", root: "/work/lab" }],
+    [{ id: "s/a", project_id: "p1", name: "Review", state: "working", compacting: "manual", last: { text: "테스트" } }]);
+  const input = modal.querySelector("input");
+  const filter = (q) => { input.value = q; input.oninput(); return modal.find("destination").map((n) => n.textContent); };
+  const key = (key, extra) => input.onkeydown({ key, preventDefault() {}, ...extra });
+  assert.deepEqual(filter("nothing like this"), []);
+  assert.equal(input["aria-expanded"], "false");
+  key("Enter");
+  assert.equal(filter("jobs").length, 1);
+  assert.equal(input["aria-expanded"], "true");
+  assert.match(filter("lab")[0], /work\/lab/);
+  key("ArrowDown");
+  assert.equal(input["aria-activedescendant"], "dest-1");
+  assert.match(filter("LAB 테스트")[0], /ReviewLabcompacting/);
+  const scope = (name) => modal.find("jump-filters")[0].children.find((b) => b["data-scope"] === name).onclick();
+  scope("busy");
+  assert.equal(filter("s/a").length, 1);
+  scope("attention");
+  assert.equal(filter("").length, 0);
+  scope("all");
+  filter("LAB 테스트");
+  key("Enter", { isComposing: true });
+  assert.equal(location.hash, "#/");
+  key("Enter");
+  assert.equal(location.hash, "#/session/s%2Fa");
+  assert.equal(modal.open, false);
+});
+
+test("quick switch distinguishes stale sessions, result limits and filtered-out hits", async () => {
+  const { quickSwitch } = await import(new URL("parts.js", ui));
+  const modal = new Node();
+  quickSwitch(modal, [], [], Array.from({ length: 45 }, (_, i) => ({ id: `s${i}`, name: `Room ${i}`, state: i ? "idle" : "asking" })), null, { stale: true });
+  assert.match(modal.textContent, /Showing saved session status/);
+  assert.match(modal.textContent, /First 40 of 45/);
+  assert.equal(modal.find("destination").length, 40);
+  const input = modal.querySelector("input");
+  input.value = "Room 44"; input.oninput();
+  const select = modal.querySelector("select");
+  select.value = "attention"; select.onchange();
+  assert.equal(modal.find("destination").length, 0);
+  assert.equal(modal.find("jump-total")[0].textContent, "1 in All");
+  select.value = "all"; select.onchange();
+  assert.equal(modal.find("destination").length, 1);
+});
+
+test("compaction is visible even during a turn, then leaves a folded summary", async (t) => {
+  let expanded;
+  const { state, draw, look, slot, view } = await talking({ expand: (path) => {
+    expanded = path;
+    return { text: "Full **summary**", cut: 0 };
+  } });
+  t.after(view.close);
+  state.session = { ...state.session, state: "busy", compacting: "manual" };
+  await look();
+  assert.match(draw().textContent, /Compacting context… Manual request\. Wait before sending\./);
+  state.session = { ...state.session, state: "working", compacting: "overflow" };
+  await look();
+  assert.equal(draw().find("standing")[0].textContent, "compacting");
+  assert.match(draw().textContent, /Compacting context… Context limit exceeded\./);
+  assert.ok(button(draw(), "Stop"));
+  state.session = { ...state.session, compacting: undefined };
+  state.entries = [{ ...chat.session.entries[5], tokens_before: 123456, cut: 123 }];
+  await look();
+  assert.doesNotMatch(draw().textContent, /compacting/i);
+  const details = slot.find("call")[0];
+  assert.equal(details.querySelector("summary").textContent, "Context compacted · 123,456 tokens before");
+  assert.equal(expanded, undefined);
+  details.open = true;
+  await details.ontoggle();
+  assert.equal(expanded, `/sessions/${ID}?expand=${state.entries[0].id}&boot=${state.session.boot}`);
+  assert.match(details.textContent, /Full summary/);
+  details.open = false;
+  await details.ontoggle();
+  assert.doesNotMatch(details.textContent, /Full summary/);
+});
+
 test("the conversation is shown as text, with a call and its result in one place", async () => {
   const { slot, view, state, look, text, draw } = await talking({ now: { ...chat.session, session: chat.session.session, sent: [] } });
   draw();
   const all = slot.textContent;
-  assert.match(all, /run the tests.*I run them\.Ran 2 commandsfailedfailed bashcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
+  assert.match(all, /run the tests.*I run them\.☆ · 1s since promptRan 2 commandsfailedfailed bashcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
   assert.match(all, /model vllm\/qwen4.*In the terminal\$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running readpath: README\.md/s);
   const call = slot.find("call")[0];
   call.open = true;
@@ -1491,6 +1880,10 @@ test("a result whose call was on the page before joins it, and no more than 500 
     up();
     const n = 602 - 49 * (i + 1);
     await until("another", () => (draw(), slot.textContent.includes(`text ${n + n % 2}`)));
+    if (n === 161) {
+      assert.match(slot.textContent, /out 659/);
+      assert.doesNotMatch(slot.textContent, /text 660|out 661/, "do not keep an inline result when its cursor is beyond the window");
+    }
   }
   const last = () => slot.find("assistant").at(-1).textContent;
   assert.doesNotMatch(last(), /text 698/);
@@ -1798,6 +2191,91 @@ test("the row of a project tells what its Pi does, what waits and what failed", 
   }
 });
 
+test("only a visible control page checks machines every five minutes, one at a time", async (t) => {
+  const { checkDue, clearChecks } = await import(new URL("computers.js", ui));
+  const { use } = await import(new URL("api.js", ui));
+  const real = Date.now;
+  let time = real();
+  Date.now = () => time;
+  const draw = () => {};
+  t.after(() => { Date.now = real; document.visibilityState = "visible"; clearChecks(); forget(); });
+  for (const read_only of [true, false]) {
+    forget(); clearChecks();
+    const before = sent.length;
+    answer = (path, init) => {
+      if (path === "/overview") return { read_only };
+      if (init.method === "POST") { document.visibilityState = "hidden"; return { result: "recent" }; }
+      return { machines: ["disabled", "expired", "available", "registered"].map((state) => ({ name: state, state })) };
+    };
+    begin(); const overview = use("/overview"); settle();
+    await until("overview", () => overview.data);
+    time += 299999;
+    await checkDue(draw);
+    document.visibilityState = "hidden";
+    time += 1;
+    await checkDue(draw);
+    assert.equal(sent.length, before);
+    document.visibilityState = "visible";
+    await Promise.all([checkDue(draw), checkDue(draw)]);
+    document.visibilityState = "visible";
+    await checkDue(draw);
+    assert.deepEqual(sent.slice(before).map(({ path, automatic }) => [path, automatic]), read_only ? [] : [["/machines/available/look", true]]);
+  }
+});
+
+test("cluster checks stop on login change and failed loads keep a visible retry", async (t) => {
+  const { clusters, clearChecks } = await import(new URL("computers.js", ui));
+  const { use, refresh } = await import(new URL("api.js", ui));
+  forget();
+  t.after(() => { clearChecks(); forget(); });
+  const show = () => { begin(); use("/overview"); const panel = clusters(() => {}); settle(); return panel; };
+  const before = sent.length;
+  let finish, offline = false;
+  answer = (path, init) => {
+    if (init.method === "POST") return new Promise((resolve) => { finish = resolve; });
+    if (path === "/overview") return { read_only: false };
+    if (offline) throw Error("offline");
+    return { machines: ["one", "two"].map((name) => ({ name, state: "available", off: [] })) };
+  };
+  await until("machines", () => button(show(), "Refresh")?.title);
+  const pending = button(show(), "Refresh").onclick();
+  clearChecks();
+  forget();
+  finish({ result: "no_answer", message: "previous login" });
+  await pending;
+  await until("new login", () => button(show(), "Refresh"));
+  assert.doesNotMatch(show().textContent, /previous login/);
+  offline = true;
+  refresh("/machines");
+  await until("retry", () => button(show(), "Retry loading"));
+  assert.match(show().textContent, /Showing older readings/);
+  offline = false;
+  button(show(), "Retry loading").onclick();
+  await until("recovered", () => button(show(), "Refresh"));
+  assert.doesNotMatch(show().textContent, /Showing older readings/);
+  assert.equal(sent.length, before + 1);
+});
+
+test("cluster header offers only saved readings without permission or enabled machines", async () => {
+  const { clusters } = await import(new URL("computers.js", ui));
+  const { use } = await import(new URL("api.js", ui));
+  const show = () => { begin(); use("/overview"); const panel = clusters(() => {}); settle(); return panel; };
+  for (const [read_only, state] of [[true, "available"], [undefined, "available"], [false, "disabled"], [false, "expired"]]) {
+    forget();
+    const before = sent.length;
+    answer = (path) => path === "/overview" ? { read_only } : { machines: [{ name: "cluster", state, off: [] }] };
+    await until("saved status", () => button(show(), "Refresh"));
+    const header = show().find("title")[0];
+    assert.equal(of("button", header).length, 1);
+    assert.equal(button(header, "Refresh…"), undefined);
+    button(header, "Refresh").onclick();
+    assert.equal(button(show(), "Refresh"), undefined, "refresh is disabled while pending");
+    await until("reloaded", () => button(show(), "Refresh"));
+    assert.equal(sent.length, before);
+  }
+  forget();
+});
+
 test("each computer shows how much of its processors, memory and GPUs is in use, and what nobody knows", async () => {
   const { overview } = await import(new URL("views.js", ui));
   let [gpu, host, machines, read_only, looks, busy] = [{ state: "none" }, null, [], true, [], null];
@@ -1838,14 +2316,12 @@ test("each computer shows how much of its processors, memory and GPUs is in use,
   assert.deepEqual(none, []);
   assert.match(show().textContent, /1 machine not in use by OMS\./);
   // Nothing connects by itself, and who only reads cannot make it.
-  assert.ok(!button(show(), "Look at the machines now\u2026"));
+  assert.ok(!button(show(), "Look at the machines now"));
   assert.deepEqual(looks, []);
   read_only = false;
   await open(/hub/);
-  button(show(), "Look at the machines now\u2026").onclick();
-  assert.match(dialog.textContent, /hub, plain, big, old, mute, far, one after the other/);
   assert.deepEqual(looks, []);
-  button(dialog, "Look now").onclick();
+  button(show(), "Look at the machines now").onclick();
   await until("all were asked", () => looks.length === 6 && /No answer: timed out/.test(rows()[6]));
   assert.deepEqual(looks, ["/machines/hub/look", "/machines/plain/look", "/machines/big/look", "/machines/old/look", "/machines/mute/look", "/machines/far/look"]);
   assert.match(document.getElementById("said").textContent, /were asked; 1 did not answer\./);
@@ -1853,12 +2329,11 @@ test("each computer shows how much of its processors, memory and GPUs is in use,
   looks = [];
   let go;
   busy = new Promise((ok) => { go = () => ok({ status: 503, error: { kind: "busy", message: "OMS looks at a machine already" } }); });
-  button(show(), "Look at the machines now\u2026").onclick();
-  button(dialog, "Look now").onclick();
+  button(show(), "Look at the machines now").onclick();
   view.close();
   view = overview(() => {});
   await until("the page again", () => /Asking it now/.test(rows()[1]));
-  assert.ok(/Look at the machines now/.test(show().textContent) && !button(show(), "Look at the machines now\u2026"));
+  assert.ok(/Look at the machines now/.test(show().textContent) && !button(show(), "Look at the machines now"));
   go();
   await until("it stopped", () => /Stopped at hub: OMS looks at a machine already\./.test(show().textContent));
   assert.deepEqual(looks, ["/machines/hub/look"]);
@@ -1919,6 +2394,17 @@ test("the overview shows each machine that OMS may use, and what of a cluster is
   assert.match(page.textContent, /lab.*small.*1 machine not in use by OMS\./);
 });
 
+test("overview groups limits without inventing weekly data or hiding the tightest valid reading", async () => {
+  const { logins } = await import(new URL("parts.js", ui));
+  const limits = ["daily", "5h", "monthly", "3p-weekly", "group-weekly"].map((window, i) => ({ login: "work", window, last_used: 10 * i, last_at: 1 }));
+  const names = (rows) => logins(rows, true).find("name").map((n) => n.textContent);
+  assert.deepEqual(names(limits), ["group-weekly", "monthly"]);
+  assert.deepEqual(names(limits.slice(0, 3)), ["monthly", "5h"]);
+  limits.at(-1).resets_at = 1;
+  assert.deepEqual(names(limits), ["3p-weekly", "monthly"]);
+  assert.equal(logins(limits).find("window").length, 5);
+});
+
 test("the overview leads with every saved plan and a week of worker usage, even without trends", async () => {
   const { overview } = await import(new URL("views.js", ui));
   const { now } = await import(new URL("dom.js", ui));
@@ -1926,7 +2412,8 @@ test("the overview leads with every saved plan and a week of worker usage, even 
   const q = { login: "work", window: "weekly", last_at: at - 60, last_used: 99.75, resets_at: at + 3600 };
   const plans = [q, { ...q, window: "5h", resets_at: at }, { ...q, login: "lab", last_used: 0, resets_at: null, valid_until: at - 1 },
     { ...q, login: "else", last_used: 100, kept: true }];
-  const groups = [{ runs: 2, unmeasured: 1, input_tokens: 1250, output_tokens: 50, cached_tokens: 250, cache_read_input: 1250 }];
+  const groups = [{ key: "first", runs: 3, unmeasured: 1, input_tokens: 1250, output_tokens: 50, cached_tokens: 250, cache_read_input: 1250 },
+    { key: "second", runs: 1, unmeasured: 1 }];
   for (const readings of [plans, []]) {
     forget();
     const asked = [];
@@ -1942,7 +2429,10 @@ test("the overview leads with every saved plan and a week of worker usage, even 
     const plan = (n) => n.find("login").flatMap((l) => l.find("window"));
     assert.equal(plan(page).length, readings.length);
     assert.ok(page.textContent.indexOf("Left in your plans") < page.textContent.indexOf("Projects"));
-    assert.match(page.textContent, /2 worker runs: tokens in at least 1,250, of them from the cache at least 250, out at least 50/);
+    const [chart] = page.find("week-chart");
+    assert.deepEqual(of("dd", chart).map((el) => el.textContent), ["at least 1,250", "at least 250", "at least 50"]);
+    assert.deepEqual(of("li", chart).map((el) => el.textContent), ["first3", "second1"]);
+    assert.deepEqual(of("circle", chart).map((el) => [el.pathLength, el["stroke-dasharray"], Number(el["stroke-dashoffset"]) || 0]), [[4, "3 4", 0], [4, "1 4", -3]]);
     assert.deepEqual(asked.filter((p) => p.startsWith("/usage")), ["/usage?days=7&by=provider&plans=1"]);
     if (readings.length) {
       assert.deepEqual(page.find("login").map((n) => n.find("window").length), [2, 1, 1]);
@@ -2026,6 +2516,17 @@ function beside(make, open, { run = null, post, read_only = false, patch = null,
 const session = (more) => ({ ...chat.sessions.sessions[0], state: "idle", terminal: "shop", ...more });
 /// What stands in the box of a conversation, as the tab keeps it.
 const draft = (id) => JSON.parse(tab[`oms-box ${id}`] ?? "{}").draft;
+
+test("a handoff appends once to the destination draft, refusing oversize text without sending", () => {
+  boxes.drop();
+  sent = [];
+  boxes.write("next", "Keep this.");
+  assert.ok(boxes.handoff("next", "New context"));
+  assert.ok(boxes.handoff("next", "New context"));
+  assert.equal(boxes.handoff("next", "한".repeat(90000)), false);
+  assert.deepEqual([draft("next"), sent], ["Keep this.\n\nNew context", []]);
+  boxes.drop();
+});
 
 test("Pi is asked about a run in its own conversation, or one of its project, and the user sends the words", async () => {
   const [own, near, far] = [session({ id: "own", project_id: "p1" }), session({ id: "near" }), session({ id: "far", project_id: "p2" })];
@@ -2219,16 +2720,18 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
     tap();
     assert.equal(running().length, 1, "it listens within the tap itself");
     assert.ok(mics(draw())[0].className.split(" ").includes("listening"));
-    assert.ok(button(draw(), "Cancel"));
-    assert.match(classed(draw(), "voice")[0].textContent, /Listening/);
-    assert.doesNotMatch(classed(draw(), "voice")[0].textContent, /speech service|한국어/);
+    assert.equal(button(draw(), "Cancel"), undefined);
+    assert.deepEqual(classed(draw(), "voice"), [], "no extra row while listening");
     const [heard] = running();
     assert.deepEqual([heard.started, heard.lang], [1, "ko-KR"]);
     heard.emit("start");
     heard.say(0, ["\uc548\ub155", false]);
-    assert.equal((draw(), field().value), "typed", "what may still change is not in the draft");
+    assert.equal((draw(), field().value), "typed 안녕");
+    assert.equal(draft(ID), "typed", "interim words are visible but not stored");
     heard.say(0, ["\uc548\ub155\ud558\uc138\uc694", true]);
     heard.say(0, ["\uc548\ub155\ud558\uc138\uc694", true]);
+    assert.equal((draw(), field().value), "typed 안녕하세요");
+    assert.equal(draft(ID), field().value);
     field().onkeydown({ key: "Enter", preventDefault() {} });
     assert.deepEqual(sent, [], "Enter cannot send a partial dictation");
     heard.say(1, ["\uc548\ub155\ud558\uc138\uc694", true], ["\ubc18\uac11", false]);
@@ -2255,16 +2758,18 @@ test("voice input listens in the language that was chosen", async (t) => {
   (select.onchange ?? select.oninput)?.({ target: select });
   tap();
   assert.equal(running()[0]?.lang, "en-US");
-  press("Cancel");
+  tap();
+  running()[0].emit("end");
 });
 
-for (const [how, leave] of [["Cancel", ({ press }) => press("Cancel")], ["leaving the conversation", ({ view }) => view.close()]])
+for (const [how, leave] of [["editing the preview", (page) => page.type("typed")], ["leaving the conversation", ({ view }) => view.close()]])
   test(`no words come into the draft after ${how}`, async (t) => {
     const page = await dictating(t);
     page.tap();
     const [heard] = page.running();
     heard.emit("start");
-    heard.say(0, ["discarded", true]);
+    heard.say(0, ["discarded", false]);
+    assert.equal((page.draw(), page.field().value), "typed discarded");
     leave(page);
     assert.ok(heard.aborted, "what is being heard is thrown away");
     heard.say(0, ["too late", true]);
@@ -2337,10 +2842,11 @@ test("voice input respects IME composition and the message byte limit", async (t
   const [heard] = page.running();
   page.field().heard.compositionstart();
   heard.say(0, ["추가", true]);
+  heard.say(1, ["추가", true], ["문구", true]);
   heard.emit("end");
   page.field().heard.compositionend();
   page.type("작성 중");
-  await until("the last IME input and dictation", () => (page.draw(), page.field().value === "작성 중 추가"));
+  await until("the last IME input and dictation", () => (page.draw(), page.field().value === "작성 중 추가 문구"));
   const long = "a".repeat(256 * 1024 - 4);
   page.type(long);
   page.tap();
@@ -2360,7 +2866,7 @@ test("hiding the page or restarting Pi aborts voice input and drops incoming wor
   t.after(() => { delete document.addEventListener; delete document.removeEventListener; document.visibilityState = "visible"; });
   page.tap();
   const [first] = page.running();
-  first.say(0, ["discard", true]);
+  first.say(0, ["discard", false]);
   document.visibilityState = "hidden";
   hidden();
   assert.equal(first.aborted, 1);
@@ -2376,7 +2882,7 @@ test("hiding the page or restarting Pi aborts voice input and drops incoming wor
   assert.deepEqual(sent, []);
 });
 
-test("a stop that the speech service never finishes leaves the draft unchanged", async (t) => {
+test("a stop that the speech service never finishes keeps only confirmed words", async (t) => {
   const page = await dictating(t);
   t.mock.timers.enable({ apis: ["setTimeout"] });
   page.tap();
@@ -2386,7 +2892,7 @@ test("a stop that the speech service never finishes leaves the draft unchanged",
   t.mock.timers.tick(5000);
   assert.equal(heard.aborted, 1);
   assert.match(page.text(), /did not finish/);
-  assert.equal(page.field().value, "typed");
+  assert.equal(page.field().value, "typed kept");
   assert.deepEqual(sent, []);
 });
 
@@ -2596,7 +3102,40 @@ function panel(t, project = "p1", allowed = true) {
   return { view, state, page, all, press, open, choose, restore, actions, type: (data) => view.type(data), hide: () => { document.visibilityState = "hidden"; listener(); } };
 }
 
-test("desktop panel choices belong to a project, not a login, session or a terminal process", async (t) => {
+test("a saved Markdown tab and offset need the same session, terminal access and a fresh receipt", async (t) => {
+  panel(t, null);
+  const old = globalThis.matchMedia;
+  globalThis.matchMedia = () => ({ matches: true });
+  t.after(() => { globalThis.matchMedia = old; stored.delete("oms-panels"); sessionStorage.removeItem("oms-reading"); });
+  const { Console: Desktop } = await import(new URL("console.js?save-docs", ui));
+  const side = new Desktop(() => {}, "doc-one");
+  side.of("p1");
+  side.allowed = true;
+  const file = { id: "abcdef", kind: "markdown", name: "private-name.md" };
+  answer = () => ({ ...file, text: "## private contents" });
+  await side.preview(file);
+  side.selected.top = 325;
+  side.leave();
+  assert.doesNotMatch(sessionStorage.getItem("oms-reading"), /private/);
+  const { Console: Reloaded } = await import(new URL("console.js?resume-docs", ui));
+  const items = new Map([["e", { e: { kind: "assistant", files: [file] } }]]);
+  const sibling = new Reloaded(() => {}, "doc-two");
+  sibling.of("p1"); sibling.allowed = true;
+  sibling.resumeDocs(items);
+  assert.equal(sibling.open, false);
+  const restored = new Reloaded(() => {}, "doc-one");
+  restored.of("p1"); restored.resumeDocs(items);
+  assert.equal(restored.reports.length, 0);
+  restored.allowed = true;
+  restored.resumeDocs(items);
+  await until("restored document", () => restored.selected && !restored.pending);
+  assert.equal(restored.tab, "viewer");
+  assert.equal(restored.selected.page.scrollTop, 325);
+  assert.equal(sent.filter((r) => r.path === "/report").length, 2);
+  restored.close(true);
+});
+
+test("desktop panel choices and widths are independent per session, never a terminal process", async (t) => {
   const old = globalThis.matchMedia;
   const storage = globalThis.localStorage;
   const wide = { matches: true };
@@ -2606,10 +3145,17 @@ test("desktop panel choices belong to a project, not a login, session or a termi
   stored.set("oms-panels", JSON.stringify([["a", true, "unknown"], ["b", "true", "project"], null]));
   const { Console: Desktop } = await import(new URL("console.js?desktop", ui));
   panel(t, null);
-  const view = new Desktop(() => {});
+  const view = new Desktop(() => {}, "one");
   view.of("a");
   assert.equal(view.open, false, "neither the old global choice nor malformed storage is restored");
   view.show("terminal");
+  view.choose(465);
+  const sibling = new Desktop(() => {}, "two");
+  sibling.of("a");
+  assert.deepEqual([sibling.open, sibling.splitWidth], [false, undefined]);
+  sibling.show("project");
+  sibling.choose(620);
+  sibling.leave();
   view.pane = "private-pane";
   view.keys = "private-input";
   view.of("b");
@@ -2620,8 +3166,9 @@ test("desktop panel choices belong to a project, not a login, session or a termi
   assert.deepEqual([view.open, view.tab, view.pane], [true, "terminal", null]);
   assert.doesNotMatch(stored.get("oms-panels"), /private/);
   view.close();
-  const next = new Desktop(() => {});
+  const next = new Desktop(() => {}, "one");
   next.of("a");
+  assert.equal(next.splitWidth, 465);
   assert.deepEqual([next.open, next.tab], [true, "terminal"], "navigation did not save a dismissal");
   next.of("b");
   assert.deepEqual([next.open, next.tab], [false, "project"]);
@@ -2633,6 +3180,14 @@ test("desktop panel choices belong to a project, not a login, session or a termi
   wide.matches = true;
   next.of("a");
   assert.deepEqual([next.open, next.tab], [true, "agents"], "explicit choice before a late project wins");
+  next.of(null);
+  next.show("terminal");
+  next.close(true);
+  next.of("a");
+  const reopened = new Desktop(() => {}, "one");
+  reopened.of("a");
+  assert.equal(reopened.open, false, "closing before the project arrives stays closed");
+  reopened.close();
   assert.deepEqual(sent, [], "restoring a terminal never launches a program");
   globalThis.localStorage = { getItem() { throw Error(); }, setItem() { throw Error(); } };
   next.show("project");
@@ -2640,6 +3195,18 @@ test("desktop panel choices belong to a project, not a login, session or a termi
   next.of("a");
   assert.deepEqual([next.open, next.tab], [true, "project"]);
   next.close();
+});
+
+test("an explicit Terminal choice connects once when the project arrives late", async (t) => {
+  const { view, page, choose, actions } = panel(t, null);
+  page();
+  choose("terminal");
+  assert.deepEqual(actions(), []);
+  view.of("p1");
+  view.of("p1");
+  assert.deepEqual(actions(), ["shells"]);
+  await until("connected", () => view.pane && !view.busy);
+  assert.deepEqual(actions(), ["shells", "open"]);
 });
 
 test("choosing Terminal opens a shell without a second click or a modal, avoids duplicate launch, and keeps distinct sequences", async (t) => {
@@ -2810,7 +3377,7 @@ test("a restored terminal lists only; shell tabs switch by pane id, drop unflush
 });
 
 test("a tab closes its own shell once, never by slot or by replay after a lost reply", async (t) => {
-  const { view, state, page, all, open, type, actions } = panel(t);
+  const { view, state, page, all, open, type, actions, press } = panel(t);
   await open();
   const close = (slot) => all(page(), "button").find((b) => b["aria-label"] === `Close shell ${slot}`).onclick;
   const old = close(1);
@@ -2832,6 +3399,8 @@ test("a tab closes its own shell once, never by slot or by replay after a lost r
   assert.match(view.error, /Could not confirm shell closure/);
   state.down = false;
   await view.read();
+  assert.equal(actions().at(-1), "close", "no implicit retry on a poll");
+  await press("Read the screen again");
   assert.deepEqual(actions().slice(-2), ["close", "view"]);
 });
 
@@ -2885,6 +3454,11 @@ test("an input without an answer is discarded and is not sent again", async (t) 
   type("\r");
   assert.equal(sent.length, 3);
   state.down = false;
+  view.show("agents");
+  view.show("terminal");
+  view.drawn({ querySelector: () => null });
+  assert.equal(sent.length, 3, "switching tabs does not dismiss an uncertain send");
+  assert.match(page().textContent, /may or may not have reached/);
   press("Read the screen again");
   await until("read", () => !view.error);
   assert.deepEqual(sent.map((s) => s.action), ["shells", "open", "type", "view"]);
@@ -3003,10 +3577,11 @@ test("Agents uses just the visible session page, including on a read-only login"
   const { view, all } = panel(t);
   const path = "/projects/p1/runs?session=s-1";
   const run = { session: "s-1", action: "delegate", group: "g1", provider: "sample", task: "Review", status: "running" };
-  answer = (url) => url === path ? { runs: [
+  const goal = { state: "paused", objective: "Build the app", total: 3, verified: 1, max_workers: 2, turns: 4, max_turns: 7 };
+  answer = (url) => url === path ? { goal, runs: [
     { ...run, id: "r1" }, { ...run, id: "r2", status: "succeeded", verified: { passed: false } },
     { ...run, id: "r3", session: "s-10", task: "Another session" }, { ...run, id: "r4", action: "remote", task: "A command" },
-  ], next: "1.r2" } : { runs: [{ ...run, id: "r5", status: "cancelled" }], next: null };
+  ], next: "1.r2" } : { runs: [{ ...run, id: "r2", task: "Stale snapshot" }, { ...run, id: "r5", status: "cancelled" }], next: null };
   const draw = () => { begin(); const node = view.render(false, "s-1"); settle(); return node; };
   assert.equal(draw(), null);
   assert.deepEqual(asked, []);
@@ -3015,10 +3590,14 @@ test("Agents uses just the visible session page, including on a read-only login"
   await until("the two agents", () => runs().length === 3);
   const page = draw();
   assert.deepEqual(runs(), ["#/run/r1", "#/run/r2", "#/run/r4"], "agents first, then what was only run");
-  assert.match(page.textContent, /Team · 2 agents.*running.*check failed.*Commands.*A command/);
+  assert.match(page.textContent, /Goal paused · 1\/3 verified · Parallel limit: 2.*Build the app.*Turns: 4\/7/);
+  assert.match(page.textContent, /Team g1.*running.*check failed.*Commands.*A command/);
   assert.doesNotMatch(page.textContent, /Another session|could not be matched/);
-  all(page, "button").find((b) => b.textContent === "Earlier").onclick();
+  all(page, "button").find((b) => b.textContent === "Load more agents").onclick();
   await until("earlier page", () => draw().textContent.includes("cancelled"));
+  assert.deepEqual(runs(), ["#/run/r1", "#/run/r2", "#/run/r5", "#/run/r4"]);
+  assert.doesNotMatch(draw().textContent, /Stale snapshot/);
+  assert.match(draw().textContent, /check failed/);
   view.close();
   assert.equal(draw(), null);
   assert.deepEqual(asked, [path, `${path}&before=1.r2`]);
@@ -3034,7 +3613,8 @@ test("a run is read in the panel, beside the conversation, and one step back lea
   view.show("agents");
   const press = (href, more = {}) => {
     let kept = true;
-    const a = { getAttribute: () => href, closest: () => a };
+    const a = { getAttribute: () => href, dataset: { key: "r1" }, getBoundingClientRect: () => ({ top: 74 }),
+      closest: (selector) => selector === "a" ? a : selector === ".console-body" ? { getBoundingClientRect: () => ({ top: 40 }) } : null };
     every_node(draw(), (n) => n.className === "inside")[0].onclick({ target: a, preventDefault: () => { kept = false; }, button: 0, ...more });
     return kept;
   };
@@ -3043,6 +3623,7 @@ test("a run is read in the panel, beside the conversation, and one step back lea
   assert.equal(press("#/project/p1"), true, "only runs are read here");
   assert.equal(view.run, null);
   assert.equal(press("#/run/r1"), false);
+  assert.deepEqual(view.returnPoint, { key: "r1", top: 34 });
   await until("it is read", () => /All agents.*Open as a page/.test(draw().textContent) && asked.includes("/runs/r1"));
   view.back();
   assert.equal(view.run, null);
@@ -3156,7 +3737,7 @@ test("the sidebar nests session links with exact current state, status dots, and
   const sessions = [
     { id: "s-ask", pid: 10, project_id: "p1", name: "Review PR", state: "asking", directory: "/work/alpha", last: { at: 50 } },
     { id: "s-idle", pid: 11, project_id: "p1", name: "Scratch", state: "idle", directory: "/work/alpha", last: { at: 40 } },
-    { id: "s-work", pid: 20, project_id: "p2", name: "Build", state: "working", directory: "/work/beta", last: { at: 30 } },
+    { id: "s-work", pid: 20, project_id: "p2", name: "Build", state: "working", compacting: "threshold", directory: "/work/beta", last: { at: 30 } },
     { id: "s-b1", pid: 21, project_id: "p2", name: "Old 1", state: "idle", directory: "/work/beta", last: { at: 20 } },
     { id: "s-b2", pid: 22, project_id: "p2", name: "Old 2", state: "idle", directory: "/work/beta", last: { at: 10 } },
     { id: "s-g1", pid: 30, project_id: "p3", name: "Solo", state: "idle", directory: "/work/gamma" },
@@ -3183,7 +3764,19 @@ test("the sidebar nests session links with exact current state, status dots, and
   const p1Link = row("p1").childNodes[0];
   assert.deepEqual([p1Link.nodeName, p1Link.href, p1Link["aria-current"]], ["a", "#/project/p1", "true"]);
   assert.equal(every_node(p1Link, (n) => n !== p1Link && ["a", "button", "summary", "details"].includes(n.nodeName)).length, 0);
-  assert.equal(row("p1").find("proj-runs").length, 1);
+  assert.equal(row("p1").find("proj-link")[0].find("proj-runs")[0].textContent, "1");
+
+  assert.equal(nav.find("session-more").length, 0);
+  const chosen = [];
+  const menus = draw("p1", true, "s-idle", { sessionMenu: { id: "s-ask", open: (s) => chosen.push(s.id) } });
+  const actions = menus.childNodes.find((n) => n["data-key"] === "p1").find("session-more");
+  assert.deepEqual(actions.map((action) => action["aria-expanded"]), ["true", "false"]);
+  for (const action of actions) {
+    assert.equal(action["aria-haspopup"], "dialog");
+    action.onclick({ currentTarget: { getBoundingClientRect: () => ({}) } });
+  }
+  assert.deepEqual(chosen, ["s-ask", "s-idle"]);
+  assert.ok(menus.find("proj-session").every((link) => !link.find("session-more").length));
 
   // Exact current session gets aria-current="page", siblings do not; dots use existing shape/tone tokens.
   const p1Sessions = row("p1").find("proj-session");
@@ -3196,6 +3789,7 @@ test("the sidebar nests session links with exact current state, status dots, and
 
   // Non-active project with active session: active visible directly, 2+ idle folded in proj-sessions-more.
   assert.deepEqual(row("p2").childNodes.find((n) => n.nodeName === "ul").find("proj-session").map((a) => a.href), ["#/session/s-work"]);
+  assert.match(row("p2").find("proj-session")[0].textContent, /Buildcompacting/);
   const p2More = row("p2").find("proj-sessions-more")[0];
   assert.equal(p2More.open, undefined);
   assert.equal(p2More.childNodes[0].textContent, "More sessions (2)");
@@ -3224,12 +3818,13 @@ test("the sidebar nests session links with exact current state, status dots, and
   assert.equal(row("p1").find("proj-toggle")[0]["aria-expanded"], "false");
   assert.equal(row("p1").find("proj-session").length, 0);
   assert.match(row("p1").find("proj-status")[0].title, /1 asking.*1 run/);
+  assert.match(row("p1").find("proj-runs")[0].title, /1 run in this project.*Excludes queued work and Pi sessions/);
   assert.deepEqual(JSON.parse(stored.get("oms-projs-collapsed")), ["p1"]);
   projects[1].pinned = true;
   button(nav, "Collapse all").onclick();
   assert.equal(nav.find("proj-session").length, 0);
   assert.equal(nav.find("proj-link")[0].href, "#/project/p2");
-  assert.match(row("p2").find("proj-status")[0].title, /1 working/);
+  assert.match(row("p2").find("proj-status")[0].title, /1 compacting/);
   button(nav, "Current only").onclick();
   assert.equal(nav.find("proj-session").length, 2);
   assert.equal(row("p1").find("proj-session")[1]["aria-current"], "page");

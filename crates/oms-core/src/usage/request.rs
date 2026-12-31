@@ -417,6 +417,12 @@ pub struct Summary {
     #[serde(skip_serializing_if = "Option::is_none")]
     unsettled_attempts: Option<Tokens>,
     continuation: Tokens,
+    /// Recorded command results, not agent self-reports or integration verdicts.
+    fresh_checks: super::Share,
+    continuation_checks: super::Share,
+    /// Entire worker runs with a failed command. Overlaps other subsets.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failed_check_workers: Option<Tokens>,
     /// Subsets of worker usage, never added to the total a second time.
     verification: Tokens,
     retry: Tokens,
@@ -481,16 +487,7 @@ pub(super) fn pin<'a>(store: &Store, root: &'a str) -> Result<Pinned<'a>> {
 // close an older snapshot; rotation can leave only a suffix of attempts.
 // Count one whole report when it covers the other, never the sum of both.
 fn reported(r: &super::Ran, subtotal: Option<Usage>) -> Usage {
-    let terminal = Usage {
-        input_tokens: r.input_tokens,
-        output_tokens: r.output_tokens,
-        input_incomplete: r.input_incomplete,
-        output_incomplete: r.output_incomplete,
-        cached_tokens: r.cached_tokens.unwrap_or_default(),
-        cached_tokens_known: r.cached_tokens.map(|_| true),
-        cache_write_tokens: r.cache_write_tokens,
-        credits: r.credits,
-    };
+    let terminal = r.usage();
     let Some(observed) = subtotal else {
         return terminal;
     };
@@ -831,6 +828,20 @@ pub(super) fn collect(
         }
         summary.worker.add(Some(&usage));
         summary.report(Some(&usage));
+        if let Some(passed) = r.verified {
+            let checks = if r.continues.is_some() {
+                &mut summary.continuation_checks
+            } else {
+                &mut summary.fresh_checks
+            };
+            checks.count(passed);
+            if !passed {
+                summary
+                    .failed_check_workers
+                    .get_or_insert_default()
+                    .add(Some(&usage));
+            }
+        }
         if r.continues.is_some() {
             summary.continuation.add(Some(&usage));
         }
@@ -931,6 +942,18 @@ impl Summary {
         } else {
             String::new()
         };
+        let mut checks = String::new();
+        for (label, share) in [
+            ("fresh", &self.fresh_checks),
+            ("follow-up", &self.continuation_checks),
+        ] {
+            if share.of > 0 {
+                checks.push_str(&format!(
+                    " Worker checks ({label}): {}/{} passed.",
+                    share.yes, share.of
+                ));
+            }
+        }
         let endpoints = if self.attempts == 0 {
             String::new()
         } else {
@@ -940,7 +963,7 @@ impl Summary {
             )
         };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}.{missing}{unsettled}{refused}{remote}{endpoints}{gap}{damage}{conflict}{estimates}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}.{missing}{unsettled}{refused}{remote}{endpoints}{checks}{gap}{damage}{conflict}{estimates}",
             self.request_root,
             self.turns,
             self.workers,

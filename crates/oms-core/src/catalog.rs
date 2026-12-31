@@ -248,6 +248,7 @@ fn picks(status: &Status, cfg: &Config) -> BTreeMap<String, Vec<&'static str>> {
     for (profile, tag) in [
         (Profile::Fast, "fast"),
         (Profile::Balanced, "balanced"),
+        (Profile::Scoped, "scoped"),
         (Profile::Deep, "deep"),
     ] {
         let want = Want {
@@ -261,6 +262,7 @@ fn picks(status: &Status, cfg: &Config) -> BTreeMap<String, Vec<&'static str>> {
             main_provider: None,
             author: None,
             resume: false,
+            brief_config: None,
             paid: None,
             local: None,
             local_named: true,

@@ -2,7 +2,7 @@
 // with a message and the next call starts a new one; Pi itself is unaffected.
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import type { Socket } from "node:net";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, statSync, watch } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -25,6 +25,47 @@ function installed(): string {
 
 /** The commit this was installed from, read now: an install replaces the files under a running Pi. */
 export const REVISION = installed();
+
+/** Pi may reuse this module on /new or /resume. Only a confirmed retirement carries over. */
+let retired: string | undefined;
+
+/** Watch the old file, not the directory. install.sh removes it only after registration
+ * succeeds. On rollback it moves the directory back with the same revision inode. */
+export function onUpgrade(ready: () => void, marker = new URL("../revision", import.meta.url)): (() => void) | undefined {
+	if (process.platform !== "linux") return;
+	try {
+		const old = lstatSync(marker);
+		if (!old.isFile() || old.uid !== process.getuid?.() || !old.size || old.size > 128) return;
+		if (retired === marker.href) {
+			const notify = setImmediate(ready).unref();
+			return () => clearImmediate(notify);
+		}
+		let retry: NodeJS.Timeout | undefined, closed = false;
+		const confirm = (left: number) => {
+			if (closed) return;
+			let next;
+			try { next = lstatSync(marker); }
+			catch (error) {
+				// Allow a short replacement gap, never infer success from removal.
+				if (left && (error as NodeJS.ErrnoException).code === "ENOENT") {
+					retry = setTimeout(() => confirm(left - 1), 100).unref();
+				}
+				return;
+			}
+			if (next.isFile() && next.uid === old.uid && next.size > 0 && next.size <= 128 && (old.dev !== next.dev || old.ino !== next.ino)) {
+				retired = marker.href;
+				ready();
+			}
+		};
+		const watcher = watch(marker, { persistent: false }, (event) => {
+			if (event !== "rename") return;
+			watcher.close();
+			confirm(10);
+		});
+		watcher.on("error", () => watcher.close());
+		return () => { closed = true; clearTimeout(retry); watcher.close(); };
+	} catch { return; } // Source checkout or no watch available.
+}
 
 /** Says so when an install has replaced the files this Pi still runs the old ones of. */
 export function replaced(ours = REVISION, now = installed()): string | undefined {

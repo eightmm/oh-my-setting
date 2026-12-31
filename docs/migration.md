@@ -39,7 +39,14 @@ A goal set before 2026-12-20 cannot be read any more: end it in the Agent Hub
 and set it again. An older check without a workspace snapshot tied to its goal
 cannot prove completion; ask Pi to run it again.
 
-After an upgrade, let running work finish and reload Pi in each open session.
+On Linux, interactive Pi sessions with this adapter watch their installed `revision` file.
+When the installer retires the old bundle after successful registration, an idle session
+reloads through Pi's command API. Busy sessions defer while work, a dialog, queued input
+or a draft remains; they check for a minute, then at the next settled turn. If `/new`
+reuses the old extension before it can reload, it checks again in the new session.
+No keystrokes are injected. Sessions predating this support, noninteractive sessions, source checkouts
+and systems without file watches still need `/reload` when idle or a normal restart.
+This reloads Pi resources, not the running Pi executable.
 Older extensions can treat a stale quota timer like a manual resume. New timers
 identify the goal and turn; a core that cannot check them refuses the request.
 Check the goal in the Agent Hub before resuming.

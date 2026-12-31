@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { Consent, PATIENCE } from "../src/consent.ts";
@@ -11,7 +11,7 @@ import { memory } from "../src/memory.ts";
 import { abroad, schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, DELIVERIES, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
-import { binary, body, finish, inHub, onCluster, rig, run, submit, until } from "./rig.ts";
+import { binary, body, crashCore, finish, inHub, onCluster, rig, run, submit, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
 const alive = (pid: string) => /^[^Z]/.test(spawnSync("ps", ["-o", "stat=", "-p", pid]).stdout.toString().trim());
@@ -92,7 +92,7 @@ run("a missing core is a clear tool error, not a crash", async (r) => {
 run("a review goes to another vendor and reports progress", async (r) => {
 	const seen: string[] = [];
 	const result = await r.tool("oms_agents", { action: "review", task: "look" }, undefined, (u) => seen.push(body(u)));
-	assert.match(body(result), /^\[r\w+ · review · claude opus high · succeeded · \d+s\]\nSelected model: opus\nProvider-reported model: served\nIt used no tool[^]*\nText of another agent[^]*\nThe change is fine/);
+	assert.match(body(result), /^\[r\w+ · review · claude sonnet medium · succeeded · \d+s\]\nSelected model: sonnet\nProvider-reported model: served\nIt used no tool[^]*\nText of another agent[^]*\nThe change is fine/);
 	assert.equal(result.details.run.findings[0].severity, "high");
 	assert.match(body(result), /\nFindings, worst first in its report: 1 high, 1 low\.\n/);
 	assert.ok(seen.length > 0);
@@ -139,6 +139,20 @@ run("a failed transcript read does not consume the pending background result", a
 	} finally { broken.mock.restore(); }
 	await r.emit("agent_settled", { aborted: false });
 	await until("unread report", () => r.messages.length === 1);
+	assert.match(r.messages[0]?.message.content, new RegExp(`${id}[^]*succeeded`));
+});
+
+run("reading transcript pages does not consume a pending answer", async (r) => {
+	await r.emit("agent_start");
+	const { details: { run: { id } } } = await r.tool("oms_agents", { action: "ask", task: "FAKE=clean", background: true });
+	await until("terminal run", async () => body(await r.tool("oms_status", {})).includes(`${id} succeeded`));
+	const page = (offset: number) => r.tool("oms_agents", { action: "result", id, transcript: true, offset }).then(body);
+	assert.match(await page(0), /continue with offset/);
+	assert.match(await page(1_000_000), /nothing after this offset/);
+	assert.equal(r.messages.length, 0);
+	// Leaving flushes even a report still waiting for company.
+	await r.emit("session_shutdown", { reason: "quit" });
+	assert.equal(r.messages.length, 1, "the final report was never read");
 	assert.match(r.messages[0]?.message.content, new RegExp(`${id}[^]*succeeded`));
 });
 
@@ -511,6 +525,28 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	assert.match(checked, sealed ? /\nIts verify command passed in its copy: grep -q changed a\.txt\n/ : /\nverify did not run: /);
 });
 
+run("after inspecting a patch, a short correction continues its writer and reruns its check", async (r) => {
+	const first = await r.tool("oms_agents", { action: "delegate", provider: "codex", task: "original requirement FAKE=edit", write: true, verify: "grep -q changed a.txt" });
+	const { id } = first.details.run;
+	assert.match(body(first), new RegExp(`Revise: oms_agents delegate id ${id}, task = corrections only`));
+	assert.match(body(await r.tool("oms_changes", { id })), /\+changed/);
+	const next = await r.tool("oms_agents", { action: "delegate", id, task: "also b FAKE=put PUT=b.txt" });
+	assert.equal(next.details.run.continues, id);
+	assert.match(r.calls()[1]!, /resume s-codex/);
+	const sent = readFileSync(join(r.home, "task.codex"), "utf8");
+	assert.match(sent, /also b/);
+	assert.doesNotMatch(sent, /original requirement/);
+	const revision = body(await r.tool("oms_changes", { id: next.details.run.id }));
+	assert.match(revision, /\+changed/);
+	assert.match(revision, /\+\+\+ b\/b\.txt/);
+	if (spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0) {
+		assert.equal(next.details.run.verified?.command, "grep -q changed a.txt");
+		assert.equal(next.details.run.verified?.passed, true);
+	} else assert.match(body(next), /verify did not run/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+	assert.equal(r.calls().length, 2);
+});
+
 run("delegate rejects a verify it cannot run instead of dropping it", async (r) => {
 	const delegate = (params: object) => r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", ...params });
 	await assert.rejects(delegate({ verify: "true" }), /`verify` belongs to a write run/);
@@ -528,7 +564,7 @@ run("a writer that stops before its check keeps the patch behind a warning", asy
 });
 
 // A verify runs only in the OMS sandbox.
-for (const [outcome, verify] of [["failed", "exit 6"], ["passed", "grep -q changed a.txt"]] as const) {
+for (const [outcome, verify] of [["failed", "echo diagnostic; exit 6"], ["passed", "grep -q changed a.txt"]] as const) {
 	test(`a patch whose verify ${outcome} is not offered for application before inspection`, { skip: spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status !== 0 }, async () => {
 		const r = rig();
 		try {
@@ -540,6 +576,11 @@ for (const [outcome, verify] of [["failed", "exit 6"], ["passed", "grep -q chang
 			assert.deepEqual(next_actions[0].args, { id });
 			if (outcome === "failed") {
 				await assert.rejects(r.tool("oms_changes", { id, action: "apply" }), /verify command .* failed/);
+				assert.match(body(result), /\ndiagnostic\n/);
+				const receipt = body(await r.tool("oms_agents", { action: "result", id, verdict: "rejected" }));
+				assert.match(receipt, /verify command .*failed[^]*offset 0/);
+				assert.doesNotMatch(receipt, /\ndiagnostic\n/);
+				assert.match(body(await r.tool("oms_agents", { action: "result", id, offset: 0 })), /\ndiagnostic\n/);
 			}
 			assert.match(body(await r.tool("oms_changes", { id })), /\+changed/);
 			assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
@@ -555,28 +596,6 @@ for (const [outcome, verify] of [["failed", "exit 6"], ["passed", "grep -q chang
 			await r.close();
 		}
 	});
-}
-
-function crashCore() {
-	// OMS_TEST_BIN may be a renamed release. Never signal by process name.
-	const children = readFileSync(`/proc/self/task/${process.pid}/children`, "utf8").trim().split(/\s+/);
-	const exe = realpathSync(binary);
-	const cores = children.filter(id => {
-		try { return realpathSync(`/proc/${id}/exe`) === exe; } catch { return false; }
-	});
-	assert.equal(cores.length, 1);
-	const core = Number(cores[0]);
-	const start = () => {
-		const stat = readFileSync(`/proc/${core}/stat`, "utf8");
-		const fields = stat.slice(stat.lastIndexOf(") ") + 2).split(" ");
-		assert.equal(Number(fields[1]), process.pid);
-		assert.ok(fields[19]);
-		return fields[19];
-	};
-	const ticks = start();
-	assert.equal(realpathSync(`/proc/${core}/exe`), exe);
-	assert.equal(start(), ticks);
-	process.kill(core, "SIGKILL");
 }
 
 run("a lost core without workers reconnects for the turn receipt alone", async (r) => {
@@ -1186,7 +1205,12 @@ run("the status names what waits, other sessions and what fills the context", as
 	});
 	r.ctx.getContextUsage = () => ({ tokens: null, contextWindow: 400_000, percent: null });
 	const parts = body(await r.tool("oms_status", { about: "context" }));
-	assert.match(parts, /context use unknown of 400k tokens[^]*Estimated parts[^]*system prompt: 50\n {2}project instructions: 20\n {2}skills: 30\n {2}schemas of 10 tools: [\d.]+k?\n {2}user: 10\n/);
+	// With no machines configured, the previously declared tool is now hidden.
+	// The rig has Bash and all direct OMS tools, without tool_search.
+	assert.equal(r.tools.oms_machines.exposure, "hidden");
+	const direct = Object.values(r.tools).filter((t) => t.exposure !== "hidden");
+	assert.equal(Number(/schemas of (\d+) tools:/.exec(parts)?.[1]), 1 + direct.length);
+	assert.match(parts, /context use unknown of 400k tokens[^]*Estimated parts[^]*system prompt: 50\n {2}project instructions: 20\n {2}skills: 30\n {2}schemas of \d+ tools: [\d.]+k?\n {2}user: 10\n/);
 	assert.match(parts, /command output: 2.5k\n {2}worker reports: 1k\nLargest[^\n]*\n {2}2k bash: cargo test\n {2}1k oms-result: w+…\n/);
 	// Reading a group's report or a command by id costs the same category as
 	// receiving it automatically, even though the tool names are different.
@@ -1789,10 +1813,11 @@ test("a failed delivery receipt is told in its own session, never in the one tha
 	let here = true;
 	const guard = () => () => assert.ok(here, "Session changed");
 	const { fired } = schedules(pi as never, core as never, () => false, () => true, () => false, guard, new Consent(new Map(), { session: () => "s", minutes: async () => 0, withdraw: () => {} }));
-	const ctx = { sessionManager: { getSessionId: () => "here", getBranch: () => branch }, ui: { notify: (note: string) => notes.push(note) } };
+	const ctx = { isIdle: () => true, sessionManager: { getSessionId: () => "here", getBranch: () => branch }, ui: { notify: (note: string) => notes.push(note) } };
 	const schedule = { id: "s1", session: "here", created_at: 1, when: { kind: "every", minutes: 5 }, do: { kind: "remind", text: "stretch" } };
 	for (const due of [1, 2]) fired({ schedule, fire: { due, outcome: "reminded" } } as never, ctx as never);
-	assert.equal(receipts.length, 2);
+	await until("both are sent", () => receipts.length === 2);
+	assert.equal(branch.length, 1);
 	for (const fail of receipts) {
 		fail(new Error("another process holds the schedules"));
 		await new Promise((next) => setImmediate(next));
@@ -1821,6 +1846,57 @@ run("a core that a worker keeps alive tells an end again that no session kept", 
 	await r.replace("resume", "session-1");
 	await until("it is told again", () => told().length === 2);
 	writeFileSync(join(r.home, "open"), "");
+});
+
+run("reminders that came due while nobody listened start one turn together, each schedule once", async (r) => {
+	r.ctx.mode = "rpc";
+	const file = join(r.home, ".local/state/oms/schedules/book.json");
+	const told = () => r.messages.filter((m) => m.message.customType === "oms-schedule");
+	const waiting = () => JSON.parse(readFileSync(file, "utf8")).schedules.flatMap((s: { pending: number[] }) => s.pending).length;
+	const now = Math.floor(Date.now() / 1000);
+	// As the book of 2026-12-30 held them: 47 fires of one that repeats, and others, for a session that came back days later.
+	const often = Array.from({ length: 47 }, (_, i) => now - 170_000 + i * 1800);
+	assert.match(body(await r.tool("oms_schedule", { action: "add", in_minutes: 30, remind: "makes the book" })), /^Scheduled/);
+	const book = JSON.parse(readFileSync(file, "utf8"));
+	const kept = (id: string, dues: number[], when: object, text: string) => ({
+		...book.schedules[0], id, when, do: { kind: "remind", text }, state: "done", why: "it fired",
+		created_at: now - 200_000, ended_at: now, next_due: null, fires: dues.length, pending: dues,
+		history: dues.map((due) => ({ due, at: due, late_secs: 0, outcome: "reminded", run: null, status: null, note: null, count: 1 })),
+	});
+	book.schedules = [kept("sa1", often, { kind: "every", minutes: 30, from: often[0]! }, "go on with it"), kept("sa2", [now - 100_000], { kind: "at", at: now - 100_000 }, "look at the result")];
+	// One that comes due while the model works waits for it, too.
+	r.ctx.isIdle = () => false;
+	writeFileSync(file, JSON.stringify(book));
+	await r.tool("oms_schedule", { action: "list" });
+	await new Promise((next) => setTimeout(next, 1100));
+	assert.equal(told().length, 0);
+	r.ctx.isIdle = () => true;
+	await until("they arrive", () => told().length > 0);
+	await new Promise((next) => setTimeout(next, 1100));
+	assert.equal(told().length, 1, "one message is one turn");
+	const { message, options } = told()[0]!;
+	assert.deepEqual(options, { deliverAs: "followUp", triggerTurn: true });
+	assert.equal(message.content.match(/go on with it/g)?.length, 1);
+	assert.match(message.content, /^\[OMS schedule sa1, every 30 min, set [^;]+; came due 47 times, last \d\d-\d\d \d\d:\d\d\]\n/);
+	assert.match(message.content, /\n\n\[OMS schedule sa2, once at [^;]+\]\nReminder set earlier in this session:\n\| look at the result$/);
+	// The one message is the receipt of every fire.
+	assert.equal(waiting(), 48);
+	r.ctx.sessionManager.getBranch = () => [{ ...message, type: "custom_message" }];
+	await r.emit("agent_settled", { aborted: false });
+	await until("all are marked as told", () => waiting() === 0);
+	assert.equal(told().length, 1);
+
+	// Left while one waits for the model: the book keeps it, and the session that comes back gets it with its turn.
+	r.ctx.isIdle = () => false;
+	writeFileSync(file, JSON.stringify({ ...book, schedules: [kept("sa3", [now - 10], { kind: "at", at: now - 10 }, "one more")] }));
+	await r.tool("oms_schedule", { action: "list" });
+	await new Promise((next) => setTimeout(next, 1100));
+	await r.replace("new", "session-2");
+	assert.deepEqual([told().length, waiting()], [1, 1]);
+	r.ctx.isIdle = () => true;
+	await r.replace("resume", "session-1");
+	await until("it is told again", () => told().length === 2);
+	assert.deepEqual(told()[1]?.options, { deliverAs: "followUp", triggerTurn: true });
 });
 
 run("a handoff takes along the ends of more runs than the core answers at once", async (r) => {
@@ -2092,6 +2168,28 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	assert.match(r.notes.at(-1) ?? "", /not done because you went on/);
 	await r.command("handoff");
 	assert.match(r.notes.at(-1) ?? "", /Ask for it in your own words/);
+});
+
+run("a fork needs this session, a current question, an unchanged branch and explicit confirmation", async (r) => {
+	let leaf = "tip";
+	let count = 0;
+	r.ctx.mode = "tui";
+	r.ctx.ui.setWidget = () => {};
+	r.ctx.hasPendingMessages = () => false;
+	r.ctx.sessionManager.getLeafId = () => leaf;
+	r.ctx.sessionManager.getBranch = () => [{ id: "question", type: "message", message: { role: "user" } }];
+	r.ctx.fork = async (id: string, opts: unknown) => { count++; assert.equal(id, "question"); assert.deepEqual(opts, { position: "before" }); };
+	r.ctx.ui.confirm = async () => true;
+	await r.command("fork another question");
+	await r.command("fork session-1 missing");
+	r.ctx.ui.confirm = async () => false;
+	await r.command("fork session-1 question");
+	r.ctx.ui.confirm = async () => { leaf = "changed"; return true; };
+	await r.command("fork session-1 question");
+	assert.equal(count, 0);
+	r.ctx.ui.confirm = async () => true;
+	await r.command("fork session-1 question");
+	assert.equal(count, 1);
 });
 
 run("a handoff in place needs known context and space for a reply", async (r) => {
