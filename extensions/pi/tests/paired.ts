@@ -85,6 +85,7 @@ const plain = ({ tools, ...counts }: Gap) => ({ tools: Object.fromEntries(tools)
  * to credit a useful delegation. No free-form model output goes in a row. */
 export class Trial {
 	answer = "";
+	finalReply = false;
 	requests = 0;
 	reported = 0;
 	input = 0;
@@ -213,7 +214,11 @@ export class Trial {
 		if (type === "message_end" && message?.role === "custom" && message.customType === "oms-result" && Array.isArray(message.details?.runs)) {
 			for (const run of message.details.runs.slice(0, 512)) this.delivered(run, ms, "notice");
 		}
+		if (type === "agent_start") this.finalReply = false;
 		if (type === "message_end" && message?.role === "assistant") {
+			// A successful retry may replace an error. A quiet Pi after an
+			// exhausted retry, truncated reply or last tool call is not success.
+			this.finalReply = message.stopReason === "stop";
 			this.requests++;
 			const field = (s: unknown) => typeof s === "string" && /^[\w.-][\w./:-]{0,127}$/.test(s) && !s.includes("://");
 			if (field(message.provider) && field(message.model) && this.mainModels.size < 64) {
@@ -817,6 +822,7 @@ export async function pilot(task: Task, arm: typeof arms[number], root: string, 
 			clearInterval(idle);
 		}
 		const wallMs = Date.now() - start;
+		if (!t.finalReply) error ??= "no completed final reply";
 		if (task.id === "v07" && (sentMs === undefined || ackMs === undefined || visibleMs === undefined))
 			error ??= "scope correction not observed";
 		const all = records(runs);

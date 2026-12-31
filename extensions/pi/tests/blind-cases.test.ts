@@ -1179,6 +1179,26 @@ test("a worker row reports patch presence, partial application and verification 
 		assert.ok(!said.includes(secret), `the row leaked ${secret}`);
 });
 
+test("a quiet failure cannot inherit a passing file check or a previous answer", () => {
+	const t = new Trial(tasks[0]!);
+	const reply = (stopReason: string) => t.observe({ type: "message_end", message: {
+		role: "assistant", stopReason, content: [], errorMessage: "private", usage: { input: 7, output: 1, cacheRead: 0, cacheWrite: 0 },
+	} }, 10);
+	for (const reason of ["length", "toolUse", "aborted", "error"]) {
+		reply("stop");
+		assert.equal(t.finalReply, true);
+		t.observe({ type: "agent_start" }, 5);
+		assert.equal(t.finalReply, false);
+		reply(reason);
+		t.observe({ type: "agent_settled", aborted: false }, 12);
+		assert.equal(t.finalReply, false);
+	}
+	reply("stop");
+	assert.equal(t.finalReply, true, "a retry can finish the work");
+	assert.equal(t.input, 9 * 7, "failures still count");
+	assert.doesNotMatch(JSON.stringify(t.evidence()), /private/);
+});
+
 test("pilot diagnostics distinguish zero-message_end failure stages without leaking payloads", () => {
 	// 1. Hung before handshake ack
 	const beforeHandshake = new PilotTrace();
