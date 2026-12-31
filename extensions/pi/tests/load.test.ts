@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
+import { Core } from "../src/core.ts";
 import { sandboxed } from "../src/worker.ts";
 import { pilotCommand } from "./pilot-files.ts";
 import { ask, binary, type Call, dial, finish, launch, look, model, onCluster, type Request, rig, shortState, start, until } from "./rig.ts";
@@ -2224,6 +2225,16 @@ test("a controlled Pi RPC worker takes steering during the same run, with only r
 		assert.match(brief, /untrusted data.*> inspect a.txt.*> only the greeting.*> clean result.*Current request:.*check punctuation/);
 		assert.doesNotMatch(brief, /"role":"tool"|read_file.*a.txt.*tool_call_id/);
 		assert.equal(brief.split("clean result").length, 2);
+		// A separate core must make the same decision for an equivalent path,
+		// but a read-only verify must never get the author's continuation brief.
+		const core = new Core({ onNotice() {}, onRecovered() {}, onLost() {}, command: binary });
+		try {
+			const follow = { continue_run: id, cwd: `${r.repo}/.`, session: result.session, task: "check" };
+			const route = await core.call("route.resolve", { ...follow, action: "ask" });
+			assert.match(JSON.stringify(route.candidates), /fresh local session with a brief/);
+			await assert.rejects(core.call("route.resolve", { ...follow, action: "verify", mode: "read_only" }), /no provider session/);
+			await assert.rejects(core.call("route.resolve", { ...follow, action: "ask", cwd: r.home }), /no provider session/);
+		} finally { await core.close(); }
 		const latest = revision.details.run.id;
 		const third = await r.tool("oms_agents", {action: "ask", id: latest, task: "now check spelling"});
 		assert.equal(third.details.run.continues, latest);

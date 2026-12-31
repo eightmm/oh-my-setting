@@ -503,6 +503,7 @@ impl Manager {
         if let Some(id) = &req.continue_run {
             let id = id.clone();
             let cwd = crate::directory(&req.cwd)?;
+            req.cwd = cwd.display().to_string();
             let old = self.get(&id)?;
             self.at_home(&old, &cwd).await?;
             if let super::admission::Resume::Context = self.resumable(&id, old, &mut req, None)? {

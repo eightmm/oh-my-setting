@@ -642,12 +642,13 @@ impl Manager {
             && kind.is_some_and(|(login, _)| login.kind == Kind::Pi)
             && old.status == RunStatus::Succeeded
             && !old.served_mismatch
-            && old.session.is_some()
+            && old.session.as_ref().is_some_and(|s| !s.trim().is_empty())
             && old.session == req.session
             && old.cwd == req.cwd
             && old.model.is_some()
             && req.model == old.model
             && old.action != Action::Verify
+            && req.action != Action::Verify
             && !old.summary.trim().is_empty()
             && let Some(config) = old.local_config.take()
         {
