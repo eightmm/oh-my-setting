@@ -979,18 +979,15 @@ pub(crate) async fn uncovered(
 }
 
 /// Puts a patch on exactly the files it was made from, so that every hunk is in
-/// its place. Only the private index `env` names is written.
-pub(crate) async fn patched(
-    repo: &Path,
-    base: &str,
-    patch: &Path,
-    env: &[(&str, &Path)],
-) -> Result<()> {
+/// its place. Return the tree made in the private index, not a re-diff of it.
+pub(crate) async fn patched(repo: &Path, base: &str, patch: &Path, index: &Path) -> Result<String> {
+    let env = &[("GIT_INDEX_FILE", index)];
     git(repo, &["read-tree", base], env).await?;
     let patch = patch.display().to_string();
     let args = ["apply", "--cached", "--whitespace=nowarn"];
     let args = [&args[..], &["--no-ignore-whitespace", &patch]].concat();
-    git(repo, &args, env).await.map(drop)
+    git(repo, &args, env).await?;
+    Ok(git(repo, &["write-tree"], env).await?.trim().into())
 }
 
 /// Git accepts a patch truncated between files. Replay it into a separate index
@@ -1002,10 +999,7 @@ pub(crate) async fn check_patch(
     index: &Path,
     expected: &str,
 ) -> Result<()> {
-    let env = [("GIT_INDEX_FILE", index)];
-    patched(repo, base, patch, &env).await?;
-    let actual = git(repo, &["write-tree"], &env).await?;
-    if actual.trim() != expected.trim() {
+    if patched(repo, base, patch, index).await? != expected.trim() {
         return Err(Failure::invalid(
             "the patch does not reproduce the complete tree",
         ));

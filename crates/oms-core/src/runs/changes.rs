@@ -42,7 +42,6 @@ impl Manager {
     pub(super) async fn files_of(
         &self,
         author: &RunRecord,
-        at: &Path,
     ) -> Result<Option<(workspace::Base, String)>> {
         let of = &author.id;
         let Some(patch) = author.patch.as_deref() else {
@@ -61,32 +60,25 @@ impl Manager {
             commit: commit.trim().to_string(),
             ..Default::default()
         };
-        let (index, out) = (at.with_extension("of-index"), at.with_extension("of.patch"));
-        let stacked = base.stack(&repo, &[Path::new(patch)], &index, &out).await;
-        let _ = std::fs::remove_file(&out);
-        let stacked = stacked.map_err(|e| {
-            Failure::invalid(format!(
-                "the files run {of} started from could not be made: {}",
-                e.message
-            ))
-        });
-        match stacked? {
-            (files, misfits) if misfits.iter().all(Option::is_none) => {
-                if let Some(expected) = &author.patch_identity
-                    && (expected.base != base.commit
-                        || expected.tree != workspace::tree(&repo, &files.commit).await?)
-                {
-                    return Err(Failure::invalid(
-                        "the worker patch no longer matches its recorded change",
-                    ));
-                }
-                Ok(Some((files, base.commit)))
-            }
-            (_, misfits) => Err(Failure::invalid(format!(
-                "the patch of run {of} does not fit the files it started from: {}",
-                misfits.into_iter().flatten().collect::<Vec<_>>().join("; ")
-            ))),
+        // Only a batch needs a combined patch. For one author, reconstruct
+        // the complete tree once and commit that exact object after checking it.
+        let index = history::Temp::new(&self.store.history());
+        let tree = workspace::patched(&repo, &base.commit, Path::new(patch), &index.0)
+            .await
+            .map_err(|e| {
+                Failure::invalid(format!(
+                    "the patch of run {of} does not fit the files it started from: {}",
+                    e.message
+                ))
+            })?;
+        if let Some(expected) = &author.patch_identity
+            && (expected.base != base.commit || expected.tree != tree)
+        {
+            return Err(Failure::invalid(
+                "the worker patch no longer matches its recorded change",
+            ));
         }
+        Ok(Some((base.with_tree(&repo, &tree).await?, base.commit)))
     }
 
     /// The runs that `id` goes on with, itself first. A lost one ends the row.
@@ -703,6 +695,9 @@ impl Manager {
         }
         let history = self.history(&ask.cwd).await?;
         let step = self.step(&history, &ask.id).await?;
+        if ask.dry_run {
+            return history.revert(step, ask).await;
+        }
         // Before the new entry, which can push the oldest one out.
         let moved = history.patch_of(&ask.id, ask.forward);
         let done = history.revert(step, ask).await?;

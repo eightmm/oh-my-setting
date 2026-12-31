@@ -765,14 +765,12 @@ impl History {
             ))
         })?;
         let index = Temp::new(&self.dir);
-        let env = [("GIT_INDEX_FILE", &*index.0)];
-        workspace::patched(&self.root, &before, patch, &env).await?;
-        let after = git(&self.root, &["write-tree"], &env).await?;
+        let after = workspace::patched(&self.root, &before, patch, &index.0).await?;
         Ok(Step {
             check: Integration::NotRequested,
             label,
             before,
-            after: after.trim().into(),
+            after,
             by_tool: HashSet::new(),
             left_out: Vec::new(),
             moved: Vec::new(),

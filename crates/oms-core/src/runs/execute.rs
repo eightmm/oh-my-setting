@@ -92,10 +92,7 @@ impl Manager {
                     ),
                 };
                 if let Some(of) = call.req.of.as_deref().filter(|_| base.is_none()) {
-                    base = self
-                        .files_of(&self.get(of)?, &at)
-                        .await?
-                        .map(|(files, _)| files);
+                    base = self.files_of(&self.get(of)?).await?.map(|(files, _)| files);
                 }
                 // Goes on from what an earlier run left, and returns that too.
                 let mut whole = None;
@@ -105,7 +102,7 @@ impl Manager {
                     if self.in_place(&first).await {
                         left = "The changes so far were put into the original, and your copy \
                                 holds its files as they are now";
-                    } else if let Some((files, original)) = self.files_of(&first, &at).await? {
+                    } else if let Some((files, original)) = self.files_of(&first).await? {
                         base = Some(files);
                         whole = Some((first.id, original));
                         left = "The changes so far are in your copy, committed";

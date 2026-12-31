@@ -2850,6 +2850,23 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
         String::from_utf8_lossy(&shown.stdout).contains("token counts are partial"),
         "{shown:?}"
     );
+    // A valid prefix applies cleanly but omits the second file. Neither
+    // verification nor a correction may start from that incomplete tree.
+    let patch = Path::new(author["patch"].as_str().unwrap());
+    let original = fs::read_to_string(patch).unwrap();
+    let (partial, _) = original.split_once("\ndiff --git ").unwrap();
+    fs::write(patch, format!("{partial}\n")).unwrap();
+    let calls = rig.model_calls().len();
+    for request in [verify(json!({})), json!({"continue_run":of})] {
+        let failed = c.finish("FAKE=look", request);
+        assert_eq!(failed["status"], "failed", "{failed}");
+        assert_eq!(
+            failed["error"]["message"],
+            "the worker patch no longer matches its recorded change"
+        );
+    }
+    assert_eq!(rig.model_calls().len(), calls);
+    fs::write(patch, original).unwrap();
     // Files that are not the author's are never checked in its name.
     let dir = Path::new(other["patch"].as_str().unwrap())
         .parent()
