@@ -911,7 +911,7 @@ pub(crate) struct Recent {
     store: Store,
     action: Action,
     mode: Mode,
-    runs: std::sync::OnceLock<Vec<Observation>>,
+    runs: std::sync::OnceLock<HashMap<RouteKey, Vec<Observation>>>,
     kind: Option<String>,
     scores: std::sync::OnceLock<HashMap<RouteKey, Evidence>>,
 }
@@ -937,16 +937,19 @@ impl Recent {
     /// Reads the ledger now, away from the async threads.
     pub(crate) async fn load(self) -> crate::types::Result<Self> {
         crate::blocking(move || {
-            self.runs();
+            self.routes();
             Ok(self)
         })
         .await
     }
 
-    fn runs(&self) -> &[Observation] {
+    // Group only after corrections and retirements. Ranking, admission and
+    // dry-run costs share the route normalization, not just the file read.
+    fn routes(&self) -> &HashMap<RouteKey, Vec<Observation>> {
         self.runs.get_or_init(|| {
             let now = crate::now();
-            history(&self.store, now - 4 * WEEK, |r| {
+            let mut routes = HashMap::new();
+            for observation in history(&self.store, now - 4 * WEEK, |r| {
                 r.action == self.action
                     && r.mode == self.mode
                     && !r.status.is_live()
@@ -954,95 +957,94 @@ impl Recent {
                     && r.created <= r.finished
                     && r.finished <= now
                     && r.task_kind.as_deref() != Some(TRIAL)
-            })
-            .collect()
+            }) {
+                if let Some(key) = route_key(&observation.0) {
+                    routes.entry(key).or_insert_with(Vec::new).push(observation);
+                }
+            }
+            routes
         })
     }
 
     /// Admission hint only. Use whole-run reports from the same route, action
     /// and mode; never invent a tokenizer or a price for an unseen model.
     pub(crate) fn estimated_tokens(&self) -> HashMap<RouteKey, u64> {
-        let mut samples = HashMap::new();
-        for (key, r, _, _) in self.routes() {
-            if r.input_tokens > 0
-                && !r.input_incomplete
-                && !r.output_incomplete
-                && let Some(n) = r.input_tokens.checked_add(r.output_tokens)
-            {
-                let (all, fresh) = samples
-                    .entry(key)
-                    .or_insert_with(|| (Vec::new(), Vec::new()));
-                all.push(n);
-                if r.status == RunStatus::Succeeded
-                    && r.continues.is_none()
-                    && r.fallbacks == 0
-                    && self
-                        .kind
-                        .as_deref()
-                        .is_none_or(|kind| r.task_kind.as_deref() == Some(kind))
+        let mut estimates = HashMap::new();
+        for (key, runs) in self.routes() {
+            let (mut all, mut fresh) = (Vec::new(), Vec::new());
+            for (r, ..) in runs {
+                if r.input_tokens > 0
+                    && !r.input_incomplete
+                    && !r.output_incomplete
+                    && let Some(n) = r.input_tokens.checked_add(r.output_tokens)
                 {
-                    fresh.push(n);
+                    all.push(n);
+                    if r.status == RunStatus::Succeeded
+                        && r.continues.is_none()
+                        && r.fallbacks == 0
+                        && self
+                            .kind
+                            .as_deref()
+                            .is_none_or(|kind| r.task_kind.as_deref() == Some(kind))
+                    {
+                        fresh.push(n);
+                    }
                 }
             }
-        }
-        samples
-            .into_iter()
-            .filter(|(_, (all, _))| all.len() >= ENOUGH as usize)
-            .map(|(key, (mut all, mut fresh))| {
+            if all.len() >= ENOUGH as usize {
                 // Cheap failures must not drown out the cost of doing the work.
                 // Never lower an existing reservation or add the two samples.
                 let mut estimate = median(&mut all);
                 if fresh.len() >= ENOUGH as usize && fresh.len() < all.len() {
                     estimate = estimate.max(median(&mut fresh));
                 }
-                (key, estimate)
-            })
-            .collect()
-    }
-
-    /// Those with a model and times that make sense.
-    fn routes(&self) -> impl Iterator<Item = (RouteKey, &Ran, Option<Verdict>, bool)> {
-        self.runs().iter().filter_map(|(r, verdict, applied)| {
-            Some((route_key(r)?, r.as_ref(), *verdict, *applied))
-        })
+                estimates.insert(key.clone(), estimate);
+            }
+        }
+        estimates
     }
 }
 
 pub(crate) fn costs(recent: &Recent) -> RouteCosts {
     let mut costs = HashMap::new();
-    for (key, r, verdict, _) in recent.routes() {
-        if recent.kind.is_some() && r.task_kind.as_deref() != recent.kind.as_deref() {
-            continue;
-        }
-        let cost = costs.entry(key).or_insert_with(Cost::default);
-        // Only compare fresh, single-route work of the requested kind.
-        if recent.kind.is_some()
-            && r.continues.is_none()
-            && r.fallbacks == 0
-            && let Some(accepted) = adoption(r, verdict)
-        {
-            if let Some(level) = &r.selected_effort
-                && level.len() <= 24
-                && identifier(level)
+    for (key, runs) in recent.routes() {
+        let mut cost = Cost::default();
+        for (r, verdict, _) in runs {
+            if recent.kind.is_some() && r.task_kind.as_deref() != recent.kind.as_deref() {
+                continue;
+            }
+            // Only compare fresh, single-route work of the requested kind.
+            if recent.kind.is_some()
+                && r.continues.is_none()
+                && r.fallbacks == 0
+                && let Some(accepted) = adoption(r, *verdict)
             {
-                cost.efforts
-                    .entry(level.clone())
-                    .or_default()
-                    .count(accepted);
+                if let Some(level) = &r.selected_effort
+                    && level.len() <= 24
+                    && identifier(level)
+                {
+                    cost.efforts
+                        .entry(level.clone())
+                        .or_default()
+                        .count(accepted);
+                }
+                if r.input_tokens > 0 {
+                    cost.judged.count(accepted);
+                    Usage::record(&mut cost.tokens, r.usage());
+                }
             }
-            if r.input_tokens > 0 {
-                cost.judged.count(accepted);
-                Usage::record(&mut cost.tokens, r.usage());
+            cost.elapsed.push((r.finished - r.created) as u64);
+            cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
+            // Older rows used zero for an absent provider report.
+            if r.input_tokens != 0 && !r.input_incomplete {
+                cost.input.push(r.input_tokens);
             }
         }
-        cost.elapsed.push((r.finished - r.created) as u64);
-        cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
-        // Older rows used zero for an absent provider report.
-        if r.input_tokens != 0 && !r.input_incomplete {
-            cost.input.push(r.input_tokens);
+        if !cost.elapsed.is_empty() {
+            costs.insert(key.clone(), cost.describe());
         }
     }
-    costs.into_iter().map(|(k, c)| (k, c.describe())).collect()
+    costs
 }
 
 /// Which runs of a route its evidence counts. Each includes the ones before it.
@@ -1199,31 +1201,31 @@ const ENOUGH: u32 = 8;
 fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<RouteKey, Evidence> {
     let wanted = task_kind.filter(|s| category(s)).map(|s| (s, family(s)));
     // Exact, related, all: a run counts in its own scope and the wider ones.
-    let mut routes: HashMap<RouteKey, [Observations; 3]> = HashMap::new();
-    for (key, r, verdict, applied) in recent.routes() {
-        let narrowest = match (&wanted, r.task_kind.as_deref()) {
-            (Some((name, _)), Some(kind)) if kind == *name => 0,
-            (Some((_, like)), Some(kind)) if family(kind) == *like => 1,
-            _ => 2,
-        };
-        for scope in &mut routes.entry(key).or_default()[narrowest..] {
-            scope.count(r, verdict, applied);
-        }
-    }
-    let enough = |o: &Observations| o.evidence.adopted.of >= ENOUGH;
-    routes
-        .into_iter()
-        .map(|(key, [exact, related, all])| {
-            let e = if enough(&exact) {
-                exact.finish(Scope::Exact)
-            } else if enough(&related) {
-                related.finish(Scope::Related)
-            } else {
-                all.finish(Scope::ActionMode)
+    let mut scores = HashMap::new();
+    for (key, runs) in recent.routes() {
+        let mut scopes: [Observations; 3] = Default::default();
+        for (r, verdict, applied) in runs {
+            let narrowest = match (&wanted, r.task_kind.as_deref()) {
+                (Some((name, _)), Some(kind)) if kind == *name => 0,
+                (Some((_, like)), Some(kind)) if family(kind) == *like => 1,
+                _ => 2,
             };
-            (key, e)
-        })
-        .collect()
+            for scope in &mut scopes[narrowest..] {
+                scope.count(r, *verdict, *applied);
+            }
+        }
+        let enough = |o: &Observations| o.evidence.adopted.of >= ENOUGH;
+        let [exact, related, all] = scopes;
+        let e = if enough(&exact) {
+            exact.finish(Scope::Exact)
+        } else if enough(&related) {
+            related.finish(Scope::Related)
+        } else {
+            all.finish(Scope::ActionMode)
+        };
+        scores.insert(key.clone(), e);
+    }
+    scores
 }
 
 fn ended(r: &Ran, now: i64) -> bool {
