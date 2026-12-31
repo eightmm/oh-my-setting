@@ -4702,11 +4702,10 @@ index. No prompt asks for a worker. The original set of 60 stays unchanged.
 not establish a discovery. Check the worker request and what was learned
 before crediting a subsequent delegation.
 
-`strict` includes every unexpected file. For these three cases only, `passed`
-also accepts newly added JS test or spec files at the top level or directly
-under src, test, tests or __tests__. They are recorded in `addedTests` for
-inspection. They do not count as test evidence. The separate hidden behaviour
-checks still have to pass.
+`strict` includes every unexpected file. In the historical pilot below, `passed`
+also accepted certain extra JS tests. `adjusted` retains that diagnostic for
+comparison; `addedTests` is not evidence that tests ran. Current `passed`
+requires both scope and hidden checks, even when `adjusted` is true.
 
 A single real subscription pilot on Pi 1.10.0 at 15ee71d24 and the early
 combined candidate 4a2211f97 ran all three prompts on native Pi, the baseline
@@ -4715,3 +4714,44 @@ README and the other seven added test files. No worker started. A separate
 simple t01 pilot used 3,985, 6,111 and 6,051 input tokens respectively
 (candidate 1553c4439). These observations do not establish a productivity gain
 or meet the ten percent overhead goal. Recheck on a larger held-out sample.
+
+## Lightweight execution, after #1282
+
+Start: `9776197a1d43`, the merged tree of `8f0b2465a`. The earlier `aac5298c`
+measurements are not its control. Changes were isolated in the same checkout;
+no worker, provider, remote job or user data enters the offline benchmarks.
+
+* `660ace4fd`: group the corrected observations by route once per request.
+  The snapshot is still request-local. Ten alternating pairs of Linux release
+  controllers with fake accounts, populated once per pair, 100k plain rows:
+  median first route 154.18 → 136.29 ms, repeated 141.40 → 129.42, category
+  138.60 → 126.85, detailed 128.07 → 128.49, two concurrent calls 153.63 →
+  129.34, summary 94.75 → 96.06. Mixed first route 46.22 → 40.48. The plain
+  first call still read about 34 MB and returned 1,239 bytes. No evidence of
+  less disk access or lower peak memory. First here is not OS cold. Reproduce
+  with `scripts/route-bench.py --ledger-only --baseline OLD --candidate NEW --repeats 10`
+  and `--ledger mixed`; keep individual cases and concurrent calls separate.
+* `7bdfc7158`: protocol 6 on Linux with a working bwrap. Ten alternating pairs,
+  new processes, median initialize 15.86 → 1.99 ms by deferring the check.
+  The first goal probe still took 14.85 ms. This is not Pi startup or model
+  latency. Pi still needs its billing and usage policy. The Pi fixture at
+  `bfbf21145` still adds 2,232 JSON UTF-16 units both initially and after a
+  read (1,037 system, 63 bash, 485 status, 647 search). Stable prefixes are
+  not provider cache hits. Run `node extensions/pi/tests/context.ts` with
+  `OMS_TEST_BIN` set to the corresponding plain CLI.
+* `bfbf21145`: `python3 -I scripts/scratch.py --in-place python3 -I
+  scripts/git-bench.py --baseline OLD --candidate NEW --repeats 5` uses
+  synthetic repositories only when `--fixture` is omitted. With 100k files
+  and 1,000 history entries, a staged edit followed by a different edit took
+  11 → 3 Git calls, median 192.3 → 76.3 ms. Undoing just the staged edit on
+  disk took 11 → 4 calls, 183.5 → 105.5 ms. The clean case stayed at 3 calls,
+  58.8 → 61.9 ms. No SSH in those queries. Separate real-index, submodule,
+  private-file and transfer checks are still needed: this shortcut is only
+  for display with HEAD as the sole reference and no other change type.
+
+For new `paired.ts` runs a final assistant error, truncation or incomplete
+last turn is not a success, even if files happen to pass. A later successful
+retry can finish it. Retain failed usage and the unknowns. A compound test
+command does not establish a clean suite, even with exit zero. Run the root
+suite by itself after the final edit. A signal or assertion is not, by
+itself, proof that a mutation timed out.
