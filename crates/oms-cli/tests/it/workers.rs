@@ -3053,6 +3053,25 @@ fn a_development_handoff_checks_only_the_patch_and_keeps_the_contract_on_correct
     let blocked = c.finish("FAKE=userquestion", json!({"continue_run":fixed["id"]}));
     assert_eq!(blocked["submission"], "blocked");
     assert!(c.wait(fixed["id"].as_str().unwrap())["verdict"].is_null());
+    let live = c.run("FAKE=gateput PUT=src PUT=regression", ask.clone());
+    let queued = c.run("FAKE=blocked", json!({"continue_run":live}));
+    rig.put("open", "");
+    let blocked = c.wait(&queued);
+    assert_eq!(blocked["acceptance"], criteria);
+    assert_eq!(
+        blocked["notes"]["reported_checks"],
+        json!(["claimed passed"])
+    );
+    assert_eq!(
+        blocked["notes"]["unresolved"],
+        json!(["need the other input"])
+    );
+    assert_eq!(blocked["submission"], "blocked");
+    if boundary() {
+        assert_eq!(blocked["verified"]["command"], verify);
+        assert_eq!(blocked["verified"]["passed"], true);
+        assert!(c.wait(&live)["verdict"].is_null());
+    }
     assert_eq!(c.finish("FAKE=look", ask.clone())["submission"], "no_patch");
     assert_eq!(
         c.finish("FAKE=ignored", ask.clone())["submission"],

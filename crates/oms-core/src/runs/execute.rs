@@ -776,13 +776,31 @@ static FINDING: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static pattern")
 });
 
+// A list marker or bold label must not hide an explicit blocker.
+fn report_label(line: &str) -> Option<(&str, &str)> {
+    let line = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .unwrap_or(line)
+        .trim_start();
+    let (label, value) = line.split_once(':')?;
+    let (label, value) = match label.strip_prefix("**") {
+        Some(bold) => (
+            bold.strip_suffix("**").unwrap_or(bold),
+            value.strip_prefix("**").unwrap_or(value),
+        ),
+        None => (label, value),
+    };
+    Some((label, value.strip_prefix(' ')?))
+}
+
 /// Optional labels work across plain-text and streamed CLI replies. Keep
 /// each list bounded independently. Only the final line can open a question.
 fn notes(id: &str, text: &str) -> Option<crate::types::WorkerNotes> {
     use crate::types::{WorkerNotes, WorkerQuestion};
     let mut notes = WorkerNotes::default();
     for line in text.lines().map(str::trim) {
-        let Some((label, value)) = line.split_once(": ") else {
+        let Some((label, value)) = report_label(line) else {
             continue;
         };
         let items = match label {
@@ -797,7 +815,7 @@ fn notes(id: &str, text: &str) -> Option<crate::types::WorkerNotes> {
         }
     }
     let last = text.trim().lines().next_back().unwrap_or_default().trim();
-    if let Some((kind, question)) = last.split_once(": ")
+    if let Some((kind, question)) = report_label(last)
         && matches!(kind, "Question (technical)" | "Question (user)")
         && (1..=512).contains(&question.trim().len())
     {
