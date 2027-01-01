@@ -211,6 +211,9 @@ Use `ask` for a read-only question. Follow the **latest** result ID, not the
 original one if the work has moved on. `verify` is a separate check, not an
 instruction to the author. No follow-up applies changes to the user's files.
 
+A follow-up stays in its worktree, even for a read: a saved conversation
+can contain project data. Outside Git, use the original directory.
+
 Pi workers use `--no-session`. For a successful local read in the same session
 and directory, OMS can instead start the same model with a short brief: the
 last task (1 KiB), last acknowledged or in-prompt correction (512 bytes), and
