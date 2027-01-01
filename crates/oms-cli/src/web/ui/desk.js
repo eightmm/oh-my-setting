@@ -219,13 +219,15 @@ export function searchOpen(sessions, jump) {
   const list = h("div.desk-list");
   const run = h("button.main", { type: "submit" }, tr("Search"));
   const all = sessions.filter((s) => s.id && !s.twice).slice(0, 20);
+  // Firefox does not scroll to a result that is half in view.
+  const reach = (el) => { el?.focus({ preventScroll: true }); el?.scrollIntoView({ block: "nearest" }); };
   let active;
   input.oninput = () => { list.replaceChildren(); status.textContent = ''; };
   input.onkeydown = (event) => {
     if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (event.key === 'Enter' && (active || event.repeat)) event.preventDefault();
     if (event.key === 'ArrowDown' && list.firstElementChild) {
-      event.preventDefault(); list.firstElementChild.focus();
+      event.preventDefault(); reach(list.firstElementChild);
     }
   };
   list.onkeydown = (event) => {
@@ -233,7 +235,7 @@ export function searchOpen(sessions, jump) {
     const button = event.target.closest('button');
     if (!button || !['ArrowDown', 'ArrowUp'].includes(event.key)) return;
     event.preventDefault();
-    (event.key === 'ArrowDown' ? button.nextElementSibling : button.previousElementSibling ?? input)?.focus();
+    reach(event.key === 'ArrowDown' ? button.nextElementSibling : button.previousElementSibling ?? input);
   };
   const form = h("form.tools", { onsubmit: async (event) => {
     event.preventDefault();
