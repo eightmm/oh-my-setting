@@ -10,7 +10,7 @@ import * as format from "./format.ts";
 import { allowed, describe, inspect } from "./main.ts";
 import type { MainPolicy, Run } from "./protocol.ts";
 import { abroad } from "./schedule.ts";
-import { repository, uncommitted } from "./status.ts";
+import { gitFacts } from "./status.ts";
 import type { meter } from "./usage.ts";
 
 type Model = NonNullable<ExtensionContext["model"]>;
@@ -99,16 +99,6 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 	let settledOnce = false;
 	/** The user spoke in this session after the tool was called. */
 	let spoke = false;
-
-	/** Facts come from Git and the core, not from the model's memory. */
-	async function facts(ctx: ExtensionContext): Promise<string[]> {
-		const unknown = (error: Error) => `unknown (${error.message.slice(0, 200)})`;
-		const [repo, files] = await Promise.all([
-			core.call("workspace.status", { cwd: ctx.cwd }).then(repository, unknown),
-			core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(uncommitted, unknown),
-		]);
-		return [`Directory: ${ctx.cwd}`, `Repository: ${repo}`, `Files not committed: ${files}`].map(format.clean);
-	}
 
 	const tool = defineTool({
 		name: "oms_handoff",
@@ -243,7 +233,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			try {
 				current();
 				// Read when the command actually switches, after the old turn settles.
-				const known = await facts(ctx);
+				const known = [format.clean(`Directory: ${ctx.cwd}`), ...await gitFacts(core, ctx.cwd)];
 				current();
 				if (leaf && !ctx.sessionManager.getBranch().some((entry) => entry.id === leaf)) {
 					return ctx.ui.notify("The branch changed; the handoff was stopped.", "warning");

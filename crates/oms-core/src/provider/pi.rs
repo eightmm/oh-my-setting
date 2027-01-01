@@ -611,26 +611,24 @@ async fn cached_listing(
     Some((reading.value?, reading.observed_at))
 }
 
+// Keep the caller's priority order. Aliases of one server cost one slot.
+fn servers<'a>(urls: impl Iterator<Item = &'a str>) -> impl Iterator<Item = &'a str> {
+    let mut seen = BTreeSet::new();
+    urls.filter(move |url| seen.insert(*url))
+        .take(MAX_HEALTH_SERVERS)
+}
+
 /// One bounded, keyless list per distinct loopback server for the Hub. Do not
 /// change routing's cache or treat a list as a successful model run.
 pub async fn panel_health(providers: &mut [Status]) {
-    let mut endpoints = Vec::new();
-    for model in providers.iter().flat_map(|p| &p.models) {
-        if let Some(url) = model.endpoint.as_deref()
-            && model.execution_location == Some(Location::Local)
-            && address(url).is_some_and(|a| a.loopback() && !a.tls)
-            && !endpoints.contains(&url)
-        {
-            endpoints.push(url);
-            if endpoints.len() == MAX_HEALTH_SERVERS {
-                break;
-            }
-        }
-    }
+    let urls = providers
+        .iter()
+        .flat_map(|p| &p.models)
+        .filter(|m| m.execution_location == Some(Location::Local))
+        .filter_map(|m| m.endpoint.as_deref())
+        .filter(|url| address(url).is_some_and(|a| a.loopback() && !a.tls));
     let answers = crate::runs::together(
-        endpoints
-            .into_iter()
-            .map(|url| async move { (url.to_owned(), listing(url).await) }),
+        servers(urls).map(|url| async move { (url.to_owned(), listing(url).await) }),
     )
     .await;
     let now = crate::now();
@@ -653,7 +651,6 @@ pub(crate) async fn route_health(
     models: &mut [ModelInfo],
     unused: bool,
 ) {
-    let mut endpoints = Vec::new();
     // Fresh listings already attached by Manager::verify do not consume a
     // network slot. A second request can thus cover the next eight servers.
     let now = crate::now();
@@ -662,7 +659,7 @@ pub(crate) async fn route_health(
             .as_ref()
             .is_some_and(|h| (0..HEALTH_SECS).contains(&now.saturating_sub(h.checked_at)))
     };
-    for model in models
+    let urls = models
         .iter()
         .filter(|m| m.last_verified_at.is_some())
         .chain(
@@ -671,18 +668,9 @@ pub(crate) async fn route_health(
                 .filter(|m| unused && m.last_verified_at.is_none() && m.on_this_host()),
         )
         .filter(|m| !fresh(m))
-    {
-        if let Some(url) = model.endpoint.as_deref()
-            && !endpoints.contains(&url)
-        {
-            endpoints.push(url);
-            if endpoints.len() == MAX_HEALTH_SERVERS {
-                break;
-            }
-        }
-    }
+        .filter_map(|m| m.endpoint.as_deref());
     let deadline = tokio::time::Instant::now() + ROUTE_HEALTH_DEADLINE;
-    let answers = crate::runs::together(endpoints.into_iter().map(|url| async move {
+    let answers = crate::runs::together(servers(urls).map(|url| async move {
         let reading = tokio::time::timeout_at(deadline, cached_listing(store, url, false))
             .await
             .ok()

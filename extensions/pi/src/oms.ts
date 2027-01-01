@@ -23,7 +23,7 @@ import { meter, showsProgress } from "./usage.ts";
 import { memory } from "./memory.ts";
 import { type Deferred, deliveries, nextPrompt, ticket, waits } from "./notify.ts";
 import { schedules, TOGETHER_MS } from "./schedule.ts";
-import { bridge, later, priceTable, status } from "./status.ts";
+import { bridge, changedFiles, later, priceTable, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
@@ -447,9 +447,7 @@ export default function oms(pi: ExtensionAPI): void {
 	async function during(run: Run, since: string): Promise<string | undefined> {
 		const { files } = await core.call("workspace.changes", { cwd: run.cwd, since });
 		if (!files.length) return undefined;
-		const named = files.slice(0, 8).map((f) => f.path).join(", ");
-		const more = files.length > 8 ? ` and ${files.length - 8} more` : "";
-		return `[While it ran, files of its repository changed, by it or by other work: ${format.clean(named)}${more}. Its result may not reflect them.]`;
+		return `[While it ran, files of its repository changed, by it or by other work: ${changedFiles(files, 8)}. Its result may not reflect them.]`;
 	}
 
 	/** A live instruction can fall back to a follow-up if unsupported, not if refused. */
@@ -1314,7 +1312,7 @@ export default function oms(pi: ExtensionAPI): void {
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
 		pi.registerTool({ ...statusTool, promptGuidelines: [
 			...(machinesHere === false ? [] : ["For live progress or direct checks, read logs via oms_machines or SSH."]),
-			"Prefer direct for known fixes. Weigh overlap vs setup, rereading and review; oms_agents background:true reports back.",
+			"Prefer direct. New independent work? Weigh overlap vs setup, rereading and review. oms_agents background:true reports back.",
 			...(search ? [later(machinesHere !== false, builtin)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
 		goal.declare();
