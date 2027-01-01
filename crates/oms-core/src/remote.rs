@@ -1336,11 +1336,7 @@ pub async fn attach(
 ) -> Result<Record> {
     let mut record = load(store, id)?;
     // Said before anything connects: its machine may be away, or gone from the settings.
-    let here = if record.live() {
-        None
-    } else {
-        fetch::brought(store, &record)
-    };
+    let here = fetch::brought(store, &record);
     let ended = record.seen_at;
     let ended = matches!(record.progress, Progress::Ended(_)).then_some(ended);
     here.iter().for_each(|text| on(Event::Note(text.clone())));
