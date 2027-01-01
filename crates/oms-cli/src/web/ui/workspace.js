@@ -1829,7 +1829,7 @@ export function archive(session, entries) {
         trash && tool("Delete permanently", () => { if (confirm(tr("Permanently delete this saved copy?", "이 사본을 영구 삭제할까요? 되돌릴 수 없습니다."))) save(rows.filter((v) => v !== r)); })))));
     if (!list.childElementCount) list.textContent = tr("No matching snapshots.", "일치하는 사본이 없습니다.");
   }
-  sheet(tr("Saved conversations"), h("p.quiet", null, tr("Up to 30 text snapshots in this tab, including previews. Login or logout can clear them. No Pi session is deleted.", "미리보기를 포함해 이 탭에 텍스트 사본을 최대 30개 저장합니다. 로그인이나 로그아웃하면 사라질 수 있습니다. Pi 세션은 삭제하지 않습니다.")),
+  sheet(tr("Saved conversations"), h("p.quiet", null, tr("Up to 30 text snapshots in this tab, including previews. Logout clears them. No Pi session is deleted.", "미리보기를 포함해 이 탭에 텍스트 사본을 최대 30개 저장합니다. 로그아웃하면 사라집니다. Pi 세션은 삭제하지 않습니다.")),
     h("div.tools", null, filter, toggle, session && tool("Save loaded text", () => {
       const text = transcript(entries);
       if (!text) { status.textContent = tr("No conversation text loaded.", "불러온 대화 내용이 없습니다."); return; }

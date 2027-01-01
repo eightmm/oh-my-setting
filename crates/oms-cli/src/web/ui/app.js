@@ -291,6 +291,17 @@ addEventListener("hashchange", () => {
 
 // ---- Login
 
+// A login empties the storage of every tab, so each holds what is its own until it is done.
+const tabs = globalThis.BroadcastChannel && new BroadcastChannel("oms-login");
+let held = null;
+if (tabs) tabs.onmessage = ({ data: begins }) => {
+  if (begins) { held = keepShelf(); return; }
+  held?.();
+  held = null;
+  box.putBack();
+  saveIndex();
+};
+
 async function login(code) {
   clearBoardPosts();
   clearChecks();
@@ -301,6 +312,8 @@ async function login(code) {
   draw();
   try {
     const [chosen, level, put, shelve] = [theme(), notices.level(), notices.seen(), keepShelf()];
+    tabs?.postMessage(true);
+    if (tabs) await new Promise((done) => setTimeout(done, 50)); // they hear it before the server does
     // The browser may empty its cache before it hands over the answer. Given up, the code is used and no login there.
     await post("/login", { code: code.trim() }, {}, LONG);
     // The login clears what the browser kept.
@@ -311,6 +324,7 @@ async function login(code) {
     box.putBack();
     shelve();
     saveIndex();
+    tabs?.postMessage(false);
     appearance();
     saveSide();
     keepPanel();

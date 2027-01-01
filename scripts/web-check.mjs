@@ -3661,6 +3661,21 @@ esac
     await t.until('and takes them when nothing else was chosen', async () => (await at()).includes('xterm'));
     return [home, f];
   },
+  /// A login clears the storage of the whole address. What was written in any tab stays.
+  async twoTabs(browser) {
+    const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
+    const box = page.locator(".write textarea").first(), value = () => box.inputValue();
+    const enter = (tab) => { const code = home.code("--control"); return Promise.all([tab.waitForResponse((r) => r.url().endsWith("/api/v1/login")), tab.goto(`${f.base}/#login=${code}`)]); };
+    await box.fill("a long thought");
+    await page.evaluate((p) => { sessionStorage.setItem(`oms-notes ${p}`, '"a note"'); sessionStorage.setItem(`oms-outbox ${p}`, '["later"]'); }, project);
+    const mine = () => page.evaluate((p) => [sessionStorage.getItem(`oms-notes ${p}`), sessionStorage.getItem(`oms-outbox ${p}`)].join(" "), project);
+    const other = await t.context.newPage(); await enter(other);
+    await sleep(600); ok("the login of another tab leaves the notes here", await mine() === '"a note" ["later"]', await mine());
+    await page.reload(); await box.waitFor();
+    await t.until("and the draft, over a reload", async () => await value() === "a long thought", 3000);
+    ok("nothing was sent", pis.every((p) => !p.got.length)); await other.close();
+    return [home, f];
+  },
   async teamdesk(browser) {
     const { home, f, t, pi, pis, project } = await talking(browser, { terminal: true, together: true });
     const { page } = t;
