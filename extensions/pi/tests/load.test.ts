@@ -35,6 +35,39 @@ test("the real Pi loads the extension, runs its command and needs no core to sta
 	}
 });
 
+test("Pi loads the Hub on demand for the projects command", async () => {
+	const r = rig();
+	const session = start(r.repo);
+	try {
+		session.send({ id: "1", type: "prompt", message: "/oms projects" });
+		await session.until(/Nothing went on in any project this week\./);
+		assert.deepEqual(r.calls(), []);
+	} finally {
+		await session.stop();
+		await r.close();
+	}
+});
+
+test("a Hub that is still loading cannot open on a replacement session", async () => {
+	const r = rig();
+	try {
+		await r.emit("session_start");
+		r.ctx.mode = "tui";
+		let opened = 0;
+		r.ctx.ui.custom = async () => { opened++; };
+		const pending = r.command("agents");
+		r.ctx.sessionManager.getSessionId = () => "new-session";
+		await pending;
+		assert.equal(opened, 0);
+		assert.match(r.notes.at(-1) ?? "", /Session changed/);
+		await r.command("agents");
+		assert.equal(opened, 1);
+	} finally {
+		r.ctx.mode = "print";
+		await r.close();
+	}
+});
+
 test("Pi's own agent loop delegates, reads the report and is woken by a background result", async () => {
 	const r = rig();
 	const call = (args: object) => ["oms_agents", args] as const;
