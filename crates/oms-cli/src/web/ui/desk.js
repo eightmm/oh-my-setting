@@ -305,7 +305,7 @@ export function failures(messages, open, retry) {
     !rows.length && h("p", null, tr("No failures reported.", "실패 기록이 없습니다.")), h("div.desk-list", null, rows.map((e) => {
       const links = new Map();
       const text = String(e.text || e.error || "");
-      for (const m of text.matchAll(/(?:^|[\s(])([\w./-]{1,256}\.[a-zA-Z0-9]{1,10}):([1-9]\d{0,7})\b/gm)) {
+      for (const m of text.matchAll(/(?:^|[\s(])([\p{L}\p{N}_./-]{1,256}\.[a-zA-Z0-9]{1,10}):([1-9]\d{0,7})\b/gmu)) {
         const path = m[1].replace(/^\.\//, ""), line = Number(m[2]);
         links.set(`${path}:${line}`, { path, line });
         if (links.size >= 10) break;

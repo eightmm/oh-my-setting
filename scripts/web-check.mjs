@@ -6396,7 +6396,7 @@ esac
     pi.put({ context: { used: 34000, window: 100000 }, renameable: true });
     pi.say("assistant", "", { calls: [{ name: "read", id: "read1", args: "path: src/hello.ts" }] });
     pi.say("tool", "const greeting = 'hello';", { call: "read1", tool: "read" });
-    pi.say("tool", "src/hello.ts:1:2 expected a name", { failed: true, tool: "bash", call: "check" });
+    pi.say("tool", "src/hello.ts:1:2 expected a name\n시험/로그인.test.js:12 failed", { failed: true, tool: "bash", call: "check" });
     pi.say("assistant", "## Greeting\n\nHere is a shorter example.\n\n```ts\nconst say = 'Hi';\nconsole.log(say);\n```\n\n- [x] Write\n- [ ] Verify", { model: "local/test", tokens: 342, output_tokens: 32, estimated_usd: 0.0123 });
     await t.says("Here is a shorter example.");
     const reply = page.locator(".entries > .assistant").filter({ hasText: "shorter example" });
@@ -6509,6 +6509,7 @@ esac
     pi.put({ name: 'Renamed greeting' });
     await open();
     await choose("Failures");
+    ok("a place in a file that is not English is found too", await dialog.getByRole("button", { name: "시험/로그인.test.js:12", exact: true }).count() === 1);
     await choose("src/hello.ts:1");
     ok("a failed location filters the tree", await dialog.locator('input[type="search"]').inputValue() === "src/hello.ts");
     await choose('src/hello.ts · recorded');
