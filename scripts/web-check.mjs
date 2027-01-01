@@ -3557,6 +3557,19 @@ esac
     await keyboardView(page);
     await tabs.nth(1).tap();
     ok('original unsent draft is still there', await field.inputValue() === draft && pis.every(p => !p.got.length));
+    // WebKit puts a pane that was hidden back to its top.
+    const old = reader.locator('.entries > li').filter({ hasText: 'Check 12' }).first();
+    const under = () => old.evaluate(el => Math.round(el.getBoundingClientRect().top - el.closest('.talk').getBoundingClientRect().top));
+    const away = async () => { await tabs.first().tap(); await t.until('the other chat is away', async () => !await reader.isVisible()); await tabs.nth(2).tap(); await sleep(300); };
+    await tabs.nth(2).tap();
+    await reader.evaluate(el => { el.scrollTop = el.scrollHeight; }); await sleep(300);
+    await away();
+    ok('a chat that was followed is at its end after another tab', await reader.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop) <= 1);
+    await old.evaluate(el => { el.closest('.talk').scrollTop += el.getBoundingClientRect().top - el.closest('.talk').getBoundingClientRect().top - 60; }); await sleep(300);
+    const before = await under();
+    await away();
+    ok('a chat that was read is at its line after another tab', Math.abs(before - 60) < 3 && Math.abs(await under() - before) < 3, `${before} ${await under()}`);
+    await tabs.nth(1).tap();
     await tabs.nth(1).press('End');
     await t.until('End reveals the last tab without switching sessions', async () => await tabs.last().evaluate(el => el === document.activeElement && el.getBoundingClientRect().right <= innerWidth) && await active.count() === 1 && await tabs.nth(1).getAttribute('aria-pressed') === 'true');
     await page.keyboard.press('ArrowRight');

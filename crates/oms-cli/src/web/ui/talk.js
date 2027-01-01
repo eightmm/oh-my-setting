@@ -582,8 +582,13 @@ class Place {
     pane.addEventListener("scroll", this.scrolled, { passive: true });
     this.observer = new ResizeObserver(() => {
       if (this.pane !== pane) return;
-      if (this.hidden) this.onhide();
-      else this.sized();
+      if (this.hidden) {
+        // WebKit puts a hidden pane back to its top. That is no scroll of the reader: shown again, the
+        // pane goes to the end if it was followed, or to the line that was read.
+        if (this.follow) this.y = 0;
+        else if (this.spot) this.spot.width = 0;
+        this.onhide();
+      } else this.sized();
     });
     this.observer.observe(pane);
   }
