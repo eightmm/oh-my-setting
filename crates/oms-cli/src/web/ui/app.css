@@ -413,6 +413,8 @@ input[type="search"] { width: 260px; }
 .home > header p { display: flex; flex-wrap: wrap; gap: 0 16px; margin-top: 2px; }
 .home .outages { overflow-wrap: anywhere; font-size: 13px; }
 .home .outages:not(:empty) { margin-top: 4px; }
+/* Room for a finger, without more height. */
+.home .outages a { display: inline-block; padding: 4px 0; margin: -4px 0; }
 /* Each stack grows independently, so a tall machine list never separates decisions from work. */
 .home { grid-template-rows: repeat(4, auto) 1fr; }
 .home > :is(.first, .where, .board) { grid-column: 1; }

@@ -136,6 +136,9 @@ export function morph(have, want) {
   if ("slot" in have.dataset) return;
   const kept = new Map();
   for (const child of have.children) if (key(child)) kept.set(key(child), child);
+  // What is gone goes first. Else every row after it is moved, and the browser loses the place that is read.
+  const stay = new Set([...want.children].map(key));
+  for (const [name, child] of kept) if (!stay.has(name)) child.remove();
   let at = have.firstChild;
   for (const next of [...want.childNodes]) {
     const same = key(next) ? kept.get(key(next)) : at;

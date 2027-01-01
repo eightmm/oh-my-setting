@@ -98,14 +98,15 @@ function about(run, project, name) {
   ]);
 }
 
-function report(body) {
+let reports = 0; // counted over all runs: the page of one may still stand when the next is drawn
+function report(body, read = markdown) {
   const { run } = body;
   const text = body.report || run.summary;
   const notes = run.notes;
   return [
     notes?.question && note("warn", notes.question.needs_user ? tr("It asks you: ", "답변 필요: ") : tr("It asks: ", "질문: "), notes.question.text,
       notes.question.answered_by ? tr(" (answered)", " (답변함)") : ""),
-    text ? [markdown(text), named(body.files)] : empty(live(run) ? tr("No report yet: it comes when the run ends.", "아직 보고서가 없습니다. 실행이 끝나면 나옵니다.") : command(run)
+    text ? [read(text), named(body.files)] : empty(live(run) ? tr("No report yet: it comes when the run ends.", "아직 보고서가 없습니다. 실행이 끝나면 나옵니다.") : command(run)
       ? tr("A command writes no report. See its output.", "명령은 보고서를 쓰지 않습니다. 출력을 확인하세요.") : tr("This run left no report.", "이 실행은 보고서를 남기지 않았습니다.")),
     body.report_cut ? note("warn", tr("The report is longer than what is shown here. Read it whole in Pi.", "보고서의 일부만 표시합니다. 전체는 Pi에서 읽으세요.")) : null,
     run.handoff && section("What it had done", null, markdown(run.handoff)),
@@ -259,14 +260,26 @@ export function runView(id, asked, draw, here, visitSession) {
   /// Buttons for what Pi can be asked about a run that ended.
   function later(run) {
     if (live(run) || !asks()) return null;
-    const on = run.remote ? ` on ${run.remote.machine}` : "";
+    const [on, there] = run.remote ? [` on ${run.remote.machine}`, `${run.remote.machine}에서 한 `] : ["", ""];
     // Its work may be done, or go on: a second one could meet it.
     const lost = run.action === "remote" && run.status === "interrupted";
     return [
-      ["ask", "delegate"].includes(run.action) && button("Follow up in Pi", () => ask(`Follow up on run ${id}: `), opening.busy),
-      lost && button("Ask Pi what became of it", () => ask(`Run ${id}${on} ended without a known result. Find out what became of it, and do not start it again before that is known.`), opening.busy),
-      FAILED.includes(run.status) && !lost && button("Ask Pi to try again", () => ask(`Run ${id}${on} failed (${words(run.error?.kind ?? run.status)}). ${run.patch ? "Inspect the partial patch and the failure first. Check what can be reused before retrying; do not apply or discard the patch without confirmation." : "Look at why and try it again."}`), opening.busy),
+      ["ask", "delegate"].includes(run.action) && button("Follow up in Pi", () => ask(tr(`Follow up on run ${id}: `, `실행 ${id}에 이어서: `)), opening.busy),
+      lost && button("Ask Pi what became of it", () => ask(tr(`Run ${id}${on} ended without a known result. Find out what became of it, and do not start it again before that is known.`, `${there}실행 ${id}의 결과를 알 수 없어. 어떻게 됐는지 확인하고, 그 전에는 다시 시작하지 마.`)), opening.busy),
+      FAILED.includes(run.status) && !lost && button("Ask Pi to try again", () => ask(tr(`Run ${id}${on} failed (${words(run.error?.kind ?? run.status)}). ${run.patch ? "Inspect the partial patch and the failure first. Check what can be reused before retrying; do not apply or discard the patch without confirmation." : "Look at why and try it again."}`,
+        `${there}실행(${id})이 실패했어(${words(run.error?.kind ?? run.status)}). ${run.patch ? "먼저 일부만 남은 패치와 실패 이유를 살펴봐. 다시 시도하기 전에 재사용할 수 있는 것을 확인하고, 내 확인 없이 패치를 적용하거나 버리지 마." : "이유를 확인하고 다시 시도해 줘."}`)), opening.busy),
     ].filter(Boolean);
+  }
+
+  // A report can be 256 KB. While its text is the same, the one in the page is left alone.
+  let said = {}, standing;
+  function still(text) {
+    const { lang } = document.documentElement;
+    if (text !== said.text || lang !== said.lang) said = { text, lang, n: ++reports };
+    const key = `report ${said.n}`;
+    const el = standing === key ? h("div.report") : markdown(text);
+    Object.assign(el.dataset, { slot: "report", key });
+    return el;
   }
 
   /// What a running worker was told is on its record, under the id of the message.
@@ -353,12 +366,13 @@ export function runView(id, asked, draw, here, visitSession) {
             h("nav.tabs", { "aria-label": tr("Parts of this run", "실행 내용") }, TABS.filter(([name]) => name !== "files" || run.action === "remote").map(([name, text, korean]) =>
               h("a", { href: to.run(id, name), "aria-current": name === now ? "page" : null }, tr(text, korean)))),
             h("div.tab", { "data-key": now },
-              now === "report" ? report(body) : now === "activity" ? activity.render(run.seq)
+              now === "report" ? report(body, still) : now === "activity" ? activity.render(run.seq)
                 : now === "files" ? files.render() : now === "output" ? [h("div.tools", { "data-slot": "tools" }), h("div", { "data-slot": "output" })] : changes(run))));
       });
     },
     /// What keeps its own nodes is put in after the draw.
     drawn(main) {
+      standing = main.querySelector('[data-slot="report"]')?.dataset.key;
       files.drawn(main);
       worker.drawn(main);
       const root = body && ["activity", "output"].includes(tab())
@@ -442,7 +456,7 @@ export function runView(id, asked, draw, here, visitSession) {
   /// become a word of the user.
   function revise(file, span) {
     const { tree } = patch.got;
-    ask(`Revise file ${file} of the patch of run ${id}${tree ? `, tree ${tree}` : ""}, @@ ${span} @@: `);
+    ask(tr(`Revise file ${file} of the patch of run ${id}${tree ? `, tree ${tree}` : ""}, @@ ${span} @@: `, `실행 ${id} 패치의 파일 ${file}${tree ? `, tree ${tree}` : ""}, @@ ${span} @@ 수정: `));
   }
 
   function findOutput(o) {

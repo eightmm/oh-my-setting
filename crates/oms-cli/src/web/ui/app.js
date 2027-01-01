@@ -219,13 +219,16 @@ function make([name, id, tab], intent) {
   return simple ? simple(draw) : { title: () => tr("Not found", "페이지 없음"), render: () => [title("There is no such page"), h("a", { href: "#/" }, tr("Go to the overview", "개요로 이동"))] };
 }
 
+let kept = false; // text that outlived a login stays through the next one
 function route() {
   const intent = requested;
   requested = null;
   quick.close();
   keys.close();
-  document.getElementById("desk").close();
   const code = /^#login=(.+)$/.exec(location.hash);
+  kept = Boolean((code || kept) && desk.open && desk.unsaved?.());
+  if (!kept) desk.close();
+  else if (!code) kept = false;
   if (code) {
     // Out of the address and the history before anything else.
     history.replaceState(null, "", "#/");
@@ -362,14 +365,17 @@ async function logout() {
   navigator.serviceWorker?.getRegistration("/").then(async (r) => (await r?.pushManager?.getSubscription())?.unsubscribe()).catch(() => alert(tr("Could not turn off browser push. Check site permissions.")));
 }
 
-function leave() {
+/// `ended`: the login ran out. Text that is not saved stays in sight then, so that it can be copied.
+function leave(ended) {
   clearBoardPosts();
   delayed = false;
   quick.close();
   keys.close();
-  document.getElementById("desk").close();
+  const stays = ended && desk.open && desk.unsaved?.();
+  if (!stays) desk.close();
   stopDrag(false);
   if (session === "out") return;
+  if (stays) desk.querySelector(".desk-title").after(note("warn", tr("The login ended. Copy your text before you close this.", "로그인이 만료되었습니다. 닫기 전에 내용을 복사하세요.")));
   session = "out";
   clearChecks();
   creation.close();
@@ -1173,7 +1179,7 @@ listen(() => {
   // Not with the draw, which a hidden page may put off for a minute.
   notices.look(last("/inbox"), (id) => last("/overview")?.projects.find((p) => p.id === id)?.name);
   draw();
-}, leave);
+}, () => leave(true));
 setTheme(theme());
 applySide();
 route();
