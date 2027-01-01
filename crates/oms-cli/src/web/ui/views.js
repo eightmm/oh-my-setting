@@ -1,6 +1,6 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
 import { age, apart, count, h, icon, known, morph, now, short, some, span, stamp, svg, when } from "./dom.js";
-import { get, refresh, use } from "./api.js";
+import { get, net, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button, direct } from "./act.js";
 import { computers, here, measured } from "./computers.js";
 import { searchText, sheet, tr } from "./desk.js";
@@ -285,7 +285,8 @@ function picture(flow, d) {
   const [talks, work, clusters] = all.map((r) => r.data);
   const labels = [tr("Sessions", "세션"), tr("Remote jobs", "원격 작업"), tr("Machine status", "머신 상태")];
   const stale = Boolean(all[1].error || all[2].error);
-  return [all.map((r, i) => r.error && h("div.failed", { "data-key": r.path },
+  // A lost connection is told above, once for all of them.
+  return [all.map((r, i) => r.error && !(net.lost && r.data) && h("div.failed", { "data-key": r.path },
     note(r.data ? "warn" : "bad", labels[i], r.data ? tr(": older reading · ", ": 이전 기록 · ") : tr(": unavailable · ", ": 불러오지 못함 · "), r.error.message),
     h("button", { type: "button", onclick: () => refresh(r.path) }, tr("Try again", "다시 시도")))),
     work && work.jobs_live > work.jobs.length && jobLimit(work),

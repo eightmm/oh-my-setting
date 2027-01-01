@@ -1036,6 +1036,10 @@ esac
     await repaint('/machines');
     const map = page.locator('.where');
     await t.until('map identifies stale machines without losing rows', async () => (await map.innerText()).includes('Machine status: older reading') && (await map.locator('[data-key="fold"].work').innerText()).includes('Last: running'));
+    const gone = r => r.abort();
+    await page.route('**/api/v1/**', gone); await repaint('/machines');
+    await t.until('a lost connection is told once, not for each of them', async () => (await t.main()).includes('No connection') && !await map.locator('.failed').count(), 5000);
+    await page.unroute('**/api/v1/**', gone); await repaint('/overview'); await repaint('/machines');
     await page.route('**/api/v1/jobs', unavailable);
     await page.reload();
     await t.until('missing jobs and machines leave Pi rows visible', async () => (await map.innerText()).includes('Remote jobs: unavailable') && (await map.innerText()).includes('Machine status: unavailable') && await map.locator('.work[data-tool=pi]').count() > 0);
