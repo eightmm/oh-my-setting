@@ -1789,7 +1789,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (closed || replaced) return;
     if (busy) { again = newest || again === "newest" ? "newest" : true; return; }
     busy = true;
-    const from = newest ? undefined : list.last;
+    // The first page may have come without being drawn yet.
+    const from = newest ? undefined : list.last ?? coming[0]?.got.entries.at(-1)?.id;
     const statusOnly = apart && !newest;
     const wanted = newest && pendingHit;
     const n = box.begin();

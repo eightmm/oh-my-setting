@@ -4337,6 +4337,12 @@ esac
     const all = () => page.evaluate(() => document.querySelectorAll('*').length);
     const one = await cost(), of = await all();
     ok(`a streamed word leaves the rest of a long chat alone (${one} of ${of} elements)`, one > 0 && one < of / 5);
+    await t.go('#/'); await page.locator('.home').waitFor(); await sleep(300);
+    const asked = [], note = (q) => { if (/\/sessions\/s-open\?limit=/.test(q.url())) asked.push(new URL(q.url()).search); };
+    page.on('request', note);
+    await t.go('#/session/s-open'); await t.says('Entry 89:'); await sleep(600);
+    page.off('request', note);
+    ok('opening a chat reads its page once, and then only what follows', asked.filter(q => !q.includes('after=')).length === 1, asked.join(' '));
     await page.setViewportSize({ width: 1700, height: 950 });
     const panes = pis.slice(0, 4).map(({ row }) => ({ id: row.id, boot: row.boot, project }));
     await page.evaluate(panes => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id, tools: [{ id: panes[0].id, tab: 'agents' }] }])), panes);
