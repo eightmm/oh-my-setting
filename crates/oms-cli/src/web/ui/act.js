@@ -97,7 +97,7 @@ export function direct(project, run, name = project) {
         } catch (e) {
           failed(e);
           status.append(note('warn', tr('Check runs before submitting again.', '다시 요청하기 전에 실행 목록을 확인하세요.')));
-          actions.append(cancel);
+          actions.append(cancel, button(tr('Edit', '수정'), edit));
         } finally { sending = false; dialog.removeEventListener('cancel', wait); }
       });
       actions.replaceChildren(button(tr('Edit', '수정'), edit), start);

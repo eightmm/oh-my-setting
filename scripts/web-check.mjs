@@ -474,6 +474,20 @@ const PARTS = {
       await t.until('the account is previewed', async () => (await dialog.locator('strong').innerText()).startsWith(login));
       ok('preview wraps inside the dialog', await dialog.evaluate(d => d.scrollWidth <= d.clientWidth + 1));
       ok('no model before confirmation', runs().length === 1 + index);
+      if (index === 0) {
+        const path = '**/direct';
+        await page.route(path, r => r.request().postDataJSON().action !== 'start' ? r.fallback()
+          : r.fulfill({ status: 409, json: { error: { kind: 'preview_required', message: 'preview expired' } } }));
+        t.quiet = true;
+        await go('Start task');
+        await t.until('a refused start is told', async () => (await dialog.innerText()).includes('preview expired'));
+        await page.unroute(path); t.quiet = false;
+        await go('Edit').catch(() => {});
+        const field = dialog.locator('textarea');
+        ok('the written task can be used again', await field.isEnabled() && await field.inputValue() === task);
+        await go('Preview');
+        await t.until('and is previewed again', async () => (await dialog.locator('strong').innerText()).startsWith(login));
+      }
       await go('Start task');
       await t.until('the run opens', async () => page.url() !== previous && /#\/run\//.test(page.url()));
       const id = page.url().split('#/run/')[1].split('/')[0];
@@ -3737,6 +3751,48 @@ esac
     }
     return [home, f];
   },
+
+  /// One more event of a run draws one more row: the others are left alone. Each run shows its own.
+  async sameActivity(browser) {
+    const { home, ids } = seeded(), code = await home.up();
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    const runs = [ids.long, ids.patch], seq = { [ids.long]: 150, [ids.patch]: 150 };
+    let asked = 0;
+    for (const id of runs) {
+      const real = await t.api(`/runs/${id}`);
+      await page.route(`**/api/v1/runs/${id}`, (r) => r.fulfill({ json: { ...real, now: real.now + ++asked, run: { ...real.run, status: "running", finished_at: null, seq: seq[id] } } }));
+      await page.route(`**/api/v1/runs/${id}/events?*`, (r) => {
+        const after = Number(new URL(r.request().url()).searchParams.get("after"));
+        return r.fulfill({ json: { events: Array.from({ length: Math.max(0, seq[id] - after) }, (_, n) => ({ seq: after + n + 1, at: real.now - 9000 + after + n, kind: "activity", text: `step ${after + n + 1} of ${id}` })) } });
+      });
+    }
+    const rows = page.locator("#main .log li");
+    const own = async (id, n) => await rows.count() === n && (await rows.allInnerTexts()).every((text, k) => text.endsWith(`step ${n - k} of ${id}`));
+    await t.go(`#/run/${runs[0]}/activity`);
+    await t.until("the events of a run", () => own(runs[0], 150));
+    await page.evaluate(() => {
+      const create = document.createElement.bind(document);
+      window.made = 0;
+      document.createElement = (...a) => { if (a[0] === "time") window.made++; return create(...a); };
+    });
+    for (let n = 151; n < 154; n++) {
+      seq[runs[0]] = n;
+      await page.evaluate(async (id) => (await import("/api.js")).refresh(`/runs/${id}`), runs[0]);
+      await t.until(`event ${n} stands above the others`, () => own(runs[0], n));
+    }
+    await sleep(300);
+    const made = await page.evaluate(() => { delete document.createElement; return window.made; });
+    ok("three events do not draw the others again", made < 60, `${made}`);
+    for (const [id, n] of [[runs[1], 150], [runs[0], 153], [runs[1], 150]]) {
+      await t.go(`#/run/${id}/activity`);
+      await t.until(`another run shows its own events, ${n}`, () => own(id, n));
+    }
+    await page.goBack();
+    await t.until("and Back those of the one before", () => own(runs[0], 153));
+    await t.go(`#/run/${runs[0]}`); await t.go(`#/run/${runs[0]}/activity`);
+    await t.until("they are back after another tab", () => own(runs[0], 153), 3000);
+    return [home, f];
+  },
   /// A report that did not change is not built again with each event; one that did is.
   async sameReport(browser) {
     const { home, ids } = seeded(), code = await home.up();
@@ -3925,6 +3981,73 @@ esac
     return [home, f];
   },
 
+  /// On a phone the pinned code stands below the chat: it is seen when it is pinned, and stays while an answer grows.
+  async pinnedCode(browser) {
+    const { home, f, one, t, pi } = await talking(browser, { terminal: true, together: true });
+    const { page } = t, dialog = page.locator("#desk");
+    const choose = (name) => dialog.getByRole("button", { name, exact: true }).first().click();
+    writeFileSync(join(one, "a.txt"), "one line of code\n".repeat(200));
+    for (let i = 0; i < 12; i++) pi.say("assistant", `Answer ${i}. ${"Some words of an answer. ".repeat(12)}`);
+    await t.says("Answer 11.");
+    await page.setViewportSize({ width: 390, height: 780 });
+    await page.evaluate(() => scrollTo(0, 400));
+    await sleep(300);
+    await page.locator(".talk .down").click();
+    await page.locator("#about").getByRole("button", { name: "Conversation tools", exact: true }).click();
+    await choose("Project files");
+    await choose("a.txt");
+    await choose("Pin beside chat");
+    const dock = page.locator(".code-dock"), top = () => dock.evaluate((e) => Math.round(e.getBoundingClientRect().top));
+    await dock.waitFor();
+    await sleep(300);
+    ok("the code is in sight when it is pinned", await top() < 780, await top());
+    await page.evaluate(() => { scrollTo(0, document.documentElement.scrollHeight - innerHeight - 40); });
+    await sleep(300);
+    const before = await top();
+    ok("the code is read above the end of the page", before > 60 && before < 300 && await page.evaluate(() => document.documentElement.scrollHeight - innerHeight - scrollY) > 20, before);
+    pi.say("assistant", `One more answer. ${"Words. ".repeat(60)}`);
+    await t.says("One more answer.");
+    await sleep(300);
+    ok("and stays where it is read when an answer comes", Math.abs(await top() - before) < 3, `${before} ${await top()}`);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => scrollTo(0, 400));
+    await sleep(300);
+    const row = () => page.evaluate(() => { const e = [...document.querySelectorAll(".talk [data-entry], .talk article, .talk .said")].find((n) => n.getBoundingClientRect().bottom > 120); return e && Math.round(e.getBoundingClientRect().top); });
+    const was = [await page.evaluate(() => scrollY), await row()];
+    pi.say("assistant", "The last answer.");
+    await t.says("The last answer.");
+    await sleep(300);
+    ok("beside a chat it does not move the chat", [await page.evaluate(() => scrollY), await row()].join() === was.join(), was.join());
+    return [home, f];
+  },
+
+  /// A table of measurements is often longer than what a page can draw at once.
+  async bigCsv(browser) {
+    opt.socket = true; // the server looks for the file
+    const { home, f, one, t, pi } = await talking(browser, { terminal: true });
+    const { page } = t;
+    mkdirSync(join(one, "artifacts"), { mode: 0o700 });
+    writeFileSync(join(one, "artifacts", "runs.csv"), `step,loss,a,b,c,d\n${Array.from({ length: 5000 }, (_, i) => `${i},${5000 - i},1,2,3,4`).join("\n")}\n`, { mode: 0o600 });
+    pi.say("assistant", "[Runs](artifacts/runs.csv)");
+    await page.locator(".entries button.preview").click();
+    const table = page.locator(".report-content.csv"), rows = table.locator("tbody tr"), says = () => table.locator("output").innerText();
+    await rows.first().waitFor({ timeout: 5000 });
+    ok("a long table opens with its first rows, and says how many there are", await rows.count() === 500 && (await says()).startsWith("5000/5000 rows"), `${await rows.count()} ${await says()}`);
+    const more = table.getByRole("button", { name: /^Show more rows/ });
+    await more.click();
+    ok("more are drawn when asked for", await rows.count() === 1000 && (await more.innerText()).includes("4000 left"));
+    await table.getByLabel("Filter rows").fill("4999");
+    ok("the filter looks at every row", await rows.count() === 2 && (await says()).startsWith("2/5000") && !await more.isVisible());
+    await table.getByLabel("Filter rows").fill("");
+    await table.locator("th button").nth(1).click();
+    ok("and so does the order", (await rows.first().innerText()).startsWith("4999"));
+    await table.getByLabel("Plot column").selectOption({ index: 2 });
+    ok("the numbers are of all rows, and the plot says what it leaves out", (await says()).includes("min 1 · mean 2500.5 · max 5000 · the plot has 1 of 2 rows") && await table.locator("circle").count() === 2500, await says());
+    const first = await page.evaluate(async () => (await import("/report.js")).report("csv", `A title\n${"1,2,3,4,5,6\n".repeat(4000)}`).querySelectorAll("tbody tr").length);
+    ok("a title above the table does not draw more at once", first === 500, String(first));
+    return [home, f];
+  },
+
   async wayBox(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
     let refuse = false, wait = 600; const sent = [];
@@ -4085,6 +4208,95 @@ esac
       ok(`${saved} came back, ${late.slice(1)} late`, await tools() === saved, await tools());
       ok('and the terminal offers its shell', await page.locator('.split-tool .term-welcome').getByRole('button').first().isVisible());
     }
+    return [home, f];
+  },
+  /// Somebody types a command and leaves at once; and a shell that ends while nobody looks.
+  async leaveShell(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true }); const { page } = t;
+    let seq = 0, cols = 80, rows = 24, line = '', held = null, waits = 0, ended = false; const pane = 'b'.repeat(32);
+    t.quiet = true;
+    await page.route('**/projects/*/terminal', async (route) => {
+      const body = route.request().postDataJSON();
+      if (held) { waits++; await held.promise; } else await sleep(200);
+      if (body.action === 'shells') return route.fulfill({ json: { result: 'ok', shells: ended ? [] : [{ slot: 1, pane, seq }] } }).catch(() => {});
+      if (ended) return route.fulfill({ status: 404, json: { error: { kind: 'not_found', message: 'gone' } } }).catch(() => {});
+      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      if (body.action === 'type') { seq++; line += body.data; }
+      return route.fulfill({ json: { result: 'ok', pane, seq, screen: '$ ', program: 'shell', x: 2, y: 0, cols, rows } }).catch(() => {});
+    });
+    const look = (state) => page.evaluate((value) => {
+      Object.defineProperty(document, 'visibilityState', { value, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, state);
+    const enter = async () => { await page.locator('.xterm').click(); line = ''; await page.keyboard.type('make test'); await page.keyboard.press('Enter'); await look('hidden'); };
+    await page.locator('.write textarea').first().click(); await page.keyboard.press('Control+Backquote');
+    await t.until('the terminal is ready', async () => await page.locator('.xterm-helper-textarea').count() === 1); await sleep(700);
+    await enter();
+    await t.until('a command typed before leaving arrives whole', async () => line === 'make test\r');
+    await look('visible'); await sleep(600);
+    held = Promise.withResolvers(); await t.until('an answer is on its way', async () => waits === 1);
+    await enter(); await sleep(3200); await look('visible'); held.resolve(); held = null;
+    await t.until('what could not be sent is told, and not sent later', async () => (await page.locator('.tty-error').innerText().catch(() => '')).includes('not sent'));
+    await sleep(1500); ok('no late Enter', !line.includes('\r'), JSON.stringify(line));
+    await look('hidden'); ended = true; await look('visible');
+    await t.until('a shell that ended says so', async () => (await page.locator('.console').innerText()).includes('That shell has ended.'));
+    return [home, f];
+  },
+  /// A save whose answer got lost is known again as one's own; what somebody else wrote is not replaced.
+  async lostSave(browser) {
+    const { home, f, one, t } = await talking(browser, { terminal: true, together: true }); const { page } = t;
+    const dialog = page.locator('#desk'), area = dialog.locator('textarea'), file = join(one, 'a.txt');
+    const choose = (name) => dialog.getByRole('button', { name, exact: true }).first().click({ timeout: 4000 });
+    const told = (words) => async () => (await dialog.locator('[role=status]').first().innerText()).includes(words);
+    let lose = false;
+    t.quiet = true; page.on('dialog', (d) => d.accept());
+    await page.route('**/studio', async (route) => {
+      if (!lose) return route.fallback();
+      lose = false; await route.fetch(); return route.abort();
+    });
+    await page.locator('.talk .down').click();
+    await page.locator('#about').getByRole('button', { name: 'Conversation tools', exact: true }).click();
+    await choose('Project files'); await choose('a.txt'); await area.waitFor();
+    await area.fill('one\n'); lose = true; await choose('Save to project');
+    await t.until('a lost answer is told', told('cannot be reached'));
+    await area.fill('two\n'); await choose('Save to project');
+    await t.until('the next save goes through', told('Saved a.txt'));
+    ok('with the newest text', readFileSync(file, 'utf8') === 'two\n');
+    writeFileSync(file, 'of somebody else\n'); await area.fill('three\n'); await choose('Save to project');
+    await t.until('a file changed elsewhere is told, with a way to keep the text', told('Copy your text'));
+    ok('and neither text is lost', readFileSync(file, 'utf8') === 'of somebody else\n' && await area.inputValue() === 'three\n');
+    await dialog.press('Escape'); await dialog.waitFor({ state: 'hidden' });
+    await page.locator('.top [data-tab=project]').click(); await page.locator('.console [data-action=review]').click();
+    const review = page.locator('.panel-inspection');
+    await t.until('the changes are shown', async () => (await review.innerText()).includes('a.txt'));
+    await page.route('**/studio', (route) => route.abort());
+    await review.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await t.until('without a connection they stay', async () => { const all = await review.innerText(); return all.includes('Showing earlier preview') && all.includes('a.txt'); });
+    return [home, f];
+  },
+  /// A page from before an update cannot use a part from after it: only loading the page again helps.
+  async newerPart(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
+    const pane = 'b'.repeat(32), id = 'f'.repeat(32);
+    let seq = 1, cols = 80, rows = 24;
+    t.quiet = true;
+    await page.route('**/projects/*/terminal', (route) => {
+      const body = route.request().postDataJSON();
+      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      return route.fulfill({ json: body.action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }] }
+        : { result: 'ok', pane, seq, screen: '$ ', program: 'shell', x: 2, y: 0, cols, rows } });
+    });
+    await page.route('**/api/v1/report', (route) => route.fulfill({ json: { name: 'a.xyz', kind: 'xyz', text: '1\n\nO 0 0 0' } }));
+    for (const part of ['terminal', 'structure']) await page.route(`**/${part}.js`, (route) => route.fulfill({ contentType: 'text/javascript',
+      body: `import { ofTheNextVersion } from "./dom.js"; export const mount = ofTheNextVersion, structure = mount;` }));
+    pi.say('assistant', 'A molecule.', { files: [{ id, name: 'a.xyz', kind: 'xyz', size: 9, artifact: true }] });
+    await t.says('A molecule.');
+    await page.locator('.write textarea').first().click(); await page.keyboard.press('Control+Backquote');
+    await t.until('the terminal says to reload', async () => (await page.locator('.console').innerText()).includes('Could not load the terminal. Reload the page.'));
+    await page.locator('.entries button.preview').first().click();
+    await t.until('and so does a preview', async () => (await page.locator('.report-slot').innerText()).includes('could not be loaded. Reload the page.'));
+    await page.unroute('**/terminal.js'); await page.unroute('**/structure.js'); await page.reload();
+    await t.until('a reload brings the terminal', async () => { if (!await page.locator('.xterm').count()) await page.keyboard.press('Control+Backquote'); await sleep(300); return await page.locator('.xterm').count() === 1; });
     return [home, f];
   },
   /// A login clears the storage of the whole address. What was written in any tab stays.
@@ -4794,6 +5006,39 @@ esac
       await page.keyboard.press('Escape');
     }
     ok('no search messages sent', pis.every(pi => !pi.got.length));
+    return [home, f];
+  },
+
+  /// Names from a Mac hold Hangul in pieces, and a Hangul keyboard sends its own letter with Ctrl.
+  async hangul(browser) {
+    const { home, f, t, pi, project } = await talking(browser, { terminal: true }); const { page } = t;
+    const mac = '한글'.normalize('NFD'), id = 'f'.repeat(32);
+    home.oms(home.repo(mac), 'run', 'seed', '--provider', 'claude');
+    await page.route('**/api/v1/report', (r) => r.fulfill({ json: { name: 'a.csv', kind: 'csv', text: `name,n\n${mac},1\nother,2` } }));
+    pi.say('assistant', 'A table.', { files: [{ id, name: 'a.csv', kind: 'csv', size: 9, artifact: true }] });
+    pi.say('assistant', '', { calls: [{ id: 'c1', name: 'read', args: `path: src/${mac}.txt` }] });
+    await page.reload(); await t.says('A table.');
+    const box = page.locator('.write textarea');
+    await box.fill('Read @한글');
+    await t.until('a file is completed by its Korean name', async () => (await page.locator('.commands').innerText()).includes(`src/${mac}.txt`), 4000);
+    await box.fill('');
+    await page.locator('.entries button.preview').first().click();
+    const table = page.locator('.report-slot .csv'); await table.waitFor();
+    await table.locator('input').first().fill('한글');
+    await t.until('a table is filtered by it', async () => await table.locator('tbody tr').count() === 1, 4000);
+    await page.locator('.talk .down').click(); await page.locator('#about').getByRole('button', { name: 'Conversation tools', exact: true }).click();
+    const dialog = page.locator('#desk'); await dialog.getByRole('button', { name: 'Project notes', exact: true }).first().click();
+    await dialog.locator('textarea').fill('kept by hand');
+    await dialog.locator('textarea').evaluate((e) => e.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ctrlKey: true, key: 'ㄴ', code: 'KeyS' })));
+    await t.until('Ctrl+S saves on a Hangul keyboard', async () => await page.evaluate(() => Object.values(sessionStorage).some((v) => v.includes('kept by hand'))), 4000);
+    await page.evaluate(() => document.getElementById('desk').close());
+    await t.go('#/projects');
+    const named = page.locator('#main').getByText(mac).first();
+    await t.until('the project is listed', async () => await named.count() === 1);
+    await page.locator('#main input[type=search]').first().fill('없음');
+    await t.until('another name hides it', async () => !await named.count());
+    await page.locator('#main input[type=search]').first().fill('한글');
+    await t.until('a project is found by it', async () => await named.count() === 1, 4000);
     return [home, f];
   },
 

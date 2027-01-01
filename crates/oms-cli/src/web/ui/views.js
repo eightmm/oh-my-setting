@@ -3,7 +3,7 @@ import { age, apart, count, h, icon, known, morph, now, short, some, span, stamp
 import { get, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button, direct } from "./act.js";
 import { computers, here, measured } from "./computers.js";
-import { sheet, tr } from "./desk.js";
+import { searchText, sheet, tr } from "./desk.js";
 import { Flow } from "./flow.js";
 import { changes, checkout, goals, journal, journalSearch } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
@@ -43,8 +43,8 @@ function projectList(draw, more, filters) {
   };
   return (r, none) => {
     const projects = r.data?.projects ?? [];
-    const find = text.trim().toLowerCase();
-    const found = projects.filter((p) => !find || [p.name, p.root, p.id].some((s) => String(s ?? "").toLowerCase().includes(find)));
+    const find = searchText(text.trim());
+    const found = projects.filter((p) => !find || [p.name, p.root, p.id].some((s) => searchText(String(s ?? "")).includes(find)));
     const shown = found.filter(FILTERS[only][1]);
     if (ORDERS[by]) shown.sort(ORDERS[by]);
     return [
@@ -741,7 +741,6 @@ export function machines() {
 export function jobs(draw, filters = {}, remember) {
   let { monitor = false, machine = "", text = "", only = "all" } = filters;
   const change = () => { remember?.({ monitor, machine, text, only }); draw(); };
-  const normalize = s => s.normalize("NFC").toLowerCase();
   let focused, pending, loading;
   const returning = main => [...main.querySelectorAll(pending.details ? '.job-filters a' : 'a.row')].find(a => a.hash === pending.href);
   return {
@@ -790,11 +789,11 @@ export function jobs(draw, filters = {}, remember) {
           const pendingPage = page => page && (page.busy || !!page.timer);
           loading = pendingPage(all) || pendingPage(hosts) || pendingPage(scope) || (text && pendingPage(projectsPage));
           const projects = new Map((projectsPage.data?.projects ?? []).map(p => [p.id, p.name]));
-          const words = normalize(text.trim()).split(/\s+/).filter(Boolean);
+          const words = searchText(text.trim()).split(/\s+/).filter(Boolean);
           const found = d.jobs.filter(j => {
             if (machine && j.machine !== machine) return false;
             if (!words.length) return true;
-            const fields = normalize([projects.get(j.project_id), jobName(j), j.task, j.machine, `OMS ${j.id}`,
+            const fields = searchText([projects.get(j.project_id), jobName(j), j.task, j.machine, `OMS ${j.id}`,
               j.job ? `Slurm job 작업 ${j.job}` : '', j.phase, stateLabel(j.phase), j.why].join(' '));
             return words.every(word => fields.includes(word));
           });

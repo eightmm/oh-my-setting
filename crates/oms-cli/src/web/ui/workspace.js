@@ -1830,8 +1830,8 @@ export function archive(session, entries) {
     catch { status.textContent = tr("Cannot save in this tab. Nothing changed.", "이 탭에 저장할 수 없습니다. 바뀐 것은 없습니다."); }
   }
   function render() {
-    const q = filter.value.trim().toLowerCase();
-    list.replaceChildren(...rows.filter((r) => !!r.trash === trash && `${r.name}\n${r.text}`.toLowerCase().includes(q)).map((r) => h("div", null,
+    const q = searchText(filter.value.trim());
+    list.replaceChildren(...rows.filter((r) => !!r.trash === trash && searchText(`${r.name}\n${r.text}`).includes(q)).map((r) => h("div", null,
       h("details", null, h("summary", null, r.name, " · ", stamp(r.at)), h("pre.words", null, clean(r.text))),
       h("div.tools", null, tool("Export", () => downloadText("conversation.md", r.text)), tool(trash ? "Restore" : "Move to trash", () => save(rows.map((v) => v === r ? { ...r, trash: !trash } : v))),
         trash && tool("Delete permanently", () => { if (confirm(tr("Permanently delete this saved copy?", "이 사본을 영구 삭제할까요? 되돌릴 수 없습니다."))) save(rows.filter((v) => v !== r)); })))));

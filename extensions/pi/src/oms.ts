@@ -1189,7 +1189,9 @@ export default function oms(pi: ExtensionAPI): void {
 				if (verb === "reload-installed") {
 					if (!dispatched) return;
 					dispatched = false;
-					if (canReload() && ctx.isIdle() && !ctx.hasPendingMessages() && !ctx.ui.getEditorText()) {
+					const current = requested;
+					requested = undefined;
+					if ((current ? current() : pendingUpgrade) && canReload() && ctx.isIdle() && !ctx.hasPendingMessages() && !ctx.ui.getEditorText()) {
 						pendingUpgrade = false;
 						await ctx.reload();
 					} else if (pendingUpgrade && !departing && retries > 0) {
@@ -1376,13 +1378,15 @@ export default function oms(pi: ExtensionAPI): void {
 	const chatIdle = chat(pi, core, {
 		session: activeSession, barred, busy: () => passing.busy, questions,
 		working: (id) => [...live.values()].some((r) => owner(r) === id) || goal.blocksShutdown(),
+		reload: (current) => { if (!pendingUpgrade && !dispatched && canReload()) dispatchReload(0, current); },
 	});
 	// Only installed interactive sessions. Never type into a terminal, enqueue a model
 	// prompt or interrupt a worker. Pi runs extension commands after settled handlers.
 	let unwatch: (() => void) | undefined;
 	let pendingUpgrade = false, dispatched = false, retries = 0;
 	let retry: NodeJS.Timeout | undefined;
-	const canReload = () => pendingUpgrade && context?.mode === "tui" && !departing && !working && !hub && !passing.busy
+	let requested: (() => boolean) | undefined;
+	const canReload = () => context?.mode === "tui" && !departing && !working && !hub && !passing.busy
 		&& !live.size && !groups.size && !ready.size && !reports.length && !goal.blocksShutdown() && chatIdle() && !context.ui.getEditorText();
 	function upgrade(left = 12): void {
 		if (!pendingUpgrade || dispatched || departing) return;
@@ -1391,8 +1395,12 @@ export default function oms(pi: ExtensionAPI): void {
 			if (left) retry = setTimeout(() => upgrade(left - 1), 5000).unref();
 			return;
 		}
+		dispatchReload(left);
+	}
+	function dispatchReload(left: number, current?: () => boolean): void {
 		const ours = pi.getCommands().find((c) => c.name === "oms");
 		if (ours?.source !== "extension" || ours.sourceInfo.path !== import.meta.filename) return;
+		requested = current;
 		retries = left;
 		dispatched = true;
 		pi.sendUserMessage("/oms reload-installed", { expandPromptTemplates: true });
@@ -1402,7 +1410,7 @@ export default function oms(pi: ExtensionAPI): void {
 		unwatch = ctx.mode === "tui" ? onUpgrade(() => { pendingUpgrade = true; upgrade(); }) : undefined;
 	});
 	pi.on("agent_settled", () => upgrade());
-	pi.on("session_shutdown", () => { pendingUpgrade = dispatched = false; clearTimeout(retry); unwatch?.(); unwatch = undefined; });
+	pi.on("session_shutdown", () => { pendingUpgrade = dispatched = false; requested = undefined; clearTimeout(retry); unwatch?.(); unwatch = undefined; });
 	// After every refusal and preparation of the others, as this one asks the model.
 	pi.on("session_before_compact", (event, ctx) => update(event, ctx, pi.getThinkingLevel()));
 }

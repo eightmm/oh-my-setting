@@ -3414,6 +3414,21 @@ test("a browser without speech recognition keeps the box, and nothing there can 
   assert.deepEqual([(draw(), field().value), sent], ["typed", []]);
 });
 
+test("/reload requests only this idle turn with terminal access and takes no arguments", async (t) => {
+  const page = await talking({ terminal: true, post: () => ({ result: "requested" }) });
+  t.after(() => page.view.close());
+  page.type("/reload other"); page.press();
+  assert.equal(page.field().value, "/reload other");
+  assert.deepEqual(sent, []);
+  page.type("/reload"); page.press();
+  await until("one reload", () => sent.length === 1);
+  await quiet();
+  page.draw();
+  const { boot, turn } = page.state.session;
+  assert.deepEqual(sent, [{ path: `/sessions/${ID}/reload`, headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, boot, turn }]);
+  assert.equal(page.field().value, "");
+});
+
 test("web commands stay in the conversation UI and never become a shell or a Pi message", async (t) => {
   const page = await talking();
   t.after(() => page.view.close());
@@ -3421,7 +3436,7 @@ test("web commands stay in the conversation UI and never become a shell or a Pi 
   page.press();
   assert.match(page.text(), /Web only.*\/terminal.*\/resources.*\/login/);
   assert.equal(page.field().value, "");
-  for (const word of ["/terminal ls", "!whoami", "/unknown", "/login extra", "/login --foo", "!login", "/login\nmore"]) {
+  for (const word of ["/reload", "/terminal ls", "!whoami", "/unknown", "/login extra", "/login --foo", "!login", "/login\nmore"]) {
     page.type(word);
     page.press();
     assert.match(page.text(), /Not sent.*\/help/);
@@ -4092,12 +4107,19 @@ test("changing panels drops unsent keys and stale views cannot revive a revoked 
 test("a panel asks nothing while hidden or closed, and close forgets the terminal", async (t) => {
   const { view, page, open, type, hide } = panel(t);
   await open();
-  type("secret");
+  type("make test\r");
   hide();
+  await until("what was typed before is still sent", () => sent.at(-1).data === "make test\r");
   const before = sent.length;
   await new Promise((r) => setTimeout(r, 2100));
   view.close();
   assert.deepEqual([sent.length, view.keys, view.pane, page()], [before, "", null, null]);
+  // Closed while nobody looked, it reads again when it is opened later.
+  await new Promise((r) => setTimeout(r, 1000));
+  document.visibilityState = "visible";
+  await open();
+  const opened = sent.length;
+  await until("it reads the screen again", () => sent.length > opened + 1);
 });
 
 test("Agents uses just the visible session page, including on a read-only login", async (t) => {
