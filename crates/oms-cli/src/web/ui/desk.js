@@ -96,8 +96,7 @@ export function keeps(dialog, unsaved, question = tr("Discard your edits?")) {
   dialog.oncancel = (e) => { if (unsaved() && !confirm(question)) e.preventDefault(); };
 }
 globalThis.addEventListener?.("beforeunload", (e) => {
-  const dialog = document.getElementById("desk");
-  if (dialog?.open && dialog.unsaved?.()) e.preventDefault();
+  if (["desk", "ask"].some((id) => { const dialog = document.getElementById(id); return dialog?.open && dialog.unsaved?.(); })) e.preventDefault();
 });
 // Search only the controls already available to this login and links in the loaded conversation.
 export function toolbox(owner, ...sections) {

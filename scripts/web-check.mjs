@@ -439,6 +439,20 @@ const PARTS = {
       if (index !== 1) await dialog.locator('select').selectOption(login);
       await dialog.locator('textarea').fill(index === 2 ? `Add a regression test for the first eligible day without changing the price rules. ${task}` : task);
       if (index === 2) await dialog.getByRole('checkbox').check();
+      if (index === 0) {
+        let asked = 0; const no = d => { asked++; return d.dismiss(); };
+        page.on('dialog', no);
+        const kept = async () => await dialog.isVisible() && await dialog.locator('textarea').inputValue() === task;
+        await page.keyboard.press('Escape'); await sleep(200);
+        ok('Escape asks before the written task is dropped', asked === 1 && await kept(), String(asked));
+        if (await dialog.isVisible()) await go('Go back');
+        await sleep(200);
+        ok('and so does Go back', asked === 2 && await kept(), String(asked));
+        page.off('dialog', no);
+        if (!await dialog.isVisible()) {
+          await go('Direct task…'); await dialog.locator('select').selectOption(login); await dialog.locator('textarea').fill(task);
+        }
+      }
       await go('Preview');
       await t.until('the account is previewed', async () => (await dialog.locator('strong').innerText()).startsWith(login));
       ok('preview wraps inside the dialog', await dialog.evaluate(d => d.scrollWidth <= d.clientWidth + 1));
@@ -3702,6 +3716,11 @@ esac
     await t.until("it is back after another tab", async () => (await report.innerText()).includes("Part 199") && await look() === before);
     text = "## Another\n\nIt was written again.";
     await made();
+    const other = ids.asked, its = await t.api(`/runs/${other}`);
+    await page.route(`**/api/v1/runs/${other}`, (r) => r.fulfill({ json: { ...its, report: "Of another run." } }));
+    await t.go(`#/run/${other}`);
+    await t.until("another run shows its own", async () => (await report.innerText()).includes("Of another run."));
+    await page.goBack();
     await t.until("a new report takes its place", async () => (await report.innerText()).includes("written again") && !(await report.innerText()).includes("Part 1") && await page.locator("#main .one .report").count() === 1);
     return [home, f];
   },
