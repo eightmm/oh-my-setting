@@ -452,7 +452,13 @@ const PARTS = {
       await dialog.locator('textarea').fill(index === 2 ? `Add a regression test for the first eligible day without changing the price rules. ${task}` : task);
       if (index === 2) {
         await dialog.getByRole('checkbox').check();
-        await dialog.getByLabel('Acceptance criteria').fill(criteria);
+        const written = await dialog.locator('textarea').inputValue();
+        await dialog.locator('textarea').fill(''); await dialog.getByLabel('Acceptance criteria').fill(criteria);
+        let asked = 0; const no = d => { asked++; return d.dismiss(); };
+        page.on('dialog', no); await page.keyboard.press('Escape'); await sleep(200); page.off('dialog', no);
+        ok('Escape asks before written criteria are dropped', asked === 1 && await dialog.isVisible(), String(asked));
+        if (!await dialog.isVisible()) return [home];
+        await dialog.locator('textarea').fill(written);
         await go('Preview');
         await t.until('acceptance requires a check', () => dialog.getByText('Enter the offline check for this patch.').isVisible());
         await dialog.getByPlaceholder('optional check in the copy').fill('test -f made-by-agy');
@@ -473,6 +479,9 @@ const PARTS = {
       }
       await go('Preview');
       await t.until('the account is previewed', async () => (await dialog.locator('strong').innerText()).startsWith(login));
+      const seen = name => dialog.getByRole('button', { name, exact: true }).evaluate(b => { const a = b.getBoundingClientRect(), d = b.closest('dialog').getBoundingClientRect(); return a.top >= d.top && a.bottom <= d.bottom + 1; });
+      const focused = () => page.evaluate(() => document.activeElement.textContent);
+      ok('Start is in sight, and the focus is beside it', await seen('Start task') && await focused() === 'Edit', await focused());
       ok('preview wraps inside the dialog', await dialog.evaluate(d => d.scrollWidth <= d.clientWidth + 1));
       ok('no model before confirmation', runs().length === 1 + index);
       if (index === 0) {
@@ -482,8 +491,9 @@ const PARTS = {
         t.quiet = true;
         await go('Start task');
         await t.until('a refused start is told', async () => (await dialog.innerText()).includes('preview expired'));
+        ok('the focus is on Edit again', await focused() === 'Edit', await focused());
         await page.unroute(path); t.quiet = false;
-        await go('Edit').catch(() => {});
+        await page.keyboard.press('Enter');
         const field = dialog.locator('textarea');
         ok('the written task can be used again', await field.isEnabled() && await field.inputValue() === task);
         await go('Preview');

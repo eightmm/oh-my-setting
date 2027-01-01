@@ -56,7 +56,7 @@ export function direct(project, run, name = project) {
   dialog.showModal();
   const here = () => dialog.open && dialog.contains(fields);
   let sending = false;
-  keeps(dialog, () => here() && !sending && task.value.trim());
+  keeps(dialog, () => here() && !sending && [task, check, criteria].some(f => !f.readOnly && f.value.trim()));
   const failed = e => status.replaceChildren(note('bad', e.message));
   preview.disabled = true;
   act(path, { action: 'logins' }).then(({ logins }) => {
@@ -73,6 +73,8 @@ export function direct(project, run, name = project) {
     if (required && !check.value.trim()) return status.replaceChildren(note('warn', tr('Enter the offline check for this patch.', '패치의 오프라인 검사 명령을 입력하세요.')));
     fields.disabled = preview.disabled = true;
     const edit = () => { fields.disabled = preview.disabled = false; actions.replaceChildren(cancel, preview); status.replaceChildren(); };
+    // The focus goes to Edit, which brings Start into view: a held Enter must not start anything.
+    const change = button(tr('Edit', '수정'), () => { edit(); task.focus(); });
     status.replaceChildren(tr('Checking…', '확인 중…'));
     try {
       const plan = await act(path, { action: 'preview', provider: provider.value, model: model.value.trim() || undefined,
@@ -99,11 +101,13 @@ export function direct(project, run, name = project) {
         } catch (e) {
           failed(e);
           status.append(note('warn', tr('Check runs before submitting again.', '다시 요청하기 전에 실행 목록을 확인하세요.')));
-          actions.append(cancel, button(tr('Edit', '수정'), edit));
+          actions.append(cancel, change);
+          change.focus();
         } finally { sending = false; dialog.removeEventListener('cancel', wait); }
       });
-      actions.replaceChildren(button(tr('Edit', '수정'), edit), start);
-    } catch (e) { edit(); failed(e); }
+      actions.replaceChildren(change, start);
+      change.focus();
+    } catch (e) { edit(); failed(e); preview.focus(); }
   }
 }
 
