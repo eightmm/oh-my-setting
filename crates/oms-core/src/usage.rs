@@ -238,18 +238,23 @@ fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
 
 /// The lines of both files, the older first, read one at a time. A line that is too
 /// long or not UTF-8 is skipped.
-fn lines(file: &Path, mut accept: impl FnMut(&str)) {
-    // Best-effort history can still use the other file. Request budgets
-    // use pin_locked instead and require both reads to succeed.
+fn lines(file: &Path, mut accept: impl FnMut(&str)) -> bool {
+    // Best-effort history can still use the other file, but never reuse a
+    // failed read. Request budgets use pin_locked and require both reads.
+    let mut complete = true;
     for path in [&file.with_extension("jsonl.1"), file] {
-        if let Ok(Some(input)) = snapshot(path) {
-            let _ = scan_open(input, |line| {
+        complete &= match snapshot(path) {
+            Ok(None) => true,
+            Err(_) => false,
+            Ok(Some(input)) => scan_open(input, |line| {
                 if let Ok(text) = line {
                     accept(text);
                 }
-            });
-        }
+            })
+            .is_ok(),
+        };
     }
+    complete
 }
 
 // Rotation renames files and appends to a new one. Pin both the inode and
@@ -413,7 +418,7 @@ pub fn judged(store: &Store, id: &str, verdict: Verdict) {
 /// When each login last ended a run well, also of runs whose records are gone.
 pub fn last_success(store: &Store) -> HashMap<String, i64> {
     let mut last = HashMap::new();
-    for (run, ..) in history(store, 0, |r| r.status == RunStatus::Succeeded) {
+    for (run, ..) in history(store, 0, |r| r.status == RunStatus::Succeeded).0 {
         let at = last.entry(run.login).or_insert(run.finished);
         *at = run.finished.max(*at);
     }
@@ -644,16 +649,16 @@ fn history(
     store: &Store,
     since: i64,
     keep: impl Fn(&Ran) -> bool,
-) -> impl Iterator<Item = Observation> {
+) -> (impl Iterator<Item = Observation>, bool) {
     let mut h = History::default();
-    lines(&place(store, "runs.jsonl"), |text| {
+    let complete = lines(&place(store, "runs.jsonl"), |text| {
         if !request_only(text)
             && let Some(row) = Row::parse(text)
         {
             h.add(row, since, &keep);
         }
     });
-    h.observations()
+    (h.observations(), complete)
 }
 
 // Old spellings and reordered fields still go through the general reader.
@@ -906,13 +911,26 @@ impl Ran {
     }
 }
 
+type Routes = HashMap<RouteKey, Vec<Observation>>;
+
+// One small aggregate per manager, only for dry runs in the same ledger
+// second. Never cache a choice, a provider reading, admission or raw rows.
+type Version = ((u64, u64, i64, i64), u64);
+#[derive(PartialEq)]
+struct PreviewKey(Action, Mode, Option<String>, i64, [Option<Version>; 2]);
+
+pub(crate) struct Preview {
+    key: PreviewKey,
+    scores: HashMap<RouteKey, Evidence>,
+    costs: RouteCosts,
+}
+
 /// The ended runs of one action and mode in the last four weeks, for one request.
-/// The ledger is read on first use and only then: a later request makes its own.
 pub(crate) struct Recent {
     store: Store,
     action: Action,
     mode: Mode,
-    runs: std::sync::OnceLock<HashMap<RouteKey, Vec<Observation>>>,
+    runs: std::sync::OnceLock<(Routes, bool)>,
     kind: Option<String>,
     scores: std::sync::OnceLock<HashMap<RouteKey, Evidence>>,
 }
@@ -935,6 +953,56 @@ impl Recent {
             .get_or_init(|| evidence(self, self.kind.as_deref()))
     }
 
+    fn key(&self) -> io::Result<PreviewKey> {
+        let file = place(&self.store, "runs.jsonl");
+        let version = |path: &Path| -> io::Result<_> {
+            let Some(input) = snapshot(path)? else {
+                return Ok(None);
+            };
+            let meta = input.get_ref().metadata()?;
+            Ok(Some((crate::store::stamp(&meta), input.limit())))
+        };
+        Ok(PreviewKey(
+            self.action,
+            self.mode,
+            self.kind.clone(),
+            crate::now(),
+            [version(&file.with_extension("jsonl.1"))?, version(&file)?],
+        ))
+    }
+
+    pub(crate) async fn preview(
+        mut self,
+        shared: std::sync::Arc<std::sync::Mutex<Option<Preview>>>,
+    ) -> crate::types::Result<(Self, RouteCosts)> {
+        crate::blocking(move || {
+            let mut saved = crate::runs::lock(&shared);
+            let key = self.key().ok();
+            if let Some(hit) = saved.as_ref().filter(|hit| Some(&hit.key) == key.as_ref()) {
+                self.scores.get_or_init(|| hit.scores.clone());
+                return Ok((self, hit.costs.clone()));
+            }
+            let scores = self.evidence();
+            let costs = costs(&self);
+            if scores.len() <= 256
+                && self.runs.get().is_some_and(|(_, complete)| *complete)
+                && let Some(key) = key
+                && self.key().is_ok_and(|after| after == key)
+            {
+                *saved = Some(Preview {
+                    key,
+                    scores: scores.clone(),
+                    costs: costs.clone(),
+                });
+            }
+            drop(saved);
+            // Destroy full rows here, not on the async executor.
+            self.runs.take();
+            Ok((self, costs))
+        })
+        .await
+    }
+
     /// Reads the ledger now, away from the async threads.
     pub(crate) async fn load(self) -> crate::types::Result<Self> {
         crate::blocking(move || {
@@ -946,17 +1014,18 @@ impl Recent {
 
     // Group only after corrections and retirements. Ranking, admission and
     // dry-run costs share the route normalization, not just the file read.
-    fn routes(&self) -> &HashMap<RouteKey, Vec<Observation>> {
-        self.runs.get_or_init(|| {
+    fn routes(&self) -> &Routes {
+        let (routes, _) = self.runs.get_or_init(|| {
             let now = crate::now();
             let mut routes = HashMap::new();
-            for mut observation in history(&self.store, now - 4 * WEEK, |r| {
+            let (rows, complete) = history(&self.store, now - 4 * WEEK, |r| {
                 r.action == self.action
                     && r.mode == self.mode
                     && ended(r, now)
                     && r.created >= 0
                     && r.created <= r.finished
-            }) {
+            });
+            for mut observation in rows {
                 // The route owns these strings from here on; judgments still
                 // need the run's model confirmation, not its login or config.
                 let r = &mut observation.0;
@@ -965,8 +1034,9 @@ impl Recent {
                     routes.entry(key).or_insert_with(Vec::new).push(observation);
                 }
             }
-            routes
-        })
+            (routes, complete)
+        });
+        routes
     }
 
     /// Admission hint only. Use whole-run reports from the same route, action
@@ -1232,7 +1302,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
         since,
         now,
         by,
-        history(store, since, |r| ended(r, now)),
+        history(store, since, |r| ended(r, now)).0,
     )
 }
 
@@ -1751,6 +1821,58 @@ mod tests {
         assert_eq!(error.kind, FailureKind::LimitReached);
         assert!(error.message.contains("rotated"));
         let _ = fs::remove_dir_all(top);
+    }
+
+    #[tokio::test]
+    async fn preview_respects_scope_and_changes_to_either_generation() {
+        let top = std::env::temp_dir().join(format!(
+            "oms-preview-{}-{}",
+            std::process::id(),
+            crate::millis()
+        ));
+        fs::create_dir(&top).unwrap();
+        let store = Store::open(&top.join("state")).unwrap();
+        let file = place(&store, "runs.jsonl");
+        let archive = file.with_extension("jsonl.1");
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let read =
+            |action| Recent::new(&store, action, Mode::ReadOnly, None).preview(shared.clone());
+        let mut run = RunRecord::new(
+            "r1".into(),
+            Action::Ask,
+            Mode::ReadOnly,
+            "ask".into(),
+            "/".into(),
+        );
+        run.status = RunStatus::Succeeded;
+        run.finished_at = Some(crate::now());
+        run.provider = Some("login".into());
+        run.model = Some("model".into());
+        run.served_model = run.model.clone();
+        ran(&store, &run, "provider");
+        let key = ("login".into(), "model".into(), None);
+        let (first, costs) = read(Action::Ask).await.unwrap();
+        assert!(costs.contains_key(&key));
+        assert_eq!(first.evidence()[&key].adopted.of, 0);
+        let (again, same) = read(Action::Ask).await.unwrap();
+        assert_eq!(again.evidence(), first.evidence());
+        assert_eq!(same, costs);
+        assert!(read(Action::Review).await.unwrap().1.is_empty());
+        assert_eq!(read(Action::Ask).await.unwrap().1, costs);
+        judged(&store, "r1", Verdict::Accepted);
+        assert_eq!(
+            read(Action::Ask).await.unwrap().0.evidence()[&key]
+                .adopted
+                .yes,
+            1
+        );
+        fs::rename(&file, &archive).unwrap();
+        judged(&store, "r1", Verdict::Rejected);
+        let (after, _) = read(Action::Ask).await.unwrap();
+        assert_eq!(after.evidence()[&key].adopted, Share { of: 1, yes: 0 });
+        fs::remove_file(archive).unwrap();
+        assert!(read(Action::Ask).await.unwrap().0.evidence().is_empty());
+        fs::remove_dir_all(top).unwrap();
     }
 
     #[test]

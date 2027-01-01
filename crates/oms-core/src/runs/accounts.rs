@@ -625,14 +625,7 @@ impl Manager {
                 .take(8)
                 .map(|url| async move { (url, crate::provider::pi::gauges(url).await) }),
         );
-        let recent = self.recent(&req);
-        // Only an explicit model detail gets the same cost evidence as a dry run.
-        let detail = req.model.is_some();
-        let history = crate::blocking(move || {
-            recent.evidence();
-            let costs = detail.then(|| crate::usage::costs(&recent));
-            Ok((recent, costs))
-        });
+        let history = self.recent(&req).preview(self.previews.clone());
         let (loads, history) = tokio::join!(loads, history);
         let (recent, costs) = history?;
         let context = self.route_context(&req)?;
@@ -696,7 +689,9 @@ impl Manager {
                     let key = c.route_key();
                     let sample = evidence.get(&key);
                     row["evidence_28d"] = json!(sample);
-                    if let Some(cost) = costs.as_ref().and_then(|m| m.get(&key)) {
+                    if req.model.is_some()
+                        && let Some(cost) = costs.get(&key)
+                    {
                         row["worker_cost_28d"] = json!(cost);
                     }
                     row["state"] = json!(if m.health.as_ref().is_some_and(|h| !h.up) {
@@ -745,22 +740,17 @@ impl Manager {
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
         let (req, size) = self.preview(req).await?;
-        // The dry run explains observed costs, so it needs the ledger anyway: read it
-        // once, for the ranking too. Actual starts read it only if the ranking does.
-        let (mut plan, statuses, recent) = self.route_over(&req, size, true).await?;
-        let pressure = async {
+        let (recent, costs) = self.recent(&req).preview(self.previews.clone()).await?;
+        let (mut plan, statuses, _) = self.rank(&req, size, recent, false).await?;
+        let busy = async {
             match plan.local_option.as_ref()?.model.endpoint.as_deref() {
                 Some(url) => {
                     crate::provider::pi::pressure(url, self.cfg.local.workers, false).await
                 }
                 None => Some("server unknown"),
             }
-        };
-        let (busy, costs) = tokio::join!(
-            pressure,
-            crate::blocking(move || Ok(crate::usage::costs(&recent)))
-        );
-        let costs = costs?;
+        }
+        .await;
         for choice in plan.choices.iter_mut().chain(plan.local_option.iter_mut()) {
             let sample = costs.get(&choice.route_key());
             choice
@@ -803,8 +793,17 @@ impl Manager {
         diff: Option<usize>,
         load: bool,
     ) -> Result<(Plan, Vec<Status>, Recent)> {
+        self.rank(req, diff, self.recent(req), load).await
+    }
+
+    async fn rank(
+        &self,
+        req: &RunRequest,
+        diff: Option<usize>,
+        mut recent: Recent,
+        load: bool,
+    ) -> Result<(Plan, Vec<Status>, Recent)> {
         let (ids, wanted) = self.wanted(req)?;
-        let mut recent = self.recent(req);
         // A model that never ran can only be named by a refusal, so it is asked about then.
         let mut local = self.local(req, |id| self.kept_status(id), false);
         let mut unused = false;
