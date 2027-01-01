@@ -2043,6 +2043,39 @@ async function listening(state: string, session: { pid: number; seen: { err: str
 	return path;
 }
 
+test("connected-only Pi keeps the native model request, web input and a receipt", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	const { requests, close } = await model(r.home, () => "done");
+	const args = ["--session-dir", join(r.home, "sessions"), "--model", "local/local"];
+	const native = launch(r.repo, args, { oms: false });
+	let connected: ReturnType<typeof launch> | undefined;
+	const old = process.env.OMS_PI_CONNECTED;
+	try {
+		native.send({ type: "prompt", message: "from the page" });
+		await native.until(/"type":"agent_settled"/);
+		process.env.OMS_PI_CONNECTED = "1";
+		connected = start(r.repo, ...args);
+		const path = await listening(state, connected);
+		assert.equal((await ask(path, { op: "swarm" })).error.kind, "unsupported");
+		assert.equal((await send(path, 1, "from the page")).state, "handed");
+		await connected.until(/"type":"agent_settled"/);
+		assert.equal((await ask(path, { op: "talk" })).entries.at(-1).text, "done");
+		assert.equal(requests.length, 2);
+		assert.deepEqual(requests[1].tools, requests[0].tools);
+		assert.deepEqual(requests[1].messages, requests[0].messages);
+		const rows = readFileSync(join(state, "../usage/runs.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+		assert.deepEqual(rows.map(row => row.row), ["turn"]);
+		assert.deepEqual(r.calls(), []);
+	} finally {
+		if (old === undefined) delete process.env.OMS_PI_CONNECTED; else process.env.OMS_PI_CONNECTED = old;
+		await connected?.stop();
+		await native.stop();
+		await close();
+		await r.close();
+	}
+});
+
 test("the web sees what a live Pi does and says, and what it opened before /new harms nobody", async () => {
 	const r = rig();
 	const state = shortState(r.home);
