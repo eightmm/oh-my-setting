@@ -3571,6 +3571,31 @@ esac
     return [home, f];
   },
 
+  async lateShell(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true });
+    const { page } = t;
+    let hold = 700;
+    const terminal = []; let seq = 0, cols = 80, rows = 24;
+    await page.route('**/projects/*/terminal', (route) => {
+      const body = route.request().postDataJSON(); terminal.push(body.action);
+      const pane = 'b'.repeat(32);
+      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      return route.fulfill({ json: body.action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }] } :
+        { result: 'ok', pane, seq, screen: 'demo $', program: 'shell', x: 6, y: 0, cols, rows } });
+    });    await page.route('**/terminal.js*', async (route) => { await sleep(hold); await route.fallback().catch(() => {}); });
+    const box = page.locator('.write textarea').first(), at = () => page.evaluate(() => document.activeElement.className || document.activeElement.tagName);
+    await box.click(); await page.keyboard.press('Control+Backquote');
+    await page.locator('.console').first().waitFor(); await sleep(200);
+    await box.click(); await page.keyboard.type('hello ');
+    await t.until('the terminal is ready', async () => await page.locator('.xterm-helper-textarea').count() === 1);
+    await sleep(300); await page.keyboard.type('there');
+    ok('a terminal that is ready late leaves the keys in the message', await box.inputValue() === 'hello there', `${await box.inputValue()} · ${await at()}`);
+    await box.fill(''); await page.reload(); await box.waitFor(); await sleep(400);
+    if (await page.locator('.console').count()) { await box.click(); await page.keyboard.press('Control+Backquote'); await sleep(300); }
+    await box.click(); await page.keyboard.press('Control+Backquote');
+    await t.until('and takes them when nothing else was chosen', async () => (await at()).includes('xterm'));
+    return [home, f];
+  },
   async teamdesk(browser) {
     const { home, f, t, pi, pis, project } = await talking(browser, { terminal: true, together: true });
     const { page } = t;
