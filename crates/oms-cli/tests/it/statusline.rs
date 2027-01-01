@@ -100,12 +100,18 @@ fn suggestion_requests_are_independent_of_status_line_ownership() {
     assert!(rig.cli(&install).status.success());
     assert!(!rig.home.join(file).exists());
     rig.put(file, mine);
-    for _ in 0..2 {
-        assert!(rig.cli(&install).status.success());
-        let settings: Value = serde_json::from_str(&rig.read(file)).unwrap();
-        assert_eq!(settings["promptSuggestionEnabled"], false);
-        assert_eq!(settings["statusLine"]["command"], "mine");
-    }
+    assert!(rig.cli(&install).status.success());
+    let installed = rig.read(file);
+    let settings: Value = serde_json::from_str(&installed).unwrap();
+    assert_eq!(settings["promptSuggestionEnabled"], false);
+    assert_eq!(settings["statusLine"]["command"], "mine");
+    let mut invalid = vec!["statusline", "--no-suggestions"];
+    assert!(!rig.cli(&invalid).status.success());
+    invalid.push("--unset");
+    assert!(!rig.cli(&invalid).status.success());
+    assert_eq!(rig.read(file), installed);
+    assert!(rig.cli(&install).status.success());
+    assert_eq!(rig.read(file), installed);
     rig.put(file, mine);
     assert!(rig.cli(&install).status.success());
     assert_eq!(rig.read(file), mine, "manual removal survives an upgrade");

@@ -381,7 +381,7 @@ enum Command {
         #[arg(long)]
         set: bool,
         /// Also turn off Claude Code's next-prompt requests if not configured.
-        #[arg(long, requires = "set")]
+        #[arg(long, requires = "set", conflicts_with = "unset")]
         no_suggestions: bool,
         /// Instead: take out what `--set` put in.
         #[arg(long, conflicts_with = "set")]
