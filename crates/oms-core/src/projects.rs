@@ -354,12 +354,16 @@ pub(crate) fn key(root: &Path) -> Option<String> {
 /// Keeps the runs of the project that holds `cwd`, its worktrees' and its remote
 /// jobs' too.
 pub fn keep(cwd: &str, runs: &mut Vec<RunRecord>) {
+    runs.retain(within(cwd));
+}
+
+pub(crate) fn within(cwd: &str) -> impl Fn(&RunRecord) -> bool {
     let root = place(Path::new(cwd)).0;
     let key = key(&root).map(PathBuf::from);
-    runs.retain(|r| {
+    move |r| {
         let home = home(r).0;
         home == root || Some(home) == key
-    });
+    }
 }
 
 #[derive(Deserialize)]
