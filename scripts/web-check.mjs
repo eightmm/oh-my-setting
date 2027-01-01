@@ -3836,6 +3836,20 @@ esac
     const [kept, text] = await copied(); ok('and copies what is selected in the terminal', kept && text === 'demo', `${kept} ${text}`);
     return [home, f];
   },
+  /// One read that fails while the live updates go on: nobody has to press anything.
+  async oneFailure(browser) {
+    const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
+    let fail = true, asked = 0; t.quiet = true;
+    await page.route('**/api/v1/sessions/s-open?*', (r) => { asked++; return fail ? r.abort() : r.fallback(); });
+    const again = page.getByRole('button', { name: 'Try again' }).first();
+    await page.reload(); await again.waitFor(); await sleep(1500); fail = false;
+    await t.until('a chat whose first read failed comes by itself', async () => (await page.locator('main').innerText()).includes('Which file is it?'));
+    asked = 0; await sleep(6000); ok('a healthy one is not asked again and again', asked <= 1, String(asked));
+    await page.evaluate((panes) => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id }])), pis.map(({ row }) => ({ id: row.id, boot: row.boot, project })));
+    fail = true; await page.reload(); await again.waitFor(); await sleep(1500); fail = false;
+    await t.until('and so does a saved split', async () => await page.locator('.with-splits').count() === 1);
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;

@@ -2455,7 +2455,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     for (const call of list.calls.values()) if (call.now && call.started != null) call.elapsed.textContent = observed(call.started);
   }, 1000);
   const timer = !pane && setInterval(() => {
-    if (!split && document.visibilityState === "visible" && (stream.state !== "open" || silent())) look();
+    if (!split && document.visibilityState === "visible" && (stream.state !== "open" || (error && !gone()))) look();
   }, EVERY);
   look();
 
