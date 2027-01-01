@@ -1338,10 +1338,12 @@ pub async fn fetch(
     paths: &[String],
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Fetched> {
-    let record = load(store, id)?;
-    let here = brought(store, &record);
-    get(store, cfg, record, paths, on).await.map_err(|mut e| {
-        e.message += &here.map_or(String::new(), |text| format!("; {text}"));
+    let mut record = load(store, id)?;
+    let result = get(store, cfg, &mut record, paths, on).await;
+    result.map_err(|mut e| {
+        if let Some(here) = brought(store, &record) {
+            e.message += &format!("; {here}");
+        }
         e
     })
 }
@@ -1349,23 +1351,22 @@ pub async fn fetch(
 async fn get(
     store: &Store,
     cfg: &Config,
-    mut record: Record,
+    record: &mut Record,
     paths: &[String],
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Fetched> {
-    let id = &*record.id.clone();
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
     machines::same_device(store, &name, link.machine).await?;
-    link.held(&record)?;
-    let mine = turn(store, id, TURN).await?;
+    link.held(record)?;
+    let mine = turn(store, &record.id, TURN).await?;
     // Slurm may have started the job again: then these are files of another attempt.
     let sure = if record.live() {
         let reading = look(&link, true, 0).await?;
-        record = load(store, id)?;
+        *record = load(store, &record.id)?;
         reading.error.is_none()
     } else {
-        again(&link, &mut record, on).await?
+        again(&link, record, on).await?
     };
     let provisional = !sure || record.live();
     if provisional {
@@ -1373,7 +1374,7 @@ async fn get(
             "it may still write these files, so each call fetches them anew".into(),
         ));
     }
-    let files = bring(&link, &record, provisional, paths, None, mine, on).await?;
+    let files = bring(&link, record, provisional, paths, None, mine, on).await?;
     Ok(Fetched {
         missing: files.missing(),
         directory: files.to,
