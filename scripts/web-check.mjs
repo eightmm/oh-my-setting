@@ -4687,6 +4687,10 @@ esac
     await page.getByRole('searchbox').first().fill('대기 사유'); await t.until('and it is found by those words', async () => await page.locator('main a.job:visible').count() === 1, 2000);
     await t.go('#/machines'); await page.locator('main .free').waitFor(); ok('a number of GPUs is not parted from their kind', (await page.locator('main .free').textContent()).includes('2\u00a0×\u00a0rtx\u00a04070'));
     await t.go(`#/run/${ids.failed}`); await t.until('why a run failed', async () => (await t.main()).includes('제공자 비정상 종료: segfault'), 3000);
+    for (const [message, said] of [['exit code 2', '명령 실패: 종료 코드 2'], ['FAILED with exit code 1', '명령 실패: FAILED, 종료 코드 1'], ['no exit code 3 here', '명령 실패: no exit code 3 here']]) {
+      home.copy(ids.failed, 'rended1', { error: { kind: 'command_failed', message } }); await t.go('#/'); await t.go('#/run/rended1');
+      await t.until(`how a command ended: ${message}`, async () => (await t.main()).includes(said), 3000);
+    }
     await t.go('#/'); await t.until('the name of a limit', async () => (await page.locator('main .login .window .name').allInnerTexts()).join() === '주간,주간', 3000);
     ok('the name of every panel', await page.evaluate(async () => { const { tr } = await import('/desk.js'); return ['Agents', 'Project', 'Terminal', 'Project files', 'Review', 'Viewer'].map((name) => tr(name)).join(); }) === '에이전트,프로젝트,터미널,프로젝트 파일,검토,뷰어');
     ok('a longer name keeps its words', (await page.evaluate(async () => { const { limitName } = await import('/parts.js'); return ['5h', 'gemini-weekly', 'weekly (all models)', 'a-weekly-plan'].map(limitName).join(); })) === '5시간,gemini 주간,주간 (all models),a-weekly-plan');
