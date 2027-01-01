@@ -2988,6 +2988,96 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
 }
 
 #[test]
+fn a_development_handoff_checks_only_the_patch_and_keeps_the_contract_on_correction() {
+    let rig = Rig::new();
+    rig.put("repo/.gitignore", "/target/\n");
+    let before = rig.git(&["status", "--porcelain"]);
+    let mut c = rig.serve();
+    let criteria = "Both behavior and a regression test; no generated files";
+    let verify = "test ! -e target/cache && test -f src && test -f regression || { echo missing-regression; exit 3; }";
+    let ask = json!({"action":"delegate", "mode":"write", "provider":"claude", "acceptance":criteria, "verify":verify});
+    for (key, bad) in [
+        ("action", json!("ask")),
+        ("mode", json!("read_only")),
+        ("verify", Value::Null),
+        ("acceptance", json!(" ")),
+        ("acceptance", json!("x".repeat(4097))),
+    ] {
+        let mut wrong = ask.clone();
+        wrong[key] = bad;
+        assert!(c.try_run("no", wrong).is_err());
+    }
+    assert!(rig.model_calls().is_empty());
+    let first = c.finish("FAKE=put PUT=src PUT=target/cache", ask.clone());
+    let prompt = given(&rig, "claude");
+    assert!(
+        prompt.contains(criteria) && prompt.contains("fix failures") && !prompt.contains(verify),
+        "{prompt}"
+    );
+    assert_eq!(first["status"], "succeeded");
+    assert_eq!(
+        first["handoff"],
+        if boundary() {
+            "check_failed"
+        } else {
+            "not_checked"
+        },
+        "{first}"
+    );
+    let id = &first["id"];
+    for change in [
+        json!({"continue_run":id,"verify":"true"}),
+        json!({"continue_run":id,"acceptance":"skip tests"}),
+    ] {
+        assert!(c.try_run("weaken", change).is_err());
+    }
+    assert_eq!(rig.model_calls().len(), 1);
+    let fixed = c.finish("FAKE=put PUT=regression", json!({"continue_run":id}));
+    assert_eq!(fixed["provider"], "claude");
+    assert_eq!(fixed["acceptance"], criteria);
+    assert_eq!(fixed["changed_files"], json!(["A\tregression", "A\tsrc"]));
+    if boundary() {
+        assert!(given(&rig, "claude").contains("> missing-regression"));
+        assert_eq!(fixed["verified"]["command"], verify);
+        assert_eq!(fixed["handoff"], "reviewable", "{fixed}");
+        assert_eq!(c.wait(id.as_str().unwrap())["verdict"], "superseded");
+    }
+    let blocked = c.finish("FAKE=userquestion", json!({"continue_run":fixed["id"]}));
+    assert_eq!(blocked["handoff"], "blocked");
+    assert!(c.wait(fixed["id"].as_str().unwrap())["verdict"].is_null());
+    assert_eq!(c.finish("FAKE=look", ask.clone())["handoff"], "no_patch");
+    assert_eq!(
+        c.finish("FAKE=ignored", ask.clone())["handoff"],
+        "incomplete_patch"
+    );
+    assert_eq!(
+        c.finish("FAKE=crash", ask.clone())["handoff"],
+        "worker_failed"
+    );
+    rig.break_bwrap();
+    let unchecked = c.finish("FAKE=edit", ask);
+    assert_eq!(unchecked["handoff"], "not_checked");
+    assert_eq!(unchecked["verify_pending"], true);
+    assert_eq!(rig.git(&["status", "--porcelain"]), before);
+    assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
+    let out = rig.cli(&[
+        "run",
+        "--action",
+        "delegate",
+        "--write",
+        "--provider",
+        "agy",
+        "--acceptance",
+        criteria,
+        "--verify",
+        "true",
+        "FAKE=look",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("handoff: no_patch"));
+}
+
+#[test]
 fn parallel_writers_return_separate_patches_and_touch_nothing() {
     let rig = Rig::new();
     fs::write(rig.repo.join("dirty.txt"), "mine\n").unwrap();
