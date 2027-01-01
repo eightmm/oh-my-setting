@@ -4845,6 +4845,19 @@ esac
     return [home];
   },
 
+  /// A project keeps its colour when another is archived, and when it is archived itself.
+  async steadyColours(browser) {
+    const home = new Home(); for (const name of ["alpha", "bravo", "charlie", "delta"]) home.oms(home.repo(name), "run", "Look at it", "--provider", "codex");
+    const code = await home.up(), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t;
+    const colours = async () => { await t.go("#/projects"); const all = page.locator('main input[type="checkbox"]'); await all.waitFor(); if (!await all.isChecked()) await all.click(); await t.until("all projects are listed", async () => await page.locator("main .row .tile").count() === 4); return page.evaluate(() => Object.fromEntries([...document.querySelectorAll("main .row")].map((r) => [r.hash, r.querySelector(".tile").className]))); };
+    const before = await colours(), id = Object.keys(before).find((at) => before[at] === "tile h1").split("/").at(-1);
+    await t.go(`#/project/${id}`); await page.getByRole("button", { name: "Archive…" }).click(); await page.locator("dialog[open]").getByRole("button", { name: "Archive project" }).click();
+    await t.until("one is archived", async () => await page.getByRole("button", { name: "Archive…" }).count() === 0);
+    const after = await colours();
+    ok("every project keeps its colour when one is archived", JSON.stringify(Object.entries(after).sort()) === JSON.stringify(Object.entries(before).sort()), JSON.stringify([before, after]));
+    return [home];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
