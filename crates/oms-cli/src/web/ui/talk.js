@@ -1366,7 +1366,9 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         summary: paneSummary, feed, shareScreen, compose: side.compose, layouts, edit: side.edit,
         root: (key) => project(key)?.root,
         task: (text) => writable() && !error && !box.off && !box.way && !box.dictating && !box.composing && !box.adding && box.addPrompt(text, desk.tr("Add to draft")),
-        allowed: (s) => side.allowed && !!s.project_id && (cached("/sessions")?.sessions ?? []).some((r) =>
+        // What this login may do, and the list of sessions, can come after this conversation.
+        unsure: () => reads() === undefined,
+        allowed: (s) => side.allowed && !!s.project_id && (s.id === id && row ? [row] : cached("/sessions")?.sessions ?? []).some((r) =>
           !r.twice && r.id === s.id && r.boot === s.boot && r.project_id === s.project_id && r.directory === s.directory),
         visible: () => !place.hidden,
         quote: (text) => writable() && !error && !box.off && !box.way && !box.dictating && !box.composing && !box.adding && box.addPrompt(text, desk.tr("Quote")),

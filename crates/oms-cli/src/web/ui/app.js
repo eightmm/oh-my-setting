@@ -240,6 +240,7 @@ function route() {
   creation.said = null;
   const next = parts();
   const same = here && next[0] === "run" && here[0] === "run" && next[1] === here[1];
+  keepRoom();
   const from = here && `#/${here.map(encodeURIComponent).join("/")}`;
   followJournal(next, same);
   if (!same) view?.close?.();
@@ -263,6 +264,22 @@ function route() {
   row?.scrollIntoView({ block: "nearest" });
 }
 
+// The parts of a page come one by one. Each has the height of the last time until then, so that nothing below it moves.
+const room = () => here?.length === 1 && here[0] !== "session" && `oms-room ${here[0]}`;
+function keepRoom() {
+  if (!room() || waiting()) return;
+  const high = { wide: innerWidth };
+  for (const part of document.querySelectorAll("#main section[data-key]")) high[part.dataset.key] = part.offsetHeight;
+  try { localStorage.setItem(room(), JSON.stringify(high)); } catch { /* then it moves */ }
+}
+function giveRoom(main) {
+  const empty = room() && main.querySelectorAll("section[data-key]:has(> .loading)");
+  if (!empty?.length) return;
+  try {
+    const high = JSON.parse(localStorage.getItem(room()));
+    if (high?.wide === innerWidth) for (const part of empty) part.style.minHeight = `${Number(high[part.dataset.key]) || 0}px`;
+  } catch { /* unavailable */ }
+}
 let noted = 0, delayed = false;
 // After a reload the page is short until its data is here. Until then, or until somebody moves, it waits.
 let back = 0;
@@ -840,6 +857,7 @@ function draw(at, resize) {
   resize?.();
   morph(root, next);
   const main = document.getElementById("main");
+  giveRoom(main);
   formulas(main, draw, view.eye?.());
   view.drawn?.(main, focus);
   revealSelection();
@@ -968,7 +986,7 @@ document.addEventListener("click", (e) => {
   if (link && link.hash === location.hash && !e.defaultPrevented && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey)
     link.closest("#switcher:popover-open, .computer:popover-open")?.hidePopover();
 });
-addEventListener("pagehide", () => { stopDrag(false); want(null); });
+addEventListener("pagehide", () => { keepRoom(); stopDrag(false); want(null); });
 // Rebuild even an apparently open stream after a radio switch or bfcache restore.
 // Only reads are repeated by the stream's reset handler, never a pending write.
 function reconnect() {

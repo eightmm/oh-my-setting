@@ -709,7 +709,7 @@ export class Console {
       this.chooseFirst = false;
       if (this.past) { this.past = null; this.draw(); }
     }
-    else if (this.tab !== "terminal" || !this.error) this.read();
+    else if (this.tab !== "terminal" || !this.error || this.passing) this.read();
   }
 
   /// The next look, if there is something to look at. A failure ends it until the user asks.
@@ -718,6 +718,8 @@ export class Console {
     if (!this.open || !visible() || this.flight) return;
     if (this.tab !== "terminal") {
       if (this.run) this.timer = setTimeout(() => this.read(), EVERY);
+    } else if (this.error && this.passing) {
+      this.timer = setTimeout(() => this.read(), EVERY);
     } else if (this.pane && this.allowed && !this.error && !this.past) {
       // One early look for a write whose frame preceded its echo. No fast loop on streaming output.
       const delay = this.keys || this.insert ? Math.max(answered ? 0 : 8, this.wrote + GAP - performance.now())
@@ -909,6 +911,7 @@ export class Console {
     this.previewScreen?.(null);
     this.insert = this.clip = this.hint = this.wheel = this.past = null;
     this.error = message;
+    this.passing = false;
     this.keys = "";
     clearTimeout(this.timer);
     this.draw();
@@ -941,7 +944,7 @@ export class Console {
       return this.schedule();
     }
     // Only the explicit retry may clear an uncertain input or sequence warning.
-    if (!this.pane || !this.allowed || this.past || (this.error && !acknowledged)) return;
+    if (!this.pane || !this.allowed || this.past || (this.error && !acknowledged && !this.passing)) return;
     const current = this.shells.find((s) => s.pane === this.pane);
     const { pane, seq } = current;
     let value = { action: "view", pane };
@@ -970,7 +973,8 @@ export class Console {
     const retry = this.error;
     return this.request(() => this.say(value), (reply) => {
       if (!validFrame(reply) || reply.program !== "shell") return this.warn(tr("Invalid terminal frame.", "터미널 화면 데이터가 올바르지 않습니다."));
-      if (!retry && reply.seq !== seq + Number(writing)) return this.warn(tr("The terminal changed elsewhere. Check it before typing.", "다른 곳에서 터미널이 바뀌었습니다. 입력하기 전에 확인하세요."));
+      this.missed = 0;
+      if ((!retry || this.passing) && reply.seq !== seq + Number(writing)) return this.warn(tr("The terminal changed elsewhere. Check it before typing.", "다른 곳에서 터미널이 바뀌었습니다. 입력하기 전에 확인하세요."));
       current.seq = reply.seq;
       if (this.tab !== "terminal" || !visible()) return;
       this.frame = reply;
@@ -981,7 +985,7 @@ export class Console {
       else if (this.idle === -2) this.idle = -1;
       else this.idle = changed ? 0 : Math.min(17, Math.max(1, this.idle + 1));
       if (value.data?.endsWith("\x03")) this.wrote = performance.now(); // keep the next keys clear of the interrupt
-      if (retry) { this.error = null; this.draw(); this.display?.focus(); }
+      if (retry) { this.error = null; this.draw(); if (acknowledged) this.display?.focus(); }
     }, (e) => {
       if (e.status === 404) {
         this.forget(); // Refresh the live shell list, never replace an exited process automatically.
@@ -990,7 +994,12 @@ export class Console {
         this.forget();
         this.warn(tr("Terminal access is no longer available.", "터미널 권한이 더 이상 없습니다."));
       }
-      else this.warn(`${e.message}. ${writing ? tr("Input may or may not have reached the terminal. ", "입력이 터미널에 전달됐는지 알 수 없습니다. ") : ""}${tr("Check the screen before continuing.", "계속하기 전에 화면을 확인하세요.")}`);
+      // A look that failed leaves nothing uncertain: the next one settles it.
+      else if (!writing && (!retry || this.passing)) {
+        this.missed = (this.missed ?? 0) + 1;
+        if (this.missed === 1) this.idle = 6;
+        else if (!retry) { this.warn(tr(`${e.message}. The screen is read again every few seconds.`, `${e.message}. 몇 초마다 화면을 다시 읽습니다.`)); this.passing = true; }
+      } else this.warn(`${e.message}. ${writing ? tr("Input may or may not have reached the terminal. ", "입력이 터미널에 전달됐는지 알 수 없습니다. ") : ""}${tr("Check the screen before continuing.", "계속하기 전에 화면을 확인하세요.")}`);
     });
   }
 

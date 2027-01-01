@@ -609,7 +609,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
       none && !canOpen && empty(tr('None open.', '열린 세션이 없습니다.')),
       canOpen && h('div.tools', null, none && h('span.quiet', null, tr('None open.', '열린 세션이 없습니다.')), fresh ? button(tr("New session…", "새 세션…"), () => opening.fresh(p, go), opening.busy)
         : button(tr("Open Pi here…", "여기서 Pi 열기…"), () => opening.ask(p, go), opening.busy)),
-      canOpen && use('/overview').data?.terminal && button(tr('Direct task…', '직접 실행…'), () => direct(id)),
+      canOpen && use('/overview').data?.terminal && button(tr('Direct task…', '직접 실행…'), () => direct(id, null, p.name)),
       opening.told({}, "open"),
       mobile(p),
     ];
@@ -865,7 +865,7 @@ export function usage(draw) {
       const s = period.data?.summary;
       waits = !period.data && !period.error;
       return [title("Usage"),
-        section(tr("Left in your plans", "남은 구독 한도"), null, part(plans, data => balances(data))),
+        h("section", { "data-key": "quota" }, h("div.title", null, h("h2", null, tr("Left in your plans", "남은 구독 한도"))), part(plans, data => balances(data))),
         section("Runs that ended", [s && h("span.quiet", null, tr("since ", ""), stamp(s.since).slice(0, 10), tr("", "부터")), (s ? s.groups.length > 0 : waits && tall > 0) && h("button.narrow", { type: "button", onclick: () => { all = !all; draw(); } }, all ? tr("Fewer numbers", "요약 보기") : tr("All numbers", "전체 수치"))],
           h("div.tools.usage-filters", null,
             choice(tr("Period", "기간"), DAYS.map(([n, label]) => [n, tr(label, `${n}일`)]), days, v => choose(() => { days = v; })),
