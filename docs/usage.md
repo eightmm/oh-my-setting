@@ -251,7 +251,8 @@ oms storage                                      # inspect remote copies of the 
 A write run works in a disposable copy and returns a patch. Nothing is applied
 for you. `--continue` goes on with one that ran out of time or failed its check, also with
 another `--provider`. It keeps the original check even if the worker stopped before
-running it. Use `--verify` to replace the check or supply one that was redacted.
+running it. For an ordinary write run, use `--verify` to replace the check or supply one that was redacted.
+
 Skills in `~/.agents/skills` serve Pi and the claude, codex and agy
 workers alike. A review is handed `git status --short` and the diff, cut after 60 kB with
 a warning about anything omitted. Files that look like secrets (`.env`, keys) are named
@@ -261,6 +262,37 @@ and how much of the change the reviewer was given. This is not a record of
 which files it read. Use `oms projects --with ../api` for a one-time view of
 both checkouts. A link does not transfer a patch or grant permission to apply
 one in a different worktree.
+
+## Give one worker a whole change
+
+In Pi use `oms_agents` with `action: delegate`, `write: true`. Give the goal,
+paths, constraints and any local test instructions in `task`, observable outcomes
+in `acceptance` (up to 4096 bytes), and a trusted offline command in `verify`.
+The same fields are available in **Direct task → Isolated patch**, without Pi.
+For example, in a Python project with tests under `tests/`:
+
+```sh
+oms run --action delegate --write --provider claude --preference subscription-only \
+  --acceptance 'Reject negative counts, preserve zero and add a regression test.' \
+  --verify 'python3 -B -m unittest discover -s tests' \
+  'Fix count validation in parser.py and tests/test_parser.py only. Keep the API. Run the parser tests.'
+oms run --continue ID 'The CSV path still accepts -1. Cover it too.'
+```
+
+The worker owns design, implementation, regression tests, self-check and repair.
+OMS rebuilds the submitted patch on its saved base and runs the command there
+in the offline sandbox, without the worker's ignored build files. This is not
+an independent model review. Neither the command nor its output should contain
+secrets: corrections can include the command and a quoted tail of a failure.
+
+`status: succeeded` describes the worker. For this mode, only `submission:
+reviewable` means a complete patch passed the check without a reported blocker.
+`oms run` exits nonzero otherwise. Check the actual diff, tests, scope and risks;
+a green command cannot prove the criteria. There is no automatic apply, PR or merge.
+For a specific gap send only the correction with the run ID. The patch, criteria
+and command carry over; OMS resumes the conversation when possible. Web asks you
+to re-enter the same check. Start a new task to change the contract. A failed
+check never spends another model turn on its own.
 
 ## Limit compute use
 

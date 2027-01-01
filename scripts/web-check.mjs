@@ -438,7 +438,13 @@ const PARTS = {
       const dialog = page.locator('#ask');
       if (index !== 1) await dialog.locator('select').selectOption(login);
       await dialog.locator('textarea').fill(index === 2 ? `Add a regression test for the first eligible day without changing the price rules. ${task}` : task);
-      if (index === 2) await dialog.getByRole('checkbox').check();
+      if (index === 2) {
+        await dialog.getByRole('checkbox').check();
+        await dialog.getByLabel('Acceptance criteria').fill('include the new file');
+        await go('Preview');
+        await t.until('acceptance requires a check', () => dialog.getByText('Enter the offline check for this patch.').isVisible());
+        await dialog.getByPlaceholder('optional check in the copy').fill('test -f made-by-agy');
+      }
       await go('Preview');
       await t.until('the account is previewed', async () => (await dialog.locator('strong').innerText()).startsWith(login));
       ok('preview wraps inside the dialog', await dialog.evaluate(d => d.scrollWidth <= d.clientWidth + 1));
@@ -449,7 +455,11 @@ const PARTS = {
       await t.until('the CLI finishes', async () => home.record(id).status === 'succeeded');
       const row = home.record(id);
       ok('only one addressed run', runs().length === 2 + index && row.provider === login && !!row.continues === (index === 1));
-      if (index === 2) ok('the change awaits review', !!row.patch && !existsSync(join(at, 'made-by-agy')));
+      if (index === 2) {
+        ok('the change awaits review', !!row.patch && !existsSync(join(at, 'made-by-agy')));
+        ok('the approved criteria reached the core', row.acceptance === 'include the new file');
+        await t.until('reviewable is separate from worker exit', () => page.getByText(/Patch ready for review/).isVisible());
+      }
     }
     return [home];
   },
