@@ -4014,6 +4014,13 @@ esac
     await t.says("One more answer.");
     await sleep(300);
     ok("and stays where it is read when an answer comes", Math.abs(await top() - before) < 3, `${before} ${await top()}`);
+    const ends = () => page.evaluate(() => { const box = document.querySelector(".write").getBoundingClientRect(), code = document.querySelector(".code-dock").getBoundingClientRect(); return [box.top > 300 && box.bottom <= innerHeight, Math.round(code.top - innerHeight)].join(); });
+    await page.locator(".newest").click();
+    await t.until("the newest of the chat is above the code, with the draft", async () => /^true,-?[01]$/.test(await ends()), 3000);
+    pi.say("assistant", `A followed answer. ${"Words. ".repeat(60)}`);
+    await t.says("A followed answer.");
+    await sleep(600);
+    ok("and a chat that is followed stays there", /^true,-?[01]$/.test(await ends()), await ends());
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(() => scrollTo(0, 400));
     await sleep(300);
@@ -4426,6 +4433,15 @@ esac
     await dialog.getByRole('button', { name: 'Approve commands' }).click();
     await t.until('the late approval is told', async () => (await t.main()).includes('This question is no longer available.'), 3000);
     ok('and approves nothing', !answers && await page.getByRole('button', { name: 'Review commands…' }).isEnabled());
+    const review = async () => { await page.getByRole('button', { name: 'Review commands…' }).click(); await dialog.getByText('make deploy').waitFor(); };
+    await review(); let down = true; t.quiet = true;
+    await page.route(/\/api\/v1\/sessions\/[^/?]+\?/, (route) => down ? route.abort() : route.continue());
+    pi.say('assistant', 'A word meanwhile.'); await t.until('the connection is lost', async () => (await t.main()).includes('Connection lost'), 9000);
+    await dialog.getByRole('button', { name: 'Approve commands' }).click();
+    await t.until('a question that is still asked is not called gone', async () => { const text = await t.main(); return text.includes('Your answer was not sent') && !text.includes('no longer available'); }, 3000);
+    down = false; await t.says('A word meanwhile.', 20000); ok('nothing was approved by itself', !answers);
+    await review(); await dialog.getByRole('button', { name: 'Approve commands' }).click();
+    await t.until('and the next answer takes the note away', async () => answers === 1 && !(await t.main()).includes('Your answer was not sent'), 3000);
     return [home, f];
   },
   /// A login clears the storage of the whole address. What was written in any tab stays.

@@ -513,6 +513,9 @@ class Entries {
   }
 }
 
+/// So far beyond the end of the chat, in the code below it, is still at its end.
+const PAST = 60;
+
 /// Where the reader is on the page, in every browser alike: at the end, which is followed, or above
 /// it, where nothing may move.
 class Place {
@@ -528,7 +531,8 @@ class Place {
       const was = this.follow;
       // A redraw calls look again before the next wheel/touch delta. Remaining
       // close to the end is not a request to undo a small upward scroll.
-      if (gap <= 1) this.follow = true;
+      // Who went on from the end of the chat to the pinned code reads that, and follows nothing.
+      if (gap <= 1) this.follow = gap > -PAST || !this.under();
       else if (top < this.y) {
         this.follow = false;
         if (this.target != null) {
@@ -570,7 +574,19 @@ class Place {
   }
   get hidden() { return this.pane && !this.pane.clientHeight; }
   get top() { return this.pane?.scrollTop ?? scrollY; }
-  get height() { return this.pane?.scrollHeight ?? document.documentElement.scrollHeight; }
+  /// Where the pinned code begins if it stands below the chat, as on a narrow page.
+  under() {
+    const code = !this.pane && this.code?.closest(".code-dock")?.getBoundingClientRect();
+    if (!code) return null;
+    const list = this.list.getBoundingClientRect();
+    return code.top >= list.bottom && code.left < list.right ? code : null;
+  }
+  /// To the end of the chat.
+  get height() {
+    if (this.pane) return this.pane.scrollHeight;
+    const code = this.under();
+    return code ? Math.round(code.top + scrollY) : document.documentElement.scrollHeight;
+  }
   get size() { return this.pane?.clientHeight ?? innerHeight; }
   attach(pane) {
     if (pane === this.pane) return;
@@ -598,12 +614,12 @@ class Place {
     this.spot = null;
     if (this.hidden) return;
     const height = this.height, top = this.top;
-    const delta = height - this.size - top;
-    if (delta <= 1) { this.target = null; this.y = top; return; }
+    const delta = height - this.size - top, code = this.under(), to = code ? height - this.size : height;
+    if (delta <= 1 && (!code || delta > -PAST)) { this.target = null; this.y = top; return; }
     if (streaming && delta > 4 && delta < 200 && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      if (this.target !== height) (this.pane ?? globalThis).scrollTo({ top: height, behavior: "smooth" });
+      if (this.target !== height) (this.pane ?? globalThis).scrollTo({ top: to, behavior: "smooth" });
       this.target = height;
-    } else { this.target = null; (this.pane ?? globalThis).scrollTo(0, height); }
+    } else { this.target = null; (this.pane ?? globalThis).scrollTo(0, to); }
     this.y = this.top;
   }
   // CSS can resize a pane before the next render. Keep a row relative to its own pane.
@@ -660,10 +676,9 @@ class Place {
     this.look();
     if (detached) this.follow = false;
     if (this.follow || this.hidden) return () => {};
-    // On a narrow page the pinned code stands below the messages. Who reads it holds on to it.
-    const code = !this.pane && this.code?.closest(".code-dock"), top = code && code.getBoundingClientRect().top;
-    const reads = code && top < this.size / 2 && top >= this.list.getBoundingClientRect().bottom;
-    const anchor = reads ? { el: code, top } : this.anchor();
+    // Who reads the code below the messages holds on to it.
+    const top = this.under()?.top, reads = top < this.size / 2;
+    const anchor = reads ? { el: this.code.closest(".code-dock"), top } : this.anchor();
     if (anchor && !reads) this.track(anchor);
     // Within the live reply no row holds the place. Its entry ends where it ended, whatever was cut above.
     const live = !anchor && this.now.querySelector(".report");
@@ -2230,12 +2245,15 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (!q || reads() !== false || row.twice || error) return [h('p.note.warn', { tabindex: -1 }, desk.tr('Pi waits for an answer in its terminal: ', '터미널에서 답변을 기다립니다: '), h('b', null, asks.title || asks.kind)),
       pi?.answers && pi.url && h('a', { href: pi.url, target: '_blank', rel: 'noopener noreferrer' }, desk.tr('Answer in pi-mobile', 'pi-mobile에서 답하기'))];
     const late = desk.tr("This question is no longer available. Check Pi.", "더 이상 답할 수 없는 질문입니다. Pi를 확인하세요.");
+    const unsent = desk.tr("Your answer was not sent: no connection. Answer again once it is back.", "연결이 끊겨 답변을 보내지 않았습니다. 다시 연결되면 답하세요.");
     const reply = async (yes) => {
       if (closed || (answer && !answer.open)) return;
-      if (row.boot !== boot || row.turn !== turn || row.confirmation?.id !== q.id || row.twice || reads() !== false || error) {
-        box.r.said = late;
+      const asked = row.boot === boot && row.turn === turn && row.confirmation?.id === q.id;
+      if (!asked || row.twice || reads() !== false || error) {
+        box.r.said = asked && error ? unsent : late;
         return draw();
       }
+      if ([late, unsent].includes(box.r.said)) box.r.said = null;
       const pending = answer = { id: q.id, text: desk.tr("Answering…", "답변을 보내는 중…") };
       draw();
       try {
@@ -2595,7 +2613,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         composer), split && h("div", { "data-key": "split", "data-slot": "split" }), codeVisible && h("section.code-dock", { "data-key": "code-dock" }, h("div.tools", null, h("b", null, dock.path), button(desk.tr("Close"), () => { dock = null; draw(); })), h("div", { "data-slot": "code" })), !split && aside);
     },
     /// At the end, where that is followed.
-    eye: () => (place.follow && !split ? document.documentElement.scrollHeight : undefined),
+    eye: () => (place.follow && !split ? place.height : undefined),
     drawn(main) {
       const at = main.querySelector('[data-slot="talk"]');
       if (at && slot.parentNode !== at) at.replaceChildren(slot);
