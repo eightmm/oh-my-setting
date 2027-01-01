@@ -1953,6 +1953,8 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .tools label:has(select) { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
   .tools label:has(select):has(+ .check) { flex-basis: calc(100% - 10em); flex-wrap: nowrap; }
   .tools select { flex: 1; min-width: 0; max-width: 100%; }
+  #desk .tools:not(article > *) > :is(select, input:not([type=checkbox])) { flex-basis: 148px; } /* else a line of buttons leaves it no room */
+  .task-board article .tools button { min-width: 40px; }
   .entries > .user, .mine { max-width: 90%; }
   .tabs a { flex: 1; text-align: center; padding: 12px 4px; white-space: nowrap; }
   .facts.wide { grid-template-columns: 1fr 1fr; }

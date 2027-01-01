@@ -996,6 +996,12 @@ document.addEventListener("copy", () => {
 document.addEventListener("focusin", (e) => {
   const menu = document.querySelector(".menu[open]");
   if (menu && !menu.contains(e.target)) menu.open = false;
+  // Nor may one that lies over the page hide what Tab went on to. A press beside it closes it anyway.
+  const from = e.relatedTarget, left = from?.closest?.("[popover]:popover-open") ?? from?.popoverTargetElement;
+  if (left?.matches(":popover-open") && !left.contains(e.target) && e.target.matches(":focus-visible")) left.hidePopover();
+  // A long draft makes its box taller than the room that the style leaves for it.
+  const box = e.target.matches(".entries :focus-visible") && e.target.closest(".talk")?.querySelector(".box");
+  if (box && e.target.getBoundingClientRect().bottom > box.getBoundingClientRect().top) e.target.scrollIntoView({ block: "start" });
 });
 // A button of a window goes off while it works, or is drawn anew, and drops the focus. Who pressed it by
 // keys finds it there again. Not in a list: the next press would be for another row.

@@ -12,8 +12,9 @@ const chunks = new WeakMap();
 const near = new IntersectionObserver((seen) => {
   for (const e of seen) {
     const c = chunks.get(e.target);
-    if (e.isIntersecting) c.show();
-    else c.hide();
+    // Safari tells of one that left the page when nothing knows it any more.
+    if (e.isIntersecting) c?.show();
+    else c?.hide();
   }
 }, { rootMargin: "1000px 0px" });
 

@@ -1680,6 +1680,19 @@ esac
     ok("and in which terminal it is, once pressed", /Model[^]*In a terminal/.test(await t.page.locator("#about:popover-open").innerText()));
     await t.page.keyboard.press("Escape");
     ok("Escape closes that, and the conversation stays", (await t.page.locator("#about:popover-open").count()) === 0 && /#\/session\//.test(t.page.url()), t.page.url());
+    for (const [menu, opener] of [["#about", ".talk .down"], ["#computer", "[popovertarget=computer]"]]) {
+      const open = t.page.locator(`${menu}:popover-open`), by = t.page.locator(opener).first();
+      await by.press("Enter"); await open.waitFor();
+      await t.until(`${menu} has something to press`, async () => await open.locator("button:enabled, a[href], summary, select:enabled").count() > 0);
+      await by.focus();
+      const inside = () => open.evaluate((e) => e.contains(document.activeElement));
+      let steps = 0; await t.page.keyboard.press("Tab");
+      while (steps++ < 40 && await open.count() && await inside()) await t.page.keyboard.press("Tab");
+      await t.until(`${menu} does not stay over the page when Tab has left it`, async () => !await open.count(), 2000);
+      await t.page.evaluate((m) => document.querySelector(m).matches(":popover-open") && document.querySelector(m).hidePopover(), menu);
+      await by.click(); await open.waitFor(); await by.click();
+      await t.until(`${menu} closes by its button`, async () => !await open.count(), 2000);
+    }
     const y = () => t.page.evaluate(() => scrollY);
     const { page } = t;
     await page.locator(".talk .context").click();
@@ -2222,6 +2235,15 @@ esac
       await t.until('returns to same visible file row without dropping selection', async () => await chosen.isChecked() && await row.evaluate(e => e === document.activeElement
         && e.getBoundingClientRect().top >= document.querySelector('.tabs').getBoundingClientRect().bottom && e.getBoundingClientRect().bottom <= innerHeight));
     }
+    // Safari tells late of a piece that is gone: the others in the same notice are still drawn.
+    await page.addInitScript(() => { const Seen = IntersectionObserver; globalThis.IntersectionObserver = class extends Seen { constructor(f, o) { super(f, o); if (o?.rootMargin === "1000px 0px") globalThis.near = f; } }; });
+    await page.reload();
+    const rest = await page.evaluate(async () => {
+      const [{ el }] = (await import("/lines.js")).windowed(["one"], (row) => row.length, (row) => document.createTextNode(row));
+      near([{ target: document.createElement("div"), isIntersecting: false }, { target: el, isIntersecting: true }]);
+      return el.textContent;
+    }).catch((e) => e.message);
+    ok("a piece of a text that is gone does not keep the others empty", rest === "one", rest);
     return [home, f];
   },
 
@@ -4871,6 +4893,40 @@ esac
     return [home, f];
   },
 
+  /// On a phone a field keeps room for its words next to the buttons of its line.
+  async fieldRoom(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t, desk = page.locator("#desk");
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 780 });
+      for (const [name, field] of [["Compare sessions", "select"], ["Saved conversations", "input"], ["Git & PRs", "input"]]) {
+        await page.keyboard.press("Control+/"); await desk.locator(`[data-tool="${name}"]`).click(); await desk.locator(`.tools > ${field}`).first().waitFor();
+        const wide = await desk.locator(`.tools > ${field}`).evaluateAll((all) => all.map((e) => Math.round(e.getBoundingClientRect().width)));
+        ok(`${name} at ${width}`, wide.length && Math.min(...wide) >= 140, wide.join());
+        await page.keyboard.press("Escape");
+      }
+      await page.keyboard.press("Control+/"); await desk.locator('[data-tool="Task progress"]').click();
+      if (width === 390) { await desk.locator("form input").first().fill("Mend the login"); await page.keyboard.press("Enter"); }
+      const card = desk.locator(".task-board article").first(); await card.waitFor();
+      const [tall, narrow] = await card.evaluate((e) => [e.offsetHeight, Math.min(...[...e.querySelectorAll("button")].map((b) => b.offsetWidth))]);
+      ok(`a card of the board at ${width} keeps to one line, with buttons a finger can hit`, tall < 110 && narrow >= 40, `${tall} ${narrow}`);
+      await page.keyboard.press("Escape");
+    }
+    return [home, f];
+  },
+
+  /// What is taken out of the templates can be put back, and the saved conversations say what was done to them.
+  async takenOut(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t, desk = page.locator("#desk"); page.on("dialog", (d) => d.accept());
+    const tool = async (name) => { await page.keyboard.press("Control+/"); await desk.locator(`[data-tool="${name}"]`).click(); }, press = (name) => desk.getByRole("button", { name, exact: true }).first().click();
+    const said = (words) => t.until(words, async () => (await desk.getByRole("status").innerText()).startsWith(words), 2000);
+    await tool("Templates"); for (const words of ["first one", "second one"]) { await desk.locator("textarea").fill(words); await press("Save"); }
+    await press("Remove"); await said("Removed."); await press("Undo");
+    ok("a template that was removed comes back to its place", (await desk.locator(".desk-list p").allInnerTexts()).join() === "first one,second one", await desk.locator(".desk-list").innerText());
+    await page.keyboard.press("Escape"); await tool("Saved conversations"); await desk.getByText("Nothing here.").waitFor();
+    for (const [name, words] of [["Save loaded text", "Saved in this tab."], ["Move to trash", "Moved to trash."], ["Trash", "Moved to trash."], ["Restore", "Restored."], ["Archive", "Restored."], ["Move to trash", "Moved to trash."], ["Trash", "Moved to trash."], ["Delete permanently", "Deleted."]]) { await press(name); await said(words); }
+    return [home, f];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
@@ -6765,8 +6821,9 @@ esac
     const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
     const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);
     ok("and its tools leave the last line to be read", bottom - above < 11, `${bottom} ${above}`);
-    for (const [key, from] of [["Tab", ".talk > .top button"], ["Shift+Tab", ".write textarea"]]) {
+    for (const [key, from, draft] of [["Tab", ".talk > .top .down", ""], ["Shift+Tab", ".write textarea", ""], ["Tab", ".talk > .top .down", "a long draft\n".repeat(14)]]) {
       const stops = [];
+      await page.locator(".write textarea").fill(draft);
       await page.locator(from).last().focus();
       for (let n = 0; n < 60; n++) {
         await page.keyboard.press(key); await sleep(20);
@@ -6777,7 +6834,7 @@ esac
         if (at) stops.push(at);
       }
       const hidden = stops.filter((s) => !s.seen).map((s) => s.name);
-      ok(`${key} brings what it reaches in a chat into view`, stops.length > 20 && !hidden.length, `${hidden.length} of ${stops.length}: ${hidden.slice(0, 4)}`);
+      ok(`${key} brings what it reaches in a chat into view${draft && " beside a long draft"}`, stops.length > 20 && !hidden.length, `${hidden.length} of ${stops.length}: ${hidden.slice(0, 4)}`);
     }
     return [home, f];
   },
@@ -7447,7 +7504,8 @@ esac
     const added = page.locator(".write .added img");
     await paste(3000, 1500);
     await t.until("a picture that is pasted is added", async () => (await added.count()) === 1);
-    await added.first().evaluate((i) => i.decode());
+    // It is asked for once it is in sight: decode() before that is refused.
+    await t.until("and drawn", () => added.first().evaluate((i) => i.naturalWidth > 0));
     ok("and made as small as a model looks at", (await added.first().evaluate((i) => `${i.naturalWidth} ${i.naturalHeight}`)) === "2000 1000");
     ok("words that come with a picture of them stay words", await paste(10, 10, "a table"));
     pi.put({ state: "working", compacting: "threshold" });
