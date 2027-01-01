@@ -1027,12 +1027,12 @@ fn whoever_has_a_login_gets_in_however_many_come_without() {
         let got = read(&mut io, false);
         (io, got)
     };
-    // Some browsers that open the page at the same time, each on 6 connections: a page of which
-    // one file was cut off would never start.
+    // Some tabs that open the page at the same time through a proxy, each on 30 connections: a
+    // page of which one file was cut off would never start.
     let stranger = web
         .request("GET", "/dom.js", "", "")
         .replace("Cookie: ", "X-None: ");
-    let mut pages: Vec<_> = (0..42).map(|_| BufReader::new(web.connect())).collect();
+    let mut pages: Vec<_> = (0..150).map(|_| BufReader::new(web.connect())).collect();
     // Each is taken in the order in which it came.
     assert_eq!(web.get("/api/v1/nowhere").status, 404);
     for io in &mut pages {
@@ -1043,7 +1043,7 @@ fn whoever_has_a_login_gets_in_however_many_come_without() {
     let (mut kept, _) = keep();
     // They say nothing, or begin a login that never ends.
     let login = "POST /api/v1/login HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{";
-    let strangers: Vec<_> = (0..100)
+    let strangers: Vec<_> = (0..250)
         .map(|n| {
             let mut io = web.connect();
             io.write_all(&login.as_bytes()[..if n % 2 == 0 { 0 } else { login.len() }])
@@ -1062,7 +1062,7 @@ fn whoever_has_a_login_gets_in_however_many_come_without() {
     assert_eq!(first.read(&mut [0]).unwrap_or(0), 0, "it made room");
 
     // Those with one are bounded as well.
-    let mut all: Vec<_> = (0..63).map(|_| keep()).collect();
+    let mut all: Vec<_> = (0..127).map(|_| keep()).collect();
     assert!(all.iter().all(|(_, got)| got.status == 200));
     let (_, refused) = keep();
     assert_eq!((refused.status, refused.kind().as_str()), (503, "busy"));

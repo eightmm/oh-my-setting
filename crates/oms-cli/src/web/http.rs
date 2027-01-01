@@ -41,10 +41,11 @@ const WAITS: Waits = Waits {
     idle: Duration::from_secs(30),
     write: Duration::from_secs(10),
 };
-/// Connections with a login, and at each door those that have shown none. A browser that opens
-/// the page takes 6 at once, and does not ask again for a file that was cut off.
-const KNOWN: usize = 64;
-const STRANGERS: usize = 48;
+/// Connections with a login, and at each door those that have shown none, which every one is
+/// until its first request is read. Tailscale takes one for each of the 30 files of the page at
+/// once, for each tab that a browser brings back, and nobody asks again for a file that was cut off.
+const KNOWN: usize = 128;
+const STRANGERS: usize = 192;
 
 macro_rules! font {
     ($name:literal) => {
