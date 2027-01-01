@@ -4003,6 +4003,33 @@ esac
     return [home, f];
   },
 
+  /// A table of measurements is often longer than what a page can draw at once.
+  async bigCsv(browser) {
+    opt.socket = true; // the server looks for the file
+    const { home, f, one, t, pi } = await talking(browser, { terminal: true });
+    const { page } = t;
+    mkdirSync(join(one, "artifacts"), { mode: 0o700 });
+    writeFileSync(join(one, "artifacts", "runs.csv"), `step,loss,a,b,c,d\n${Array.from({ length: 5000 }, (_, i) => `${i},${5000 - i},1,2,3,4`).join("\n")}\n`, { mode: 0o600 });
+    pi.say("assistant", "[Runs](artifacts/runs.csv)");
+    await page.locator(".entries button.preview").click();
+    const table = page.locator(".report-content.csv"), rows = table.locator("tbody tr"), says = () => table.locator("output").innerText();
+    await rows.first().waitFor({ timeout: 5000 });
+    ok("a long table opens with its first rows, and says how many there are", await rows.count() === 500 && (await says()).startsWith("5000/5000 rows"), `${await rows.count()} ${await says()}`);
+    const more = table.getByRole("button", { name: /^Show more rows/ });
+    await more.click();
+    ok("more are drawn when asked for", await rows.count() === 1000 && (await more.innerText()).includes("4000 left"));
+    await table.getByLabel("Filter rows").fill("4999");
+    ok("the filter looks at every row", await rows.count() === 2 && (await says()).startsWith("2/5000") && !await more.isVisible());
+    await table.getByLabel("Filter rows").fill("");
+    await table.locator("th button").nth(1).click();
+    ok("and so does the order", (await rows.first().innerText()).startsWith("4999"));
+    await table.getByLabel("Plot column").selectOption({ index: 2 });
+    ok("the numbers are of all rows, and the plot says what it leaves out", (await says()).includes("min 1 · mean 2500.5 · max 5000 · the plot has 1 of 2 rows") && await table.locator("circle").count() === 2500, await says());
+    const first = await page.evaluate(async () => (await import("/report.js")).report("csv", `A title\n${"1,2,3,4,5,6\n".repeat(4000)}`).querySelectorAll("tbody tr").length);
+    ok("a title above the table does not draw more at once", first === 500, String(first));
+    return [home, f];
+  },
+
   async wayBox(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
     let refuse = false, wait = 600; const sent = [];
