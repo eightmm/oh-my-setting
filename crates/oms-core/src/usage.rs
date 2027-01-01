@@ -1703,6 +1703,22 @@ mod tests {
         ] {
             assert!(Row::parse(&bad).is_none(), "{bad}");
         }
+        // Retiring a row must not break later corrections to any other ID.
+        let mut history = History::default();
+        for (id, keep) in [
+            (1, true),
+            (2, true),
+            (3, true),
+            (1, false),
+            (3, true),
+            (3, false),
+        ] {
+            let text = format!("{{{tag},{fields}}}").replace("r1", &format!("r{id}"));
+            history.add(Row::parse(&text).unwrap(), 0, |_| keep);
+        }
+        let mut kept = history.observations();
+        assert_eq!(kept.next().unwrap().0.id, "r2");
+        assert!(kept.next().is_none());
         assert!(matches!(
             Row::parse(r#"{"row":"verdict","id":"r1","at":1,"verdict":"accepted"}"#),
             Some(Row::Verdict { .. })
