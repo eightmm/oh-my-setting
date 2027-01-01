@@ -1708,8 +1708,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (box.way || box.dictating || hidden === text || !text.includes("@")) return [];
     const match = /(?:^|\s)@([^\s@]{0,160})$/.exec(text);
     if (!match || (box.el && box.el.selectionEnd !== text.length)) return [];
-    const query = match[1].toLowerCase();
-    return [...new Set([...paths.keys(), ...localFiles.keys()])].filter((s) => s.toLowerCase().includes(query)).slice(0, 8);
+    const query = desk.searchText(match[1]);
+    return [...new Set([...paths.keys(), ...localFiles.keys()])].filter((s) => desk.searchText(s).includes(query)).slice(0, 8);
   }
   function complete(name) {
     if (!references().includes(name)) return;

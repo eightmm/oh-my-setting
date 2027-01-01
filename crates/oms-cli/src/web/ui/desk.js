@@ -392,7 +392,7 @@ export function saveKeys(field, save) {
   save.title = "Ctrl / ⌘ S";
   save.className = "main";
   field.onkeydown = (e) => {
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && !e.altKey && !e.shiftKey && !e.isComposing) {
+    if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === "s" || e.key === "ㄴ") && !e.altKey && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       if (!e.repeat) save.click();
     }

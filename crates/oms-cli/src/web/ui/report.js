@@ -1,6 +1,6 @@
 // Never attach a parsed node, URL, style or event handler supplied by a report.
 import { h, svg } from "./dom.js";
-import { tr } from "./desk.js";
+import { searchText, tr } from "./desk.js";
 
 const MAX = 20_000;
 const ALLOW = new Set(("div section article header footer h2 h3 h4 h5 h6 p blockquote pre hr figure figcaption " +
@@ -95,8 +95,8 @@ function csv(text) {
     return Number.isFinite(+s) ? +s : null;
   }
   function display() {
-    const q = filter.value.toLowerCase();
-    const visible = rows.filter((row) => !q || row.some((s) => s.toLowerCase().includes(q)));
+    const q = searchText(filter.value);
+    const visible = rows.filter((row) => !q || row.some((s) => searchText(s).includes(q)));
     headings.forEach((th, i) => th.setAttribute("aria-sort", i !== column ? "none" : ascending ? "ascending" : "descending"));
     if (column >= 0) {
       const numeric = visible.every((r) => !r[column]?.trim() || number(r[column]) !== null);

@@ -409,7 +409,7 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
         search.addEventListener("keydown", e => {
           if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); find(e.shiftKey); }
         });
-        area.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key === "f" && !e.isComposing) { e.preventDefault(); search.focus(); search.select(); } });
+        area.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && ["f", "ㄹ"].includes(e.key) && !e.isComposing) { e.preventDefault(); search.focus(); search.select(); } });
         const dock = pin && tool(tr("Pin beside chat", "대화 옆에 고정"), () => {
           if (area.value !== original || busy) { status.textContent = tr("Save or undo edits first.", "먼저 저장하거나 수정을 취소하세요."); return; }
           dialog.close(); pin(path, original);

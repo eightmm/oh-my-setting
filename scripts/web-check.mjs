@@ -4779,6 +4779,39 @@ esac
     return [home, f];
   },
 
+  /// Names from a Mac hold Hangul in pieces, and a Hangul keyboard sends its own letter with Ctrl.
+  async hangul(browser) {
+    const { home, f, t, pi, project } = await talking(browser, { terminal: true }); const { page } = t;
+    const mac = '한글'.normalize('NFD'), id = 'f'.repeat(32);
+    home.oms(home.repo(mac), 'run', 'seed', '--provider', 'claude');
+    await page.route('**/api/v1/report', (r) => r.fulfill({ json: { name: 'a.csv', kind: 'csv', text: `name,n\n${mac},1\nother,2` } }));
+    pi.say('assistant', 'A table.', { files: [{ id, name: 'a.csv', kind: 'csv', size: 9, artifact: true }] });
+    pi.say('assistant', '', { calls: [{ id: 'c1', name: 'read', args: `path: src/${mac}.txt` }] });
+    await page.reload(); await t.says('A table.');
+    const box = page.locator('.write textarea');
+    await box.fill('Read @한글');
+    await t.until('a file is completed by its Korean name', async () => (await page.locator('.commands').innerText()).includes(`src/${mac}.txt`), 4000);
+    await box.fill('');
+    await page.locator('.entries button.preview').first().click();
+    const table = page.locator('.report-slot .csv'); await table.waitFor();
+    await table.locator('input').first().fill('한글');
+    await t.until('a table is filtered by it', async () => await table.locator('tbody tr').count() === 1, 4000);
+    await page.locator('.talk .down').click(); await page.locator('#about').getByRole('button', { name: 'Conversation tools', exact: true }).click();
+    const dialog = page.locator('#desk'); await dialog.getByRole('button', { name: 'Project notes', exact: true }).first().click();
+    await dialog.locator('textarea').fill('kept by hand');
+    await dialog.locator('textarea').evaluate((e) => e.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ctrlKey: true, key: 'ㄴ', code: 'KeyS' })));
+    await t.until('Ctrl+S saves on a Hangul keyboard', async () => await page.evaluate(() => Object.values(sessionStorage).some((v) => v.includes('kept by hand'))), 4000);
+    await page.evaluate(() => document.getElementById('desk').close());
+    await t.go('#/projects');
+    const named = page.locator('#main').getByText(mac).first();
+    await t.until('the project is listed', async () => await named.count() === 1);
+    await page.locator('#main input[type=search]').first().fill('없음');
+    await t.until('another name hides it', async () => !await named.count());
+    await page.locator('#main input[type=search]').first().fill('한글');
+    await t.until('a project is found by it', async () => await named.count() === 1, 4000);
+    return [home, f];
+  },
+
   async reportKo(browser) {
     const { home, f, t, pi } = await talking(browser, { terminal: true });
     const { page } = t;
