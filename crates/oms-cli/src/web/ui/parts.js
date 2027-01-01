@@ -236,7 +236,7 @@ export function sessionItem(s, p, current, duplicate, draft, sessionMenu, pane =
 
 /// Nested session links under a project: open for the active project or active sessions,
 /// and folded compactly when there are multiple inactive ones.
-function projectSessions(p, all = [], { activeProject, currentSessionId, hasDraft, sessionMenu }) {
+function projectSessions(p, all = [], { activeProject, currentSessionId, hasDraft, sessionMenu, jump }) {
   if (!all.length) return null;
 
   const namesakes = matchingTitles(all, s => sessionLabel(s, p));
@@ -252,14 +252,15 @@ function projectSessions(p, all = [], { activeProject, currentSessionId, hasDraf
   const n = activeProject ? 3 : 0;
   direct.push(...idle.splice(0, idle.length <= n + 1 ? idle.length : n));
   const hidden = all.length - shown.length;
-  const key = `sessions-${direct.length ? "more" : "fold"}:${p.id}`;
-  const list = (rows) => h("ul.proj-sessions", { "aria-label": `Sessions in ${p.name}` }, rows.map((s) =>
+  const key = `sessions-${direct.length ? "more" : "fold"}:${p?.id ?? 'unassigned'}`;
+  const list = (rows) => h("ul.proj-sessions", { "aria-label": p ? `Sessions in ${p.name}` : tr('Other sessions', '기타 세션') }, rows.map((s) =>
     sessionItem(s, p, current(s), all.some((other) => other !== s && other.id === s.id), hasDraft?.(s.id), sessionMenu, null, namesakes.has(s))));
   return [direct.length > 0 && list(direct),
     idle.length > 0 && h("details", { class: direct.length ? "proj-sessions-more" : "proj-sessions-fold", "data-key": key, open: unfolded.get(key) },
       h("summary", { onclick: (e) => remember(key, !e.currentTarget.parentNode.open) },
         direct.length ? `More sessions (${count(idle.length)})` : some(idle.length, "idle session")), list(idle)),
-    hidden > 0 && h("a.proj-sessions-all", { href: to.project(p.id) }, `${count(hidden)} more on project page`)];
+    hidden > 0 && (p ? h("a.proj-sessions-all", { href: to.project(p.id) }, `${count(hidden)} more on project page`)
+      : h('button.proj-sessions-all', { type: 'button', onclick: jump }, tr('Find session', '세션 찾기')))];
 }
 
 const FOLDS = "oms-projs-collapsed";
@@ -288,7 +289,7 @@ function activity(p, list) {
 /// The projects in the sidebar; `current` is the one that the page is about.
 export function sidebar(projects = [], current = null, session = false, currentSessionId = null, add = null) {
   const open = new Map(), live = new Set();
-  if (projects.length) for (const s of use("/sessions").data?.sessions ?? []) {
+  for (const s of use("/sessions").data?.sessions ?? []) {
     if (!s?.id) continue;
     live.add(s.project_id);
     // Shared panes already have a row, but their projects still have open sessions.
@@ -300,6 +301,7 @@ export function sidebar(projects = [], current = null, session = false, currentS
   const visible = activeOnly && active.length ? active : projects;
   const groups = Map.groupBy(visible, (p) => p.pinned ? "Pinned" : p.id !== current && p.idle_temporary === true && !live.has(p.id) ? "Temporary" : "Other");
   const byName = Map.groupBy(projects, (p) => p.name);
+  const byId = new Set(projects.map(p => p.id));
   const ids = projects.filter((p) => open.has(p.id)).map((p) => p.id);
   const fold = (keys, close) => {
     for (const id of keys) {
@@ -346,9 +348,15 @@ export function sidebar(projects = [], current = null, session = false, currentS
       !shut && projectSessions(p, rest, { activeProject, currentSessionId, hasDraft: add?.hasDraft, sessionMenu: add?.sessionMenu }));
   };
   const away = groups.get("Temporary");
+  // A Pi outside the project list still has a live conversation and its own actions.
+  const unassigned = [...open].filter(([id]) => !byId.has(id)).flatMap(([, rows]) => rows);
   return h("nav.projs", { "aria-label": "Projects" }, header,
     ["Pinned", "Other"].map((name) => groups.has(name) && [groups.has("Pinned") && h("span.projs-group", { "data-key": `group:${name}` }, tr(name, name === "Pinned" ? "고정" : "기타")), groups.get(name).map(link)]),
-    away && h("details", { "data-key": "temporary" }, h("summary", null, `Temporary (${away.length})`), away.map(link)));
+    away && h("details", { "data-key": "temporary" }, h("summary", null, `Temporary (${away.length})`), away.map(link)),
+    unassigned.length > 0 && h('div', { 'data-key': 'unassigned-sessions' },
+      h('span.projs-group', null, tr('Other sessions', '기타 세션')),
+      projectSessions(null, unassigned, { activeProject: unassigned.some(s => s.id === currentSessionId), currentSessionId,
+        hasDraft: add?.hasDraft, sessionMenu: add?.sessionMenu, jump: add?.jump })));
 }
 
 // An ID can outlive its Pi, and two live processes can share it.

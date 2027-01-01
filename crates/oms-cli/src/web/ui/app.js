@@ -613,7 +613,7 @@ function frame() {
     place(box, owners, rows);
   }
   const projects = sidebar(over?.projects, selected ? selected.project_id : inside(), here[0] === "session", selected?.id ?? (here[0] === "session" ? here[1] : null),
-    { start: addSession, busy: creation.busy, hasDraft, sessionMenu: menu, nested, panes, sharedIds, redraw: () => draw(true) });
+    { start: addSession, busy: creation.busy, hasDraft, sessionMenu: menu, nested, panes, sharedIds, jump, redraw: () => draw(true) });
   projects.id = "switcher";
   projects.prepend(...shared);
   if (compact.matches) {
@@ -629,7 +629,7 @@ function frame() {
   const links = (what, attrs) => h(what, attrs, LINKS.filter(([href]) => href !== "#/machines" && href !== "#/usage").map(([href, text]) =>
     h("a", {
       href,
-      "aria-current": href === on || href === `${on}s` ? "page" : null,
+      "aria-current": href === on ? 'page' : href === `${on}s` ? 'location' : null,
       title: collapsed ? tr(text) : null,
       "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${tr(text)}, ${over.inbox_total}` : tr(text)) : null,
     }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, tr(text)),
@@ -817,7 +817,12 @@ document.addEventListener("toggle", (e) => {
         const info = menu.querySelector('.about-info');
         menuSize.observe(menu);
         placeMenu(floating);
-        if (info) menu.scrollTop = info.open ? Math.max(0, info.offsetTop - 6) : 0;
+        if (info) {
+          menu.scrollTop = info.open ? Math.max(0, info.offsetTop - 6) : 0;
+          // Slash commands have no popover invoker. CTX opens directly at the disclosure.
+          if (!menu.contains(document.activeElement) && (info.open || !e.source))
+            menu.querySelector(info.open ? '.about-info > summary' : 'a[href], button:enabled')?.focus({ preventScroll: true });
+        }
       }
     }
   }
@@ -955,7 +960,7 @@ function sidebarKey(e, nav, letter) {
   }
   const by = ['ArrowDown', 'j'].includes(letter) ? 1 : ['ArrowUp', 'k'].includes(letter) ? -1 : 0;
   if (!by) return false;
-  const rows = [...nav.querySelectorAll('a[href], summary, .quick-open')].filter(el => {
+  const rows = [...nav.querySelectorAll('a[href], summary, .quick-open, button.proj-sessions-all')].filter(el => {
     const parent = el.matches('summary') ? el.parentElement.parentElement : el;
     return !parent.closest('details:not([open])') && el.checkVisibility();
   });
@@ -995,7 +1000,9 @@ addEventListener("keydown", (e) => {
   // Some Korean layouts report a jamo even outside a text field. Keep other layouts literal.
   const letter = /^[ㄱ-ㅎㅏ-ㅣ]$/.test(e.key) && /^Key[A-Z]$/.test(e.code) && !e.shiftKey ? e.code.slice(3).toLowerCase() : e.key;
   const nav = e.target.closest?.('#switcher');
-  if (nav && !document.querySelector('dialog[open], :popover-open:not(#switcher)') && sidebarKey(e, nav, letter)) {
+  const chord = went && performance.now() - went < 1500;
+  // Plain j moves down a row. After g it belongs to the Jobs shortcut.
+  if (nav && !(chord && letter === 'j') && !document.querySelector('dialog[open], :popover-open:not(#switcher)') && sidebarKey(e, nav, letter)) {
     went = 0;
     e.preventDefault();
     return;
@@ -1058,7 +1065,7 @@ addEventListener("keydown", (e) => {
     return;
   }
   if (field || e.target.isContentEditable || e.target.closest?.('.shell-panel, .xterm')) return;
-  if (went && performance.now() - went < 1500) {
+  if (chord) {
     went = 0;
     if (/^[1-6]$/.test(letter) && view.jumpToPane?.(Number(letter))) { e.preventDefault(); return; }
     if (letter === "b") {

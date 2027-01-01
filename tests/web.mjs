@@ -4168,6 +4168,28 @@ test("a project is archived and restored only after a question, and not while it
   view.close();
 });
 
+test('the sidebar keeps a session outside known projects unless it already has a split row', async () => {
+  const { sidebar } = await import(new URL('parts.js', ui));
+  const { use } = await import(new URL('api.js', ui));
+  const loose = { id: 'no-project', pid: 42, boot: 'loose', project_id: null, state: 'idle', name: 'Unassigned' };
+  forget();
+  answer = path => path === '/sessions' ? { sessions: [loose] } : { projects: [] };
+  const draw = shared => {
+    begin();
+    const panes = new Set(shared ? use('/sessions').data?.sessions : []);
+    const nav = sidebar([], null, true, loose.id, { sessionMenu: {}, panes, sharedIds: new Set([loose.id]) });
+    settle();
+    return nav;
+  };
+  await until('unassigned session', () => draw(false).find('proj-session').length === 1);
+  const outside = draw(false);
+  assert.equal(outside.find('proj-session')[0]['aria-current'], 'page');
+  assert.equal(outside.find('session-more').length, 1);
+  assert.equal(outside.find('proj-link').length, 0);
+  assert.equal(draw(true).find('proj-session').length, 0);
+  forget();
+});
+
 test("the sidebar nests session links with exact current state, status dots, and no nested controls", async () => {
   const { sidebar } = await import(new URL("parts.js", ui));
   const { morph } = await import(new URL("dom.js", ui));

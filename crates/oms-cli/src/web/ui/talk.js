@@ -602,7 +602,7 @@ class Place {
   }
   reflow() {
     const spot = this.spot;
-    if (this.follow || !spot || this.hidden || spot.el.parentNode !== this.list) return;
+    if (this.follow || !spot || this.hidden || spot.el.hidden || spot.el.parentNode !== this.list) return;
     const width = this.list.clientWidth;
     if (!width || width === spot.width) return;
     spot.width = width;
@@ -616,7 +616,7 @@ class Place {
     // Reuse the visible row across live updates, rather than measuring the
     // entire loaded history again in every split pane.
     const prior = this.reader;
-    if (prior?.parentNode === this.list) {
+    if (prior?.parentNode === this.list && !prior.hidden && prior.className !== 'steps') {
       const rect = prior.getBoundingClientRect();
       if (rect.top <= edge && rect.bottom > edge) return { el: prior, top: rect.top };
     }
@@ -624,7 +624,10 @@ class Place {
     for (const row of rows) {
       if (row.hidden || row.getBoundingClientRect().bottom <= edge) continue;
       seen ??= row;
-      if (!/(^| )(step|tool)( |$)/.test(row.className)) { seen = row; break; }
+      // Prepending to an open group moves its heading above the new calls.
+      // Hold the actual call being read; only use the heading while folded.
+      if (row.className === 'steps' && !row.nextSibling?.hidden) continue;
+      if (!/(^| )tool( |$)/.test(row.className)) { seen = row; break; }
     }
     this.reader = seen;
     return seen && { el: seen, top: seen.getBoundingClientRect().top };
@@ -1509,6 +1512,22 @@ export function talk(id, draw, intent = null, switchSession, visitSession, pane 
   }
   let aboutTrigger;
   const about = () => document.getElementById(localId("about"))?.showPopover();
+  function aboutKey(e) {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey
+      || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+    const menu = document.getElementById(localId('about'));
+    if (!menu?.matches(':popover-open') || e.target.isContentEditable || e.target.closest('input, select, textarea')
+      || (menu.contains(e.target) && e.target.closest('[popover]') !== menu)) return;
+    const rows = [...menu.querySelectorAll('a[href], button:enabled, summary')].filter(el =>
+      !el.closest('details:not([open]) > :not(summary)') && el.getClientRects().length);
+    if (!rows.length) return;
+    e.preventDefault();
+    e.stopPropagation(); // Do not page through the chat behind this list.
+    const i = rows.indexOf(e.target), last = rows.length - 1;
+    const at = e.key === 'Home' ? 0 : e.key === 'End' ? last : e.key === 'ArrowDown' ? Math.min(i + 1, last) : i < 0 ? last : Math.max(i - 1, 0);
+    rows[at].focus({ preventScroll: true });
+    rows[at].scrollIntoView({ block: 'nearest' });
+  }
   function aboutToggle(e) {
     const info = e.currentTarget.querySelector('.about-info');
     if (e.newState === 'closed') { info.open = false; return; }
@@ -2272,11 +2291,11 @@ export function talk(id, draw, intent = null, switchSession, visitSession, pane 
     }, icon(glyph), desk.tr(label));
     return h("div.top", { "data-key": "top" },
       h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name || number ? null : "Conversation" }, number && `${number} · `, name),
-        row && h("button.down", { type: "button", popovertarget: localId("about"), title: catchUp ? desk.tr("Since last visit") : "About this conversation", "aria-label": "About this conversation", "aria-description": catchUp ? desk.tr("Since last visit") : null },
+        row && h("button.down", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: catchUp ? desk.tr("Since last visit") : "About this conversation", "aria-label": "About this conversation", "aria-description": catchUp ? desk.tr("Since last visit") : null },
           catchUp ? h("span.visit-dot", { "aria-hidden": "true" }, icon(name ? "down" : "more")) : icon(name ? "down" : "more")),
         row && standing(), plan && h('small.pane-plan', { title: plan }, plan)),
       row && reads() === false && modelButton(),
-      ctx && h("button.context", { type: "button", popovertarget: localId("about"), title: detail, "aria-label": `Context: ${detail}` },
+      ctx && h("button.context", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: detail, "aria-label": `Context: ${detail}` },
         percent !== null && h("progress", { max: 100, value: Math.min(100, percent), "aria-hidden": "true" }),
         percent === null ? "CTX ?" : `CTX ${percent}%`),
       row?.boot && !row.twice && !split && !pane && h("button.open-split", { type: "button", title: `${desk.tr("Split chat")} · /split`, "aria-label": desk.tr("Split chat"), onclick: () => splitChat() }, icon("sessions")),
@@ -2284,7 +2303,7 @@ export function talk(id, draw, intent = null, switchSession, visitSession, pane 
       row && !side.open && side.tabs(active(), panel),
       cell && h("button.split-expand", { type: "button", "aria-label": desk.tr("Focus conversation", "대화에 집중"), "aria-pressed": String(cell.focused()), onclick: cell.expand }, "⛶"),
       cell && h("button.split-remove", { type: "button", "aria-label": desk.tr(`Remove ${cell.label} from split`, `분할에서 ${cell.label} 빼기`), onclick: cell.remove }, "×"),
-      row && h('div.about', { id: localId('about'), popover: 'auto', role: 'dialog', onbeforetoggle: aboutToggle, 'aria-label': desk.tr('About this conversation', '대화 메뉴') },
+      row && h('div.about', { id: localId('about'), popover: 'auto', role: 'dialog', onbeforetoggle: aboutToggle, onkeydown: aboutKey, 'aria-label': desk.tr('About this conversation', '대화 메뉴') },
         h('div.about-project', null, icon('projects'), row.project_id ? h('a', { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h('code', null, row.directory)),
         plan && h('small.about-plan', null, desk.tr('Local plan', '담당 메모'), ': ', plan),
         catchUp && h('div.about-recap', null, item('restore', 'Since last visit', recap),

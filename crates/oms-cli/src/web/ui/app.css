@@ -126,7 +126,7 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
   .projs { scroll-padding-block: 46px 8px; scrollbar-width: thin; }
   .projs > div:not(.has-sessions) > .proj-link { padding-left: 28px; }
   .projs .proj-session { line-height: 20px; }
-  .projs div > a > span:nth-child(2) { font-weight: 550; }
+  .projs div > a:not([aria-current]) > span:nth-child(2) { font-weight: 550; }
 }
 .switcher { display: none; }
 .side-computer { display: grid; place-items: center; flex: none; background: none; padding: 0; width: 34px; border: none; color: var(--dim); }
@@ -217,7 +217,10 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .projs summary { padding: 5px 10px; color: var(--dim); }
 .projs div { position: relative; border-radius: 9px; }
 .projs > div + div { margin-top: 3px; }
-.projs .proj-link[aria-current="true"] { background: none; }
+.here:not(.is-collapsed) > .proj-link[aria-current="true"],
+.in:not([data-side=collapsed]) > .side:has(.proj-link[aria-current="page"]) .links a[aria-current="location"] { background: none; }
+.here:not(.is-collapsed) > .proj-link[aria-current="true"]:hover,
+.in:not([data-side=collapsed]) > .side:has(.proj-link[aria-current="page"]) .links a[aria-current="location"]:hover { background: var(--raise); }
 .projs div > a { padding: 5px 10px; }
 .projs .has-sessions > .proj-link { padding-left: 28px; }
 .projs .proj-link:has(.proj-runs) { gap: 6px; }
@@ -276,7 +279,7 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
   .proj-session-title > .proj-session-meta { font-size: 10px; }
 }
 .session-identity { display: block; margin: 0 10px 6px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.projs div summary, .projs a.proj-sessions-all { display: block; margin-left: 30px; padding: 4px 6px; font-size: 12px; color: var(--dim); }
+.projs div summary, .projs .proj-sessions-all { display: block; margin-left: 30px; padding: 4px 6px; font-size: 12px; color: var(--dim); }
 .projs div summary { display: list-item; }
 .projs .tile { width: 24px; height: 24px; border-radius: 7px; font-size: 10px; }
 .projs small { color: var(--dim); font-size: 11px; }

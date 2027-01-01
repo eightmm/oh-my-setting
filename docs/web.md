@@ -346,6 +346,7 @@ The guide puts worker messaging first on a run page: Ctrl/⌘+Enter sends to a w
 Enter alone adds a line. In a Pi conversation, Enter sends and Shift+Enter or Ctrl+Enter
 adds a line. Outside input fields and IME composition, navigation also recognizes the
 corresponding Korean keyboard positions when the browser reports a jamo.
+With focus in the desktop project list, **j** moves down one row and **g j** opens **Jobs**.
 Outside inputs, press **g b** to return to the last other open, unambiguous session,
 including a different pane of the same split. In a split, **g** then **1** through **6** jumps to
 the matching numbered chat, not the tool panel. Numbers follow the current order, not permanent
@@ -378,8 +379,9 @@ Switch conversations under their projects in the sidebar, or tap **Projects and 
 at the top left on a phone. The sidebar reveals the current session when you switch chats or
 reopen navigation, without moving the conversation. A project you collapsed stays collapsed;
 its heading is highlighted instead. Background refreshes leave your scroll position alone.
-Open a folded list for idle
-sessions or the project itself for all of them. If two Pi processes have the same conversation
+Open a folded list for idle sessions or the project itself for all of them. **Other sessions**
+collects open Pi sessions without a matching project in the list. Use **Find session** to
+search beyond the first twelve. Opening one does not register a project. If two Pi processes have the same conversation
 open, their process numbers distinguish them in the list, but neither link chooses a process.
 
 A conversation can be opened and read: what was said, which tools ran and the
@@ -782,6 +784,8 @@ At the bottom of **About this conversation**, a terminal login can **Close sessi
 The **⋯** beside each unambiguous session in the sidebar also offers these actions and **Rename session**.
 Choosing an action on another session opens that conversation for review first.
 **Rename session** is also in the chat title menu, including **⋯** on an unnamed session.
+Use **↑**, **↓**, **Home** and **End** to move within the open title menu without scrolling
+the chat. **CTX** or `/context` focuses **Session info** directly. **Esc** closes the menu.
 It changes only the display name, even while Pi is working. You can start typing while Pi is
 busy. Saving rechecks the same Pi process and original title, then uses the latest turn so a
 new turn during editing does not discard the edit. Wait during compaction, handoff or a pending question.

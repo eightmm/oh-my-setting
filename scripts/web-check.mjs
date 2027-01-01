@@ -1496,6 +1496,7 @@ esac
     const y = () => t.page.evaluate(() => scrollY);
     const { page } = t;
     await page.locator(".talk .context").click();
+    await t.until('context opens on the disclosure', () => info.evaluate(el => el === document.activeElement));
     ok("context has a known balance", /90,000 of 100,000 tokens used · 10,000 left/.test(await page.locator("#about:popover-open").innerText()));
     await page.keyboard.press("Escape");
     pi.say("summary", "Earlier work", { tokens_before: 90000 });
@@ -1675,6 +1676,19 @@ esac
       ok(`same line after ${label}`, await line.evaluate(el => Math.abs(el.getBoundingClientRect().top - el.closest('.talk').getBoundingClientRect().top - 60) < 2));
     };
     await held('reading older history');
+    const titleMenu = chats.last().locator('.down');
+    await titleMenu.press('Enter');
+    await chats.last().locator('.about:popover-open').waitFor();
+    for (const key of ['ArrowDown', 'End', 'Home']) {
+      await page.keyboard.press(key);
+      ok(`${key} moves inside the third title list`, await chats.last().evaluate(el => {
+        const list = el.querySelector('.about'), row = document.activeElement;
+        const bounds = list.getBoundingClientRect(), r = row.getBoundingClientRect();
+        return list.contains(row) && r.top >= bounds.top && r.bottom <= bounds.bottom;
+      }));
+    }
+    await page.keyboard.press('Escape');
+    await held('navigating the title list by keyboard');
     await page.setViewportSize({ width: 390, height: 700 }); await held('moving to tabs');
     const swipe = async (chat, dy = 0) => chat.locator('.entries > li').last().evaluate((el, dy) => {
       const point = (clientX, clientY) => new Touch({ target: el, identifier: 1, clientX, clientY });
@@ -4871,6 +4885,17 @@ esac
     const frames = n => page.evaluate(async n => {
       for (let i = 0; i < n; i++) await new Promise(requestAnimationFrame);
     }, n);
+    await t.until('the initial folded history settles', async () => cursors.length === 4 && !await page.locator('[data-key=early] [role=status]').count());
+    const head = page.locator('.steps button').first();
+    await head.click();
+    const firstCall = await page.locator('li.assistant.step:not([hidden])').first().elementHandle();
+    const top = () => firstCall.evaluate(el => el.getBoundingClientRect().top);
+    const before = await top();
+    await page.mouse.move(700, 320);
+    await page.mouse.wheel(0, -60);
+    await t.until('earlier calls join the open group', () => firstCall.evaluate(el => el.previousElementSibling?.matches('.assistant.step')));
+    ok('the first visible call stays in place under the expanded heading', Math.abs(await top() - before) < 2);
+    await head.click();
     await page.mouse.move(700, 320);
     for (let i = 0; i < 16; i++) { await page.mouse.wheel(0, -160); await frames(5); }
     await t.says('Which file is it?');
@@ -6147,6 +6172,13 @@ esac
     await page.goto(url); await t.says('Which file is it?');
     await page.locator('#switcher .proj-session[aria-current]').waitFor({ timeout: 4000 });
     ok('the selected conversation uses the overview sidebar palette', homeColors === await colors());
+    const parent = page.locator('#switcher .here .proj-link');
+    await page.mouse.move(900, 420);
+    ok('only the selected chat has a filled row', await parent.evaluate(el => getComputedStyle(el).backgroundColor === 'rgba(0, 0, 0, 0)'));
+    const fill = await page.locator('#switcher .proj-session[aria-current]').evaluate(el => getComputedStyle(el).backgroundColor);
+    await page.locator('#switcher .here .proj-toggle').click();
+    ok('a collapsed project inherits its selected session color', await parent.evaluate(el => getComputedStyle(el).backgroundColor) === fill);
+    await page.locator('#switcher .here .proj-toggle').click();
     await page.emulateMedia({ reducedMotion: 'no-preference' });
     await page.evaluate(() => localStorage.setItem('oms-side', JSON.stringify({ width: 200 })));
     await page.route('**/api/v1/overview', async route => {
@@ -6205,6 +6237,26 @@ esac
       await project.dispatchEvent('keydown', { key: 'ㅓ', code: 'KeyJ' });
       ok('Korean layout J stays in the sidebar', await nav.locator('.here .proj-session:focus').count() === 1);
     }
+    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 1260, height: 620 });
+    await page.unroute('**/api/v1/sessions');
+    await page.route('**/api/v1/sessions', async route => {
+      const response = await route.fetch(), json = await response.json();
+      const selected = json.sessions.find(s => s.id === pi.row.id);
+      selected.project_id = null;
+      selected.state = 'idle';
+      for (let i = 0; i < 14; i++) json.sessions.push({ ...selected, id: `s-out-${i}`, pid: 5000 + i, state: 'working', name: `Outside ${i}` });
+      await route.fulfill({ response, json });
+    });
+    await page.reload(); await t.says('Which file is it?');
+    const outside = nav.locator('[data-key=unassigned-sessions]');
+    await outside.locator('.proj-session[aria-current]').focus({ timeout: 4000 });
+    await page.keyboard.press('ArrowDown');
+    ok('the last unassigned row leads to search', await outside.locator('button.proj-sessions-all:focus').count() === 1);
+    await page.keyboard.press('ArrowUp');
+    ok('up returns to the retained current row', await current.evaluate(el => el === document.activeElement));
+    await page.keyboard.press('g'); await page.keyboard.press('j');
+    await t.until('g j still opens Jobs from a sidebar session', async () => page.url().endsWith('#/jobs'));
     ok('no messages', !pi.got.length);
     return [home, f];
   },
