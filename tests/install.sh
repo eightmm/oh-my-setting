@@ -117,10 +117,13 @@ refute test -L "$home/.local/bin/oms-v2"
     printf '{\n  "mine": 1\n}\n' >"$HOME/.claude/settings.json"
     before=$(cat "$HOME/.claude/settings.json")
     grep -q 'agy get a status line where' < <(scripts/install.sh --dry-run)
-    grep -q 'status line would be set' < <(scripts/install.sh --dry-run --binary "$binary")
+    out=$(scripts/install.sh --dry-run --binary "$binary")
+    grep -q 'status line would be set' <<<"$out"
+    grep -q 'promptSuggestionEnabled=false would be set' <<<"$out"
     [ "$(cat "$HOME/.claude/settings.json")" = "$before" ]
     scripts/install.sh --binary "$binary" >/dev/null
     grep -Fq "\"$HOME/.local/bin/oms statusline\"" "$HOME/.claude/settings.json"
+    grep -Fq '"promptSuggestionEnabled": false' "$HOME/.claude/settings.json"
     grep -q 'status line already set' < <(scripts/install.sh --dry-run --binary "$binary")
     scripts/install.sh --uninstall >/dev/null
     [ "$(cat "$HOME/.claude/settings.json")" = "$before" ]

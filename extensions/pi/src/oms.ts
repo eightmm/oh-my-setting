@@ -586,14 +586,22 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const message = (runs: Run[]) => {
 		const told = new Map(runs.map((run) => [run, [format.report(run), notes.get(run.id)].filter(Boolean).join("\n")]));
+		// Reserve every header. An oversized result costs only its header, not
+		// the space that could save another result lookup and model turn.
+		const header = (full: string) => full.split("\n", 1)[0]!;
 		let room = TOLD;
+		for (const full of told.values()) room -= header(full).length + 2;
 		let short = 0;
 		// Failures have the first claim on the room. The first line of the others says which run it was and how it ended.
 		for (const run of [...runs].sort((a, b) => Number(a.status === "succeeded") - Number(b.status === "succeeded"))) {
 			const full = told.get(run)!;
-			if ((room -= full.length) >= 0) continue;
-			short++;
-			told.set(run, full.split("\n", 1)[0]!);
+			const first = header(full);
+			const extra = full.length - first.length;
+			if (extra <= room) room -= extra;
+			else {
+				short++;
+				told.set(run, first);
+			}
 		}
 		const more = short ? [`${short} of these ${runs.length} only by their first line; oms_agents result with the id reads one.`] : [];
 		return { customType: "oms-result", content: [...more, ...told.values()].join("\n\n"), display: true, details: { runs } };

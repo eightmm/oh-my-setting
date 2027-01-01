@@ -7,7 +7,7 @@ use crate::{
     provider::Kind,
     scrub, store,
     types::{Failure, Result},
-    workspace::Overview,
+    workspace,
 };
 use serde_json::Value;
 use std::{
@@ -50,7 +50,7 @@ fn window(name: &str, used: f64, resets_in: Option<i64>) -> Option<(String, &'st
 
 /// One line, the most needed first: what does not fit `width` columns is left out from the
 /// end. What the CLI did not say is left out too.
-pub fn line(input: &Value, seen: &Overview, width: Option<usize>, now: i64) -> String {
+pub async fn line(input: &Value, width: Option<usize>, now: i64) -> String {
     let word = |v: &Value| {
         let text = scrub::visible(v.as_str()?, false);
         let text = text.trim();
@@ -88,6 +88,15 @@ pub fn line(input: &Value, seen: &Overview, width: Option<usize>, now: i64) -> S
         let used = ((1.0 - left) * 1e8).round() / 1e6;
         parts.extend(window(&name, used, reset));
     }
+    let mut room = width.unwrap_or(usize::MAX);
+    let mut out = String::new();
+    // A clipped prefix (or no room for even one more character) rules out
+    // every Git item. Do not scan the work tree on each such redraw.
+    if !append(&mut out, &mut room, parts.drain(..)) || room == 0 || (!out.is_empty() && room < 4) {
+        return out;
+    }
+    let Some(dir) = folder(input) else { return out };
+    let seen = workspace::overview(dir).await.unwrap_or_default();
     let branch = seen.branch.as_ref().or(seen.commit.as_ref());
     if let Some(branch) = branch.and_then(|b| word(&b.as_str().into())) {
         let mut text = branch;
@@ -106,14 +115,21 @@ pub fn line(input: &Value, seen: &Overview, width: Option<usize>, now: i64) -> S
     if seen.conflicts > 0 {
         parts.push((format!("{} in conflict", seen.conflicts), "31"));
     }
-    let folder = folder(input).and_then(|d| Some(d.file_name()?.to_string_lossy().into_owned()));
-    if let Some(name) = seen.name.clone().or(folder)
+    let folder = || dir.file_name().map(|n| n.to_string_lossy().into_owned());
+    if let Some(name) = seen.name.or_else(folder)
         && let Some(name) = word(&name.into())
     {
         parts.push((name, ""));
     }
-    let mut room = width.unwrap_or(usize::MAX);
-    let mut out = String::new();
+    append(&mut out, &mut room, parts);
+    out
+}
+
+fn append(
+    out: &mut String,
+    room: &mut usize,
+    parts: impl IntoIterator<Item = (String, &'static str)>,
+) -> bool {
     for (text, colour) in parts {
         let gap = if out.is_empty() { "" } else { " · " };
         // Wide scripts take two columns.
@@ -122,20 +138,20 @@ pub fn line(input: &Value, seen: &Overview, width: Option<usize>, now: i64) -> S
             .map(|c| 1 + usize::from(c >= '\u{1100}' && !('\u{2000}'..'\u{2e80}').contains(&c)))
             .sum();
         let Some(rest) = room.checked_sub(cols + gap.chars().count()) else {
-            break;
+            return false;
         };
-        room = rest;
-        out += gap;
-        out += &match colour {
+        *room = rest;
+        *out += gap;
+        *out += &match colour {
             "" => text,
             colour => format!("\x1b[{colour}m{text}\x1b[0m"),
         };
     }
-    out
+    true
 }
 
 /// The folder the session works in.
-pub fn folder(input: &Value) -> Option<&Path> {
+fn folder(input: &Value) -> Option<&Path> {
     let dir = input["workspace"]["current_dir"].as_str();
     dir.or(input["cwd"].as_str()).map(Path::new)
 }
@@ -157,13 +173,23 @@ struct Place {
 const CODEX: &str = "status_line = [\"model-with-reasoning\", \"context-used\", \"five-hour-limit\", \
                      \"weekly-limit\", \"git-branch\", \"branch-changes\", \"project-name\"]";
 
-fn places(program: &Path) -> Result<Vec<Place>> {
+const LINE: &str = "statusLine";
+const SUGGEST: &str = "promptSuggestionEnabled";
+
+fn places(program: &Path, key: &str) -> Result<Vec<Place>> {
     let var = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let home = var("HOME").ok_or_else(|| Failure::invalid("set HOME"))?;
     let own = |kind: Kind, name: &str| {
         let set = var(kind.home_env()).filter(|p| p.is_absolute());
         set.unwrap_or_else(|| home.join(name))
     };
+    let claude = own(Kind::Claude, ".claude").join("settings.json");
+    if key == SUGGEST {
+        return Ok(vec![Place {
+            file: claude,
+            text: format!("\"{SUGGEST}\": false"),
+        }]);
+    }
     let program = program
         .to_str()
         .ok_or_else(|| Failure::invalid("the path of oms is not UTF-8"))?;
@@ -185,7 +211,7 @@ fn places(program: &Path) -> Result<Vec<Place>> {
             text: CODEX.into(),
         },
         Place {
-            file: own(Kind::Claude, ".claude").join("settings.json"),
+            file: claude,
             text: block(""),
         },
         Place {
@@ -199,8 +225,8 @@ fn is_toml(file: &Path) -> bool {
     file.extension().is_some_and(|e| e == "toml")
 }
 
-/// A settings file as a value without its status line, and that.
-fn parsed(file: &Path, text: &str) -> Option<(Value, Option<Value>)> {
+/// A settings file without the selected field, and the field itself.
+fn parsed(file: &Path, text: &str, key: &str) -> Option<(Value, Option<Value>)> {
     if is_toml(file) {
         let mut all = serde_json::to_value(text.parse::<toml::Table>().ok()?).ok()?;
         let Some(tui) = all.get_mut("tui") else {
@@ -216,16 +242,15 @@ fn parsed(file: &Path, text: &str) -> Option<(Value, Option<Value>)> {
         "" => serde_json::json!({}),
         text => serde_json::from_str(text).ok()?,
     };
-    let line = all.as_object_mut()?.remove("statusLine");
+    let line = all.as_object_mut()?.remove(key);
     Some((all, line))
 }
 
-/// The status line that `block` puts in a file of this kind.
-fn meant(file: &Path, block: &str) -> Option<Value> {
-    parsed(file, &with(file, "", block))?.1
+fn meant(file: &Path, block: &str, key: &str) -> Option<Value> {
+    parsed(file, &with(file, "", block), key)?.1
 }
 
-/// `text` with `block` in it, for a file without a status line.
+/// `text` with `block` in it, for a file without that field.
 fn with(file: &Path, text: &str, block: &str) -> String {
     if is_toml(file) {
         let mut at = 0;
@@ -252,12 +277,8 @@ fn with(file: &Path, text: &str, block: &str) -> String {
     }
 }
 
-/// Where in `text` the status line `value` stands, however it is laid out.
-fn span(file: &Path, text: &str, value: &Value) -> Result<Range<usize>> {
-    found(file, text, value).ok_or_else(by_hand)
-}
-
-fn found(file: &Path, text: &str, value: &Value) -> Option<Range<usize>> {
+/// Where in `text` the field stands, however it is laid out.
+fn found(file: &Path, text: &str, key: &str, value: &Value) -> Option<Range<usize>> {
     if is_toml(file) {
         let mut at = 0;
         return text.split_inclusive('\n').find_map(|line| {
@@ -271,8 +292,8 @@ fn found(file: &Path, text: &str, value: &Value) -> Option<Range<usize>> {
             })
         });
     }
-    let key = "\"statusLine\"";
-    text.match_indices(key).find_map(|(at, _)| {
+    let key = format!("\"{key}\"");
+    text.match_indices(&key).find_map(|(at, _)| {
         let rest = text[at + key.len()..].trim_start().strip_prefix(':')?;
         let mut values = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
         let found = values.next()?.ok()? == *value;
@@ -294,16 +315,16 @@ fn without(file: &Path, text: &str, at: Range<usize>) -> String {
     }
 }
 
-/// Whether only the status line differs between two texts, and is `line` in the new one.
-fn checked(file: &Path, old: &str, new: &str, line: Option<&Value>) -> Result<()> {
-    match (parsed(file, old), parsed(file, new)) {
+/// Check that only the intended field changed.
+fn checked(file: &Path, key: &str, old: &str, new: &str, line: Option<&Value>) -> Result<()> {
+    match (parsed(file, old, key), parsed(file, new, key)) {
         (Some((old, _)), Some((new, now))) if old == new && now.as_ref() == line => Ok(()),
         _ => Err(by_hand()),
     }
 }
 
 fn by_hand() -> Failure {
-    Failure::invalid("OMS cannot edit its form; change the status line by hand")
+    Failure::invalid("OMS cannot edit its form; change this setting by hand")
 }
 
 /// The file behind `file`, which may be a link, if it can be replaced.
@@ -342,104 +363,118 @@ fn read(file: &Path) -> Result<Option<String>> {
     }
 }
 
-/// Which text OMS put in which file. A status line that is not in here is the user's.
+/// Independent ownership: an existing status line says nothing about suggestions.
+/// Keep the original status line record readable by older installers.
 type Record = BTreeMap<PathBuf, String>;
 
-fn record(paths: &Paths) -> PathBuf {
-    paths.state.join("statuslines.json")
-}
-
-fn recorded(paths: &Paths) -> Result<Record> {
-    let Some(text) = read(&record(paths))? else {
+fn recorded(record: &Path) -> Result<Record> {
+    let Some(text) = read(record)? else {
         return Ok(Record::new());
     };
-    serde_json::from_str(&text)
-        .map_err(|e| Failure::invalid(format!("{}: {e}", record(paths).display())))
+    serde_json::from_str(&text).map_err(|e| Failure::invalid(format!("{}: {e}", record.display())))
 }
 
-fn keep(paths: &Paths, ours: &Record) -> Result<()> {
+fn keep(record: &Path, ours: &Record) -> Result<()> {
     if ours.is_empty() {
-        return match fs::remove_file(record(paths)) {
+        return match fs::remove_file(record) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         };
     }
-    fs::create_dir_all(&paths.state)?;
-    store::write_atomic(
-        &record(paths),
-        &serde_json::to_vec_pretty(ours).unwrap_or_default(),
-    )
+    fs::create_dir_all(record.parent().unwrap())?;
+    store::write_atomic(record, &serde_json::to_vec_pretty(ours).unwrap_or_default())
 }
 
-/// Gives each CLI of this user that has none a status line, and says what became of each.
-/// One the user set, changed or took out again stays as it is.
-pub fn set(paths: &Paths, program: &Path, preview: bool) -> Result<Vec<String>> {
-    let mut ours = recorded(paths)?;
+/// Only change defaults. Settings the user set, changed or took out again stay as they are.
+pub fn configure(
+    paths: &Paths,
+    program: Option<&Path>,
+    preview: bool,
+    no_suggestions: bool,
+) -> Result<Vec<String>> {
     let mut said = Vec::new();
-    for Place { file, text } in places(program)? {
+    for (key, name) in [(LINE, "statuslines.json"), (SUGGEST, "suggestions.json")] {
+        if key == SUGGEST && program.is_some() && !no_suggestions {
+            continue;
+        }
+        let record = paths.state.join(name);
+        let lines = match program {
+            Some(program) => set(&record, program, key, preview)?,
+            None => unset(&record, key, preview)?,
+        };
+        said.extend(lines);
+    }
+    Ok(said)
+}
+
+fn set(record: &Path, program: &Path, key: &str, preview: bool) -> Result<Vec<String>> {
+    let mut ours = recorded(record)?;
+    let mut said = Vec::new();
+    for Place { file, text } in places(program, key)? {
         if !file.parent().is_some_and(Path::is_dir) {
             continue;
         }
         let one = || -> Result<&str> {
             let old = read(&file)?;
             let now = old.as_deref().unwrap_or_default();
-            let line = parsed(&file, now).ok_or_else(by_hand)?.1;
-            let mine = ours.get(&file).and_then(|t| meant(&file, t));
-            let wanted = meant(&file, &text);
+            let line = parsed(&file, now, key).ok_or_else(by_hand)?.1;
+            let mine = ours.get(&file).and_then(|t| meant(&file, t, key));
+            let wanted = meant(&file, &text, key);
             let new = match (&mine, &line) {
                 (Some(mine), Some(line)) if mine == line => {
                     if wanted.as_ref() == Some(line) {
                         return Ok("already set");
                     }
-                    let at = span(&file, now, line)?;
+                    let at = found(&file, now, key, line).ok_or_else(by_hand)?;
                     format!("{}{text}{}", &now[..at.start], &now[at.end..])
                 }
                 (_, Some(_)) => return Ok("yours; left alone"),
                 (Some(_), None) => return Ok("taken out by you; left alone"),
                 (None, None) => with(&file, now, &text),
             };
-            checked(&file, now, &new, wanted.as_ref())?;
+            checked(&file, key, now, &new, wanted.as_ref())?;
             let real = target(&file)?;
             if preview {
                 return Ok("would be set");
             }
             // On record first: a line that is not there would pass for the user's.
             let before = ours.insert(file.clone(), text);
-            let done = keep(paths, &ours).and_then(|()| write(&real, old.as_deref(), &new));
+            let done = keep(record, &ours).and_then(|()| write(&real, old.as_deref(), &new));
             if done.is_err() {
                 match before {
                     Some(text) => ours.insert(file.clone(), text),
                     None => ours.remove(&file),
                 };
                 // Without a change of the settings the old record is as good.
-                let _ = keep(paths, &ours);
+                let _ = keep(record, &ours);
             }
             done.map(|()| "set")
         };
-        said.push(told(&file, one()));
+        said.push(told(&file, key, one()));
     }
     Ok(said)
 }
 
 /// Takes out what [`set`] put in, where it is still the same.
-pub fn unset(paths: &Paths, preview: bool) -> Result<Vec<String>> {
+fn unset(record: &Path, key: &str, preview: bool) -> Result<Vec<String>> {
     let mut said = Vec::new();
     let mut left = Record::new();
-    let ours = recorded(paths)?;
+    let ours = recorded(record)?;
     if !preview {
         // Nothing is taken out unless that can be put on record.
-        keep(paths, &ours)?;
+        keep(record, &ours)?;
     }
     for (file, text) in ours {
         let one = || -> Result<&str> {
             let old = read(&file)?;
             let now = old.as_deref().unwrap_or_default();
-            let line = parsed(&file, now).ok_or_else(by_hand)?.1;
-            let Some(line) = line.filter(|l| Some(l) == meant(&file, &text).as_ref()) else {
+            let line = parsed(&file, now, key).ok_or_else(by_hand)?.1;
+            let Some(line) = line.filter(|l| Some(l) == meant(&file, &text, key).as_ref()) else {
                 return Ok("changed since; left alone");
             };
-            let new = without(&file, now, span(&file, now, &line)?);
-            checked(&file, now, &new, None)?;
+            let at = found(&file, now, key, &line).ok_or_else(by_hand)?;
+            let new = without(&file, now, at);
+            checked(&file, key, now, &new, None)?;
             let real = target(&file)?;
             if !preview {
                 write(&real, old.as_deref(), &new)?;
@@ -452,18 +487,23 @@ pub fn unset(paths: &Paths, preview: bool) -> Result<Vec<String>> {
         };
         let done = one();
         let failed = done.is_err();
-        said.push(told(&file, done));
+        said.push(told(&file, key, done));
         if failed {
             left.insert(file, text);
         }
     }
     if !preview {
-        keep(paths, &left)?;
+        keep(record, &left)?;
     }
     Ok(said)
 }
 
-fn told(file: &Path, done: Result<&str>) -> String {
+fn told(file: &Path, key: &str, done: Result<&str>) -> String {
+    let setting = match (key, &done) {
+        (LINE, _) => "status line",
+        (SUGGEST, Ok("would be set" | "set" | "already set")) => "promptSuggestionEnabled=false",
+        _ => key,
+    };
     let what = done.map_or_else(|e| format!("left alone: {}", e.message), Into::into);
-    format!("{}: status line {what}", file.display())
+    format!("{}: {setting} {what}", file.display())
 }

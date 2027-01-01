@@ -26,6 +26,9 @@ usage: scripts/install.sh [--dry-run] [--pi] [--web | --binary FILE] [--with NAM
                  script installed; settings and run records stay, and their
                  paths are printed
 
+For Claude Code, installs promptSuggestionEnabled=false only if unset, to skip
+next-prompt requests. Set it to true yourself to keep suggestions.
+
 Alone, --with and --without only handle packages of an installed oms; with
 --pi or --binary they run after the installation. A package you installed
 yourself, in any version, is never replaced or removed. Packages, each pinned:
@@ -232,9 +235,14 @@ packages() { # runs the --with and --without of the command line
     done
 }
 
-# The status lines of Codex, Claude Code and agy, where the user has none; an older oms has none.
+# Let the installed core manage its own settings, including on older releases.
 statuslines() { # OMS --set|--unset [--dry-run]
-    if ! { [ -x "$1" ] && "$1" statusline --help; } >/dev/null 2>&1; then return 1; fi
+    local help
+    [ -x "$1" ] && help=$("$1" statusline --help 2>/dev/null) || return 1
+    if [[ $2 == --set ]]; then
+        if [[ $help == *--no-suggestions* ]]; then set -- "$@" --no-suggestions
+        elif [[ $preview == 1 ]]; then echo 'Builds supporting --no-suggestions also set Claude Code promptSuggestionEnabled=false if unset'; fi
+    fi
     "$1" statusline "${@:2}" || failed=1
 }
 if [ "$uninstall" = 1 ]; then
@@ -305,7 +313,7 @@ if [ "$preview" = 1 ]; then
     if [ "$register" = 1 ]; then echo "$agent/settings.json would register $pi_dir through Pi"; fi
     # The installed command knows the path that it has in the settings.
     statuslines "$bin" --set --dry-run || statuslines "$built" --set --dry-run ||
-        echo "Codex, Claude Code and agy get a status line where they have none"
+        echo "Codex, Claude Code and agy get a status line where they have none; Claude Code promptSuggestionEnabled=false if unset"
     [ ${#ops[@]} = 0 ] || packages "${ops[@]}"
     exit "$failed"
 fi

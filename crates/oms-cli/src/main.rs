@@ -18,7 +18,6 @@ use oms_core::{
         Verdict,
     },
     usage::By,
-    workspace,
 };
 use serde_json::json;
 use std::{
@@ -381,6 +380,9 @@ enum Command {
         /// Instead: put it in the settings of each CLI that has none.
         #[arg(long)]
         set: bool,
+        /// Also turn off Claude Code's next-prompt requests if not configured.
+        #[arg(long, requires = "set", conflicts_with = "unset")]
+        no_suggestions: bool,
         /// Instead: take out what `--set` put in.
         #[arg(long, conflicts_with = "set")]
         unset: bool,
@@ -723,13 +725,12 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Statusline {
             set,
             unset,
+            no_suggestions,
             dry_run,
         } if set || unset => {
             let paths = Paths::from_env()?;
-            let said = match set {
-                true => statusline::set(&paths, &std::env::current_exe()?, dry_run)?,
-                false => statusline::unset(&paths, dry_run)?,
-            };
+            let program = set.then(std::env::current_exe).transpose()?;
+            let said = statusline::configure(&paths, program.as_deref(), dry_run, no_suggestions)?;
             for line in said {
                 say!("{line}");
             }
@@ -739,16 +740,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             std::io::stdin().take(1 << 20).read_to_end(&mut text)?;
             let input: serde_json::Value = serde_json::from_slice(&text)
                 .map_err(|e| Failure::invalid(format!("no session state on input: {e}")))?;
-            let seen = match statusline::folder(&input) {
-                Some(dir) => workspace::overview(dir).await.unwrap_or_default(),
-                None => Default::default(),
-            };
             let columns = std::env::var("COLUMNS").ok();
             let width = statusline::width(&input, columns.as_deref());
-            say!(
-                "{}",
-                statusline::line(&input, &seen, width, oms_core::now())
-            );
+            say!("{}", statusline::line(&input, width, oms_core::now()).await);
         }
         Command::Sandbox { dir, write } => {
             let paths = Paths::from_env()?;
