@@ -279,8 +279,8 @@ export function keepCollapsedProjects() {
 function activity(p, list) {
   const runs = p.now?.counts?.running || 0;
   const by = Map.groupBy(list, sessionState);
-  const labels = [...by].map(([state, items]) => `${items.length} ${known(state)}`);
-  if (runs) labels.push(some(runs, "run"));
+  const labels = [...by].map(([state, items]) => tr(`${items.length} ${known(state)}`, `${stateLabel(state)} ${items.length}개`));
+  if (runs) labels.push(tr(some(runs, "run"), `실행 ${runs}건`));
   const status = ['asking', 'busy', 'compacting', 'working'].find(key => by.has(key));
   const shape = status ? STATES[status][1] : runs ? 'half' : 'ring';
   const label = labels.join(", ");

@@ -226,7 +226,7 @@ function insights(runs) {
       const { passed, completed, mean, measured } = outcomes(rows);
       return h("p", null, h("b", null, model), " · ", completed ? `${passed}/${completed} (${Math.round(passed / completed * 100)}%)` : "—", " · ", measured ? `${mean.toFixed(1)}s (n=${measured})` : "—");
     }), h("h3", null, tr("Team membership", "팀별 작업")), groupsOf(runs).map(([group, rows]) => h("section.team-tree", null, h("b", null, teamLabel(group)),
-      rows.map((r) => h("a", { href: to.run(r.id), "data-key": r.id }, `${r.id} · ${r.served_model || r.model || "?"} · ${tr(runStatus(r).replaceAll("_", " "))}`)))));
+      rows.map((r) => h("a", { href: to.run(r.id), "data-key": r.id }, `${r.id} · ${r.served_model || r.model || "?"} · ${stateLabel(runStatus(r))}`)))));
 }
 function timeline(runs) {
   const events = runs.flatMap((r) => [[r.created_at, "Created"], [r.started_at, "Started"], [r.finished_at, runStatus(r)]]

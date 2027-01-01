@@ -8103,6 +8103,9 @@ esac
     await t.until('mixed and local groups share one project', async () => await nav.locator('.split-group .proj-session').count() === 6);
     await nav.locator('.proj-toggle').click();
     ok('collapsed count excludes the already visible mixed group', (await nav.locator('.proj-status').innerText()).trim() === '4');
+    const told = async (lang) => { await page.evaluate((lang) => localStorage.setItem('oms-appearance', JSON.stringify({ ...JSON.parse(localStorage.getItem('oms-appearance') || '{}'), lang })), lang); await page.reload(); await nav.locator('.proj-status').waitFor(); return nav.locator('.proj-status').evaluate((e) => `${e.title}|${e.ariaLabel}`); };
+    const korean = await told('ko'); await told('en');
+    ok('and says in the language of the page what goes on there', /[가-힣]/.test(korean) && !/[a-z]/i.test(korean), korean);
     await nav.locator('.proj-toggle').click();
     mixed = false;
     await page.evaluate(() => sessionStorage.removeItem('oms-split-layout')); await page.reload();
