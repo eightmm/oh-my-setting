@@ -330,8 +330,17 @@ impl Manager {
         let Some(first) = earlier.first() else {
             return complete && run.changed_files.is_empty();
         };
-        let same = matches!((&first.patch_identity, &run.patch_identity),
-            (Some(old), Some(new)) if old.tree == new.tree);
+        let same_tree = |prior: &RunRecord| {
+            matches!((&prior.patch_identity, &run.patch_identity),
+            (Some(old), Some(new)) if old.tree == new.tree)
+        };
+        let same = same_tree(first);
+        // A green rerun of the same submission does not address review feedback.
+        if succeeded && same && run.acceptance.is_some() {
+            run.unchanged_submission = earlier
+                .iter()
+                .any(|old| same_tree(old) && old.handoff() == Some("reviewable"));
+        }
         let first = &first.id;
         if run.patch.is_none() && self.store.is_collected(&run.id) {
             run.route

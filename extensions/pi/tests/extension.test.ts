@@ -1168,7 +1168,8 @@ run("concurrent unnamed background asks spread across distinct plans", async (r)
 run("the status names what waits, other sessions and what fills the context", async (r) => {
 	// Seed the same measured route even when an unnamed delegate would spare it.
 	await r.tool("oms_agents", { action: "delegate", provider: "codex", task: "FAKE=edit", write: true });
-	await r.tool("oms_agents", { action: "ask", task: "FAKE=gate", background: true });
+	const gate = await r.tool("oms_agents", { action: "ask", task: "FAKE=gate", background: true });
+	await until("gate worker running", async () => body(await r.tool("oms_status", {})).includes(`${gate.details.id} running ask`));
 	writeFileSync(join(r.home, "claude.auth"), '{"loggedIn":false}');
 	writeFileSync(join(r.repo, "new.txt"), "x");
 	const state = body(await r.tool("oms_status", {}));
