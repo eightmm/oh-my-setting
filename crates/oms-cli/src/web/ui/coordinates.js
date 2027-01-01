@@ -1,5 +1,6 @@
 // Read the deposited coordinates only. No assembly/symmetry expansion, file references
 // or arbitrary data dictionaries reach the renderer. Preserve order within a chain.
+import { tr } from "./desk.js";
 const MAX = 12000;
 const missing = (v) => !v || v === "." || v === "?";
 const fail = (s) => { throw Error(s); };
@@ -13,7 +14,7 @@ export function coordinates(kind, lines, atom, near) {
       if (model !== id) { skipped = true; return; }
     }
     if (!missing(alt) && alt !== "A" && alt !== "1") { skipped = true; return; }
-    if (atoms.length >= MAX) fail(`too many atoms (at most ${MAX})`);
+    if (atoms.length >= MAX) fail(tr(`too many atoms (at most ${MAX})`, `원자가 너무 많습니다(최대 ${MAX}개)`));
     if (missing(el)) fail(`line ${row}: missing element`);
     if (missing(chain)) chain = "";
     if (missing(resn)) resn = "";
@@ -41,7 +42,7 @@ export function coordinates(kind, lines, atom, near) {
       add(el, [field(30,38), field(38,46), field(46,54)], i+1, name, field(17,20), field(21,22), field(22,26), field(16,17), tag, current);
     }
   } else cif(lines, add, ranges);
-  if (!atoms.length) fail("No supported atom coordinates in this file.");
+  if (!atoms.length) fail(tr("No supported atom coordinates in this file.", "이 파일에 지원하는 원자 좌표가 없습니다."));
   if (ranges.length > 2048) fail("Too many secondary structure records.");
   const backbone = atoms.filter((a) => !a.hetflag && a.atom === "CA" && a.element === "C");
   const connected = backbone.some((a, i) => {
@@ -102,7 +103,7 @@ function cif(lines, add, ranges) {
   let t = stream.next().value, blocks = 0, found = false;
   while (t) {
     const tag = key(); next();
-    if (tag.startsWith("data_") && ++blocks > 1) fail("Multiple CIF blocks are not supported.");
+    if (tag.startsWith("data_") && ++blocks > 1) fail(tr("Multiple CIF blocks are not supported.", "블록이 여러 개인 CIF는 지원하지 않습니다."));
     if (tag.startsWith("_")) {
       if (!t || control()) fail("Missing CIF value.");
       if (tag.startsWith("_cell_")) cell.set(tag, value(t[0]));
@@ -117,7 +118,7 @@ function cif(lines, add, ranges) {
     if (!fields.size) fail("Missing CIF loop columns.");
     const site = fields.has("_atom_site_cartn_x") || fields.has("_atom_site_fract_x");
     const prefix = fields.has("_struct_conf_beg_label_seq_id") ? "_struct_conf_" : fields.has("_struct_sheet_range_beg_label_seq_id") ? "_struct_sheet_range_" : "";
-    if (site && found) fail("Multiple CIF coordinate loops.");
+    if (site && found) fail(tr("Multiple CIF coordinate loops.", "좌표 표가 여러 개인 CIF는 지원하지 않습니다."));
     if (site) found = true;
     const fractional = site && !fields.has("_atom_site_cartn_x");
     const convert = fractional ? lattice(cell) : null;

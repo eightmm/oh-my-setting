@@ -14,13 +14,14 @@ path = "src/main.rs"
 
 [features]
 # `oms web`: OMS in a browser.
-web = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "rustix/net", "tokio/net"]
+web = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:miniz_oxide", "rustix/net", "tokio/net"]
 
 [dependencies]
 clap.workspace = true
 http-body-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
+miniz_oxide = { workspace = true, optional = true }
 oms-core.workspace = true
 rustix.workspace = true
 serde.workspace = true

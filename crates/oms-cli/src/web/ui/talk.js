@@ -5,7 +5,7 @@ import { Opening, ask, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { listing } from "./code.js";
-import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, tell, to } from "./parts.js";
+import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, stateLabel, tell, to } from "./parts.js";
 import { Box, handoff, manageDrafts, previewWords, write } from "./box.js";
 import * as desk from "./desk.js";
 import * as space from "./workspace.js";
@@ -47,15 +47,15 @@ function typed(text) {
   return { text, names: [] };
 }
 
-async function copyText(text, button) {
+async function copyText(text, button, say = tell) {
   try {
     await navigator.clipboard.writeText(clean(text));
-    tell(desk.tr("Copied to clipboard.", "복사했습니다."));
+    say(desk.tr("Copied to clipboard.", "복사했습니다."));
     if (button) {
       button.replaceChildren(icon("check"));
       setTimeout(() => button.replaceChildren(icon("copy")), 1500);
     }
-  } catch { tell(desk.tr("Clipboard unavailable. Select the text to copy it.", "클립보드를 사용할 수 없습니다. 글을 선택해 복사하세요.")); }
+  } catch { say(desk.tr("Clipboard unavailable. Select the text to copy it.", "클립보드를 사용할 수 없습니다. 글을 선택해 복사하세요.")); }
 }
 
 const action = (name, image, click) => h("button.message-action", { type: "button", title: desk.tr(name), "aria-label": desk.tr(name),
@@ -513,6 +513,9 @@ class Entries {
   }
 }
 
+/// So far beyond the end of the chat, in the code below it, is still at its end.
+const PAST = 60;
+
 /// Where the reader is on the page, in every browser alike: at the end, which is followed, or above
 /// it, where nothing may move.
 class Place {
@@ -528,7 +531,9 @@ class Place {
       const was = this.follow;
       // A redraw calls look again before the next wheel/touch delta. Remaining
       // close to the end is not a request to undo a small upward scroll.
-      if (gap <= 1) this.follow = true;
+      // Who went on from the end of the chat to the pinned code reads that, and follows nothing.
+      // A chat that only became shorter moved nobody.
+      if (gap <= 1) this.follow = gap > -PAST || !this.under() || (was && Math.abs(top - this.y) < 1);
       else if (top < this.y) {
         this.follow = false;
         if (this.target != null) {
@@ -570,7 +575,19 @@ class Place {
   }
   get hidden() { return this.pane && !this.pane.clientHeight; }
   get top() { return this.pane?.scrollTop ?? scrollY; }
-  get height() { return this.pane?.scrollHeight ?? document.documentElement.scrollHeight; }
+  /// Where the pinned code begins if it stands below the chat, as on a narrow page.
+  under() {
+    const code = !this.pane && this.code?.closest(".code-dock")?.getBoundingClientRect();
+    if (!code?.height) return null; // also while it is hidden
+    const list = this.list.getBoundingClientRect();
+    return code.top >= list.bottom && code.left < list.right ? code : null;
+  }
+  /// To the end of the chat.
+  get height() {
+    if (this.pane) return this.pane.scrollHeight;
+    const code = this.under();
+    return code ? Math.round(code.top + scrollY) : document.documentElement.scrollHeight;
+  }
   get size() { return this.pane?.clientHeight ?? innerHeight; }
   attach(pane) {
     if (pane === this.pane) return;
@@ -582,8 +599,13 @@ class Place {
     pane.addEventListener("scroll", this.scrolled, { passive: true });
     this.observer = new ResizeObserver(() => {
       if (this.pane !== pane) return;
-      if (this.hidden) this.onhide();
-      else this.sized();
+      if (this.hidden) {
+        // WebKit puts a hidden pane back to its top. That is no scroll of the reader: shown again, the
+        // pane goes to the end if it was followed, or to the line that was read.
+        if (this.follow) this.y = 0;
+        else if (this.spot) this.spot.width = 0;
+        this.onhide();
+      } else this.sized();
     });
     this.observer.observe(pane);
   }
@@ -593,12 +615,12 @@ class Place {
     this.spot = null;
     if (this.hidden) return;
     const height = this.height, top = this.top;
-    const delta = height - this.size - top;
-    if (delta <= 1) { this.target = null; this.y = top; return; }
+    const delta = height - this.size - top, code = this.under(), to = code ? height - this.size : height;
+    if (delta <= 1 && (!code || delta > -PAST)) { this.target = null; this.y = top; return; }
     if (streaming && delta > 4 && delta < 200 && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      if (this.target !== height) (this.pane ?? globalThis).scrollTo({ top: height, behavior: "smooth" });
+      if (this.target !== height) (this.pane ?? globalThis).scrollTo({ top: to, behavior: "smooth" });
       this.target = height;
-    } else { this.target = null; (this.pane ?? globalThis).scrollTo(0, height); }
+    } else { this.target = null; (this.pane ?? globalThis).scrollTo(0, to); }
     this.y = this.top;
   }
   // CSS can resize a pane before the next render. Keep a row relative to its own pane.
@@ -655,10 +677,9 @@ class Place {
     this.look();
     if (detached) this.follow = false;
     if (this.follow || this.hidden) return () => {};
-    // On a narrow page the pinned code stands below the messages. Who reads it holds on to it.
-    const code = !this.pane && this.code?.closest(".code-dock"), top = code && code.getBoundingClientRect().top;
-    const reads = code && top < this.size / 2 && top >= this.list.getBoundingClientRect().bottom;
-    const anchor = reads ? { el: code, top } : this.anchor();
+    // Who reads the code below the messages holds on to it.
+    const top = this.under()?.top, reads = top < this.size / 2;
+    const anchor = reads ? { el: this.code.closest(".code-dock"), top } : this.anchor();
     if (anchor && !reads) this.track(anchor);
     // Within the live reply no row holds the place. Its entry ends where it ended, whatever was cut above.
     const live = !anchor && this.now.querySelector(".report");
@@ -782,8 +803,14 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     }
     draw();
   }
+  /// What became of a command, by the draft: what is only read aloud is not seen.
+  function say(text) {
+    if (closed || reads() !== false) return tell(text);
+    box.r.said = text;
+    draw();
+  }
   function jumpTurn(el) {
-    if (!el?.isConnected || closed) return tell(desk.tr("Questions changed. Open the list again."));
+    if (!el?.isConnected || closed) return say(desk.tr("Questions changed. Open the list again."));
     peek.textContent = "";
     rememberJump();
     place.follow = false;
@@ -1072,18 +1099,18 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function start(add) {
     const p = project(row.project_id);
-    if (!canStart(p)) { tell(desk.tr("A new session cannot be opened here now.", "지금은 여기서 새 세션을 열 수 없습니다.")); return; }
+    if (!canStart(p)) { say(desk.tr("A new session cannot be opened here now.", "지금은 여기서 새 세션을 열 수 없습니다.")); return; }
     box.closeVoice();
     opening.fresh(p, (s) => { if (typeof add === 'function') add(s); else location.hash = to.session(s.id); });
   }
   async function copyLast() {
     const message = [...list.items.values()].findLast(({ e }) => e.kind === "assistant" && e.text)?.e;
-    if (apart || !message || message.cut) { tell(desk.tr("No complete recent reply to copy. Go to the newest messages.", "복사할 완성된 최근 답변이 없습니다. 최신 메시지로 이동하세요.")); return; }
-    await copyText(message.text);
+    if (apart || !message || message.cut) { say(desk.tr("No complete recent reply to copy. Go to the newest messages.", "복사할 완성된 최근 답변이 없습니다. 최신 메시지로 이동하세요.")); return; }
+    await copyText(message.text, null, say);
   }
   function jumpTo(key, query, control) {
     const item = list.items.get(key);
-    if (closed || !item?.parts.length) { tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
+    if (closed || !item?.parts.length) { say(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
     if (!control) rememberJump();
     const el = item.parts[0].el;
     if (item.e.kind === "summary") el.querySelector("details").open = true;
@@ -1114,11 +1141,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         // turn immediately before sending, keeping both the boot and previous name.
         const { session: latest } = await get(`${path}?limit=1`);
         if (!dialog.open || !form.isConnected) return;
-        if (!writable() || latest.id !== id || latest.boot !== boot || latest.name !== name || !canName(latest) || !latest.renameable) {
+        const done = latest.id === id && latest.boot === boot && latest.name === next; // an answer got lost
+        if (!done && (!writable() || latest.id !== id || latest.boot !== boot || latest.name !== name || !canName(latest) || !latest.renameable)) {
           throw Error(desk.tr("Session changed or busy. Review it again."));
         }
-        const done = await act(`${path}/rename`, { at: { boot, turn: latest.turn }, from: name ?? null, name: next });
-        if (done.result !== "renamed") throw new Error(done.why || desk.tr("Rename not confirmed.", "이름이 바뀌었는지 확인하지 못했습니다."));
+        const reply = done ? { result: "renamed" } : await act(`${path}/rename`, { at: { boot, turn: latest.turn }, from: name ?? null, name: next });
+        if (reply.result !== "renamed") throw new Error(reply.why || desk.tr("Rename not confirmed.", "이름이 바뀌었는지 확인하지 못했습니다."));
         if (form.isConnected) dialog.close();
         refresh("/sessions"); look();
       } catch (err) { status.textContent = err.message; submit.disabled = input.readOnly = false; }
@@ -1131,7 +1159,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   const messages = () => Array.from(list.items.values(), ({ e }) => e);
   function openHit(hit) {
     if (hit.boot !== row?.boot || replaced || closed) {
-      tell(desk.tr("Session changed. Search again.", "세션이 바뀌었습니다. 다시 검색하세요."));
+      say(desk.tr("Session changed. Search again.", "세션이 바뀌었습니다. 다시 검색하세요."));
       return;
     }
     pendingHit = null;
@@ -1401,7 +1429,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const over = use("/overview"), sessions = use("/sessions");
     const state = (s) => s.error?.message || (s.busy ? desk.tr("Loading…") : s.data ? "OK" : "?");
     const dialog = desk.sheet("Connection check", h("p", null, `${location.origin} · ${navigator.onLine === false ? desk.tr("Browser offline", "브라우저 오프라인") : desk.tr("Browser online", "브라우저 온라인")}`),
-      h("p", null, `OMS · ${state(over)} / Pi · ${state(sessions)}`), h("p", null, error?.message || `${row.model || "?"} · ${sessionState(row)}`),
+      h("p", null, `OMS · ${state(over)} / Pi · ${state(sessions)}`), h("p", null, error?.message || `${row.model || "?"} · ${stateLabel(sessionState(row))}`),
       h("p.quiet", null, desk.tr("Refresh checks status only. Check delivery before sending again.", "새로고침은 상태만 확인합니다. 다시 보내기 전에 도착 여부를 확인하세요.")),
       desk.tool("Refresh", () => { dialog.close(); refresh("/overview"); refresh("/sessions"); look(); }));
   }
@@ -1423,7 +1451,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const project = row.project_id, prefs = desk.projectStyle(project);
     const change = (update) => { desk.projectStyle(project, update); draw(); projectStyle(); };
     desk.sheet("Project style", h("div.tools", null, Array.from({ length: 10 }, (_, i) => desk.tool(h("span.tile", { class: `h${i}` }, prefs.hue === `h${i}` ? "✓" : `${i + 1}`), () => change({ hue: `h${i}` })))),
-      h("div.tools", null, ["projects", "agents", "file", "terminal", "jobs", "branch"].map((glyph) => h("button", { type: "button", "aria-label": glyph, "aria-pressed": String(prefs.glyph === glyph), onclick: () => change({ glyph }) }, icon(glyph))), desk.tool("Reset", () => change({ glyph: null, hue: null }))));
+      h("div.tools", null, [["projects", "프로젝트"], ["agents", "에이전트"], ["file", "파일"], ["terminal", "터미널"], ["jobs", "작업"], ["branch", "브랜치"]].map(([glyph, ko]) => h("button", { type: "button", "aria-label": desk.tr(glyph, ko), "aria-pressed": String(prefs.glyph === glyph), onclick: () => change({ glyph }) }, icon(glyph))), desk.tool("Reset", () => change({ glyph: null, hue: null }))));
   }
   function openStudio(label, initialPath) {
     const project = row.project_id, boot = row.boot;
@@ -1511,13 +1539,14 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   function branch() {
     const prompts = messages().filter((e) => e.kind === "user" && e.text && !e.cut).reverse();
     const p = project(row.project_id);
-    const dialog = desk.sheet("Branch into new draft", h("p.quiet", null, desk.tr("Choose a prompt to edit in a new session. Copies loaded conversation text before it, not Pi’s internal history, tools, files or attachments. Nothing is sent.", "새 세션에서 고칠 프롬프트를 고르세요. 그 앞의 불러온 대화 글만 복사하며 Pi 내부 기록, 도구, 파일, 첨부는 복사하지 않습니다. 보내는 것은 없습니다.")),
+    const status = h("p.quiet", { role: "status" });
+    const dialog = desk.sheet("Branch into new draft", status, h("p.quiet", null, desk.tr("Choose a prompt to edit in a new session. Copies loaded conversation text before it, not Pi’s internal history, tools, files or attachments. Nothing is sent.", "새 세션에서 고칠 프롬프트를 고르세요. 그 앞의 불러온 대화 글만 복사하며 Pi 내부 기록, 도구, 파일, 첨부는 복사하지 않습니다. 보내는 것은 없습니다.")),
       h("div.desk-list", null, prompts.map((e) => desk.rawTool(e.text.slice(0, 150), () => {
         if (!canStart(p) || !writable() || list.items.get(e.id)?.e !== e) return;
         const all = messages();
         const context = desk.transcript(all.slice(0, all.indexOf(e)));
         const draft = (context ? `Previous conversation for reference only (loaded text):\n\n${context}\n\nNew request:\n` : "") + clean(e.text);
-        if (new TextEncoder().encode(draft).length > box.limit) { tell(desk.tr("Too much text for a draft. Choose an earlier prompt.", "초안으로 쓰기에 너무 깁니다. 더 앞의 프롬프트를 고르세요.")); return; }
+        if (new TextEncoder().encode(draft).length > box.limit) { status.textContent = desk.tr("Too much text for a draft. Choose an earlier prompt.", "초안으로 쓰기에 너무 깁니다. 더 앞의 프롬프트를 고르세요."); return; }
         dialog.close();
         opening.fresh(p, (s) => { space.rememberBranch(id, e.id, s.id); if (write(s.id, draft, null, s.boot)) location.hash = to.session(s.id); });
       }))), !prompts.length && note("quiet", desk.tr("No complete prompt loaded.", "불러온 완성된 프롬프트가 없습니다.")));
@@ -1551,7 +1580,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       },
       open({ e }, query) {
         const item = list.items.get(e.id);
-        if (closed || item?.e !== e) { tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
+        if (closed || item?.e !== e) { say(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
         jumpTo(e.id, query);
         // Don't retain trimmed message bodies or take a new reading anchor on each step.
         if (query && hits.length > 1) {
@@ -1571,7 +1600,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         const next = (found.at + by + ids.length) % ids.length;
         if (!original.has(list.items.get(ids[next])?.e)) {
           event.currentTarget.blur();
-          found = null; draw(); tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return;
+          found = null; draw(); say(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return;
         }
         found.at = next;
         jumpTo(ids[next], query, event.currentTarget);
@@ -1665,12 +1694,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     draw();
   }
   async function reloadPi() {
-    if (!writable() || row.state !== "idle" || row.compacting || finishing) return tell(desk.tr("Wait for Pi to be idle.", "Pi 작업이 끝나면 다시 실행하세요."));
+    if (!writable() || row.state !== "idle" || row.compacting || finishing) return say(desk.tr("Wait for Pi to be idle.", "Pi 작업이 끝나면 다시 실행하세요."));
     finishing = true;
     try {
-      await act(`${path}/reload`, { boot: row.boot, turn: row.turn });
-      tell(desk.tr("Reload requested. Pi will reload only if still idle.", "리로드를 요청했습니다. Pi가 계속 대기 중일 때만 적용됩니다."));
-    } catch (e) { tell(e.message); }
+      const reply = await act(`${path}/reload`, { boot: row.boot, turn: row.turn });
+      say(reply.result !== "requested" ? desk.reason(reply.why) : desk.tr("Reload requested. Pi will reload only if still idle.", "리로드를 요청했습니다. Pi가 계속 대기 중일 때만 적용됩니다."));
+    } catch (e) { say(e.message); }
     finally { finishing = false; if (!closed) look(); }
   }
   const commands = new Map([
@@ -2234,13 +2263,21 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const pi = MIRRORED.includes(asks.kind) && use("/pi").data;
     if (!q || reads() !== false || row.twice || error) return [h('p.note.warn', { tabindex: -1 }, desk.tr('Pi waits for an answer in its terminal: ', '터미널에서 답변을 기다립니다: '), h('b', null, asks.title || asks.kind)),
       pi?.answers && pi.url && h('a', { href: pi.url, target: '_blank', rel: 'noopener noreferrer' }, desk.tr('Answer in pi-mobile', 'pi-mobile에서 답하기'))];
+    const late = desk.tr("This question is no longer available. Check Pi.", "더 이상 답할 수 없는 질문입니다. Pi를 확인하세요.");
+    const unsent = desk.tr("Your answer was not sent: no connection. Answer again once it is back.", "연결이 끊겨 답변을 보내지 않았습니다. 다시 연결되면 답하세요.");
     const reply = async (yes) => {
-      if (closed || (answer && !answer.open) || row.boot !== boot || row.turn !== turn || row.confirmation?.id !== q.id || row.twice || reads() !== false || error) return;
+      if (closed || (answer && !answer.open)) return;
+      const asked = row.boot === boot && row.turn === turn && row.confirmation?.id === q.id;
+      if (!asked || row.twice || reads() !== false || error) {
+        box.r.said = asked && error ? unsent : late;
+        return draw();
+      }
+      if ([late, unsent].includes(box.r.said)) box.r.said = null;
       const pending = answer = { id: q.id, text: desk.tr("Answering…", "답변을 보내는 중…") };
       draw();
       try {
         const res = await act(`${path}/answer`, { boot, turn, id: q.id, yes });
-        pending.text = res.result === "answered" ? desk.tr("Answered.", "답변했습니다.") : desk.tr("This question is no longer available. Check Pi.", "더 이상 답할 수 없는 질문입니다. Pi를 확인하세요.");
+        pending.text = res.result === "answered" ? desk.tr("Answered.", "답변했습니다.") : late;
       } catch (e) {
         pending.text = `${desk.tr("Answer not confirmed. Check Pi before continuing.", "응답을 확인하지 못했습니다. 진행하기 전에 Pi를 확인하세요.")} ${e.message}`;
         pending.uncertain = true;
@@ -2595,7 +2632,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         composer), split && h("div", { "data-key": "split", "data-slot": "split" }), codeVisible && h("section.code-dock", { "data-key": "code-dock" }, h("div.tools", null, h("b", null, dock.path), button(desk.tr("Close"), () => { dock = null; draw(); })), h("div", { "data-slot": "code" })), !split && aside);
     },
     /// At the end, where that is followed.
-    eye: () => (place.follow && !split ? document.documentElement.scrollHeight : undefined),
+    eye: () => (place.follow && !split ? place.height : undefined),
     drawn(main) {
       const at = main.querySelector('[data-slot="talk"]');
       if (at && slot.parentNode !== at) at.replaceChildren(slot);
@@ -2608,7 +2645,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           if (place.pane !== pane) window.scrollTo({ top: 0, left: 0, behavior: "instant" });
         } catch (err) {
           unsplit(); draw();
-          tell(`${desk.tr("Could not open split chat", "분할 대화를 열지 못했습니다")}: ${err.message}`);
+          say(`${desk.tr("Could not open split chat", "분할 대화를 열지 못했습니다")}: ${err.message}`);
           return;
         }
       }
@@ -2662,7 +2699,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           if (earlier && !paged && searched < FAR) { searched++; page(); }
           else {
             landing = null;
-            if (query) tell(desk.tr("This result is outside the loaded history. Load earlier messages and search again.", "검색 결과가 불러온 대화 범위 밖에 있습니다. 이전 메시지를 불러온 뒤 다시 검색하세요."));
+            if (query) say(desk.tr("This result is outside the loaded history. Load earlier messages and search again.", "검색 결과가 불러온 대화 범위 밖에 있습니다. 이전 메시지를 불러온 뒤 다시 검색하세요."));
           }
         }
       }

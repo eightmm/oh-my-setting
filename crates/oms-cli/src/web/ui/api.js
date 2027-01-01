@@ -66,7 +66,7 @@ async function ask(path, init, wait = WAIT, download = false) {
     throw new Fault("network", gone(), reply.status);
   }
   net.ok = Date.now() / 1000;
-  net.lost = null;
+  if (net.lost) { net.lost = null; globalThis.dispatchEvent?.(new Event("oms-back")); }
   if (download && reply.ok) {
     if (body instanceof Blob) return body;
     throw new Fault("unknown", tr("expected a download", "파일이 아닌 응답이 왔습니다"), reply.status);
