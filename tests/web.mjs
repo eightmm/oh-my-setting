@@ -138,7 +138,27 @@ test("task totals use the last real plan, not examples, tool output or previous 
   assert.deepEqual(checklist(plan), [{ id: "b", done: true, label: "ready" }, { id: "b", done: false, label: "next" }]);
   assert.equal(checklist([{ kind: "assistant", text: "- [ ] task\n".repeat(101) }]).length, 100);
 });
-const { begin, forget, refresh, refreshShown, settle } = await import(new URL("api.js", ui));
+const { begin, forget, refresh, refreshShown, settle, use } = await import(new URL("api.js", ui));
+
+test("two panels in one draw share a fetch without queuing another; a real invalidation still wins", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  forget();
+  asked = [];
+  answer = () => ({ sessions: [] });
+  begin();
+  const first = use("/sessions");
+  assert.equal(use("/sessions"), first);
+  settle();
+  await new Promise(setImmediate);
+  assert.deepEqual(first.data, { sessions: [] });
+  t.mock.timers.tick(2000);
+  assert.deepEqual(asked, ["/sessions"]);
+  refreshShown();
+  t.mock.timers.tick(2000);
+  await new Promise(setImmediate);
+  assert.deepEqual(asked, ["/sessions", "/sessions"]);
+  forget();
+});
 
 test("a table and a quote in a report look like one", () => {
   const all = markdown("| a | b |\n|---|:-:|\n| 1 \\| 2 | **x** |\n| 3 |\n\n> said\n> twice\n\n---\n| no table |\n");
