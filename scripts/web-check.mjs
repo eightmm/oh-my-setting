@@ -4974,6 +4974,22 @@ esac
     return [home];
   },
 
+  /// A row that is opened right after the list was moved: Back finds the same place.
+  async listPlace(browser) {
+    const { home, ids } = seeded(); for (let i = 0; i < 21; i++) home.copy(ids.patch, `rplace${i}`, { task: `Change number ${i}` });
+    const code = await home.up(), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code, { viewport: { width: 390, height: 780 } }), { page } = t;
+    await t.go('#/inbox'); await page.locator('main a.row').nth(20).waitFor();
+    for (const y of [700, 300]) {
+      const href = await page.evaluate(async (y) => {
+        scrollTo(0, y); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const row = [...document.querySelectorAll('main a.row')].find((a) => a.getBoundingClientRect().top > 200); row.click(); return row.hash;
+      }, y);
+      await t.until(`the row at ${y} opens`, () => page.evaluate((href) => location.hash === href && !document.querySelector('main a.row'), href));
+      await page.goBack(); await t.until(`Back finds ${y}`, () => page.evaluate((y) => location.hash === '#/inbox' && Math.abs(scrollY - y) < 2, y), 3000);
+    }
+    return [home];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;

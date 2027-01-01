@@ -281,6 +281,11 @@ function giveRoom(main) {
   } catch { /* unavailable */ }
 }
 let noted = 0, delayed = false;
+function notePlace() {
+  clearTimeout(noted);
+  noted = 0;
+  history.replaceState({ ...history.state, y: scrollY }, "");
+}
 // After a reload the page is short until its data is here. Until then, or until somebody moves, it waits.
 let back = 0;
 function settleBack() {
@@ -307,13 +312,14 @@ desk.addEventListener("close", () => {
 });
 addEventListener("scroll", () => {
   clearTimeout(noted);
-  if (delayed || back || here?.[0] === "session") return;
-  noted = setTimeout(() => history.replaceState({ ...history.state, y: scrollY }, ""), 200);
+  noted = delayed || back || here?.[0] === "session" ? 0 : setTimeout(notePlace, 200);
 }, { passive: true });
+// A row that is opened at once leaves no time for that.
+addEventListener("click", () => { if (noted) notePlace(); }, true);
 history.scrollRestoration = "manual";
 addEventListener("hashchange", () => {
   clearTimeout(noted);
-  back = 0;
+  noted = back = 0;
   delayed = hold(location.hash);
   if (!delayed) route();
 });
