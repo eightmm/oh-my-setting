@@ -4011,6 +4011,57 @@ esac
     await t.until('and can be asked for again, once', async () => stops === 2 && await stop.getAttribute('aria-disabled') === 'true');
     return [home, f];
   },
+  /// Looks at a terminal that fail leave nothing uncertain; a key that got lost does.
+  async lostLook(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true }); const { page } = t;
+    let seq = 0, cols = 80, rows = 24, line = '', lose = '', lost = 0; const pane = 'b'.repeat(32);
+    t.quiet = true;
+    await page.route('**/projects/*/terminal', (route) => {
+      const body = route.request().postDataJSON();
+      if (body.action === lose) { lost++; return route.abort(); }
+      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      if (body.action === 'type') { seq++; line += body.data; }
+      return route.fulfill({ json: body.action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }] } :
+        { result: 'ok', pane, seq, screen: `$ ${line}`, program: 'shell', x: 2 + line.length, y: 0, cols, rows } });
+    });
+    const box = page.locator('.write textarea').first(), alert = page.locator('.tty-error[role=alert]');
+    await box.click(); await page.keyboard.press('Control+Backquote');
+    await t.until('the terminal is ready', async () => await page.locator('.xterm-helper-textarea').count() === 1);
+    await page.keyboard.type('a'); await t.until('it takes keys', async () => line === 'a'); await sleep(600);
+    lose = 'view'; await t.until('one look fails', async () => lost === 1); lose = '';
+    await page.keyboard.type('b'); await t.until('the next key still arrives', async () => line === 'ab');
+    ok('without a word', !await alert.count());
+    lose = 'view'; await t.until('a longer loss is told', async () => (await alert.count()) === 1); lose = '';
+    await box.click();
+    await t.until('and ends by itself', async () => !await alert.count());
+    ok('the message keeps the focus', await box.evaluate((el) => el === document.activeElement));
+    await page.locator('.xterm').click(); lose = 'type'; await page.keyboard.type('c');
+    await t.until('a lost key is told', async () => (await alert.innerText().catch(() => '')).includes('may not have reached')); lose = '';
+    await sleep(6000); ok('and waits for somebody to look', await alert.count() === 1 && line === 'ab');
+    await alert.getByRole('button').click(); await t.until('who can go on', async () => !await alert.count());
+    return [home, f];
+  },
+  /// The panels somebody left come back, also when the access and the sessions are known late.
+  async lateAccess(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true, together: true }); const { page } = t;
+    let late = '';
+    await page.route('**/projects/*/terminal', (route) => route.fulfill({ json: { result: 'ok', shells: [{ slot: 1, pane: 'b'.repeat(32), seq: 0 }] } }));
+    await page.route(/\/api\/v1\/(overview|sessions)$/, async (route) => { if (route.request().url().endsWith(late)) await sleep(700); await route.fallback().catch(() => {}); });
+    const tools = () => page.locator('.split-tool').evaluateAll((all) => all.map((el) => el.dataset.tool).sort().join());
+    await page.locator('.top [data-tab=agents]').click();
+    await t.until('a tool is open', async () => await tools() === 'agents');
+    for (const saved of ['terminal', 'agents,terminal']) for (late of ['/overview', '/sessions']) {
+      await page.evaluate((tabs) => {
+        const [[key]] = JSON.parse(localStorage.getItem('oms-panels')), id = key.split(':')[1];
+        localStorage.setItem('oms-panels', JSON.stringify([[key, true, tabs[0], null, false, false, null, null, false, null,
+          { tools: tabs.map((tab, i) => ({ id, tab, viewer: false, active: !i, pinned: false, bottom: false })), order: [], cuts: {} }]]));
+      }, saved.split(','));
+      await page.reload(); await t.says('Which file is it?'); await sleep(1200);
+      ok(`${saved} came back, ${late.slice(1)} late`, await tools() === saved, await tools());
+      ok('and the terminal offers its shell', await page.locator('.split-tool .term-welcome').getByRole('button').first().isVisible());
+    }
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;

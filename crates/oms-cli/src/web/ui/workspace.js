@@ -691,7 +691,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   }
   function showTool(source, tab, file, follow = false, restore = false, adopt) {
     if (!open() || !source || !panels.has(source.s.id)) return;
-    if (!adopt && ["terminal", "review", "files"].includes(tab) && !primary.allowed(source.s)) return;
+    if (!adopt && ["terminal", "review", "files"].includes(tab) && !primary.allowed(source.s) && !(restore && primary.unsure())) return;
     if (!toolKinds.includes(tab)) return;
     const utility = toolKey(tab), old = panels.get(utility);
     if (old && source !== old.source) dropTool(utility, true);
@@ -1573,8 +1573,8 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       for (const panel of reopen.slice(0, toolKinds.length)) {
         const owner = panels.get(panel?.id);
         if (!owner?.s || !(primary.initialTool || prior.some(p => samePane(p, owner.s)))) continue;
-        if (panel.viewer && primary.initialTool?.tab === 'viewer') continue;
-        const tab = panel.tab === 'terminal' && primary.allowed(owner.s) ? 'terminal'
+        if (panels.has(toolKey(panel.tab)) || (panel.viewer && primary.initialTool?.tab === 'viewer')) continue;
+        const tab = panel.tab === 'terminal' && (primary.allowed(owner.s) || primary.unsure()) ? 'terminal'
           : panel.tab === 'agents' || !owner.s.project_id ? 'agents' : 'project';
         if (panels.has(toolKey(tab))) continue;
         const side = showTool(owner, tab, null, true, true);
