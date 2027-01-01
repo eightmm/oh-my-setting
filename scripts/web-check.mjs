@@ -7491,7 +7491,8 @@ esac
     const added = page.locator(".write .added img");
     await paste(3000, 1500);
     await t.until("a picture that is pasted is added", async () => (await added.count()) === 1);
-    await added.first().evaluate((i) => i.decode());
+    // It is asked for once it is in sight: decode() before that is refused.
+    await t.until("and drawn", () => added.first().evaluate((i) => i.naturalWidth > 0));
     ok("and made as small as a model looks at", (await added.first().evaluate((i) => `${i.naturalWidth} ${i.naturalHeight}`)) === "2000 1000");
     ok("words that come with a picture of them stay words", await paste(10, 10, "a table"));
     pi.put({ state: "working", compacting: "threshold" });
