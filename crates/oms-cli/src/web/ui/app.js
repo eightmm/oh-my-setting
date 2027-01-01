@@ -693,7 +693,8 @@ setInterval(() => {
     if (session === "in" && notices.on()) refresh("/inbox");
     return;
   }
-  refreshShown((path) => !path.endsWith("/patch"));
+  // The five-second timer below already refreshes sessions, including on the minute.
+  refreshShown((path) => path !== "/sessions" && !path.endsWith("/patch"));
   // What else a view holds is read on by events, if there are any.
   if (stream.state !== "open") view?.reset?.();
 }, EVERY);
