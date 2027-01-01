@@ -4659,6 +4659,21 @@ esac
     return [home, f];
   },
 
+  /// A browser set to Korean starts in Korean, from the login on, until a language is chosen.
+  async firstLanguage(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true });
+    ok('another browser starts in English', await t.page.evaluate(() => document.documentElement.lang) === 'en');
+    const ko = await browser.newContext({ locale: 'ko-KR' }), page = await ko.newPage(), lang = () => page.evaluate(() => document.documentElement.lang);
+    await page.goto(f.base); await page.locator('#code').waitFor();
+    ok('the login is in Korean', await lang() === 'ko' && (await page.locator('#app').innerText()).includes('로그인 코드'), await page.locator('#app').innerText());
+    await page.goto(`${f.base}/#login=${home.code('--control')}`); await page.locator('.menu > summary').waitFor(); ok('and the page', await lang() === 'ko');
+    await page.locator('.menu > summary').click(); await page.locator('.menu').getByRole('button', { name: '읽기 설정' }).click();
+    ok('the setting shows it', await page.locator('[data-pref=lang]').inputValue() === 'ko');
+    await page.locator('[data-pref=lang]').selectOption('en'); await page.reload(); await page.locator('.menu > summary').waitFor();
+    ok('a choice made here goes first', await lang() === 'en'); await ko.close();
+    return [home, f];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;

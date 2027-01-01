@@ -4,6 +4,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
+// The page starts in the language of the browser; here that is not the one of this computer.
+Object.defineProperty(globalThis.navigator, "language", { configurable: true, value: "en-US" });
+
 class Node {
   static TEXT_NODE = 3;
   childNodes = [];
@@ -4861,4 +4864,16 @@ test("pending .mine bubbles collapse long outgoing text, survive redraws without
   assert.equal(draw().find("mine").length, 0);
 
   view.close();
+});
+
+test("a push is told in the language of the browser", async () => {
+  const source = readFileSync(new URL("../crates/oms-cli/src/web/ui/push-worker.js", import.meta.url), "utf8");
+  for (const [language, begins] of [["ko-KR", "Pi에 새 소식"], ["en-US", "Pi has an update"]]) {
+    const heard = {}, shown = [];
+    const self = { addEventListener: (name, f) => { heard[name] = f; }, registration: { showNotification: async (title, { body }) => shown.push(title, body) } };
+    new Function("self", "navigator", source)(self, { language });
+    await new Promise((done) => heard.push({ waitUntil: (all) => all.then(done) }));
+    assert.equal(shown[0], "OMS");
+    assert.ok(shown[1].startsWith(begins), shown[1]);
+  }
 });

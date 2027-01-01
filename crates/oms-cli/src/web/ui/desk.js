@@ -455,6 +455,8 @@ function savedAppearance() {
     const saved = raw && raw.length < 500 && JSON.parse(raw);
     for (const [key, , values] of choices) if (values.some(([v]) => v === saved?.[key])) options[key] = saved[key];
   } catch { /* use defaults */ }
+  // Until a language is chosen here, it is that of the browser.
+  if (!options.lang && navigator.language?.startsWith("ko")) options.lang = "ko";
   return options;
 }
 const options = savedAppearance();

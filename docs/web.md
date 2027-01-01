@@ -714,9 +714,11 @@ or working session with control access.
 - In **Reading preferences**, **Interface spacing** changes list and section spacing independently of chat text and line spacing. Choose Compact, Normal or Roomy.
   The same dialog adjusts the font and width of the conversation, sets the language of voice input and switches the
   navigation, action buttons, workspace tools and many section headings between English and
-  Korean. **Language** changes the interface, not your messages. Changes to text size and
-  spacing keep the leading message in view when possible. Preferences are saved per field;
-  reload to pick up changes from other tabs. Some descriptions, confirmations and errors remain in English.
+  Korean. **Language** changes the interface, not your messages. Until you choose one, a browser
+  set to Korean starts in Korean and any other in English; a mobile push is always in the
+  language of the browser. Changes to text size and spacing keep the leading message in view
+  when possible. Preferences are saved per field; reload to pick up changes from other tabs.
+  Some descriptions, confirmations and errors remain in English.
 
 - **Favorites** moves up to eight commands to the front of the tools dialog. Alt+1 through
   Alt+9 in the composer append the corresponding saved template, never send it. **Project style**
