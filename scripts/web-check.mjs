@@ -6739,6 +6739,20 @@ esac
     const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
     const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);
     ok("and its tools leave the last line to be read", bottom - above < 11, `${bottom} ${above}`);
+    for (const [key, from] of [["Tab", ".talk > .top button"], ["Shift+Tab", ".write textarea"]]) {
+      const stops = [];
+      await page.locator(from).last().focus();
+      for (let n = 0; n < 60; n++) {
+        await page.keyboard.press(key); await sleep(20);
+        const at = await page.evaluate(() => {
+          const e = document.activeElement, r = e.getBoundingClientRect(), top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+          return e.closest(".entries") && { name: e.ariaLabel || e.textContent.slice(0, 30), seen: Boolean(top && (e.contains(top) || top.contains(e))) };
+        });
+        if (at) stops.push(at);
+      }
+      const hidden = stops.filter((s) => !s.seen).map((s) => s.name);
+      ok(`${key} brings what it reaches in a chat into view`, stops.length > 20 && !hidden.length, `${hidden.length} of ${stops.length}: ${hidden.slice(0, 4)}`);
+    }
     return [home, f];
   },
 
