@@ -5050,6 +5050,36 @@ fn a_killed_core_cannot_give_back_the_tokens_of_a_finished_attempt() {
             assert!(used["worker"]["output"].is_null() && used["worker"]["cached"].is_null());
         }
     }
+    // Same token totals don't resolve disagreement about what was cached.
+    terminal["output_tokens"] = json!(5);
+    let mut saved = attempt.clone();
+    saved["usage"]["cache_write_tokens"] = json!(2);
+    for (input, read, write, cached, written) in [
+        (10, 4, 2, json!(4), json!(2)),
+        (10, 3, 2, Value::Null, json!(2)),
+        (10, 4, 1, json!(4), Value::Null),
+        (10, 5, 3, Value::Null, Value::Null),
+        (11, 5, 3, Value::Null, Value::Null),
+        (12, 5, 3, json!(5), json!(3)),
+    ] {
+        terminal["input_tokens"] = json!(input);
+        terminal["cached_tokens"] = json!(read);
+        terminal["cache_write_tokens"] = json!(write);
+        rig.put(ledger, &format!("{saved}\n{terminal}\n"));
+        let mut c = rig.serve();
+        let report = c
+            .call("usage.summary", json!({"request_root":root}))
+            .unwrap();
+        let totals = &report["summary"]["request"]["main_and_workers"];
+        assert_eq!(totals["input"], input);
+        assert_eq!(totals["output"], 5);
+        assert_eq!(totals["cached"], cached);
+        assert_eq!(totals["cache_write"], written);
+        assert_eq!(
+            totals["input_excluding_cache"].is_null(),
+            cached.is_null() || written.is_null()
+        );
+    }
     // If recovery has only one attempt and a stale terminal, clearing
     // impossible reads must not resurrect the same receipt's write.
     let mut bad = attempt;
