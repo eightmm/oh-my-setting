@@ -3672,6 +3672,39 @@ esac
     ok('planning does not send', pis.every(pi => !pi.got.length));
     return [home, f];
   },
+  /// A report that did not change is not built again with each event; one that did is.
+  async sameReport(browser) {
+    const { home, ids } = seeded(), code = await home.up();
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    const real = await t.api(`/runs/${ids.long}`);
+    let asked = 0, text = Array.from({ length: 200 }, (_, n) => `## Part ${n}\n\nSome **words** and \`code\`.\n`).join("\n");
+    await page.route(`**/api/v1/runs/${ids.long}`, (r) => r.fulfill({ json: { ...real, now: real.now + ++asked, report: text, run: { ...real.run, name: text.length > 9000 ? "First" : "Second" } } }));
+    await t.go("#/projects"); await t.go(`#/run/${ids.long}`);
+    const report = page.locator("#main .one .report").first();
+    await t.until("the report is there", async () => (await report.innerText()).includes("Part 199"));
+    const made = async () => {
+      const now = asked;
+      await page.evaluate(async (path) => {
+        const create = document.createElement.bind(document);
+        window.made = 0;
+        document.createElement = (...a) => { if (a[0] === "code") window.made++; return create(...a); };
+        (await import("/api.js")).refresh(path);
+      }, `/runs/${ids.long}`);
+      await t.until("the run was read again", async () => asked > now);
+      await sleep(400);
+      return page.evaluate(() => { delete document.createElement; return window.made; });
+    };
+    const look = () => report.evaluate((e) => [e.className, e.querySelectorAll("h2, h3, h4, h5").length, e.querySelectorAll("code").length].join(" "));
+    const before = await look(), n = await made();
+    ok("a refresh does not build the same report again", n < 100, `${n}`);
+    ok("and leaves it as it was", await look() === before && before.startsWith("report 200"), `${before} / ${await look()}`);
+    await t.go(`#/run/${ids.long}/output`); await t.go(`#/run/${ids.long}`);
+    await t.until("it is back after another tab", async () => (await report.innerText()).includes("Part 199") && await look() === before);
+    text = "## Another\n\nIt was written again.";
+    await made();
+    await t.until("a new report takes its place", async () => (await report.innerText()).includes("written again") && !(await report.innerText()).includes("Part 1") && await page.locator("#main .one .report").count() === 1);
+    return [home, f];
+  },
 
   /// A phone drops a page that is not looked at and loads it again: the reader is where they were.
   async reloadPlace(browser) {

@@ -98,14 +98,14 @@ function about(run, project, name) {
   ]);
 }
 
-function report(body) {
+function report(body, read = markdown) {
   const { run } = body;
   const text = body.report || run.summary;
   const notes = run.notes;
   return [
     notes?.question && note("warn", notes.question.needs_user ? tr("It asks you: ", "답변 필요: ") : tr("It asks: ", "질문: "), notes.question.text,
       notes.question.answered_by ? tr(" (answered)", " (답변함)") : ""),
-    text ? [markdown(text), named(body.files)] : empty(live(run) ? tr("No report yet: it comes when the run ends.", "아직 보고서가 없습니다. 실행이 끝나면 나옵니다.") : command(run)
+    text ? [read(text), named(body.files)] : empty(live(run) ? tr("No report yet: it comes when the run ends.", "아직 보고서가 없습니다. 실행이 끝나면 나옵니다.") : command(run)
       ? tr("A command writes no report. See its output.", "명령은 보고서를 쓰지 않습니다. 출력을 확인하세요.") : tr("This run left no report.", "이 실행은 보고서를 남기지 않았습니다.")),
     body.report_cut ? note("warn", tr("The report is longer than what is shown here. Read it whole in Pi.", "보고서의 일부만 표시합니다. 전체는 Pi에서 읽으세요.")) : null,
     run.handoff && section("What it had done", null, markdown(run.handoff)),
@@ -270,6 +270,17 @@ export function runView(id, asked, draw, here, visitSession) {
     ].filter(Boolean);
   }
 
+  // A report can be 256 KB. While its text is the same, the one in the page is left alone.
+  let said = { n: 0 }, standing;
+  function still(text) {
+    const { lang } = document.documentElement;
+    if (text !== said.text || lang !== said.lang) said = { text, lang, n: said.n + 1 };
+    const key = `report ${said.n}`;
+    const el = standing === key ? h("div.report") : markdown(text);
+    Object.assign(el.dataset, { slot: "report", key });
+    return el;
+  }
+
   /// What a running worker was told is on its record, under the id of the message.
   const heard = (run) => (run.instructions ?? []).map((i) => ({ id: i.key, state: i.delivery }));
   async function told() {
@@ -354,12 +365,13 @@ export function runView(id, asked, draw, here, visitSession) {
             h("nav.tabs", { "aria-label": tr("Parts of this run", "실행 내용") }, TABS.filter(([name]) => name !== "files" || run.action === "remote").map(([name, text, korean]) =>
               h("a", { href: to.run(id, name), "aria-current": name === now ? "page" : null }, tr(text, korean)))),
             h("div.tab", { "data-key": now },
-              now === "report" ? report(body) : now === "activity" ? activity.render(run.seq)
+              now === "report" ? report(body, still) : now === "activity" ? activity.render(run.seq)
                 : now === "files" ? files.render() : now === "output" ? [h("div.tools", { "data-slot": "tools" }), h("div", { "data-slot": "output" })] : changes(run))));
       });
     },
     /// What keeps its own nodes is put in after the draw.
     drawn(main) {
+      standing = main.querySelector('[data-slot="report"]')?.dataset.key;
       files.drawn(main);
       worker.drawn(main);
       const root = body && ["activity", "output"].includes(tab())
