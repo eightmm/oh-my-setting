@@ -785,8 +785,13 @@ export class Box {
             if (this.twice && e.ctrlKey) {
               if (this.way) return;
               const el = e.currentTarget;
-              el.setRangeText("\n", el.selectionStart, el.selectionEnd, "end");
-              el.dispatchEvent(new Event("input", { bubbles: true }));
+              // As if typed, so that the browser can still undo what was written before it.
+              if (!document.execCommand?.("insertText", false, "\n")) {
+                el.setRangeText("\n", el.selectionStart, el.selectionEnd, "end");
+                el.dispatchEvent(new Event("input", { bubbles: true }));
+              }
+              // Browsers do not always scroll to the new line.
+              if (el.selectionEnd === el.value.length) el.scrollTop = el.scrollHeight;
             } else if (!off && !e.repeat) this.press(when());
           } }),
         voice && voice.trigger(waits),

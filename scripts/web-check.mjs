@@ -1842,6 +1842,8 @@ esac
     const input = (n) => chats.nth(n).locator('.write textarea');
     await t.until('three peers', async () => await chats.count() === 3 && await chats.locator('.write textarea').count() === 3);
     ok('any session can expand or leave', await chats.locator('.split-remove:visible').count() === 3 && await chats.locator('.split-expand:visible').count() === 3);
+    const heads = await chats.locator('h1').allTextContents();
+    ok('a chat without a name is headed by its number alone', heads[1] === '2' && heads[2] === '3 · Third', heads.join(' | '));
     const line = chats.last().locator('.entries > li').filter({ hasText: 'Older 21' }).first();
     await input(2).focus(); await input(2).blur();
     await line.evaluate(el => {
@@ -6239,6 +6241,9 @@ esac
     ok("numbering preserves the exact source", await reply.locator("pre.numbered").textContent() === "const say = 'Hi';\nconsole.log(say);");
     await reply.locator('[title="Collapse or expand code"]').click();
     ok("a folded block hides the source", !await reply.locator("pre").isVisible());
+    await box.fill(""); await box.focus(); await page.keyboard.type("Look at @hel"); await page.locator(".commands").first().waitFor(); await page.keyboard.press("Tab");
+    const picked = await box.inputValue(), back = []; for (let n = 0; n < 4; n++) { await page.keyboard.press("ControlOrMeta+z"); back.push(await box.inputValue()); }
+    ok("what was written before a picked file can be undone", picked.startsWith("Look at @") && picked.endsWith(" ") && back.includes(""), JSON.stringify([picked, ...back]));
     await box.fill("Review @hel");
     await t.until("a path choice comes from a read", async () => (await page.locator(".commands").innerText()).includes("src/hello.ts"));
     await box.press("Tab");
@@ -7649,6 +7654,12 @@ esac
     ok("a message of today shows its time", (await times()).every((x) => /^\d\d:\d\d$/.test(x)), await times());
     await page.clock.setFixedTime(Date.now() + 86_400_000); pi.touch();
     await t.until("and its date too once the day is over", async () => (await times()).every((x) => /^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(x)), 4000);
+    await box.fill(""); await box.focus(); await page.keyboard.type("before it"); await page.keyboard.press("Control+Enter"); await page.keyboard.type("after it");
+    const undone = [await box.inputValue()]; for (let n = 0; n < 4; n++) { await page.keyboard.press("ControlOrMeta+z"); undone.push(await box.inputValue()); }
+    ok("what was written before a new line can be undone", undone[0] === "before it\nafter it" && undone.includes(""), JSON.stringify(undone));
+    await box.fill("line\n".repeat(30)); await box.press("ControlOrMeta+End"); await page.keyboard.press("Control+Enter");
+    const under = await box.evaluate((e) => Math.round(e.scrollHeight - e.scrollTop - e.clientHeight));
+    ok("a new line at the end of a long text is seen", under < 12, `${under} px are below`);
     return [home, f];
   },
 
@@ -8000,6 +8011,23 @@ esac
         name: 'Design review', state: i === 0 ? 'asking' : i === 5 && raised ? 'working' : 'idle', last: null }));
       await route.fulfill({ response, json });
     });
+    await page.evaluate(() => localStorage.setItem('oms-side', JSON.stringify({ width: 232 })));
+    await page.reload();
+    const filterAt = () => page.locator('#switcher .projs-filter').evaluate((e) => e.getBoundingClientRect().left), alone = page.locator('#switcher').getByRole('button', { name: 'Current only' });
+    await t.until('the active projects can be shown alone', () => page.locator('#switcher .projs-filter').isVisible());
+    const filterWas = await filterAt();
+    await t.go(`#/project/${project}`);
+    await t.until('and the current one', () => alone.isVisible());
+    ok('whose button does not move the one beside it', await filterAt() === filterWas, `${filterWas} ${await filterAt()}`);
+    const held = () => page.evaluate(() => document.activeElement.textContent.trim());
+    for (const name of ['Active', 'Collapse all']) {
+      mixed = false; await page.reload(); await page.locator('#switcher .projs-filter').waitFor(); ok('the other project has no session', !await alone.count());
+      await page.locator('#switcher .projs-head').getByRole('button', { name }).focus();
+      mixed = true; pis[0].put({ state: name === 'Active' ? 'working' : 'idle' }); await t.until('it has one again', () => alone.isVisible());
+      ok(`the focus stays on ${name}`, await held() === name, await held());
+    }
+    await page.evaluate(() => localStorage.setItem('oms-side', JSON.stringify({ width: 200 })));
+    await t.go('#/');
     const panes = pis.map(({ row }, i) => ({ id: row.id, boot: row.boot, project: i ? 'release' : project }));
     await page.evaluate(panes => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: 's-other' }])), panes);
     await page.reload();

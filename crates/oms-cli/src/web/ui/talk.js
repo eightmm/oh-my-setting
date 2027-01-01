@@ -1798,9 +1798,13 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function complete(name) {
     if (!references().includes(name)) return;
-    const el = box.el;
-    el.setRangeText(`${ref(name)} `, el.value.lastIndexOf("@"), el.value.length, "end");
-    el.dispatchEvent(new Event("input")); el.focus();
+    const el = box.el, text = `${ref(name)} `, from = el.value.lastIndexOf("@");
+    el.focus();
+    el.setSelectionRange(from, el.value.length);
+    // As if typed, so that the browser can still undo what was written before it.
+    if (document.execCommand?.("insertText", false, text)) return;
+    el.setRangeText(text, from, el.value.length, "end");
+    el.dispatchEvent(new Event("input"));
   }
   box.shortcutKey = (e) => {
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.isComposing && !box.composing && !box.dictating && !box.way && /^Digit[1-9]$/.test(e.code)) {
@@ -2513,7 +2517,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       type: 'button', 'data-key': glyph, popovertarget: localId('about'), popovertargetaction: 'hide', onclick: menuAction(action), ...attrs,
     }, icon(glyph), desk.tr(label));
     return h("div.top", { "data-key": "top" },
-      h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name || number ? null : desk.tr("Conversation", "대화") }, number && `${number} · `, name),
+      h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name ? null : [number, desk.tr("Conversation", "대화")].filter(Boolean).join(" · ") }, [number, name].filter(Boolean).join(" · ")),
         row && h("button.down", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: catchUp ? desk.tr("Since last visit") : desk.tr("About this conversation", "대화 메뉴"), "aria-label": desk.tr("About this conversation", "대화 메뉴"), "aria-description": catchUp ? desk.tr("Since last visit") : null },
           catchUp ? h("span.visit-dot", { "aria-hidden": "true" }, icon(name ? "down" : "more")) : icon(name ? "down" : "more")),
         row && standing(), plan && h('small.pane-plan', { title: plan }, plan)),
