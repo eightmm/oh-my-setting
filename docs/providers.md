@@ -851,8 +851,8 @@ be observed:
    then below 50%. These thresholds are conservative
    defaults, not a measured prediction of quality. A route in the best band stays
    equal to an unscored one, for the next two rules and for parallel workers.
-6. For non-`deep` work, among otherwise tied subscription accounts within the
-   fallback budget, put one behind the rest whose worker usually takes at least **twice as
+6. For non-`deep` work, among otherwise tied subscription accounts before
+   truncating fallbacks, put one behind the rest whose worker usually takes at least **twice as
    long** as the fastest one's: the median of its successes of this action and mode in 28
    days, without the wait for a place and without runs that another plan was tried for
    first. It takes eight of them to be called slow or fast. With `task_kind`, both medians
@@ -861,16 +861,34 @@ be observed:
    different sizes, so a smaller gap is ignored. On the same 20 questions about this repository
    Gemini Neon took 55 s, Sonnet 26 s and Sol 31 s, and all were right in at least 39 of
    40 (2026-12-30). `history = false` turns this off.
-7. Among those of them that are not slow, move those with at least **20 percentage points more left**
+7. Among equally quick subscriptions for an unnamed delegation, if the first
+   would use Pi's own service, prefer other subscription CLIs with fresh readings
+   below 70% used. Compare service names, **not** presumed shared accounts or
+   model vendors: Claude on AGY is still AGY. Unknown Pi services do not trigger
+   this preference. Never override `quality-first`, select an older model for
+   its allowance or change a continuation this way. Within the preferred set
+   (otherwise all quick peers), move those with at least **20 percentage points more left**
    than the leader to the front, keeping their relative order. Compare the most
    used applicable window for each selected model, not the whole provider. For
    example, with Codex at 68% left, Claude at 98% and AGY Gemini at 98%, the
    order becomes Claude, AGY, Codex. AGY's separate Claude/GPT pool does not
    count against Gemini. Skip this comparison if any peer lacks a usable
    reading, has an unresolved pool or relies on a reading kept after a failure.
+   With a smaller lead, prefer a plan below 70% used whose last applicable
+   window resets within two days and at least twice as soon as the leader's,
+   unless it has 20 points less left. Unknown resets do not earn this preference.
+   `max_fallbacks = 0` still lets OMS choose the first attempt; it permits no retry.
    Percentages indicate headroom, not equal token budgets or monetary value.
    List prices are not compared: what 1% of a week was worth at list price differed
    more than tenfold between plans when it was measured (2026-12-29).
+
+`oms status --usage --days 1 --by login` and the web's recorded plan readings
+also show percentage points per day when there are at least three increasing
+observations across at least an hour, the last within an hour, with one known
+future reset. A drop or changed reset starts a new interval. A warning means
+continuing at that rate from the last observation would use up the window before
+reset. This includes other sessions and non-OMS use. It is neither a charge nor
+a per-job forecast, and does not authorize or force any work.
 
 To prefer Claude for coding without pinning every job, set the top-level
 `order = ["claude", "codex", "agy"]` before the first TOML section (retain any
