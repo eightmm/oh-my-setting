@@ -558,17 +558,19 @@ class Place {
     this.now = now;
     this.follow = true;
     this.y = scrollY;
+    this.width = innerWidth;
     this.look = () => {
       if (this.hidden) return false;
       this.reflow();
       const top = this.top, gap = this.height - this.size - top;
-      const was = this.follow;
+      const was = this.follow, turned = this.turned();
       // A redraw calls look again before the next wheel/touch delta. Remaining
       // close to the end is not a request to undo a small upward scroll.
       // Who went on from the end of the chat to the pinned code reads that, and follows nothing.
       // A chat that only became shorter moved nobody.
       if (gap <= 1) this.follow = gap > -PAST || !this.under() || (was && Math.abs(top - this.y) < 1);
-      else if (top < this.y) {
+      // A new width lays the text out anew. Where the browser leaves the page then is no scroll of the reader.
+      else if (top < this.y && !turned) {
         this.follow = false;
         if (this.target != null) {
           (this.pane ?? globalThis).scrollTo({ top, behavior: "instant" });
@@ -581,6 +583,7 @@ class Place {
     let followDraw;
     const scrolled = this.scrolled = (event) => {
       if (this.hidden || (this.pane && event.target !== this.pane)) return;
+      if (this.follow && this.turned()) return sized();
       const delta = this.top - this.y;
       // Stop following immediately, but don't rebuild every pane when a
       // trackpad oscillates across the bottom before coming to rest.
@@ -608,6 +611,12 @@ class Place {
     this.close = () => { clearTimeout(followDraw); clearTimeout(this.rest); this.attach(null); removeEventListener("scroll", scrolled); removeEventListener("resize", sized); };
   }
   get hidden() { return this.pane && !this.pane.clientHeight; }
+  /// The window has a new width, and nobody scrolled since. Safari moves the page before it tells of that, Chromium once more after it.
+  turned() {
+    if (this.width !== innerWidth) this.settled = performance.now() + 300;
+    this.width = innerWidth;
+    return performance.now() < this.settled;
+  }
   get top() { return this.pane?.scrollTop ?? scrollY; }
   /// Where the pinned code begins if it stands below the chat, as on a narrow page.
   under() {
@@ -2003,7 +2012,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     scroll: markTurn,
     resize: markTurn,
     pagehide: () => { side.rememberDocs(); rememberPlace(); },
-    wheel: (e) => { if ((place.pane && !place.pane.contains(e.target)) || e.target?.closest?.(".console, dialog, pre, textarea")) return; if (e.deltaY < 0) older(true); else if (e.deltaY > 0) newer(); },
+    wheel: (e) => { place.settled = 0; if ((place.pane && !place.pane.contains(e.target)) || e.target?.closest?.(".console, dialog, pre, textarea")) return; if (e.deltaY < 0) older(true); else if (e.deltaY > 0) newer(); },
     touchstart: (e) => {
       if (place.pane && !place.pane.contains(e.target)) { finger = swipe = null; return; }
       finger = e.touches[0]?.clientY ?? null;
@@ -2029,6 +2038,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       }
     },
     touchmove: (e) => {
+      place.settled = 0;
       if (finger === null || e.touches.length !== 1 || e.target.closest?.(".console, dialog, pre, textarea")) return;
       const y = e.touches[0].clientY, delta = y - finger;
       if (Math.abs(delta) <= 10) return;

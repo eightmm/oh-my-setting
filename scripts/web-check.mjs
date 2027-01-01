@@ -4128,6 +4128,7 @@ esac
     ok("nor does a chat that gets shorter twice stop being followed", await page.locator(".newest").count() === 0 && /^true,-?[01]$/.test(await ends()), await ends());
     await page.evaluate(() => { document.documentElement.style.overflowAnchor = ""; });
     await page.setViewportSize({ width: 1440, height: 900 });
+    await sleep(400); // what moves the page at once after that is the browser
     await page.evaluate(() => scrollTo(0, 400));
     await sleep(300);
     const row = () => page.evaluate(() => { const e = [...document.querySelectorAll(".talk [data-entry], .talk article, .talk .said")].find((n) => n.getBoundingClientRect().bottom > 120); return e && Math.round(e.getBoundingClientRect().top); });
@@ -6830,6 +6831,14 @@ esac
     write(4); await sleep(250); await touched.mouse.up();
     await phone.until("a press meets its button while a reply grows", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Answer 5"), 2000);
     await phone.until("which goes on after it", async () => await written() > 40, 2000);
+    // Turned, the page lays its text out anew: who was at the end still is.
+    pi.live = null; pi.put({ state: "idle" }); for (let i = 0; i < 30; i++) pi.say(i % 2 ? "assistant" : "user", `Turn ${i} ${"and more of it ".repeat(40)}`);
+    await phone.says("Turn 29"); const below = () => touched.evaluate(() => Math.round(document.documentElement.scrollHeight - innerHeight - scrollY)), ends = [];
+    await touched.evaluate(() => scrollTo(0, document.documentElement.scrollHeight)); await sleep(300);
+    for (const [width, height] of [[780, 390], [390, 780], [820, 1180], [1180, 820], [820, 1180], [390, 780]]) { await touched.setViewportSize({ width, height }); await sleep(400); ends.push(await below()); }
+    ok("a page that is turned stays at its end", ends.every((by) => by <= 2), ends.join());
+    await touched.evaluate(() => scrollBy(0, -300)); await sleep(300); pi.say("assistant", "One more. ".repeat(40)); await phone.says("One more."); await sleep(300);
+    ok("and follows nobody who goes up after that", await below() > 250, await below());
     pi.say("assistant", "Every word up to the end of a line can be read. ".repeat(12)); await t.until("a long reply", async () => (await page.locator(".entries > li").last().innerText()).includes("Every word"));
     const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
     const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);
