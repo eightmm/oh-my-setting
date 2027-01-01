@@ -4069,6 +4069,38 @@ esac
     }
     return [home, f];
   },
+  /// Somebody types a command and leaves at once; and a shell that ends while nobody looks.
+  async leaveShell(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true }); const { page } = t;
+    let seq = 0, cols = 80, rows = 24, line = '', held = null, waits = 0, ended = false; const pane = 'b'.repeat(32);
+    t.quiet = true;
+    await page.route('**/projects/*/terminal', async (route) => {
+      const body = route.request().postDataJSON();
+      if (held) { waits++; await held.promise; } else await sleep(200);
+      if (body.action === 'shells') return route.fulfill({ json: { result: 'ok', shells: ended ? [] : [{ slot: 1, pane, seq }] } }).catch(() => {});
+      if (ended) return route.fulfill({ status: 404, json: { error: { kind: 'not_found', message: 'gone' } } }).catch(() => {});
+      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      if (body.action === 'type') { seq++; line += body.data; }
+      return route.fulfill({ json: { result: 'ok', pane, seq, screen: '$ ', program: 'shell', x: 2, y: 0, cols, rows } }).catch(() => {});
+    });
+    const look = (state) => page.evaluate((value) => {
+      Object.defineProperty(document, 'visibilityState', { value, configurable: true });
+      document.dispatchEvent(new Event('visibilitychange'));
+    }, state);
+    const enter = async () => { await page.locator('.xterm').click(); line = ''; await page.keyboard.type('make test'); await page.keyboard.press('Enter'); await look('hidden'); };
+    await page.locator('.write textarea').first().click(); await page.keyboard.press('Control+Backquote');
+    await t.until('the terminal is ready', async () => await page.locator('.xterm-helper-textarea').count() === 1); await sleep(700);
+    await enter();
+    await t.until('a command typed before leaving arrives whole', async () => line === 'make test\r');
+    await look('visible'); await sleep(600);
+    held = Promise.withResolvers(); await t.until('an answer is on its way', async () => waits === 1);
+    await enter(); await sleep(3200); await look('visible'); held.resolve(); held = null;
+    await t.until('what could not be sent is told, and not sent later', async () => (await page.locator('.tty-error').innerText().catch(() => '')).includes('not sent'));
+    await sleep(1500); ok('no late Enter', !line.includes('\r'), JSON.stringify(line));
+    await look('hidden'); ended = true; await look('visible');
+    await t.until('a shell that ended says so', async () => (await page.locator('.console').innerText()).includes('That shell has ended.'));
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;

@@ -4092,8 +4092,9 @@ test("changing panels drops unsent keys and stale views cannot revive a revoked 
 test("a panel asks nothing while hidden or closed, and close forgets the terminal", async (t) => {
   const { view, page, open, type, hide } = panel(t);
   await open();
-  type("secret");
+  type("make test\r");
   hide();
+  await until("what was typed before is still sent", () => sent.at(-1).data === "make test\r");
   const before = sent.length;
   await new Promise((r) => setTimeout(r, 2100));
   view.close();
