@@ -123,7 +123,7 @@ function stopped(active) {
 /// One after the other: OMS looks at one machine at a time.
 async function look(names, draw, automatic = false) {
   const current = round = emptyRound();
-  if (!automatic) tell(tr(`Asking ${some(names.length, "machine")}, one after the other.`, `컴퓨터 ${names.length}대에 차례로 묻는 중입니다.`));
+  if (!automatic) tell(tr(`Asking ${some(names.length, "machine")}, one after the other.`, `머신 ${names.length}대를 차례로 확인하는 중입니다.`));
   for (const name of names) {
     if (automatic && !canCheck()) break;
     round.at = name;
@@ -146,7 +146,7 @@ async function look(names, draw, automatic = false) {
   }
   round.at = null;
   next = Date.now() + PERIOD;
-  if (!automatic) tell(round.stop?.text ?? tr(`The machines were asked${round.no.size ? `; ${count(round.no.size)} did not answer` : ""}.`, `컴퓨터에 모두 물었습니다${round.no.size ? `. ${count(round.no.size)}대는 응답하지 않았습니다` : ""}.`));
+  if (!automatic) tell(round.stop?.text ?? tr(`The machines were asked${round.no.size ? `; ${count(round.no.size)} did not answer` : ""}.`, `머신을 모두 확인했습니다${round.no.size ? `. ${count(round.no.size)}대는 응답하지 않았습니다` : ""}.`));
   draw();
 }
 

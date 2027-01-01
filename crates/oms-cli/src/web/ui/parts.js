@@ -702,10 +702,10 @@ export const flags = (p) => [
 ];
 
 /// The server joins the parts of a summary with dots.
-const COUNTED = [["patch(es)? waits?", "검토할 패치"], ["goals? paused", "멈춘 목표"], ["running", "실행 중"], ["waiting", "대기"], ["agents? failed", "에이전트 실패"],
+const COUNTED = [["patch(es)? waits?", "검토할 패치"], ["goals? paused", "일시정지된 목표"], ["running", "실행 중"], ["waiting", "대기"], ["agents? failed", "에이전트 실패"],
   ["commands? failed", "명령 실패"], ["done", "완료"], ["goals? active", "진행 중인 목표"], ["sessions?", "세션"], ["worktrees?", "worktree"]].map(([en, ko]) => [RegExp(`^(\\+?\\d+) ${en}$`), `${ko} $1`]);
 export const summary = (p) => (p.now?.summary || "nothing within a week").split(" \u00b7 ").map((said) => {
-  const [en, ko] = [...COUNTED, [/^changed (\w+) ago$/, "$1 전 변경"], [/^nothing within a week$/, "최근 7일간 기록 없음"], [/^quiet$/, "기록 없음"]].find(([en]) => en.test(said)) ?? [];
+  const [en, ko] = [...COUNTED, [/^changed (\d+)([smhd]) ago$/, (_, n, u) => `${n}${{ s: "초", m: "분", h: "시간", d: "일" }[u]} 전 변경`], [/^nothing within a week$/, "최근 7일간 기록 없음"], [/^quiet$/, "최근 활동 없음"]].find(([en]) => en.test(said)) ?? [];
   return tr(said, en && said.replace(en, ko));
 });
 

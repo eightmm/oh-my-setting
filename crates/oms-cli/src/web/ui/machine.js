@@ -15,7 +15,7 @@ export function machine(name, draw) {
   const path = `/machines/${encodeURIComponent(name)}`;
   const actions = new Actions(name, draw, path);
   const look = async () => {
-    await actions.send("look", tr("The look", "확인"), tr(`Asking ${name}\u2026 This can take up to 2 minutes.`, `${name}에 묻는 중\u2026 최대 2분 걸립니다.`), "look", {}, ({ result, message }) =>
+    await actions.send("look", tr("The look", "확인"), tr(`Asking ${name}\u2026 This can take up to 2 minutes.`, `${name} 확인 중\u2026 최대 2분 걸립니다.`), "look", {}, ({ result, message }) =>
       (result === "looked" ? ["good", tr("This is what it says now.", "방금 받은 답입니다.")] : ["warn", tr(`It gave no answer: ${message}.`, `응답하지 않았습니다: ${message}.`)]));
     refresh("/machines");
   };
@@ -24,8 +24,8 @@ export function machine(name, draw) {
     up: () => "#/machines",
     render() {
       const r = use(path);
-      if (unheard(r)) return [title("Machine ", h("code", null, name)), note("warn", tr("The configuration has no machine of this name.", "설정에 이 이름의 컴퓨터가 없습니다.")),
-        h("a", { href: "#/machines" }, tr("Go to the machines", "컴퓨터 목록으로"))];
+      if (unheard(r)) return [title("Machine ", h("code", null, name)), note("warn", tr("The configuration has no machine of this name.", "설정에 이 이름의 머신이 없습니다.")),
+        h("a", { href: "#/machines" }, tr("Go to the machines", "머신 목록으로"))];
       return [title(name, r.data && (CLOSED[r.data.state] ? omsState(r.data.state) : stands(r.data))), part(r, (m) => {
         const may = reads() === false && !CLOSED[m.state];
         return [

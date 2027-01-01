@@ -1099,7 +1099,7 @@ test("an unreadable transcript preserves captured text and does not stop Hub ref
 
 test("an open report follows its run to the end and keeps the place", async (t) => {
 	const live = { ...written, status: "running", finished_at: null } as Run;
-	const replies = { "agent.list": { runs: [live] }, "agent.result": { run: live, text: "half" } };
+	const replies: Record<string, unknown> = { "agent.list": { runs: [live] }, "agent.result": { run: live, text: "half" } };
 	const h = open([live], replies);
 	t.after(() => h.hub.dispose());
 	await h.settle();
@@ -1111,6 +1111,10 @@ test("an open report follows its run to the end and keeps the place", async (t) 
 	await h.settle();
 	assert.equal(reads(), before, "a run at work is not read again");
 	replies["agent.list"] = { runs: [written] };
+	replies["agent.result"] = new Error("the core stopped");
+	await h.hub.load();
+	await h.settle();
+	assert.match(h.text(), /half/, "what was read stays when the last read fails");
 	replies["agent.result"] = { run: written, text: "the whole answer" };
 	await h.hub.load();
 	await h.settle();
@@ -1118,7 +1122,7 @@ test("an open report follows its run to the end and keeps the place", async (t) 
 	assert.doesNotMatch(h.text(), /Output so far/);
 	await h.hub.load();
 	await h.settle();
-	assert.equal(reads(), before + 1, "and then once only");
+	assert.equal(reads(), before + 2, "and then once only");
 });
 
 test("a file selected in the diff gets a preview and a separate confirmation bound to its tree", async (t) => {

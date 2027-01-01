@@ -1793,7 +1793,7 @@ export function editCopy(name, source) {
   const original = field.value; // The textarea normalizes CRLF.
   const canLeave = () => field.value === original || confirm(tr('Discard your edits?'));
   const eol = source.includes("\r\n") ? "\r\n" : "\n";
-  const status = h("p.quiet", null, tr("Local text only. Download a new copy; the original file stays unchanged.", "로컬 텍스트만 됩니다. 새 사본을 내려받으며 원본 파일은 그대로입니다."));
+  const status = h("p.quiet", null, tr("Local text only. Download a new copy; the original file stays unchanged.", "이 화면의 텍스트만 편집합니다. 편집한 사본을 다운로드하세요. 원본 파일은 바뀌지 않습니다."));
   const dialog = sheet(name, status, field, h("div.tools", null, tool("Download edited copy", () => {
     downloadText(name.split("/").at(-1), field.value.replaceAll("\n", eol));
     status.textContent = tr("Download requested. The source file has not changed.", "다운로드를 요청했습니다. 원본 파일은 그대로입니다.");
@@ -1816,7 +1816,7 @@ export function archive(session, entries) {
   const toggle = tool("Trash", () => { trash = !trash; toggle.textContent = tr(trash ? "Archive" : "Trash"); render(); });
   function save(next) {
     const json = JSON.stringify(next);
-    if (next.length > 30 || json.length > 1500000) { status.textContent = tr("Archive full. Export Markdown or remove items from Trash.", "보관함이 가득 찼습니다. Markdown으로 내보내거나 휴지통을 비우세요."); return; }
+    if (next.length > 30 || json.length > 1500000) { status.textContent = tr("Archive full. Export Markdown or remove items from Trash.", "보관함이 가득 찼습니다. Markdown으로 내보내거나 휴지통에서 항목을 영구 삭제하세요."); return; }
     try { sessionStorage.setItem(archiveKey, json); rows = next; render(); status.textContent = tr("Saved in this tab.", "이 탭에 저장했습니다."); }
     catch { status.textContent = tr("Cannot save in this tab. Nothing changed.", "이 탭에 저장할 수 없습니다. 바뀐 것은 없습니다."); }
   }

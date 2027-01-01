@@ -502,7 +502,7 @@ root.addEventListener("dblclick", (e) => {
   side.width = null;
   applySide();
   saveSide();
-  said.textContent = tr("Navigation width reset.", "탐색 영역 너비를 되돌렸습니다.");
+  said.textContent = tr("Navigation width reset.", "메뉴 너비를 초기화했습니다.");
 });
 
 compact.addEventListener("change", () => {

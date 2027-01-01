@@ -1065,7 +1065,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function jumpTo(key, query, control) {
     const item = list.items.get(key);
-    if (closed || !item?.parts.length) { tell(desk.tr("Message no longer loaded. Search again.", "메시지가 더는 불러와져 있지 않습니다. 다시 검색하세요.")); return; }
+    if (closed || !item?.parts.length) { tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
     if (!control) rememberJump();
     const el = item.parts[0].el;
     if (item.e.kind === "summary") el.querySelector("details").open = true;
@@ -1227,7 +1227,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         const text = file ? new TextDecoder("utf-8", { fatal: true }).decode(await file.slice(0, 32768).arrayBuffer(), { stream: file.size > 32768 }) : recorded?.text;
         if (request !== n || !body.isConnected) return;
         if (text == null || text.includes("\0")) throw Error();
-        body.append(h("p.quiet", null, file ? desk.tr(`Local preview${file.size > 32768 ? " · first 32 KiB" : ""}`, `로컬 미리보기${file.size > 32768 ? " · 앞 32 KiB" : ""}`) : desk.tr(`Recorded read · ${stamp(recorded.at)}${recorded.cut ? " · partial" : ""}`, `기록된 읽기 · ${stamp(recorded.at)}${recorded.cut ? " · 일부" : ""}`)));
+        body.append(h("p.quiet", null, file ? desk.tr(`Local preview${file.size > 32768 ? " · first 32 KiB" : ""}`, `로컬 미리보기${file.size > 32768 ? " · 앞 32 KiB" : ""}`) : desk.tr(`Recorded read · ${stamp(recorded.at)}${recorded.cut ? " · partial" : ""}`, `읽은 기록 · ${stamp(recorded.at)}${recorded.cut ? " · 일부" : ""}`)));
         if (file && location?.line && (name === location.path || name.endsWith(`/${location.path}`))) {
           const source = text.split("\n")[location.line - 1];
           body.append(h("p", null, desk.tr(`Line ${location.line}: `, `${location.line}번째 줄: `), h("code", null, source ?? desk.tr("outside preview", "미리보기 밖"))));
@@ -1258,7 +1258,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (location?.path) {
       const found = [...new Set([...paths.keys(), ...localFiles.keys()])].filter((name) => name === location.path || name.endsWith(`/${location.path}`));
       filter.value = location.path;
-      title.textContent = desk.tr(`Reported at ${location.path}:${location.line}. Recorded reads may be partial. Choose a matching local folder for source lines.`, `${location.path}:${location.line}에서 보고됐습니다. 읽기 기록은 일부일 수 있습니다. 소스 줄을 보려면 맞는 로컬 폴더를 고르세요.`);
+      title.textContent = desk.tr(`Reported at ${location.path}:${location.line}. Recorded reads may be partial. Choose a matching local folder for source lines.`, `${location.path}:${location.line}에서 보고됐습니다. 읽은 기록은 일부일 수 있습니다. 소스 줄을 보려면 해당하는 로컬 폴더를 선택하세요.`);
       if (found.length === 1 && !(localFiles.has(found[0]) && paths.has(found[0]))) show(found[0], localFiles.get(found[0]));
     }
     render();
@@ -1529,7 +1529,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       },
       open({ e }, query) {
         const item = list.items.get(e.id);
-        if (closed || item?.e !== e) { tell(desk.tr("Message no longer loaded. Search again.", "메시지가 더는 불러와져 있지 않습니다. 다시 검색하세요.")); return; }
+        if (closed || item?.e !== e) { tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
         jumpTo(e.id, query);
         // Don't retain trimmed message bodies or take a new reading anchor on each step.
         if (query && hits.length > 1) {
@@ -1549,7 +1549,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         const next = (found.at + by + ids.length) % ids.length;
         if (!original.has(list.items.get(ids[next])?.e)) {
           event.currentTarget.blur();
-          found = null; draw(); tell(desk.tr("Message no longer loaded. Search again.", "메시지가 더는 불러와져 있지 않습니다. 다시 검색하세요.")); return;
+          found = null; draw(); tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return;
         }
         found.at = next;
         jumpTo(ids[next], query, event.currentTarget);
@@ -1615,7 +1615,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const p = picker = { boot: row.boot, turn: row.turn, from: row.model, previous: row.effort ?? null, model: row.model, effort: row.effort ?? "" };
     menu.showPopover();
     draw();
-    if (switching || !currentModel(p)) { p.error = desk.tr("Reopen to select a model when Pi is idle.", "Pi가 쉴 때 다시 열어 모델을 고르세요."); return; }
+    if (switching || !currentModel(p)) { p.error = desk.tr("Reopen to select a model when Pi is idle.", "Pi가 대기 중일 때 다시 열어 모델을 선택하세요."); return; }
     try {
       const result = await act(`${path}/models`, {});
       if (result.result !== "models") p.error = result.why || desk.tr("Pi did not return its models.", "Pi가 모델 목록을 보내지 않았습니다.");
@@ -1777,7 +1777,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     try { await navigator.clipboard.writeText(command); ok = true; } catch { /* Show the command for manual entry. */ }
     if (closed || signIn !== request) return;
     request.copied = ok;
-    tell(ok ? desk.tr(`Copied ${command}.`, `${command} 복사됨.`) : desk.tr(`Clipboard unavailable. Type ${command} in Pi’s terminal.`, `클립보드를 쓸 수 없습니다. Pi 터미널에 ${command}를 입력하세요.`));
+    tell(ok ? desk.tr(`Copied ${command}.`, `${command} 복사됨.`) : desk.tr(`Clipboard unavailable. Type ${command} in Pi’s terminal.`, `클립보드를 쓸 수 없습니다. Pi 터미널에 ${command} 명령을 입력하세요.`));
     draw();
   }
 
@@ -2283,13 +2283,13 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       h("ol.login-steps", null,
         h("li", null, desk.tr("Open Pi’s own original host or SSH terminal (not the web Terminal)", "Pi가 실행 중인 호스트의 터미널이나 SSH를 여세요(웹 터미널 아님)"),
           terminal ? [desk.tr(", e.g. ", ", 예: "), h("code", null, `oms --session ${terminal}`)] : null, "."),
-        h("li", null, desk.tr("Run ", ""), h("code", null, command), desk.tr(", choose ", " 실행 후 물으면 "), h("b", null, "Sign in with an account"), desk.tr(" if asked, then ", " 선택, 이어서 "), h("code", null, "/model"), desk.tr(".", " 실행."))),
+        h("li", null, desk.tr("Run ", ""), h("code", null, command), desk.tr(", choose ", " 명령을 실행하고, 물어보면 "), h("b", null, "Sign in with an account"), desk.tr(" if asked, then ", "를 선택한 뒤 "), h("code", null, "/model"), desk.tr(".", "을 실행하세요."))),
       h("div.tools", null,
         ids.length > 0 && h("select", { "aria-label": desk.tr("OAuth provider", "OAuth 제공자"), onchange: (e) => { signIn = { id: e.target.value }; draw(); } },
           h("option", { value: "", selected: !signIn.id }, desk.tr("Choose in Pi", "Pi에서 선택")),
           ids.map((id) => h("option", { "data-key": id, value: id, selected: id === signIn.id }, id === "anthropic" ? desk.tr("Claude · metered", "Claude · 사용량 과금") : id))),
         h("button", { type: "button", onclick: () => copyLogin(command) }, desk.tr(`${signIn.copied ? "Copied" : "Copy"} ${command}`, `${command} ${signIn.copied ? "복사됨" : "복사"}`)),
-        signIn.copied === false && h("span.quiet", { role: "status" }, desk.tr(`Clipboard unavailable. Type ${command} in Pi’s terminal.`, `클립보드를 쓸 수 없습니다. Pi 터미널에 ${command}를 입력하세요.`))),
+        signIn.copied === false && h("span.quiet", { role: "status" }, desk.tr(`Clipboard unavailable. Type ${command} in Pi’s terminal.`, `클립보드를 쓸 수 없습니다. Pi 터미널에 ${command} 명령을 입력하세요.`))),
       (signIn.id === "anthropic" || (!signIn.id && provider === "anthropic" && ids.includes(provider))) && note("warn", desk.tr("Claude in Pi bills extra usage per token, not your plan. Signing in does not enable paid requests. For plan use, delegate to Claude Code.", "Pi의 Claude는 구독이 아니라 토큰당 추가 사용량으로 과금됩니다. 로그인해도 유료 요청은 켜지지 않습니다. 구독으로 쓰려면 Claude Code에 위임하세요.")),
       h("p.quiet.login-note", null, desk.tr("Do not paste login codes, tokens, or callback URLs here. Complete the browser or device sign-in directly with Pi.", "로그인 코드, 토큰, 콜백 URL을 여기에 붙여 넣지 마세요. 브라우저나 기기 로그인은 Pi에서 직접 마치세요.")));
   }

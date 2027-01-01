@@ -146,7 +146,7 @@ export async function give(file) {
     return { id, name, size };
   }
   let from;
-  try { from = await createImageBitmap(file); } catch { throw new Error(tr(`${file.name || "it"} is no picture that this browser can read`, `${file.name || "이 파일"}은(는) 이 브라우저가 읽을 수 있는 그림이 아닙니다`)); }
+  try { from = await createImageBitmap(file); } catch { throw new Error(tr(`${file.name || "it"} is no picture that this browser can read`, `이 브라우저에서 읽을 수 없는 사진입니다: ${file.name || "이름 없음"}`)); }
   const by = Math.min(1, SIDE / Math.max(from.width, from.height));
   const to = document.createElement("canvas");
   [to.width, to.height] = [from.width, from.height].map((n) => Math.max(1, Math.round(n * by)));

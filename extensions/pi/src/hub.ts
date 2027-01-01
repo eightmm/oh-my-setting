@@ -146,11 +146,7 @@ export class Hub implements Component {
 					this.selected ??= runs[0]?.id;
 					// A report is read once: once more when its run has ended.
 					const reader = this.reader;
-					if (reader?.live && runs.some((run) => run.id === reader.run && !isLive(run))) {
-						const top = this.top;
-						await this.open("report");
-						this.top = top;
-					}
+					if (reader?.live && runs.some((run) => run.id === reader.run && !isLive(run))) await this.open("report", true);
 					await this.look().catch(() => {}); // Counts only; opening the diff says why.
 				}
 			} else if (this.tab === "projects") {
@@ -246,16 +242,20 @@ export class Hub implements Component {
 		this.host.redraw();
 	}
 
-	private async open(kind: "report" | "transcript"): Promise<void> {
+	/** `again` keeps the text and the place of an open report until the new one has come. */
+	private async open(kind: "report" | "transcript", again = false): Promise<void> {
 		const run = this.current;
 		if (!run) return;
-		this.selected = run.id;
-		this.top = 0;
-		this.follow = kind === "transcript";
-		this.reader = { run: run.id, title: `${kind} · ${format.who(run)}`, text: "" };
-		if (kind === "transcript") this.reader.offset = -1;
+		if (!again) {
+			this.selected = run.id;
+			this.top = 0;
+			this.follow = kind === "transcript";
+			this.reader = { run: run.id, title: `${kind} · ${format.who(run)}`, text: "" };
+		}
+		const reader = this.reader;
+		if (!reader) return;
+		if (kind === "transcript") reader.offset = -1;
 		else {
-			const reader = this.reader;
 			const check = run.action === "job" && !isLive(run) && run.workspace_observation != null;
 			const [{ run: full, text, workspace_comparison }, events] = await Promise.all([
 				this.host.core.call("agent.result", { id: run.id, ...(check ? { check_workspace: true } : {}) }),
@@ -336,7 +336,7 @@ export class Hub implements Component {
 		if (visibleWidth(full) <= width) return [full];
 		// Never lose the decision keys to a long working directory or a narrow pane.
 		const short = apply ? "y apply · n no" : "y accept · n reject";
-		return [...wrapTextWithAnsi(target, Math.max(1, width)).slice(0, this.host.rows() < 16 ? 2 : 3), ...wrapTextWithAnsi(short, Math.max(1, width))];
+		return [...wrapTextWithAnsi(target, Math.max(1, width)).slice(0, this.host.rows() < 16 ? 1 : 3), ...wrapTextWithAnsi(short, Math.max(1, width))];
 	}
 
 	private async selectFile(run: Run, diff: Diff): Promise<void> {

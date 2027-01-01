@@ -602,7 +602,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
     return [
       mine.length > 0 && projectChats(id, d.sessions, mine),
       old.map(unreached),
-      rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), tr(` ${some(s.terminals, "terminal")}, used `, ` 터미널 ${count(s.terminals)}개, 사용 `), when(s.used_at), tr(". No Pi answers there.", ". 응답하는 Pi가 없습니다.")))),
+      rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), tr(` ${some(s.terminals, "terminal")}, used `, ` 터미널 ${count(s.terminals)}개, 마지막 사용 `), when(s.used_at), tr(". No Pi answers there.", ". 응답하는 Pi가 없습니다.")))),
       none && !canOpen && empty(tr('None open.', '열린 세션이 없습니다.')),
       canOpen && h('div.tools', null, none && h('span.quiet', null, tr('None open.', '열린 세션이 없습니다.')), fresh ? button(tr("New session…", "새 세션…"), () => opening.fresh(p, go), opening.busy)
         : button(tr("Open Pi here…", "여기서 Pi 열기…"), () => opening.ask(p, go), opening.busy)),
@@ -648,8 +648,8 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
           p.waiting || mine.length ? section("Needs you", null, part(waits, () => (mine.length ? [
             h("div.rows", null, mine.map((i) => waitingRow({ ...i, task: i.task ?? aim(i) }, false))),
             reads() && h("p.note.quiet", null, tr("To decide, open the Agent Hub with /oms in Pi, in this project.", "결정하려면 이 프로젝트의 Pi에서 /oms로 Agent Hub를 여세요.")),
-            cut && mine.length < p.waiting && note("warn", tr(`This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`, `받은 일 목록은 전체 ${count(waits.data.total)}개 중 ${count(waits.data.items.length)}개만 보여 줍니다. 이 프로젝트의 결정은 모두 ${count(p.waiting)}개입니다.`)),
-          ] : empty(tr(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`, `받은 일 목록보다 오래된 결정이 ${count(p.waiting)}개 있습니다. Pi에서 /oms로 확인하세요.`))))) : null,
+            cut && mine.length < p.waiting && note("warn", tr(`This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`, `받은 편지함에는 전체 ${count(waits.data.total)}건 중 ${count(waits.data.items.length)}건만 표시됩니다. 이 프로젝트에서 결정이 필요한 항목은 모두 ${count(p.waiting)}건입니다.`)),
+          ] : empty(tr(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`, `결정이 필요한 항목이 ${count(p.waiting)}건 있지만 오래되어 받은 편지함에는 표시되지 않습니다. Pi에서 /oms로 확인하세요.`))))) : null,
           talks(p),
           runs.length > 0 && section("At work", null, h("div.rows", null, runs.map((w) => liveRow(w)))),
           goals(id, p.root),

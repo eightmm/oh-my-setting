@@ -93,8 +93,8 @@ const source = (c) => c.of && (/^r/.test(c.of) ? h("a", { href: to.run(c.of) }, 
 
 const changed = (id, root) => (c) => h("li", { "data-key": c.id },
   c.gone !== false ? what(c) : h("a", { href: to.change(id, c.id) }, what(c)),
-  h("div.quiet", null, did(c), c.of && [" of ", source(c)], ", ", when(c.at), ", ", some(c.total, "file"), c.total > 0 && [": ", named(c)],
-    c.directory !== root && [", in ", h("code", null, known(c.directory))], c.gone ? tr(". Its text is gone", ". 내용이 남아 있지 않습니다") : c.gone === null && tr(". It cannot be read while the directory of the project is not there", ". 프로젝트 폴더가 없어 읽을 수 없습니다")));
+  h("div.quiet", null, did(c), c.of && [tr(" of ", " · "), source(c)], ", ", when(c.at), ", ", tr(some(c.total, "file"), `파일 ${count(c.total)}개`), c.total > 0 && [": ", named(c)],
+    c.directory !== root && [tr(", in ", " · 폴더 "), h("code", null, known(c.directory))], c.gone ? tr(". Its text is gone", ". 내용이 남아 있지 않습니다") : c.gone === null && tr(". It cannot be read while the directory of the project is not there", ". 프로젝트 폴더가 없어 읽을 수 없습니다")));
 
 // Keep the disclosure open across live updates and a trip to the detail page.
 export function journal(key, glyph, label, amount, recent, hint, tools, ...children) {
@@ -155,11 +155,11 @@ export function change(id, name, draw, visitSession) {
       if (shown?.got !== got) { busy = false; draw(); return; }
       if (dry_run && done.result === "fits") {
         status = null;
-        ask(tr("Undo this change?", "이 변경을 되돌릴까요?"), [h("p", null, tr("Reverse the reviewed diff in ", ""), h("code", null, done.directory), tr(". No commit will be made. OMS records a new checkpoint.", "에서 검토한 변경을 되돌립니다. 커밋은 만들지 않으며 OMS가 새 체크포인트를 기록합니다.")),
+        ask(tr("Undo this change?", "이 변경을 되돌릴까요?"), [h("p", null, tr("Reverse the reviewed diff in ", ""), h("code", null, done.directory), tr(". No commit will be made. OMS records a new checkpoint.", " 폴더에서, 검토한 변경을 되돌립니다. 커밋은 만들지 않으며 OMS가 새 체크포인트를 기록합니다.")),
           h("p", null, got.files.map((f) => f.path).join(", "))], tr("Undo change", "변경 되돌리기"), () => undo(got, false));
       } else if (done.result === "already") status = note("quiet", tr("The change is already absent.", "이미 되돌려진 변경입니다."));
       else if (done.result === "undone") {
-        status = note("good", tr("Change undone. See project changes for the reverse checkpoint.", "변경을 되돌렸습니다. 되돌린 체크포인트는 프로젝트 변경에 있습니다."));
+        status = note("good", tr("Change undone. See project changes for the reverse checkpoint.", "변경을 되돌렸습니다. 되돌린 내용을 기록한 새 체크포인트는 프로젝트의 변경 사항에서 확인하세요."));
         refresh(at(id, "changes"));
       } else status = note("warn", tr("Undo not confirmed. Check the files.", "되돌리기를 확인하지 못했습니다. 파일을 확인하세요."));
     } catch (e) { status = note("warn", e.message, dry_run ? "" : tr(" Check the files before retrying.", " 다시 시도하기 전에 파일을 확인하세요.")); }
@@ -198,7 +198,7 @@ export function change(id, name, draw, visitSession) {
         note("quiet", tr("What was changed then; the files can be different now.", "당시 바뀐 내용입니다. 지금 파일은 다를 수 있습니다."), !r.data.before && tr(" To take it back, ask Pi.", " 되돌리려면 Pi에 요청하세요.")),
         facts([
           [tr('Recording session', '기록한 세션'), recording(c)],
-          ["Came of", [did(c), c.of && [" of ", source(c)]], "출처"],
+          ["Came of", [did(c), c.of && [tr(" of ", " · "), source(c)]], "출처"],
           ["When", when(c.at), "시각"],
           ["Kept until", c.kept_until && stamp(c.kept_until), "보관 기한"],
           ["Not in it", c.left_out.length > 0 && h("ul.plain", null, c.left_out.map((f) => h("li", null, h("code", null, f)))), "제외된 파일"],

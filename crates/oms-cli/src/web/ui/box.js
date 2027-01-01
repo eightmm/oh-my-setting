@@ -388,14 +388,14 @@ export class Box {
     const { r } = this;
     if (r.full) { alert(fullMessage()); return false; }
     if (!words) r.said = tr("Could not load the full prompt. Your draft is unchanged.", "전체 프롬프트를 불러오지 못했습니다. 초안은 그대로입니다.");
-    else if (r.draft.endsWith(words)) { ready = this.key; tell(tr(`${kind} already in draft.`, `${tr(kind)}: 이미 초안에 있습니다.`)); }
-    else if (bytes(join(r.draft, words)) > this.limit) r.said = tr(`${kind} not added: the draft would exceed ${this.limit / 1024} KiB.`, `${tr(kind)}: 초안이 ${this.limit / 1024} KiB를 넘어 넣지 않았습니다.`);
+    else if (r.draft.endsWith(words)) { ready = this.key; tell(tr(`${kind} already in draft.`, "이미 초안에 있는 내용입니다.")); }
+    else if (bytes(join(r.draft, words)) > this.limit) r.said = tr(`${kind} not added: the draft would exceed ${this.limit / 1024} KiB.`, `초안이 ${this.limit / 1024} KiB를 넘어 추가하지 않았습니다.`);
     else {
       const { draft, put } = r;
       this.past = r.said = null;
       write(this.key, words);
       this.insert = { draft, put, after: r.draft, kind };
-      tell(tr(`${kind} added to draft.`, `${tr(kind)}: 초안에 넣었습니다.`));
+      tell(tr(`${kind} added to draft.`, "초안에 추가했습니다."));
     }
     this.draw();
     return !!words && r.draft.endsWith(words);
@@ -550,7 +550,7 @@ export class Box {
   }
 
   take(m, state, { why = null, queued = m.queued } = {}) {
-    if (m.target?.working && why?.includes("does not know")) why += tr(" · Run /reload in this Pi terminal when idle.", " · 쉬고 있을 때 이 Pi 터미널에서 /reload를 실행하세요.");
+    if (m.target?.working && why?.includes("does not know")) why += tr(" · Run /reload in this Pi terminal when idle.", " · Pi가 대기 중일 때 해당 Pi 터미널에서 /reload를 실행하세요.");
     if (NOT.includes(state)) this.not(m, why, false, state !== "refused");
     else Object.assign(m, { state, why, queued, doubt: false });
   }
@@ -604,7 +604,7 @@ export class Box {
     for (const f of now) {
       try {
         if (f.type.startsWith("image/") && !this.sees) throw Error(this.sees === null
-          ? tr("This Pi takes no pictures yet: type /reload in its terminal", "이 Pi는 아직 그림을 받지 못합니다. 터미널에서 /reload를 입력하세요") : tr("The model of this conversation sees no pictures", "이 대화의 모델은 그림을 볼 수 없습니다"));
+          ? tr("This Pi takes no pictures yet: type /reload in its terminal", "이 Pi는 아직 사진을 받지 못합니다. 터미널에서 /reload를 입력하세요") : tr("The model of this conversation sees no pictures", "이 대화의 모델은 사진을 볼 수 없습니다"));
         if (kept.get(this.key) === r && !this.off) {
           const item = await give(f);
           r.pictures = [...(r.pictures ?? []), item];
