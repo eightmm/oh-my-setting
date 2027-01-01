@@ -504,6 +504,8 @@ export class Box {
     if (update) Object.assign(r, update);
     if (update && !snapshot) this.insert = this.past = null;
     flying.add(m.id);
+    // Until the next draw the sent words still stand in the field. A key would make them a draft again.
+    if (this.el) this.el.readOnly = true;
     if (update) this.goes();
     this.draw();
     return this.deliver(r, m, snapshot);
@@ -750,8 +752,6 @@ export class Box {
           oninput: (e) => {
             const { r } = this;
             if (r.full) { this.draw(); return; }
-            // A key before the next draw finds the sent words still here. They are no draft.
-            if (this.way) { e.target.value = this.text(); return; }
             // Editing a visible partial phrase takes ownership of it; ignore late revisions.
             if (this.previewing) { this.voice.close(); this.previewing = false; }
             this.insert = this.past = null;

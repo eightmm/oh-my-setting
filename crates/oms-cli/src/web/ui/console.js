@@ -1008,7 +1008,7 @@ export class Console {
       return reply;
     }
     if (!reply || reply.result !== "ok" || reply.program !== "shell" || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
-        || (value.pane && value.pane !== reply.pane)) throw new Error("the answer of the server cannot be read");
+        || (value.pane && value.pane !== reply.pane)) throw new Error(tr("the answer of the server cannot be read", "서버 응답을 읽을 수 없습니다"));
     return reply;
   }
 

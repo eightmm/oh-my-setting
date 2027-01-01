@@ -69,7 +69,7 @@ async function ask(path, init, wait = WAIT, download = false) {
   net.lost = null;
   if (download && reply.ok) {
     if (body instanceof Blob) return body;
-    throw new Fault("unknown", "expected a download", reply.status);
+    throw new Fault("unknown", tr("expected a download", "파일이 아닌 응답이 왔습니다"), reply.status);
   }
   if (typeof value?.now === "number") clock(value.now);
   if (reply.ok && (value || !body)) return value;

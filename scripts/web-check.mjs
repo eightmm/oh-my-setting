@@ -3573,8 +3573,8 @@ esac
 
   async wayBox(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
-    let refuse = false; const sent = [];
-    await page.route('**/sessions/*/send', async (route) => { sent.push(route.request().postDataJSON().text); await sleep(600); await route.fulfill({ json: refuse ? { result: 'refused', why: 'busy now' } : { result: 'handed' } }); });
+    let refuse = false, wait = 600; const sent = [];
+    await page.route('**/sessions/*/send', async (route) => { sent.push(route.request().postDataJSON().text); await sleep(wait); await route.fulfill({ json: refuse ? { result: 'refused', why: 'busy now' } : { result: 'handed' } }); });
     const box = page.locator('.write textarea').first(), value = () => box.inputValue();
     // All in one task: no draw can come between Enter and the next key.
     const gap = (key) => box.evaluate((el, key) => { el.focus(); el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); document.execCommand('insertText', false, key); }, key);
@@ -3591,6 +3591,21 @@ esac
     refuse = false; sent.length = 0;
     await page.locator('.write button.main').first().dblclick(); await sleep(900);
     ok('a double click sends once', sent.join() === 'two' && await value() === '', `${sent} ${await value()}`);
+    // A busy phone draws late: the answer, or a Korean syllable, is there first.
+    await page.evaluate(() => { const later = setTimeout; let held = null; window.setTimeout = (run, ms, ...rest) => (held && ms === 16 ? held.push(run) : later(run, ms, ...rest)); window.hold = (on) => { const all = held; held = on ? [] : null; all?.forEach((run) => later(run)); }; });
+    const hold = (on) => page.evaluate((on) => window.hold(on), on);
+    wait = 0; sent.length = 0; await box.fill('one'); await sleep(100); await box.focus(); await hold(true);
+    await page.keyboard.press('Enter'); await sleep(200); await page.keyboard.type('t'); await hold(false);
+    await t.until('an answer before the next draw leaves nothing either', async () => await value() === '' && !await box.evaluate((el) => el.readOnly));
+    await page.keyboard.press('Enter'); await sleep(200);
+    ok('and nothing is sent again', sent.join() === 'one', sent.join());
+    if (opt.browser === 'chromium') {
+      const cdp = await t.context.newCDPSession(page), compose = (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: 1, selectionEnd: 1 });
+      wait = 400; sent.length = 0; await box.fill('둘'); await sleep(100); await box.focus(); await hold(true); await page.keyboard.press('Enter');
+      await compose('ㅎ'); await compose('하'); await hold(false); await sleep(100); await cdp.send('Input.insertText', { text: '한' }); await sleep(700);
+      await cdp.send('Input.insertText', { text: '글' }); await sleep(100); await page.keyboard.press('Enter'); await sleep(700);
+      ok('a syllable begun too early does not hold the field', sent.join() === '둘,글' && await value() === '', `${sent} ${await value()}`);
+    }
     return [home, f];
   },
   async lateShell(browser) {
@@ -6467,6 +6482,9 @@ esac
     await row.focus();
     f.cut(true);
     await t.until("a lost connection is told", lost, 20_000);
+    // Its seconds change all the time, and an alert would be read out each time.
+    ok("the seconds without a connection are not read out", await page.locator("#main").getByText("No connection for").evaluate((e) => !e.closest("[role=alert], [role=status], [aria-live]")));
+    ok("that it is lost is said once", (await page.locator("#said").textContent()).startsWith("Connection lost"));
     ok("the focus stays", await row.evaluate((e) => e === document.activeElement));
     f.cut(false);
     await t.until("and when it is back", async () => !(await lost()), 40_000);
