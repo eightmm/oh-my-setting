@@ -182,8 +182,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	async function pause(reason: string, limit = false): Promise<Goal | null> {
 		const minutes = Number(AGAIN.exec(failure ?? "")?.[1]);
 		const until = limit && minutes >= 0 ? Math.round(Date.now() / 1000 + minutes * 60) : undefined;
-		const main = context?.model ? `${context.model.provider}/${context.model.id}` : undefined;
-		const { goal: g } = await update({ op: "pause", ...(goal?.id ? { goal_id: goal.id, turn: goal.turns } : {}), reason, ...(limit ? { limit, ...(until ? { until } : {}), ...(main ? { main_provider: main } : {}) } : {}) });
+		// Pi reports a retry time, not which CLI login (if any) shares its quota.
+		const { goal: g } = await update({ op: "pause", ...(goal?.id ? { goal_id: goal.id, turn: goal.turns } : {}), reason, limit, until });
 		halt();
 		arm();
 		if (g?.state === "paused") context?.ui.notify(`goal paused: ${g.reason}${g.until ? `; it goes on at ${format.clock(g.until)}` : ""}.`, "warning");

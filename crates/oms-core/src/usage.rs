@@ -1789,13 +1789,20 @@ mod tests {
             let text = format!("{{{tag},{fields}}}").replace("r1", &format!("r{id}"));
             history.add(Row::parse(&text).unwrap(), 0, |_| keep);
         }
+        // Undo changes application, not the user's independent judgment.
+        for text in [
+            r#"{"row":"applied","id":"r2","at":1}"#,
+            r#"{"row":"verdict","id":"r2","at":2,"verdict":"accepted"}"#,
+            r#"{"row":"undone","id":"r2","at":3}"#,
+        ] {
+            history.add(Row::parse(text).unwrap(), 0, |_| true);
+        }
         let mut kept = history.observations();
-        assert_eq!(kept.next().unwrap().0.id, "r2");
+        let (run, verdict, applied) = kept.next().unwrap();
+        assert_eq!(run.id, "r2");
+        assert_eq!(verdict, Some(Verdict::Accepted));
+        assert!(!applied);
         assert!(kept.next().is_none());
-        assert!(matches!(
-            Row::parse(r#"{"row":"verdict","id":"r1","at":1,"verdict":"accepted"}"#),
-            Some(Row::Verdict { .. })
-        ));
     }
 
     #[test]

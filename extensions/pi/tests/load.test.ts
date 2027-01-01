@@ -346,6 +346,12 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.deepEqual(declared.sort(), ["oms_status", "tool_search"]);
 		assert.match(requests[0].messages[0].content, /oms_agents \(delegate, review, follow up by id\)/);
 		assert.match(JSON.stringify(requests[1].tools), /reuse id \+ only the correction/);
+		// A read-only ask was sent with a file count and a made-up subscription flag.
+		const fields = requests[1].tools.find((t: Request) => t.function.name === "oms_agents").function.parameters.properties;
+		assert.match(fields.files.description, /result.*page/i);
+		assert.ok(fields.requirements.properties.preference.enum.includes("subscription-only"));
+		assert.match(fields.requirements.properties.task_kind.description, /omit.*history.*never task text/i);
+		assert.equal(fields.requirements.additionalProperties, false);
 		// The search the rule gives finds that tool alone.
 		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status", "oms_team"]);
 		// No machine is configured, so its tool cannot be found.

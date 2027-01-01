@@ -3583,6 +3583,37 @@ fn worker_text_is_safe_to_show_and_store_however_it_arrives() {
 }
 
 #[test]
+fn agy_counts_only_the_new_steps_when_resuming_a_conversation() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let first = c.finish("look", json!({"provider": "agy"}));
+    assert_eq!(first["usage"]["input_tokens"], 10);
+    let next = c.finish("FAKE=agysteps", json!({"continue_run": first["id"]}));
+    assert!(rig.model_calls()[1].contains("--conversation s-agy"));
+    assert_eq!(next["status"], "succeeded");
+    assert_eq!(next["usage"]["input_tokens"], 10);
+    assert_eq!(next["usage"]["cached_tokens"], 6);
+    assert_eq!(next["usage"]["output_tokens"], 2);
+    let gap = c.finish("FAKE=agygap", json!({"continue_run": next["id"]}));
+    assert_eq!(gap["usage"]["input_tokens"], 10);
+    assert_eq!(gap["usage"]["input_incomplete"], true);
+    assert_eq!(gap["usage"]["output_incomplete"], true);
+    assert_eq!(gap["usage"]["cached_tokens_known"], false);
+    let absent = c.finish("another", json!({"continue_run": gap["id"]}));
+    assert!(absent["usage"].is_null());
+    let failed = c.finish("FAKE=agyerror", json!({"continue_run": absent["id"]}));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["usage"]["input_tokens"], 10);
+    assert_eq!(failed["usage"]["output_tokens"], 2);
+    // On a new conversation, a conflicting result can't erase observed steps.
+    let split = c.finish("FAKE=agysplit", json!({"provider": "agy"}));
+    assert_eq!(split["usage"]["input_tokens"], 10);
+    assert_eq!(split["usage"]["output_tokens"], 4);
+    assert_eq!(split["usage"]["input_incomplete"], true);
+    assert_eq!(split["usage"]["output_incomplete"], true);
+}
+
+#[test]
 fn a_follow_up_continues_the_provider_session() {
     let rig = Rig::new();
     let mut c = rig.serve();

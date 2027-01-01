@@ -18,7 +18,7 @@ export interface StatusHost {
 	/** Throws where the core kept over /reload speaks an older protocol. */
 	fresh(): void;
 	/** What every run request of this session carries. */
-	base(ctx: ExtensionContext): Pick<RunRequest, "cwd" | "accounts" | "main_provider">;
+	base(ctx: ExtensionContext, action: RunRequest["action"]): Pick<RunRequest, "cwd" | "accounts" | "main_provider">;
 	/** The session that gets a run's result; a handoff passes runs on. */
 	owner(run: Run): string | null;
 	/** The user's yes to pay for every run on an account. */
@@ -569,24 +569,20 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
  * another word may find a tool of the user's own first.
  */
 export const later = (machines: boolean, agents: boolean): string =>
-	`tool_search with an exact name and limit 1 loads: ${agents ? "oms_agents (delegate, review, follow up by id), " : ""}oms_changes (past edits and patches, not in Git), ` +
-	`oms_sessions (nearby Pi), oms_goal (work until checked), ` +
-	`oms_handoff (new session; propose it when context is nearly full), ` +
-	`oms_memory (keep, recall before asking again), ` +
-	`oms_team (several agents, one question), ` +
-	`oms_schedule (later, repeat, on an event)${
-		machines ? `, oms_machines (hosts, Slurm jobs/logs)` : ""
-	}.`;
+	`tool_search with an exact name and limit 1 loads: ${agents ? "oms_agents (delegate, review, follow up by id), " : ""}oms_changes (edits not in Git), ` +
+	`oms_sessions (other Pi), oms_goal (until checked), oms_handoff (suggest when context is nearly full), ` +
+	`oms_memory (recall before asking again), oms_team (parallel agents), oms_schedule (later, repeat, on an event)` +
+	(machines ? ", oms_machines (hosts, Slurm jobs/logs)." : ".");
 
 /** Providers and their models, then who a read-only ask and a write delegate would go to now, and why; no model is asked. */
 async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Promise<string> {
-	const route = (mode: "read_only" | "write") =>
+	const route = (action: "delegate" | "ask") =>
 		host.core
-			.call("route.resolve", { ...host.base(ctx), action: mode === "write" ? "delegate" : "ask", task: "", mode })
+			.call("route.resolve", { ...host.base(ctx, action), action, task: "", mode: action === "delegate" ? "write" : "read_only" })
 			.then(({ candidates }) => candidates, (e: Error) => e.message);
 	// Both routes should use the login and quota readings shown in this view.
 	const { providers, models: shelves } = await host.core.call("providers.list", { refresh: true });
-	const [read, write] = await Promise.all([route("read_only"), route("write")]);
+	const [read, write] = await Promise.all([route("ask"), route("delegate")]);
 	const out = providers.map((p) => (p.program ? format.models(p, shelves, all) : format.provider(p)));
 	if (!all) out.push(...format.hidden(shelves, "about=all_models"));
 	const most = 20;
@@ -699,11 +695,11 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"One Git/CI/PR/jobs/limits summary. recap on resume. models: accounts. routes: preview. revoke_paid only on request.",
+			"Git/CI/PR/jobs/limits. recap on resume. models: accounts. routes: preview. revoke_paid only on request.",
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
 			revoke_paid: Type.Optional(Type.Boolean()),
-			route: Type.Optional(Type.Unsafe<Partial<RunRequest> & { offset?: number; write?: boolean; id?: string }>({ type: "object", description: "routes: agent fields, requirements, offset; provider + model for detail" })),
+			route: Type.Optional(Type.Unsafe<Partial<RunRequest> & { offset?: number; write?: boolean; id?: string }>({ type: "object", description: "agent fields + offset; provider + model for detail" })),
 		}),
 		async execute(_id, { about, revoke_paid, route }, _signal, _onUpdate, ctx) {
 			// These are shown field by field, which a core kept from before an update may lack.
@@ -721,7 +717,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 				if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Use a nonnegative route offset.");
 				const paged = host.core.routePages;
 				const plan = await host.core.call("route.resolve", {
-					...host.base(ctx), action, task, provider, model, profile, effort, base, requirements, details: true,
+					...host.base(ctx, action), action, task, provider, model, profile, effort, base, requirements, details: true,
 					...(paged ? { offset } : {}),
 					mode: write === undefined ? mode : write ? "write" : "read_only",
 					of: of ?? (action === "verify" ? id : undefined),

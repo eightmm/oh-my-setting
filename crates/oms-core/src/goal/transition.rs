@@ -8,8 +8,10 @@ use super::{
     text,
 };
 use crate::{
-    billing, github,
-    provider::{self, ModelInfo},
+    billing,
+    config::Project,
+    github,
+    provider::ModelInfo,
     runs::{Manager, PARK_LIMIT},
     scrub,
     types::{Action, Failure, Instruction, Result, RunRecord, RunStatus},
@@ -694,21 +696,25 @@ pub(super) fn settle(
     next
 }
 
-/// When the plan behind Pi's own model resets, if one account of the same vendor
-/// tells, which is then the one it ran on; Pi's login need not be one of them.
+/// Older clients can name a plan instead of supplying its retry time. Don't
+/// match a model vendor, choose between accounts or guess a quota group.
 fn reset_of(manager: &Manager, main_provider: &str) -> Option<i64> {
-    let vendor = provider::vendor(main_provider)?;
-    let any = ModelInfo::named("");
-    let statuses = manager
+    let service = Project::pi_plan_service(main_provider)?;
+    let mut matching = manager
         .ids()
         .into_iter()
-        .filter_map(|id| manager.kept_status(id));
-    let same: Vec<_> = statuses
-        .filter(|s| provider::vendor(&s.provider) == Some(vendor))
-        .collect();
-    let [only] = same.as_slice() else {
+        .filter_map(|id| manager.kept_status(id))
+        .filter(|s| s.provider == service);
+    let only = matching.next()?;
+    if matching.next().is_some()
+        || only
+            .quota
+            .as_ref()?
+            .windows
+            .iter()
+            .any(|w| w.group.is_some())
+    {
         return None;
-    };
-    // A window that ended already says nothing of the next reset.
-    billing::resets(&manager.cfg, only, &any).filter(|at| *at > crate::now())
+    }
+    billing::resets(&manager.cfg, &only, &ModelInfo::named("")).filter(|at| *at > crate::now())
 }
