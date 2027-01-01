@@ -1514,8 +1514,9 @@ esac
     const { t, pi, home, f } = await talking(browser);
     const page = t.page, box = page.locator('.write textarea');
     const rows = ['first'];
-    let paused = false;
-    await page.route('**/api/v1/sessions/*/queue', (r) => {
+    let paused = false, wait = 0;
+    await page.route('**/api/v1/sessions/*/queue', async (r) => {
+      await sleep(wait);
       const req = r.request().postDataJSON();
       if (req.rows) {
         ok('queue update is versioned and scoped', req.version === '1'.repeat(32) && req.at.boot && Number.isInteger(req.at.turn));
@@ -1530,11 +1531,17 @@ esac
       await box.press('Enter');
       await t.until('queued, not sent directly', async () => rows.at(-1) === compacting && await box.inputValue() === '');
     }
-    paused = true;
+    // Somebody types on while it is queued.
+    wait = 150;
+    await box.fill('once'); await box.press('Enter'); await page.keyboard.type(' more', { delay: 30 });
+    await t.until('queued words leave the field', async () => await box.inputValue() === '' && !await box.evaluate((el) => el.readOnly));
+    await box.press('Enter'); await sleep(400);
+    ok('and are not queued again with what was typed after them', rows.join() === 'first,manual,threshold,once', rows.join());
+    rows.pop(); wait = 0; paused = true;
     await box.fill('keep draft');
     await box.press('Enter');
     await t.says('Check the editable queue', 'paused list is not rearmed');
-    ok('keeps prior order and unsent draft', rows.join() === 'first,manual,threshold' && !pi.got.length && await box.inputValue() === 'keep draft');
+    ok('keeps prior order and unsent draft', rows.join() === 'first,manual,threshold' && !pi.got.length && await box.inputValue() === 'keep draft' && !await box.evaluate((el) => el.readOnly));
     return [home, f];
   },
   async chat(browser) {
@@ -3604,6 +3611,142 @@ esac
     return [home, f];
   },
 
+  /// A phone drops a page that is not looked at and loads it again: the reader is where they were.
+  async reloadPlace(browser) {
+    const { home, one, ids } = seeded(), code = await home.up();
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    const project = (await t.api("/projects")).projects.find((p) => p.root === one).id;
+    await page.setViewportSize({ width: 390, height: 600 });
+    const most = () => page.evaluate(() => document.documentElement.scrollHeight - innerHeight), y = () => page.evaluate(() => scrollY);
+    for (const [name, hash] of [["overview", "#/"], ["project", `#/project/${project}`], ["patch", `#/run/${ids.patch}/changes`]]) {
+      await t.go(hash);
+      await t.until(`${name} is long`, async () => await most() > 150);
+      await sleep(300);
+      const want = Math.min(300, await most() - 40);
+      await page.evaluate((to) => scrollTo(0, to), want);
+      await t.until(`${name}: the place is noted`, async () => page.evaluate((to) => history.state?.y === to, want));
+      // The data comes late, and not all at once.
+      let n = 0;
+      await page.route("**/api/v1/**", async (r) => { if (r.request().method() === "GET" && !r.request().url().includes("/stream")) await sleep(120 + 90 * (n++ % 4)); await r.fallback().catch(() => {}); });
+      await page.reload();
+      await t.until(`${name} is back where it was read`, async () => Math.abs(await y() - want) < 3, 6000);
+      await sleep(900);
+      ok(`${name} stays there`, Math.abs(await y() - want) < 3, `${want} ${await y()}`);
+      await page.reload(); await page.waitForSelector("#main h1");
+      await page.mouse.move(200, 300); await page.mouse.wheel(0, 20); await sleep(1500);
+      ok(`${name}: who moves is not pulled back`, Math.abs(await y() - want) > 3, `${want} ${await y()}`);
+      await page.unroute("**/api/v1/**");
+    }
+    // The output of a run opens at its end, but not for somebody who came back to a place in it.
+    const long = Array.from({ length: 400 }, (_, i) => `line ${i}`).join("\n");
+    await page.route("**/runs/*/output*", async (r) => { await sleep(700); await r.fulfill({ json: { next: long.length, text: long } }).catch(() => {}); });
+    await t.go(`#/run/${ids.patch}/output`);
+    await t.until("the output is long", async () => await most() > 800);
+    await page.evaluate(() => scrollTo(0, 300)); await t.until("its place is noted", async () => page.evaluate(() => history.state?.y === 300));
+    await page.reload(); await page.waitForSelector("#main h1"); await page.keyboard.press("Shift");
+    await t.until("the output is there again", async () => await most() > 800); await sleep(300);
+    ok("who moves while it loads is not taken to its end", await y() < 400, `${await y()} of ${await most()}`);
+    return [home, f];
+  },
+
+  async lostLine(browser) {
+    const { home, f, t } = await talking(browser); const { page } = t;
+    const box = page.locator(".write textarea").first();
+    await box.fill("half a thought"); t.quiet = true;
+    await page.context().setOffline(true);
+    await t.until("a lost connection is told in a chat", async () => (await t.main()).includes("No connection for"), 20_000);
+    // What of the line, the header and the field is under something else, or cut.
+    for (const [width, height, big] of [[1280, 740], [1000, 740], [390, 740], [320, 600], [390, 740, true]]) {
+      await page.setViewportSize({ width, height }); await page.evaluate((big) => { document.documentElement.style.fontSize = big ? "140%" : ""; }, big); await sleep(200);
+      const got = await page.evaluate(() => { scrollTo(0, 1e6); const line = document.querySelector("main > [data-key=lost]");
+        const under = [...document.querySelectorAll("main > [data-key=lost] button, main > [data-key=lost] span, .talk > .top button, .write textarea")].filter((e) => { const r = e.getBoundingClientRect(); return e.offsetWidth && !e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }).map((e) => e.ariaLabel || e.textContent);
+        if (line.scrollHeight > line.clientHeight + 1) under.push(`cut ${line.scrollHeight} of ${line.clientHeight}`);
+        return under.join() || (scrollY > 0 && document.documentElement.scrollWidth <= innerWidth ? "nothing" : "no place"); });
+      ok(`it is in sight and hides nothing at ${width}${big ? " with large text" : ""}`, got === "nothing", got);
+      if (opt.out) await page.screenshot({ path: join(opt.out, `lost-${width}${big ? "-big" : ""}.png`) });
+    }
+    await page.context().setOffline(false);
+    await t.until("and it goes by itself", async () => !(await t.main()).includes("No connection for"), 40_000);
+    t.quiet = false;
+    return [home, f];
+  },
+  async wayBox(browser) {
+    const { home, f, t } = await talking(browser); const { page } = t;
+    let refuse = false, wait = 600; const sent = [];
+    await page.route('**/sessions/*/send', async (route) => { sent.push(route.request().postDataJSON().text); await sleep(wait); await route.fulfill({ json: refuse ? { result: 'refused', why: 'busy now' } : { result: 'handed' } }); });
+    const box = page.locator('.write textarea').first(), value = () => box.inputValue();
+    // All in one task: no draw can come between Enter and the next key.
+    const gap = (key) => box.evaluate((el, key) => { el.focus(); el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); document.execCommand('insertText', false, key); }, key);
+    for (const [key, name] of [['t', 'a letter'], ['ㅎ', 'a Korean letter']]) {
+      sent.length = 0; await box.fill('one'); await gap(key); await sleep(150);
+      ok(`${name} right after Enter does not join the message on its way`, await value() === 'one' && sent.join() === 'one', `${await value()} ${sent}`);
+      await t.until(`and the box is empty once it arrived (${name})`, async () => await value() === '', 2500);
+      await page.keyboard.press('Enter'); await sleep(200);
+      ok(`nothing is sent twice after ${name}`, sent.join() === 'one', sent.join());
+      await box.fill('');
+    }
+    refuse = true; sent.length = 0; await box.fill('two'); await gap('x'); await sleep(900);
+    await t.until('a refused message is back once', async () => await value() === 'two' && !await box.evaluate((el) => el.readOnly));
+    refuse = false; sent.length = 0;
+    await page.locator('.write button.main').first().dblclick(); await sleep(900);
+    ok('a double click sends once', sent.join() === 'two' && await value() === '', `${sent} ${await value()}`);
+    // A busy phone draws late: the answer, or a Korean syllable, is there first.
+    await page.evaluate(() => { const later = setTimeout; let held = null; window.setTimeout = (run, ms, ...rest) => (held && ms === 16 ? held.push(run) : later(run, ms, ...rest)); window.hold = (on) => { const all = held; held = on ? [] : null; all?.forEach((run) => later(run)); }; });
+    const hold = (on) => page.evaluate((on) => window.hold(on), on);
+    wait = 0; sent.length = 0; await box.fill('one'); await sleep(100); await box.focus(); await hold(true);
+    await page.keyboard.press('Enter'); await sleep(200); await page.keyboard.type('t'); await hold(false);
+    await t.until('an answer before the next draw leaves nothing either', async () => await value() === '' && !await box.evaluate((el) => el.readOnly));
+    await page.keyboard.press('Enter'); await sleep(200);
+    ok('and nothing is sent again', sent.join() === 'one', sent.join());
+    if (opt.browser === 'chromium') {
+      const cdp = await t.context.newCDPSession(page), compose = (text) => cdp.send('Input.imeSetComposition', { text, selectionStart: 1, selectionEnd: 1 });
+      wait = 400; sent.length = 0; await box.fill('둘'); await sleep(100); await box.focus(); await hold(true); await page.keyboard.press('Enter');
+      await compose('ㅎ'); await compose('하'); await hold(false); await sleep(100); await cdp.send('Input.insertText', { text: '한' }); await sleep(700);
+      await cdp.send('Input.insertText', { text: '글' }); await sleep(100); await page.keyboard.press('Enter'); await sleep(700);
+      ok('a syllable begun too early does not hold the field', sent.join() === '둘,글' && await value() === '', `${sent} ${await value()}`);
+    }
+    return [home, f];
+  },
+  async lateShell(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true });
+    const { page } = t;
+    let hold = 700;
+    const terminal = []; let seq = 0, cols = 80, rows = 24;
+    await page.route('**/projects/*/terminal', (route) => {
+      const body = route.request().postDataJSON(); terminal.push(body.action);
+      const pane = 'b'.repeat(32);
+      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      return route.fulfill({ json: body.action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }] } :
+        { result: 'ok', pane, seq, screen: 'demo $', program: 'shell', x: 6, y: 0, cols, rows } });
+    });    await page.route('**/terminal.js*', async (route) => { await sleep(hold); await route.fallback().catch(() => {}); });
+    const box = page.locator('.write textarea').first(), at = () => page.evaluate(() => document.activeElement.className || document.activeElement.tagName);
+    await box.click(); await page.keyboard.press('Control+Backquote');
+    await page.locator('.console').first().waitFor(); await sleep(200);
+    await box.click(); await page.keyboard.type('hello ');
+    await t.until('the terminal is ready', async () => await page.locator('.xterm-helper-textarea').count() === 1);
+    await sleep(300); await page.keyboard.type('there');
+    ok('a terminal that is ready late leaves the keys in the message', await box.inputValue() === 'hello there', `${await box.inputValue()} · ${await at()}`);
+    await box.fill(''); await page.reload(); await box.waitFor(); await sleep(400);
+    if (await page.locator('.console').count()) { await box.click(); await page.keyboard.press('Control+Backquote'); await sleep(300); }
+    await box.click(); await page.keyboard.press('Control+Backquote');
+    await t.until('and takes them when nothing else was chosen', async () => (await at()).includes('xterm'));
+    return [home, f];
+  },
+  /// A login clears the storage of the whole address. What was written in any tab stays.
+  async twoTabs(browser) {
+    const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
+    const box = page.locator(".write textarea").first(), value = () => box.inputValue();
+    const enter = (tab) => { const code = home.code("--control"); return Promise.all([tab.waitForResponse((r) => r.url().endsWith("/api/v1/login")), tab.goto(`${f.base}/#login=${code}`)]); };
+    await box.fill("a long thought");
+    await page.evaluate((p) => { sessionStorage.setItem(`oms-notes ${p}`, '"a note"'); sessionStorage.setItem(`oms-outbox ${p}`, '["later"]'); }, project);
+    const mine = () => page.evaluate((p) => [sessionStorage.getItem(`oms-notes ${p}`), sessionStorage.getItem(`oms-outbox ${p}`)].join(" "), project);
+    const other = await t.context.newPage(); await enter(other);
+    await sleep(600); ok("the login of another tab leaves the notes here", await mine() === '"a note" ["later"]', await mine());
+    await page.reload(); await box.waitFor();
+    await t.until("and the draft, over a reload", async () => await value() === "a long thought", 3000);
+    ok("nothing was sent", pis.every((p) => !p.got.length)); await other.close();
+    return [home, f];
+  },
   async teamdesk(browser) {
     const { home, f, t, pi, pis, project } = await talking(browser, { terminal: true, together: true });
     const { page } = t;
@@ -4684,6 +4827,12 @@ esac
     const { page } = t;
     const dialog = page.locator("#desk");
     const choose = (name) => dialog.getByRole("button", { name, exact: true }).first().click();
+    const keeps = async (name, text) => {
+      let asked = 0;
+      page.once("dialog", (d) => { asked++; return d.dismiss(); });
+      await dialog.locator("textarea").first().press("Escape"); await sleep(100);
+      ok(`${name}: Escape asks before edited text is lost`, asked === 1 && await dialog.locator("textarea").first().inputValue() === text);
+    };
     const open = async (label) => {
       await page.locator(".talk .down").click();
       await page.locator("#about").getByRole("button", { name: "Conversation tools", exact: true }).click();
@@ -4885,6 +5034,7 @@ esac
     await open("Editable queue");
     await dialog.getByRole("button", { name: "↓", exact: true }).first().click();
     await dialog.locator("textarea").first().fill("edited");
+    await keeps("Editable queue", "edited");
     await dialog.getByRole("button", { name: "Remove", exact: true }).last().click();
     page.once("dialog", (d) => d.accept());
     await choose("Save queue");
@@ -4896,26 +5046,30 @@ esac
       return worker.unregister();
     }));
     const sent = [];
-    await page.route("**/api/v1/sessions/*/send", (r) => { sent.push(r.request().postDataJSON()); return r.fulfill({ json: { result: "handed" } }); });
+    await page.route("**/api/v1/sessions/*/send", (r) => { const ask = r.request().postDataJSON(); sent.push(ask); return r.fulfill({ json: ask.target.model === "second/model" ? { result: "refused", why: "it compacts" } : { result: "handed" } }); });
     pis[1].put({ state: "idle", project_id: project, directory: one, model: "second/model" });
     pi.put({ state: "idle", model: "first/model" });
     await page.reload();
     await t.says("Which file is it?");
     await open("Ask two models");
     await dialog.locator("textarea").fill("Compare this question");
+    await keeps("Ask two models", "Compare this question");
     page.once("dialog", (d) => d.accept());
     await choose("Send to both");
     await t.until("two targeted sends", async () => sent.length === 2);
+    await t.until("each outcome is told in words", async () => { const all = await dialog.innerText(); return all.includes("first/model: Pi has it.") && all.includes("second/model: Not sent: it compacts."); });
     ok("distinct tokens and models, same prompt", sent[0]?.id !== sent[1]?.id && sent.every((s) => s.text === "Compare this question") && new Set(sent.map((s) => s.target.model)).size === 2);
     await choose("Close");
     const draft = page.locator(".write textarea"); await draft.fill("Preserve this draft");
     const old = page.locator(".entries > .user").last(); await old.hover();
     await old.getByRole("button", { name: "Edit and resend" }).click();
     await dialog.locator("textarea").fill("Edited question");
+    await keeps("Edit and resend", "Edited question");
     page.once("dialog", (d) => d.dismiss()); await choose("Send");
     ok("edited request needs confirmation", sent.length === 2);
     page.once("dialog", (d) => d.accept()); await choose("Send");
     await t.until("edited question sent as one targeted turn", async () => sent.length === 3 && sent[2].target.model === "first/model" && sent[2].text === "Edited question");
+    await t.until("and told in words", async () => (await dialog.innerText()).includes("Pi has it."));
     await choose("Close");
     ok("separate draft preserved", await draft.inputValue() === "Preserve this draft");
     await open("Project files"); await choose("a.txt"); await choose("Pin beside chat");
@@ -6453,12 +6607,23 @@ esac
     await row.focus();
     f.cut(true);
     await t.until("a lost connection is told", lost, 20_000);
+    // Its seconds change all the time, and an alert would be read out each time.
+    ok("the seconds without a connection are not read out", await page.locator("#main").getByText("No connection for").evaluate((e) => !e.closest("[role=alert], [role=status], [aria-live]")));
+    ok("that it is lost is said once", (await page.locator("#said").textContent()).startsWith("Connection lost"));
     ok("the focus stays", await row.evaluate((e) => e === document.activeElement));
     f.cut(false);
     await t.until("and when it is back", async () => !(await lost()), 40_000);
     ok("the focus stays then too", await row.evaluate((e) => e === document.activeElement));
     await t.go("#/session/s-open");
     await t.until("the text is there", async () => (await box.inputValue()) === "half a thought");
+    // Tailscale answers 502 for a server that is away, and that is a lost connection as well.
+    const proxy = (r) => r.fulfill({ status: 502, contentType: "text/plain", body: "" });
+    await page.route("**/api/v1/**", proxy);
+    f.cut(true); f.cut(false);
+    await t.until("a 502 from a proxy is a lost connection", lost, 20_000);
+    ok("told once", !(await t.main()).includes("502"));
+    await page.unroute("**/api/v1/**", proxy);
+    await t.until("and it comes back by itself", async () => !(await lost()), 40_000);
     await box.click();
     const el = await box.elementHandle();
     await home.down();
@@ -6825,6 +6990,8 @@ esac
     await list.getByText("Topic 12:", { exact: false }).tap();
     await t.until("touch chooses by question text", async () => !await list.count() && (await active.getAttribute("aria-label")).includes("Topic 12:"));
     await page.setViewportSize({ width: 800, height: 740 });
+    const off = await page.locator(".model-pick").evaluate((el) => { const mid = (e) => { const r = e.getBoundingClientRect(); return (r.top + r.bottom) / 2; }; return el.querySelector(".model-effort") ? "has an effort" : Math.abs(mid(el) - mid(el.querySelector(".model-name"))); });
+    ok("a model without an effort stands in the middle of its button", off < 1, off);
     ok("the keyboard reaches the actions of an older message", await page.locator(".entries > li .message-action").first().evaluate((el) => { el.focus(); return document.activeElement === el && el.closest("li").matches(":not(:nth-last-child(-n+2))") && el.getBoundingClientRect().width > 20; }));
     await page.setViewportSize({ width: 1080, height: 740 });
     await page.locator('.talk .top button[data-tab="agents"]').click();

@@ -172,6 +172,8 @@ accounts any of them can have the port then. The cookie that it gets opens nothi
 what it serves can stay in your browser and read along once OMS is back. Each login with a code
 clears what the browser kept for the address; an open page goes on until you reload it, also one
 through which you logged in. If you did open it, log in with a new code and then reload the page.
+The page you log in through puts back what you made in it: drafts, project notes, task boards,
+saved conversations, templates, favourites and your settings.
 
 A logout also removes from the browser what you wrote and did not send.
 

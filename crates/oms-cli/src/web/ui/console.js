@@ -20,6 +20,9 @@ const bytes = new TextEncoder();
 const validFrame = (r) => [r.x, r.y, r.cols, r.rows].every(Number.isSafeInteger) && r.x >= 0 && r.y >= 0 && r.x < r.cols && r.y < r.rows
   && r.cols <= 300 && r.rows <= 100 && !/[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]|\x1b(?!\[[0-9;:]{0,64}m)/.test(r.screen);
 
+// A terminal that is ready late must not take the keys of a field somebody chose meanwhile.
+let elsewhere = false;
+globalThis.document?.addEventListener?.("click", (e) => { elsewhere = Boolean(e.target.closest?.("textarea, input")); }, true);
 const size = (mib) => (typeof mib !== "number" ? tr("unknown") : mib < 1024 ? `${mib} MiB` : `${(mib / 1024).toFixed(1)} GiB`);
 const free = (left, all) => `${size(left)} of ${size(all)}`;
 const percent = (n) => (typeof n === "number" ? `${n}%` : tr("unknown"));
@@ -335,7 +338,7 @@ export class Console {
     this.look(tab === "agents" ? this.savedRun ?? null : null);
     if (tab === "agents") this.savedRun = null;
     this.chose = !restore && !this.id;
-    if (!restore) this.saveLayout();
+    if (!restore) { elsewhere = false; this.saveLayout(); }
     // Only a deliberate Terminal selection (including /terminal) may start a shell.
     if (!restore && tab === "terminal" && !this.error) {
       if (!this.pane) return this.firstShell();
@@ -841,7 +844,7 @@ export class Console {
         this.schedule();
       }, (message) => this.pasteHint(message), (lines, x, y) => this.scroll(lines, x, y));
       if (this.frame) this.display.paint(this.frame);
-      if (!this.passive) this.display.focus();
+      if (!this.passive && !elsewhere) this.display.focus();
     }).catch(() => { if (slot === this.slot) this.warn(tr("Could not load the terminal. Close and reopen the panel.", "터미널을 불러오지 못했습니다. 패널을 닫고 다시 여세요.")); });
   }
 
@@ -1005,7 +1008,7 @@ export class Console {
       return reply;
     }
     if (!reply || reply.result !== "ok" || reply.program !== "shell" || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
-        || (value.pane && value.pane !== reply.pane)) throw new Error("the answer of the server cannot be read");
+        || (value.pane && value.pane !== reply.pane)) throw new Error(tr("the answer of the server cannot be read", "서버 응답을 읽을 수 없습니다"));
     return reply;
   }
 

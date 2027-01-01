@@ -296,6 +296,9 @@ const DONE = ["delivered", "begun"];
 const TOLD = ["in_prompt", "acknowledged"];
 /// What was not taken: the text goes back into the box.
 const NOT = ["refused", "rejected", "unsupported"];
+/// What became of a text that was sent without a box.
+export const outcome = ({ result, why }) => result === "elsewhere" ? tr("Not sent: another conversation is open there now.", "전송되지 않았습니다. 지금은 다른 대화가 열려 있습니다.")
+  : NOT.includes(result) ? tr(`Not sent: ${sentence(why)}.`, `전송되지 않았습니다: ${sentence(why)}.`) : said({ state: result, why })[1];
 
 const random = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 /// Only OMS itself can say that nothing was sent: before that it answers 503, and 504 after it.
@@ -457,6 +460,7 @@ export class Box {
     if (this.enqueue) {
       const text = r.draft;
       this.enqueuing = true;
+      if (this.el) this.el.readOnly = true; // as in send()
       try {
         if (r.pictures?.length || bytes(text) > 4096) throw Error(tr('Queue accepts text up to 4 KiB. Your draft is unchanged.', '대기열에는 4 KiB 이하의 글만 담을 수 있습니다. 초안은 유지됩니다.'));
         const result = await this.enqueue(text);
@@ -504,6 +508,8 @@ export class Box {
     if (update) Object.assign(r, update);
     if (update && !snapshot) this.insert = this.past = null;
     flying.add(m.id);
+    // Until the next draw the sent words still stand in the field. A key would make them a draft again.
+    if (this.el) this.el.readOnly = true;
     if (update) this.goes();
     this.draw();
     return this.deliver(r, m, snapshot);
@@ -745,7 +751,7 @@ export class Box {
         h("div.lead", { "data-key": "lead" }, this.twice && h("label.add", { title: tr("Add files or pictures · files up to 8 MiB", "파일·사진 첨부 · 파일당 최대 8 MiB") }, icon('attach'),
           h("input", { type: "file", multiple: true, "aria-label": tr("Add files or pictures", "파일·사진 첨부"), disabled: !canAdd,
             onchange: (e) => { this.add(e.target.files); e.target.value = ""; } }))),
-        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way || (this.target && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
+        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way || this.enqueuing || (this.target && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
           "aria-description": this.twice ? tr("Enter sends. Ctrl+Enter or Shift+Enter adds a new line.", "Enter로 전송합니다. Ctrl+Enter나 Shift+Enter로 줄을 바꿉니다.") : null,
           oninput: (e) => {
             const { r } = this;
