@@ -4815,6 +4815,24 @@ esac
     return [home];
   },
 
+  /// A run that was cut off counts as failed on the overview, so the failures of a project show it too. A worker
+  /// that has said nothing yet is told in the language of the page.
+  async cutOff(browser) {
+    const { home, one, ids } = seeded();
+    home.copy(ids.failed, "rcut1", { task: "Cut off half way", status: "interrupted", error: { kind: "interrupted", message: "the owner ended" } });
+    home.copy(ids.live, "rlive2", { task: "Says nothing yet", activity: null });
+    const code = await home.up(), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t;
+    await page.evaluate(() => localStorage.setItem("oms-appearance", JSON.stringify({ lang: "ko" }))); await page.reload();
+    await t.go(`#/project/${(await t.api("/projects")).projects.find((p) => p.root === one).id}`);
+    const row = page.locator("main .row.at", { hasText: "Says nothing yet" }); await row.waitFor();
+    ok("a worker without a word is told in Korean", (await row.innerText()).includes("실행 중") && !(await row.innerText()).includes("running"), await row.innerText());
+    const history = page.locator(".journal", { hasText: "실행 기록" }); await history.locator("summary").first().click();
+    await history.getByRole("button", { name: "실패만 보기" }).click();
+    await t.until("the others are gone", async () => await history.locator(".row", { hasText: "Review the parser" }).count() === 0, 3000);
+    ok("the failures of a project show a run that was cut off", await history.locator(".row", { hasText: "Cut off half way" }).count() === 1, await history.innerText());
+    return [home];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
@@ -6696,6 +6714,15 @@ esac
     await phone.until("and they can be pressed", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Question 2"), 2000);
     await touched.evaluate(() => document.activeElement.blur()); await entry("Question 2").evaluate((e) => e.scrollIntoView({ block: "center" })); await tap(entry("Answer 3").locator(".report"));
     await phone.until("until something else is touched", async () => !await shown("Question 2"), 2000);
+    // A press takes a moment, and a reply grows meanwhile.
+    const write = (lines) => { pi.live = { text: "Being written. ".repeat(lines * 12), cut: 0 }; pi.touch(); }, written = () => touched.locator(".entries, .talk").first().evaluate((e) => e.innerText.split("Being written.").length);
+    pi.put({ state: "working" }); write(1); await touched.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+    await phone.until("a reply begins", async () => await written() > 10, 3000); await sleep(300);
+    const quote = entry("Answer 5").locator(".message-tools button").nth(1), stood = await quote.boundingBox();
+    await touched.mouse.move(stood.x + stood.width / 2, stood.y + stood.height / 2); await touched.mouse.down();
+    write(4); await sleep(250); await touched.mouse.up();
+    await phone.until("a press meets its button while a reply grows", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Answer 5"), 2000);
+    await phone.until("which goes on after it", async () => await written() > 40, 2000);
     pi.say("assistant", "Every word up to the end of a line can be read. ".repeat(12)); await t.until("a long reply", async () => (await page.locator(".entries > li").last().innerText()).includes("Every word"));
     const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
     const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);
@@ -8085,6 +8112,9 @@ esac
     await t.until('mixed and local groups share one project', async () => await nav.locator('.split-group .proj-session').count() === 6);
     await nav.locator('.proj-toggle').click();
     ok('collapsed count excludes the already visible mixed group', (await nav.locator('.proj-status').innerText()).trim() === '4');
+    const told = async (lang) => { await page.evaluate((lang) => localStorage.setItem('oms-appearance', JSON.stringify({ ...JSON.parse(localStorage.getItem('oms-appearance') || '{}'), lang })), lang); await page.reload(); await nav.locator('.proj-status').waitFor(); return nav.locator('.proj-status').evaluate((e) => `${e.title}|${e.ariaLabel}`); };
+    const korean = await told('ko'); await told('en');
+    ok('and says in the language of the page what goes on there', /[가-힣]/.test(korean) && !/[a-z]/i.test(korean), korean);
     await nav.locator('.proj-toggle').click();
     mixed = false;
     await page.evaluate(() => sessionStorage.removeItem('oms-split-layout')); await page.reload();

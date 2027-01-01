@@ -279,8 +279,8 @@ export function keepCollapsedProjects() {
 function activity(p, list) {
   const runs = p.now?.counts?.running || 0;
   const by = Map.groupBy(list, sessionState);
-  const labels = [...by].map(([state, items]) => `${items.length} ${known(state)}`);
-  if (runs) labels.push(some(runs, "run"));
+  const labels = [...by].map(([state, items]) => tr(`${items.length} ${known(state)}`, `${stateLabel(state)} ${items.length}개`));
+  if (runs) labels.push(tr(some(runs, "run"), `실행 ${runs}건`));
   const status = ['asking', 'busy', 'compacting', 'working'].find(key => by.has(key));
   const shape = status ? STATES[status][1] : runs ? 'half' : 'ring';
   const label = labels.join(", ");
@@ -651,7 +651,7 @@ export function runRow(run) {
 export const liveRow = (r) => line("a.row.at.alone", { href: to.run(r.id), "data-key": r.id }, {
   text: command(r) ? h("code", null, first(r.task) || r.id) : first(r.task) || tr("no task text", "작업 설명 없음"),
   // The last line that a command printed says little without the others.
-  meta: !command(r) && [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || known(r.status))],
+  meta: !command(r) && [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || stateLabel(r.status))],
   side: h("span.age", null, span(now() - r.at)),
 });
 
