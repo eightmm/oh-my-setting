@@ -696,6 +696,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       node.addEventListener("focusin", enter); node.addEventListener("click", enter, true);
       node.append(host); tabs.append(button); grid.append(node);
       if (!adopt) { side.of(s.project_id ?? null); side.render(primary.allowed(s), s.id, false); }
+      if (tab === 'terminal') side.returningShell(s, restore);
       const owner = source.view ?? primary;
       const valid = () => open() && panels.get(utility)?.side === side && !owner.summary().error && owner.summary().row?.boot === s.boot;
       side.layouts = owner.layouts;
@@ -1474,6 +1475,10 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     ...controls(current), refresh, dismiss, remove: removeHome,
     solo: () => !!primary.initialTool && count() === 1,
     owns: side => toolPanes().some(p => p.side === side),
+    rememberShell() {
+      const terminal = panels.get(toolKey('terminal'));
+      terminal?.side.rememberShell(terminal.source.s);
+    },
     detach(s) {
       const p = panels.get(s.id);
       if (!p) return false;

@@ -265,7 +265,7 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 #desk:has(.session-options)::backdrop { background: #0001; }
 #desk:has(.session-options) .desk-title { margin: 0 0 4px 10px; }
 #desk:has(.session-options) .session-label { margin: 0 10px 6px; font-size: 13px; color: var(--dim); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-#desk:has(.session-options), :root :is(#computer, #clusters, #plans, .about, .delivery-options, .model-picker)[popover]:popover-open {
+#desk:has(.session-options), :root :is(#computer, #clusters, #plans, .about, .delivery-options, .shell-menu, .model-picker)[popover]:popover-open {
   position: fixed; inset: var(--menu-y, 8px) auto auto var(--menu-x, 8px); margin: 0;
   max-width: var(--menu-width, calc(100vw - 16px)); max-height: var(--menu-height, calc(100dvh - 16px));
   overflow: auto; overscroll-behavior: contain;
@@ -1264,14 +1264,6 @@ main:has(> [data-key=lost]:not(:empty)) > .with-console { margin-top: 0; }
   .split-bar { flex: none; }
   .split-bar > :not(.split-attention) { display: none; }
 }
-@container conversations (width >= 620px) {
-  [data-tiny-view] .split-tool.chosen .console.shell-panel:has(.programs) {
-    --shell-tools: min(48%,410px);
-    grid-template-columns: 206px minmax(0,1fr) var(--shell-tools);
-    .programs { position: absolute; right: 0; top: 0; width: var(--shell-tools); height: 47px; padding-inline: 3px; }
-    .programs :is(button,summary) { padding-inline: 6px; }
-  }
-}
 /* Keep the selected tab, not a second sticky heading over the composer. */
 [data-tiny-view] .with-splits .talk:has(.write textarea:focus) > .top { display: none; }
 [data-short-view] .with-splits:has(.talk textarea:focus):has(.split-attention[hidden]) .split-bar { display: none; }
@@ -1287,7 +1279,6 @@ main:has(> [data-key=lost]:not(:empty)) > .with-console { margin-top: 0; }
 #desk textarea { width: 100%; padding: 12px; resize: vertical; }
 #desk .shell-excerpt { height: min(38dvh, 420px); margin: 12px 0 6px; background: #111317; color: #e4e7ed; font: 13px/1.45 var(--mono); white-space: pre; tab-size: 4; }
 #desk .shell-excerpt:read-only { border-color: var(--accent); }
-.programs .share-screen { justify-content: center; padding-inline: 6px; min-width: 32px; }
 #desk input { flex: 1; min-width: 0; }
 #desk .tools { display: flex; flex-wrap: wrap; margin: 10px 0; gap: 6px; }
 #desk label.tools, .desk-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -2278,7 +2269,9 @@ main:has(.console) { max-width: none; }
 .console.shell-panel { background: #111317; }
 .shell-panel .console-body { container-type: size; gap: 0; padding: 0; overflow: visible; }
 .shell-panel .note { margin: 14px; }
-.programs { container-type: inline-size; display: flex; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--line); }
+.shell-panel .console-head { flex: none; padding-block: 0; }
+.shell-title, .programs { flex: 1; min-width: 0; }
+.programs { container-type: inline-size; display: flex; align-items: center; }
 .programs button, .programs summary { display: flex; align-items: center; min-height: 36px; font-size: 13px; border-radius: 0; border: 0; background: transparent; color: var(--dim); padding-inline: 10px; }
 .shells { display: flex; overflow-x: auto; min-width: 0; scrollbar-width: thin; }
 .shell-tab { display: flex; flex: none; align-items: center; }
@@ -2295,14 +2288,26 @@ main:has(.console) { max-width: none; }
 }
 .programs button.new-shell { font-size: 20px; min-width: 36px; padding-inline: 8px; justify-content: center; }
 .programs button[aria-pressed=true] { color: var(--ink); }
-.programs select { margin-left: auto; flex: none; min-height: 30px; padding: 2px 4px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--ink); cursor: pointer; }
-.programs details { position: relative; }
-@media (max-width: 400px) {
-  .programs { padding-inline: 3px; }
-  .programs button, .programs summary { padding-inline: 6px; }
+.programs .shell-settings { margin-left: auto; flex: none; justify-content: center; width: 34px; padding: 0; border-radius: 7px; }
+.shell-menu { width: 290px; padding: 7px; background: var(--sheet); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 8px 26px #0004; font-size: 13px; overflow-wrap: anywhere; }
+.shell-menu button, .shell-menu label { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; text-align: left; color: var(--ink); border-radius: 6px; padding: 4px 9px; }
+.shell-menu .shell-owner { color: var(--dim); font-size: 12px; border-bottom: 1px solid var(--line); }
+.shell-menu select { margin-left: auto; min-height: 30px; padding: 2px 6px; color: var(--ink); background: var(--press); }
+.shell-menu details { border-top: 1px solid var(--line); margin-top: 4px; }
+.shell-menu details p, .shell-menu code { display: block; padding: 6px 9px; }
+.shell-docks { display: flex; gap: 4px; margin: 4px 0; }
+.shell-docks button { justify-content: center; }
+.shell-docks button[aria-pressed=true] { background: var(--press); color: var(--accent); }
+.shell-panel .console-head :is(button, summary):hover { background: var(--press); color: var(--ink); }
+@media (max-width: 1000px), (max-height: 659px) { .shell-docks { display: none; } }
+@container conversations (width < 740px) { .shell-docks { display: none; } }
+@media (pointer: coarse), (max-width: 1000px) {
+  .shell-panel .console-head :is(button, summary) { min-height: 44px; min-width: 44px; }
 }
-.programs details > div { position: absolute; top: 100%; right: 0; background: var(--sheet); width: min(288px, 85vw); max-height: calc(100cqh - 48px); overflow: auto; overflow-wrap: anywhere; padding: 14px; border: 1px solid var(--line); border-radius: 12px; z-index: 8; }
-.programs code { display: block; margin-top: 10px; }
+@container (width < 148px) {
+  .shell-tab button { padding-inline: 4px; }
+  .programs .new-shell { min-width: 28px; padding-inline: 4px; }
+}
 .term-welcome { margin: auto; display: grid; justify-items: center; gap: 8px; padding: 12px; text-align: center; max-height: 100%; overflow: auto; }
 .term-welcome :is(p, details) { max-width: 36ch; font-size: 13px; color: var(--dim); }
 .term-welcome summary { color: var(--accent); cursor: pointer; }

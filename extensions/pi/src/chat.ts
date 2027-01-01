@@ -691,7 +691,9 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			if (ask.rows != null) {
 				const rows = ask.rows;
 				if (ask.version !== version || !Array.isArray(rows) || rows.length > 8 || rows.some((s) => !isText(s, 4096) || /^[!/]/.test(s.trim()))) return error("unsupported", "Queue changed or invalid. Reopen it.");
-				if (rows.length && (!here.model || doing(here).state !== "working" || !running || compacting)) return error("unsupported", "Add or edit follow-ups during a working turn.");
+				const state = doing(here);
+				const during = compacting && !prompting && !host.busy() && !choosing && !here.signal?.aborted;
+				if (rows.length && (!here.model || !(during || (state.state === "working" && running)))) return error("unsupported", "Add or edit follow-ups during a working turn or compaction.");
 				pending = rows;
 				version = randomBytes(16).toString("hex");
 				armed = rows.length && here.model ? { turn: self.turn, model: modelName(here.model) } : undefined;
@@ -871,12 +873,23 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		return undefined;
 	});
 	pi.on("session_before_tree", () => { starting = false; });
+	let beforeTurn = false;
 	pi.on("session_before_compact", ({ reason }) => {
+		beforeTurn = starting && !running && reason !== "manual";
 		starting = false;
 		compacting = reason;
 	});
-	pi.on("session_compact", () => { compacting = undefined; });
-	pi.on("session_compact_failed", () => { compacting = undefined; });
+	pi.on("session_compact", () => {
+		const manual = compacting === "manual";
+		compacting = undefined;
+		// Pi can compact after input, before the new turn gets its number.
+		if (beforeTurn && armed?.turn === self.turn) armed.turn++;
+		if (manual && !running) drain();
+	});
+	pi.on("session_compact_failed", () => {
+		compacting = undefined;
+		armed = undefined;
+	});
 	// Not `agent_start`, which comes again for each retry.
 	pi.on("before_agent_start", async (event) => {
 		// An extension loaded later held the message until Pi had left the session. Nothing can stop
@@ -886,7 +899,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		if (m && (await over()) && m.state === "lost") await new Promise(() => {});
 		if (!here) return;
 		self.turn++;
-		if (armed?.expected && armed.expected !== m?.id) armed = undefined;
+		if (armed && (armed.turn !== self.turn || (armed.expected && armed.expected !== m?.id))) armed = undefined;
 		finished = false;
 		running = true;
 		starting = false;
@@ -942,27 +955,36 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		tools.delete(event.toolCallId);
 		self.rev++;
 	});
+	function drain() {
+		const task = armed;
+		if (!task) return;
+		const same = () => armed === task && here && task.turn === self.turn && host.session() === session && here.model && modelName(here.model) === task.model;
+		// Pi clears isCompacting after all session_compact handlers have returned.
+		const release = async (left: number) => {
+			if (armed !== task || compacting) return;
+			if (here && same() && !here.isIdle() && left) {
+				setTimeout(release, 100, left - 1).unref();
+				return;
+			}
+			try {
+				const ready = () => same() && here && !prompting && !compacting && idle(here);
+				if (!here || !ready() || await host.barred(here) || !ready()) return;
+				const expected = randomBytes(16).toString("hex");
+				const reply = send(here, { id: expected, text: pending[0], when: "now" }, undefined, false);
+				if (!("state" in reply) || reply.state !== "handed") return;
+				pending.shift();
+				version = randomBytes(16).toString("hex");
+				if (pending.length) armed = { turn: task.turn + 1, model: task.model, expected };
+			} catch { /* Never retry a possibly sent item. */ }
+			finally { if (armed === task && !compacting) armed = undefined; }
+		};
+		setImmediate(release, 100);
+	}
 	pi.on("agent_settled", (event, ctx) => {
 		look(ctx, true);
 		if (!event.aborted) void push?.notify();
-		const task = armed;
-		armed = undefined;
-		if (task && !event.aborted && finished && task.turn === self.turn) {
-			const ticket = version;
-			// Let Pi leave the settling callback before starting another turn.
-			setImmediate(async () => {
-				try {
-					const ready = () => here && version === ticket && task.turn === self.turn && host.session() === session && here.model && modelName(here.model) === task.model && idle(here) && !compacting;
-					if (!here || !ready() || await host.barred(here) || !ready()) return;
-					const expected = randomBytes(16).toString("hex");
-					const reply = send(here, { id: expected, text: pending[0], when: "now" }, undefined, false);
-					if (!("state" in reply) || reply.state !== "handed") return;
-					pending.shift();
-					version = randomBytes(16).toString("hex");
-					if (pending.length) armed = { turn: task.turn + 1, model: task.model, expected };
-				} catch { /* Keep the remaining list paused; never retry a possibly sent item. */ }
-			});
-		}
+		if (event.aborted || !finished) armed = undefined;
+		else drain();
 		running = false;
 		live = undefined;
 		tools.clear();

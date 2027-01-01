@@ -1988,7 +1988,9 @@ test("compaction is visible even during a turn, then leaves a folded summary", a
   t.after(view.close);
   state.session = { ...state.session, state: "busy", compacting: "manual" };
   await look();
-  assert.match(draw().textContent, /Compacting context… Manual request\. Wait before sending\./);
+  assert.match(draw().textContent, /Compacting context… Manual request\./);
+  assert.ok(button(draw(), 'Edit queue'));
+  assert.ok(button(draw(), 'Queue'));
   state.session = { ...state.session, state: "working", compacting: "overflow" };
   await look();
   assert.equal(draw().find("standing")[0].textContent, "compacting");

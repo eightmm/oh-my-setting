@@ -1477,6 +1477,33 @@ esac
     return [home, f];
   },
 
+  async compactqueue(browser) {
+    const { t, pi, home, f } = await talking(browser);
+    const page = t.page, box = page.locator('.write textarea');
+    const rows = ['first'];
+    let paused = false;
+    await page.route('**/api/v1/sessions/*/queue', (r) => {
+      const req = r.request().postDataJSON();
+      if (req.rows) {
+        ok('queue update is versioned and scoped', req.version === '1'.repeat(32) && req.at.boot && Number.isInteger(req.at.turn));
+        rows.splice(0, rows.length, ...req.rows);
+      }
+      return r.fulfill({ json: { result: 'ok', rows, version: '1'.repeat(32), paused } });
+    });
+    for (const [state, compacting] of [['busy', 'manual'], ['working', 'threshold']]) {
+      pi.put({ state, compacting });
+      await t.says('Compacting context…', 'compacting');
+      await box.fill(compacting);
+      await box.press('Enter');
+      await t.until('queued, not sent directly', async () => rows.at(-1) === compacting && await box.inputValue() === '');
+    }
+    paused = true;
+    await box.fill('keep draft');
+    await box.press('Enter');
+    await t.says('Check the editable queue', 'paused list is not rearmed');
+    ok('keeps prior order and unsent draft', rows.join() === 'first,manual,threshold' && !pi.got.length && await box.inputValue() === 'keep draft');
+    return [home, f];
+  },
   async chat(browser) {
     const { home, f, t, pi } = await talking(browser);
     pi.put({ state: "working", compacting: "threshold", context: { used: 90000, window: 100000 } });
@@ -2566,12 +2593,12 @@ esac
     const text = paths.map(p => `diff --git a/${p} b/${p}\n--- a/${p}\n+++ b/${p}\n@@ -1 +1,75 @@\n-before\n` + '+after\n'.repeat(75)).join('');
     await page.route('**/changes/first/patch', r => r.fulfill({ json: { change, tree: 'known', files, text, cut: 0 } }));
     const actions = [];
-    let cols = 80, rows = 24, seq = 0;
+    let cols = 80, rows = 24, seq = 0, second = 'e'.repeat(32);
     await page.route('**/projects/*/terminal', r => {
       const { action, ...size } = r.request().postDataJSON(); actions.push(action);
-      const pane = 'd'.repeat(32);
+      const pane = size.pane ?? 'd'.repeat(32);
       if (action === 'resize') { seq++; cols = size.cols; rows = size.rows; }
-      return r.fulfill({ json: action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }] } :
+      return r.fulfill({ json: action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }, { slot: 2, pane:second, seq }] } :
         { result: 'ok', pane, seq, screen: 'demo $', program: 'shell', x: 6, y: 0, cols, rows } });
     });
     await page.reload();
@@ -2597,7 +2624,27 @@ esac
     await t.until('four independent tools, no grouped tabs', async () => await page.locator('.split-tool:visible').count() === 4 && !(await page.locator('.console-head .ways').count()));
     if (opt.out) await page.screenshot({path:join(opt.out,'independent-tools.png')});
     for (const kind of ['review','agents','project']) await page.locator(`[data-tool=${kind}] .dismiss`).click();
+    const settings = panel.locator('.shell-settings');
+    ok('one compact shell row above the terminal', await panel.evaluate(el => {
+      const head = el.querySelector('.console-head'), body = el.querySelector('.console-body');
+      return head.offsetHeight <= 42 && head.contains(el.querySelector('.programs')) && !head.innerText.includes('shop') && !body.querySelector('.programs');
+    }));
+    await page.setViewportSize({ width:320, height:420 });
+    if (!await panel.isVisible()) await page.locator('.split-tabs button').last().click();
+    await settings.click();
+    const menu = panel.locator('.shell-menu:popover-open');
+    await menu.locator('summary').click();
+    await t.until('shell settings fit a short phone screen', async () => menu.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight && el.scrollWidth <= el.clientWidth;
+    }));
+    await menu.locator('summary').click();
+    await page.keyboard.press('Escape');
+    ok('Escape leaves the shell mounted', !await menu.count() && await panel.locator('.term-view').isVisible());
+    await page.setViewportSize({ width:1480, height:920 });
+    await settings.click();
     await panel.locator('.share-screen:enabled').waitFor({ timeout: 4000 });
+    if (opt.out) await page.screenshot({path:join(opt.out,'terminal-settings.png')});
     await panel.locator('[data-action=bottom]').click();
     await t.until('normal bottom terminal leaves a usable composer', async () => {
       const a = await panel.boundingBox(), b = await page.locator('.box .write').boundingBox();
@@ -2613,12 +2660,15 @@ esac
     await t.until('drag increases tray height independently', async () => (await panel.boundingBox()).height >= size.height + 60);
     const chosenHeight = (await panel.boundingBox()).height;
     if (opt.out) await page.screenshot({ path: join(opt.out, 'chat-tray.png') });
+    await settings.click();
     await panel.locator('.share-screen').click();
     await page.getByRole('button', { name: 'Freeze and edit' }).click();
     await page.locator('#desk').getByRole('button', { name: 'Add to draft', exact: true }).click();
     await t.until('frozen terminal text can be drafted without sending', async () => (await page.locator('.write textarea').inputValue()).includes('demo $') && !pi.got.length);
+    await settings.click();
     await panel.locator('[data-action=right]').click();
     await t.until('restored right dock', async () => (await panel.boundingBox()).width < 850 && await grip.getAttribute('aria-orientation') === 'vertical');
+    await settings.click();
     await panel.locator('[data-action=bottom]').click();
     await t.until('return to last height', async () => (await panel.boundingBox()).height === chosenHeight);
     await grip.dblclick();
@@ -2627,6 +2677,25 @@ esac
     await page.locator('.split-layouts:visible').click();
     await page.getByRole('button', { name: 'Reset layout', exact: true }).click();
     await t.until('reset puts the terminal back beside the chat', async () => (await panel.boundingBox()).width < 850 && await panel.locator('[data-action=right][aria-pressed=true]').count() === 1);
+    const secondTab = panel.getByRole('button', { name:'Shell 2', exact:true });
+    await secondTab.click();
+    await t.until('second shell is live', async () => await secondTab.getAttribute('aria-pressed') === 'true' && await panel.locator('.xterm').isVisible());
+    const away = async () => {
+      await t.go('#/session/s-other'); await t.says('go on');
+      actions.length = 0;
+      await t.go('#/session/s-open');
+    };
+    await away();
+    await t.until('return selects the same shell, not the first slot', async () => await secondTab.getAttribute('aria-pressed') === 'true' && await panel.locator('.xterm').isVisible());
+    ok('return only lists, views and fits without stealing keyboard input', actions[0] === 'shells' && actions.includes('view') && actions.every(a => ['shells','view','resize'].includes(a)) && !await panel.locator('.xterm :focus').count());
+    await page.setViewportSize({ width:390, height:760 });
+    await panel.locator('.shell-settings').waitFor();
+    await away();
+    await t.until('phone returns to the same shell without launching one', async () => await panel.locator('.xterm').isVisible() && await secondTab.getAttribute('aria-pressed') === 'true' && !actions.includes('open'));
+    await page.setViewportSize({ width:1480, height:920 });
+    second = 'f'.repeat(32);
+    await away();
+    await t.until('replacement in the same slot is never attached', async () => await secondTab.isVisible() && await panel.locator('.term-welcome').isVisible() && actions.join() === 'shells');
     Object.assign(change, { kind: 'turn', label: 'Message checkpoint', at: 1, left_out: [] });
     await page.setViewportSize({ width: 320, height: 680 });
     await t.go(`#/change/${pi.row.project_id}/first`);
@@ -3606,7 +3675,7 @@ esac
     tool = grid.locator('[data-tool=terminal]');
     await pin.click(); await chats.first().locator('.write textarea').click();
     await page.keyboard.press('Control+Backquote');
-    await t.until('temporary terminal belongs to the selected chat', async () => await tool.locator('.share-screen:enabled').count() === 1 && (await tool.locator('.panel-owner').innerText()).includes(names[0]));
+    await t.until('temporary terminal belongs to the selected chat', async () => await tool.locator('.share-screen:enabled').count() === 1 && (await tool.locator('.shell-owner').textContent()).includes(names[0]));
     await chats.first().locator('.write textarea').click();
     await page.keyboard.press('Control+Backquote');
     await t.until('returning to the same temporary terminal keeps it open', async () => await tool.locator('.term-view').isVisible() && await tool.evaluate(el => el.classList.contains('chosen')));
@@ -3621,13 +3690,16 @@ esac
     await pin.click(); await peer.locator('.top [data-tab=agents]').click();
     await page.keyboard.press('Control+Backquote');
     await t.until('shortcut opens the companion project terminal', async () => await tool.locator('.share-screen:enabled').count() === 1 && (await tool.getAttribute('aria-label')).includes('shop'));
+    await tool.locator('.shell-settings').click();
     await tool.locator('[data-action=bottom]').click();
     await t.until('terminal can use the bottom of a split workspace', async () => (await tool.boundingBox()).width > (await grid.boundingBox()).width * .9 && (await tool.boundingBox()).y > 400);
     if (opt.out) await page.screenshot({ path: join(opt.out, 'bottom-terminal.png') });
     const trayHeight = (await tool.boundingBox()).height;
     await tool.locator('.split-resize').press('ArrowDown');
     await t.until('down shrinks the shared terminal in six chats', async () => (await tool.boundingBox()).height <= trayHeight - 15);
+    await tool.locator('.shell-settings').click();
     await tool.locator('[data-action=right]').click();
+    await tool.locator('.shell-settings').click();
     await t.until('return to the side without leaving the shell', async () => (await tool.boundingBox()).width < 860 && await tool.locator('.share-screen:enabled').isVisible());
     await tool.locator('.share-screen').click();
     await page.locator('#desk .shell-excerpt').waitFor({ timeout: 3000 });
@@ -3641,6 +3713,13 @@ esac
     await page.locator('.split-choices button:not(.search-chats)').first().click();
     await t.until('terminal opens beside five chats only by request', async () => await tool.locator('.term-view').isVisible() && await chats.count() === 5 && terminal.includes('view'));
     if (opt.out) await page.screenshot({ path: join(opt.out, 'split-terminal.png') });
+    const returnTo = page.url().slice(page.url().indexOf('#'));
+    await t.go(`#/project/${project}`);
+    await page.locator('main .split-set header a').waitFor();
+    terminal.length = 0;
+    await t.go(returnTo);
+    await t.until('split restores the existing terminal with five chats, never launching a shell', async () =>
+      await tool.locator('.xterm').isVisible() && await chats.count() === 5 && terminal[0] === 'shells' && terminal.includes('view') && !terminal.includes('open'));
     await tool.locator('.dismiss').click();
     await boardPane.locator('.dismiss').click();
     await boardPane.waitFor({state:'detached'});
@@ -7383,7 +7462,7 @@ esac
       ok("no duplicate or implicit submit", (await screen()).split("붙여넣기").length === 2);
       await page.keyboard.press("Enter");
       await t.until("Enter submits pasted text", async () => (await screen()).includes("붙여넣기31"));
-      const hint = page.locator(".programs + [role=status]");
+      const hint = page.locator('.shell-panel .tty-error[role=status]');
       await paste("\x1b[201~echo BAD");
       await t.until("escape injection refused", async () => (await hint.textContent()).includes("control"));
       await paste("한".repeat(87_382));
@@ -7401,6 +7480,8 @@ esac
       await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { configurable: true,
         value: { readText: async () => "s='한\r\n\r\n\t  글\rend'; [[ $s == $'한\\n\\n\\t  글\\nend' ]] && echo EXACT$((6+2))\n" } }));
       const pasteButton = page.locator(".console").getByRole("button", { name: "Paste text" });
+      const shellSettings = programs.locator('.shell-settings');
+      await shellSettings.click();
       await pasteButton.click();
       if (bracketed === "1") {
         await t.until("Paste button preserves multiple lines", async () => (await screen()).replace(/\s/g, "").includes("EXACT$"));
@@ -7412,6 +7493,7 @@ esac
         ok("no partial paste or Enter", !(await screen()).includes("EXACT"));
       }
       await page.evaluate(() => { navigator.clipboard.readText = async () => { throw new Error("denied"); }; });
+      await shellSettings.click();
       await pasteButton.click();
       await t.until("clipboard denial still permits native paste", async () => (await hint.textContent()).includes("Ctrl+V"));
       await paste("echo FALLBACK$((1+2))");
@@ -7570,7 +7652,7 @@ esac
       const toolbarSize = programs.getByLabel("Shell text size");
       const settingsSize = page.getByLabel("Terminal text", { exact: true });
       const terminalSize = async (label, tag, toolbar = false) => {
-        if (!toolbar) await page.locator(".menu > summary").click();
+        await (toolbar ? shellSettings : page.locator('.menu > summary')).click();
         await (toolbar ? toolbarSize : settingsSize).selectOption({ label });
         ok(`both controls show ${label}`, await settingsSize.inputValue() === await toolbarSize.inputValue());
         await focusTerm();
@@ -7613,11 +7695,12 @@ esac
       ok("viewport resize propagates via stty", Boolean(s3 && s4 && s4[0] < s3[0]), `${s3} -> ${s4}`);
 
       await page.setViewportSize({ width: 320, height: 420 });
+      await shellSettings.click();
       await toolbarSize.selectOption({ label: "140%" });
       ok("the phone shell toolbar keeps the selected size and buttons in view", await programs.evaluate((bar) =>
         bar.scrollWidth <= bar.clientWidth && bar.querySelector(".shells").clientWidth > 48 && bar.querySelector("select").value === "1.4"));
       await programs.locator("summary").click();
-      const help = await programs.locator("details > div").boundingBox();
+      const help = await programs.locator('.shell-menu').boundingBox();
       ok("terminal help fits the short viewport", help.x >= 0 && help.x + help.width <= 320 && help.y + help.height <= 420, JSON.stringify(help));
       await programs.locator("summary").click();
       await toolbarSize.selectOption({ label: "100%" });
@@ -7633,12 +7716,14 @@ esac
       await page.keyboard.press("Enter");
       await t.until("sample to share is visible", async () => (await screen()).includes("SNAP-28"));
       const share = programs.locator(".share-screen");
+      await shellSettings.click();
       await share.click();
       const excerpt = page.locator("#desk .shell-excerpt");
       await t.until("the local preview is live and strips SGR", async () => (await excerpt.inputValue()).includes("SNAP-28") && !(await excerpt.inputValue()).includes("\x1b"));
       const shareOnce = page.getByRole("button", { name: "Send snapshot to Pi" });
       ok("no send until frozen", await shareOnce.isDisabled() && !shared.length && !pi.got.length);
       await page.keyboard.press("Escape");
+      await shellSettings.click();
       await share.click();
       await page.getByRole("button", { name: "Freeze and edit" }).click();
       await excerpt.fill(" \n  ");
