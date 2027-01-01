@@ -862,7 +862,7 @@ export class Console {
       }, (message) => this.pasteHint(message), (lines, x, y) => this.scroll(lines, x, y));
       if (this.frame) this.display.paint(this.frame);
       if (!this.passive && !elsewhere) this.display.focus();
-    }).catch(() => { if (slot === this.slot) this.warn(tr("Could not load the terminal. Close and reopen the panel.", "터미널을 불러오지 못했습니다. 패널을 닫고 다시 여세요.")); });
+    }).catch(() => { if (slot === this.slot) this.warn(tr("Could not load the terminal. Reload the page.", "터미널을 불러오지 못했습니다. 페이지를 새로고침하세요.")); });
   }
 
   // The live screen is a snapshot, not an append-only stream. Read tmux history only on demand.
@@ -1280,7 +1280,7 @@ export class Console {
     doc.page.append(note("quiet", tr("Loading…")));
     this.pending++;
     try {
-      const [{ report }, data] = await Promise.all([import("./report.js"), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
+      const [{ report }, data] = await Promise.all([import("./report.js").catch(() => { throw Error(tr("The viewer could not be loaded. Reload the page.", "보기 도구를 불러오지 못했습니다. 페이지를 새로고침하세요.")); }), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
       if (!this.reports.includes(doc)) return;
       if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error(tr("Unexpected report response.", "보고서 응답이 올바르지 않습니다."));
       // A .md in artifacts is a text receipt, not a restorable docs tab.

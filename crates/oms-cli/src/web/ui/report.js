@@ -141,17 +141,22 @@ function csv(text) {
     table(h("table", null, h("thead", null, h("tr", null, headings)), body)), more);
 }
 
+/// A part that did not come, or is newer than this page, comes only to a page that is loaded again.
+const late = (part) => part.catch(() => {
+  throw Error(tr("The viewer could not be loaded. Reload the page.", "보기 도구를 불러오지 못했습니다. 페이지를 새로고침하세요."));
+});
+
 export function report(kind, text) {
   if (typeof text !== "string" || new TextEncoder().encode(text).length > 2 * 1024 * 1024) throw Error(tr("Expected text up to 2 MiB.", "2 MiB 이하의 텍스트만 볼 수 있습니다."));
   text = text.replace(/^\uFEFF/, "");
   if (!text.trim()) throw Error(tr("The report is empty.", "보고서가 비어 있습니다."));
-  if (kind === "markdown") return import("./md.js").then(({ markdown }) => markdown(text));
+  if (kind === "markdown") return late(import("./md.js")).then(({ markdown }) => markdown(text));
   if (kind === "text") return h("div.report-content", null, h("pre", { tabindex: "0" }, text));
-  if (kind === "js") return import("./plot.js").then(({ plot }) => plot(text));
+  if (kind === "js") return late(import("./plot.js")).then(({ plot }) => plot(text));
   if (["xyz", "mol", "sdf", "pdb", "cif"].includes(kind)) {
-    return import("./structure.js").then(async ({ structure }) => {
+    return late(import("./structure.js")).then(async ({ structure }) => {
       const coordinates = structure(kind, text);
-      return (await import("./molecule.js")).molecule(coordinates);
+      return (await late(import("./molecule.js"))).molecule(coordinates);
     });
   }
   if (kind === "csv") return csv(text);

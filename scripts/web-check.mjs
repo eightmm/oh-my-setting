@@ -4256,6 +4256,31 @@ esac
     await t.until('without a connection they stay', async () => { const all = await review.innerText(); return all.includes('Showing earlier preview') && all.includes('a.txt'); });
     return [home, f];
   },
+  /// A page from before an update cannot use a part from after it: only loading the page again helps.
+  async newerPart(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
+    const pane = 'b'.repeat(32), id = 'f'.repeat(32);
+    let seq = 1, cols = 80, rows = 24;
+    t.quiet = true;
+    await page.route('**/projects/*/terminal', (route) => {
+      const body = route.request().postDataJSON();
+      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      return route.fulfill({ json: body.action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }] }
+        : { result: 'ok', pane, seq, screen: '$ ', program: 'shell', x: 2, y: 0, cols, rows } });
+    });
+    await page.route('**/api/v1/report', (route) => route.fulfill({ json: { name: 'a.xyz', kind: 'xyz', text: '1\n\nO 0 0 0' } }));
+    for (const part of ['terminal', 'structure']) await page.route(`**/${part}.js`, (route) => route.fulfill({ contentType: 'text/javascript',
+      body: `import { ofTheNextVersion } from "./dom.js"; export const mount = ofTheNextVersion, structure = mount;` }));
+    pi.say('assistant', 'A molecule.', { files: [{ id, name: 'a.xyz', kind: 'xyz', size: 9, artifact: true }] });
+    await t.says('A molecule.');
+    await page.locator('.write textarea').first().click(); await page.keyboard.press('Control+Backquote');
+    await t.until('the terminal says to reload', async () => (await page.locator('.console').innerText()).includes('Could not load the terminal. Reload the page.'));
+    await page.locator('.entries button.preview').first().click();
+    await t.until('and so does a preview', async () => (await page.locator('.report-slot').innerText()).includes('could not be loaded. Reload the page.'));
+    await page.unroute('**/terminal.js'); await page.unroute('**/structure.js'); await page.reload();
+    await t.until('a reload brings the terminal', async () => { if (!await page.locator('.xterm').count()) await page.keyboard.press('Control+Backquote'); await sleep(300); return await page.locator('.xterm').count() === 1; });
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
