@@ -1648,7 +1648,7 @@ export function compare(current, sessions, draft) {
   const selectors = [0, 1].map((n) => h("select", { "aria-label": n ? tr("Right session", "오른쪽 세션") : tr("Left session", "왼쪽 세션"), onchange: refresh },
     options.map((s, i) => h("option", { value: String(i), selected: i === n }, title(s)))));
   const dialog = sheet(tr("Compare sessions"), h("p.quiet", null, tr("Latest 20 entries per side · text only. Refresh to compare new replies.", "양쪽 최근 20건 · 텍스트만. 새 답변을 비교하려면 새로고침하세요.")),
-    h("div.tools", null, selectors, tool("Refresh", refresh), h("label", null, live, tr(" Live · 5s", " 실시간 · 5초"))), status, columns);
+    h("div.tools", null, selectors, tool("Refresh", refresh), h("label.check", null, live, tr("Live · 5s", "실시간 · 5초"))), status, columns);
   async function refresh(auto) {
     clearTimeout(timer);
     const ticket = ++round;

@@ -2235,7 +2235,7 @@ esac
     const card = page.locator('main .machine[data-key="gpu-cluster"]');
     ok('cluster capacity includes unavailable resources at the observation time', /Measured 3d ago · Allocated or unavailable.*75%.*6 of 8/s.test(await card.innerText()));
     await t.go('#/machines');
-    await t.until('the free count is dated independently of the connection', async () => /answered 1m ago.*Measured 3d ago · Free GPUs.*2 × a100/s.test(await card.innerText()));
+    await t.until('the free count is dated independently of the connection', async () => /answered 1m ago.*Measured 3d ago · Free GPUs.*2\s×\sa100/s.test(await card.innerText()));
     ok('the whole capacity label fits at 320px', await card.locator('.free').evaluate(n => n.scrollWidth <= n.clientWidth + 1 && n.scrollHeight <= n.clientHeight + 1));
     if (opt.out) await card.screenshot({ path: join(opt.out, 'measured.png') });
     return [home, f];
@@ -4558,6 +4558,109 @@ esac
     ok('who scrolled on meanwhile is left there', await page.evaluate(() => scrollY) === 0, await page.evaluate(() => scrollY));
     return [home, f];
   },
+  /// A Pi that takes its time to close or to reload is waited for in sight.
+  async slowPi(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t; t.quiet = true; pi.put({ renameable: true });
+    for (const path of ['close', 'reload']) await page.route(`**/${path}`, async (r) => { await sleep(1500); return r.fulfill({ status: 409, json: { result: 'refused', why: 'PROBE refusal' } }); });
+    const box = page.locator('.write textarea').first(), seen = (words) => page.locator('.write').evaluate((e, w) => e.innerText.includes(w), words);
+    await box.fill('/reload'); await page.keyboard.press('Enter'); await sleep(400);
+    ok('a reload that is awaited is told', await seen('Asking Pi to reload'));
+    await t.until('and then how it ended, alone', async () => await seen('PROBE refusal') && !await seen('Asking Pi'), 3000);
+    await page.locator('.talk .down').first().click(); await page.locator('#about').getByRole('button', { name: 'Close session…' }).click();
+    await page.locator('#ask[open]').getByRole('button', { name: 'Close session', exact: true }).click(); await sleep(400);
+    ok('a shutdown that is awaited is told', await seen('Closing Pi'));
+    await t.until('and then that it is not confirmed', async () => await seen('Shutdown not confirmed') && !await seen('Closing Pi'), 3000);
+    for (const ask of [async () => { await box.fill('/reload'); await page.keyboard.press('Enter'); }, async () => {
+      await page.locator('.talk .down').first().click(); await page.locator('#about').getByRole('button', { name: 'Close session…' }).click();
+      await page.locator('#ask[open]').getByRole('button', { name: 'Close session', exact: true }).click();
+    }]) {
+      await box.fill('x'); await box.fill(''); await ask(); await sleep(300); await t.go('#/projects'); await sleep(1800); await t.go('#/session/s-open'); await box.waitFor();
+      await t.until('who went away meanwhile reads how it ended', async () => await seen('PROBE refusal') && !await seen('Asking Pi') && !await seen('Closing Pi'), 3000);
+    }
+    await page.unroute('**/close'); await page.route('**/close', (r) => r.fulfill({ json: { result: 'closing' } }));
+    await page.locator('.talk .down').first().click(); await page.locator('#about').getByRole('button', { name: 'Close session…' }).click();
+    await page.locator('#ask[open]').getByRole('button', { name: 'Close session', exact: true }).click();
+    await t.until('a closed chat is left', async () => !await page.evaluate(() => location.hash.includes('/session/')), 3000);
+    await t.go('#/session/s-open'); await box.waitFor(); ok('and nothing of it is told when it comes back', !await seen('Closing Pi'));
+    return [home, f];
+  },
+
+  /// What is chosen in a reply comes out as it was read: a number beside its text, no buttons.
+  async copiedList(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
+    const engine = browser.browserType().name();
+    if (engine === 'chromium') await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    for (let i = 0; i < 12; i++) pi.say('assistant', `Earlier ${i}. ${'Some words. '.repeat(40)}`);
+    pi.say('assistant', 'First **bold**.\n\n1. one\n2. two\n   - inner\n\n     more\n\nLast words.'); await t.says('Last words.'); await sleep(300);
+    const place = () => page.evaluate(() => [scrollY, [...document.querySelectorAll('.item')].map((e) => e.getBoundingClientRect().height).join()].join(' ')), before = await place();
+    const got = await page.evaluate(async (read) => {
+      const reply = [...document.querySelectorAll('.entries > li')].at(-1); getSelection().selectAllChildren(reply);
+      let text; addEventListener('copy', () => { text = String(getSelection()); }, { once: true });
+      document.execCommand('copy'); await new Promise((done) => setTimeout(done, 100));
+      if (!read) return { text };
+      const [item] = await navigator.clipboard.read(); return { text: await navigator.clipboard.readText(), html: await (await item.getType('text/html')).text() };
+    }, engine === 'chromium');
+    // Firefox makes the text of the elements, however they are drawn.
+    if (engine !== 'firefox') ok('a number stays beside its text', /1\. one\n+2\. two\n+\u2022 inner\n+more\n+Last words\./.test(got.text), JSON.stringify(got.text));
+    ok('no button is copied with it', !/[\u2606\u2605]/.test(got.text));
+    if (got.html) ok('the form of the text is copied too', /<(strong|b)[ >]/.test(got.html));
+    ok('the page stands as before', await place() === before && !await page.locator('.copied').count(), `${before} ${await place()}`);
+    if (engine === 'chromium') {
+      pi.say('assistant', '1. first\n2. so $E = mc^2$ holds\n\nThe end.'); await t.says('The end.'); await page.locator('.entries .math .katex').first().waitFor();
+      const both = await page.evaluate(async () => { getSelection().selectAllChildren([...document.querySelectorAll('.entries > li')].at(-1)); document.execCommand('copy'); await new Promise((done) => setTimeout(done, 100)); return navigator.clipboard.readText(); });
+      ok('a list with a formula too', /1\. first\n+2\. so \S*E = mc\^2\S* holds\n+The end\./.test(both), JSON.stringify(both));
+    }
+    return [home, f];
+  },
+
+  /// Words that the server sends are read in Korean too, and a number keeps its unit beside it.
+  async serverKo(browser) {
+    const { home, ids } = seeded(), code = await home.up(), f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t, at = Math.floor(Date.now() / 1000);
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
+    const why = ['waits: Resources', 'never started: no such partition', 'exit 3', 'Slurm: TIMEOUT, exit 1', 'last heard: PENDING', 'on hold, not checked', 'ended, result unknown'];
+    const jobs = why.map((w, n) => ({ id: `k${n}`, phase: n ? 'failed' : 'queued', job: String(700 + n), machine: 'lab', live: !n, started_at: at - 60, seen_at: at - 5, task: `--job-name=w${n} a.sh`, why: w }));
+    await page.route('**/api/v1/jobs', (r) => r.fulfill({ json: { jobs, jobs_total: jobs.length, jobs_live: 1 } }));
+    await page.route('**/api/v1/machines', (r) => r.fulfill({ json: { machines: [{ name: 'lab', scheduler: 'slurm', state: 'available', last: { state: 'available', at }, looked_at: at, gpus: [{ kind: 'nvidia_geforce_rtx_4070', free: 2 }], facts: [] }] } }));
+    await page.reload(); await t.go('#/jobs'); await page.locator('main .why').first().waitFor();
+    ok('why a job waits or failed', (await page.locator('main .why').allInnerTexts()).join('|') === '대기 사유: Resources|시작하지 못함: no such partition|종료 코드 3|Slurm: TIMEOUT, 종료 코드 1|마지막 상태: PENDING|보류 중 · 확인하지 않음|종료됨 · 결과 미확인', (await page.locator('main .why').allInnerTexts()).join('|'));
+    await page.getByRole('searchbox').first().fill('대기 사유'); await t.until('and it is found by those words', async () => await page.locator('main a.job:visible').count() === 1, 2000);
+    await t.go('#/machines'); await page.locator('main .free').waitFor(); ok('a number of GPUs is not parted from their kind', (await page.locator('main .free').textContent()).includes('2\u00a0×\u00a0rtx\u00a04070'));
+    await t.go(`#/run/${ids.failed}`); await t.until('why a run failed', async () => (await t.main()).includes('제공자 비정상 종료: segfault'), 3000);
+    await t.go('#/'); await t.until('the name of a limit', async () => (await page.locator('main .login .window .name').allInnerTexts()).join() === '주간,주간', 3000);
+    ok('a longer name keeps its words', (await page.evaluate(async () => { const { limitName } = await import('/parts.js'); return ['5h', 'gemini-weekly', 'weekly (all models)', 'a-weekly-plan'].map(limitName).join(); })) === '5시간,gemini 주간,주간 (all models),a-weekly-plan');
+    return [home, f];
+  },
+
+  /// Why Pi takes nothing now, and why a message came back, in the language of the page.
+  async reasonKo(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }), { page } = t; t.quiet = true;
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' }))); await page.reload();
+    const box = page.locator('.write textarea').first(); await box.waitFor();
+    pi.put({ state: 'busy', why: 'Pi compacts or summarises' });
+    await t.until('why Pi takes no message', async () => (await t.main()).includes('메시지를 보낼 수 없습니다: Pi가 컨텍스트를 압축하거나 요약하는 중입니다.'), 3000);
+    pi.put({ state: 'idle', why: null });
+    await page.route('**/send', (r) => r.fulfill({ status: 409, json: { result: 'refused', why: 'Pi is closing' } })); await box.fill('run it'); await page.keyboard.press('Enter');
+    await t.until('why a message was not sent', async () => (await t.main()).includes('전송되지 않았습니다: Pi가 종료되는 중입니다.'), 3000);
+    await page.unroute('**/send'); await page.route('**/send', (r) => r.fulfill({ json: { result: 'lost', why: 'Pi could not store it' } })); await page.keyboard.press('Enter');
+    await t.until('why a message was lost', async () => (await t.main()).includes('전달되지 않았습니다: Pi가 저장하지 못했습니다.'), 3000);
+    return [home, f];
+  },
+
+  /// Small things that only a look at the windows showed.
+  async windowLines(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
+    await page.setViewportSize({ width: 800, height: 640 });
+    const open = async (name) => { await t.go('#/projects'); await t.go('#/session/s-open'); await page.locator('.talk .down').first().click(); await page.locator('#about').getByRole('button', { name: 'Conversation tools' }).click(); await page.locator('#desk').getByRole('button', { name, exact: true }).click(); };
+    await open('Compare sessions');
+    const off = await page.locator('#desk label', { hasText: 'Live' }).evaluate((label) => { const r = document.createRange(); r.selectNodeContents(label.lastChild); const a = r.getBoundingClientRect(), b = label.querySelector('input').getBoundingClientRect(); return Math.abs(a.top + a.height / 2 - b.top - b.height / 2); });
+    ok('a box stands at the height of its words', off < 3, off); await page.keyboard.press('Escape');
+    await open('Task progress'); const tops = await page.locator('#desk .task-board > section').evaluateAll((all) => all.map((e) => Math.round(e.getBoundingClientRect().top)));
+    ok('the four states of the board stand in one row', tops.length === 4 && new Set(tops).size === 1, tops.join()); await page.keyboard.press('Escape');
+    await open('Git & PRs'); const empty = page.locator('#desk').getByText('Nothing staged', { exact: true }); await empty.waitFor();
+    ok('that nothing is staged is said in words, not in code', await empty.evaluate((e) => getComputedStyle(e).fontFamily === getComputedStyle(document.body).fontFamily));
+    return [home, f];
+  },
+
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
@@ -7336,6 +7439,12 @@ esac
     await page.keyboard.press("Enter");
     await t.until("one long message reaches Pi", async () => pi.got.length > before);
     ok("all 256 KiB arrive intact, once", Buffer.byteLength(long) === 256 * 1024 && pi.got.length === before + 1 && pi.got.at(-1).text === long);
+    await t.until("its receipt is heard first", async () => (await t.text("#said")).startsWith("Pi has it"));
+    for (const [error, heard] of [["usage limit reached", "Pi ended with an error: usage limit reached"], ["stopped", "Stopped."], [undefined, "Pi is done."]]) {
+      pi.put({ state: "working" }); await t.until("the work is heard", async () => (await t.text("#said")) === "Pi works.");
+      pi.say("assistant", error ? "" : "All done.", error && { error }); pi.put({ state: "idle" });
+      await t.until(`how it ended is heard: ${heard}`, async () => (await t.text("#said")) === heard, 4000);
+    }
     return [home, f];
   },
 

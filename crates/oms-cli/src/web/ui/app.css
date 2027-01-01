@@ -799,6 +799,9 @@ aside .facts dt { line-height: 18px; }
 .wide.tall { max-height: 70vh; overflow-y: auto; }
 .tall thead th { position: sticky; top: 0; z-index: 1; }
 .items { list-style: none; }
+/* Only while the browser copies: a number beside its text would be a line of its own. */
+.items.copied > .item { display: block; }
+.items.copied > .item > :is(.dot, div), .items.copied > .item > div > p:first-child { display: inline; }
 .item { display: flex; gap: 8px; }
 .item + .item { margin-top: 5px; }
 .item:has(> div > :is(.listing, .wide)) + .item { margin-top: 12px; }
@@ -1303,7 +1306,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 #desk .trend { display: flex; height: 64px; align-items: end; gap: 4px; }
 #desk .trend i { flex: 1; background: var(--accent); border-radius: 3px; }
 #desk .trend i:last-child { background: var(--ink); }
-.talk button.star { border: 0; padding: 0 5px; background: none; color: var(--dim); font-size: 17px; vertical-align: middle; }
+.talk button.star { user-select: none; border: 0; padding: 0 5px; background: none; color: var(--dim); font-size: 17px; vertical-align: middle; }
 .talk button.star[aria-pressed="true"] { color: var(--accent); }
 .reply-changes a { display: block; overflow-wrap: anywhere; font-size: 13px; padding: 8px 0; }
 #desk .zoom { overflow: auto; max-height: 68dvh; text-align: center; }
@@ -1314,7 +1317,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 #desk .tool-filter input { flex: 1; min-width: 0; }
 #desk .tool-filter button { flex: none; font-size: 12px; padding-inline: 7px; }
 #desk:has(.studio, .team-reports, .task-board) { width: min(94vw, 960px); }
-.task-board { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); align-items: start; gap: 10px; margin: 12px 0; }
+.task-board { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); align-items: start; gap: 10px; margin: 12px 0; }
 .task-board section { padding: 10px; background: var(--press); border-radius: 12px; min-width: 0; }
 .task-board article { padding: 10px; margin-top: 8px; border-radius: 9px; background: var(--raise); overflow-wrap: anywhere; }
 .task-board article .tools { margin: 8px 0 0; gap: 4px; }

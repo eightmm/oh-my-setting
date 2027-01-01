@@ -1705,10 +1705,13 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   async function reloadPi() {
     if (!writable() || row.state !== "idle" || row.compacting || finishing) return say(desk.tr("Wait for Pi to be idle.", "Pi 작업이 끝나면 다시 실행하세요."));
     finishing = true;
+    // Who went to another page reads how it ended by the draft, and not that it is still awaited.
+    const ended = (text) => { if (closed) box.r.said = text; else say(text); };
+    say(desk.tr("Asking Pi to reload\u2026", "Pi에 리로드를 요청하는 중\u2026"));
     try {
       const reply = await act(`${path}/reload`, { boot: row.boot, turn: row.turn });
-      say(reply.result !== "requested" ? desk.reason(reply.why) : desk.tr("Reload requested. Pi will reload only if still idle.", "리로드를 요청했습니다. Pi가 계속 대기 중일 때만 적용됩니다."));
-    } catch (e) { say(e.message); }
+      ended(reply.result !== "requested" ? desk.reason(reply.why) : desk.tr("Reload requested. Pi will reload only if still idle.", "리로드를 요청했습니다. Pi가 계속 대기 중일 때만 적용됩니다."));
+    } catch (e) { ended(e.message); }
     finally { finishing = false; if (!closed) look(); }
   }
   const commands = new Map([
@@ -1916,7 +1919,9 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
         const status = sessionState(row);
         if (before && before !== status) {
-          const message = { idle: desk.tr('Pi is done.', 'Pi 작업이 끝났습니다.'), working: desk.tr('Pi works.', 'Pi가 작업 중입니다.'),
+          // The red line below it is not heard.
+          const why = before !== 'compacting' && (got.entries.at(-1) ?? list.items.get(list.last)?.e)?.error;
+          const message = { idle: why === 'stopped' ? desk.tr('Stopped.', '중지됐습니다.') : why ? `${desk.tr('Pi ended with an error:', 'Pi 작업이 오류로 끝났습니다:')} ${why.slice(0, 200)}` : desk.tr('Pi is done.', 'Pi 작업이 끝났습니다.'), working: desk.tr('Pi works.', 'Pi가 작업 중입니다.'),
             compacting: desk.tr('Pi is compacting context.', 'Pi가 컨텍스트를 압축하고 있습니다.'),
             asking: row.confirmation ? desk.tr('Pi waits for your answer above the draft.', '입력창 위에서 답변을 기다립니다.') : desk.tr('Pi waits for an answer in its terminal.', '터미널에서 답변을 기다립니다.') }[status] ?? `Pi is ${status}.`;
           if (pane || split) (pane ?? split).announce(row, message);
@@ -2138,20 +2143,22 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     desk.tr(remove ? "Delete chat" : "Close session"), async () => {
       if (!valid()) { box.r.said = desk.tr("Session changed. Review it again.", "세션이 바뀌었습니다. 다시 검토하세요."); draw(); return; }
       finishing = true;
+      box.r.said = desk.tr("Closing Pi\u2026", "Pi를 종료하는 중\u2026");
       draw();
       try {
         const reply = await act(`${path}/${remove ? "delete" : "close"}`, { boot, turn });
-        if (closed) return;
         if (reply.result !== "closing") throw Error(reply.why || desk.tr("Pi did not confirm shutdown.", "Pi가 종료를 확인해 주지 않았습니다."));
+        box.r.said = null; // The draft outlives this page, here and below.
+        if (closed) return;
         if (remove) box.discard();
         refresh("/sessions");
         if (!handed && (pane ?? split)?.remove()) return;
         location.hash = handed && targets().some((s) => s.id === handed.id && s.boot === handed.boot)
           ? to.session(handed.id) : row.project_id ? to.project(row.project_id) : "#/";
       } catch (e) {
+        box.r.said = desk.tr(`Shutdown not confirmed. Check Pi. ${e.message}`, `종료를 확인하지 못했습니다. Pi를 확인하세요. ${e.message}`);
         if (closed) return;
         finishing = false;
-        box.r.said = desk.tr(`Shutdown not confirmed. Check Pi. ${e.message}`, `종료를 확인하지 못했습니다. Pi를 확인하세요. ${e.message}`);
         look(); draw();
       }
     });
@@ -2444,7 +2451,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         !gone() && !silent() && row.compacting && note("quiet", state('compacting', desk.tr('Compacting context…', '컨텍스트 압축 중…')), " ",
           { manual: desk.tr("Manual request.", "수동 요청입니다."), threshold: desk.tr("Near the context limit.", "컨텍스트 한도에 가까워졌습니다."), overflow: desk.tr("Context limit exceeded.", "컨텍스트 한도를 넘었습니다.") }[row.compacting],
           box.enqueue && button(desk.tr('Edit queue', '대기열 편집'), () => space.pending(row, box.text()))),
-        !gone() && !row.compacting && row.state === "busy" && note("quiet", desk.tr(`Pi takes no message now: ${known(row.why)}.`, `지금은 Pi에 메시지를 보낼 수 없습니다: ${known(row.why)}.`)),
+        !gone() && !row.compacting && row.state === "busy" && note("quiet", desk.tr(`Pi takes no message now: ${known(row.why && desk.reason(row.why))}.`, `지금은 Pi에 메시지를 보낼 수 없습니다: ${known(row.why && desk.reason(row.why))}.`)),
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", desk.tr("Open in two Pi processes; close one to write from here.", "두 Pi 프로세스에서 열려 있습니다. 하나를 닫아야 여기서 쓸 수 있습니다.")),
         read && note("quiet", desk.tr("This login only reads. ", "읽기 전용 로그인입니다. "), h("code", null, "oms web link --control"), desk.tr(" prints one that may write.", " 명령으로 쓰기용 링크를 만드세요."))),

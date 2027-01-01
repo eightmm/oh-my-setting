@@ -7,7 +7,7 @@ import { searchText, sheet, tr } from "./desk.js";
 import { Flow } from "./flow.js";
 import { changes, checkout, goals, journal, journalSearch } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
-import { CLOSED, broke, canOpenPi, choice, decides, empty, facts, flags, fold, ill, jobLimit, jobName, jobTable, lastly, line, liveRow, logins, mark, matchingTitles, mobile, model, note, omsState, openIn, part, planDetail, projectRow, reads, runRow, runStatus, section, sessionRow, sessionState, stands, state, stateLabel, summary, table, taken, tile, title, to, tokenAmount, troubles, unfold, unheard, unreached, waitingRow } from "./parts.js";
+import { CLOSED, broke, canOpenPi, choice, decides, empty, facts, flags, fold, ill, jobLimit, jobName, jobTable, lastly, line, liveRow, logins, mark, matchingTitles, mobile, model, note, omsState, openIn, part, planDetail, projectRow, reads, runRow, runStatus, section, sessionRow, sessionState, stands, state, stateLabel, summary, table, taken, tile, title, to, tokenAmount, troubles, unfold, unheard, unreached, waitingRow, jobWhy, limitName } from "./parts.js";
 import { Today, offer } from "./today.js";
 import { splitLayouts } from "./workspace.js";
 
@@ -710,7 +710,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
 
 /// Slurm has names like nvidia_geforce_rtx_4070.
 const free = (gpus) => {
-  const some = gpus.filter((g) => g.free).map((g) => `${g.free} \u00d7 ${g.kind.replace(/^nvidia_|geforce_/g, "").replaceAll("_", " ")}`);
+  const some = gpus.filter((g) => g.free).map((g) => `${g.free}\u00a0\u00d7\u00a0${g.kind.replace(/^nvidia_|geforce_/g, "").replaceAll("_", "\u00a0")}`);
   return some.length ? tr(`Free GPUs (max per kind across partitions): ${some.join(", ")}`, `여유 GPU(종류별 파티션 최댓값): ${some.join(", ")}`)
     : tr("No free GPU reported", "여유 GPU 보고 없음");
 };
@@ -799,7 +799,7 @@ export function jobs(draw, filters = {}, remember) {
             if (machine && j.machine !== machine) return false;
             if (!words.length) return true;
             const fields = searchText([projects.get(j.project_id), jobName(j), j.task, j.machine, `OMS ${j.id}`,
-              j.job ? `Slurm job 작업 ${j.job}` : '', j.phase, stateLabel(j.phase), j.why].join(' '));
+              j.job ? `Slurm job 작업 ${j.job}` : '', j.phase, stateLabel(j.phase), j.why, j.why && jobWhy(j.why)].join(' '));
             return words.every(word => fields.includes(word));
           });
           const live = found.filter(j => j.live), over = found.filter(j => !j.live);
@@ -881,7 +881,7 @@ export function usage(draw) {
         s?.quota?.length > 0 && fold("plan readings", false, tr("Recorded plan readings", "기간별 한도 기록"),
           empty(tr("Last recorded usage per window, not current balances. Unchanged readings may be omitted.", "각 한도의 마지막 사용률 기록입니다. 현재 잔여량이 아니며, 같은 값은 기록에서 생략될 수 있습니다.")),
           table(tr("Recorded plan readings", "기간별 한도 기록"), [[tr("Login", "계정")], [tr("Window", "한도 기간")], [tr("Last recorded", "마지막 기록")], [tr("Used", "사용률"), n]], s.quota.map(q => ({
-            key: JSON.stringify([q.login, q.window]), cells: [q.login, q.window, stamp(q.last_at), [Number.isFinite(q.last_used) ? tr(`${count(q.last_used)}% used`, `${count(q.last_used)}% 사용`) : tr("unknown", "미확인"),
+            key: JSON.stringify([q.login, q.window]), cells: [q.login, limitName(q.window), stamp(q.last_at), [Number.isFinite(q.last_used) ? tr(`${count(q.last_used)}% used`, `${count(q.last_used)}% 사용`) : tr("unknown", "미확인"),
               q.pace && h('div.quiet', null, tr(`${q.pace.points_per_day.toFixed(1)} points/day across login`, `계정 전체 하루 ${q.pace.points_per_day.toFixed(1)}%p`)),
               q.pace?.runs_out_at_this_pace && h('strong.warn', null, tr('At this pace: limit before reset', '이 속도면 갱신 전 소진'))]],
           }))))];
