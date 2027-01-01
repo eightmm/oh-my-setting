@@ -314,12 +314,12 @@ export function sidebar(projects = [], current = null, session = false, currentS
     add?.redraw?.();
   };
   const expand = ids.every((id) => collapsed.has(id));
-  const action = (glyph, label, onclick) => h("button.projs-act", { type: "button", title: label, "aria-label": label, onclick }, icon(glyph), h("span.sr-only", null, label));
+  const action = (glyph, label, onclick) => h("button.projs-act", { type: "button", "data-key": glyph === "current" ? glyph : "fold", title: label, "aria-label": label, onclick }, icon(glyph), h("span.sr-only", null, label));
   const header = projects.length > 0 && h("header.projs-head", { "data-key": "projs-head" },
     h("span.projs-title", null, tr("Projects"), h("span.num", null, count(visible.length))),
     ids.length > 1 && ids.includes(current) && action("current", tr("Current only", "현재만"), () => fold(ids, (id) => id !== current)),
     (activeOnly || (active.length > 0 && active.length < projects.length)) && h("button.projs-filter", {
-      type: "button", "aria-pressed": String(activeOnly), title: tr("Current project, open sessions, running or queued jobs and decisions", "현재 프로젝트 · 열린 세션 · 실행 중 · 작업 대기 · 결정 대기"),
+      type: "button", "data-key": "active", "aria-pressed": String(activeOnly), title: tr("Current project, open sessions, running or queued jobs and decisions", "현재 프로젝트 · 열린 세션 · 실행 중 · 작업 대기 · 결정 대기"),
       onclick: () => { activeOnly = !activeOnly; add?.redraw?.(); },
     }, active.length ? tr("Active", "활성") : tr("Active 0 · All shown", "활성 0 · 전체 표시")),
     ids.length > 0 && action(expand ? "unfoldAll" : "foldAll", expand ? tr("Expand all", "모두 펼치기") : tr("Collapse all", "모두 접기"), () => fold(ids, () => !expand)));

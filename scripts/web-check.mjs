@@ -8019,6 +8019,13 @@ esac
     await t.go(`#/project/${project}`);
     await t.until('and the current one', () => alone.isVisible());
     ok('whose button does not move the one beside it', await filterAt() === filterWas, `${filterWas} ${await filterAt()}`);
+    const held = () => page.evaluate(() => document.activeElement.textContent.trim());
+    for (const name of ['Active', 'Collapse all']) {
+      mixed = false; await page.reload(); await page.locator('#switcher .projs-filter').waitFor(); ok('the other project has no session', !await alone.count());
+      await page.locator('#switcher .projs-head').getByRole('button', { name }).focus();
+      mixed = true; pis[0].put({ state: name === 'Active' ? 'working' : 'idle' }); await t.until('it has one again', () => alone.isVisible());
+      ok(`the focus stays on ${name}`, await held() === name, await held());
+    }
     await page.evaluate(() => localStorage.setItem('oms-side', JSON.stringify({ width: 200 })));
     await t.go('#/');
     const panes = pis.map(({ row }, i) => ({ id: row.id, boot: row.boot, project: i ? 'release' : project }));
