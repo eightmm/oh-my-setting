@@ -4325,8 +4325,18 @@ esac
     await t.go(`#/session/${b.row.id}`); await page.reload();
     await page.locator('.write textarea').first().waitFor(); await sleep(500);
     ok('a member opened by itself stands alone', await page.locator('.with-splits').count() === 0);
-    await page.locator('.write textarea').first().fill('/split'); await page.locator('.write textarea').first().press('Enter');
-    await t.until('its group is back', async () => await page.locator('.with-splits .talk').count() === 2);
+    const split = async () => {
+      await page.locator('.write textarea').first().fill('/split'); await page.locator('.write textarea').first().press('Enter');
+      await t.until('its group is back', async () => await page.locator('.with-splits .talk').count() === 2);
+    };
+    await split();
+    // Nobody has been in the other pane yet.
+    await page.locator('.split-remove').last().click();
+    await t.until('one chat is left', async () => await page.locator('.with-splits .talk').count() < 2);
+    await t.until('and a closed chat does not come back with it', async () => await kept() === 0);
+    await page.evaluate((panes) => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id }])), [a, b].map(({ row }) => ({ id: row.id, boot: row.boot, project })));
+    await page.reload(); await page.locator('.write textarea').first().waitFor(); await sleep(500);
+    await split();
     // A failed download is told in the pane that shows the report.
     await page.route('**/api/v1/report', (route) => route.request().postDataJSON().download ? route.fulfill({ json: {} })
       : route.fulfill({ json: { name: 'note.csv', kind: 'csv', text: 'a,b\n1,2' } }));
@@ -4338,9 +4348,6 @@ esac
     await t.until('the viewer says why nothing came', async () => (await viewer.innerText()).includes('Download failed'));
     await viewer.getByRole('button', { name: 'Dismiss' }).click();
     await t.until('and is quiet again', async () => !(await t.main()).includes('Download failed'));
-    await page.locator('.split-remove').last().click();
-    await t.until('one chat is left', async () => await page.locator('.with-splits .talk').count() < 2);
-    await t.until('and a closed chat does not come back with it', async () => await kept() === 0);
     return [home, f];
   },
 
