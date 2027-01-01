@@ -2449,7 +2449,9 @@ fn streams_are_bounded_and_end_with_the_login() {
     let mut last = Page::open(&web, "", None);
     last.next();
     assert_eq!(web.send("POST", "/api/v1/logout", "", "").status, 200);
-    assert_eq!(kept.piece().as_deref(), Some(": \n\n"));
+    // A page that hears no beat opens its stream again.
+    let beat = "event: beat\ndata: {}\n\n";
+    assert_eq!(kept.piece().as_deref(), Some(beat));
     assert_eq!(last.piece(), None);
 }
 
