@@ -98,6 +98,7 @@ function about(run, project, name) {
   ]);
 }
 
+let reports = 0; // counted over all runs: the page of one may still stand when the next is drawn
 function report(body, read = markdown) {
   const { run } = body;
   const text = body.report || run.summary;
@@ -271,10 +272,10 @@ export function runView(id, asked, draw, here, visitSession) {
   }
 
   // A report can be 256 KB. While its text is the same, the one in the page is left alone.
-  let said = { n: 0 }, standing;
+  let said = {}, standing;
   function still(text) {
     const { lang } = document.documentElement;
-    if (text !== said.text || lang !== said.lang) said = { text, lang, n: said.n + 1 };
+    if (text !== said.text || lang !== said.lang) said = { text, lang, n: ++reports };
     const key = `report ${said.n}`;
     const el = standing === key ? h("div.report") : markdown(text);
     Object.assign(el.dataset, { slot: "report", key });
