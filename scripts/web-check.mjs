@@ -7295,6 +7295,14 @@ esac
     ok("a link says where it leads", (await t.text('.entries a[href="https://docs.example.invalid/a?b=1"]')) === "the guide docs.example.invalid");
     await t.until("the end is followed still", async () => (await t.gap()) < 5);
     await t.look("written");
+    // On paper nothing stands over the lines of each sheet, and no line of code is cut.
+    const screen = page.viewportSize(); await page.setViewportSize({ width: 794, height: 1123 }); await page.emulateMedia({ media: "print" });
+    const onPaper = () => page.evaluate(() => [[...document.querySelectorAll("body *")].filter((e) => e.checkVisibility() && getComputedStyle(e).position === "fixed").map((e) => e.className),
+      [...document.querySelectorAll(".report pre")].filter((e) => e.scrollWidth > e.clientWidth).length]);
+    ok("a printed chat is whole", JSON.stringify(await onPaper()) === "[[],0]", JSON.stringify(await onPaper()));
+    await t.go("#/projects");
+    ok("and so is another page", JSON.stringify(await onPaper()) === "[[],0]", JSON.stringify(await onPaper()));
+    await page.emulateMedia({ media: null }); await page.setViewportSize(screen); await t.go("#/session/s-open"); await t.says("The energy");
     // The colours of code, on what is behind them.
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({ colorScheme });

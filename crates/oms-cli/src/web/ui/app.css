@@ -2387,3 +2387,9 @@ body:has(main > .with-console > .console.expanded, .split-tool.chosen .console.e
   /* One way in leaves room for the name; the others are in the panel. */
   .talk > .top .ways button:not([data-tab="agents"]) { display: none; }
 }
+/* What stays in place while one scrolls is printed on each sheet, over its lines. */
+@media print {
+  .links, .turn-rail { display: none; }
+  .talk > .top { position: static; }
+  .report pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+}
