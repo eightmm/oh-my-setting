@@ -721,7 +721,9 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status], main: Option<&str>
     // different CLI with measured room, never an unknown or retained reading.
     let mut peers = peers;
     if let Some(inner) = main.and_then(|m| m.split('/').next())
-        && crate::provider::pi::PLANS.iter().any(|(id, _)| *id == inner)
+        && crate::provider::pi::PLANS
+            .iter()
+            .any(|(id, _)| *id == inner)
         && let Some(service) = Project::pi_service(inner)
     {
         let other = |c: &Choice| {
@@ -1698,7 +1700,12 @@ mod tests {
         s[1] = used(s[1].clone(), 71.0);
         assert_eq!(pick(&w, &s).provider, "codex");
         s[1] = used(s[1].clone(), 10.0);
-        for main in ["local/openai-codex", "openai/any", "google/any", "google-vertex/any"] {
+        for main in [
+            "local/openai-codex",
+            "openai/any",
+            "google/any",
+            "google-vertex/any",
+        ] {
             w.main_provider = Some(main);
             assert_eq!(pick(&w, &s).provider, "codex", "{main}");
         }

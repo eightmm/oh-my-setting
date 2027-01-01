@@ -89,7 +89,10 @@ pub fn events(row: &Value) -> Vec<Event> {
                         out.push(Event::Delta(text(step, "text_delta").into()));
                     }
                     if matches!(state, "DONE" | "ERROR") {
-                        out.push(Event::StepUsage(maybe_count(step, "step_index"), tokens(step)));
+                        out.push(Event::StepUsage(
+                            maybe_count(step, "step_index"),
+                            tokens(step),
+                        ));
                     }
                 }
                 _ => {}
