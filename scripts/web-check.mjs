@@ -5621,6 +5621,7 @@ esac
       }
       const chat = page.locator(split ? '.split-pane .talk' : '.talk');
       const start = chat.locator('.entries .assistant').filter({ hasText: 'unrelated 9' });
+      await sleep(400); // what moves the page at once after a new size is the browser
       await start.evaluate(el => el.scrollIntoView({ block: 'start' }));
       await t.until('reader left the live end', async () => chat.locator('.newest').isVisible());
       const top = () => start.evaluate(el => el.getBoundingClientRect().top);
