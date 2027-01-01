@@ -130,6 +130,9 @@ export function refresh(path) {
   else r.timer = setTimeout(() => { r.timer = 0; load(r); }, wait);
 }
 
+/// Whether something on screen has not come for the first time yet.
+export const waiting = () => [...watched].some((path) => { const r = kept.get(path); return r && !r.data && !r.error; });
+
 /// Refreshes what is on screen and passes `test`.
 export const refreshShown = (test = () => true) => [...watched].filter(test).forEach(refresh);
 

@@ -3578,6 +3578,35 @@ esac
     return [home, f];
   },
 
+  /// A phone drops a page that is not looked at and loads it again: the reader is where they were.
+  async reloadPlace(browser) {
+    const { home, one, ids } = seeded(), code = await home.up();
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    const project = (await t.api("/projects")).projects.find((p) => p.root === one).id;
+    await page.setViewportSize({ width: 390, height: 600 });
+    const most = () => page.evaluate(() => document.documentElement.scrollHeight - innerHeight), y = () => page.evaluate(() => scrollY);
+    for (const [name, hash] of [["overview", "#/"], ["project", `#/project/${project}`], ["patch", `#/run/${ids.patch}/changes`]]) {
+      await t.go(hash);
+      await t.until(`${name} is long`, async () => await most() > 150);
+      await sleep(300);
+      const want = Math.min(300, await most() - 40);
+      await page.evaluate((to) => scrollTo(0, to), want);
+      await t.until(`${name}: the place is noted`, async () => page.evaluate((to) => history.state?.y === to, want));
+      // The data comes late, and not all at once.
+      let n = 0;
+      await page.route("**/api/v1/**", async (r) => { if (r.request().method() === "GET" && !r.request().url().includes("/stream")) await sleep(120 + 90 * (n++ % 4)); await r.fallback().catch(() => {}); });
+      await page.reload();
+      await t.until(`${name} is back where it was read`, async () => Math.abs(await y() - want) < 3, 6000);
+      await sleep(900);
+      ok(`${name} stays there`, Math.abs(await y() - want) < 3, `${want} ${await y()}`);
+      await page.reload(); await page.waitForSelector("#main h1");
+      await page.mouse.move(200, 300); await page.mouse.wheel(0, 20); await sleep(1500);
+      ok(`${name}: who moves is not pulled back`, Math.abs(await y() - want) > 3, `${want} ${await y()}`);
+      await page.unroute("**/api/v1/**");
+    }
+    return [home, f];
+  },
+
   async lostLine(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
     const box = page.locator(".write textarea").first();

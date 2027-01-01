@@ -1,6 +1,6 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
 import { clean, h, icon, morph, restoreSize, span, textSize } from "./dom.js";
-import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
+import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use, waiting } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
 import { formulas } from "./math.js";
@@ -14,7 +14,7 @@ import { clearReading, keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
 import { checkDue, clearChecks, clusters } from "./computers.js";
-import { runView } from "./run.js";
+import { MOVES, runView } from "./run.js";
 import { talk } from "./talk.js";
 
 const root = document.getElementById("app");
@@ -250,7 +250,7 @@ function route() {
   draw(true);
   if (same) return;
   // A conversation restores its own entry and offset, not a page pixel in history.
-  if (here[0] !== "session" && !view.tab) scrollTo(0, y ?? 0);
+  if (here[0] !== "session" && !view.tab) { scrollTo(0, y ?? 0); back = y > 0 && waiting() ? y : 0; }
   // Back in a list, the row that was opened has the focus again; else the heading.
   const row = from && (view.returnRow?.(from) ?? [...document.querySelectorAll("#main a.row[href]")].find(a => {
     const href = a.getAttribute("href");
@@ -261,6 +261,14 @@ function route() {
 }
 
 let noted = 0, delayed = false;
+// After a reload the page is short until its data is here. Until then, or until somebody moves, it waits.
+let back = 0;
+function settleBack() {
+  if (!back) return;
+  scrollTo(0, back);
+  if (!waiting()) back = 0;
+}
+for (const kind of MOVES) addEventListener(kind, () => { back = 0; }, { capture: true, passive: true });
 const desk = document.getElementById("desk");
 const hold = hash => here && desk.open && !hash.startsWith("#login=") && !desk.dispatchEvent(new Event("cancel", { cancelable: true }));
 // Cancel before the browser moves the history pointer. Rebuilding the old hash would erase Forward.
@@ -279,12 +287,13 @@ desk.addEventListener("close", () => {
 });
 addEventListener("scroll", () => {
   clearTimeout(noted);
-  if (delayed || here?.[0] === "session") return;
+  if (delayed || back || here?.[0] === "session") return;
   noted = setTimeout(() => history.replaceState({ ...history.state, y: scrollY }, ""), 200);
 }, { passive: true });
 history.scrollRestoration = "manual";
 addEventListener("hashchange", () => {
   clearTimeout(noted);
+  back = 0;
   delayed = hold(location.hash);
   if (!delayed) route();
 });
@@ -849,6 +858,7 @@ function draw(at, resize) {
   const waits = use("/overview").data?.inbox_total;
   if (notices.on()) use("/inbox"); // for as long as it is asked for, events refresh it
   settle();
+  settleBack();
   watch(); // what a view watches can depend on what it has read
   document.title = `${waits ? `(${waits}) ` : ""}${clean(view.title())} - OMS`;
   say();
