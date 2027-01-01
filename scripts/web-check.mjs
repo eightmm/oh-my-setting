@@ -4316,6 +4316,34 @@ esac
   },
 
   // What a streamed word costs: the elements the browser styles again, which is the same on every computer.
+  async splitEnds(browser) {
+    const { home, f, t, pi, pis, project } = await talking(browser, { terminal: true, together: true });
+    const { page } = t; teamChats(pis, f);
+    await page.setViewportSize({ width: 1700, height: 950 });
+    const [a, b] = pis, kept = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('oms-split-layout') ?? '[]').length);
+    await page.evaluate((panes) => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id }])), [a, b].map(({ row }) => ({ id: row.id, boot: row.boot, project })));
+    await t.go(`#/session/${b.row.id}`); await page.reload();
+    await page.locator('.write textarea').first().waitFor(); await sleep(500);
+    ok('a member opened by itself stands alone', await page.locator('.with-splits').count() === 0);
+    await page.locator('.write textarea').first().fill('/split'); await page.locator('.write textarea').first().press('Enter');
+    await t.until('its group is back', async () => await page.locator('.with-splits .talk').count() === 2);
+    // A failed download is told in the pane that shows the report.
+    await page.route('**/api/v1/report', (route) => route.request().postDataJSON().download ? route.fulfill({ json: {} })
+      : route.fulfill({ json: { name: 'note.csv', kind: 'csv', text: 'a,b\n1,2' } }));
+    a.say('assistant', 'A table.', { files: [{ id: 'f'.repeat(32), name: 'note.csv', kind: 'csv', size: 7, artifact: true }] });
+    await page.locator('.entries button.preview').first().click();
+    const viewer = page.locator('.split-tool[data-tool=viewer]');
+    await viewer.locator('.report-content td').first().waitFor();
+    await viewer.getByRole('button', { name: /^Download/ }).first().click();
+    await t.until('the viewer says why nothing came', async () => (await viewer.innerText()).includes('Download failed'));
+    await viewer.getByRole('button', { name: 'Dismiss' }).click();
+    await t.until('and is quiet again', async () => !(await t.main()).includes('Download failed'));
+    await page.locator('.split-remove').last().click();
+    await t.until('one chat is left', async () => await page.locator('.with-splits .talk').count() < 2);
+    await t.until('and a closed chat does not come back with it', async () => await kept() === 0);
+    return [home, f];
+  },
+
   async drawCost(browser) {
     const { home, f, t, pi, pis, project } = await talking(browser, { together: true });
     const { page } = t; teamChats(pis, f);
@@ -5893,6 +5921,13 @@ esac
     await added.first().evaluate((i) => i.decode());
     ok("and made as small as a model looks at", (await added.first().evaluate((i) => `${i.naturalWidth} ${i.naturalHeight}`)) === "2000 1000");
     ok("words that come with a picture of them stay words", await paste(10, 10, "a table"));
+    pi.put({ state: "working", compacting: "threshold" });
+    await t.until("the queue is offered", async () => (await t.main()).includes("Compacting"));
+    await paste(20, 20);
+    await t.until("a picture that the queue cannot take is refused in words", async () => (await page.locator(".write").innerText()).includes("Queue accepts text"));
+    ok("and not added", await added.count() === 1);
+    pi.put({ state: "idle", compacting: undefined });
+    await t.until("the queue is gone", async () => !(await t.main()).includes("Compacting"));
     // A photo that says where it was taken.
     const photo = Buffer.from(await page.evaluate(() => new Promise((r) => { const c = Object.assign(document.createElement("canvas"), { width: 80, height: 60 }); c.getContext("2d").fillRect(0, 0, 9, 9); c.toBlob(async (b) => r([...new Uint8Array(await b.arrayBuffer())]), "image/jpeg"); })));
     const place = Buffer.from("Exif\0\0MM\0*\0\0\0\x08\0\0GPS here");

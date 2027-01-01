@@ -1454,9 +1454,10 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   }
   // Explicit close removes automatic restoration, not a manual reopen in this tab.
   function dismiss(reopen = true) {
-    const group = savedSplit(current);
+    // Opened from a later member, it is still kept under its first.
+    const group = membership(current.id);
     if (!group || (reopen && chats().length < 2)) return;
-    groups.delete(current.id);
+    groups.delete(group.panes[0].id);
     lastClosed = reopen ? group.panes : [];
     saveGroups();
   }

@@ -2353,8 +2353,9 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       switching === "refreshing" && error && note("warn", desk.tr("Checking the active model… ", "사용 중인 모델 확인 중… "), button("Refresh", () => look())),
       resume && sessions(),
       (opening.busy || opening.said) && opening.told({}, "open"),
-      side.saving && note("quiet", desk.tr("Preparing download…", "다운로드 준비 중…")),
-      side.notice && note("warn", side.notice, " ", button("Dismiss", () => { side.notice = null; draw(); })),
+      // An open viewer says it itself.
+      !(side.open && side.tab === "viewer") && [side.saving && note("quiet", desk.tr("Preparing download…", "다운로드 준비 중…")),
+        side.notice && note("warn", side.notice, " ", button("Dismiss", () => { side.notice = null; draw(); }))],
       signIn && loginPanel(),
       h("div", { "data-key": "why" },
         question(),

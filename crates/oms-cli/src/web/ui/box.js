@@ -261,6 +261,7 @@ const join = (a, b) => (a.trim() ? `${a}\n\n${b}` : b);
 
 // ---- What is said of a message
 
+const textOnly = () => tr('Queue accepts text up to 4 KiB. Your draft is unchanged.', '대기열에는 4 KiB 이하의 글만 담을 수 있습니다. 초안은 유지됩니다.');
 const sentence = (why) => String(why ?? tr("for no reason that was told", "이유를 알 수 없음")).replace(/[.\s]+$/, "");
 const AGAIN = "If you send it once more, it may arrive twice.";
 
@@ -458,7 +459,7 @@ export class Box {
       const text = r.draft;
       this.enqueuing = true;
       try {
-        if (r.pictures?.length || bytes(text) > 4096) throw Error(tr('Queue accepts text up to 4 KiB. Your draft is unchanged.', '대기열에는 4 KiB 이하의 글만 담을 수 있습니다. 초안은 유지됩니다.'));
+        if (r.pictures?.length || bytes(text) > 4096) throw Error(textOnly());
         const result = await this.enqueue(text);
         if (r.draft === text) Object.assign(r, { draft: '', id: null });
         r.said = result;
@@ -591,9 +592,14 @@ export class Box {
 
   /// Files share the picture queue and limit; the draft holds only references.
   async add(files) {
-    if (!this.twice || this.off || this.way || this.enqueue || !files.length) return;
+    if (!this.twice || this.off || this.way || !files.length) return;
     const { r } = this;
     if (r.full) return;
+    if (this.enqueue) {
+      r.said = this.missed = textOnly();
+      this.draw();
+      return;
+    }
     const room = Math.max(0, PICTURES - (r.pictures?.length ?? 0) - this.adding);
     const now = Array.from({ length: Math.min(room, files.length) }, (_, i) => files[i]);
     r.said = now.length < files.length ? tr(`At most ${PICTURES} attachments go with one message.`, `메시지 하나에 첨부는 ${PICTURES}개까지입니다.`) : null;
@@ -605,7 +611,7 @@ export class Box {
       try {
         if (f.type.startsWith("image/") && !this.sees) throw Error(this.sees === null
           ? tr("This Pi takes no pictures yet: type /reload in its terminal", "이 Pi는 아직 사진을 받지 못합니다. 터미널에서 /reload를 입력하세요") : tr("The model of this conversation sees no pictures", "이 대화의 모델은 사진을 볼 수 없습니다"));
-        if (kept.get(this.key) === r && !this.off) {
+        if (kept.get(this.key) === r) {
           const item = await give(f);
           r.pictures = [...(r.pictures ?? []), item];
           r.put = r.id = null;
