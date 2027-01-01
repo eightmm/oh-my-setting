@@ -684,10 +684,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Git/CI/PR/jobs/limits. recap on resume. models: accounts. routes: preview. revoke_paid only on request.",
-		promptGuidelines: [
-			"oms_status once for summaries. For live progress or direct checks, read logs via oms_machines or SSH.",
-		],
+			"One Git/CI/PR/jobs/limits summary. recap on resume. models: accounts. routes: preview. revoke_paid only on request.",
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
 			revoke_paid: Type.Optional(Type.Boolean()),
