@@ -1705,10 +1705,13 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   async function reloadPi() {
     if (!writable() || row.state !== "idle" || row.compacting || finishing) return say(desk.tr("Wait for Pi to be idle.", "Pi 작업이 끝나면 다시 실행하세요."));
     finishing = true;
+    // Who went to another page reads how it ended by the draft, and not that it is still awaited.
+    const ended = (text) => { if (closed) box.r.said = text; else say(text); };
+    say(desk.tr("Asking Pi to reload\u2026", "Pi에 리로드를 요청하는 중\u2026"));
     try {
       const reply = await act(`${path}/reload`, { boot: row.boot, turn: row.turn });
-      say(reply.result !== "requested" ? desk.reason(reply.why) : desk.tr("Reload requested. Pi will reload only if still idle.", "리로드를 요청했습니다. Pi가 계속 대기 중일 때만 적용됩니다."));
-    } catch (e) { say(e.message); }
+      ended(reply.result !== "requested" ? desk.reason(reply.why) : desk.tr("Reload requested. Pi will reload only if still idle.", "리로드를 요청했습니다. Pi가 계속 대기 중일 때만 적용됩니다."));
+    } catch (e) { ended(e.message); }
     finally { finishing = false; if (!closed) look(); }
   }
   const commands = new Map([
@@ -2138,20 +2141,22 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     desk.tr(remove ? "Delete chat" : "Close session"), async () => {
       if (!valid()) { box.r.said = desk.tr("Session changed. Review it again.", "세션이 바뀌었습니다. 다시 검토하세요."); draw(); return; }
       finishing = true;
+      box.r.said = desk.tr("Closing Pi\u2026", "Pi를 종료하는 중\u2026");
       draw();
       try {
         const reply = await act(`${path}/${remove ? "delete" : "close"}`, { boot, turn });
-        if (closed) return;
         if (reply.result !== "closing") throw Error(reply.why || desk.tr("Pi did not confirm shutdown.", "Pi가 종료를 확인해 주지 않았습니다."));
+        box.r.said = null; // The draft outlives this page, here and below.
+        if (closed) return;
         if (remove) box.discard();
         refresh("/sessions");
         if (!handed && (pane ?? split)?.remove()) return;
         location.hash = handed && targets().some((s) => s.id === handed.id && s.boot === handed.boot)
           ? to.session(handed.id) : row.project_id ? to.project(row.project_id) : "#/";
       } catch (e) {
+        box.r.said = desk.tr(`Shutdown not confirmed. Check Pi. ${e.message}`, `종료를 확인하지 못했습니다. Pi를 확인하세요. ${e.message}`);
         if (closed) return;
         finishing = false;
-        box.r.said = desk.tr(`Shutdown not confirmed. Check Pi. ${e.message}`, `종료를 확인하지 못했습니다. Pi를 확인하세요. ${e.message}`);
         look(); draw();
       }
     });

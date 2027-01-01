@@ -4558,6 +4558,33 @@ esac
     ok('who scrolled on meanwhile is left there', await page.evaluate(() => scrollY) === 0, await page.evaluate(() => scrollY));
     return [home, f];
   },
+  /// A Pi that takes its time to close or to reload is waited for in sight.
+  async slowPi(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t; t.quiet = true; pi.put({ renameable: true });
+    for (const path of ['close', 'reload']) await page.route(`**/${path}`, async (r) => { await sleep(1500); return r.fulfill({ status: 409, json: { result: 'refused', why: 'PROBE refusal' } }); });
+    const box = page.locator('.write textarea').first(), seen = (words) => page.locator('.write').evaluate((e, w) => e.innerText.includes(w), words);
+    await box.fill('/reload'); await page.keyboard.press('Enter'); await sleep(400);
+    ok('a reload that is awaited is told', await seen('Asking Pi to reload'));
+    await t.until('and then how it ended, alone', async () => await seen('PROBE refusal') && !await seen('Asking Pi'), 3000);
+    await page.locator('.talk .down').first().click(); await page.locator('#about').getByRole('button', { name: 'Close session…' }).click();
+    await page.locator('#ask[open]').getByRole('button', { name: 'Close session', exact: true }).click(); await sleep(400);
+    ok('a shutdown that is awaited is told', await seen('Closing Pi'));
+    await t.until('and then that it is not confirmed', async () => await seen('Shutdown not confirmed') && !await seen('Closing Pi'), 3000);
+    for (const ask of [async () => { await box.fill('/reload'); await page.keyboard.press('Enter'); }, async () => {
+      await page.locator('.talk .down').first().click(); await page.locator('#about').getByRole('button', { name: 'Close session…' }).click();
+      await page.locator('#ask[open]').getByRole('button', { name: 'Close session', exact: true }).click();
+    }]) {
+      await box.fill('x'); await box.fill(''); await ask(); await sleep(300); await t.go('#/projects'); await sleep(1800); await t.go('#/session/s-open'); await box.waitFor();
+      await t.until('who went away meanwhile reads how it ended', async () => await seen('PROBE refusal') && !await seen('Asking Pi') && !await seen('Closing Pi'), 3000);
+    }
+    await page.unroute('**/close'); await page.route('**/close', (r) => r.fulfill({ json: { result: 'closing' } }));
+    await page.locator('.talk .down').first().click(); await page.locator('#about').getByRole('button', { name: 'Close session…' }).click();
+    await page.locator('#ask[open]').getByRole('button', { name: 'Close session', exact: true }).click();
+    await t.until('a closed chat is left', async () => !await page.evaluate(() => location.hash.includes('/session/')), 3000);
+    await t.go('#/session/s-open'); await box.waitFor(); ok('and nothing of it is told when it comes back', !await seen('Closing Pi'));
+    return [home, f];
+  },
+
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
