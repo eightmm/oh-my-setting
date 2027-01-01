@@ -4785,6 +4785,12 @@ esac
     const { page } = t;
     const dialog = page.locator("#desk");
     const choose = (name) => dialog.getByRole("button", { name, exact: true }).first().click();
+    const keeps = async (name, text) => {
+      let asked = 0;
+      page.once("dialog", (d) => { asked++; return d.dismiss(); });
+      await dialog.locator("textarea").first().press("Escape"); await sleep(100);
+      ok(`${name}: Escape asks before edited text is lost`, asked === 1 && await dialog.locator("textarea").first().inputValue() === text);
+    };
     const open = async (label) => {
       await page.locator(".talk .down").click();
       await page.locator("#about").getByRole("button", { name: "Conversation tools", exact: true }).click();
@@ -4986,6 +4992,7 @@ esac
     await open("Editable queue");
     await dialog.getByRole("button", { name: "↓", exact: true }).first().click();
     await dialog.locator("textarea").first().fill("edited");
+    await keeps("Editable queue", "edited");
     await dialog.getByRole("button", { name: "Remove", exact: true }).last().click();
     page.once("dialog", (d) => d.accept());
     await choose("Save queue");
@@ -5004,6 +5011,7 @@ esac
     await t.says("Which file is it?");
     await open("Ask two models");
     await dialog.locator("textarea").fill("Compare this question");
+    await keeps("Ask two models", "Compare this question");
     page.once("dialog", (d) => d.accept());
     await choose("Send to both");
     await t.until("two targeted sends", async () => sent.length === 2);
@@ -5013,6 +5021,7 @@ esac
     const old = page.locator(".entries > .user").last(); await old.hover();
     await old.getByRole("button", { name: "Edit and resend" }).click();
     await dialog.locator("textarea").fill("Edited question");
+    await keeps("Edit and resend", "Edited question");
     page.once("dialog", (d) => d.dismiss()); await choose("Send");
     ok("edited request needs confirmation", sent.length === 2);
     page.once("dialog", (d) => d.accept()); await choose("Send");

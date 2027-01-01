@@ -155,6 +155,8 @@ export function replies(row, others, all, jump) {
 export function editAgain(row, e, valid, add, refresh) {
   const input = h("textarea", { rows: 9, "aria-label": tr("Edit and resend") });
   input.value = clean(e.text);
+  const before = input.value;
+  let sent = false;
   const info = h("p.quiet", { role: "status" });
   const append = tool("Add to draft", () => { if (add(input.value)) dialog.close(); });
   const send = tool("Send", async () => {
@@ -169,10 +171,12 @@ export function editAgain(row, e, valid, add, refresh) {
     try {
       const result = await act(`/sessions/${encodeURIComponent(row.id)}/send`, { id: crypto.randomUUID().replaceAll("-", ""), text, when: "now", target: { boot, turn, model } });
       info.textContent = `${result.result} ${result.why ?? ""}`;
+      sent = !result.why;
     } catch (err) { info.textContent = `${err.message} · ${tr("Check the session before retrying.", "재시도하기 전에 대화를 확인하세요.")}`; }
     refresh();
   });
   const dialog = sheet("Edit and resend", h("p.quiet", null, tr("New turn · text only. Keeps your current draft and the original message.", "새 메시지로 텍스트만 보냅니다. 현재 초안과 원본은 그대로 유지됩니다.")), input, h("div.tools", null, append, send), info);
+  dialog.oncancel = (e) => { if (!sent && input.value !== before && !confirm(tr("Discard your edits?"))) e.preventDefault(); };
   input.focus();
 }
 export function serverLink() {
@@ -235,7 +239,8 @@ export function pending(session, initial) {
   const at = { boot: session.boot, turn: session.turn };
   const status = h("p.quiet", { role: "status" }), list = h("div.desk-list");
   const dialog = sheet(tr("Editable queue"), h("p", null, tr("Follow-ups held by the OMS extension in this Pi process. Save during a running turn. Each successful reply releases one. Stop pauses delivery; leaving Pi or reloading clears this list. Native Pi messages are separate.", "작업 중 저장하면 OMS 확장이 후속 질문을 보관하고 답변이 정상 완료될 때마다 하나씩 전송합니다. 작업 중지 시 전송을 멈추고 Pi를 종료하거나 다시 불러오면 목록이 지워집니다. Pi 기본 대기열과는 별개입니다.")), status, list);
-  let busy = false;
+  let busy = false, edited = () => false;
+  dialog.oncancel = (e) => { if (edited() && !confirm(tr("Discard your edits?"))) e.preventDefault(); };
   async function update(version, rows) {
     if (busy) return;
     busy = true;
@@ -245,7 +250,8 @@ export function pending(session, initial) {
       if (!list.isConnected || !dialog.open) return;
       if (data.result !== "ok") throw Error(data.why || tr("Session changed. Reopen the queue.", "세션이 바뀌었습니다. 대기열을 다시 여세요."));
       status.textContent = tr(`${data.rows.length}/8 ${data.paused ? "paused" : "pending"} · Changes take effect only after Save.`, `${data.rows.length}/8 ${data.paused ? "일시정지" : "대기 중"} · 저장해야 변경 사항이 반영됩니다.`);
-      const fields = data.rows.map(make);
+      const fields = data.rows.map(make), texts = () => JSON.stringify(fields.map((f) => f.value)), saved = texts();
+      edited = () => texts() !== saved;
       function make(text) {
         const field = h("textarea", { rows: 3, maxlength: 4096, "aria-label": tr("Follow-up", "이어서 보낼 메시지") });
         field.value = text;
@@ -280,6 +286,8 @@ export function askBoth(current, peers, initial, valid) {
   const select = h("select", { "aria-label": tr("Second model", "두 번째 모델") }, others.map((s, i) => h("option", { value: String(i) }, `${s.model} · ${title(s)}`)));
   const prompt = h("textarea", { rows: 8, "aria-label": tr("Shared question", "공통 질문") });
   prompt.value = initial;
+  const before = prompt.value;
+  let sent = false;
   const status = h("div", { role: "status" });
   const send = tool("Send to both", async () => {
     const other = others[Number(select.value)], text = prompt.value;
@@ -296,12 +304,14 @@ export function askBoth(current, peers, initial, valid) {
         const token = crypto.randomUUID().replaceAll("-", "");
         const r = await act(`/sessions/${encodeURIComponent(id)}/send`, { id: token, text, when: "now", target: { boot, turn, model } });
         results[i].textContent = `${model}: ${r.result} ${r.why || ""}`;
+        sent ||= !r.why;
       } catch (e) { results[i].textContent = `${model}: ${e.message} ${tr("Check the session before retrying.", "재시도하기 전에 대화를 확인하세요.")}`; }
     }));
     status.append(tool("Compare replies", () => compare(current, [other])));
   });
-  sheet(tr("Ask two models"), h("b", null, `${current.model} · ${title(current)}`), select,
+  const dialog = sheet(tr("Ask two models"), h("b", null, `${current.model} · ${title(current)}`), select,
     h("p.quiet", null, tr("Text only. The original draft stays unchanged. Each session uses its own conversation history and permissions.", "텍스트만 보냅니다. 원래 초안은 그대로입니다. 각 세션은 자신의 대화 기록과 권한을 사용합니다.")), prompt, send, status);
+  dialog.oncancel = (e) => { if (!sent && prompt.value !== before && !confirm(tr("Discard your edits?"))) e.preventDefault(); };
 }
 
 const assignments = new Map();
