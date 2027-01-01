@@ -3803,6 +3803,35 @@ esac
     return [home, f];
   },
 
+  /// Somebody reads a long list, and what stands above is dealt with elsewhere: the row in sight stays in its place.
+  async goneAbove(browser) {
+    const { home } = seeded(), code = await home.up();
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    const box = await t.api("/inbox");
+    let gone = 0;
+    await page.route((u) => u.pathname === "/api/v1/inbox", (r) => r.fulfill({ json: { ...box, total: 60, items: Array.from({ length: 60 }, (_, k) =>
+      ({ ...box.items[0], kind: "patch_review", run: `many${k}`, task: `Task ${k}` })).slice(gone) } }));
+    await t.go("#/inbox");
+    await page.reload();
+    const row = page.locator('#main a.row[href*="many30"]');
+    await row.waitFor();
+    await page.evaluate(() => {
+      scrollTo(0, 1200);
+      window.moved = 0;
+      new MutationObserver((all) => { for (const m of all) window.moved += [...m.addedNodes].filter((n) => n.matches?.("a.row")).length; }).observe(document.getElementById("main"), { childList: true, subtree: true });
+    });
+    await sleep(300);
+    const top = () => row.evaluate((e) => Math.round(e.getBoundingClientRect().top)), before = await top();
+    gone = 3;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await t.until("the three are gone", async () => await page.locator("#main a.row").count() === 57);
+    await sleep(200);
+    ok("no row that stays is moved in the page", await page.evaluate(() => window.moved) === 0, await page.evaluate(() => window.moved));
+    // Safari does not hold the place by itself.
+    if (opt.browser !== "webkit") ok("the row in sight is where it was", Math.abs(await top() - before) < 3, `${before} ${await top()}`);
+    return [home, f];
+  },
+
   async wayBox(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
     let refuse = false, wait = 600; const sent = [];
