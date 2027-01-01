@@ -7655,6 +7655,9 @@ esac
     await box.fill(""); await box.focus(); await page.keyboard.type("before it"); await page.keyboard.press("Control+Enter"); await page.keyboard.type("after it");
     const undone = [await box.inputValue()]; for (let n = 0; n < 4; n++) { await page.keyboard.press("ControlOrMeta+z"); undone.push(await box.inputValue()); }
     ok("what was written before a new line can be undone", undone[0] === "before it\nafter it" && undone.includes(""), JSON.stringify(undone));
+    await box.fill("line\n".repeat(30)); await box.press("ControlOrMeta+End"); await page.keyboard.press("Control+Enter");
+    const under = await box.evaluate((e) => Math.round(e.scrollHeight - e.scrollTop - e.clientHeight));
+    ok("a new line at the end of a long text is seen", under < 12, `${under} px are below`);
     return [home, f];
   },
 
