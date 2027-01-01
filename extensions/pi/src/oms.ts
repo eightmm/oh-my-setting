@@ -664,7 +664,7 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Delegate a whole change: task = goal, paths and limits; write + acceptance + verify. Inspect handoff and diff; reuse id with only the correction. Action verify is independent. fast: lookup; deep: risky work. Review: uncommitted. Remote result: timeout_minutes waits for change.",
+			"Delegate a whole change: task = goal, paths and limits; write + acceptance + verify. Inspect handoff and diff; reuse id + only the correction. Action verify is independent. fast: lookup; deep: risky work. Review: uncommitted. Remote result: timeout_minutes waits for change.",
 		promptGuidelines: ["Check results. Omit provider unless named."],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
