@@ -3188,12 +3188,14 @@ fn a_plan_that_runs_out_during_a_run_stops_it_and_keeps_the_work() {
         r#"#!/bin/sh
 if [ "$1" = app-server ] && [ -e "$HOME/slow-limits" ]; then
     echo probe >>"$HOME/rechecks"
-    sleep 1.1
+    sleep 3.1
 fi
 exec "$HOME/real/codex" "$@"
 "#,
     );
-    rig.config("[billing]\nrecheck_secs = 1\n");
+    // A reading counts as new for that many ticks of the clock. With one, the second
+    // worker reads again whenever a second ends between the two.
+    rig.config("[billing]\nrecheck_secs = 3\n");
     rig.put("codex.limits", &limits(97, true));
     let mut c = rig.serve();
     let wanted = json!({"provider": "codex", "mode": "write"});

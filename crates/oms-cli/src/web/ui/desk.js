@@ -456,6 +456,7 @@ export function appearance(key) {
 // Translate only interface labels, never text from a session, a model or the disk.
 const korean = {
   "review patch": "패치 검토", "inspect partial patch": "남은 부분 패치 확인", "inspect failed verification": "검사 결과 확인", "inspect failure": "실패 원인 확인",
+  "answer it in Pi": "Pi에서 답변하세요", "check collected files": "가져온 파일 확인", "open Pi or run `oms agents`, which settles it": "Pi를 열거나 `oms agents`를 실행하면 정리됩니다",
   "check usage reset": "사용량 초기화 확인", "resume or stop the goal": "목표 재개 또는 중단", "its state is as last seen; check the machine": "마지막으로 확인한 상태입니다. 머신을 확인하세요.",
   Project: "프로젝트", Terminal: "터미널", Viewer: "뷰어", Working: "작업 중", Failed: "실패", Attention: "확인 필요", Waiting: "대기 중", Unknown: "미확인", Stopped: "중지됨", Succeeded: "성공",
   queued: "대기열", waiting: "대기 중", starting: "시작 중", running: "실행 중", succeeded: "성공", failed: "실패", "timed out": "시간 초과", cancelled: "취소됨", interrupted: "중단됨", "owner gone": "담당 프로세스 종료", unknown: "미확인",

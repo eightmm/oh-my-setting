@@ -908,6 +908,7 @@ html:has(#app[data-page^="session "]) { overscroll-behavior-y: contain; overflow
     .talk .top .context { display: none; }
     .talk .top .model-pick { grid-template-columns: minmax(0, 1fr) auto; gap: 0 4px; padding-inline: 6px; }
     .model-pick .icon { grid-column: 2; grid-row: 1 / 3; }
+    .model-pick .model-name:only-of-type { grid-row: 1 / 3; }
   }
 }
 .talk .title h1:empty + .down { min-width: 34px; min-height: 34px; }
@@ -1002,6 +1003,12 @@ main:has(> .with-splits) { max-width: none; padding: 0; container: conversations
 main > [data-key=lost] .note { display: flex; align-items: center; gap: 10px; margin: 0; padding: 4px 10px; font-size: 14px; line-height: 19px; }
 main > [data-key=lost] button { flex: none; margin-left: auto; min-height: 44px; }
 main:has(> [data-key=lost]:not(:empty)) > .with-console { margin-top: 0; }
+/* A chat stands at its end, far below this line. Its header sticks under it, but on a phone in the bar. */
+main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--page); }
+@media (min-width: 1001px) {
+  main > .told { height: 52px; overflow: hidden; }
+  main > .told ~ .talk > .top, main > .told ~ * > .talk > .top { top: 52px; }
+}
 .grid-grip { display: none; position: absolute; grid-column-start: 2; grid-row-start: 2; inset: 0 auto 8px -8px; width: 8px; z-index: 4; cursor: col-resize; touch-action: none; }
 .grid-grip::before { content: ''; position: absolute; inset: calc(50% - 22px) 2px; border-radius: 3px; background: var(--line); }
 .grid-grip:is(:hover,:focus-visible,:active)::before { background: var(--accent); }
@@ -1568,6 +1575,7 @@ p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding
 @media (max-width: 1000px) {
   .top > .model-pick { grid-template-columns: minmax(0, 1fr) auto; gap: 0 4px; max-width: min(150px, 42%); min-height: 40px; padding: 3px 6px; }
   .model-pick .icon { grid-column: 2; grid-row: 1 / 3; }
+  .model-pick .model-name:only-of-type { grid-row: 1 / 3; }
 }
 .model-picker { inset: 68px 16px auto auto; width: min(360px, calc(100vw - 24px)); max-height: calc(100dvh - 88px); overflow: auto; overscroll-behavior: contain; margin: 0; padding: 12px; border-radius: 14px; border: 1px solid var(--line); color: var(--ink); background: var(--sheet); box-shadow: 0 6px 30px rgb(0 0 0 / .16); font-size: 13px; }
 .model-picker:popover-open { display: grid; grid-template-columns: minmax(0, 1fr); gap: 7px; }

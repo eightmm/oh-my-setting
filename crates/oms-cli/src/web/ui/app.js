@@ -1,6 +1,6 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
 import { clean, h, icon, morph, restoreSize, span, textSize } from "./dom.js";
-import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
+import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use, waiting } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
 import { formulas } from "./math.js";
@@ -14,7 +14,7 @@ import { clearReading, keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
 import { checkDue, clearChecks, clusters } from "./computers.js";
-import { runView } from "./run.js";
+import { MOVES, runView } from "./run.js";
 import { talk } from "./talk.js";
 
 const root = document.getElementById("app");
@@ -250,7 +250,7 @@ function route() {
   draw(true);
   if (same) return;
   // A conversation restores its own entry and offset, not a page pixel in history.
-  if (here[0] !== "session" && !view.tab) scrollTo(0, y ?? 0);
+  if (here[0] !== "session" && !view.tab) { scrollTo(0, y ?? 0); back = y > 0 && waiting() ? y : 0; }
   // Back in a list, the row that was opened has the focus again; else the heading.
   const row = from && (view.returnRow?.(from) ?? [...document.querySelectorAll("#main a.row[href]")].find(a => {
     const href = a.getAttribute("href");
@@ -261,6 +261,14 @@ function route() {
 }
 
 let noted = 0, delayed = false;
+// After a reload the page is short until its data is here. Until then, or until somebody moves, it waits.
+let back = 0;
+function settleBack() {
+  if (!back) return;
+  scrollTo(0, back);
+  if (!waiting()) back = 0;
+}
+for (const kind of MOVES) addEventListener(kind, () => { back = 0; }, { capture: true, passive: true });
 const desk = document.getElementById("desk");
 const hold = hash => here && desk.open && !hash.startsWith("#login=") && !desk.dispatchEvent(new Event("cancel", { cancelable: true }));
 // Cancel before the browser moves the history pointer. Rebuilding the old hash would erase Forward.
@@ -279,17 +287,29 @@ desk.addEventListener("close", () => {
 });
 addEventListener("scroll", () => {
   clearTimeout(noted);
-  if (delayed || here?.[0] === "session") return;
+  if (delayed || back || here?.[0] === "session") return;
   noted = setTimeout(() => history.replaceState({ ...history.state, y: scrollY }, ""), 200);
 }, { passive: true });
 history.scrollRestoration = "manual";
 addEventListener("hashchange", () => {
   clearTimeout(noted);
+  back = 0;
   delayed = hold(location.hash);
   if (!delayed) route();
 });
 
 // ---- Login
+
+// A login empties the storage of every tab, so each holds what is its own until it is done.
+const tabs = globalThis.BroadcastChannel && new BroadcastChannel("oms-login");
+let held = null;
+if (tabs) tabs.onmessage = ({ data: begins }) => {
+  if (begins) { held = keepShelf(); return; }
+  held?.();
+  held = null;
+  box.putBack();
+  saveIndex();
+};
 
 async function login(code) {
   clearBoardPosts();
@@ -301,6 +321,8 @@ async function login(code) {
   draw();
   try {
     const [chosen, level, put, shelve] = [theme(), notices.level(), notices.seen(), keepShelf()];
+    tabs?.postMessage(true);
+    if (tabs) await new Promise((done) => setTimeout(done, 50)); // they hear it before the server does
     // The browser may empty its cache before it hands over the answer. Given up, the code is used and no login there.
     await post("/login", { code: code.trim() }, {}, LONG);
     // The login clears what the browser kept.
@@ -311,6 +333,7 @@ async function login(code) {
     box.putBack();
     shelve();
     saveIndex();
+    tabs?.postMessage(false);
     appearance();
     saveSide();
     keepPanel();
@@ -745,7 +768,8 @@ function frame() {
         onkeydown: onResizeKey,
       })),
     // Its place stays, or what follows would be drawn anew and a field in it lose the focus.
-    h("main", { id: "main" }, h("div", { "data-key": "lost" }, net.lost && note("bad",
+    // Its seconds go on, so it is no alert: `say` tells it aloud, once.
+    h("main", { id: "main" }, h("div", { "data-key": "lost", class: net.lost && here[0] === "session" && !selected ? "told" : null }, net.lost && h("p.note.bad", null,
       h("span", null, tr(`No connection for ${span(Date.now() / 1000 - net.lost)}. Showing saved data.`, `연결 끊김 ${span(Date.now() / 1000 - net.lost)} · 이전 정보입니다.`)),
       tool(tr("Refresh status", "상태 확인"), () => refresh("/overview")))),
       h("div.side-open", { "data-key": "side-open" }, (creation.busy || creation.said) && [creation.told({}, "open"),
@@ -834,6 +858,7 @@ function draw(at, resize) {
   const waits = use("/overview").data?.inbox_total;
   if (notices.on()) use("/inbox"); // for as long as it is asked for, events refresh it
   settle();
+  settleBack();
   watch(); // what a view watches can depend on what it has read
   document.title = `${waits ? `(${waits}) ` : ""}${clean(view.title())} - OMS`;
   say();

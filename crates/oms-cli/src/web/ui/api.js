@@ -13,6 +13,9 @@ export const APART = 1000;
 /// Kept for going back to a view; those on screen are always kept.
 const MOST = 40;
 
+// desk.js, which has the texts, imports this file.
+const tr = (en, ko) => (globalThis.document?.documentElement?.lang === "ko" ? ko : en);
+
 class Fault extends Error {
   constructor(kind, message, status, told = false) {
     super(message);
@@ -27,6 +30,8 @@ export const net = { ok: null, lost: null };
 let changed = () => {};
 let denied = () => {};
 export const listen = (onchange, ondenied) => { changed = onchange; denied = ondenied; };
+
+const gone = () => tr("the server cannot be reached", "서버에 연결할 수 없습니다");
 
 function requestSignal(wait, cancel) {
   const timeout = AbortSignal.timeout(wait);
@@ -51,22 +56,27 @@ async function ask(path, init, wait = WAIT, download = false) {
     if (init?.signal?.aborted) throw e; // Cancelling a search says nothing about connectivity.
     const slow = e.name === "TimeoutError";
     net.lost ??= Date.now() / 1000;
-    throw new Fault("network", slow ? `the server did not answer within ${wait / 1000} s` : "the server cannot be reached", 0);
+    throw new Fault("network", slow ? tr(`the server did not answer within ${wait / 1000} s`, `서버가 ${wait / 1000}초 안에 응답하지 않았습니다`) : gone(), 0);
+  }
+  let value = null;
+  try { value = JSON.parse(body); } catch { /* told below */ }
+  // What stands before OMS, such as Tailscale, answers for it while it is away.
+  if ([502, 503, 504].includes(reply.status) && !value?.error) {
+    net.lost ??= Date.now() / 1000;
+    throw new Fault("network", gone(), reply.status);
   }
   net.ok = Date.now() / 1000;
   net.lost = null;
   if (download && reply.ok) {
     if (body instanceof Blob) return body;
-    throw new Fault("unknown", "expected a download", reply.status);
+    throw new Fault("unknown", tr("expected a download", "파일이 아닌 응답이 왔습니다"), reply.status);
   }
-  let value = null;
-  try { value = JSON.parse(body); } catch { /* told below */ }
   if (typeof value?.now === "number") clock(value.now);
   if (reply.ok && (value || !body)) return value;
   // An action that changed nothing, and says why.
   if (reply.status === 409 && value?.result) return value;
   const said = value?.error;
-  const fault = new Fault(said?.kind || "unknown", said?.message || (reply.ok ? "the answer of the server cannot be read" : `the server answered ${reply.status} without a reason`), reply.status, Boolean(said));
+  const fault = new Fault(said?.kind || "unknown", said?.message || (reply.ok ? tr("the answer of the server cannot be read", "서버 응답을 읽을 수 없습니다") : tr(`the server answered ${reply.status} without a reason`, `서버가 이유 없이 ${reply.status} 응답을 보냈습니다`)), reply.status, Boolean(said));
   if (reply.status === 401 && path !== "/login") denied();
   throw fault;
 }
@@ -119,6 +129,9 @@ export function refresh(path) {
   if (wait <= 0) load(r);
   else r.timer = setTimeout(() => { r.timer = 0; load(r); }, wait);
 }
+
+/// Whether something on screen has not come for the first time yet.
+export const waiting = () => [...watched].some((path) => { const r = kept.get(path); return r && !r.data && !r.error; });
 
 /// Refreshes what is on screen and passes `test`.
 export const refreshShown = (test = () => true) => [...watched].filter(test).forEach(refresh);

@@ -2,7 +2,7 @@
 // from the inbox that the page reads anyway; nothing is sent to anyone.
 import { clean, h } from "./dom.js";
 import { tr } from "./desk.js";
-import { DECISIONS, live, note, to } from "./parts.js";
+import { DECISIONS, live, note, stateLabel, to } from "./parts.js";
 
 const FAILURES = ["agent_failed", "command_failed", "timed_out", "interrupted", "orphaned", "connection_lost", "usage_reset", "collection_partial"];
 const LEVELS = {
@@ -78,11 +78,11 @@ export function look(inbox, names) {
   if (before) for (const item of inbox.items) {
     // Into a list that was cut an old one can move up.
     const news = !before.keys.has(key(item)) && (!before.cut || item.at >= before.at - LATE);
-    if (news && wanted.includes(item.kind)) show(`${item.project}: ${item.next}`, key(item), to.waiting(item) ?? "#/inbox");
+    if (news && wanted.includes(item.kind)) show(`${item.project}: ${tr(item.next)}`, key(item), to.waiting(item) ?? "#/inbox");
   }
   for (const [id, e] of over)
     // Else the inbox tells of it, and better.
-    if ((level() === "ends" || (level() === "completed" && e.status === "succeeded")) && !inbox.items.some((i) => i.run === id && wanted.includes(i.kind))) show(`${names(e.project_id) ?? "OMS"}: run ${e.status.replaceAll("_", " ")}`, `end ${id}`, to.run(id));
+    if ((level() === "ends" || (level() === "completed" && e.status === "succeeded")) && !inbox.items.some((i) => i.run === id && wanted.includes(i.kind))) show(`${names(e.project_id) ?? "OMS"}: ${tr(`run ${e.status.replaceAll("_", " ")}`, `실행 ${stateLabel(e.status)}`)}`, `end ${id}`, to.run(id));
   over = new Map();
   before = { inbox, keys: new Set(inbox.items.map(key)), cut: inbox.total > inbox.items.length, at: inbox.snapshot_at };
 }

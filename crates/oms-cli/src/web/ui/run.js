@@ -182,6 +182,9 @@ const DEAF = ["codex", "agy", "kiro"];
 /// How a run ended that can be asked for once more.
 const FAILED = ["failed", "timed_out", "interrupted"];
 
+/// What somebody does to move on a page.
+export const MOVES = ["wheel", "touchstart", "pointerdown", "keydown"];
+
 /// `here` can reveal the destination in an already open chat or split.
 export function runView(id, asked, draw, here, visitSession) {
   const path = `/runs/${encodeURIComponent(id)}`;
@@ -309,7 +312,10 @@ export function runView(id, asked, draw, here, visitSession) {
     /// Another part of the same run: what was read of it stays.
     tab(name, y) {
       asked = name;
-      if (!here) position = { y };
+      if (here) return;
+      const mine = position = { y };
+      // Who moves while the data is on its way is not pulled back.
+      if (y != null) for (const kind of MOVES) addEventListener(kind, () => { mine.moved = true; }, { once: true, capture: true, passive: true });
     },
     placed() { if (output?.loaded && output.atEnd && tab() === "output") output.bottom(); },
     title: () => (body ? `${words(body.run.action)} ${id}` : id),
@@ -410,7 +416,9 @@ export function runView(id, asked, draw, here, visitSession) {
       if (position && body) {
         if (position.y != null) {
           if (place && !output.loaded && !output.error) return;
-          scrollTo(0, position.y);
+          const coming = tab() === "changes" && body.run.patch && use(`${path}/patch`);
+          if (coming && !coming.data && !coming.error) return;
+          if (!position.moved) scrollTo(0, position.y);
         } else {
           const content = main.querySelector(".one .main");
           if (!asked) scrollTo(0, 0);
