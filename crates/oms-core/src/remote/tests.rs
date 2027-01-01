@@ -111,7 +111,12 @@ fn an_end_that_a_client_shows_is_not_told_again() {
     assert_eq!((news("s2"), news("s1")), (vec!["m1".into()], vec![]));
     assert!(recover::pass_on(&store, "m1", "s 3").is_err());
     let core = std::fs::File::open(&mark).unwrap();
+    // A fork between open and close can keep this descriptor alive until exec.
+    let inherited = core.try_clone().unwrap();
     assert!(recover::untold(&store, "m1", &core, "s2").is_some());
+    drop(core);
+    assert_eq!(news("s2"), ["m1"]);
+    drop(inherited);
     // Many at once are told in parts.
     for n in 10..40 {
         save(&store, &job(&format!("m{n}"), Progress::Lost)).unwrap();

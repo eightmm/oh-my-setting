@@ -310,13 +310,15 @@ pub(crate) fn news(store: &Store, session: &str) -> Vec<Record> {
 /// lock: a client that just showed the end removes the mark before it lets go.
 pub(super) fn untold(store: &Store, id: &str, file: &File, session: &str) -> Option<Record> {
     file.try_lock().ok()?;
-    if whose(file)? != session {
-        return None;
-    }
-    let record = load(store, id).ok().filter(|r| !r.live())?;
-    // Its named results come right after, unless its machine went away: that is told too.
-    let soon = collected(store, &record) == Some(Collected::None);
-    (!soon || record.seen_at < crate::now() - RESULTS).then_some(record)
+    let record = whose(file).filter(|s| s == session).and_then(|_| {
+        let record = load(store, id).ok().filter(|r| !r.live())?;
+        // Its named results come right after, unless its machine went away: that is told too.
+        let soon = collected(store, &record) == Some(Collected::None);
+        (!soon || record.seen_at < crate::now() - RESULTS).then_some(record)
+    });
+    // A child forked during the scan can hold the descriptor until exec.
+    let _ = file.unlock();
+    record
 }
 
 /// How a run ended, for its session, and what more is known of that. One that somebody else
