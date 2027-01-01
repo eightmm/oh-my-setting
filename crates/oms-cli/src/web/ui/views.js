@@ -526,7 +526,7 @@ function runList(id, draw, saved, remember) {
 function inUse(p, talks) {
   const c = p.now?.counts;
   if (p.pinned) return ["it is pinned", "고정된 프로젝트는"];
-  if (p.waiting > 0) return ["something in it waits for you", "확인 필요한 항목이 있으면"];
+  if (p.waiting > 0) return ["something in it waits for you", "결정 필요한 항목이 있으면"];
   if (p.now?.sessions?.length || [...(talks.sessions ?? []), ...(talks.others ?? [])].some((s) => s.project_id === p.id)) return ["a session is open in it", "세션이 열려 있으면"];
   if (c?.running > 0 || c?.waiting > 0) return ["work in it is running or queued", "실행 중이거나 대기 중인 작업이 있으면"];
   return p.now?.goals?.active > 0 ? ["a goal in it is active", "진행 중인 목표가 있으면"] : null;
@@ -631,7 +631,6 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
           const matches = data.goals.filter(g => g.state === "paused" && g.touched_at === i.at);
           if (matches.length === 1) return matches[0].objective;
         };
-        const news = all.filter((i) => !decides(i));
         const runs = use("/overview").data?.live?.filter((w) => w.project_id === id && w.action !== "remote") ?? [];
         const work = use("/jobs");
         const jobs = work.data?.jobs.filter((j) => j.project_id === id) || [];
@@ -653,7 +652,6 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
           ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
           talks(p),
           runs.length > 0 && section("At work", null, h("div.rows", null, runs.map((w) => liveRow(w)))),
-          news.length > 0 && fold(`news ${id}`, false, [tr("Inbox"), " · ", cut && tr("At least ", "최소 "), troubles(news)], h("div.rows", null, news.map((i) => waitingRow(i, false)))),
           goals(id, p.root),
           jobs.length || work.error ? section("Started on other machines", null, part(work, data => [
             data.jobs_total > data.jobs.length && empty(tr("Only jobs in the global list are shown.", "전체 작업 목록에 포함된 기록만 표시합니다."), " ", h("a", { href: "#/jobs" }, tr("Jobs"))),
@@ -729,7 +727,7 @@ export function machines() {
           on.length > 0 && h("div.rows", null, on.map(machineRow)),
           !d.machines.length && empty(tr("No machine is configured. Machines are added in the OMS configuration.", "등록된 머신이 없습니다. OMS 설정에서 추가하세요.")),
           closed.length > 0 && fold("machines closed", !on.length, tr(`${some(closed.length, "machine")} that OMS does not connect to`, `OMS가 접속하지 않는 머신 ${count(closed.length)}대`), h("div.rows", null, closed.map(machineRow))),
-          d.local && section("This computer", null, h("div.rows", null, here())),
+          d.local && h("div.rows", null, here()),
         ];
       })];
     },
@@ -825,7 +823,7 @@ export function jobs(draw, filters = {}, remember) {
   };
 }
 
-const BY = [["provider", "Provider", "제공자"], ["login", "Login", "로그인"], ["model", "Model", "모델"], ["route", "Login and model", "로그인과 모델"], ["action", "Action", "작업 종류"]];
+const BY = [["provider", "Provider", "제공자"], ["login", "Login", "계정"], ["model", "Model", "모델"], ["route", "Login and model", "계정과 모델"], ["action", "Action", "작업 종류"]];
 const DAYS = [[1, "1 day"], [7, "7 days"], [30, "30 days"], [90, "90 days"]];
 const share = (s) => (s.of ? tr(`${count(s.yes)} of ${count(s.of)}`, `${count(s.yes)} / ${count(s.of)}`) : tr("none", "없음"));
 
@@ -864,7 +862,7 @@ export function usage(draw) {
             : empty(tr("No run ended in this period.", "이 기간에 종료된 실행이 없습니다.")))),
         s?.quota?.length > 0 && fold("plan readings", false, tr("Recorded plan readings", "기간별 한도 기록"),
           empty(tr("Last recorded usage per window, not current balances. Unchanged readings may be omitted.", "각 한도의 마지막 사용률 기록입니다. 현재 잔여량이 아니며, 같은 값은 기록에서 생략될 수 있습니다.")),
-          table(tr("Recorded plan readings", "기간별 한도 기록"), [[tr("Login", "로그인")], [tr("Window", "한도 기간")], [tr("Last recorded", "마지막 기록")], [tr("Used", "사용률"), n]], s.quota.map(q => ({
+          table(tr("Recorded plan readings", "기간별 한도 기록"), [[tr("Login", "계정")], [tr("Window", "한도 기간")], [tr("Last recorded", "마지막 기록")], [tr("Used", "사용률"), n]], s.quota.map(q => ({
             key: JSON.stringify([q.login, q.window]), cells: [q.login, q.window, stamp(q.last_at), Number.isFinite(q.last_used) ? tr(`${count(q.last_used)}% used`, `${count(q.last_used)}% 사용`) : tr("unknown", "미확인")],
           }))))];
     },

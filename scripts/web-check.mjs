@@ -4302,6 +4302,36 @@ esac
     return [home, f];
   },
 
+  // What a streamed word costs: the elements the browser styles again, which is the same on every computer.
+  async drawCost(browser) {
+    const { home, f, t, pi, pis, project } = await talking(browser, { together: true });
+    const { page } = t; teamChats(pis, f);
+    const cdp = await t.context.newCDPSession(page);
+    let events = [], n = 0, text = '';
+    cdp.on('Tracing.dataCollected', e => events.push(...e.value));
+    for (let i = 0; i < 90; i++) pi.entries.push({ id: `cost${i}`, at: 1e9, kind: i % 3 ? 'assistant' : 'user', text: `Entry ${i}: ${'words and `code` '.repeat(i % 9 + 1)}`, cut: 0, images: 0 });
+    pi.touch(); await t.says('Entry 89:');
+    const cost = async () => {
+      const draws = 5;
+      pi.row.state = 'working'; pi.live = { text: text += 'start ', cut: 0 }; pi.touch(); await sleep(400);
+      events = [];
+      await cdp.send('Tracing.start', { transferMode: 'ReportEvents', traceConfig: { includedCategories: ['devtools.timeline', 'disabled-by-default-devtools.timeline'] } });
+      for (let i = 0; i < draws; i++) { pi.live = { text: text += `word${n++} **bold** `, cut: 0 }; pi.touch(); await sleep(100); }
+      const done = new Promise(r => cdp.once('Tracing.tracingComplete', r));
+      await cdp.send('Tracing.end'); await done;
+      return Math.round(events.filter(e => e.name === 'UpdateLayoutTree').reduce((sum, e) => sum + (e.args.elementCount ?? 0), 0) / draws);
+    };
+    const all = () => page.evaluate(() => document.querySelectorAll('*').length);
+    const one = await cost(), of = await all();
+    ok(`a streamed word leaves the rest of a long chat alone (${one} of ${of} elements)`, one > 0 && one < of / 5);
+    await page.setViewportSize({ width: 1700, height: 950 });
+    const panes = pis.slice(0, 4).map(({ row }) => ({ id: row.id, boot: row.boot, project }));
+    await page.evaluate(panes => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id, tools: [{ id: panes[0].id, tab: 'agents' }] }])), panes);
+    await page.reload(); await page.locator('.split-tool').waitFor(); await sleep(800);
+    const split = await cost(), among = await all();
+    ok(`and the other panes of a split view (${split} of ${among} elements)`, split > 0 && split < among / 5);
+    return [home, f];
+  },
   async goalClock(browser) {
     const { home, f, t, pi } = await talking(browser);
     const { page } = t;
@@ -4312,10 +4342,12 @@ esac
       json.session.goal = goal; await route.fulfill({ response, json });
     });
     const strip = page.locator('.chat-goal'), head = strip.locator('summary');
-    const show = async () => { await page.reload(); await t.says('Which file is it?'); await head.waitFor({ timeout: 3000 }); await head.click(); };
+    const show = async () => { await page.reload(); await t.says('Which file is it?'); await head.waitFor({ timeout: 3000 }); closed = await head.innerText(); await head.click(); };
+    let closed;
     await page.setViewportSize({ width: 320, height: 730 });
     await show();
-    ok('deadline is visible at 320px and turns are not completion', (await head.innerText()).includes('Deadline') && await strip.locator('progress').count() === 0 && await strip.evaluate(e => e.scrollWidth <= e.clientWidth && e.querySelector('summary').scrollWidth <= e.clientWidth));
+    ok('an open goal says its deadline and turns once', /Deadline/.test(closed) && /7 turns/.test(closed) && (await strip.innerText()).split('Deadline').length === 2 && !/7 turns/.test(await strip.innerText()));
+    ok('deadline is visible at 320px and turns are not completion', closed.includes('Deadline') && await strip.locator('progress').count() === 0 && await strip.evaluate(e => e.scrollWidth <= e.clientWidth && e.querySelector('summary').scrollWidth <= e.clientWidth));
     if (opt.out) await page.screenshot({ path: join(opt.out, 'goal-clock.png') });
     Object.assign(goal, { state: 'paused', until: deadline + 500, total: 8, verified: 3 }); await show();
     ok('reset after deadline does not promise a restart', (await strip.innerText()).includes('after the deadline'));
@@ -4825,6 +4857,7 @@ esac
     await dialog.locator(".tool-filter input").waitFor();
     ok("tool shortcut opens without changing a draft", await box.inputValue() === "Review @src/hello.ts " && !pi.got.length);
     ok("the session is pinned and a reply bookmarked", (await dialog.innerText()).includes("Unpin session") && (await dialog.innerText()).includes("Bookmarks · 1 loaded"));
+    ok("a bookmark reads without its Markdown marks", !/[#`]/.test(await dialog.locator(".tool-group").filter({ has: page.getByRole("heading", { name: /^Bookmarks/ }) }).locator("button").first().innerText()));
     if (opt.out) await page.screenshot({ path: join(opt.out, "session-desk.png") });
     const filter = dialog.locator('.tool-filter input');
     const startY = (await filter.boundingBox()).y;
@@ -5029,6 +5062,7 @@ esac
     await open();
     ok("estimate lives in conversation tools", /≈[\d,]+ tokens/.test(await dialog.innerText()));
     await choose("Edit draft");
+    ok("a short draft says nothing of its size", await dialog.locator("p.quiet[role=status]").innerText() === "");
     const sample = '# Draft\n\n**test** <img src="/probe">';
     await dialog.locator('textarea').fill(sample);
     await choose('Preview');

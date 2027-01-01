@@ -589,7 +589,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   // A pane can report a restart before the next session list arrives.
   const replaced = new Map();
   const recoverable = d => !panels.has(d.id) && (replaced.get(d.id) === d.boot || !primary.sessions().some(s => s.id === d.id && s.boot === d.boot && !s.twice));
-  const info = h("small.quiet", { role: "status" });
+  const info = h("small.quiet.split-count", { role: "status" });
   const chats = () => [...panels.values()].filter(p => p.s);
   const toolPanes = () => [...panels.values()].filter(p => p.side);
   const selectedChat = () => panels.get(focus)?.source ?? panels.get(focus);
@@ -618,7 +618,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   const plus = h("button.split-add", { type: "button", title: addLabel, "aria-label": addLabel, onclick: menu }, "＋");
   const boardLabel = tr("Team board", "상황판");
   const board = h("button.split-board", { type: "button", title: boardLabel, "aria-label": boardLabel, onclick: showBoard }, icon("agents"), h("span", null, boardLabel));
-  const more = h("button", { type: "button", title: optionsLabel, "aria-label": optionsLabel, "aria-haspopup": "dialog", onclick: () => {
+  const more = h("button.split-more", { type: "button", title: optionsLabel, "aria-label": optionsLabel, "aria-haspopup": "dialog", onclick: () => {
     const actions = h('div.tools.split-options', null, board, layouts, close);
     actions.addEventListener('click', e => { if (e.target.closest('button')) dialog.close(); }, true);
     const dialog = sheet(optionsLabel, actions, arrangements(() => dialog.close()),
@@ -962,6 +962,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       try { await navigator.clipboard.writeText(draft.draft); copy.textContent = tr("Copied", "복사됨"); }
       catch { text.focus(); text.select(); copy.textContent = tr("Select & copy", "선택 복사"); }
     });
+    bar.classList.add("recovering");
     bar.replaceChildren(h("div.recovered-draft", null,
       h("strong", null, draft.label),
       count > 0 && h("span.words", { tabindex: 0 }, tr(`Attachments: ${count}`, `첨부 ${count}개`), ' · ', attachmentNames(draft.pictures)),
@@ -1100,6 +1101,10 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         button.setAttribute('aria-label', button.title); return button;
       })));
   }
+  // Everything in the pane inherits these, so writing the same value again would restyle it all.
+  function place(el, name, value) {
+    if (el.style.getPropertyValue(name) !== value) el.style.setProperty(name, value);
+  }
   function positionPanes() {
     if (!main) return;
     const desk = main.parentNode, list = displayOrder(), n = cells();
@@ -1107,8 +1112,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     const custom = n === panels.size && (n > 2 || n === 2 && tiles?.[0] === 'y');
     desk.toggleAttribute('data-tiles', custom);
     const lines = [new Set(),new Set()], rects = new Map();
-    // Morph clears the track styles before this call. Measure the outer box,
-    // not the transient implicit tracks that the browser makes for the bar.
+    // Measure the outer box, not the transient implicit tracks that the browser makes for the bar.
     const layout = { room:[desk.clientWidth - 8, desk.clientHeight - bar.offsetHeight - 8], edges:[] };
     if (custom) {
       walk(fitTree(list.map(paneId)), (id, box) => {
@@ -1118,7 +1122,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       lines.forEach((set, axis) => {
         const sorted = lines[axis] = [...set].sort((a,b) => a-b);
         const tracks = sorted.slice(1).map((v,i) => `minmax(0,${v - sorted[i]}fr)`).join(' ');
-        desk.style.setProperty(axis ? '--tile-rows' : '--tile-cols', tracks);
+        place(desk, axis ? '--tile-rows' : '--tile-cols', tracks);
       });
     }
     for (const [key,el] of handles) if (!layout.edges.some(e => e.key === key)) { el.remove(); handles.delete(key); }
@@ -1137,7 +1141,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       el.toggleAttribute('data-corner', box ? box[0] === 0 && box[1] === 0 : i === 0);
       if (box) {
         const [l,t,r,b] = box.map((v,j) => lines[j%2].indexOf(v) + 1 + j%2);
-        el.style.setProperty('--tile-area', `${t} / ${l} / ${b} / ${r}`);
+        place(el, '--tile-area', `${t} / ${l} / ${b} / ${r}`);
       }
       if (el.style.order !== String(i + 1)) el.style.order = String(i + 1);
       if (p.tab.style.order !== String(i + 1)) p.tab.style.order = String(i + 1);
@@ -1214,7 +1218,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       }
     }
     const width = `${actual / (1 - actual)}fr`;
-    if (desk.style.getPropertyValue('--first-pane') !== width) desk.style.setProperty('--first-pane', width);
+    place(desk, '--first-pane', width);
     for (const [name, fraction] of [['min', min], ['max', 1 - min], ['now', actual]]) {
       const key = `aria-value${name}`, text = String(Math.round(fraction * 100));
       if (grip.getAttribute(key) !== text) grip.setAttribute(key, text);
@@ -1350,7 +1354,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     choose(id);
     if (Number(grid.dataset.count) !== cells()) primary.changed();
     grid.dataset.count = cells();
-    if (plus.parentNode !== bar) bar.replaceChildren(...tools);
+    if (plus.parentNode !== bar) { bar.classList.remove("recovering"); bar.replaceChildren(...tools); }
     const summary = `${count()}/${MAX_PANES}` + (partial ? tr(` · ${prior.length - previous.length} unavailable`, ` · 연결 안 됨 ${prior.length - previous.length}개`) : "");
     if (info.textContent !== summary) { info.textContent = summary; more.title = `${optionsLabel} · ${summary}`; }
   }

@@ -1172,7 +1172,7 @@ export class Console {
   tabs(active, show = (tab) => this.show(tab)) {
     const tabs = this.reports.length ? [...TABS, ["viewer", "Viewer", "file"]] : TABS;
     const section = ["files", "review"].includes(this.tab) ? "project" : this.tab;
-    return h("div.choice.ways", { role: "group", "aria-label": "Panel", onkeydown: tabKeys }, tabs.map(([tab, label, sign]) => [tab, tr(label), sign]).map(([tab, text, sign]) =>
+    return h("div.choice.ways", { class: this.reports.length ? "with-viewer" : null, role: "group", "aria-label": "Panel", onkeydown: tabKeys }, tabs.map(([tab, label, sign]) => [tab, tr(label), sign]).map(([tab, text, sign]) =>
       h("button", { type: "button", "data-tab": tab, title: tab === "terminal" ? tr("Open shell · Ctrl + ` · full access as your user on this computer", "셸 열기 · Ctrl + ` · 이 컴퓨터에서 사용자와 같은 권한") : text,
         "aria-keyshortcuts": tab === "terminal" ? "Control+`" : null,
         "aria-description": tab === "terminal" ? terminalNote() : null,

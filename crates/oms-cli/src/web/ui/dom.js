@@ -126,8 +126,10 @@ export function morph(have, want) {
     if (have.data !== want.data) have.data = want.data;
     return;
   }
+  // data-keep names what somebody else sets on this node.
+  const keep = want.getAttribute("data-keep")?.split(" ") ?? [];
   for (const { name } of [...have.attributes])
-    if (!want.hasAttribute(name) && name !== "open") have.removeAttribute(name);
+    if (!want.hasAttribute(name) && name !== "open" && !keep.includes(name)) have.removeAttribute(name);
   for (const { name, value } of want.attributes)
     if (have.getAttribute(name) !== value && name !== "open") have.setAttribute(name, value);
   for (const name of ON) have[name] = want[name];

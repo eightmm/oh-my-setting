@@ -5,7 +5,7 @@ import { Opening, ask, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { listing } from "./code.js";
-import { canName, canOpenPi, command, facts, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, tell, to } from "./parts.js";
+import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, tell, to } from "./parts.js";
 import { Box, handoff, manageDrafts, previewWords, write } from "./box.js";
 import * as desk from "./desk.js";
 import * as space from "./workspace.js";
@@ -1468,7 +1468,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         row.project_id && [["projects", "Project files"], ["branch", "Git & PRs"], ["reset", "Pi history"], ["sessions", "Sync reading list"]].map(([symbol, label]) => open(symbol, label, () => openStudio(label))),
         open("terminal", "Preview server", space.serverLink), open("bell", "Mobile push", () => space.mobilePush(row))),
       h("div.tool-group", null, h("h3", null, `${desk.tr("Bookmarks")} · ${stars.length} ${desk.tr("loaded")}`),
-        h("div.desk-list", null, stars.map((e) => link(e.text?.slice(0, 160) || desk.tr("Attachment", "첨부 파일"), () => jumpTo(e.id)))),
+        h("div.desk-list", null, stars.map((e) => link(gist(e.text ?? "").slice(0, 160) || desk.tr("Attachment", "첨부 파일"), () => jumpTo(e.id)))),
         !stars.length && h("p.quiet", null, desk.tr("Use ☆ on a question or reply. Bookmarks stay in this tab.", "질문이나 답변의 ☆를 누르면 이 탭에 북마크가 저장됩니다."))),
       outline.childElementCount && h("div.tool-group", null, h("h3", null, desk.tr("Headings")), outline));
   }
@@ -2307,7 +2307,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   function readingJumps() {
     const back = desk.tr('Back to reading', '읽던 위치');
     const end = fresh ? desk.tr(`Newest (${count(fresh)} more)`, `최신 (${count(fresh)}개 더 보기)`) : desk.tr('Newest', '최신');
-    return h('div.reading-jumps', { 'data-key': 'reading-jumps' },
+    return h('div.reading-jumps', { class: found ? 'stepping' : null, 'data-key': 'reading-jumps' },
       previous?.el.isConnected && h('button', { type: 'button', 'data-key': 'previous', onclick: returnToReading, title: back, 'aria-label': back }, icon('reuse'), !found && back),
       found && matchSteps(),
       (apart || !place.follow) && h('button.newest', { type: 'button', 'data-key': 'newest', 'data-gap': apart ? '' : null, onclick: newest, title: end, 'aria-label': end }, !found && end, icon('down')));
@@ -2532,9 +2532,9 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       // The composer binds the draft to this boot and sets the same lock for receipts.
       const composer = row && writing();
       const codeVisible = dock && (!split || split.solo());
-      return h("div", { class: [side.open && !split && "with-console", split && "with-splits", split?.solo() && 'tool-pair', focus && "focused-chat", codeVisible && "with-code"].filter(Boolean).join(" ") || null, "data-key": `desk ${id}` },
+      return h("div", { class: [side.open && !split && "with-console", split && "with-splits", split?.solo() && 'tool-pair', focus && "focused-chat", codeVisible && "with-code"].filter(Boolean).join(" ") || null, "data-key": `desk ${id}`, "data-keep": split && "style data-tiles" },
         split && h("div", { "data-key": "split-controls", "data-slot": "split-controls" }),
-        h("div.talk", { "data-key": `talk ${id}`, "aria-label": (pane ?? split)?.label, role: pane || split ? "region" : null },
+        h("div.talk", { "data-key": `talk ${id}`, "data-keep": split && "style data-corner", "aria-label": (pane ?? split)?.label, role: pane || split ? "region" : null },
         head(),
         h("div", { "data-key": "early" }, row && earlier && (paged
           ? [note("bad", desk.tr("Could not load what was before: ", "이전 대화를 불러오지 못했습니다: "), paged.message, "."), button("Retry earlier messages", page)]
