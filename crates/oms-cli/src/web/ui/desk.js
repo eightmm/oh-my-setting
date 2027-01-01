@@ -87,6 +87,7 @@ export function sheet(title, ...children) {
     } }, icon("close"))), ...children.flat().filter(Boolean));
   dialog.dataset.holds = children.flat().find((c) => c?.matches?.(".toolbox, .large-draft"))?.classList[0] ?? "";
   if (!dialog.open) dialog.showModal();
+  else if (document.activeElement === document.body) dialog.querySelector("button").focus(); // as in one that opens
   dialog.scrollTop = 0;
   return dialog;
 }
@@ -369,7 +370,7 @@ export function shelf(box, templates) {
   function render() {
     add.textContent = editing < 0 ? tr("Save") : tr("Update", "수정");
     list.replaceChildren(...rows.map((s, i) => {
-      const shift = (by) => save(rows.with(i, rows[i + by]).with(i + by, s));
+      const shift = (by) => save(rows.with(i, rows[i + by]).with(i + by, s)) && keepArrow(list.children[i + by], by);
       return h("div", null, templates && i < 9 && h("kbd", null, `Alt + ${i + 1}`), h("p.words", null, s.slice(0, 240), s.length > 240 && "…"), h("div.tools", null,
         tool("Add to draft", () => {
           if (!box.addPrompt(s)) status.textContent = tr("Cannot add to this draft now.", "현재 초안에 추가할 수 없습니다.");
@@ -388,6 +389,12 @@ export function shelf(box, templates) {
   keeps(dialog, dirty);
   saveKeys(field, add);
   render();
+}
+
+/// A row that was moved keeps the focus, so it can go on: at the same arrow, or at the other one at the end.
+export function keepArrow(row, by) {
+  const arrow = (up) => [...row.querySelectorAll("button:enabled")].find((b) => b.textContent === (up ? "↑" : "↓"));
+  (arrow(by < 0) ?? arrow(by > 0))?.focus({ preventScroll: true });
 }
 
 export function saveKeys(field, save) {

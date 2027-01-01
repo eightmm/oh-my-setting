@@ -1431,6 +1431,7 @@ esac
     await page.locator('.stage-picks [data-key="failed"]').click();
     await t.until("one tap isolates failed checks", () => only("rfailed", "rverify"));
     await page.getByText("Clear filters", { exact: true }).click();
+    await t.until("and the search has the focus", () => page.evaluate(() => document.activeElement.matches(".agent-search")), 2000);
     await t.until("clear restores all stages", () => only("rdocs", "rfailed", "rlive1", "rverify"));
     await agent("rverify").waitFor();
     for (const width of [320, 1040, 1440]) {
@@ -1491,6 +1492,7 @@ esac
     await t.until("a follow-up is seen in the box at once", async () => !await page.locator(".console").isVisible() && await draft.isVisible() && /Do not send[^]*Follow up on run rfailed/.test(await draft.inputValue()), 1000);
     await page.locator('.top [data-tab="agents"]').click();
     await t.until('returning to Agents keeps the inspected run mounted', async () => await page.locator('.console button:text-is("All agents")').isVisible());
+    await t.until('the focus goes along, as its button makes room', () => page.evaluate(() => Boolean(document.activeElement.closest('.console-head'))), 2000);
     await page.locator('.console button:text-is("All agents")').click();
     await t.until("the focus goes back to its row", () => page.evaluate(() => document.activeElement.dataset.key === "rfailed"));
     ok("a phone shows how each ended", /check failed/.test(await t.text(".console")));
@@ -4469,7 +4471,8 @@ esac
     await t.until('a second save finds no connection', async () => away === 2 && await field.isEditable());
     away = 0; await field.fill('two'); await press('Save queue');
     await t.until('the next save goes through', async () => saves.join('|') === 'one|two', 3000);
-    await dialog.getByRole('button', { name: 'Save queue', exact: true }).focus(); await page.keyboard.press('Enter');
+    await field.focus(); for (let i = 0; i < 9 && await page.evaluate(() => document.activeElement.textContent !== 'Save queue'); i++) await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
     await t.until('a save by keys', async () => saves.length === 3); await sleep(700);
     ok('keeps the focus on its button', await page.evaluate(() => document.activeElement.textContent === 'Save queue'), await page.evaluate(() => document.activeElement.outerHTML.slice(0, 80)));
     saves.pop(); await field.fill('three'); lose = true; await press('Save queue'); await t.until('lost again', async () => saves.length === 3);
@@ -6086,6 +6089,7 @@ esac
     });
     await open("Editable queue");
     await dialog.getByRole("button", { name: "↓", exact: true }).first().click();
+    ok("the moved row keeps the focus", await page.evaluate(() => document.activeElement.textContent === "↑" && document.activeElement.closest(".desk-list > div")?.querySelector("textarea").value === "review"));
     await dialog.locator("textarea").first().fill("edited");
     await keeps("Editable queue", "edited");
     await dialog.getByRole("button", { name: "Remove", exact: true }).last().click();
@@ -6192,6 +6196,7 @@ esac
     ok("compare loaded answers", await dialog.locator(".compare-grid pre").count() === 2);
     await choose("Close");
     await open(); await choose("Favorites");
+    ok("a window in place of another has the focus", await page.evaluate(() => Boolean(document.activeElement.closest("#desk"))));
     await dialog.getByRole("checkbox", { name: "Gallery", exact: true }).check(); await choose("Save");
     ok("a favorite moves to the first group only once", await dialog.locator(".tool-group").first().getByText("Gallery", { exact: true }).isVisible() && await dialog.locator('[data-tool="Gallery"]').count() === 1);
     await choose("Close");
@@ -6389,6 +6394,7 @@ esac
       await choose("Save");
     }
     await choose("↓");
+    ok("and the focus goes with the row", await page.evaluate(() => document.activeElement.textContent === "↑"));
     await choose("Edit");
     ok("outbox can reorder", await dialog.locator("textarea").inputValue() === "Summarize");
     const prompt = dialog.locator("textarea");

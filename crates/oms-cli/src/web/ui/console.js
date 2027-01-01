@@ -1485,7 +1485,7 @@ export class Console {
               const n = matches.filter((r) => stageOf(r) === id).length;
               return (n || this.stage === id) ? h("button", { type: "button", "data-key": id, "aria-pressed": String(this.stage === id),
                 onclick: () => { this.stage = this.stage === id ? "" : id; this.draw(); } }, `${tr(label)} ${n}`) : null;
-            }), filtered && button(tr("Clear filters", "필터 초기화"), reset))),
+            }), filtered && button(tr("Clear filters", "필터 초기화"), () => { reset(); this.body?.querySelector(".agent-search")?.focus(); }))),
           rows.length ? (this.agentView === "insights" ? insights(rows) : this.agentView === "timeline" ? timeline(rows) : board(rows, this)) : h("div.console-empty", null, icon("agents"),
             note("quiet", agents.length ? tr("No matching agents", "일치하는 작업이 없습니다") : tr("No subagents yet. Delegated tasks will appear here.", "위임한 작업이 여기에 표시됩니다."))),
           commands.length > 0 && section("Commands", null, h("div.rows", null, commands.map(runRow))),

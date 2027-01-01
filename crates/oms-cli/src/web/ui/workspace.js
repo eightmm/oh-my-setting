@@ -2,7 +2,7 @@
 import { attachmentNames, closedDrafts, discardWarning, outcome } from "./box.js";
 import { h, icon, stamp, clean, morph, tabKeys, apart } from "./dom.js";
 import { act, get, MESSAGE } from "./api.js";
-import { sheet, keeps, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
+import { sheet, keeps, keepArrow, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
 import { held, named } from "./shown.js";
 import { goalTime, quickList, sameSession, sessionGlyph, sessionState, stateLabel, tell } from "./parts.js";
 
@@ -264,8 +264,8 @@ export function pending(session, initial) {
       }
       function render() {
         list.replaceChildren(...fields.map((field, i) => h("div", null, field, h("div.tools", null,
-          tool("↑", () => { if (!busy) { fields.splice(i - 1, 0, ...fields.splice(i, 1)); render(); } }, !i),
-          tool("↓", () => { if (!busy) { fields.splice(i + 1, 0, ...fields.splice(i, 1)); render(); } }, i === fields.length - 1),
+          tool("↑", () => { if (!busy) { fields.splice(i - 1, 0, ...fields.splice(i, 1)); render(); keepArrow(list.children[i - 1], -1); } }, !i),
+          tool("↓", () => { if (!busy) { fields.splice(i + 1, 0, ...fields.splice(i, 1)); render(); keepArrow(list.children[i + 1], 1); } }, i === fields.length - 1),
           tool("Remove", () => { if (!busy) { fields.splice(i, 1); render(); } })))),
           h("div.tools", null, tool("Add", () => { if (!busy) { fields.push(make("")); render(); } }, fields.length >= 8),
             tool("Add draft", () => { if (!busy) { fields.push(make(initial)); render(); } }, !initial.trim() || fields.length >= 8),
@@ -776,6 +776,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (!follow) arrange(utility);
     if (!restore) keepTools();
     primary.changed();
+    // On a phone the chat makes room, and the button that was pressed goes with it.
+    if (!follow && !restore && !document.activeElement.offsetWidth)
+      p.node.querySelector('.console-head .panel-owner, .console-head [aria-pressed="true"]')?.focus({ preventScroll: true });
     return p.side;
   }
   function handoff(s, text) {
