@@ -181,7 +181,7 @@ export function change(id, name, draw, visitSession) {
   return {
     returnRow: from => from.startsWith('#/session/') ? document.querySelector('#main .recording') : null,
     close() { closed = true; },
-    title: () => (shown ? what(shown.got.change) : "Change"),
+    title: () => (shown ? what(shown.got.change) : tr("Change")),
     up: () => to.project(id),
     render() {
       const r = use(path);
@@ -197,10 +197,10 @@ export function change(id, name, draw, visitSession) {
         note("quiet", "What was changed then; the files can be different now.", !r.data.before && " To take it back, ask Pi."),
         facts([
           [tr('Recording session', '기록한 세션'), recording(c)],
-          ["Came of", [DID[c.kind] || known(c.kind), c.of && [" of ", source(c)]]],
-          ["When", when(c.at)],
-          ["Kept until", c.kept_until && stamp(c.kept_until)],
-          ["Not in it", c.left_out.length > 0 && h("ul.plain", null, c.left_out.map((f) => h("li", null, h("code", null, f))))],
+          ["Came of", [DID[c.kind] || known(c.kind), c.of && [" of ", source(c)]], "출처"],
+          ["When", when(c.at), "시각"],
+          ["Kept until", c.kept_until && stamp(c.kept_until), "보관 기한"],
+          ["Not in it", c.left_out.length > 0 && h("ul.plain", null, c.left_out.map((f) => h("li", null, h("code", null, f)))), "제외된 파일"],
         ], "wide"),
         r.data.redacted && note("quiet", "Keys that OMS recognizes are left out here."),
         h("div", { "data-slot": "patch" }),

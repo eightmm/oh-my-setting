@@ -81,6 +81,8 @@ const ICONS = {
   terminal: "M3 4h18v16H3zM7 9l3 3-3 3M13 15h4",
   close: "M6 6l12 12M6 18L18 6",
   plus: "M5 12h14M12 5v14",
+  attach: "M20 11 11 20a5.65 5.65 0 0 1-8-8l9-9a4 4 0 0 1 5.66 5.66L9 17.32a2.35 2.35 0 0 1-3.32-3.32L14 5.68",
+  send: "M12 20V4M5 11l7-7 7 7",
   expand: "M9 4H4v5M15 4h5v5M4 15v5h5M20 15v5h-5",
   foldAll: "M7 4l5 5 5-5M7 20l5-5 5 5",
   unfoldAll: "M7 9l5-5 5 5M7 15l5 5 5-5",
@@ -195,10 +197,11 @@ export function short(n) {
 export function span(secs) {
   if (typeof secs !== "number") return "unknown";
   const s = Math.max(0, Math.round(secs));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  if (s < 86_400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-  return `${Math.floor(s / 86_400)}d ${Math.floor((s % 86_400) / 3600)}h`;
+  const [sec, min, hour, day] = document.documentElement.lang === "ko" ? ["초", "분", "시간", "일"] : ["s", "m", "h", "d"];
+  if (s < 60) return `${s}${sec}`;
+  if (s < 3600) return `${Math.floor(s / 60)}${min} ${s % 60}${sec}`;
+  if (s < 86_400) return `${Math.floor(s / 3600)}${hour} ${Math.floor((s % 3600) / 60)}${min}`;
+  return `${Math.floor(s / 86_400)}${day} ${Math.floor((s % 86_400) / 3600)}${hour}`;
 }
 
 /// Elapsed work omits the past suffix, but never turns a future date into a duration.

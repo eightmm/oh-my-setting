@@ -1,16 +1,17 @@
 // What waits, told by the browser while a page is open, also behind other windows. It comes
 // from the inbox that the page reads anyway; nothing is sent to anyone.
 import { clean, h } from "./dom.js";
+import { tr } from "./desk.js";
 import { DECISIONS, live, note, to } from "./parts.js";
 
 const FAILURES = ["agent_failed", "command_failed", "timed_out", "interrupted", "orphaned", "connection_lost", "usage_reset", "collection_partial"];
 const LEVELS = {
-  off: ["off", []],
-  decisions: ["decisions", DECISIONS],
-  failed: ["failures only", FAILURES],
-  completed: ["successful runs only", []],
-  failures: ["decisions and failures", [...DECISIONS, ...FAILURES]],
-  ends: ["decisions, failures and every end", [...DECISIONS, ...FAILURES]],
+  off: ["off", [], "끔"],
+  decisions: ["decisions", DECISIONS, "결정 필요"],
+  failed: ["failures only", FAILURES, "실패만"],
+  completed: ["successful runs only", [], "성공한 실행만"],
+  failures: ["decisions and failures", [...DECISIONS, ...FAILURES], "결정 필요와 실패"],
+  ends: ["decisions, failures and every end", [...DECISIONS, ...FAILURES], "결정 필요, 실패, 모든 종료"],
 };
 /// Of runs that were heard of at work; none is there for longer than it works.
 const MOST = 1000;
@@ -90,8 +91,8 @@ async function choose(field, draw) {
   const [name, first] = [field.value, !on()];
   refused = null;
   if (name !== "off") await Notification.requestPermission();
-  if (name !== "off" && Notification.permission !== "granted") refused = "The browser does not allow this page to show notices.";
-  else if (name !== "off" && first) try { new Notification("Notices are on.", { tag: "on", icon: "icon-192.png" }); } catch { refused = "This browser shows no notices of a page."; }
+  if (name !== "off" && Notification.permission !== "granted") refused = tr("The browser does not allow this page to show notices.", "브라우저에서 이 페이지의 알림을 허용하지 않습니다.");
+  else if (name !== "off" && first) try { new Notification(tr("Notices are on.", "알림을 켰습니다."), { tag: "on", icon: "icon-192.png" }); } catch { refused = tr("This browser shows no notices of a page.", "이 브라우저는 페이지 알림을 지원하지 않습니다."); }
   keep(refused ? "off" : name);
   if (first) before = null;
   field.value = level();
@@ -99,12 +100,12 @@ async function choose(field, draw) {
 }
 
 /// Why there is no setting. A phone stops a hidden page soon and shows no notices of one.
-export const none = () => (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches ? "Notices on this phone come from pi-mobile."
-  : !globalThis.Notification && "This browser shows no notices of a page.");
+export const none = () => (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches ? tr("Notices on this phone come from pi-mobile.", "이 휴대폰의 알림은 pi-mobile에서 보냅니다.")
+  : !globalThis.Notification && tr("This browser shows no notices of a page.", "이 브라우저는 페이지 알림을 지원하지 않습니다."));
 export function setting(draw) {
   const now = on() ? level() : "off";
-  return h("div.tools", null,
-    h("label", null, "Notices ", h("select", { onchange: (e) => choose(e.target, draw) },
-      Object.entries(LEVELS).map(([name, [text]]) => h("option", { value: name, selected: name === now }, text)))),
-    refused ? note("warn", refused) : now !== "off" && h("span.quiet", null, "as long as a page of OMS is open"));
+  return h("div.tools", { "data-key": "notices" },
+    h("label", null, tr("Notices ", "알림 "), h("select.notice-level", { onchange: (e) => choose(e.target, draw) },
+      Object.entries(LEVELS).map(([name, [text, , ko]]) => h("option", { value: name, selected: name === now }, tr(text, ko))))),
+    refused ? note("warn", refused) : now !== "off" && h("span.quiet", null, tr("as long as a page of OMS is open", "OMS 페이지가 열려 있는 동안")));
 }

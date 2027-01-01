@@ -2,7 +2,7 @@
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
-import { agentModel, command, decision, empty, facts, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, state, tell, title, to, took, tokens, unheard } from "./parts.js";
+import { agentModel, command, decided, decision, empty, facts, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, state, tell, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, Opening, button, undecided } from "./act.js";
 import { Box, draftWarning, handoff, manageDrafts } from "./box.js";
 import { markdown } from "./md.js";
@@ -12,36 +12,40 @@ import { Files } from "./files.js";
 import { named } from "./shown.js";
 import { excerpt, matchRange, searchText, tr } from "./desk.js";
 
-const TABS = [["report", "Report"], ["activity", "Activity"], ["output", "Output"], ["changes", "Changes"], ["files", "Files"]];
+const TABS = [["report", "Report", "보고서"], ["activity", "Activity", "활동"], ["output", "Output", "출력"], ["changes", "Changes", "변경 사항"], ["files", "Files", "파일"]];
 const words = (name) => (name ? String(name).replaceAll("_", " ") : "unknown");
 const list = (items) => items?.length ? h("ul.plain", null, items.map((i) => h("li", null, i))) : null;
 const at = (t) => (typeof t === "number" ? h("time", { title: age(t) }, stamp(t)) : null);
 const runs = (ids) => ids?.length ? ids.map((id) => [h("a", { href: to.run(id) }, h("code", null, id)), " "]) : null;
 
+const checkFailed = (run) => run.verified && !run.verified.passed && !run.verify_pending;
+const exit = (code) => tr(` exit ${known(code)} `, ` 종료 코드 ${known(code)} `);
+const printed = (v) => [v.hint && h("p", null, v.hint),
+  v.tail && h("details", null, h("summary", null, tr("End of what it printed", "출력의 끝부분")), h("pre", { tabindex: "0" }, v.tail))];
+
+/// A failed check stands at the top of the page.
 function verification(run) {
   const v = run.verified;
-  if (run.verify_pending) return "asked for, no result yet";
-  if (!v) return "none asked for";
-  return [state(v.passed ? "succeeded" : "failed"), ` exit ${known(v.exit_code)} `, h("code", null, v.command),
-    v.hint && h("p", null, v.hint),
-    v.tail && h("details", null, h("summary", null, "End of what it printed"), h("pre", { tabindex: "0" }, v.tail))];
+  if (run.verify_pending) return tr("asked for, no result yet", "요청됨, 아직 결과 없음");
+  if (!v) return tr("none asked for", "요청하지 않음");
+  return !checkFailed(run) && [state("succeeded"), exit(v.exit_code), h("code", null, v.command), printed(v)];
 }
 
 function routed(run) {
   if (!run.route?.length && !run.candidates?.length) return null;
-  return [list(run.route), run.candidates?.length ? h("details", null, h("summary", null, some(run.candidates.length, "login"), " looked at"),
+  return [list(run.route), run.candidates?.length ? h("details", null, h("summary", null, tr(`${some(run.candidates.length, "login")} looked at`, `로그인 ${count(run.candidates.length)}개 검토`)),
     h("ul.plain", null, run.candidates.map((c) => h("li", null, h("b", null, c.provider), ` ${c.outcome}`, c.model && ` ${c.model}`,
       c.effort && ` ${c.effort}`, c.kind && ` (${words(c.kind)})`, ": ", c.reasons.join("; "))))) : null];
 }
 
 function used(run) {
   const u = run.usage;
-  if (!u) return live(run) ? "none reported yet" : "unknown, none reported";
+  if (!u) return live(run) ? tr("none reported yet", "아직 보고 없음") : tr("unknown, none reported", "알 수 없음, 보고 없음");
   // Older records say 0 where nobody knew.
   const cached = u.cached_tokens_known === true || (u.cached_tokens_known === undefined && u.cached_tokens > 0);
   return [h("div", { title: `${count(u.input_tokens)} in, ${count(u.output_tokens)} out` }, tokens(u)),
-    h("div.quiet", null, `cache read ${cached ? short(u.cached_tokens) : "unknown"}, written ${short(u.cache_write_tokens)}`),
-    typeof u.credits === "number" && h("div.quiet", null, `${count(u.credits)} credits`)];
+    h("div.quiet", null, tr(`cache read ${cached ? short(u.cached_tokens) : "unknown"}, written ${short(u.cache_write_tokens)}`, `캐시 읽기 ${cached ? short(u.cached_tokens) : "알 수 없음"}, 쓰기 ${short(u.cache_write_tokens)}`)),
+    typeof u.credits === "number" && h("div.quiet", null, tr(`${count(u.credits)} credits`, `크레딧 ${count(u.credits)}`))];
 }
 
 /// The conversations that are open now. One of a run may be over, or have been a command line.
@@ -51,46 +55,46 @@ function about(run, project, name) {
   const agent = !command(run);
   const r = run.remote;
   const model = [h("div", null, known(run.model)),
-    run.served_model && run.served_model !== run.model && h("div.quiet", null, `served: ${run.served_model}`),
-    run.served_mismatch && note("warn", "Another vendor's model than the one asked for."),
+    run.served_model && run.served_model !== run.model && h("div.quiet", null, tr(`served: ${run.served_model}`, `실제 응답: ${run.served_model}`)),
+    run.served_mismatch && note("warn", tr("Another vendor's model than the one asked for.", "요청과 다른 제공사의 모델입니다.")),
     run.served_note && h("div.quiet", null, run.served_note)];
   return facts([
-    ["Project", project ? h("a", { href: to.project(project) }, name || project) : "unknown"],
-    ["Decision", run.verdict || run.applied_at || run.partially_applied ? decision(run) : run.patch && "none recorded"],
-    ["Model", agent && model],
-    ["Provider login", agent && known(run.provider)],
-    ["Effort", agent && known(run.effort)],
-    ["Local address", run.endpoint],
-    ["Tokens", agent && used(run)],
-    ["Tool calls", agent && count(run.tools)],
-    ["Check", agent && run.mode === "write" ? verification(run) : run.verified ? verification(run) : null],
-    ["Exit code", !agent && (live(run) ? null : known(run.exit_code ?? r?.progress?.code))],
-    ["Likely cause", run.failure_cause && [words(run.failure_cause.cause), run.failure_cause.evidence && h("div.quiet", null, run.failure_cause.evidence)]],
-    ["Machine", r && [r.machine, r.computer && ` (${r.computer})`]],
-    ["Slurm job", r?.slurm && `${known(r.slurm.job)}, ${known(r.slurm.state)}${live(run) && r.slurm.stopping ? ", cancel requested" : ""}`],
-    ["Commit", r?.head && [h("code", null, r.head.slice(0, 8)), r.changed > 0 && ` and ${some(r.changed, "uncommitted file")}`]],
-    ["Last heard of", r && [when(r.seen_at)]],
-    ["Asked", at(run.created_at)],
-    ["Started", at(run.started_at) || (live(run) ? "not yet" : "never")],
-    ["Ended", live(run) ? null : at(run.finished_at) || "unknown"],
-    ["Goes on", run.resume_at && [stamp(run.resume_at), ` (${age(run.resume_at)})`]],
-    ["Took", took(run)],
-    ["May write", words(run.mode) === "write" ? (agent ? "yes, in its own copy" : "yes") : "no"],
-    ["Why this one", agent && routed(run)],
+    ["Project", project ? h("a", { href: to.project(project) }, name || project) : tr("unknown"), "프로젝트"],
+    ["Action", words(run.action), "작업 종류"],
+    ["Decision", run.verdict || run.applied_at || run.partially_applied ? decided(run) : run.patch && tr("none recorded", "기록 없음"), "판정"],
+    ["Model", agent && model, "모델"],
+    ["Effort", agent && known(run.effort), "추론 수준"],
+    ["Local address", run.endpoint, "로컬 주소"],
+    ["Tokens", agent && used(run), "토큰"],
+    ["Tool calls", agent && run.tools > 0 && count(run.tools), "도구 호출"],
+    ["Check", agent && run.mode === "write" ? verification(run) : run.verified ? verification(run) : null, "검사"],
+    ["Exit code", !agent && (live(run) ? null : known(run.exit_code ?? r?.progress?.code)), "종료 코드"],
+    ["Likely cause", run.failure_cause && [words(run.failure_cause.cause), run.failure_cause.evidence && h("div.quiet", null, run.failure_cause.evidence)], "추정 원인"],
+    ["Machine", r && [r.machine, r.computer && ` (${r.computer})`], "머신"],
+    ["Slurm job", r?.slurm && `${known(r.slurm.job)}, ${known(r.slurm.state)}${live(run) && r.slurm.stopping ? tr(", cancel requested", ", 취소 요청됨") : ""}`, "Slurm 작업"],
+    ["Commit", r?.head && [h("code", null, r.head.slice(0, 8)), r.changed > 0 && tr(` and ${some(r.changed, "uncommitted file")}`, `, 커밋 안 된 파일 ${count(r.changed)}개`)], "커밋"],
+    ["Last heard of", r && [when(r.seen_at)], "마지막 확인"],
+    ["Asked", stamp(run.created_at) !== stamp(run.started_at) && at(run.created_at), "요청"],
+    ["Started", at(run.started_at) || (live(run) ? tr("not yet", "아직 아님") : tr("never", "시작 안 함")), "시작"],
+    ["Ended", live(run) ? null : at(run.finished_at) || tr("unknown"), "종료"],
+    ["Goes on", run.resume_at && [stamp(run.resume_at), ` (${age(run.resume_at)})`], "재개 예정"],
+    ["Took", took(run), "걸린 시간"],
+    ["May write", run.mode === "write" && (agent ? tr("yes, in its own copy", "예, 별도 사본에서") : tr("yes", "예")), "쓰기 허용"],
+    ["Why this one", agent && routed(run), "선택 이유"],
     ["Failed before", run.attempts?.length ? h("ul.plain", null, run.attempts.map((a) =>
-      h("li", null, h("b", null, a.provider), a.model && ` ${a.model}`, `: ${words(a.error.kind)}, ${a.error.message}`))) : null],
-    ["Stays local", run.local_only && "yes"],
-    ["Goes on from", runs(run.continues && [run.continues])],
-    ["Checks", runs(run.of && [run.of])],
-    ["Checked by", runs(run.checked_by)],
-    ["Group", run.group && h("code", null, run.group)],
-    ["Directory", h("code", null, known(run.cwd))],
-    ["Left out", list(run.left_out)],
-    ["Copy kept in", run.kept && h("code", null, run.kept)],
+      h("li", null, h("b", null, a.provider), a.model && ` ${a.model}`, `: ${words(a.error.kind)}, ${a.error.message}`))) : null, "이전 실패"],
+    ["Stays local", run.local_only && tr("yes", "예"), "로컬에서만"],
+    ["Goes on from", runs(run.continues && [run.continues]), "이어받은 실행"],
+    ["Checks", runs(run.of && [run.of]), "검사 대상"],
+    ["Checked by", runs(run.checked_by), "검사한 실행"],
+    ["Group", run.group && h("code", null, run.group), "묶음"],
+    ["Directory", h("code", null, known(run.cwd)), "작업 폴더"],
+    ["Left out", list(run.left_out), "제외된 항목"],
+    ["Copy kept in", run.kept && h("code", null, run.kept), "사본 위치"],
     ["Told meanwhile", run.instructions?.length ? h("ul.plain", null, run.instructions.map((i) =>
-      h("li", null, `${i.text} (${words(i.delivery)})`))) : null],
-    ["Session", run.session && (open()?.some((s) => s.id === run.session) ? h("a", { href: to.session(run.session) }, h("code", null, run.session)) : h("code", null, run.session))],
-    ["Run", h("code", null, run.id)],
+      h("li", null, `${i.text} (${words(i.delivery)})`))) : null, "도중에 보낸 지시"],
+    ["Session", run.session && (open()?.some((s) => s.id === run.session) ? h("a", { href: to.session(run.session) }, h("code", null, run.session)) : h("code", null, run.session)), "세션"],
+    ["Run", h("code", null, run.id), "실행"],
   ]);
 }
 
@@ -99,14 +103,14 @@ function report(body) {
   const text = body.report || run.summary;
   const notes = run.notes;
   return [
-    notes?.question && note("warn", notes.question.needs_user ? "It asks you: " : "It asks: ", notes.question.text,
-      notes.question.answered_by ? " (answered)" : ""),
-    text ? [markdown(text), named(body.files)] : empty(live(run) ? "No report yet: it comes when the run ends." : command(run)
-      ? "A command writes no report. See its output." : "This run left no report."),
-    body.report_cut ? note("warn", "The report is longer than what is shown here. Read it whole in Pi.") : null,
+    notes?.question && note("warn", notes.question.needs_user ? tr("It asks you: ", "답변 필요: ") : tr("It asks: ", "질문: "), notes.question.text,
+      notes.question.answered_by ? tr(" (answered)", " (답변함)") : ""),
+    text ? [markdown(text), named(body.files)] : empty(live(run) ? tr("No report yet: it comes when the run ends.", "아직 보고서가 없습니다. 실행이 끝나면 나옵니다.") : command(run)
+      ? tr("A command writes no report. See its output.", "명령은 보고서를 쓰지 않습니다. 출력을 확인하세요.") : tr("This run left no report.", "이 실행은 보고서를 남기지 않았습니다.")),
+    body.report_cut ? note("warn", tr("The report is longer than what is shown here. Read it whole in Pi.", "보고서의 일부만 표시합니다. 전체는 Pi에서 읽으세요.")) : null,
     run.handoff && section("What it had done", null, markdown(run.handoff)),
     notes && ["reported_checks", "unresolved", "limitations", "suggested_next_steps"].map((name) => notes[name]?.length
-      ? section({ reported_checks: "Checks it says it made", unresolved: "Unresolved", limitations: "Limits", suggested_next_steps: "Next steps it suggests" }[name], null, list(notes[name]))
+      ? section({ reported_checks: tr("Checks it says it made", "직접 했다고 보고한 검사"), unresolved: tr("Unresolved", "미해결"), limitations: tr("Limits", "한계"), suggested_next_steps: tr("Next steps it suggests", "제안한 다음 단계") }[name], null, list(notes[name]))
       : null),
   ];
 }
@@ -114,12 +118,12 @@ function report(body) {
 const EVENTS = 200;
 
 function happened(e) {
-  if (e.kind === "status") return [state(e.to), e.from && h("span.quiet", null, ` was ${words(e.from)}`),
-    typeof e.exit_code === "number" && ` exit ${e.exit_code}`, e.error && h("div", null, `${words(e.error.kind)}: ${e.error.message}`)];
+  if (e.kind === "status") return [state(e.to), e.from && h("span.quiet", null, tr(` was ${words(e.from)}`, ` (이전: ${tr(words(e.from))})`)),
+    typeof e.exit_code === "number" && tr(` exit ${e.exit_code}`, ` 종료 코드 ${e.exit_code}`), e.error && h("div", null, `${words(e.error.kind)}: ${e.error.message}`)];
   if (e.kind === "activity") return e.text;
-  if (e.kind === "instruction") return ["instruction ", h("code", null, e.key), ` ${words(e.delivery)}`];
-  if (e.kind === "recovered") return ["taken over: ", e.facts.join("; ")];
-  if (e.kind === "truncated") return "The log is full: later activity was left out.";
+  if (e.kind === "instruction") return [tr("instruction ", "지시 "), h("code", null, e.key), ` ${words(e.delivery)}`];
+  if (e.kind === "recovered") return [tr("taken over: ", "이어받음: "), e.facts.join("; ")];
+  if (e.kind === "truncated") return tr("The log is full: later activity was left out.", "기록이 가득 차 이후 활동은 빠졌습니다.");
   return words(e.kind);
 }
 
@@ -163,13 +167,13 @@ class Activity {
   }
   render(seq) {
     this.sync(seq);
-    const again = h("button", { type: "button", onclick: () => { this.error = null; this.changed(); } }, "Try again");
-    const failed = this.error && h("div.failed", null, note("bad", "Could not load the activity: ", this.error.message, "."), again);
-    if (!this.items) return failed || h("p.note.quiet", { role: "status" }, "Loading\u2026");
-    if (!this.items.length) return failed || empty("Nothing has been recorded yet.");
+    const again = h("button", { type: "button", onclick: () => { this.error = null; this.changed(); } }, tr("Try again", "다시 시도"));
+    const failed = this.error && h("div.failed", null, note("bad", tr("Could not load the activity: ", "활동을 불러오지 못했습니다: "), this.error.message, "."), again);
+    if (!this.items) return failed || h("p.note.quiet", { role: "status" }, tr("Loading\u2026", "불러오는 중\u2026"));
+    if (!this.items.length) return failed || empty(tr("Nothing has been recorded yet.", "아직 기록이 없습니다."));
     return [failed, h("ol.log", null, this.items.toReversed().map((e) => h("li", { "data-key": e.seq },
       h("time", { title: stamp(e.at) }, stamp(e.at).slice(11)), h("div", null, happened(e))))),
-    this.items[0].seq > 1 && h("button", { type: "button", onclick: () => this.earlier() }, "Show earlier")];
+    this.items[0].seq > 1 && h("button", { type: "button", onclick: () => this.earlier() }, tr("Show earlier", "이전 내용 보기"))];
   }
 }
 
@@ -246,21 +250,20 @@ export function runView(id, asked, draw, here, visitSession) {
         valid({ s }) { if (valid(s)) return true; info.textContent = changed; return false; },
         open: ({ s }) => go(s),
       });
-    } else opening.ask(project(body.project_id), go, h("p", null, "These words then stand in its box, for you to send: ", h("code", null, words)));
+    } else opening.ask(project(body.project_id), go, h("p", null, tr("These words then stand in its box, for you to send: ", "입력창에 다음 내용을 넣습니다. 직접 전송하세요: "), h("code", null, words)));
   }
 
-  /// What Pi can be asked about a run that ended.
+  /// Buttons for what Pi can be asked about a run that ended.
   function later(run) {
     if (live(run) || !asks()) return null;
     const on = run.remote ? ` on ${run.remote.machine}` : "";
     // Its work may be done, or go on: a second one could meet it.
     const lost = run.action === "remote" && run.status === "interrupted";
-    const all = [
+    return [
       ["ask", "delegate"].includes(run.action) && button("Follow up in Pi", () => ask(`Follow up on run ${id}: `), opening.busy),
       lost && button("Ask Pi what became of it", () => ask(`Run ${id}${on} ended without a known result. Find out what became of it, and do not start it again before that is known.`), opening.busy),
       FAILED.includes(run.status) && !lost && button("Ask Pi to try again", () => ask(`Run ${id}${on} failed (${words(run.error?.kind ?? run.status)}). ${run.patch ? "Inspect the partial patch and the failure first. Check what can be reused before retrying; do not apply or discard the patch without confirmation." : "Look at why and try it again."}`), opening.busy),
     ].filter(Boolean);
-    return [all.length > 0 && h("div.tools", null, all), opening.told({}, "open")];
   }
 
   /// What a running worker was told is on its record, under the id of the message.
@@ -278,22 +281,21 @@ export function runView(id, asked, draw, here, visitSession) {
     worker.learn(0, heard(run));
     return h("div", { "data-key": "worker" },
       worker.messages({ off: !can }),
-      can ? worker.render({ label: "Instruction for the worker", hint: "Tell the worker something", name: "Tell it" })
-        : worker.text() && reads() === false && note("quiet", "Not sent to the worker: ", h("span.words", null, worker.text())));
+      can ? worker.render({ label: tr("Instruction for the worker", "워커에게 보낼 지시"), hint: tr("Tell the worker something", "워커에게 지시"), name: tr("Tell it", "보내기") })
+        : worker.text() && reads() === false && note("quiet", tr("Not sent to the worker: ", "워커에게 보내지 않음: "), h("span.words", null, worker.text())));
   }
 
   function changes(run) {
-    if (!run.patch) return empty(live(run) && run.mode === "write" ? "No changes yet: they are collected when the run ends."
-      : run.mode === "write" && !command(run) ? "This run changed nothing that a patch could hold."
-      : command(run) ? "A command works in place: its changes are not recorded with it." : "This run was read-only: it has no changes.");
-    const waits = { "patch not decided": "This patch waits for your decision.", "partly applied": "Part of this patch is in your files. The rest waits for your decision." }[decision(run)];
+    if (!run.patch) return empty(live(run) && run.mode === "write" ? tr("No changes yet: they are collected when the run ends.", "아직 변경이 없습니다. 실행이 끝나면 모읍니다.")
+      : run.mode === "write" && !command(run) ? tr("This run changed nothing that a patch could hold.", "패치로 담을 변경이 없습니다.")
+      : command(run) ? tr("A command works in place: its changes are not recorded with it.", "명령은 작업 폴더에서 바로 실행되어 변경을 따로 기록하지 않습니다.") : tr("This run was read-only: it has no changes.", "읽기 전용 실행이라 변경이 없습니다."));
+    const waits = { "patch not decided": tr("This patch waits for your decision.", "이 패치는 판정을 기다립니다."), "partly applied": tr("Part of this patch is in your files. The rest waits for your decision.", "패치 일부가 적용되었습니다. 나머지는 판정을 기다립니다.") }[decision(run)];
     const got = use(`${path}/patch`);
     const mine = undecided(run) && !run.of && reads() === false;
     return [
-      waits && note("warn", waits, reads() && [" Decide in Pi with /oms, or log in with a code from ", h("code", null, "oms web link --control"), "."]),
+      waits && note("warn", waits, reads() && [tr(" Decide in Pi with /oms, or log in with a code from ", " Pi에서 /oms로 판정하거나 다음 명령의 코드로 로그인하세요: "), h("code", null, "oms web link --control"), "."]),
       reads() === false && actions.patch(run, patch, body.project_id),
-      undecided(run) && !run.of && h("p.note.quiet", null, asks() ? "To have a part of it changed, press \u201cRevise\u201d there. You say how in the box of Pi."
-        : ["To have it changed, tell Pi: ", h("code", null, `revise ${id}: \u2026`)]),
+      undecided(run) && !run.of && !asks() && empty(tr("To have it changed, tell Pi: ", "수정하려면 Pi에 입력하세요: "), h("code", null, `revise ${id}: \u2026`)),
       part(got, () => h("div", { "data-slot": "patch", class: mine ? `choosing ${asks() ? "revising" : ""}` : "" })),
     ];
   }
@@ -316,28 +318,32 @@ export function runView(id, asked, draw, here, visitSession) {
       const r = use(path);
       body = r.data;
       if (unheard(r) || gone) return [title("Run ", h("code", null, id)),
-        note("warn", "OMS keeps no record of this run: it was removed, or never was here."), h("a", { href: "#/" }, "Go to the overview")];
+        note("warn", tr("OMS keeps no record of this run: it was removed, or never was here.", "이 실행의 기록이 없습니다. 삭제됐거나 여기에 없던 실행입니다.")), h("a", { href: "#/" }, tr("Go to the overview", "개요로 이동"))];
       return part(r, () => {
         const { run } = body;
         const now = tab();
+        const heading = run.name || first(run.task);
+        const more = later(run);
         return h("div.one", null,
           h("header", null,
-            title(run.name || `${words(run.action)}`, outcome(run), !live(run) && decision(run) && h("span.tag", { class: run.applied_at || run.verdict ? "" : "warn" }, decision(run))),
+            title([heading || words(run.action)], outcome(run), !live(run) && decision(run) && h("span.tag", { class: run.applied_at || run.verdict ? "" : "warn" }, decided(run))),
             !command(run) && agentModel(run),
-            h("p.task", null, run.task || "no task text"),
+            // The heading can be cut short.
+            (run.task?.trim() !== heading || heading.length > 120) && h("p.task", null, run.task || tr("no task text", "작업 설명 없음")),
             run.error && note("bad", h("b", null, words(run.error.kind)), ": ", run.error.message,
               run.error.resets_at ? tr(` Resets ${age(run.error.resets_at)}.`, ` 초기화 시각: ${age(run.error.resets_at)}.`) : ""),
-            run.status === "orphaned" && note("warn", "The process that owned this run is gone. The next OMS that starts settles it; its worker may still run."),
-            live(run) && run.activity && h("p.note", null, h("b", null, "Now: "), run.activity),
-            reads() === false && actions.head(run, now),
-            later(run), instruct(run)),
+            checkFailed(run) && [note("bad", h("code", null, run.verified.command), exit(run.verified.exit_code)), printed(run.verified)],
+            run.status === "orphaned" && note("warn", tr("The process that owned this run is gone. The next OMS that starts settles it; its worker may still run.", "담당 프로세스가 사라졌습니다. 다음에 시작하는 OMS가 정리합니다. 워커는 아직 실행 중일 수 있습니다.")),
+            live(run) && run.activity && h("p.note", null, h("b", null, tr("Now: ", "지금: ")), run.activity),
+            reads() === false && actions.head(run, now, more),
+            more && opening.told({}, "open"), instruct(run)),
           h("aside", { class: unfolded ? "unfolded" : "" },
-            h("button.unfold", { type: "button", "aria-expanded": String(unfolded), onclick: () => { unfolded = !unfolded; draw(); } }, "Facts",
+            h("button.unfold", { type: "button", "aria-expanded": String(unfolded), onclick: () => { unfolded = !unfolded; draw(); } }, tr("Facts", "상세 정보"),
               h("span.quiet", null, took(run))),
             about(run, body.project_id, project(body.project_id)?.name)),
           h("div.main", null,
-            h("nav.tabs", { "aria-label": "Parts of this run" }, TABS.filter(([name]) => name !== "files" || run.action === "remote").map(([name, text]) =>
-              h("a", { href: to.run(id, name), "aria-current": name === now ? "page" : null }, text))),
+            h("nav.tabs", { "aria-label": tr("Parts of this run", "실행 내용") }, TABS.filter(([name]) => name !== "files" || run.action === "remote").map(([name, text, korean]) =>
+              h("a", { href: to.run(id, name), "aria-current": name === now ? "page" : null }, tr(text, korean)))),
             h("div.tab", { "data-key": now },
               now === "report" ? report(body) : now === "activity" ? activity.render(run.seq)
                 : now === "files" ? files.render() : now === "output" ? [h("div.tools", { "data-slot": "tools" }), h("div", { "data-slot": "output" })] : changes(run))));
@@ -464,26 +470,26 @@ export function runView(id, asked, draw, here, visitSession) {
     const o = output;
     const first = o.pages[0];
     const button = (text, off, act, tag = 'button') => h(tag, { type: 'button', disabled: off || o.busy, onclick: act }, text);
-    const end = o.atEnd && !o.told;
-    const say = o.error ? note("bad", "Could not load the output: ", o.error.message, ".")
-      : !o.loaded ? h("p.note.quiet", null, "Loading\u2026")
-      : !first && body?.run.action === "remote" ? empty("What a run on another machine printed is fetched with its ", h("a", { href: to.run(id, "files") }, "files"), ".")
-      : !first ? empty(body?.run && live(body.run) ? "No output yet." : "This run has no output.")
-      : h("p.quiet.num", null, `Bytes ${count(first.start)} to ${count(o.pages.at(-1).next)}`, end ? ", the end" : "",
-        end && body?.run && live(body.run) ? (stream.state === "open" ? "; new output appears here" : "; asked for once a minute") : "", ".");
+    const end = o.atEnd && !o.told, whole = o.atStart && end;
+    const running = body?.run && live(body.run);
+    const say = o.error ? note("bad", tr("Could not load the output: ", "출력을 불러오지 못했습니다: "), o.error.message, ".")
+      : !o.loaded ? h("p.note.quiet", null, tr("Loading\u2026", "불러오는 중\u2026"))
+      : !first && body?.run.action === "remote" ? empty(tr("What a run on another machine printed is fetched with its ", "다른 머신의 출력은 함께 가져온 "), h("a", { href: to.run(id, "files") }, tr("files", "파일")), tr(".", "에 있습니다."))
+      : !first ? empty(running ? tr("No output yet.", "아직 출력이 없습니다.") : tr("This run has no output.", "이 실행은 출력이 없습니다."))
+      : (!whole || running) && h("p.quiet.num", null, tr(`Bytes ${count(first.start)} to ${count(o.pages.at(-1).next)}`, `${count(first.start)}~${count(o.pages.at(-1).next)}바이트`), end ? tr(", the end", ", 끝") : "",
+        end && running ? (stream.state === "open" ? tr("; new output appears here", ", 새 출력은 여기에 표시됩니다") : tr("; asked for once a minute", ", 1분마다 확인합니다")) : "", ".");
     const top = [
-      button("Start", !o.pages.length, () => o.start().then(() => place.scrollIntoView({ block: "nearest" }))),
-      button("End", !o.pages.length, () => (o.atEnd ? o.poke() : o.end()).then(() => o.bottom())),
+      first && !(o.atStart && o.atEnd) && button(tr("Start", "처음"), false, () => o.start().then(() => place.scrollIntoView({ block: "nearest" }))),
+      first && !(o.atStart && o.atEnd) && button(tr("End", "끝"), false, () => (o.atEnd ? o.poke() : o.end()).then(() => o.bottom())),
       first && button(tr('Find in output', '출력 검색'), false, () => findOutput(o), 'button.find-output'),
-      o.error && button("Try again", false, () => o.again()), say,
-      first && o.cut && note("warn", "The middle of this output was not kept. Start shows what came before it."),
-      first && !o.cut && !o.atStart && button("Show earlier", false, () => o.earlier()),
+      o.error && button(tr("Try again", "다시 시도"), false, () => o.again()), say,
+      first && o.cut && note("warn", tr("The middle of this output was not kept. Start shows what came before it.", "출력의 중간은 보관되지 않았습니다. 처음을 누르면 그 앞부분을 볼 수 있습니다.")),
+      first && !o.cut && !o.atStart && button(tr("Show earlier", "이전 내용 보기"), false, () => o.earlier()),
     ];
-    const want = h("div.tools", { "data-slot": "tools" }, top);
     // The place itself is a slot, which the page leaves alone: its content is brought up to date here.
-    const inner = place.firstElementChild || place.appendChild(h("div"));
-    morph(inner, h("div", null, ...want.childNodes));
-    const foot = o.loaded && !o.atEnd && first ? (o.error ? "" : "Loading more\u2026") : "";
+    const inner = place.firstElementChild || place.appendChild(h("div.tools"));
+    morph(inner, h("div.tools", null, top));
+    const foot = o.loaded && !o.atEnd && first ? (o.error ? "" : tr("Loading more\u2026", "더 불러오는 중\u2026")) : "";
     if (o.foot.textContent !== foot) o.foot.textContent = foot;
   }
 }

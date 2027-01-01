@@ -145,14 +145,15 @@ export function balance(p: Provider, group: string, theme: Paint, room: number, 
 	// AGY's weekly and short windows are separate constraints on the same pool.
 	// Align the remaining percentage first. Narrow panes show the binding limit.
 	const amount = (v: Window) => theme.bold(theme.fg(dim ? "dim" : level(100 - v.used_percent), left(v.used_percent).padStart(4)));
+	const ends = (v: Window) => until(v.resets_at, now).replace(/^(\s*)(.+)$/, "$1($2)");
 	const period = (v: Window) => group ? label({ ...v, group: null, id: v.id.replace(`${group}-`, "") }) : label(v);
 	if (p.provider === "agy" && windows.length > 1 && !refused) {
 		for (const resets of [true, false]) {
-			const text = windows.map((v) => `${amount(v)}  ${theme.fg("muted", period(v) + (resets ? until(v.resets_at, now) : ""))}`).join(SEP);
+			const text = windows.map((v) => `${amount(v)}  ${theme.fg("muted", period(v) + (resets ? ends(v) : ""))}`).join(SEP);
 			if (visibleWidth(text) <= room) return text;
 		}
 	}
-	const reset = until(w.resets_at, now);
+	const reset = ends(w);
 	const when = period(w) + reset;
 	return `${amount(w)}  ${theme.fg("muted", room >= visibleWidth(when) + 6 ? when : reset.trim())}`;
 }
@@ -263,7 +264,7 @@ function limitRows(view: View, theme: Paint, inner: number, now: number, room: n
 		if (!groups.size) groups.add("");
 		const reading = view.problem ? { ...p, state: "quota_stale" as const } : p;
 		for (const g of groups) {
-			const name = g ? `${p.id === "agy" ? "AGY" : title} · ${named(flat(g))}` : title;
+			const name = g ? `${p.id === "agy" ? "AGY" : p.id === p.provider ? brand(p.provider) : title} · ${named(flat(g))}` : title;
 			const text = balance(reading, g, theme, inner - pad - 1 - visibleWidth(mark), now) + mark;
 			let quiet: string | undefined;
 			if (!used && connected(p) && p.billing === "subscription" && !stale(reading, now)) {
@@ -563,7 +564,7 @@ function runRows(view: View, theme: Paint, inner: number, now: number, room: num
 	const space = Math.min(100, room - titles);
 	const count = total > space && space > 1 ? space - 1 : space;
 	for (const run of view.runs.slice(0, count)) out.push(agent(run, theme, now, inner, wide));
-	for (const work of afar.slice(0, count + titles - out.length)) out.push(away(work, machines, theme, now, wide ? inner : undefined));
+	for (const work of afar.slice(0, count + titles - out.length)) out.push(away(work, machines, theme, now, inner));
 	const hidden = total + titles - out.length;
 	if (hidden && out.length < room) out.push(theme.fg("muted", `+${hidden} more · /oms agents`));
 	else if (hidden) out[titles - 1] += theme.fg("muted", `${SEP}+${hidden} more`);
@@ -616,7 +617,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 			? [`${theme.fg("accent", "▸")} ${view.goal ? `goal${SEP}${flat(view.goal)}` : goal(view.objective ?? "")}${view.doing ? theme.fg("muted", `${SEP}${activity(view.doing.text)}`) : ""}`]
 			: [];
 		const room = 4 - most - alerts.slice(0, 1).length - aim.length;
-		lines = [...alerts.slice(0, 1), ...aim, ...flow([paid, changes, ...running], width, most), ...flow(shares, width, room)];
+		lines = [...alerts.slice(0, 1), ...aim, ...flow([running[0] ?? "", paid, changes, ...running.slice(1)], width, most), ...flow(shares, width, room)];
 	}
 	return lines.map((line) => truncateToWidth(line, width));
 }
@@ -627,7 +628,10 @@ const titled = (name: string, rows: string[], theme: Paint): string[] => (rows.l
 /** Parts below each other, cut where the pane ends. */
 function stack(groups: string[][], theme: Paint, height: number): string[] {
 	const out = groups.filter((part) => part.length).flatMap((part, at) => (at ? ["", ...part] : part));
-	if (out.length > height) out.splice(height - 1, Number.POSITIVE_INFINITY, theme.fg("muted", "… /oms shows the rest"));
+	if (out.length > height) {
+		const hidden = out.splice(height - 1).length;
+		out.push(theme.fg("muted", `… ${hidden} ${hidden === 1 ? "line" : "lines"} hidden`));
+	}
 	return out;
 }
 

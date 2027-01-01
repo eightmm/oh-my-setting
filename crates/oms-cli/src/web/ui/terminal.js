@@ -1,6 +1,7 @@
 // The tmux PTY owns the screen. xterm supplies the keyboard, IME, selection and cell layout.
 // Load it only for an authorised, open pane. No clipboard, link or title control from the PTY.
 import { Terminal } from "./xterm/xterm.mjs";
+import { tr } from "./desk.js";
 
 const styles = new Promise((resolve, reject) => {
   const link = document.createElement("link");
@@ -51,16 +52,16 @@ export function mount(host, send, resize, warn, scroll) {
   // Trailing line breaks are dropped: Enter is a separate, deliberate key.
   const paste = (value) => {
     if (disposed) return;
-    if (!value) return warn("No plain text to paste.");
-    if (value.length > 512 * 1024) return warn("Paste up to 256 KiB. Nothing pasted.");
+    if (!value) return warn(tr("No plain text to paste.", "붙여넣을 텍스트가 없습니다."));
+    if (value.length > 512 * 1024) return warn(tr("Paste up to 256 KiB. Nothing pasted.", "최대 256 KiB까지 붙여넣을 수 있습니다. 붙여넣지 않았습니다."));
     let end = value.length;
     while (end && (value[end - 1] === "\n" || value[end - 1] === "\r")) end--;
     const text = value.slice(0, end).replace(/\r\n?/g, "\n");
-    if (!text || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(text)) return warn("Empty text or control characters. Nothing pasted.");
+    if (!text || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(text)) return warn(tr("Empty text or control characters. Nothing pasted.", "빈 텍스트이거나 제어 문자가 있습니다. 붙여넣지 않았습니다."));
     // Never turn code, TSV or a multi-line prompt into a different one-liner.
     // The server also checks the foreground application's mode at delivery.
     if (!last?.bracketed && /[\t\n]/.test(text)) {
-      return warn("Nothing pasted. Line breaks and tabs need bracketed paste. Wait for the prompt or use a shell with tmux 3.7 or newer.");
+      return warn(tr("Nothing pasted. Line breaks and tabs need bracketed paste. Wait for the prompt or use a shell with tmux 3.7 or newer.", "붙여넣지 않았습니다. 줄바꿈과 탭에는 bracketed paste가 필요합니다. 프롬프트를 기다리거나 tmux 3.7 이상의 셸을 사용하세요."));
     }
     send(text, true);
   };

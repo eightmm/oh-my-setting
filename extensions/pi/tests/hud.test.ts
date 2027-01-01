@@ -70,7 +70,7 @@ test("a job shows its command, and its exit code when it failed", () => {
 	const mixed = { ...view, runs: [run(9, {}), ...view.runs] };
 	assert.match(compact(mixed, theme, 120, now).join("\n"), /✗ 1 failed {3}● agents 1 running {3}● commands 2 running/);
 	assert.match(column(mixed, theme, 80, 50, now).join("\n"), /\n agents · 1 running +commands · 2 running · 1 failed\n/);
-	assert.match(column(mixed, theme, 38, 6, now).join("\n"), /\n agents · 1 running\n commands · 2 running · 1 failed\n ● agent9 [^\n]*\n … \/oms shows the rest$/);
+	assert.match(column(mixed, theme, 38, 6, now).join("\n"), /\n agents · 1 running\n commands · 2 running · 1 failed\n ● agent9 [^\n]*\n … \d+ lines hidden$/);
 	for (const width of [38, 80, 120]) for (const height of [4, 5, 6, 9]) {
 		const rows = band(mixed, theme, width, height, now);
 		assert.ok(rows.length <= height && rows.every((row) => visibleWidth(row) <= width), `${width}x${height}`);
@@ -355,10 +355,10 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	}
 	const low = column(view, theme, 38, 8, now);
 	assert.equal(low.length, 8);
-	assert.match(low.at(-1) ?? "", /\/oms shows the rest/);
+	assert.match(low.at(-1) ?? "", /… \d+ lines hidden/);
 	assert.match(low.join("\n"), /needs you/, "what needs the user comes before the plans");
 	const tall = column(view, theme, 38, 200, now).join("\n");
-	assert.doesNotMatch(tall, /shows the rest/);
+	assert.doesNotMatch(tall, /lines? hidden/);
 	assert.match(tall, /^ now\n needs you · [^]*\n main · 한글 · 명령어 · 12s\n goal [^]*\n agents · 4 running · 4 failed\n commands · 2 running\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n subscriptions\n /);
 	// As many agents as there are rows for, the rest counted with where to see them; without a request or runs "now" says only that nothing runs.
 	const many = { ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) };
@@ -367,7 +367,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.doesNotMatch(twelve, /more/);
 	const cut = column(many, theme, 38, 16, now).join("\n");
 	assert.ok((cut.match(/● /g)?.length ?? 0) < 12);
-	assert.match(cut, /\/oms (agents|shows the rest)$/m, "what is cut says where to see it");
+	assert.match(cut, /(\/oms agents|lines? hidden)$/m, "what is cut is counted");
 	const now12 = band(many, theme, 140, 16, now).join("\n");
 	assert.match(now12, /\+\d+ more · \/oms agents/);
 	// Pi's own agent leads, without its model, which Pi's footer shows; an agent shows the model that answered, else the one chosen.
@@ -401,7 +401,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	// A low pane above Pi keeps Pi's own line and counts the agents it has no row for.
 	const crowded = band({ ...named, runs: Array.from({ length: 8 }, (_, i) => run(i)) }, theme, 140, 6, now).join("\n");
 	assert.match(crowded, /main · thinking[^]*agents · 8 running[^]*● agent0[^]*\+\d+ more · \/oms agents$/);
-	assert.doesNotMatch(crowded, /shows the rest\s*$/);
+	assert.doesNotMatch(crowded, /lines? hidden\s*$/);
 	const calm = column({ ...view, elsewhere: undefined, attention: [], runs: [], objective: undefined, doing: undefined, settled: now - 1320 }, theme, 38, 200, now).join("\n");
 	assert.match(calm, /^ now\n main · idle · 22m\n \n work\n/);
 	assert.doesNotMatch(calm.split("\n \n")[0] ?? "", /[●○✓✗]/);
@@ -462,8 +462,8 @@ test("the fixed pane separates logins, binding groups and recently listed local 
 	const view: View = { cwd: "/w", runs: [], attention: [], using: [], providers: [personal, agy, pi, school, provider("unconnected", undefined, { auth: "required" })] };
 	const text = (at = now, width = 140) => band(view, theme, width, 16, at).join("\n");
 	assert.doesNotMatch(text(), /[█░]/);
-	assert.match(text(), /Codex 개인 · Pro +97% +week 7d.*\n +Codex 학교 · Edu +spend limit reached/);
-	assert.match(text(), /AGY · Gemini .*<1%.*2h\n +AGY · Claude\/GPT .*68%.*3d/);
+	assert.match(text(), /Codex 개인 · Pro +97% +week \(7d\).*\n +Codex 학교 · Edu +spend limit reached/);
+	assert.match(text(), /AGY · Gemini .*<1%.*2h\)\n +AGY · Claude\/GPT .*68%.*3d\)/);
 	assert.match(text(), /\n +local\n +qwen4 +● online · 256K\n +other +○ offline/);
 	assert.doesNotMatch(text(), /unconnected|openai-codex|80%|Pi reports/);
 	for (const at of [now - 1, now + 1200]) assert.match(text(at), /qwen4 +not checked/);
@@ -472,7 +472,7 @@ test("the fixed pane separates logins, binding groups and recently listed local 
 	assert.doesNotMatch(text(), /online|97%/);
 	view.problem = undefined;
 	view.providers = [provider("claude", [["weekly", null, 20, now + 86400], ["fable-weekly", "fable", 98, now + 3600]])];
-	assert.match(text(), /Claude +80%.*week 24h.*\n +Claude · Fable +2%.*week 1h/);
+	assert.match(text(), /Claude +80%.*week \(24h\).*\n +Claude · Fable +2%.*week \(1h\)/);
 	view.providers = [pi];
 	assert.match(text(), /openai-codex +no quota data/);
 	personal.quota!.kept = true;
@@ -517,7 +517,7 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 	// The rows it needs show it all.
 	const all = needed(short, theme, 140, now);
 	assert.deepEqual(band(short, theme, 140, all, now), band(short, theme, 140, 99, now));
-	assert.doesNotMatch(band(short, theme, 140, all, now).join("\n"), /shows the rest/);
+	assert.doesNotMatch(band(short, theme, 140, all, now).join("\n"), /lines? hidden/);
 	// Above the editor on a wide screen: the goal and what happens now on one line.
 	assert.match(compact(view, theme, 120, now).join("\n"), /▸ 현재 전체 프로젝트[^\n]* · cargo · test/);
 	assert.ok(compact(view, theme, 120, now).length <= 4);

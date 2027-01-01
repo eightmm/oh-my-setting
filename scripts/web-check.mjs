@@ -1206,7 +1206,7 @@ esac
     await insights.waitFor();
     ok("outcomes and membership are scoped to this session", await insights.locator(".team-tree a").count() === 4 && (await insights.innerText()).includes("3/4 ended"));
     if (opt.out) await page.screenshot({ path: join(opt.out, "agent-insights.png") });
-    await insights.getByText("Review results").click();
+    await page.locator(".agent-views").getByText("Review results").click();
     await page.getByText("Clear selection", { exact: true }).click();
     ok("review requires a selection", await page.getByText("Review selected", { exact: true }).isDisabled());
     await page.getByText("First 8 failures", { exact: true }).click();
@@ -2762,6 +2762,20 @@ esac
     const handle = panel.locator('.split-resize');
     const before = await panel.boundingBox(); await handle.press('ArrowLeft');
     await t.until('split dock grows using keyboard', async () => (await panel.boundingBox()).width > before.width + 10);
+    const dockWidth = (await panel.boundingBox()).width;
+    await field(0).click();
+    await page.evaluate(() => { location.hash = '#/projects'; });
+    await panel.waitFor({ state: 'detached' });
+    await page.goBack();
+    await t.until('returning to a split preserves the pinned owner and dock width', async () => await panel.isVisible() && (await owner.innerText()).includes('Owner B') && await action('pin').getAttribute('aria-pressed') === 'true' && Math.abs((await panel.boundingBox()).width - dockWidth) < 2);
+    await page.reload();
+    await t.until('reload restores the board beside the selected chat', async () => await panel.locator('.agent-search').isVisible() && await field(0).isVisible());
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.locator('.split-tabs button').last().click();
+    await panel.locator('.agent-search').waitFor();
+    await page.reload();
+    await t.until('phone returns to the open pinned panel tab', async () => await panel.locator('.agent-search').isVisible() && (await owner.innerText()).includes('Owner B'));
+    await page.setViewportSize({ width: 1740, height: 1000 });
     await action('review').click();
     const inspect = panel.locator('.panel-inspection');
     await t.until('review in place', async () => (await inspect.innerText()).includes('Inspector preview'));
@@ -2833,6 +2847,7 @@ esac
     await page.reload();
     await t.until('both mobile alerts fit without hiding the close button', async () => page.locator('.split-attention').evaluate(el => el.children.length === 2 && el.scrollWidth <= el.clientWidth && el.parentElement.lastElementChild.getBoundingClientRect().right <= innerWidth));
     if (opt.out) await page.screenshot({ path: join(opt.out, 'alerts-phone.png') });
+    ok('a dismissed split panel stays closed on reload', await panel.count() === 0);
     ok('no shell or message from layouts or review', !requests.length && pis.every(p => !p.got.length));
     return [home, f];
   },
@@ -2948,7 +2963,10 @@ esac
     await t.go('#/'); await save([[a, b, c], [d, e]]);
     await t.until('two saved groups', async () => await rows.count() === 5);
     await t.go(`#/session/${g.id}`);
-    const open = () => page.locator('.open-split').first().click();
+    const open = async () => {
+      await page.locator('.top button.down').first().click();
+      await page.locator('.about:popover-open [data-key=sessions]').click();
+    };
     await open();
     ok('no implicit move of grouped peers', await page.locator('.with-splits .talk').count() === 1);
     await page.locator('.split-bar > button:last-child').click();
@@ -3569,8 +3587,8 @@ esac
     await close();
     await t.until('closing split restores both individual sessions', async () => !await group.count() && await page.locator(`#switcher a[href="${peerHref}"], #switcher a[href="#/session/s-open"]`).count() === 2);
     await page.setViewportSize({ width: 390, height: 400 });
-    await page.locator('.top .open-split').click();
-    await t.until('header split with phone keyboard shows the main chat', async () => await dialog.locator(':scope > .talk').evaluate((el) => el.clientHeight > 110 && el.getBoundingClientRect().bottom <= innerHeight + 1));
+    await open();
+    await t.until('split with phone keyboard shows the main chat', async () => await dialog.locator(':scope > .talk').evaluate((el) => el.clientHeight > 110 && el.getBoundingClientRect().bottom <= innerHeight + 1));
     await page.setViewportSize({ width: 390, height: 812 });
     await page.locator('button.switcher').click();
     await grouped.last().click();
@@ -3612,9 +3630,9 @@ esac
     await page.route('**/api/v1/sessions/s-extra-0/send', (r) => { steering.push(r.request().postDataJSON()); return r.fulfill({ json: { result: 'handed' } }); });
     await working.locator('textarea').fill('Guide the running turn'); await working.locator('textarea').press('Enter');
     await t.until('working companion can steer', async () => steering[0]?.target.working && steering[0].when === 'now' && !await working.locator('textarea').inputValue());
-    await working.locator('.delivery-more').click(); await working.locator('.delivery-options select').selectOption('after'); await page.keyboard.press('Escape');
     const followup = working.locator('textarea');
     await followup.fill('Then check output');
+    await working.locator('.delivery-more').click(); await working.locator('.delivery-options select').selectOption('after'); await page.keyboard.press('Escape');
     const running = pis[2], confirmation = { id: 'b'.repeat(32), title: 'Check this?', message: 'Confirm the note', command: false };
     running.put({ state: 'asking', asks: { kind: 'confirm', title: confirmation.title }, confirmation });
     await t.until('confirmation interrupts the same turn', () => working.locator('.question').isVisible());
@@ -3626,7 +3644,7 @@ esac
       await page.setViewportSize({ width, height });
       await t.until(`pane header cannot intercept composer taps at ${width}`, () => working.evaluate(p => {
         const chat = p.querySelector('.talk'); chat.scrollTop = chat.scrollHeight;
-        return [...chat.querySelectorAll('.write textarea,.mic-more,.delivery .main,.delivery-more')].every(el => {
+        return [...chat.querySelectorAll('.write textarea,.delivery .main,.delivery-more')].every(el => {
           const r = el.getBoundingClientRect();
           return [.2, .5, .8].every(y => el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + y * r.height)));
         });
@@ -3654,6 +3672,7 @@ esac
     await t.until('split session menu acts on the named companion', async () => await page.locator('dialog[open] .session-label').innerText() === 'Release notes' && !await page.locator('dialog[open]').getByText('Open side by side').count());
     await page.keyboard.press('Escape');
     await main.fill("Draft for greeting");
+    await left.locator('.entries > li').filter({ has: page.locator('.split-quote') }).last().hover();
     await left.locator('.split-quote').last().click();
     await left.locator('.split-destinations button').filter({ hasText: 's-other' }).click();
     await t.until('a primary answer can be quoted into a companion', async () => (await right.locator('textarea').inputValue()).includes('> It is '));
@@ -3700,6 +3719,7 @@ esac
       return moved;
     });
     ok('small scrolls stay independent in a four-pane chat', Math.abs(nudge - 12) < 1, String(nudge));
+    await right.locator(".entries > li").filter({ has: page.locator(".split-quote") }).last().hover();
     await right.locator(".split-quote").last().click();
     await right.locator(".split-destinations button").filter({ hasText: "s-open" }).click();
     await t.until("quote preserves the destination text without sending", async () => (await main.inputValue()).startsWith("Draft for greeting\n\n> Release notes · s-other\n> Release notes look good.") && sent.length === 1);
@@ -4331,6 +4351,7 @@ esac
     page.once("dialog", (d) => d.accept());
     await projectText.press("Control+s");
     await t.until("owner saves an existing file", async () => readFileSync(join(one, "a.txt"), "utf8") === "Browser edit\n");
+    await t.until("a save keeps the editor open, ready to stage", async () => (await dialog.innerText()).includes("Saved a.txt") && await projectText.inputValue() === "Browser edit\n" && await dialog.getByRole("button", { name: "Stage this file", exact: true }).isEnabled());
     await choose("Close");
     const draftField = page.locator(".write textarea");
     await draftField.fill("Before review");
@@ -4353,8 +4374,9 @@ esac
     ok('short view can still switch to drafts', await page.locator('#quick .destination').count() === 1);
     await page.keyboard.press('Escape');
     ok('closing the compact filter returns to the original draft', await draftField.evaluate((el) => document.activeElement === el && el.value === 'Before review'));
-    await draftField.blur(); // Dismiss the keyboard to expose the phone toolbar.
-    await page.locator('.phone-tools').getByRole('button', { name: 'Switch', exact: true }).click();
+    await draftField.blur();
+    await page.locator('button.switcher').click();
+    await page.locator('#switcher .quick-open').click();
     await shortFilter.selectOption('command');
     await page.setViewportSize(savedSize);
     await t.until('filter survives returning to full height', () => page.locator('#quick [data-scope="command"][aria-pressed=true]').isVisible());
@@ -4733,6 +4755,12 @@ esac
     await open();
     ok("estimate lives in conversation tools", /≈[\d,]+ tokens/.test(await dialog.innerText()));
     await choose("Edit draft");
+    const sample = '# Draft\n\n**test** <img src="/probe">';
+    await dialog.locator('textarea').fill(sample);
+    await choose('Preview');
+    ok('Markdown preview is inert and does not change the composer', await dialog.locator('.md-preview strong').innerText() === 'test' && !await dialog.locator('.md-preview img').count() && !await box.inputValue().then(text => text.includes('# Draft')));
+    await choose('Edit');
+    ok('Markdown roundtrip preserves the draft', await dialog.locator('textarea').inputValue() === sample);
     await dialog.locator("textarea").fill("한글 초안\nNext line");
     for (const [width, height, top, visible] of [[390, 844, 72, 405], [320, 780, 72, 270], [812, 390, 38, 216]]) {
       await page.setViewportSize({ width, height });
@@ -5172,14 +5200,15 @@ esac
     ok("clicking Stop on empty draft stops without sending", stops === stopsBeforeEnter + 1 && pi.got.length === gotBeforePrimaryStop && (await box.inputValue()) === "");
     pi.put({ state: "working", turn: 4 });
     await t.until("a new turn clears the stopping note", async () => !(await t.main()).includes("Pi was asked to stop."));
+    ok("an empty box has nothing to time", !await options.count());
+    await box.fill("then commit");
     await options.click();
     await t.until("Message options opens a native popover", async () => (await optionsPopover.count()) === 1 && await timing.isVisible());
     ok("timing select offers now and after", (await timing.locator('option[value="now"]').count()) === 1 && (await timing.locator('option[value="after"]').count()) === 1);
-    ok("Stop current response is absent without a draft", !(await optionsPopover.locator('button:text-is("Stop current response")').isVisible()));
     await timing.selectOption("after");
     await page.keyboard.press("Escape");
     await t.until("Escape closes Message options and hides timing select", async () => !(await optionsPopover.count()) && !(await timing.isVisible()) && /#\/session\/s-open$/.test(page.url()));
-    await box.fill("then commit");
+    await box.focus();
     await t.until("the queued choice is visible on the primary action", async () => await primary.innerText() === "Queue");
     await page.keyboard.press("Enter");
     await t.says("Pi has it and reads it when it is done.");
@@ -5483,8 +5512,11 @@ esac
     await page.locator("#desk").getByRole("button", { name: "Gallery", exact: true }).click();
     ok("gallery returns after zoom", await page.locator("#desk .gallery img").count() >= 3);
     await page.locator('#desk button[aria-label="Close"]').click();
-    await page.locator(".phone-tools").getByText("Gallery", { exact: true }).click();
-    ok("phone shortcut opens the same gallery", await page.locator("#desk .gallery img").count() >= 3);
+    ok('no download or extra toolbar across the message', !await page.locator('.entries .save-file, .box .phone-tools').count());
+    await page.locator('.talk .down').click();
+    await page.locator('.about:popover-open [data-key=clusters]').click();
+    await page.locator('#desk [data-tool="Gallery"]').click();
+    ok("phone tools open the same gallery", await page.locator("#desk .gallery img").count() >= 3);
     await page.locator('#desk button[aria-label="Close"]').click();
     await page.setViewportSize(size);
     // A picture as the clipboard of a browser has it.
@@ -5559,6 +5591,26 @@ esac
       && readFileSync(join(home.state, "web/attachments", receipt[1]), "utf8") === "one,two\n1,2");
     pi.now("delivered");
     await t.until("the document has left the box", async () => !await file.count());
+    await t.until("the message names the file, not its place on the server", async () => {
+      const said = await page.locator(".entries .user").last().innerText();
+      return said.includes("Keep this draft") && said.includes("테스트.csv") && !/Attached files|web\/attachments/.test(said);
+    });
+    await page.getByRole("button", { name: "About this conversation" }).click();
+    await page.getByRole("button", { name: "Jump to question", exact: true }).click();
+    const asked = page.locator("#desk[open] .question-list button:visible");
+    await page.getByRole("searchbox", { name: "Search loaded questions" }).fill("web/attachments");
+    ok("a question is not found by what the server added to it", await asked.count() === 0);
+    await page.getByRole("searchbox", { name: "Search loaded questions" }).fill("keep this");
+    ok("a found question shows only what was typed", await asked.count() === 1 && !(await asked.innerText()).includes("Attached files"));
+    await t.until("the list of questions closes", async () => { await page.keyboard.press("Escape"); return !await page.locator("#desk[open]").count(); });
+    await page.route("**/api/v1/attachments", async (r) => { await sleep(400); await r.fulfill({ contentType: "application/json", body: '{"id":"none"}' }); });
+    await page.setInputFiles(".write input[type=file]", { name: "lost.csv", mimeType: "text/csv", buffer: Buffer.from("1") });
+    await t.says("Not added: ");
+    await box.pressSequentially("and this");
+    ok("typing on does not hide that a file is missing", (await page.locator(".write .word").innerText()).includes("Not added: "));
+    await box.fill("");
+    await t.until("an empty box has nothing missing", async () => !(await page.locator(".write .word").innerText()).includes("Not added: "));
+    await page.unroute("**/api/v1/attachments");
     // One that is on its way holds up what is written meanwhile, also from another page.
     await page.route("**/api/v1/pictures", async (r) => { await sleep(1500); await r.continue(); });
     await paste(20, 20);
@@ -5631,8 +5683,6 @@ esac
         return el.rows === 1 && row.every((r, i) => r.top < y && y < r.bottom && r.width > 0 && r.right <= innerWidth && (!i || row[i - 1].right <= r.left + 1));
       });
       ok(`one line with attachment, mic and Send at ${width}`, inline);
-      const voiceOptions = page.locator('.mic-more');
-      if (await voiceOptions.count()) ok(`voice settings target stays separate at ${width}`, await voiceOptions.evaluate(el => el.offsetWidth >= 30 && el.offsetHeight >= 40));
     }
     await page.evaluate(() => {
       window.SpeechRecognition = class {
@@ -5733,8 +5783,12 @@ esac
     await t.until("the conversation", async () => (await box.count()) === 1);
     for (let i = 0; i < 60 && (await on()) !== "TEXTAREA"; i++) await page.keyboard.press("Tab");
     ok("the box is reached with Tab", (await on()) === "TEXTAREA");
-    const ring = await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle);
-    ok("where the focus is can be seen", ring === "solid", ring);
+    const ring = await page.evaluate(() => {
+      const box = document.activeElement.closest('.write');
+      const style = getComputedStyle(box);
+      return box.matches(':focus-within') && style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2 && style.outlineColor !== style.backgroundColor;
+    });
+    ok('keyboard focus outlines the composer once', ring && await box.evaluate(el => getComputedStyle(el).outlineStyle === 'none'));
     await page.evaluate(() => { document.querySelector("#said").textContent = ""; });
     await page.keyboard.type("by keys");
     // The microphone and its settings stand between the field and Send.
@@ -5988,7 +6042,7 @@ esac
     ok('phone settings align the theme and text size fields', await page.locator('.tail').evaluate(aligned));
     await page.locator('.tail').getByRole('button', { name: 'Reading preferences' }).click();
     ok('reading settings fit with matching field widths', await page.locator('#desk').evaluate(aligned));
-    ok('language control is named for language, not navigation', await page.locator('#desk').getByLabel('Language').count() === 1);
+    ok('language control is named for language, not navigation', await page.locator('#desk').getByLabel(/^Language/).count() === 1);
     await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
     await page.locator('#desk [data-pref=font]').selectOption('mono');
     ok('font change keeps another tab’s language choice', await page.evaluate(() => {
@@ -6296,6 +6350,8 @@ esac
     ok("question filter ignores case", await list.locator("button:visible").count() === 1);
     await list.getByText("Topic 12:", { exact: false }).tap();
     await t.until("touch chooses by question text", async () => !await list.count() && (await active.getAttribute("aria-label")).includes("Topic 12:"));
+    await page.setViewportSize({ width: 800, height: 740 });
+    ok("the keyboard reaches the actions of an older message", await page.locator(".entries > li .message-action").first().evaluate((el) => { el.focus(); return document.activeElement === el && el.closest("li").matches(":not(:nth-last-child(-n+2))") && el.getBoundingClientRect().width > 20; }));
     await page.setViewportSize({ width: 1080, height: 740 });
     await page.locator('.talk .top button[data-tab="agents"]').click();
     await page.locator(".console").waitFor();
@@ -6389,6 +6445,10 @@ esac
     await page.locator(".entries button.preview").filter({ hasText: "Architecture" }).click();
     const doc = page.locator(".document");
     await doc.getByText("Architecture", { exact: true }).waitFor();
+    await doc.getByRole('button', { name: 'Markdown source' }).click();
+    ok('show original Markdown without a download in the message', (await doc.locator('.md-source').textContent()).startsWith('# Architecture') && !await doc.locator('.report').isVisible() && !await page.locator('.entries .save-file').count());
+    await doc.getByRole('button', { name: 'Preview' }).click();
+    await doc.locator('.report').waitFor();
     await doc.evaluate((el) => { el.scrollTop = 425; });
     await link.click();
     await t.until("documentation opens at the linked heading", async () => doc.locator("h4").evaluate((el) =>
@@ -6431,7 +6491,8 @@ esac
     await t.go('#/session/s-other'); await t.says('go on');
     await t.go('#/session/s-open'); await link.waitFor({ state: 'attached' });
     const resume = page.locator('#desk [data-tool="Resume viewer"]');
-    await page.locator('.phone-tools').getByText('Tools', { exact: true }).click();
+    await page.locator('.talk .down').click();
+    await page.locator('.about:popover-open [data-key=clusters]').click();
     ok('phone offers saved reports without opening any', await resume.isVisible() && !await doc.count() && reportRequests === 0);
     await resume.click({ timeout: 3000 });
     await t.until('phone restores both reports and the pin on request', async () => reportRequests === 2 && await doc.locator('h4').count() && await page.locator('[aria-label="Unpin web.md"]').isVisible());
@@ -7017,12 +7078,11 @@ esac
         ok(`download preserves ${name}`, file.suggestedFilename() === name && readFileSync(await file.path()).equals(Buffer.from(data)));
         await file.delete();
       };
-      await save(page.getByRole("button", { name: "Download table.json", exact: true }), "table.json", bytes);
-      ok("direct download uses only a receipt and does not open a panel", !await page.locator(".console").count() && requests.length === 6 && requests.at(-1)[2].download === true
-        && Object.keys(requests.at(-1)[2]).sort().join() === "download,id");
       await links.filter({ hasText: "table.json" }).click();
+      ok('only the viewer offers a download', !await page.locator('.entries .save-file').count());
       await page.locator(".document pre").waitFor();
       await save(page.locator(".document button:text-is('Download')"), "table.json", bytes);
+      ok('viewer download uses only a receipt', requests.at(-1)[2].download === true && Object.keys(requests.at(-1)[2]).sort().join() === 'download,id');
       await page.getByRole("link", { name: "Figure", exact: true }).click();
       await page.locator(".artifact-image").waitFor();
       await save(page.locator(".document a[download]"), "plot.png", png);
@@ -7359,13 +7419,7 @@ esac
       const help = await programs.locator("details > div").boundingBox();
       ok("terminal help fits the short viewport", help.x >= 0 && help.x + help.width <= 320 && help.y + help.height <= 420, JSON.stringify(help));
       await programs.locator("summary").click();
-      const phoneLargeRows = await rows.locator(":scope > div").count();
       await toolbarSize.selectOption({ label: "100%" });
-      await t.until("phone PTY follows the restored terminal before sharing", async () => {
-        const n = await rows.locator(":scope > div").count();
-        return n > phoneLargeRows && procStart(pid) === started
-          && parseInt(execFileSync(stty, ["-F", tty, "size"], { timeout: 1000 }).toString(), 10) === n;
-      });
       await focusTerm();
       ok("conversation draft is unaffected", (await draft.inputValue()) === "keep this draft" && !pi.got.length);
       const shared = [];

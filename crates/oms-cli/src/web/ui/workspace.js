@@ -244,7 +244,7 @@ export function pending(session, initial) {
       const data = await act(`/sessions/${encodeURIComponent(session.id)}/queue`, { at, version, rows });
       if (!list.isConnected || !dialog.open) return;
       if (data.result !== "ok") throw Error(data.why || "Session changed. Reopen the queue.");
-      status.textContent = tr(`${data.rows.length}/8 ${data.paused ? "paused" : "pending"} · Changes take effect only after Save.`, `${data.rows.length}/8 ${data.paused ? "일시 정지" : "대기 중"} · 저장해야 변경 사항이 반영됩니다.`);
+      status.textContent = tr(`${data.rows.length}/8 ${data.paused ? "paused" : "pending"} · Changes take effect only after Save.`, `${data.rows.length}/8 ${data.paused ? "일시정지" : "대기 중"} · 저장해야 변경 사항이 반영됩니다.`);
       const fields = data.rows.map(make);
       function make(text) {
         const field = h("textarea", { rows: 3, maxlength: 4096, "aria-label": "Follow-up" });
@@ -277,8 +277,8 @@ export function askBoth(current, peers, initial, valid) {
   const ready = (s) => s?.model && !s.twice && s.boot && s.state === "idle" && !s.compacting;
   const others = peers.filter((s) => ready(s) && s.model !== current.model).slice(0, 50);
   if (!ready(current) || !others.length) return sheet(tr("Ask two models"), h("p", null, tr("Open two idle sessions in this project with different models selected.", "이 프로젝트에서 서로 다른 모델을 선택한 대기 상태 세션 두 개를 여세요.")));
-  const select = h("select", { "aria-label": "Second model" }, others.map((s, i) => h("option", { value: String(i) }, `${s.model} · ${title(s)}`)));
-  const prompt = h("textarea", { rows: 8, "aria-label": "Shared question" });
+  const select = h("select", { "aria-label": tr("Second model", "두 번째 모델") }, others.map((s, i) => h("option", { value: String(i) }, `${s.model} · ${title(s)}`)));
+  const prompt = h("textarea", { rows: 8, "aria-label": tr("Shared question", "공통 질문") });
   prompt.value = initial;
   const status = h("div", { role: "status" });
   const send = tool("Send to both", async () => {
@@ -289,19 +289,19 @@ export function askBoth(current, peers, initial, valid) {
     if (!confirm(tr(`Send the same text to ${current.model} and ${other.model}? Both sessions can run tools in this project. One may succeed even if the other refuses.`, `${current.model} 및 ${other.model}에 같은 질문을 보낼까요? 두 세션 모두 이 프로젝트에서 도구를 실행할 수 있으며 한쪽만 성공할 수도 있습니다.`))) return;
     send.disabled = select.disabled = prompt.readOnly = true;
     const pair = [current, other];
-    const results = pair.map((s) => h("p", null, `${s.model}: sending…`));
+    const results = pair.map((s) => h("p", null, `${s.model}: ${tr("sending…", "전송 중…")}`));
     status.replaceChildren(...results);
     await Promise.all(pair.map(async ({ id, boot, turn, model }, i) => {
       try {
         const token = crypto.randomUUID().replaceAll("-", "");
         const r = await act(`/sessions/${encodeURIComponent(id)}/send`, { id: token, text, when: "now", target: { boot, turn, model } });
         results[i].textContent = `${model}: ${r.result} ${r.why || ""}`;
-      } catch (e) { results[i].textContent = `${model}: ${e.message} Check the session before retrying.`; }
+      } catch (e) { results[i].textContent = `${model}: ${e.message} ${tr("Check the session before retrying.", "재시도하기 전에 대화를 확인하세요.")}`; }
     }));
     status.append(tool("Compare replies", () => compare(current, [other])));
   });
   sheet(tr("Ask two models"), h("b", null, `${current.model} · ${title(current)}`), select,
-    h("p.quiet", null, "Text only. The original draft stays unchanged. Each session uses its own conversation history and permissions."), prompt, send, status);
+    h("p.quiet", null, tr("Text only. The original draft stays unchanged. Each session uses its own conversation history and permissions.", "텍스트만 보냅니다. 원래 초안은 그대로입니다. 각 세션은 자신의 대화 기록과 권한을 사용합니다.")), prompt, send, status);
 }
 
 const assignments = new Map();
@@ -368,7 +368,12 @@ function saveGroups() {
 }
 function remember(panes, active) {
   lastClosed = [];
-  insertGroup({ panes, active });
+  const previous = membership(panes[0].id);
+  const panel = previous?.panel;
+  const owner = previous?.panes.find(p => p.id === panel?.id);
+  const group = { panes, active };
+  if (owner && panes.some(p => p.id === owner.id && p.boot === owner.boot && p.project === owner.project)) group.panel = panel;
+  insertGroup(group);
   saveGroups();
 }
 export function clearSplits() { assignments.clear(); groups.clear(); lastClosed = []; saveGroups(); }
@@ -479,8 +484,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     more.setAttribute("aria-label", more.title);
     if (!paused) refresh();
   });
-  const close = rawTool("×", primary.close);
-  close.setAttribute("aria-label", tr("Close split chat", "분할 닫기"));
+  const close = rawTool(icon("panelClose"), primary.close);
+  close.title = tr("Close split chat", "분할 닫기");
+  close.setAttribute("aria-label", close.title);
   const addLabel = tr("Add pane", "창 추가");
   const plus = h("button.split-add", { type: "button", title: addLabel, "aria-label": addLabel, onclick: menu }, "＋");
   const boardLabel = tr("Team board", "상황판");
@@ -521,11 +527,28 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       primary.allowed(s) && [action("files", "file", tr("Project files")), action("review", "branch", tr("Review project changes", "프로젝트 변경 검토"))],
       h("small.quiet", null, tr("Tools share one pane. Terminal opens a host shell.", "도구는 한 칸에서 전환합니다. 터미널은 호스트 셸을 엽니다."))));
   }
+  // Store presentation only, never a shell handle, a file, a run or a query.
+  function keepTool(p) {
+    const group = savedSplit(current);
+    if (!group) return;
+    if (!p) {
+      if (!group.panel) return;
+      delete group.panel;
+    } else {
+      const { side, source, docked } = p;
+      if (!group.panes.some(member => samePane(member, source.s))) return;
+      const panel = { id: source.s.id, tab: side.savedTab, docked, active: focus === utility, pinned: !!side.pinned, width: side.splitWidth, bottom: !!side.bottom };
+      if (JSON.stringify(group.panel) === JSON.stringify(panel)) return;
+      group.panel = panel;
+    }
+    saveGroups();
+  }
   function dropTool() {
     const p = panels.get(utility);
     if (!p) return false;
     const restore = p.node.contains(document.activeElement) || document.activeElement === p.tab || focus === utility;
     const tab = p.side.tab;
+    keepTool(null);
     panels.delete(utility); p.close(); p.node.remove(); p.tab.remove();
     arrange(panels.has(focus) ? focus : p.source.s.id); primary.changed();
     if (restore && focus === p.source.s.id) {
@@ -535,7 +558,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     }
     return true;
   }
-  function showTool(source, tab, docked = false, file, follow = false) {
+  function showTool(source, tab, docked = false, file, follow = false, restore = false) {
     if (!open() || !source || !panels.has(source.s.id)) return;
     if (["terminal", "review", "files"].includes(tab) && !primary.allowed(source.s)) return;
     docked ||= chats().length >= MAX_PANES;
@@ -559,6 +582,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       const owner = source.view ?? primary;
       const valid = () => open() && panels.get(utility)?.side === side && !owner.summary().error && owner.summary().row?.boot === s.boot;
       side.layouts = owner.layouts;
+      side.rememberWidth = () => { if (open() && panels.get(utility)?.side === side) keepTool(panels.get(utility)); };
       side.followSelection = () => {
         // Focusing the pin button selected the tool, not a different conversation.
         const target = panels.get(savedSplit(current)?.active);
@@ -587,6 +611,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         source.preferences = { positions, agentView, query, stage, team, bottom };
       }, render() {
         if (!side.open || owner.summary().replaced || owner.summary().row?.boot && owner.summary().row.boot !== s.boot) return dropTool();
+        keepTool(panels.get(utility));
         side.owner = `${primary.project(s.project_id) || s.directory || "Pi"} / ${title(owner.summary().row ?? s)}`;
         const next = side.render(primary.allowed(s), s.id, false);
         if (side.previewScreen) side.previewScreen(side.allowed ? side.frame : null);
@@ -608,7 +633,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     p.docked = p.side.docked = docked;
     p.node.classList.toggle("docked", docked);
     if (tab === "viewer" && file) p.side.preview(file);
-    else p.side.show(tab, false, file);
+    else p.side.show(tab, restore, file);
     if (!follow) arrange(utility);
     primary.changed();
     return p.side;
@@ -852,12 +877,13 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (!peers.length) return alert(tr("Add another conversation from this project first.", "같은 프로젝트의 다른 대화를 먼저 추가하세요."));
     restoreQuote?.();
     const choices = h("div.tools.split-destinations");
-    const restore = restoreQuote = () => { choices.replaceWith(button); restoreQuote = null; };
+    const restore = restoreQuote = () => { choices.remove(); button.hidden = false; restoreQuote = null; };
     choices.append(...peers.map((peer) => rawTool(`${title(peer.s)} · ${peer.s.id}`, () => {
       if (valid() && writable() && peer.quote(from, text)) restore();
       else alert(tr("Check the destination and draft size. Nothing added.", "대상과 초안 길이를 확인하세요. 추가하지 않았습니다."));
     })), tool("Cancel", () => { restore(); button.focus(); }));
-    button.replaceWith(choices);
+    button.hidden = true;
+    button.closest(".reply-meta").append(choices);
     choices.querySelector("button").focus();
   }
   // Every stream redraw visits every tab. Only write changed metadata, and
@@ -906,6 +932,8 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (id !== utility && tool?.side.expanded) tool.side.expanded = false;
     const changed = focus !== id;
     focus = id;
+    // The tab is visible immediately; reload can beat the next scheduled render.
+    if (tool && changed && !mounting) keepTool(tool);
     for (const [key, pane] of panels) {
       pane.node?.classList.toggle("chosen", key === focus);
       pane.tab.setAttribute("aria-pressed", String(key === focus));
@@ -1153,6 +1181,19 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       focus = undefined;
       arrange(peer && panels.has(peer.id) ? peer.id : (panels.has(primary.restore) ? primary.restore : current.id));
       if (focus !== current.id && (peer || primary.restore)) land = focus;
+      const panel = primary.panel ?? saved?.panel;
+      const owner = panels.get(panel?.id);
+      if (owner && (primary.panel || prior.some(p => samePane(p, owner.s)))) {
+        const tab = panel.tab === 'terminal' && primary.allowed(owner.s) ? 'terminal'
+          : panel.tab === 'agents' || !owner.s.project_id ? 'agents' : 'project';
+        const side = showTool(owner, tab, panel.docked !== false, null, true, true);
+        if (side) {
+          side.pinned = panel.pinned === true;
+          side.bottom = panel.bottom === true;
+          if (Number.isFinite(panel.width) && panel.width > 0 && panel.width <= 4096) side.loose = panel.width;
+          arrange(panel.active === true && !peer ? utility : focus);
+        }
+      }
       if (panels.size === 1 && !partial && !others.length) {
         info.textContent = tr("Open another Pi session first.", "Pi 세션을 하나 더 열어 주세요.");
       }
@@ -1192,25 +1233,25 @@ export function compare(current, sessions, draft) {
       else refresh(true);
     }, 5000);
   }
-  const selectors = [0, 1].map((n) => h("select", { "aria-label": n ? "Right session" : "Left session", onchange: refresh },
+  const selectors = [0, 1].map((n) => h("select", { "aria-label": n ? tr("Right session", "오른쪽 세션") : tr("Left session", "왼쪽 세션"), onchange: refresh },
     options.map((s, i) => h("option", { value: String(i), selected: i === n }, title(s)))));
-  const dialog = sheet(tr("Compare sessions"), h("p.quiet", null, "Latest 20 entries per side · text only. Refresh to compare new replies."),
-    h("div.tools", null, selectors, tool("Refresh", refresh), h("label", null, live, " Live · 5s")), status, columns);
+  const dialog = sheet(tr("Compare sessions"), h("p.quiet", null, tr("Latest 20 entries per side · text only. Refresh to compare new replies.", "양쪽 최근 20건 · 텍스트만. 새 답변을 비교하려면 새로고침하세요.")),
+    h("div.tools", null, selectors, tool("Refresh", refresh), h("label", null, live, tr(" Live · 5s", " 실시간 · 5초"))), status, columns);
   async function refresh(auto) {
     clearTimeout(timer);
     const ticket = ++round;
     const pair = selectors.map((s) => options[Number(s.value)]);
     pending = false;
     if (auto !== true) columns.replaceChildren();
-    if (pair[0] === pair[1]) { status.textContent = "Choose two different open sessions."; return; }
+    if (pair[0] === pair[1]) { status.textContent = tr("Choose two different open sessions.", "서로 다른 열린 세션 두 개를 선택하세요."); return; }
     pending = true;
-    if (auto !== true) status.textContent = "Loading…";
+    if (auto !== true) status.textContent = tr("Loading…");
     const sides = await Promise.all(pair.map(async (s) => {
       try {
         const data = await get(`/sessions/${encodeURIComponent(s.id)}?limit=20`);
-        if (data.session.id !== s.id || data.session.twice || (s.boot && data.session.boot !== s.boot)) throw Error("Session changed. Reopen comparison.");
-        return h("section", null, h("h3", null, title(s)), h("small", null, data.session.model || "Unknown model"),
-          h("pre.words", { tabindex: 0 }, excerpt(data.entries)), h("a", { href: `#/session/${encodeURIComponent(s.id)}`, onclick: () => dialog.close() }, "Open conversation"));
+        if (data.session.id !== s.id || data.session.twice || (s.boot && data.session.boot !== s.boot)) throw Error(tr("Session changed. Reopen comparison.", "세션이 바뀌었습니다. 비교를 다시 여세요."));
+        return h("section", null, h("h3", null, title(s)), h("small", null, data.session.model || tr("Unknown model", "모델 알 수 없음")),
+          h("pre.words", { tabindex: 0 }, excerpt(data.entries)), h("a", { href: `#/session/${encodeURIComponent(s.id)}`, onclick: () => dialog.close() }, tr("Open conversation", "대화 열기")));
       } catch (e) { return h("p.warn", null, e.message); }
     }));
     if (ticket !== round || !dialog.open || !columns.isConnected) return;
@@ -1230,7 +1271,7 @@ export function compare(current, sessions, draft) {
     if (draft && pair.includes(current) && sides.every((side) => side.matches("section"))) {
       const other = pair.find((s) => s !== current);
       if (other.project_id && other.project_id === current.project_id) status.append(tool("Copy current draft to the other session", () => {
-        status.textContent = draft(other) ? "Appended text only. Nothing sent." : "Draft empty, too large or destination unavailable.";
+        status.textContent = draft(other) ? tr("Appended text only. Nothing sent.", "텍스트만 추가했습니다. 전송하지 않았습니다.") : tr("Draft empty, too large or destination unavailable.", "초안이 비었거나 너무 크거나 대상을 사용할 수 없습니다.");
       }));
     }
   }
@@ -1244,10 +1285,10 @@ export function gallery(id, entries, preview) {
     for (const file of e.files ?? []) if (files.size < 80 && !files.has(file.id)) files.set(file.id, file);
   }
   const all = [...files.values()];
-  const dialog = sheet(tr("Gallery"), h("p.quiet", null, "Loaded entries · up to 80 files and 20 messages with pictures. Project files show their current contents."),
+  const dialog = sheet(tr("Gallery"), h("p.quiet", null, tr("Loaded entries · up to 80 files and 20 messages with pictures. Project files show their current contents.", "불러온 항목 · 파일 최대 80개, 사진 메시지 최대 20개. 프로젝트 파일은 현재 내용을 표시합니다.")),
     h("div.gallery", null, named(all.filter((f) => ["picture", "pdf", "file"].includes(f.kind))), photos),
     h("div.desk-list", null, all.filter((f) => !["picture", "pdf", "file"].includes(f.kind)).map((f) => rawTool(f.name, () => { dialog.close(); preview(f); }))),
-    !all.length && !photos.length && h("p", null, "No pictures or files in loaded messages."));
+    !all.length && !photos.length && h("p", null, tr("No pictures or files in loaded messages.", "불러온 메시지에 사진이나 파일이 없습니다.")));
 }
 
 export function checklist(entries) {
@@ -1324,10 +1365,10 @@ function taskBoard(project, rows, append) {
 export function plan(entries, jump, project, append) {
   const rows = checklist(entries);
   const n = rows.filter((r) => r.done).length;
-  const dialog = sheet(tr("Task progress"), project && taskBoard(project, rows, append), h("p.quiet", null, "Latest Markdown checklist in loaded prompts or replies · up to 100 tasks."),
+  const dialog = sheet(tr("Task progress"), project && taskBoard(project, rows, append), h("p.quiet", null, tr("Latest Markdown checklist in loaded prompts or replies · up to 100 tasks.", "불러온 질문이나 답변의 최신 마크다운 체크리스트 · 최대 100개.")),
     rows.length ? [h("h3", null, `${n}/${rows.length} · ${Math.round(100 * n / rows.length)}%`), h("progress", { value: n, max: rows.length }),
       h("div.desk-list", null, rows.map((r) => tool(`${r.done ? "☑" : "☐"} ${r.label}`, () => { dialog.close(); jump(r.id); })))]
-      : h("p", null, "No checklist yet. Write tasks as - [ ] task and - [x] done."));
+      : h("p", null, tr("No checklist yet. Write tasks as - [ ] task and - [x] done.", "아직 체크리스트가 없습니다. - [ ] 할 일, - [x] 완료 형식으로 쓰세요.")));
 }
 
 export function notes(project, append) {

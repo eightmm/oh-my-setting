@@ -10,44 +10,44 @@ const share = (n, all) => (Number.isFinite(n) && all > 0 ? Math.min(100, Math.ma
 /// One of them: how full it is, and in what numbers. What nobody knows has no bar. Only memory
 /// that runs out is trouble.
 function meter(what, percent, words, title) {
-  return h("span.window", { "data-key": what, title }, h("span.name", null, what),
+  return h("span.window", { "data-key": what, title }, h("span.name", null, tr(what, what.replace("Memory", "메모리"))),
     percent === null ? h("span") : h("progress", { max: 100, value: percent, class: percent >= 95 && what === "Memory" ? "bad" : percent >= 90 ? "warn" : "", "aria-hidden": "true" }),
-    h("span.num", null, percent !== null && `${Math.round(percent)}%`), h("span.of", null, percent === null ? "unknown" : words));
+    h("span.num", null, percent !== null && `${Math.round(percent)}%`), h("span.of", null, percent === null ? tr("unknown", "미확인") : words));
 }
 /// From how much is free and all of it.
 const used = (what, pair, words) => {
   const [free, all] = pair ?? [];
-  if (all === 0) return h("span.window", { "data-key": what }, h("span.name", null, what), h("span"), h("span.num"), h("span.of", null, "none"));
+  if (all === 0) return h("span.window", { "data-key": what }, h("span.name", null, tr(what, what.replace("Memory", "메모리"))), h("span"), h("span.num"), h("span.of", null, tr("none", "없음")));
   return meter(what, share(all - free, all), words(all - free, all));
 };
 const size = (n, all) => {
   const [unit, by] = all >= 1024 * 1024 ? ["TB", 1024 * 1024] : ["GB", 1024];
   const [a, b] = [n, all].map((mb) => (mb && mb / by < 10 ? (mb / by).toFixed(1) : String(Math.round(mb / by))));
-  return `${a} of ${b} ${unit}`;
+  return tr(`${a} of ${b} ${unit}`, `${a} / ${b} ${unit}`);
 };
 
 /// Of a computer without numbers. What a cluster's own login node has is not what the cluster has.
-const said = (m) => (!m.looked_at ? "OMS has not looked at it yet." : !m.scheduler ? m.hardware || "Nothing is known of it."
-  : m.nodes_error ? `Its nodes are unknown: ${m.nodes_error}` : m.off?.length ? "None of its nodes takes jobs." : "Its nodes are read at the next look.");
+const said = (m) => (!m.looked_at ? tr("OMS has not looked at it yet.", "아직 확인한 적이 없습니다.") : !m.scheduler ? m.hardware || tr("Nothing is known of it.", "알려진 정보가 없습니다.")
+  : m.nodes_error ? tr(`Its nodes are unknown: ${m.nodes_error}`, `노드 상태 미확인: ${m.nodes_error}`) : m.off?.length ? tr("None of its nodes takes jobs.", "작업을 받는 노드가 없습니다.") : tr("Its nodes are read at the next look.", "노드는 다음 점검 때 읽습니다."));
 
 const row = (what, attrs, name, meters, meta) => line(what, attrs, { lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")),
   text: h("b", null, name), meta: [meters, meta].flat().filter(Boolean) });
 
-const NO_USE = { no_tool: "there is an NVIDIA GPU, but no nvidia-smi", fails: "nvidia-smi fails" };
+const NO_USE = { no_tool: ["there is an NVIDIA GPU, but no nvidia-smi", "NVIDIA GPU는 있지만 nvidia-smi가 없음"], fails: ["nvidia-smi fails", "nvidia-smi 실패"] };
 /// This computer as it is now. Its processors are in use by what ran or waited in the last minute.
 export function here(reading = use("/resources")) {
   const [{ data: host, error }, { data: gpu, error: no }] = [reading, use("/gpu")];
-  const why = !gpu ? null : gpu.state === "works" ? gpu.why && `Not read again: ${gpu.why}` : gpu.state !== "none" && [NO_USE[gpu.state] ?? "unknown", gpu.why].filter(Boolean).join(": ");
+  const why = !gpu ? null : gpu.state === "works" ? gpu.why && tr(`Not read again: ${gpu.why}`, `다시 읽지 못함: ${gpu.why}`) : gpu.state !== "none" && [tr(...(NO_USE[gpu.state] ?? ["unknown", "미확인"])), gpu.why].filter(Boolean).join(": ");
   // Of the whole computer, as the load is: OMS itself may be allowed fewer.
   const [load, threads] = [host?.load?.[0], host?.threads ?? host?.cpus];
   const cards = gpu?.cards ?? [];
   const nth = (what, i) => (cards.length > 1 ? `${what} ${i + 1}` : what);
   const room = (free, all) => (Number.isFinite(free) ? [free, all] : null);
-  return row("div.row.machine", { "data-key": "here" }, "This computer", h("span.meters", null,
-    meter("CPU", share(load, threads), `${load?.toFixed(1)} of ${threads}`, "Programs that ran or waited in the last minute, of its processors"),
+  return row("div.row.machine", { "data-key": "here" }, tr("This computer", "이 컴퓨터"), h("span.meters", null,
+    meter("CPU", share(load, threads), tr(`${load?.toFixed(1)} of ${threads}`, `${load?.toFixed(1)} / ${threads}`), tr("Programs that ran or waited in the last minute, of its processors", "최근 1분간 실행 중이거나 대기한 프로그램 수 / 프로세서 수")),
     used("Memory", room(host?.available_mib, host?.memory_mib), size),
-    cards.map((c, i) => [meter(nth("GPU", i), share(c.busy_percent, 100), "busy", `${c.name}: ${c.usage}`),
-      meter(nth("VRAM", i), share(c.used_mb, c.memory_mb), size(c.used_mb, c.memory_mb), `The memory of ${c.name}`)])),
+    cards.map((c, i) => [meter(nth("GPU", i), share(c.busy_percent, 100), tr("busy", "사용 중"), `${c.name}: ${c.usage}`),
+      meter(nth("VRAM", i), share(c.used_mb, c.memory_mb), size(c.used_mb, c.memory_mb), tr(`The memory of ${c.name}`, `${c.name} 메모리`))])),
   [error && h("span.off", null, host ? tr("CPU and memory · older reading: ", "CPU·메모리 이전 측정값: ") : tr("CPU and memory: ", "CPU·메모리: "), error.message, "."),
     no && h("span.off", null, gpu ? tr("GPU · older reading: ", "GPU 이전 측정값: ") : "GPU: ", no.message, "."),
     why && h("span.off", null, `GPU: ${why}.`),
@@ -59,7 +59,7 @@ export const measured = m => m.looked_at ? [tr("Measured ", "측정 "), when(m.l
 
 function machine(m, told) {
   const bars = m.room && Object.values(m.room).some(Boolean);
-  const quantity = (n, all) => `${count(n)} of ${count(all)}`;
+  const quantity = (n, all) => tr(`${count(n)} of ${count(all)}`, `${count(n)} / ${count(all)}`);
   return row("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, m.name,
     [(m.looked_at || bars) && h("span.stands", null, measured(m), bars && m.scheduler && tr(" · Allocated or unavailable", " · 할당 또는 사용 불가")),
       bars ? h("span.meters", null, used("CPU", m.room.cpus, quantity), used("Memory", m.room.memory_mb, size), used("GPU", m.room.gpus, quantity)) : h("span.what", null, said(m))],
@@ -167,7 +167,7 @@ function update(r, active, draw) {
 
 function progress(one) {
   const no = round.no.get(one.name);
-  return round.at === one.name ? h("span", null, "Asking it now\u2026") : no && !(one.looked_at > no.at) && h("span.off", null, `No answer: ${no.text}`);
+  return round.at === one.name ? h("span", null, tr("Asking it now\u2026", "확인 중\u2026")) : no && !(one.looked_at > no.at) && h("span.off", null, tr(`No answer: ${no.text}`, `응답 없음: ${no.text}`));
 }
 
 export function computers(machines, draw) {
@@ -175,9 +175,9 @@ export function computers(machines, draw) {
     const on = m.machines.filter((one) => !CLOSED.includes(one.state));
     const off = m.machines.length - on.length;
     const action = on.length > 0 && reads() === false && button("Look at the machines now", () => check(on, draw), round.at !== null);
-    return section("Computers in use", m.machines.length > 0 && h("a", { href: "#/machines" }, `All ${count(m.machines.length)}`),
+    return section("Computers in use", m.machines.length > 0 && h("a", { href: "#/machines" }, tr(`All ${count(m.machines.length)}`, `전체 ${count(m.machines.length)}대`)),
       h("div.rows", null, here(), on.map((one) => machine(one, progress(one)))),
-      off > 0 && empty(`${some(off, "machine")} not in use by OMS.`),
+      off > 0 && empty(tr(`${some(off, "machine")} not in use by OMS.`, `OMS에서 사용하지 않는 머신 ${count(off)}대`)),
       action && [h("div.tools", null, action), stopped(on)]);
   });
 }

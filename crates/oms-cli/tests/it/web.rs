@@ -1266,7 +1266,13 @@ fn studio_requires_terminal_and_checks_history_marks_and_replacements() {
     let open = get(json!({"op":"read","path":"a.txt"}));
     assert_eq!(open["text"], "hello\n");
     let edit = json!({"op":"save","path":"a.txt","stamp":open["stamp"],"text":"edited\n"});
-    get(edit.clone());
+    let saved = get(edit.clone());
+    let again = get(json!({"op":"read","path":"a.txt"}));
+    assert!(saved["stamp"].is_string());
+    assert_eq!(
+        saved["stamp"], again["stamp"],
+        "what is saved can be staged at once"
+    );
     assert_eq!(ask(edit).status, 409);
     assert_eq!(
         fs::read_to_string(rig.repo.join("a.txt")).unwrap(),

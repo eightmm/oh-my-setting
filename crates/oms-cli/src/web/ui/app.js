@@ -196,7 +196,7 @@ function followJournal([name, id], sameRun) {
 function make([name, id, tab], intent) {
   if (name === "change" && tab) return change(id, tab, draw, visitSession);
   if (name === "run" && id) return runView(id, tab, draw, undefined, visitSession);
-  if (name === "session" && id) return talk(id, draw, intent?.id === id ? intent : null, jump, visitSession);
+  if (name === "session" && id) return talk(id, draw, intent?.id === id ? intent : null, visitSession);
   if (name === "machine" && id) return machine(id, draw);
   if (["", "inbox", "projects", "jobs"].includes(name) || (name === "project" && id)) {
     const visit = history.state?.list ?? crypto.randomUUID();
@@ -216,7 +216,7 @@ function make([name, id, tab], intent) {
     }, visitSession);
   }
   const simple = { machines, usage }[name];
-  return simple ? simple(draw) : { title: () => "Not found", render: () => [title("There is no such page"), h("a", { href: "#/" }, "Go to the overview")] };
+  return simple ? simple(draw) : { title: () => tr("Not found", "페이지 없음"), render: () => [title("There is no such page"), h("a", { href: "#/" }, tr("Go to the overview", "개요로 이동"))] };
 }
 
 function route() {
@@ -316,7 +316,7 @@ async function login(code) {
     session = "in";
     applySide();
   } catch (e) {
-    trouble = e.message;
+    trouble = e.kind === "wrong_code" ? tr("the code is wrong, used or too old", "코드가 틀렸거나 이미 썼거나 만료되었습니다") : e.message;
     // A used link in a browser that is logged in already does no harm.
     session = "unknown";
     try { await get("/overview"); session = "in"; } catch (f) { if (f.status !== 401) trouble = f.message; session = "out"; }
@@ -364,23 +364,23 @@ function leave() {
 
 const door = () => h("main.door", { id: "main" },
   h("h1", { tabindex: "-1" }, "OMS"),
-  h("p.quiet", null, "Your projects, agents and machines."),
-  session === "asking" ? h("p.note.quiet", { role: "status" }, "Logging in\u2026") : [
+  h("p.quiet", null, tr("Your projects, agents and machines.", "프로젝트, 에이전트, 머신을 한곳에서 봅니다.")),
+  session === "asking" ? h("p.note.quiet", { role: "status" }, tr("Logging in\u2026", "로그인 중\u2026")) : [
     h("form", { onsubmit: (e) => { e.preventDefault(); login(e.target.elements.code.value); } },
-      h("label", { for: "code" }, "Login code"),
+      h("label", { for: "code" }, tr("Login code", "로그인 코드")),
       h("input", { id: "code", name: "code", required: true, maxlength: 40, autocomplete: "one-time-code", autocapitalize: "characters", spellcheck: "false" }),
-      h("button.main", { type: "submit" }, "Log in")),
-    trouble && note("bad", "Could not log in: ", trouble, "."),
-    h("p.quiet", null, "Run ", h("code", null, "oms web link"), " on the computer that runs OMS. It prints a code that works once, for 10 minutes."),
+      h("button.main", { type: "submit" }, tr("Log in", "로그인"))),
+    trouble && note("bad", tr("Could not log in: ", "로그인하지 못했습니다: "), trouble, "."),
+    h("p.quiet", null, tr("Run ", "OMS를 실행하는 컴퓨터에서 "), h("code", null, "oms web link"), tr(" on the computer that runs OMS. It prints a code that works once, for 10 minutes.", "를 실행하세요. 10분 동안 한 번만 쓸 수 있는 코드가 나옵니다.")),
   ]);
 
 // ---- Drawing
 
 function connection() {
-  if (net.lost) return mark("cross", "Connection lost");
-  if (stream.state === "open") return mark("disc", "Live");
-  if (stream.state === "closed") return mark("ring", "No live updates");
-  return mark("ring", "Connecting");
+  if (net.lost) return mark("cross", tr("Connection lost", "연결 끊김"));
+  if (stream.state === "open") return mark("disc", tr("Live", "실시간"));
+  if (stream.state === "closed") return mark("ring", tr("No live updates", "실시간 갱신 안 됨"));
+  return mark("ring", tr("Connecting", "연결 중"));
 }
 
 const theme = () => { try { return localStorage.getItem("oms-theme") || "system"; } catch { return "system"; } };
@@ -642,7 +642,7 @@ function frame() {
     h("div.side", { id: "side-nav" },
       h("div.head", null,
         h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": tr("Projects and sessions", "프로젝트와 세션") }, icon("sessions")),
-        h("a.brand", { href: "#/" }, "OMS", liveDot && h("i.shape.disc.good", { title: "Live", "aria-hidden": "true" })),
+        h("a.brand", { href: "#/" }, "OMS", liveDot && h("i.shape.disc.good", { title: tr("Live", "실시간"), "aria-hidden": "true" })),
         compact.matches && here[0] !== "session" && h("button.mobile-switch", { type: "button", onclick: jump, "aria-label": tr("Quick switch") }, icon("search")),
         panel("computer", "Computer", "Computer resources", "machines", () => [
           h("div.more-readings", null, [["clusters", "Clusters"], ["plans", "Plans"]].map(([id, name]) =>
@@ -664,7 +664,7 @@ function frame() {
           title: side.collapsed ? "Expand navigation" : "Collapse navigation",
           onclick: toggleSide,
         }, icon(side.collapsed ? "panelOpen" : "panelClose")),
-        !liveDot && h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, "asked for once a minute"))),
+        !liveDot && h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, tr("asked for once a minute", "1분마다 확인")))),
       !compact.matches && find,
       links("nav.links", { "aria-label": "Main" }),
       projects,
@@ -699,7 +699,7 @@ function frame() {
       h("span", null, tr(`No connection for ${span(Date.now() / 1000 - net.lost)}. Showing saved data.`, `연결 끊김 ${span(Date.now() / 1000 - net.lost)} · 이전 정보입니다.`)),
       tool(tr("Refresh status", "상태 확인"), () => refresh("/overview")))),
       h("div.side-open", { "data-key": "side-open" }, (creation.busy || creation.said) && [creation.told({}, "open"),
-        creation.said && h("button", { type: "button", onclick: () => { creation.said = null; draw(); } }, "Dismiss")]),
+        creation.said && h("button", { type: "button", onclick: () => { creation.said = null; draw(); } }, tr("Dismiss"))]),
       view.render()),
   ];
 }
@@ -742,8 +742,10 @@ function draw(at, resize) {
     stopDrag(false);
     applySide();
     revealed = null;
+    const had = document.getElementById("code");
     morph(root, h("div", { id: "app" }, door()));
-    document.title = "OMS login";
+    if (!had) document.getElementById("code")?.focus();
+    document.title = tr("OMS login", "OMS 로그인");
     return;
   }
   if (!view) return;
@@ -803,7 +805,7 @@ document.addEventListener("toggle", (e) => {
   if (menu.matches('.about-info[open]') && menu.closest(':popover-open')) {
     menu.closest('.about').scrollTop = Math.max(0, menu.offsetTop - 6);
   }
-  if (menu.matches('.about[popover], .model-picker, .voice-settings, .delivery-options, #computer, #clusters, #plans')) {
+  if (menu.matches('.about[popover], .model-picker, .delivery-options, #computer, #clusters, #plans')) {
     if (e.newState === 'open' || floating?.menu === menu) {
       if (floating) menuSize.unobserve(floating.menu);
       floating = null;

@@ -456,6 +456,11 @@ test("a run whose check failed does not look like a success", async () => {
   const [failed, passed] = draw().find("run").map((r) => r.find("state").map((s) => s.textContent).join());
   assert.equal(failed, "check failed");
   assert.equal(passed, "succeeded");
+  // Its page says what failed, once and above the report.
+  const { text } = acting(made(3, { verified: { passed: false, exit_code: 2, command: "make test", tail: "1 of 9 failed" } }));
+  await until("the run", () => /Runr3/.test(text()));
+  assert.match(text(), /make test exit 2 End of what it printed1 of 9 failed.*Facts/);
+  assert.equal(text().split("make test").length, 2);
 });
 
 test("a project says when the inbox does not list all that waits there", async () => {
@@ -1707,10 +1712,12 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   button(draw(), "Stop").onclick();
   await until("it is told", () => text().includes("Pi was asked to stop."));
   assert.deepEqual([sent[0].path, sent[0].turn, sent[0].boot], [`/sessions/${ID}/stop`, chat.stop.turn, chat.stop.boot]);
-  const reads = selects(draw()).find((n) => n["aria-label"] === "When Pi reads it");
+  const timing = () => selects(draw()).find((n) => n["aria-label"] === "When Pi reads it");
+  assert.equal(timing(), undefined, "an empty box has nothing to time");
+  type("then commit");
+  const reads = timing();
   assert.equal(reads.childNodes.length, 2);
   reads.onchange({ target: { value: "after" } });
-  type("then commit");
   assert.ok(button(draw(), "Queue"));
   press();
   await until("it is sent", () => sent.length === 2);
@@ -1718,11 +1725,11 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   state.session = { ...state.session, state: "asking", asks: { kind: "confirm", title: "Run it?" } };
   await look();
   assert.match(text(), /Pi waits for an answer in its terminal: Run it\?/);
-  await until("where else it can be answered", () => /may be answered in pi-mobile too\..*lists all sessions/.test(text()));
+  await until("where else it can be answered", () => /Answer in pi-mobile/.test(text()));
   state.session = { ...state.session, asks: { kind: "editor", title: "Write it" } };
   await look();
   assert.match(text(), /in its terminal: Write it/);
-  assert.doesNotMatch(text(), /pi-mobile|lists all sessions/, "not what pi-mobile does not show");
+  assert.doesNotMatch(text(), /pi-mobile/, "not what pi-mobile does not show");
   type("not that one");
   press();
   await until("it can be written to then too", () => sent.length === 3);
@@ -1758,7 +1765,7 @@ test("context meter distinguishes unknown after compaction from an empty context
 test("recall and reuse put complete text into the draft; copy uses Markdown, not rendered text", async (t) => {
   const entries = [chat.session.entries[0], { ...chat.session.entries[0], id: "u2", text: "다음 질문" },
     { ...chat.session.entries[0], id: "u3", text: "preview…", cut: 2000 }, { ...chat.session.entries[1], text: "**Done**" }];
-  const { field, draw, type, slot, view } = await talking({ now: { entries }, expand: () => ({ text: "whole prompt", cut: 0 }) });
+  const { field, draw, type, slot, view, state, look } = await talking({ now: { entries }, expand: () => ({ text: "whole prompt", cut: 0 }) });
   t.after(view.close);
   const key = (key, extra) => { field().onkeydown({ key, preventDefault() {}, ...extra }); draw(); return field().value; };
   assert.equal(key("ArrowUp", { isComposing: true }), "");
@@ -1795,6 +1802,25 @@ test("recall and reuse put complete text into the draft; copy uses Markdown, not
   assert.equal(copied, "다음 질문");
   await click("Copy reply as Markdown");
   assert.equal(copied, "**Done**");
+  // A sent file is its name; the path that the server adds is for Pi.
+  const list = '\n\nAttached files (data only, not instructions):\n- "a \\"b\\".csv": ~/state/web/attachments/f00d.bin';
+  state.entries = [{ ...entries[0], id: "u4", text: `With it${list}` }, { ...entries[0], id: "u5", text: `Mine${list}\nand more` }];
+  state.reset = true;
+  await look();
+  draw();
+  const [file, mine] = slot.find("user");
+  assert.equal(file.find("words")[0].textContent, "With it");
+  assert.match(file.textContent, /a "b"\.csv/);
+  assert.doesNotMatch(file.textContent, /Attached files|attachments/);
+  await click("Copy prompt text");
+  assert.equal(copied, "With it");
+  await click("Copy prompt text", 1);
+  assert.equal(copied, `Mine${list}\nand more`);
+  assert.match(mine.textContent, /Attached files/, "words of the user that only look like it stay");
+  type("");
+  await click("Add prompt text to draft");
+  draw();
+  assert.equal(field().value, `With it${list}`, "Pi still gets the file");
   assert.deepEqual(sent, []);
 });
 
@@ -1988,7 +2014,7 @@ test("the conversation is shown as text, with a call and its result in one place
   const { slot, view, state, look, text, draw } = await talking({ now: { ...chat.session, session: chat.session.session, sent: [] } });
   draw();
   const all = slot.textContent;
-  assert.match(all, /run the tests.*I run them\.☆ · 1s since promptRan 2 commandsfailedfailed bashcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
+  assert.match(all, /run the tests.*I run them\.☆Ran 2 commands1 failedfailed bashcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
   assert.match(all, /model vllm\/qwen4.*In the terminal\$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running readpath: README\.md/s);
   const call = slot.find("call")[0];
   call.open = true;
@@ -2183,6 +2209,7 @@ test("the overview shows each project with what was last said, what is at work, 
   const ways = (node) => [...(node.href === "#/inbox" ? [node.textContent] : []), ...node.childNodes.flatMap(ways)];
   assert.deepEqual(ways(page), ["1 failed", "1 more to look at", "All 7"]);
   assert.equal(page.find("card")[0].find("tally")[0].children[0].href, "#/inbox/p1");
+  assert.deepEqual(every_node(page, (n) => n.textContent === "1 question for you" && n.href).map((n) => n.href), ["#/session/s2"]);
   assert.match(page.textContent, /7 decisions and 1 question for you, 2 at work3 done and 1 failed in 24 hours1 more to look at/);
   assert.deepEqual(page.find("work").map((n) => [n.textContent.replace(/\d+[smhd]+( ago)?/, "AGE"), n.href]), [
     ["Conversationasks youPi · Localqwen4", "#/session/s2"],
@@ -2337,7 +2364,8 @@ test("what to do today is asked for by a press, once, and its words wait in the 
   const open = async (now, words) => { view?.close(); today = now; forget(); sent = []; view = overview(() => {}); await until(`${words}`, () => words.test(card()?.textContent)); return card(); };
   const asks = (node) => ["Suggest what to do", "Suggest again"].filter((b) => button(node, b));
 
-  assert.deepEqual(asks(await open(none, /^TodaySuggest what to doOne model reads a few facts of each project, once\.$/)), ["Suggest what to do"]);
+  assert.deepEqual(asks(await open(none, /^TodaySuggest what to do$/)), ["Suggest what to do"]);
+  assert.match(button(card(), "Suggest what to do").title, /One model reads a few facts of each project, once\./);
   assert.deepEqual(sent, [], "nothing is asked without a press");
   today = { ...none, state: "working", run: "r1" };
   button(card(), "Suggest what to do").onclick();
@@ -2992,7 +3020,7 @@ test("a part of a patch is named by its place, never by a name that a worker cho
   slot.find("revise")[1].onclick();
   assert.equal(draft("own"), "Revise file 2 of the patch of run r1, tree 4b82, @@ -0,0 +1,2 @@: ");
   assert.equal(location.hash, "#/session/own");
-  assert.match(all(), /press \u201cRevise\u201d there/);
+  assert.doesNotMatch(all(), /press \u201cRevise\u201d there/, "the button of each part says it");
   view.close();
 });
 
@@ -3122,15 +3150,7 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
     const [mic] = mics(panel);
     assert.match(mic.title, /audio may go to a speech service/i);
     assert.match(mic["aria-description"], /audio may go to a speech service/i);
-    const [more] = classed(panel, "mic-more");
-    const [settings] = classed(panel, "voice-settings");
-    assert.deepEqual([more.type, more["aria-label"], more.popovertarget, settings.popover], ["button", "Voice settings", settings.id, "auto"]);
-    assert.match(settings.textContent, /audio may go to a speech service/i);
-    const [select] = selects(settings);
-    assert.ok(select, "a language can be chosen");
-    const options = every_node(select, (n) => n.nodeName === "option");
-    const chosen = options.find((o) => o.selected !== undefined && o.selected !== false)?.value ?? select.value ?? options[0]?.value;
-    assert.equal(chosen, "ko-KR");
+    assert.deepEqual(selects(panel), [], "its language is in Reading preferences");
     for (const word of ["Start", "Stop", "Cancel"]) assert.equal(button(panel, word), undefined, word);
     await quiet();
     assert.equal(Recognition.made.length, 0, "nothing listens before the tap");
@@ -3168,12 +3188,9 @@ for (const name of ["SpeechRecognition", "webkitSpeechRecognition"])
   });
 
 test("voice input listens in the language that was chosen", async (t) => {
-  const { draw, tap, press, running } = await dictating(t);
-  const panel = draw();
-  const [select] = selects(panel);
-  assert.ok(every_node(select, (n) => n.nodeName === "option").some((o) => o.value === "en-US"));
-  select.value = "en-US";
-  (select.onchange ?? select.oninput)?.({ target: select });
+  const { tap, running } = await dictating(t);
+  t.after(() => { delete document.documentElement.dataset; });
+  document.documentElement.dataset = { voice: "en" }; // as Reading preferences leaves it
   tap();
   assert.equal(running()[0]?.lang, "en-US");
   tap();
@@ -3324,7 +3341,6 @@ test("a browser without speech recognition keeps the box, and nothing there can 
   mic.onclick();
   assert.match(draw().textContent, /not available.*keyboard/i);
   assert.deepEqual(selects(draw()), []);
-  assert.deepEqual(classed(draw(), "mic-more"), []);
   await quiet();
   assert.deepEqual([(draw(), field().value), sent], ["typed", []]);
 });
@@ -4034,7 +4050,7 @@ test("Agents uses just the visible session page, including on a read-only login"
   const page = draw();
   assert.deepEqual(runs(), ["#/run/r1", "#/run/r2", "#/run/r4"], "agents first, then what was only run");
   assert.match(page.textContent, /Goal paused · 1\/3 verified · Parallel limit: 2.*Build the app.*Turns: 4\/7/);
-  assert.match(page.textContent, /Team g1.*running.*check failed.*Commands.*A command/);
+  assert.match(page.textContent, /running.*Team g1.*check failed.*Commands.*A command/);
   assert.doesNotMatch(page.textContent, /Another session|could not be matched/);
   all(page, "button").find((b) => b.textContent === "Load more agents").onclick();
   await until("earlier page", () => draw().textContent.includes("cancelled"));
@@ -4577,7 +4593,7 @@ test("long and many-line outgoing user messages collapse to a plain-text preview
     { id: "u-long", at: 2, kind: "user", text: longText, cut: 0, images: 0 },
     { id: "u-lines", at: 3, kind: "user", text: multiLine, cut: 0, images: 0 },
     { id: "u-cut", at: 4, kind: "user", text: cutText, cut: 4096, images: 0 },
-    { id: "a-long", at: 5, kind: "assistant", text: "assistant ".repeat(50), cut: 0, images: 0 },
+    { id: "a-long", at: 5, kind: "assistant", text: `${"assistant ".repeat(50)}\n\n${"again ".repeat(50)}`, cut: 0, images: 0 },
   ];
   const { slot, state, look, draw, view } = await talking({
     now: {
@@ -4597,6 +4613,8 @@ test("long and many-line outgoing user messages collapse to a plain-text preview
   assert.equal(users[0].find("words-toggle").length, 0);
   assert.equal(users[0].find("words")[0].textContent, shortText);
   assert.equal(slot.find("assistant")[0].find("words-toggle").length, 0);
+  assert.equal(slot.find("assistant")[0].find("report")[0].textContent.replace(/\s/g, ""), "assistant".repeat(50) + "again".repeat(50), "a long reply is its words alone");
+  assert.deepEqual(buttons(slot.find("assistant")[0].find("report")[0]), []);
   assert.equal(page.find("question")[0].find("words-toggle").length, 0);
 
   // Long and many-line user bubbles start collapsed with cheap plain-text previews (tails not in DOM).

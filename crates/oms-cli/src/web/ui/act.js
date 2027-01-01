@@ -25,7 +25,7 @@ export function ask(title, body, yes, go) {
 
 function names(all) {
   const more = all.length - NAMED;
-  return all.slice(0, NAMED).join(", ") + (more > 0 ? ` and ${count(more)} more` : "");
+  return all.slice(0, NAMED).join(", ") + (more > 0 ? tr(` and ${count(more)} more`, ` 외 ${count(more)}개`) : "");
 }
 
 /// What the user has to know of a patch before it goes into the files.
@@ -40,17 +40,17 @@ function patchStatus(run) {
 
 function warnings(run, got, look) {
   return patchStatus(run).concat([
-    look.left_out?.length && `Submodules are left out: ${names(look.left_out)}.`,
-    got.cut && `${count(got.cut)} bytes of the patch are not shown on this page${got.next ? " yet" : ""}.`,
-    withheld(got) && `${withheld(got)} It goes in as it is; oms result ${run.id} --patch prints it.`,
-    got.redacted && "Keys in it are hidden on this page and will be written as they are.",
+    look.left_out?.length && tr(`Submodules are left out: ${names(look.left_out)}.`, `서브모듈은 제외됩니다: ${names(look.left_out)}.`),
+    got.cut && tr(`${count(got.cut)} bytes of the patch are not shown on this page${got.next ? " yet" : ""}.`, `패치 중 ${count(got.cut)}바이트가 이 화면에 표시되지 않았습니다.`),
+    withheld(got) && `${withheld(got)} ${tr(`It goes in as it is; oms result ${run.id} --patch prints it.`, `그대로 적용되며, oms result ${run.id} --patch 로 볼 수 있습니다.`)}`,
+    got.redacted && tr("Keys in it are hidden on this page and will be written as they are.", "패치 안의 키는 화면에서만 숨기고 파일에는 그대로 씁니다."),
   ].filter(Boolean).map((text) => note("warn", text)));
 }
 
 function applied(done) {
-  if (done.result === "applied") return ["good", `Applied ${some(done.total, "file")} in ${done.directory}. Nothing was committed. To take it out again, ask Pi to undo it.`];
-  if (done.result === "already") return ["", "The files already are as this patch wants them; nothing was changed."];
-  return ["warn", `Nothing was changed: these files have other changes in the same places: ${names(done.conflicts)}. Ask Pi to bring the patch up to date.`];
+  if (done.result === "applied") return ["good", tr(`Applied ${some(done.total, "file")} in ${done.directory}. Nothing was committed. To take it out again, ask Pi to undo it.`, `${done.directory}에 파일 ${count(done.total)}개를 적용했습니다. 커밋하지 않았습니다. 되돌리려면 Pi에 요청하세요.`)];
+  if (done.result === "already") return ["", tr("The files already are as this patch wants them; nothing was changed.", "파일이 이미 패치와 같아 바꾸지 않았습니다.")];
+  return ["warn", tr(`Nothing was changed: these files have other changes in the same places: ${names(done.conflicts)}. Ask Pi to bring the patch up to date.`, `바꾸지 않았습니다. 같은 위치에 다른 변경이 있습니다: ${names(done.conflicts)}. Pi에 패치 갱신을 요청하세요.`)];
 }
 
 /// The buttons of one run, or of what else `path` names. `head` are those beside its title and `patch` those above its patch;
@@ -78,10 +78,10 @@ export class Actions {
       const said = tell(done);
       if (said) say(...said);
     } catch (e) {
-      if (!e.told) say("warn", "No answer came. The action may have been carried out: what this page shows now is what OMS has recorded.");
+      if (!e.told) say("warn", tr("No answer came. The action may have been carried out: what this page shows now is what OMS has recorded.", "응답이 없습니다. 작업이 실행됐을 수 있습니다. 이 화면은 OMS에 기록된 상태입니다."));
       // Here even the server does not know.
       else if (e.status === 504) say("warn", `${e.message}.`);
-      else say("bad", `${name} did not succeed: ${e.message}.`);
+      else say("bad", tr(`${name} did not succeed: ${e.message}.`, `${tr(name)} 실패: ${e.message}.`));
       if (!e.told || e.status === 504) this.said.uncertain = true;
     }
     this.busy = null;
@@ -96,16 +96,17 @@ export class Actions {
 
   told(run, at) {
     const said = this.busy?.at === at ? { tone: "quiet", text: this.busy.text } : this.said?.at === at && (live(run) || !this.said.waits) ? this.said : null;
-    return h("div", { role: "status", "data-key": "told" }, said && note(said.tone, said.text, said.uncertain && button("Check status", () => this.checkStatus())));
+    return h("div", { role: "status", "data-key": `told ${at}` }, said && note(said.tone, said.text, said.uncertain && button("Check status", () => this.checkStatus())));
   }
 
-  head(run, tab) {
+  /// `more` are buttons that stand first in the same row.
+  head(run, tab, more) {
     let all = null;
     if (live(run)) all = run.action === "remote" ? this.stop(run) : this.cancel(run);
     else if (!command(run) && !run.patch && !run.verdict) all = this.judge("head", "result");
     // A patch is decided on where it is read.
-    else if (undecided(run) && tab !== "changes") all = h("a", { href: to.run(run.id, "changes") }, "See its patch and decide");
-    return [all && h("div.tools", null, all), this.told(run, "head")];
+    else if (undecided(run) && tab !== "changes") all = h("a", { href: to.run(run.id, "changes") }, tr("See its patch and decide", "패치를 보고 판정하기"));
+    return [(all || more?.length > 0) && h("div.tools", null, more, all), this.told(run, "head")];
   }
 
   /// `shown` is the patch in the page once it was read: `got` as it came and the names chosen.
@@ -119,48 +120,48 @@ export class Actions {
     const apply = (files) => () => this.apply(run, shown, files, project);
     return [
       h("div.tools", null,
-        mine && button("Apply\u2026", apply(null), this.busy),
-        mine && got.files.length > 1 && button(n ? `Apply ${count(n)} chosen\u2026` : "Apply chosen files\u2026", apply(files), this.busy || !n || files?.length > MOST),
+        mine && h("button.main", { type: "button", "aria-disabled": this.busy ? "true" : null, onclick: this.busy ? null : apply(null) }, tr("Apply\u2026", "적용\u2026")),
+        mine && n > 0 && got.files.length > 1 && button(tr(`Apply ${count(n)} chosen\u2026`, `선택한 ${count(n)}개 적용\u2026`), apply(files), this.busy || files?.length > MOST),
         this.judge("patch", "patch", run)),
-      mine && files?.length > MOST && note("quiet", `At most ${MOST} files can be chosen, or all of them.`),
+      mine && files?.length > MOST && note("quiet", tr(`At most ${MOST} files can be chosen, or all of them.`, `최대 ${MOST}개까지 고르거나 전체를 적용할 수 있습니다.`)),
       this.told(run, "patch"),
-      run.of ? note("quiet", "A check wrote this: it is no change to apply.")
-        : got && !got.tree ? note("warn", "This patch is from an older OMS that did not record what it contains. Apply it in Pi.") : null,
+      run.of ? note("quiet", tr("A check wrote this: it is no change to apply.", "검사가 만든 변경이라 적용할 내용이 아닙니다."))
+        : got && !got.tree ? note("warn", tr("This patch is from an older OMS that did not record what it contains. Apply it in Pi.", "내용 기록이 없는 이전 OMS의 패치입니다. Pi에서 적용하세요.")) : null,
     ];
   }
 
   cancel(run) {
-    const go = () => this.send("head", "Cancel", "Asking the run to stop\u2026", "cancel", {}, ({ result }) => ({
-      requested: ["", "Cancel requested; waiting for the run to stop.", true],
-      orphaned: ["", "Its worker was told to stop. The process that owned the run is gone, so it stays \"owner gone\" until Pi or an oms command next settles it.", true],
-      ended: ["", "It had already ended; nothing was cancelled."],
+    const go = () => this.send("head", tr("Cancel", "취소"), tr("Asking the run to stop\u2026", "실행 중지를 요청하는 중\u2026"), "cancel", {}, ({ result }) => ({
+      requested: ["", tr("Cancel requested; waiting for the run to stop.", "취소를 요청했습니다. 실행이 멈추기를 기다립니다."), true],
+      orphaned: ["", tr("Its worker was told to stop. The process that owned the run is gone, so it stays \"owner gone\" until Pi or an oms command next settles it.", "워커에 중지를 알렸습니다. 담당 프로세스가 없어 Pi나 oms 명령이 정리할 때까지 \"담당 프로세스 종료\"로 남습니다."), true],
+      ended: ["", tr("It had already ended; nothing was cancelled.", "이미 끝난 실행이라 취소하지 않았습니다.")],
     })[result]);
-    return button("Cancel\u2026", () => ask("Cancel this run?", [
-      h("p", null, command(run) ? "What it has done so far stays." : "What it has written so far is kept as a partial patch if it can be collected."),
-      run.group && h("p", null, "It is part of ", h("code", null, run.group), ", which may go on without it."),
-    ].filter(Boolean), "Cancel the run", go), this.busy);
+    return button("Cancel\u2026", () => ask(tr("Cancel this run?", "이 실행을 취소할까요?"), [
+      h("p", null, command(run) ? tr("What it has done so far stays.", "지금까지 한 작업은 남습니다.") : tr("What it has written so far is kept as a partial patch if it can be collected.", "지금까지 쓴 내용은 가능하면 부분 패치로 보관합니다.")),
+      run.group && h("p", null, tr("It is part of ", "묶음 "), h("code", null, run.group), tr(", which may go on without it.", "의 일부이며 나머지는 계속될 수 있습니다.")),
+    ].filter(Boolean), tr("Cancel the run", "이 실행 취소"), go), this.busy);
   }
 
   stop(run) {
     const machine = known(run.remote?.machine);
     const slurm = run.remote?.slurm;
-    const go = () => this.send("head", "Stop", `Asking ${machine} to stop it\u2026 This can take up to 150 seconds.`, "stop", {}, ({ result, state }) => ({
-      requested: ["", state ? `${state[0].toUpperCase()}${state.slice(1)}.` : "Stop requested; it has not ended yet.", true],
-      stopped: ["good", "It was stopped."],
-      ended: ["", "It has ended by itself."],
+    const go = () => this.send("head", tr("Stop", "중지"), tr(`Asking ${machine} to stop it\u2026 This can take up to 150 seconds.`, `${machine}에 중지를 요청하는 중\u2026 최대 150초 걸릴 수 있습니다.`), "stop", {}, ({ result, state }) => ({
+      requested: ["", state ? `${state[0].toUpperCase()}${state.slice(1)}.` : tr("Stop requested; it has not ended yet.", "중지를 요청했습니다. 아직 끝나지 않았습니다."), true],
+      stopped: ["good", tr("It was stopped.", "중지했습니다.")],
+      ended: ["", tr("It has ended by itself.", "스스로 끝났습니다.")],
     })[result]);
-    return button(`${slurm?.stopping ? "Stop again" : "Stop"} on ${machine}\u2026`, () => ask(`Stop this on ${machine}?`, [
-      h("p", null, `Stop ${this.id} on ${machine}? OMS connects to it now.`),
-      slurm && h("p", null, slurm.job ? `This cancels job ${slurm.job} there.` : "This cancels its Slurm job there."),
-    ].filter(Boolean), "Stop it", go), this.busy);
+    return button(tr(`${slurm?.stopping ? "Stop again" : "Stop"} on ${machine}\u2026`, `${machine}에서 ${slurm?.stopping ? "다시 중지" : "중지"}\u2026`), () => ask(tr(`Stop this on ${machine}?`, `${machine}에서 중지할까요?`), [
+      h("p", null, tr(`Stop ${this.id} on ${machine}? OMS connects to it now.`, `${machine}에서 ${this.id} 실행을 중지합니다. OMS가 지금 접속합니다.`)),
+      slurm && h("p", null, slurm.job ? tr(`This cancels job ${slurm.job} there.`, `그 머신에서 작업 ${slurm.job}번을 취소합니다.`) : tr("This cancels its Slurm job there.", "그 머신의 Slurm 작업을 취소합니다.")),
+    ].filter(Boolean), tr("Stop it", "중지"), go), this.busy);
   }
 
   judge(at, what, patch) {
-    const send = (name, verdict) => () => this.send(at, name, "Recording it\u2026", "verdict", { verdict }, ({ result }) =>
-      ["", result === "already" ? `It was already ${verdict}.` : `Recorded as ${verdict}. No file was changed.`]);
+    const send = (name, verdict) => () => this.send(at, name, tr("Recording it\u2026", "기록하는 중\u2026"), "verdict", { verdict }, ({ result }) =>
+      ["", result === "already" ? tr(`It was already ${verdict}.`, `이미 기록된 판정입니다: ${name}.`) : tr(`Recorded as ${verdict}. No file was changed.`, `판정 기록: ${name}. 파일은 바꾸지 않았습니다.`)]);
     return [
-      button("Accept\u2026", () => ask(tr("Accept it as it is?", "이대로 수락할까요?"), [h("p", null, tr("This records your decision and applies nothing.", "판정만 기록합니다. 파일에는 적용하지 않습니다.")), ...(patch ? patchStatus(patch) : [])], "Accept", send("Accept", "accepted")), this.busy),
-      button("Reject\u2026", () => ask(`Reject this ${what}?`, [h("p", null, "It stays readable, and nothing here is changed.")], "Reject", send("Reject", "rejected")), this.busy),
+      button("Accept\u2026", () => ask(tr("Accept it as it is?", "이대로 승인할까요?"), [h("p", null, tr("This records your decision and applies nothing.", "판정만 기록합니다. 파일에는 적용하지 않습니다.")), ...(patch ? patchStatus(patch) : [])], tr("Accept", "승인"), send(tr("Accept", "승인"), "accepted")), this.busy),
+      button("Reject\u2026", () => ask(tr(`Reject this ${what}?`, patch ? "이 패치를 거절할까요?" : "이 결과를 거절할까요?"), [h("p", null, tr("It stays readable, and nothing here is changed.", "내용은 계속 볼 수 있고 아무것도 바뀌지 않습니다."))], tr("Reject", "거절"), send(tr("Reject", "거절"), "rejected")), this.busy),
     ];
   }
 
@@ -168,17 +169,17 @@ export class Actions {
   async apply(run, shown, files, project) {
     const { got } = shown;
     const value = { project, tree: got.tree, ...(files && { files }) };
-    const look = await this.send("patch", "Apply", "Looking at what it would change\u2026", "apply", { ...value, dry_run: true }, (done) => (done.result === "fits" ? null : applied(done)));
+    const look = await this.send("patch", tr("Apply", "적용"), tr("Looking at what it would change\u2026", "바뀔 내용을 확인하는 중\u2026"), "apply", { ...value, dry_run: true }, (done) => (done.result === "fits" ? null : applied(done)));
     if (look?.result !== "fits" || this.closed) return;
-    const size = (f) => (f.added === null ? "binary" : [h("span.added", null, `+${count(f.added)}`), " ", h("span.deleted", null, `-${count(f.deleted)}`)]);
-    ask(files ? "Apply the chosen files?" : "Apply this patch?", [
-      h("p", null, `${some(look.total, "file")} in `, h("code", null, look.directory), ". Nothing is committed."),
+    const size = (f) => (f.added === null ? tr("binary", "바이너리") : [h("span.added", null, `+${count(f.added)}`), " ", h("span.deleted", null, `-${count(f.deleted)}`)]);
+    ask(files ? tr("Apply the chosen files?", "선택한 파일을 적용할까요?") : tr("Apply this patch?", "이 패치를 적용할까요?"), [
+      h("p", null, tr(`${some(look.total, "file")} in `, `파일 ${count(look.total)}개 · `), h("code", null, look.directory), tr(". Nothing is committed.", ". 커밋하지 않습니다.")),
       ...warnings(run, got, look),
-      h("ul.files", { tabindex: "0", role: "region", "aria-label": "Files" }, look.files.map((f) => h("li.row.jump", null, h("span.name", null, f.path), h("span.num", null, size(f))))),
-      look.total > look.files.length && h("p.quiet", null, `and ${count(look.total - look.files.length)} more`),
-    ].filter(Boolean), look.total === 1 ? "Apply to this file" : "Apply to these files",
+      h("ul.files", { tabindex: "0", role: "region", "aria-label": tr("Files", "파일") }, look.files.map((f) => h("li.row.jump", null, h("span.name", null, f.path), h("span.num", null, size(f))))),
+      look.total > look.files.length && h("p.quiet", null, tr(`and ${count(look.total - look.files.length)} more`, `외 ${count(look.total - look.files.length)}개`)),
+    ].filter(Boolean), look.total === 1 ? tr("Apply to this file", "이 파일에 적용") : tr("Apply to these files", "이 파일들에 적용"),
     async () => {
-      const done = await this.send("patch", "Apply", "Applying it\u2026", "apply", value, applied);
+      const done = await this.send("patch", tr("Apply", "적용"), tr("Applying it\u2026", "적용하는 중\u2026"), "apply", value, applied);
       if (done?.result === "applied") shown.unpick();
     });
   }
@@ -196,41 +197,41 @@ const LOOKS = 15;
 export class Opening extends Actions {
   /// `then` gets the conversation; `more` says in the question what it is for.
   ask(project, then, ...more) {
-    ask(`Open Pi in ${known(project.name)}?`, [
-      h("p", null, "It starts in ", h("code", null, project.root), ", in a terminal session that goes on without this page. By itself it asks no model anything."), ...more,
-    ], "Open Pi", () => this.go(project, then));
+    ask(tr(`Open Pi in ${known(project.name)}?`, `${known(project.name)}에서 Pi를 열까요?`), [
+      h("p", null, tr("It starts in ", "시작 위치: "), h("code", null, project.root), tr(", in a terminal session that goes on without this page. By itself it asks no model anything.", ". 이 화면을 닫아도 계속되는 터미널 세션이며, 스스로 모델에 묻지 않습니다.")), ...more,
+    ], tr("Open Pi", "Pi 열기"), () => this.go(project, then));
   }
 
   /// Starts a new Pi session in `project`, even when others are already open.
   fresh(project, then) {
     if (this.busy || this.closed) return;
-    ask(`Start a new Pi session in ${known(project.name)}?`, [
-      h("p", null, "Existing conversations stay open. The new Pi has its own history but shares the files in ", h("code", null, project.root), ". It won’t call a model until asked."),
-    ], "Start new session", () => this.go(project, then, true));
+    ask(tr(`Start a new Pi session in ${known(project.name)}?`, `${known(project.name)}에서 새 Pi 세션을 시작할까요?`), [
+      h("p", null, tr("Existing conversations stay open. The new Pi has its own history but shares the files in ", "기존 대화는 열린 채로 있습니다. 새 Pi는 기록은 따로 갖고 파일은 함께 씁니다: "), h("code", null, project.root), tr(". It won’t call a model until asked.", ". 요청하기 전에는 모델을 부르지 않습니다.")),
+    ], tr("Start new session", "새 세션 시작"), () => this.go(project, then, true));
   }
 
   async go(project, then, fresh = false) {
     if (this.closed || this.busy) return;
     this.path = `/projects/${encodeURIComponent(project.id)}`;
     const at = "open";
-    const title = fresh ? "Starting a new session" : "Opening Pi";
+    const title = fresh ? tr("Starting a new session", "새 세션 시작") : tr("Opening Pi", "Pi 열기");
     const done = await this.send(at, title, `${title}\u2026`, "open", fresh ? { fresh: true } : {}, () => null);
     if (!done || this.closed) return;
     if (fresh && done.result === "already") {
       refresh("/sessions");
-      this.said = { at, tone: "warn", text: done.terminal ? `No new session was started: ${done.terminal} was already open.` : "No new session was started: a session was already open." };
+      this.said = { at, tone: "warn", text: done.terminal ? tr(`No new session was started: ${done.terminal} was already open.`, `새 세션을 시작하지 않았습니다. ${done.terminal}이(가) 이미 열려 있습니다.`) : tr("No new session was started: a session was already open.", "새 세션을 시작하지 않았습니다. 이미 열린 세션이 있습니다.") };
       this.draw();
       return;
     }
     const name = typeof done.terminal === "string" && done.terminal.trim() ? done.terminal : "";
     if (!name || (fresh && done.result !== "opened")) {
       refresh("/sessions");
-      this.said = { at, tone: "warn", text: "The server did not say which terminal was started. Check the session list instead of starting another." };
+      this.said = { at, tone: "warn", text: tr("The server did not say which terminal was started. Check the session list instead of starting another.", "시작된 터미널을 확인하지 못했습니다. 다시 시작하지 말고 세션 목록을 확인하세요.") };
       this.draw();
       return;
     }
     const how = fresh ? "Started" : done.result === "already" ? "It was open already" : "Opened";
-    this.busy = { at, text: `${how} as ${name}. Waiting for it to answer\u2026` };
+    this.busy = { at, text: tr(`${how} as ${name}. Waiting for it to answer\u2026`, `${name} 열림. 응답을 기다리는 중\u2026`) };
     this.draw();
     let found = null;
     let duplicate = false, mismatch = false;
@@ -259,9 +260,9 @@ export class Opening extends Actions {
     if (this.closed) return;
     refresh("/sessions");
     if (found) then(found);
-    else if (duplicate) this.said = { at, tone: "warn", text: [`${how} as ${name}, but more than one conversation answers there. Pick the one you want from the session list, or look with `, h("code", null, `oms --session ${name}`), "."] };
+    else if (duplicate) this.said = { at, tone: "warn", text: [tr(`${how} as ${name}, but more than one conversation answers there. Pick the one you want from the session list, or look with `, `${name}에서 대화가 둘 이상 응답합니다. 세션 목록에서 고르거나 다음 명령으로 확인하세요: `), h("code", null, `oms --session ${name}`), "."] };
     else if (mismatch) this.said = { at, tone: "warn", text: tr(`No conversation for this project on ${name}. Check the session list.`, `${name}에서 이 프로젝트의 대화를 찾지 못했습니다. 세션 목록을 확인하세요.`) };
-    else this.said = { at, tone: "warn", text: [`${how} as ${name}. It does not answer yet: Pi may be asking something. Look with `, h("code", null, `oms --session ${name}`), "."] };
+    else this.said = { at, tone: "warn", text: [tr(`${how} as ${name}. It does not answer yet: Pi may be asking something. Look with `, `${name}이(가) 아직 응답하지 않습니다. Pi가 무언가 묻고 있을 수 있습니다. 다음 명령으로 확인하세요: `), h("code", null, `oms --session ${name}`), "."] };
     this.draw();
   }
 }

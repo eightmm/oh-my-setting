@@ -2,6 +2,7 @@
 import { act, get } from "./api.js";
 import { diff } from "./diff.js";
 import { h, clean, icon } from "./dom.js";
+import { markdown } from './md.js';
 import { listing } from "./code.js";
 import { tell } from './parts.js';
 import { sheet, tool, rawTool, marks, loadMarks, saveKeys, tr } from "./desk.js";
@@ -41,9 +42,21 @@ export function reviewHunks(text) {
   }
   return hunks;
 }
+// Keep the text as it is: only the changed rows of a hunk are wrapped.
+function paint(text) {
+  const lines = clean(text).split("\n");
+  if (lines.length > 2500) return lines.join("\n");
+  let hunk = false;
+  return lines.map((line, i) => {
+    if (line.startsWith("diff --git ")) hunk = false;
+    if (line.startsWith("@@ ")) hunk = true;
+    const row = i < lines.length - 1 ? `${line}\n` : line;
+    return hunk && line[0] === "-" ? h("span.diff-old", null, row) : hunk && line[0] === "+" ? h("span.diff-new", null, row) : row;
+  });
+}
 function changesView(text, empty, source, quote) {
   if (!text) return pre(empty);
-  const raw = pre(text), split = h("div.diff-pair", { hidden: true, tabindex: 0 });
+  const raw = h("pre.words", { tabindex: 0 }, paint(text)), split = h("div.diff-pair", { hidden: true, tabindex: 0 });
   const chunks = reviewHunks(text);
   const seen = new Set();
   const all = tr("All changes", "전체 변경");
@@ -79,7 +92,7 @@ function changesView(text, empty, source, quote) {
     at = i; select.value = String(at);
     const part = chunks[i];
     displayed = part ? [part.file, ...part.lines].join("\n") : text;
-    raw.textContent = clean(displayed); raw.scrollTop = raw.scrollLeft = 0;
+    raw.replaceChildren(...[paint(displayed)].flat()); raw.scrollTop = raw.scrollLeft = 0;
     split.replaceChildren(); split.scrollTop = split.scrollLeft = 0;
     toggle.disabled = false;
     if (!split.hidden) { split.hidden = true; raw.hidden = false; compare(); }
@@ -171,7 +184,7 @@ export function treeOf(buttons, query) {
 }
 export function codePreview(path, text) {
   const view = listing(text, path.split(".").at(-1));
-  view.querySelector('[title="Line numbers"]')?.click();
+  view.querySelector('.bar [aria-pressed]')?.click();
   return view;
 }
 // Only compare the visible snapshot. Never use this to validate a write.
@@ -306,7 +319,7 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
       const files = names.map((path) => rawTool(path, () => run({ op: "read", path }, ({ text, stamp }) => {
         const area = h("textarea.large-draft", { "aria-label": path, spellcheck: "false", maxlength: 49152 });
         area.value = text;
-        const original = area.value;
+        let original = area.value;
         const canLeave = () => !busy && (area.value === original || confirm(tr("Discard your edits?")));
         dialog.oncancel = (e) => { if (!canLeave()) e.preventDefault(); };
         const back = saved => {
@@ -321,10 +334,15 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
           if (busy || area.value === original || !confirm(tr(`Replace ${path} on the server? This changes the working tree, not the Git index.`, `서버의 ${path} 파일을 바꿀까요? 작업 폴더만 변경하며 스테이징하지 않습니다.`))) return;
           const replacement = contents();
           area.readOnly = true;
-          run({ op: "save", path, stamp, text: replacement }, () => back(tr(`Saved ${path}`, `저장 완료: ${path}`))).finally(() => { area.readOnly = false; });
+          run({ op: "save", path, stamp, text: replacement }, reply => {
+            const saved = tr(`Saved ${path}`, `저장 완료: ${path}`);
+            if (!reply.stamp) return back(saved);
+            stamp = reply.stamp; original = area.value;
+            update(); status.textContent = saved;
+          }).finally(() => { area.readOnly = false; });
         });
         const stage = tool("Stage this file", () => {
-          if (area.value !== original) { status.textContent = tr("Save and reopen before staging."); return; }
+          if (area.value !== original) { status.textContent = tr("Save before staging.", "먼저 저장한 뒤 스테이징하세요."); return; }
           if (confirm(tr(`Stage the entire file ${path}? This replaces any partial staging of this file.`, `${path} 파일 전체를 스테이징할까요? 이 파일에서 부분적으로 스테이징한 내용은 대체됩니다.`))) run({ op: "stage", path, stamp }, () => { status.textContent = tr(`Staged ${path}`, `스테이징 완료: ${path}`); });
         });
         if (/\r(?!\n)/.test(text) || (text.includes("\r\n") && /(?<!\r)\n/.test(text))) {
@@ -347,12 +365,14 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
         saveKeys(area, save);
         saveKeys(search, save);
         update();
-        const highlighted = h("div.file-code", { hidden: true });
-        const preview = tool(tr("Highlight", "구문 강조"), () => {
+        const md = /\.(?:md|markdown)$/i.test(path);
+        const label = md ? tr('Markdown preview', 'Markdown 미리보기') : tr('Highlight', '구문 강조');
+        const highlighted = h(md ? 'div.md-preview' : 'div.file-code', { hidden: true, tabindex: 0 });
+        const preview = tool(label, () => {
           match.replaceChildren();
           area.hidden = !area.hidden; highlighted.hidden = !area.hidden;
-          highlighted.replaceChildren(...(area.hidden ? [codePreview(path, area.value)] : []));
-          preview.textContent = area.hidden ? tr("Edit") : tr("Highlight", "구문 강조");
+          highlighted.replaceChildren(...(area.hidden ? [md ? markdown(area.value) : codePreview(path, area.value)] : []));
+          preview.textContent = area.hidden ? tr("Edit") : label;
           if (!area.hidden) area.focus();
         });
         function find(backward) {
@@ -468,12 +488,13 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
         });
       }));
     });
-    body.replaceChildren(h("h3", null, `${branch || "Detached"} · ${head.slice(0, 12)}`), pre(changes),
+    body.replaceChildren(h("h3", null, `${branch || "Detached"} · ${head.slice(0, 12)}`), h("details", null, h("summary", null, tr("Git status", "Git 상태")), pre(changes)),
       h("details", { hidden: !paths.length }, h("summary", null, tr("Select file to stage", "스테이징할 파일 선택")), h("div.desk-list", null, paths.map((path) => rawTool(path, () => pick(path)))), selected),
-      h("p.quiet", null, tr("Diff previews up to 128 KiB each. Stage files in Project files. Git hooks may run. No automatic push.", "변경 내용은 각각 최대 128 KiB까지 표시합니다. 프로젝트 파일에서 스테이징하세요. Git 훅이 실행될 수 있으며 자동으로 푸시하지 않습니다.")),
+      h("p.quiet", null, tr("Git hooks may run. Nothing is pushed.", "Git 훅이 실행될 수 있습니다. 푸시하지 않습니다.")),
       h("details", null, h("summary", null, tr("Working tree")), changesView(work, tr("No tracked changes"), tr("Working tree"), quote)),
       h("h3", null, tr("Staged changes")), changesView(diff, tr("Nothing staged"), tr("Staged changes"), quote),
-      tools(subject, tool("Commit staged", () => change(tr(`Commit the staged changes on ${branch}: ${subject.value}?`, `${branch}에 스테이징된 변경을 커밋할까요?\n${subject.value}`), { op: "commit", branch, tree, subject: subject.value }), !tree || !branch.startsWith("oms/"))),
+      tools(subject, tool("Commit staged", () => change(tr(`Commit the staged changes on ${branch}: ${subject.value}?`, `${branch}에 스테이징된 변경을 커밋할까요?\n${subject.value}`), { op: "commit", branch, tree, subject: subject.value }), !tree || !branch.startsWith("oms/")),
+        !tree ? h("small.quiet", null, diff ? tr("The staged changes cannot be shown in full. Commit them with Git.", "스테이징된 변경을 모두 표시할 수 없습니다. Git으로 커밋하세요.") : tr("Nothing staged")) : !branch.startsWith("oms/") && h("small.quiet", null, tr("Commits need an oms/ branch. Create one below.", "oms/ 브랜치에서만 커밋할 수 있습니다. 아래에서 만드세요."))),
       tools(name, tool("Create & switch", () => change(tr(`Create and switch this checkout to ${name.value}?`, `${name.value} 브랜치를 생성하고 전환할까요?`), { op: "branch", name: name.value }))),
       tools(tool("Refresh Git", review), tool("List GitHub PRs", () => run({ op: "pulls" }, (r) => pulls.replaceChildren(pre(r.output || tr("No open PRs")))))), pulls,
       h("details", null, h("summary", null, tr("Create draft PR for an already pushed branch")), tools(base, title), description,
