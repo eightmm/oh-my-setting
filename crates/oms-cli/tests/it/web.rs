@@ -319,6 +319,18 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
                 "{name}"
             );
             assert!(got.bytes == fs::read(&file).unwrap(), "{name}");
+            // A browser keeps the parts of the page, and hears in one line that nothing changed.
+            let tag = got.head.split("etag: ").nth(1);
+            assert_eq!(tag.is_some(), path != "/", "{name}");
+            if let Some(tag) = tag.and_then(|t| t.split("\r\n").next()) {
+                assert!(got.head.contains("cache-control: no-cache\r\n"), "{name}");
+                let again = |tag: &str| {
+                    let got = web.send("GET", &path, &format!("If-None-Match: {tag}\r\n"), "");
+                    (got.status, got.bytes.is_empty())
+                };
+                assert_eq!(again(&format!("\"old\", W/{tag}")), (304, true), "{name}");
+                assert_eq!(again("\"old\"").0, 200, "{name}");
+            }
         }
     }
     // Its style sheet asks for the fonts that are here, once each, and for nothing else.

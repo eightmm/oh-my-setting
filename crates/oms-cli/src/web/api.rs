@@ -79,7 +79,7 @@ pub async fn route(
 ) -> Result<Reply, Refusal> {
     let (method, uri) = (request.method().clone(), request.uri().clone());
     let Some(path) = uri.path().strip_prefix(V1) else {
-        return http::file(&method, uri.path());
+        return http::file(&method, uri.path(), request.headers());
     };
     // The one that is both read and sent.
     let today = path == "today" && method == Method::POST;
