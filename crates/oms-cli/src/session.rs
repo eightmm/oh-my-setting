@@ -185,8 +185,8 @@ pub fn account(id: &str, open: &Open, args: &[OsString]) -> Failure {
 
 /// Becomes the shell that reserves what the command needs and then runs it.
 pub fn reserve(require: &[String], command: &[String]) -> Failure {
-    match remote::reserved(require, &remote::line(command)) {
-        Ok(text) => failed(Command::new("bash").args(["-c", &text])),
+    match remote::reserved(require, command) {
+        Ok(mut command) => failed(&mut command),
         Err(e) => e,
     }
 }

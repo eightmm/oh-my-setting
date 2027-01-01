@@ -468,6 +468,12 @@ oms reserve --require gpus=1 -- bash                    # keep one for yourself 
 Pi's `bash`, also with `background: true`. It sees the reservations of `oms on` on that machine and the other way
 round. A command within a reservation cannot reserve again: ask for all of it at once.
 
+Queue first, reserve last: `tsp -f -n flock train.lock oms reserve --require vram_mb=8192 -- python train.py`.
+This keeps the spooler daemon and lock waiters from holding GPU memory. Local `oms reserve` also puts a
+leading `tsp -f` (optionally `-n`), `flock FILE`, or both outside the reservation when given as separate
+arguments. Use the explicit order above for other options, scripts or a single shell string. Drain older
+jobs using the opposite lock order before mixing versions on the same lock. No existing jobs are moved.
+
 - `gpus=N`, `gpu=KIND` and `vram_mb=N` (each implies one GPU) choose the cards with most memory left and set
   `CUDA_VISIBLE_DEVICES` to their UUIDs. With `vram_mb` a card is shared when that much is left on each. Without
   it the run gets all that is left of a card that no other reservation is on; programs outside OMS may be there.

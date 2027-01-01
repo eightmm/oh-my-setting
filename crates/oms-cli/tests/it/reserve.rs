@@ -506,6 +506,27 @@ fn placement_and_reservations_go_by_the_same_memory() {
 }
 
 #[test]
+fn the_spooler_and_its_lock_wait_outside_the_gpu_reservation() {
+    let rig = rig(ONE);
+    rig.program("bin/tsp", "#!/bin/bash\nset -eu\n[[ $1 == -f && $2 == -n && -z ${OMS_RESERVED-} ]] || exit 91\nshift 2\nexec \"$@\"\n");
+    rig.program("bin/flock", "#!/bin/bash\nif [[ $1 == *queue.lock ]]; then\n  [[ -z ${OMS_RESERVED-} ]] || exit 92\n  touch ~/at-lock\nfi\nexec /usr/bin/flock \"$@\"\n");
+    let path = rig.home.join("worker's queue.lock");
+    let lock = fs::File::create(&path).unwrap();
+    lock.try_lock().unwrap();
+    let child = rig.command().args(["reserve", "--require", "gpus=1", "--", "tsp", "-f", "-n", "flock"])
+        .arg(&path).args(["bash", "-c", "[[ -n $OMS_RESERVED && $CUDA_VISIBLE_DEVICES == GPU-a && $1 == 'a b;$HOME' ]] || exit 93; exit 37", "worker", "a b;$HOME"])
+        .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    eventually("waiting on file lock", || rig.home.join("at-lock").exists());
+    assert!(!rig.home.join("smi/calls").exists());
+    assert!(claims(&rig, "").is_empty());
+    let other = rig.cli(&["reserve", "--require", "gpus=1", "--", "true"]);
+    assert!(other.status.success(), "{}", text(&other));
+    drop(lock);
+    let (code, output) = done(child);
+    assert_eq!(code, 37, "{output}");
+}
+
+#[test]
 fn a_reservation_ends_with_its_last_process() {
     let rig = rig(ONE);
     // Its shell is killed and what it started goes on.
