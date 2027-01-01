@@ -3449,6 +3449,12 @@ fn a_follow_up_continues_the_provider_session() {
     );
     assert!(task.contains("For defect reports only:"));
     assert!(task.contains("[high|medium|low] path:line"), "{task}");
+    // A provider's saved conversation is project data even for a read.
+    let away = json!({"cwd":rig.home, "continue_run":first["id"]});
+    let refused = c.try_run("elsewhere", away).unwrap_err();
+    let why = refused["message"].as_str().unwrap();
+    assert!(why.contains("another repository"), "{why}");
+    assert_eq!(rig.model_calls().len(), 1);
     let run = c.finish("and why?", json!({"continue_run": first["id"]}));
     assert_eq!(run["provider"], "claude");
     assert!(rig.model_calls()[1].contains("--resume s-claude"));
