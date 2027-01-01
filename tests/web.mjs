@@ -1189,6 +1189,24 @@ test("an end is told once, and not of a run that is only judged", async () => {
   await noticing("off");
 });
 
+test("a notice speaks the language of the page", async () => {
+  const pick = (node) => node.dataset?.pref === "lang" || node["data-pref"] === "lang" || node.attributes?.["data-pref"] === "lang" ? node : node.childNodes.map(pick).find(Boolean);
+  const speak = (lang) => { try { pick(desk.preferences(() => {})).onchange({ target: { value: lang } }); } catch (e) { if (!/querySelector|focus/.test(e.message)) throw e; } };
+  speak("ko");
+  try {
+    assert.equal(desk.tr("a", "b"), "b");
+    await noticing("off");
+    await noticing("ends");
+    told(box([]));
+    for (const status of ["running", "succeeded"]) notices.heard({ id: "k1", project_id: "p1", status });
+    const all = ["review patch", "answer it in Pi", "check collected files", "open Pi or run `oms agents`, which settles it"]
+      .map((next, i) => waiting(["patch_review", "question", "collection_partial", "orphaned"][i], `k${i + 2}`, 5, { next }));
+    const said = told(box(all));
+    assert.equal(said.length, 5);
+    for (const text of said) assert.match(text, /^repo: .*[가-힣]/);
+  } finally { await noticing("off"); speak("en"); }
+});
+
 test("reading state is bounded, draft-free and cleared independently of the transcript", () => {
   desk.clearIndex();
   desk.remember("pinned", { pin: true, seen: 10, anchor: "e1", top: -30 });
