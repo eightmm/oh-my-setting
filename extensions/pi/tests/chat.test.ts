@@ -177,6 +177,52 @@ test("editable follow-ups reject stale edits, respect ordering and pause on abor
 	});
 });
 
+for (const reason of ["manual", "overflow"] as const) {
+	for (const failed of [false, true]) test(`${reason} compaction ${failed ? "pauses" : "releases"} queued text`, async () => {
+		await open(async ({ path, ctx, given, emit }) => {
+			if (reason === "overflow") await emit("before_agent_start");
+			ctx.isIdle = () => false;
+			await emit("session_before_compact", { reason });
+			const { boot, turn } = await ask(path, { op: "talk" });
+			const queue = (version?: string, rows?: string[]) => ask(path, { op: "queue", boot, turn, version, rows });
+			const saved = await queue((await queue()).version, ["follow up", "second"]);
+			assert.equal(saved.paused, false);
+			await emit(failed ? "session_compact_failed" : "session_compact", { aborted: failed });
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			assert.deepEqual(given, []);
+			ctx.isIdle = () => true;
+			if (reason === "overflow") {
+				await emit("message_end", { message: { role: "assistant", stopReason: "stop" } });
+				await emit("agent_settled", { aborted: false });
+			}
+			await new Promise<void>((resolve) => setTimeout(resolve, 150));
+			assert.deepEqual(given, failed ? [] : [["follow up", { deliverAs: "steer" }]]);
+			assert.deepEqual((await queue()).rows, failed ? saved.rows : ["second"]);
+			assert.equal((await queue()).paused, failed);
+		});
+	});
+}
+
+test("pre-prompt compaction waits for the incoming turn to finish", async () => {
+	await open(async ({ path, ctx, given, emit }) => {
+		await emit("input", { source: "interactive", text: "begin" });
+		ctx.isIdle = () => false;
+		await emit("session_before_compact", { reason: "threshold" });
+		const { boot, turn } = await ask(path, { op: "talk" });
+		const request = { op: "queue", boot, turn };
+		const { version } = await ask(path, request);
+		assert.equal((await ask(path, { ...request, version, rows: ["after"] })).paused, false);
+		await emit("session_compact");
+		await emit("before_agent_start");
+		assert.deepEqual(given, []);
+		ctx.isIdle = () => true;
+		await emit("message_end", { message: { role: "assistant", stopReason: "stop" } });
+		await emit("agent_settled", { aborted: false });
+		await new Promise<void>((resolve) => setImmediate(resolve));
+		assert.deepEqual(given, [["after", { deliverAs: "steer" }]]);
+	});
+});
+
 test("targeted questions refuse a changed model, process, turn or pending queue", async () => {
 	await open(async ({ path, ctx, given }) => {
 		const { boot, turn, model } = await ask(path, { op: "talk" });

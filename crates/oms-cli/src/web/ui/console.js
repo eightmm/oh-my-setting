@@ -25,7 +25,8 @@ const free = (left, all) => `${size(left)} of ${size(all)}`;
 const percent = (n) => (typeof n === "number" ? `${n}%` : "unknown");
 
 const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"]];
-/// Layout only, keyed by project and conversation. Never store a terminal handle or its contents.
+// Same-page navigation only. Never persist handles, commands or screen contents.
+const returningShells = new Map();
 const reading = new Map(); // Markdown receipt IDs and offsets, never file names or bodies.
 const BOOKMARKS = "oms-reading";
 function saveReading() {
@@ -35,6 +36,7 @@ function saveReading() {
   } catch { /* memory only */ }
 }
 export function clearReading() {
+  returningShells.clear();
   reading.clear();
   saveReading();
 }
@@ -290,6 +292,8 @@ export class Console {
   forget(shells = null) {
     this.epoch++;
     this.pane = null;
+    this.passive = false;
+    this.reconnect = null;
     this.shells = shells;
     this.unmount();
     this.busy = false;
@@ -410,7 +414,7 @@ export class Console {
   }
 
   /// A project can arrive after the conversation.
-  of(project, restore = true) {
+  of(project, restore = true, boot) {
     if (project === this.id) return false;
     const chosen = this.chose; // keep an explicit choice made before the project arrived
     this.stopDrag();
@@ -429,8 +433,10 @@ export class Console {
       this.bottom = was?.bottom ?? false;
       this.trayHeight = was?.height;
       this.tab = was?.tab ?? "agents";
-      if (restore && was?.open && wide.matches) {
-        this.expanded = was.expanded;
+      const returning = returningShells.get(this.session);
+      const resume = boot && returning?.boot === boot && returning.project === project;
+      if (restore && was?.open && (wide.matches || resume)) {
+        this.expanded = wide.matches && was.expanded;
         this.show(was.tab, true);
         this.autoDocs = true;
       }
@@ -822,7 +828,7 @@ export class Console {
       if (!this.shells && !this.busy && !this.error && visible()) this.shell();
       return;
     }
-    panel?.querySelector('.shell-tab:has([aria-pressed="true"])')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    main.querySelector('.shell-tab:has([aria-pressed="true"])')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
     const slot = main.querySelector('[data-slot="pty"]');
     if (!slot) return;
     this.slot = slot;
@@ -835,6 +841,7 @@ export class Console {
         this.schedule();
       }, (message) => this.pasteHint(message), (lines, x, y) => this.scroll(lines, x, y));
       if (this.frame) this.display.paint(this.frame);
+      if (!this.passive) this.display.focus();
     }).catch(() => { if (slot === this.slot) this.warn(tr("Could not load the terminal. Close and reopen the panel.", "터미널을 불러오지 못했습니다. 패널을 닫고 다시 여세요.")); });
   }
 
@@ -1002,6 +1009,20 @@ export class Console {
     return reply;
   }
 
+  // A route change may restore this exact shell, never another shell in the same slot.
+  rememberShell(s) {
+    if (!this.allowed || !this.open || !this.pane || this.error || this.busy || !s.boot || s.twice || this.id !== s.project_id) return;
+    returningShells.delete(s.id);
+    returningShells.set(s.id, { project: this.id, boot: s.boot, pane: this.pane });
+    if (returningShells.size > MOST) returningShells.delete(returningShells.keys().next().value);
+  }
+
+  returningShell(s, restore) {
+    const saved = returningShells.get(s.id);
+    returningShells.delete(s.id);
+    if (restore && saved && !s.twice && saved.project === s.project_id && saved.boot === s.boot) this.reconnect = saved.pane;
+  }
+
   firstShell() {
     const first = this.shells?.[0];
     return this.shell(first?.slot ?? 1, first?.pane);
@@ -1048,7 +1069,7 @@ export class Console {
   }
 
   /// Without a list, the first shell means discover, then attach or open once.
-  async shell(slot, pane) {
+  async shell(slot, pane, passive = false) {
     if (!this.allowed || !this.open || !this.id || this.tab !== "terminal" || !visible()) return;
     const discover = slot === 1 && !this.shells;
     if (this.busy) {
@@ -1059,7 +1080,10 @@ export class Console {
       return;
     }
     if (pane && pane === this.pane && !this.error) return this.display?.focus();
+    const reconnect = this.reconnect;
+    this.reconnect = null;
     this.forget(this.shells);
+    this.passive = passive;
     if (discover) {
       this.chooseFirst = true;
       slot = undefined;
@@ -1084,6 +1108,8 @@ export class Console {
       const connect = !slot && this.chooseFirst && this.shells;
       this.chooseFirst = false;
       if (connect) return this.firstShell();
+      const previous = !slot && reconnect && this.shells?.find(s => s.pane === reconnect);
+      if (previous) return this.shell(previous.slot, previous.pane, true);
     }
     this.draw();
   }
@@ -1091,7 +1117,7 @@ export class Console {
   /// `allowed` is whether this login may use a terminal.
   get follows() { return !this.pinned && !this.run && ["agents", "project"].includes(this.tab); }
 
-  contextBar(terminal) {
+  contextBar() {
     if (!this.owner) return null;
     const action = (key, label, glyph, click, pressed) => h("button", { type: "button", "data-action": key, title: label, "aria-label": label,
       "aria-pressed": pressed == null ? null : String(pressed), onclick: click }, icon(glyph));
@@ -1104,10 +1130,6 @@ export class Console {
       }, !!this.pinned),
       this.allowed && this.id && this.edit && (!this.returnOwner || this.tab === 'project') && [action("files", tr("Project files"), "file", () => this.openTool ? this.openTool('files') : this.show('files')),
         action("review", tr("Review project changes", "프로젝트 변경 검토"), "branch", () => this.openTool ? this.openTool('review') : this.show('review'))],
-      terminal && !this.expanded && [false, true].map(bottom => action(bottom ? 'bottom' : 'right',
-        bottom ? tr('Dock below', '하단 배치') : tr('Dock right', '오른쪽 배치'), bottom ? 'dockBottom' : 'dockRight', () => {
-          this.stopDrag(); this.bottom = bottom; this.placeTool?.(); this.saveLayout(); this.draw();
-        }, !!this.bottom === bottom)),
       !this.returnOwner && this.layouts && action("layouts", tr("Layouts", "레이아웃"), "sessions", this.layouts)].flat().filter(Boolean);
     return (this.returnOwner || actions.length > 0) && h("div.panel-context", null,
       this.returnOwner && h('button.panel-owner', { title:this.owner, onclick:this.returnOwner },
@@ -1134,12 +1156,12 @@ export class Console {
     const id = `session-tools-${session}${this.returnOwner ? '-' + this.tab : ''}`;
     return h("div.console", { class: `${terminal ? "shell-panel" : ""}${terminal && this.bottom ? " below" : ""}${this.expanded ? " expanded" : ""}`,
       id, role: "complementary", "aria-label": this.returnOwner ? this.owner : 'Session tools', "data-key": "console" },
-      h("div.console-head", null, this.returnOwner ? this.contextBar(terminal) : this.tabs(active),
+      h("div.console-head", null, terminal ? this.shellBar(id) : this.returnOwner ? this.contextBar() : this.tabs(active),
         h("button.expand", { type: "button", draggable: this.returnOwner ? 'true' : null, title: expand, "aria-label": expand, onclick: () => {
           this.stopDrag(); this.expanded = !this.expanded; this.saveLayout(); this.draw(); this.display?.focus();
         } }, icon(this.expanded ? "restore" : "expand")),
         h("button.dismiss", { type: "button", title: tr("Close"), "aria-label": tr("Close"), onclick: () => { this.close(true); this.draw(); } }, icon("close"))),
-      !this.returnOwner && this.contextBar(terminal),
+      !terminal && !this.returnOwner && this.contextBar(),
       h("div.console-body", { "data-key": `${this.tab} ${this.run?.id ?? ""}` }, inspect ? this.allowed && this.id ? h("div", { "data-slot": "inspection" }) : note("warn", tr("Terminal access required", "터미널 권한 필요")) : this[this.tab](session)),
       h("div.split-resize", { "data-key": "split-resize", role: "separator", tabindex: "0", "aria-orientation": "vertical",
         "aria-label": "Resize session tools", "aria-controls": id,
@@ -1150,7 +1172,7 @@ export class Console {
   tabs(active, show = (tab) => this.show(tab)) {
     const tabs = this.reports.length ? [...TABS, ["viewer", "Viewer", "file"]] : TABS;
     const section = ["files", "review"].includes(this.tab) ? "project" : this.tab;
-    return h("div.choice.ways", { role: "group", "aria-label": "Panel", onkeydown: tabKeys }, tabs.map(([tab, label, sign]) => [tab, tr(label), sign]).map(([tab, text, sign]) =>
+    return h("div.choice.ways", { class: this.reports.length ? "with-viewer" : null, role: "group", "aria-label": "Panel", onkeydown: tabKeys }, tabs.map(([tab, label, sign]) => [tab, tr(label), sign]).map(([tab, text, sign]) =>
       h("button", { type: "button", "data-tab": tab, title: tab === "terminal" ? tr("Open shell · Ctrl + ` · full access as your user on this computer", "셸 열기 · Ctrl + ` · 이 컴퓨터에서 사용자와 같은 권한") : text,
         "aria-keyshortcuts": tab === "terminal" ? "Control+`" : null,
         "aria-description": tab === "terminal" ? terminalNote() : null,
@@ -1428,15 +1450,18 @@ export class Console {
       });
   }
 
-  terminal() {
-    if (!this.id) return note("quiet", tr("This conversation belongs to no project, so there is no terminal for it.", "이 대화는 프로젝트에 속하지 않아 터미널이 없습니다."));
-    if (!this.allowed) return note("quiet", tr("This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.", "이 로그인에는 터미널 권한이 없습니다. 소유자 모드에서는 소유자의 Tailscale HTTPS 주소와 control 로그인을 사용하세요. 그 밖에는 서버와 로그인 모두 --control --terminal이 필요합니다."));
+  shellBar(id) {
+    if (!this.id || !this.allowed) return h('span.shell-title', null, tr('Terminal'));
+    const menu = `${id}-settings`, label = tr('Terminal settings', '터미널 설정');
+    const item = (name, glyph, run, attrs = {}) => h('button', { type: 'button', 'aria-label': name, ...attrs, onclick: e => {
+      e?.currentTarget.closest('[popover]').hidePopover();
+      return run();
+    } }, icon(glyph), name);
     const shells = this.shells ?? [];
     const connecting = this.chooseFirst || (this.busy && Boolean(this.shells));
     const free = shells.findIndex((row, i) => row.slot !== i + 1);
     const next = (free < 0 ? shells.length : free) + 1;
-    return [
-      h("div.programs", { role: "group", "aria-label": tr("Shells", "셸 목록"), "data-key": "open" },
+    return h('div.programs', { role: 'group', 'aria-label': tr('Shells', '셸 목록'), 'data-key': 'open' },
         h("div.shells", null, (shells.length ? shells : [{ slot: 1 }]).map((shell) => {
           const { slot, pane, seq } = shell;
           const name = slot === 1 && shells.length < 2 ? tr("Shell", "셸") : tr(`Shell ${slot}`, `셸 ${slot}`);
@@ -1450,14 +1475,28 @@ export class Console {
         })),
         shells.length > 0 && h("button.new-shell", { type: "button", title: tr("New shell", "새 셸"), "aria-label": tr("New shell", "새 셸"),
           disabled: this.busy || next > MAX_SHELLS, onclick: () => this.shell(next) }, "+"),
-        textSize("terminal", tr("Shell text size", "셸 글자 크기"), this.draw),
-        this.pane && this.shareScreen && h("button.share-screen", { type: "button", title: tr("Share terminal with Pi"), "aria-label": tr("Share terminal with Pi"),
-          disabled: Boolean(this.error || this.past || this.busy), onclick: () => this.shareScreen() }, icon("quote")),
-        this.pane && h("button.paste", { type: "button", title: tr("Paste text", "텍스트 붙여넣기"), "aria-label": tr("Paste text", "텍스트 붙여넣기"), disabled: Boolean(this.error || this.past), onclick: () => this.paste() }, icon("paste")),
-        this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": tr("About this terminal", "터미널 정보") }, icon("more")),
-          h("div", null, h("p", null, terminalNote()),
-            h("p", null, tr("Closing the panel leaves shells running. The × on a shell tab ends that shell. Exit before logout or attach on the host:", "패널을 닫아도 셸은 계속 실행됩니다. 셸 탭의 ×를 누르면 그 셸이 종료됩니다. 로그아웃 전에 종료하거나 호스트에서 연결하세요:")),
-            h("code", null, `tmux -L oms-web-${this.pane} attach`)))),
+        h('button.shell-settings', { type:'button', popovertarget:menu, title:label, 'aria-label':label, 'aria-haspopup':'dialog' }, icon('adjust')),
+        h('div.shell-menu', { id:menu, popover:'auto', role:'dialog', 'aria-label':label, 'data-key':this.pane ?? 'settings' },
+          this.returnOwner && item(this.owner, 'terminal', this.returnOwner, { class:'shell-owner', title:this.owner }),
+          h('label', null, tr('Shell text size', '셸 글자 크기'), textSize('terminal', tr('Shell text size', '셸 글자 크기'), this.draw)),
+          !this.expanded && h('div.shell-docks', null, [false,true].map(bottom => item(
+            bottom ? tr('Dock below', '하단 배치') : tr('Dock right', '오른쪽 배치'), bottom ? 'dockBottom' : 'dockRight', () => {
+              this.stopDrag(); this.bottom = bottom; this.placeTool?.(); this.saveLayout(); this.draw();
+            }, { 'data-action':bottom ? 'bottom':'right', 'aria-pressed':String(!!this.bottom === bottom) }))),
+          this.pane && item(tr('Paste text', '텍스트 붙여넣기'), 'paste', () => this.paste(), { class:'paste', disabled:Boolean(this.error || this.past) }),
+          this.pane && this.shareScreen && item(tr('Share terminal with Pi'), 'quote', () => this.shareScreen(), { class:'share-screen', disabled:Boolean(this.error || this.past || this.busy) }),
+          this.pane && h('details', null, h('summary', null, tr('About this terminal', '터미널 정보')),
+            h('p', null, terminalNote()),
+            h('p', null, tr('Closing the panel leaves shells running. The × on a shell tab ends that shell. Exit before logout or attach on the host:', '창을 닫아도 셸은 계속 실행됩니다. 셸 탭의 ×를 누르면 그 셸이 종료됩니다. 로그아웃 전에 종료하거나 호스트에서 연결하세요:')),
+            h('code', null, `tmux -L oms-web-${this.pane} attach`))));
+  }
+
+  terminal() {
+    if (!this.id) return note('quiet', tr('This conversation belongs to no project, so there is no terminal for it.', '이 대화는 프로젝트에 속하지 않아 터미널이 없습니다.'));
+    if (!this.allowed) return note('quiet', tr('This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.', '이 로그인에는 터미널 권한이 없습니다. 소유자 모드에서는 소유자의 Tailscale HTTPS 주소와 control 로그인을 사용하세요. 그 밖에는 서버와 로그인 모두 --control --terminal이 필요합니다.'));
+    const shells = this.shells ?? [];
+    const connecting = this.chooseFirst || (this.busy && Boolean(this.shells));
+    return [
       this.hint && h("div.tty-error", { role: "status", "data-key": "hint" }, this.hint),
       this.error && h("div.tty-error", { role: "alert", "data-key": "told" }, this.error,
         this.pane ? button("Read the screen again", () => this.read(true)) : button("Refresh shells", () => this.shell())),

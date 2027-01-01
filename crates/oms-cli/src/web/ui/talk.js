@@ -5,7 +5,7 @@ import { Opening, ask, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { listing } from "./code.js";
-import { canName, canOpenPi, command, facts, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, tell, to } from "./parts.js";
+import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, tell, to } from "./parts.js";
 import { Box, handoff, manageDrafts, previewWords, write } from "./box.js";
 import * as desk from "./desk.js";
 import * as space from "./workspace.js";
@@ -1468,7 +1468,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         row.project_id && [["projects", "Project files"], ["branch", "Git & PRs"], ["reset", "Pi history"], ["sessions", "Sync reading list"]].map(([symbol, label]) => open(symbol, label, () => openStudio(label))),
         open("terminal", "Preview server", space.serverLink), open("bell", "Mobile push", () => space.mobilePush(row))),
       h("div.tool-group", null, h("h3", null, `${desk.tr("Bookmarks")} · ${stars.length} ${desk.tr("loaded")}`),
-        h("div.desk-list", null, stars.map((e) => link(e.text?.slice(0, 160) || desk.tr("Attachment", "첨부 파일"), () => jumpTo(e.id)))),
+        h("div.desk-list", null, stars.map((e) => link(gist(e.text ?? "").slice(0, 160) || desk.tr("Attachment", "첨부 파일"), () => jumpTo(e.id)))),
         !stars.length && h("p.quiet", null, desk.tr("Use ☆ on a question or reply. Bookmarks stay in this tab.", "질문이나 답변의 ☆를 누르면 이 탭에 북마크가 저장됩니다."))),
       outline.childElementCount && h("div.tool-group", null, h("h3", null, desk.tr("Headings")), outline));
   }
@@ -1832,7 +1832,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         // A saved split can mount before the session list arrives. Its panes
         // restore their own tool panes; leave standalone preferences untouched.
         const standalone = !pane && !split && !(restoreLayout && space.savedSplit(row));
-        if (side.of(row.project_id ?? null, standalone)) inPanel = side.open;
+        if (side.of(row.project_id ?? null, standalone, row.twice ? null : row.boot)) inPanel = side.open;
         box.of(row.project_id);
         if (restarted || !statusOnly) coming.push({ got, from, newest: restarted || newest, wanted });
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
@@ -2213,6 +2213,20 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
 
   // Stop is a deliberate button press, never the meaning of Enter in the text field.
+  async function enqueue(text) {
+    const { boot, turn } = row, at = { boot, turn };
+    const url = `${path}/queue`;
+    const check = desk.tr('Check the editable queue before retrying.', '다시 보내기 전에 대기열을 확인하세요.');
+    const data = await act(url, { at });
+    if (data.result !== 'ok' || !writable() || row.boot !== boot || row.turn !== turn || !row.compacting) throw Error(data.why || check);
+    if (data.paused || data.rows.length >= 8 || data.rows.includes(text)) throw Error(check);
+    let saved;
+    try { saved = await act(url, { at, version: data.version, rows: [...data.rows, text] }); }
+    catch { throw Error(check); }
+    if (saved.result !== 'ok' || saved.rows?.length !== data.rows.length + 1) throw Error(saved.why || check);
+    return desk.tr(`Queued · ${saved.rows.length}/8`, `대기열에 추가됨 · ${saved.rows.length}/8`);
+  }
+
   function actions(send) {
     if (row.state !== "working") return send;
     const current = row;
@@ -2228,6 +2242,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       },
     }, primary && svg("svg", { class: "icon", viewBox: "0 0 24 24", "aria-hidden": "true" }, svg("path", { d: "M7 7h10v10H7z", fill: "currentColor" })),
       desk.tr(primary ? "Stop" : "Stop current response"));
+    if (row.compacting) return primary ? end : send;
     const after = when === "after";
     const options = desk.tr('Message options', '전송 옵션');
     return h('div.delivery', { 'data-key': `delivery ${row.boot} ${row.turn}`, class: after ? 'later' : null }, primary ? end : [
@@ -2292,7 +2307,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   function readingJumps() {
     const back = desk.tr('Back to reading', '읽던 위치');
     const end = fresh ? desk.tr(`Newest (${count(fresh)} more)`, `최신 (${count(fresh)}개 더 보기)`) : desk.tr('Newest', '최신');
-    return h('div.reading-jumps', { 'data-key': 'reading-jumps' },
+    return h('div.reading-jumps', { class: found ? 'stepping' : null, 'data-key': 'reading-jumps' },
       previous?.el.isConnected && h('button', { type: 'button', 'data-key': 'previous', onclick: returnToReading, title: back, 'aria-label': back }, icon('reuse'), !found && back),
       found && matchSteps(),
       (apart || !place.follow) && h('button.newest', { type: 'button', 'data-key': 'newest', 'data-gap': apart ? '' : null, onclick: newest, title: end, 'aria-label': end }, !found && end, icon('down')));
@@ -2315,6 +2330,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const stale = !box.bindDraft(row.boot, cell?.label);
     const current = row;
     box.target = cell ? target : null;
+    box.enqueue = row.compacting && !row.asks && row.model && !error ? enqueue : null;
     if (read !== false || gone()) box.closeVoice();
     return h("div.box", { "data-key": `at ${id}` },
       readingJumps(),
@@ -2339,14 +2355,14 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         question(),
         !gone() && !silent() && row.compacting && note("quiet", state('compacting', desk.tr('Compacting context…', '컨텍스트 압축 중…')), " ",
           { manual: desk.tr("Manual request.", "수동 요청입니다."), threshold: desk.tr("Near the context limit.", "컨텍스트 한도에 가까워졌습니다."), overflow: desk.tr("Context limit exceeded.", "컨텍스트 한도를 넘었습니다.") }[row.compacting],
-          (row.state === 'busy' || !!cell) && desk.tr(' Wait before sending.', ' 압축이 끝난 후 전송하세요.')),
+          box.enqueue && button(desk.tr('Edit queue', '대기열 편집'), () => space.pending(row, box.text()))),
         !gone() && !row.compacting && row.state === "busy" && note("quiet", desk.tr(`Pi takes no message now: ${known(row.why)}.`, `지금은 Pi에 메시지를 보낼 수 없습니다: ${known(row.why)}.`)),
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", desk.tr("Open in two Pi processes; close one to write from here.", "두 Pi 프로세스에서 열려 있습니다. 하나를 닫아야 여기서 쓸 수 있습니다.")),
         read && note("quiet", desk.tr("This login only reads. ", "읽기 전용 로그인입니다. "), h("code", null, "oms web link --control"), desk.tr(" prints one that may write.", " 명령으로 쓰기용 링크를 만드세요."))),
       // No height of its own: the list lies over what stands above the field.
       read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && !switching && suggestions()),
-      read === false && box.render({ label: "Message to Pi", hint: desk.tr("Ask"), off: finishing || gone() || row.twice || !!switching || replaced || !!stale, when: () => (row.state === "working" ? when : "now"), actions, name: desk.tr(row.state === "working" && when === "after" ? "Queue" : "Send"), sees: row.pictures ?? null }),
+      read === false && box.render({ label: "Message to Pi", hint: desk.tr("Ask"), off: finishing || gone() || row.twice || !!switching || replaced || !!stale, when: () => (row.state === "working" ? when : "now"), actions, name: desk.tr(box.enqueue || (row.state === "working" && when === "after") ? "Queue" : "Send"), sees: row.pictures ?? null }),
       read === false && row.selectable && h("div.model-picker", { id: localId("model-picker"), "data-key": "model-picker", popover: "auto", role: "dialog", "aria-label": desk.tr('Model and effort', '모델 및 추론 수준'),
         onbeforetoggle: (e) => { if (e.newState === "closed") { picker = null; if (!closed) draw(); } } },
         h("b", null, desk.tr("Model & effort")), choices(picker)));
@@ -2516,9 +2532,9 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       // The composer binds the draft to this boot and sets the same lock for receipts.
       const composer = row && writing();
       const codeVisible = dock && (!split || split.solo());
-      return h("div", { class: [side.open && !split && "with-console", split && "with-splits", split?.solo() && 'tool-pair', focus && "focused-chat", codeVisible && "with-code"].filter(Boolean).join(" ") || null, "data-key": `desk ${id}` },
+      return h("div", { class: [side.open && !split && "with-console", split && "with-splits", split?.solo() && 'tool-pair', focus && "focused-chat", codeVisible && "with-code"].filter(Boolean).join(" ") || null, "data-key": `desk ${id}`, "data-keep": split && "style data-tiles" },
         split && h("div", { "data-key": "split-controls", "data-slot": "split-controls" }),
-        h("div.talk", { "data-key": `talk ${id}`, "aria-label": (pane ?? split)?.label, role: pane || split ? "region" : null },
+        h("div.talk", { "data-key": `talk ${id}`, "data-keep": split && "style data-corner", "aria-label": (pane ?? split)?.label, role: pane || split ? "region" : null },
         head(),
         h("div", { "data-key": "early" }, row && earlier && (paged
           ? [note("bad", desk.tr("Could not load what was before: ", "이전 대화를 불러오지 못했습니다: "), paged.message, "."), button("Retry earlier messages", page)]
@@ -2626,6 +2642,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     close() {
       rememberPlace();
       closed = true;
+      split?.rememberShell();
       side.leave();
       unsplit();
       globalThis.CSS?.highlights?.delete("oms-match");

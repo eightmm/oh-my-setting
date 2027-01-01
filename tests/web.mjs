@@ -467,12 +467,10 @@ test("a project says when the inbox does not list all that waits there", async (
   const items = [{ kind: "patch_review", project_id: "p1", run: "r1", next: "review patch", at: 1 }];
   const { draw } = listed([made(1)], { items, total: 5 }, 5);
   await until("the rest", () => draw().textContent.includes("5 decisions in all"));
-  // Where every decision is there, only the failures can be more.
+  // Failures need no decision: the run history counts them, and nothing else does.
   const more = listed([made(1)], { items: [...items, { ...items[0], kind: "timed_out", why: "timeout", run: "r2" }], total: 230 }, 1);
-  const news = () => more.draw().find("group").find((g) => g["data-key"] === "news p1");
-  await until("the failures", news);
-  assert.doesNotMatch(more.draw().textContent, /in all here/);
-  assert.match(news().textContent, /^Inbox · At least 1 failedreview patchtimed out/, "and its reason is not told twice");
+  await until("the decision", () => more.draw().textContent.includes("review patch"));
+  assert.doesNotMatch(more.draw().textContent, /in all here|Inbox ·|timed out/);
 });
 
 test("the page of a project leads with what is to be decided, and does not repeat its name in the rows", async () => {
@@ -484,12 +482,11 @@ test("the page of a project leads with what is to be decided, and does not repea
   answer = (path) => (path === "/overview" ? { projects: [], live: [{ ...work, id: "r9" }, { ...work, id: "r8", action: "job", task: "make" }, { ...work, id: "m1", action: "remote" }, { ...work, id: "r7", project_id: "p2" }] } : plain(path));
   await until("all of it", () => draw().find("at").length === 2 && draw().find("goal").length === 2);
   const page = draw();
-  assert.match(page.textContent, /Needs you.*Pi sessions.*At work.*1 failed.*Goals.*Run history/);
-  const [goal, failure] = page.find("wait");
+  assert.match(page.textContent, /Needs you.*Pi sessions.*At work.*Goals.*Run history/);
+  const [goal, ...failures] = page.find("wait");
   assert.match(goal.textContent, /^make it smallgoal paused/);
   assert.equal(goal.href, undefined, "the page is here already");
-  assert.equal(page.find("group")[1].find("wait")[0], failure);
-  assert.equal(page.find("group")[1].open, undefined);
+  assert.deepEqual(failures, [], "a failure needs no decision and stands in the run history");
   assert.deepEqual(page.find("at").map((n) => [n["data-key"], n.find("tile").length, /one/.test(n.textContent)]), [["r9", 0, false], ["r8", 0, false]]);
   // What came long after the beginning of a note is a press away, and none of it is left out.
   const long = page.find("goal")[0].querySelector("details");
@@ -1988,7 +1985,9 @@ test("compaction is visible even during a turn, then leaves a folded summary", a
   t.after(view.close);
   state.session = { ...state.session, state: "busy", compacting: "manual" };
   await look();
-  assert.match(draw().textContent, /Compacting context… Manual request\. Wait before sending\./);
+  assert.match(draw().textContent, /Compacting context… Manual request\./);
+  assert.ok(button(draw(), 'Edit queue'));
+  assert.ok(button(draw(), 'Queue'));
   state.session = { ...state.session, state: "working", compacting: "overflow" };
   await look();
   assert.equal(draw().find("standing")[0].textContent, "compacting");

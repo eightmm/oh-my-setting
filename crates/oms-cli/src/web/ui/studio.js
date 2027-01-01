@@ -494,7 +494,7 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
       h("details", null, h("summary", null, tr("Working tree")), changesView(work, tr("No tracked changes"), tr("Working tree"), quote)),
       h("h3", null, tr("Staged changes")), changesView(diff, tr("Nothing staged"), tr("Staged changes"), quote),
       tools(subject, tool("Commit staged", () => change(tr(`Commit the staged changes on ${branch}: ${subject.value}?`, `${branch}에 스테이징된 변경을 커밋할까요?\n${subject.value}`), { op: "commit", branch, tree, subject: subject.value }), !tree || !branch.startsWith("oms/")),
-        !tree ? h("small.quiet", null, diff ? tr("The staged changes cannot be shown in full. Commit them with Git.", "스테이징된 변경을 모두 표시할 수 없습니다. Git으로 커밋하세요.") : tr("Nothing staged")) : !branch.startsWith("oms/") && h("small.quiet", null, tr("Commits need an oms/ branch. Create one below.", "oms/ 브랜치에서만 커밋할 수 있습니다. 아래에서 만드세요."))),
+        !tree ? diff && h("small.quiet", null, tr("The staged changes cannot be shown in full. Commit them with Git.", "스테이징된 변경을 모두 표시할 수 없습니다. Git으로 커밋하세요.")) : !branch.startsWith("oms/") && h("small.quiet", null, tr("Commits need an oms/ branch. Create one below.", "oms/ 브랜치에서만 커밋할 수 있습니다. 아래에서 만드세요."))),
       tools(name, tool("Create & switch", () => change(tr(`Create and switch this checkout to ${name.value}?`, `${name.value} 브랜치를 생성하고 전환할까요?`), { op: "branch", name: name.value }))),
       tools(tool("Refresh Git", review), tool("List GitHub PRs", () => run({ op: "pulls" }, (r) => pulls.replaceChildren(pre(r.output || tr("No open PRs")))))), pulls,
       h("details", null, h("summary", null, tr("Create draft PR for an already pushed branch")), tools(base, title), description,

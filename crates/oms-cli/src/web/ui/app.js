@@ -92,7 +92,7 @@ function placeMenu({ menu, trigger, side, drawerRect }) {
   const above = rect.top - y - 6, below = bottom - rect.bottom - 6;
   const up = menu.matches('.about') ? above > below : !beside && (trigger.closest('.write') ? above >= menu.scrollHeight || above > below : below < menu.scrollHeight + 2 && above > below);
   set('height', beside ? bottom - y : Math.max(64, up ? above : below));
-  const left = beside ? rect.right + 6 : side || trigger.closest('.write') ? rect.right - menu.offsetWidth : rect.left;
+  const left = beside ? rect.right + 6 : side || trigger.closest('.write, .programs') ? rect.right - menu.offsetWidth : rect.left;
   const top = beside ? rect.top - 8 : up ? rect.top - menu.offsetHeight - 6 : rect.bottom + 6;
   set('x', Math.max(x, Math.min(left, right - menu.offsetWidth)));
   set('y', Math.max(y, Math.min(top, bottom - menu.offsetHeight)));
@@ -854,7 +854,7 @@ document.addEventListener("toggle", (e) => {
   if (menu.matches('.about-info[open]') && menu.closest(':popover-open')) {
     menu.closest('.about').scrollTop = Math.max(0, menu.offsetTop - 6);
   }
-  if (menu.matches('.about[popover], .model-picker, .delivery-options, #computer, #clusters, #plans')) {
+  if (menu.matches('.about[popover], .model-picker, .delivery-options, .shell-menu, #computer, #clusters, #plans')) {
     if (e.newState === 'open' || floating?.menu === menu) {
       if (floating) menuSize.unobserve(floating.menu);
       floating = null;

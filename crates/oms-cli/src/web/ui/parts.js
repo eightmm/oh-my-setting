@@ -552,7 +552,7 @@ export function stands({ state: name, last, tailscale: t }) {
 export const ill = (m, dated = true) => m.off?.length > 0 && h("span.off", null, m.off.join("; "), dated && [", ", when(m.looked_at)]);
 
 /// The beginning of a text without its marks, on one line.
-const gist = (text) => clean(text).replace(/\[([^\]\n]{1,200})\]\([^)\s]{1,500}\)/g, "$1").replace(/[*`#>|]+/g, "").replace(/\s+/g, " ").trim().slice(0, 220);
+export const gist = (text) => clean(text).replace(/\[([^\]\n]{1,200})\]\([^)\s]{1,500}\)/g, "$1").replace(/[*`#>|]+/g, "").replace(/\s+/g, " ").trim().slice(0, 220);
 /// What was last said, by whom.
 export const lastly = (s) => s.last && [s.last.kind === "user" && h("span.quiet", null, tr("You: ", "나: ")), gist(s.last.text)];
 export const model = (s) => h("span", { title: known(s.model) }, String(known(s.model)).split("/").at(-1));
