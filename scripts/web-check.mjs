@@ -6714,6 +6714,15 @@ esac
     await phone.until("and they can be pressed", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Question 2"), 2000);
     await touched.evaluate(() => document.activeElement.blur()); await entry("Question 2").evaluate((e) => e.scrollIntoView({ block: "center" })); await tap(entry("Answer 3").locator(".report"));
     await phone.until("until something else is touched", async () => !await shown("Question 2"), 2000);
+    // A press takes a moment, and a reply grows meanwhile.
+    const write = (lines) => { pi.live = { text: "Being written. ".repeat(lines * 12), cut: 0 }; pi.touch(); }, written = () => touched.locator(".entries, .talk").first().evaluate((e) => e.innerText.split("Being written.").length);
+    pi.put({ state: "working" }); write(1); await touched.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+    await phone.until("a reply begins", async () => await written() > 10, 3000); await sleep(300);
+    const quote = entry("Answer 5").locator(".message-tools button").nth(1), stood = await quote.boundingBox();
+    await touched.mouse.move(stood.x + stood.width / 2, stood.y + stood.height / 2); await touched.mouse.down();
+    write(4); await sleep(250); await touched.mouse.up();
+    await phone.until("a press meets its button while a reply grows", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Answer 5"), 2000);
+    await phone.until("which goes on after it", async () => await written() > 40, 2000);
     pi.say("assistant", "Every word up to the end of a line can be read. ".repeat(12)); await t.until("a long reply", async () => (await page.locator(".entries > li").last().innerText()).includes("Every word"));
     const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
     const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);

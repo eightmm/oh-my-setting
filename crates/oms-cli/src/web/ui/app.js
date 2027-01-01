@@ -830,10 +830,18 @@ function revealSelection() {
 }
 
 let due = 0;
+// What is under a mouse or finger stays there until it is let go, or the press would miss it.
+let still = 0;
+for (const [name, wait] of [["pointerdown", 800], ["pointerup", 40], ["pointercancel", 0], ["click", 0], ["dragstart", 0], ["change", 0]])
+  document.addEventListener(name, () => { still = Date.now() + wait; }, true);
+function whenStill() {
+  if (Date.now() < still) due = setTimeout(whenStill, 20);
+  else draw(true);
+}
 /// Many changes in a row are one draw. `at once` is for a new page.
 function draw(at, resize) {
   if (at !== true) {
-    due ||= setTimeout(() => draw(true), 16);
+    due ||= setTimeout(whenStill, 16);
     return;
   }
   clearTimeout(due);
