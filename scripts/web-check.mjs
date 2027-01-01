@@ -1887,7 +1887,9 @@ esac
     await t.go('#/projects'); await t.go('#/inbox');
     await t.until('fresh visit shows all projects', async () => await filter.inputValue() === '' && await page.getByText('Different project').count() === 1);
     await page.setViewportSize({ width: 320, height: 568 });
-    await t.go(`#/run/${ids.unchecked}/changes`);
+    let read; const slow = new Promise((r) => { read = r; });
+    await page.route(`**/runs/${ids.unchecked}/patch`, async (r) => { await slow; await r.fallback(); });
+    await page.evaluate((id) => { location.hash = `#/run/${id}/changes`; }, ids.unchecked);
     for (const label of ['Accept', 'Apply']) {
       await page.getByRole('button', { name: label + '…', exact: true }).click({ timeout: 4500 });
       const modal = page.locator('#ask[open]');
@@ -1897,6 +1899,8 @@ esac
         return warn && warn.top >= 0 && warn.bottom < innerHeight && warn.bottom <= (e.querySelector('.files')?.getBoundingClientRect().top ?? innerHeight)
           && e.scrollWidth <= e.clientWidth && document.activeElement.textContent === 'Go back';
       }), await modal.innerText());
+      if (label === 'Accept') ok('and that it cannot be applied here afterwards', (await modal.innerText()).includes('only Pi can apply it'));
+      read(); // also before the patch was read
       if (opt.out) await page.screenshot({ path: join(opt.out, `warning-${label}.png`) });
       await page.keyboard.press('Enter');
       await modal.waitFor({ state: 'hidden', timeout: 4500 });
