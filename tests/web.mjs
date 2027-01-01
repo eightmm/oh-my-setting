@@ -1195,6 +1195,10 @@ test("a notice speaks the language of the page", async () => {
   speak("ko");
   try {
     assert.equal(desk.tr("a", "b"), "b");
+    // A reason of the server keeps the number in it; an unknown one stays as it came.
+    assert.equal(desk.reason("Pi (PID 4242) did not answer"), "Pi(PID 4242)가 응답하지 않았습니다");
+    assert.match(desk.reason("`pi` is not in the PATH that `oms web` was started with"), /PATH에 `pi`가 없습니다$/);
+    for (const text of ["fatal: not a git repository", "exit 128", "constructor", ""]) assert.equal(desk.reason(text), text);
     await noticing("off");
     await noticing("ends");
     told(box([]));

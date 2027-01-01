@@ -471,6 +471,44 @@ const korean = {
   "Project is archived. Restore it under Archived too": "보관된 프로젝트입니다. ‘보관된 프로젝트 포함’을 켜고 복원하세요",
   "Project identity changed. Check the existing project first": "이 경로의 폴더가 바뀌었습니다. 기존 프로젝트를 먼저 확인하세요",
   "Project list full or directory already belongs to a project": "프로젝트 목록이 가득 찼거나 이미 다른 프로젝트에 속한 폴더입니다",
+  // Why the server refused. # is the number in it.
+  "sessions need tmux, and `tmux = false` turns them off": "세션에는 tmux가 필요한데 `tmux = false` 설정으로 꺼져 있습니다",
+  "`pi` is not in the PATH that `oms web` was started with": "`oms web`을 시작한 환경의 PATH에 `pi`가 없습니다",
+  "OMS was updated; start `oms web` anew": "OMS가 업데이트되었습니다. `oms web`을 다시 시작하세요",
+  "this directory does not exist any more": "이 폴더가 더 이상 없습니다",
+  "this project is not where OMS knows it, so nothing was opened": "프로젝트가 OMS가 아는 위치에 없어 열지 않았습니다",
+  "tmux does not answer; Pi may have been opened all the same": "tmux가 응답하지 않습니다. Pi는 열렸을 수 있습니다",
+  "too many terminal inputs; check the screen before continuing": "터미널 입력이 너무 많습니다. 화면을 확인하고 계속하세요",
+  "more than # actions within a minute; wait a little": "1분 안에 작업을 #번 넘게 요청했습니다. 잠시 기다리세요",
+  "it is pinned, so the project stays in the list": "고정된 프로젝트라 목록에 남겨 두었습니다",
+  "something in it waits for you, so the project stays in the list": "결정을 기다리는 일이 있어 목록에 남겨 두었습니다",
+  "a terminal session is open in it, so the project stays in the list": "열린 터미널 세션이 있어 목록에 남겨 두었습니다",
+  "work in it is running or queued, so the project stays in the list": "실행 중이거나 대기 중인 작업이 있어 목록에 남겨 두었습니다",
+  "a goal in it is active or paused, so the project stays in the list": "진행 중이거나 멈춘 목표가 있어 목록에 남겨 두었습니다",
+  "a web terminal is open in it, so the project stays in the list": "열린 웹 터미널이 있어 목록에 남겨 두었습니다",
+  "Pi is open in it, so the project stays in the list": "Pi가 열려 있어 목록에 남겨 두었습니다",
+  "the run already has a decision": "이미 판정한 실행입니다",
+  "project is in use; finish work and close sessions before undo": "사용 중인 프로젝트입니다. 작업을 끝내고 세션을 닫은 뒤 되돌리세요",
+  "OMS looks at a machine already; wait for that": "이미 다른 머신을 확인하는 중입니다. 잠시 기다리세요",
+  "another workspace operation is running": "다른 작업 공간 요청을 처리하는 중입니다",
+  "the text is longer than # KiB": "글이 #KiB보다 깁니다",
+  "The source changed; reload before continuing.": "원본 파일이 바뀌었습니다. 다시 불러온 뒤 계속하세요.",
+  "this report is not known here any more; load the page again": "이 보고서를 더 이상 찾을 수 없습니다. 페이지를 새로고침하세요",
+  "this file is not known here any more; load the page again": "이 파일을 더 이상 찾을 수 없습니다. 페이지를 새로고침하세요",
+  "above 2 MiB; use Download instead": "2MiB보다 큽니다. 다운로드해서 보세요",
+  "this is no PNG, JPEG or WebP picture that can be shown": "표시할 수 있는 PNG, JPEG, WebP 사진이 아닙니다",
+  "only complete, non-sensitive UTF-8 text up to 48 KiB": "민감하지 않은 48KiB 이하의 온전한 UTF-8 텍스트만 열 수 있습니다",
+  "the terminal ended or tmux could not reach it": "터미널이 끝났거나 tmux가 접근하지 못했습니다",
+  "Pi (PID #) did not answer": "Pi(PID #)가 응답하지 않았습니다",
+  "Pi (PID #) got it and did not answer": "Pi(PID #)가 받았지만 응답하지 않았습니다",
+  "Pi (PID #) does not read": "Pi(PID #)가 요청을 읽지 않습니다",
+  "a Pi process (PID #) does not answer, and no other has this conversation open": "Pi 프로세스(PID #)가 응답하지 않고, 이 대화를 연 다른 Pi도 없습니다",
+  "this Pi takes no pictures yet; type /reload in its terminal": "이 Pi는 아직 사진을 받지 못합니다. Pi 터미널에서 /reload를 입력하세요",
+  "the model of this conversation sees no pictures": "이 대화의 모델은 사진을 볼 수 없습니다",
+  "a picture is no longer here; add it again": "사진이 더 이상 없습니다. 다시 첨부하세요",
+  "a file is no longer here; add it again": "파일이 더 이상 없습니다. 다시 첨부하세요",
+  "Pi did not confirm shutdown. Check the session before trying again.": "Pi가 종료를 확인해 주지 않았습니다. 세션을 확인한 뒤 다시 시도하세요.",
+  "Pi did not confirm the new name. Refresh the conversation before retrying.": "Pi가 새 이름을 확인해 주지 않았습니다. 대화를 새로고침한 뒤 다시 시도하세요.",
   "another session is being opened; wait for that": "다른 세션을 여는 중입니다. 잠시 기다리세요",
   "review patch": "패치 검토", "inspect partial patch": "남은 부분 패치 확인", "inspect failed verification": "검사 결과 확인", "inspect failure": "실패 원인 확인",
   "answer it in Pi": "Pi에서 답변하세요", "check collected files": "가져온 파일 확인", "open Pi or run `oms agents`, which settles it": "Pi를 열거나 `oms agents`를 실행하면 정리됩니다",
@@ -546,6 +584,11 @@ const korean = {
   System: "시스템 기본", Serif: "명조", Monospace: "고정폭", Normal: "기본", Compact: "좁게", Roomy: "여유 있게", Wide: "넓게", Full: "전체",
 };
 export const tr = (label, translation) => options.lang === "ko" && typeof label === "string" ? (translation ?? (Object.hasOwn(korean, label) ? korean[label] : label)) : label;
+/// A reason of the server. One that is not known here stays as it came.
+export function reason(text) {
+  const [part] = Object.hasOwn(korean, text) ? [] : /\d+/.exec(text) ?? [];
+  return tr(text, part && korean[text.replace(part, "#")]?.replace("#", part));
+}
 export function preferences(draw) {
   return sheet(tr("Reading preferences"), ...choices.map(([key, title, values]) => h("label.tools", null, tr(title),
     h("select", { "data-pref": key, onchange: (e) => {

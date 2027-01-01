@@ -360,7 +360,7 @@ export function runView(id, asked, draw, here, visitSession) {
             live(run) && run.activity && h("p.note", null, h("b", null, tr("Now: ", "지금: ")), run.activity),
             reads() === false && actions.head(run, now, more),
             body.project_id && run.session === `web-direct-${body.project_id}` && run.status === 'succeeded' && reads() === false && use('/overview').data?.terminal &&
-              button(tr('Continue task…', '작업 이어가기…'), () => direct(body.project_id, run)),
+              button(tr('Continue task…', '작업 이어가기…'), () => direct(body.project_id, run, project(body.project_id)?.name)),
             more && opening.told({}, "open"), instruct(run)),
           h("aside", { class: unfolded ? "unfolded" : "" },
             h("button.unfold", { type: "button", "aria-expanded": String(unfolded), onclick: () => { unfolded = !unfolded; draw(); } }, tr("Facts", "상세 정보"),

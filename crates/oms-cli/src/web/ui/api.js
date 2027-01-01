@@ -1,6 +1,7 @@
 // Requests, and the resources a view looks at: each keeps its last good data, so a failure
 // never empties the page.
 import { clock } from "./dom.js";
+import { reason } from "./desk.js"; // which imports this file: only for use in a call
 
 const BASE = "/api/v1";
 /// UTF-8 bytes of a message to Pi or one terminal paste.
@@ -13,7 +14,6 @@ export const APART = 1000;
 /// Kept for going back to a view; those on screen are always kept.
 const MOST = 40;
 
-// desk.js, which has the texts, imports this file.
 const tr = (en, ko) => (globalThis.document?.documentElement?.lang === "ko" ? ko : en);
 
 class Fault extends Error {
@@ -72,11 +72,12 @@ async function ask(path, init, wait = WAIT, download = false) {
     throw new Fault("unknown", tr("expected a download", "파일이 아닌 응답이 왔습니다"), reply.status);
   }
   if (typeof value?.now === "number") clock(value.now);
+  if (value?.result && typeof value.why === "string") value.why = reason(value.why);
   if (reply.ok && (value || !body)) return value;
   // An action that changed nothing, and says why.
   if (reply.status === 409 && value?.result) return value;
   const said = value?.error;
-  const fault = new Fault(said?.kind || "unknown", said?.message || (reply.ok ? tr("the answer of the server cannot be read", "서버 응답을 읽을 수 없습니다") : tr(`the server answered ${reply.status} without a reason`, `서버가 이유 없이 ${reply.status} 응답을 보냈습니다`)), reply.status, Boolean(said));
+  const fault = new Fault(said?.kind || "unknown", (said?.message && reason(said.message)) || (reply.ok ? tr("the answer of the server cannot be read", "서버 응답을 읽을 수 없습니다") : tr(`the server answered ${reply.status} without a reason`, `서버가 이유 없이 ${reply.status} 응답을 보냈습니다`)), reply.status, Boolean(said));
   if (reply.status === 401 && path !== "/login") denied();
   throw fault;
 }

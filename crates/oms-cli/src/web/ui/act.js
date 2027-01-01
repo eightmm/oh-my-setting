@@ -24,7 +24,7 @@ export function ask(title, body, yes, go) {
 }
 
 /// Explicitly addressed work. No Pi draft, automatic retry or automatic apply.
-export function direct(project, run) {
+export function direct(project, run, name = project) {
   const path = `/projects/${encodeURIComponent(project)}/direct`;
   const dialog = box();
   const provider = h('select');
@@ -46,7 +46,7 @@ export function direct(project, run) {
     label(goal, acceptance ? h('pre.lines', null, acceptance) : criteria));
   write.onchange = () => { criteria.disabled = check.disabled = !write.checked; };
   write.onchange();
-  dialog.replaceChildren(h('h2', { id: 'ask-title' }, tr('Direct task', '직접 실행'), ' · ', project),
+  dialog.replaceChildren(h('h2', { id: 'ask-title' }, tr('Direct task', '직접 실행'), ' · ', name),
     note('quiet', tr('Subscription only, without a Pi turn. Patches are not applied automatically.', 'Pi 호출 없이 구독으로만 실행합니다. 패치는 자동 적용하지 않습니다.')),
     run ? note('warn', run.id, ' · ', run.provider, ' · ', write.checked
       ? tr('Continuing may replay the patch and check. Changing accounts shares the prior task, report and files, not the conversation.', '패치와 검사를 다시 실행할 수 있습니다. 계정 변경 시 대화 대신 이전 작업·보고·파일이 전달됩니다.')
