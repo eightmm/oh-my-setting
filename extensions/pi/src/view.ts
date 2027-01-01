@@ -618,7 +618,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 			? [`${theme.fg("accent", "▸")} ${view.goal ? `goal${SEP}${flat(view.goal)}` : goal(view.objective ?? "")}${view.doing ? theme.fg("muted", `${SEP}${activity(view.doing.text)}`) : ""}`]
 			: [];
 		const room = 4 - most - alerts.slice(0, 1).length - aim.length;
-		lines = [...alerts.slice(0, 1), ...aim, ...flow([running[0] ?? "", paid, changes, ...running.slice(1)], width, most), ...flow(shares, width, room)];
+		lines = [...flow(alerts, width, 1), ...aim, ...flow([running[0] ?? "", paid, changes, ...running.slice(1)], width, most), ...flow(shares, width, room)];
 	}
 	return lines.map((line) => truncateToWidth(line, width));
 }

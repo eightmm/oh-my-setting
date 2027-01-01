@@ -105,6 +105,8 @@ test("compact keeps to its line budget and minimal to one line", () => {
 		// What must not be missed comes first.
 		assert.match(compact(view, theme, width, now, true)[0] ?? "", /^!/);
 	}
+	const waits = { ...heavy(), attention: ["another project waits for you: /oms projects", "type /reload to use the version of OMS that was installed since this Pi began"] };
+	assert.match(compact(waits, theme, 80, now)[0] ?? "", /another project waits.*\+1/, "a second notice is counted");
 	assert.deepEqual(compact({ ...heavy(), attention: [], runs: [], providers: [], git: undefined, hosted: undefined, elsewhere: undefined }, theme, 80, now, true), []);
 });
 

@@ -65,7 +65,7 @@ export class Hub implements Component {
 	private problem: string | undefined;
 	/** An opened report, transcript or diff; `offset` is set while it follows a run. */
 	private reader: {
-		run: string; title: string; text: string; offset?: number; diff?: Diff;
+		run: string; title: string; text: string; offset?: number; diff?: Diff; live?: boolean;
 		wrapped?: { text: string; size: number; lines: string[] };
 	} | undefined;
 	/** The patch of the selected run, read once. */
@@ -144,6 +144,13 @@ export class Hub implements Component {
 					this.message = scoped ? "No recent runs started in this session." : only ? `No recent runs in ${format.clean(only.name)}.` : "No agents yet.";
 					// Pinned, so a run that starts later does not move the selection.
 					this.selected ??= runs[0]?.id;
+					// A report is read once: once more when its run has ended.
+					const reader = this.reader;
+					if (reader?.live && runs.some((run) => run.id === reader.run && !isLive(run))) {
+						const top = this.top;
+						await this.open("report");
+						this.top = top;
+					}
 					await this.look().catch(() => {}); // Counts only; opening the diff says why.
 				}
 			} else if (this.tab === "projects") {
@@ -273,6 +280,7 @@ export class Hub implements Component {
 			const task = format.clean(full.task);
 			const command = task && `${word}: ${task.slice(0, most)}${task.length > most ? "…" : ""}`;
 			reader.text = [head, command, comparison, route].filter(Boolean).join("\n") + "\n\n" + output;
+			reader.live = isLive(full);
 		}
 		await this.load();
 	}
@@ -328,7 +336,7 @@ export class Hub implements Component {
 		if (visibleWidth(full) <= width) return [full];
 		// Never lose the decision keys to a long working directory or a narrow pane.
 		const short = apply ? "y apply · n no" : "y accept · n reject";
-		return [target, ...wrapTextWithAnsi(short, Math.max(1, width))];
+		return [...wrapTextWithAnsi(target, Math.max(1, width)).slice(0, this.host.rows() < 16 ? 2 : 3), ...wrapTextWithAnsi(short, Math.max(1, width))];
 	}
 
 	private async selectFile(run: Run, diff: Diff): Promise<void> {
