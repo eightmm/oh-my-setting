@@ -7595,7 +7595,7 @@ esac
     const seen = await phone.page.evaluate(() => { const [b, n] = [".write", ".top .ways"].map((s) => document.querySelector(s).getBoundingClientRect()); return [n.bottom, b.top, b.bottom, innerHeight, parseFloat(getComputedStyle(document.querySelector("textarea")).fontSize)]; });
     ok("the box is whole at the end of the window, in letters that do not zoom", seen[0] < seen[1] && seen[2] <= seen[3] && seen[4] >= 16, seen);
     if (opt.browser === "chromium") {
-      const small = await phone.page.evaluate(() => [...document.querySelectorAll(".message-tools > button")].filter((e) => e.parentElement.offsetWidth > 1).map((e) => e.getBoundingClientRect()).map((r) => Math.round(Math.min(r.width, r.height))));
+      const small = await phone.page.evaluate(() => [...document.querySelectorAll(".message-tools > button")].filter((e) => getComputedStyle(e.parentElement).clipPath === "none").map((e) => e.getBoundingClientRect()).map((r) => Math.round(Math.min(r.width, r.height))));
       ok("the tools of a message are large enough for a finger", small.length > 0 && small.every((n) => n >= 40), small.join());
     }
     if (opt.out) await phone.page.screenshot({ path: join(opt.out, "phone.png") });
@@ -7608,6 +7608,7 @@ esac
     await page.keyboard.press("Enter");
     ok("one byte over stays in the draft", await box.inputValue() === long + "x" && pi.got.length === before);
     await box.fill(long);
+    await page.evaluate(() => { document.getElementById("said").textContent = ""; }); // the receipt of the message before says the same
     await page.keyboard.press("Enter");
     await t.until("one long message reaches Pi", async () => pi.got.length > before);
     ok("all 256 KiB arrive intact, once", Buffer.byteLength(long) === 256 * 1024 && pi.got.length === before + 1 && pi.got.at(-1).text === long);
@@ -7619,6 +7620,7 @@ esac
     }
     const reply = "First words to copy.\n\n- one\n- two to copy\n\nThe end is being", writes = (text) => { pi.live = text && { text, cut: 0 }; pi.touch(); };
     const chosen = () => page.evaluate(() => String(getSelection()));
+    await page.evaluate(() => document.activeElement.blur()); // as a mouse does that selects
     for (const [words, back] of [["words to", false], ["two to copy", true], ["is being", false]]) {
       pi.put({ state: "working" }); writes(reply); await t.until("the reply is being written", async () => (await t.text(".now")).includes("is being"));
       await page.evaluate(([words, back]) => {
