@@ -600,14 +600,10 @@ impl Collector<'_> {
             Event::Usage(usage) if self.call.login.kind == Kind::Agy => {
                 // Result totals include previous turns. They can cover this
                 // whole process only when it started a new conversation.
-                if self.call.resume.is_none()
-                    && (self.usage.as_ref().is_none_or(|u| !u.has_tokens())
-                        || (usage.has_tokens()
-                            && !usage.input_incomplete
-                            && !usage.output_incomplete))
-                {
-                    self.usage = Some(usage);
-                    self.missing_step = false;
+                if self.call.resume.is_none() {
+                    self.missing_step &=
+                        !usage.has_tokens() || usage.input_incomplete || usage.output_incomplete;
+                    self.usage = Some(crate::usage::request::reported(usage, self.usage.take()));
                 }
             }
             Event::Usage(usage) => Usage::record(&mut self.usage, usage),

@@ -484,13 +484,11 @@ pub(super) fn pin<'a>(store: &Store, root: &'a str) -> Result<Pinned<'a>> {
     pin_locked(store, root)
 }
 
-// The attempt is logged before collection and verification. Recovery can
-// close an older snapshot; rotation can leave only a suffix of attempts.
-// Count one whole report when it covers the other, never the sum of both.
-fn reported(r: &super::Ran, subtotal: Option<Usage>) -> Usage {
-    let terminal = r.usage();
+/// A result can overlap observed steps, or a recovered run can overlap
+/// retained attempts. Count the covering report, never the sum of both.
+pub(crate) fn reported(r: Usage, subtotal: Option<Usage>) -> Usage {
     let Some(observed) = subtotal else {
-        return terminal;
+        return r;
     };
     // Credit-only retries and saturated counters need not change either
     // token count. Keep the larger observed credit subtotal, never their sum.
@@ -504,9 +502,9 @@ fn reported(r: &super::Ran, subtotal: Option<Usage>) -> Usage {
     let (mut covering, part) = if observed.input_tokens <= r.input_tokens
         && observed.output_tokens <= r.output_tokens
     {
-        (terminal, observed)
+        (r, observed)
     } else if observed.input_tokens >= r.input_tokens && observed.output_tokens >= r.output_tokens {
-        (observed, terminal)
+        (observed, r)
     } else {
         // Neither covers the other. Retain lower bounds for admission only.
         return Usage {
@@ -824,7 +822,7 @@ pub(super) fn collect(
         }
         summary.workers += 1;
         summary.continuations += usize::from(r.continues.is_some());
-        let usage = reported(&r, subtotal);
+        let usage = reported(r.usage(), subtotal);
         // A refused request still waited, but no report was due. Older
         // rows and contradictory evidence are never proof of a refusal.
         if r.budget_denied_before_start
