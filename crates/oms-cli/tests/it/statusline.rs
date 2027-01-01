@@ -65,7 +65,7 @@ fn a_status_line_says_what_is_known_and_drops_the_last_first() {
     assert_eq!(ended, "Some[31m Model high · topic +2 -1 · repo");
 
     // agy names its model in a line of its own, and here the bucket that counts for it.
-    let agy = json!({
+    let mut agy = json!({
         "product": "antigravity",
         "cwd": rig.home,
         "terminal_width": 90,
@@ -73,11 +73,14 @@ fn a_status_line_says_what_is_known_and_drops_the_last_first() {
         "context_window": {"used_percentage": 0},
         "quota": {
             "one-weekly": {"remaining_fraction": 0.57, "reset_in_seconds": 361_805},
-            "two-5h": {"remaining_fraction": 0.1},
+            "two-5h": {"remaining_fraction": 0.5},
         },
     });
     let name = rig.home.file_name().unwrap().to_str().unwrap();
     let said = format!("context 0% used · week 57% left (4d) · {name}");
+    assert_eq!(shown(&rig, &agy, ""), said);
+    agy["model"]["quota_bucket"] = "two-5h".into();
+    let said = format!("context 0% used · 5h 50% left · {name}");
     assert_eq!(shown(&rig, &agy, ""), said);
 }
 

@@ -23,13 +23,13 @@ const out = (m) => !CLOSED.includes(m.state) && (m.off?.length > 0 || DOWN.inclu
 function works({ live, sessions, jobs, machines, seen, at }) {
   const all = [];
   for (const s of sessions) if (s.state !== "idle" || s.compacting)
-    all.push({ kind: "conversation", session: s, id: `${s.id} ${s.pid}`, project: s.project_id, directory: s.directory, place: "pi", state: sessionState(s), text: s.name || "Conversation", more: model(s), href: to.session(s.id) });
+    all.push({ kind: "conversation", session: s, id: `${s.id} ${s.pid}`, project: s.project_id, directory: s.directory, place: "pi", state: sessionState(s), text: s.name || tr("Conversation", "이름 없는 세션"), more: model(s), href: to.session(s.id) });
   for (const w of live) {
     // What runs on another machine is told by the jobs.
     if (w.action === "remote") continue;
     const agent = w.action !== "job";
     all.push({ kind: agent ? "agent" : "command", id: w.id, project: w.project_id, place: agent ? `login ${known(w.provider)}` : "commands", state: w.status, at: w.at,
-      detail: first(w.task), text: agent ? first(w.task) || "no task text" : "1 command", more: agent && first(w.activity), href: to.run(w.id) });
+      detail: first(w.task), text: agent ? first(w.task) || tr("no task text", "작업 설명 없음") : tr("1 command", "명령 1개"), more: agent && first(w.activity), href: to.run(w.id) });
   }
   // One that failed counts until the project sends the next one there, or somebody has seen it.
   const newest = new Map();
@@ -82,7 +82,7 @@ export function gather({ projects = [], live = [], sessions = [], jobs = [], mac
     const made = rows(mine, key);
     const open = made.length > ROWS && expanded === key;
     const shown = made.length > ROWS ? made.slice(0, open ? MOST : ROWS - 1) : made;
-    const name = p?.name ?? (mine[0].project ? "Unlisted project" : key.split("/").at(-1) || "No known project");
+    const name = p?.name ?? (mine[0].project ? tr("Unlisted project", "목록에 없는 프로젝트") : key.split("/").at(-1) || tr("No known project", "프로젝트 미확인"));
     const rest = made.slice(shown.length);
     return { key, name, href: mine[0].project ? to.project(key) : shown[0].href,
       rows: shown, open, more: rest.reduce((n, r) => n + r.n, 0),
@@ -340,7 +340,7 @@ export class Flow {
         h("b", null, p.name), (p.n > 1 || total > p.n) && h("span.num.quiet", { "aria-label": entries }, count),
         p.down ? said(p.down) : p.partly ? mark("bang", tr("partly down", "일부 중단")) : p.scheduler && h("small.quiet", null, p.scheduler))));
     };
-    if (!all.rows.length) return [whole && h("p.note.quiet", null, tr("Nothing runs now.", "실행 중인 작업이 없습니다.")), all.places.length > 0 && h("div.to.only", { role: "group", "aria-label": "Machines out of service" }, all.places.map(spot))];
+    if (!all.rows.length) return [whole && h("p.note.quiet", null, tr("Nothing runs now.", "실행 중인 작업이 없습니다.")), all.places.length > 0 && h("div.to.only", { role: "group", "aria-label": tr("Machines out of service", "중단된 머신") }, all.places.map(spot))];
     const { height, lines } = wires(all);
     const { projects: more, bad, warn } = all.hidden;
     const find = (members, id, label) => h('button.omitted', { type: 'button', 'data-omitted': id, 'aria-label': label,

@@ -80,6 +80,7 @@ pub fn line(input: &Value, seen: &Overview, width: Option<usize>, now: i64) -> S
     {
         let name = match bucket.rsplit('-').next() {
             Some("weekly") => "week".into(),
+            Some("5h") => "5h".into(),
             _ => scrub::visible(bucket, false),
         };
         let reset = limit["reset_in_seconds"].as_i64();

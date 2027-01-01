@@ -436,7 +436,7 @@ export class Box {
     if (this.off || this.way || this.adding || this.dictating || this.composing) return;
     const run = this.command(word);
     if (run) Object.assign(this.r, { draft: "", id: null, said: null });
-    else this.r.said = "Not sent. Use /help for web commands or run this in Pi’s own terminal.";
+    else this.r.said = tr("Not sent. Use /help for web commands or run this in Pi’s own terminal.", "전송되지 않았습니다. /help에서 웹 명령을 확인하거나 Pi 터미널에서 실행하세요.");
     keep(this.key);
     run?.();
     this.draw();
@@ -458,7 +458,7 @@ export class Box {
     if (this.target && !target) return;
     const sent = r.sent.filter((m) => !TOLD.includes(m.state));
     if (sent.length >= OPEN) {
-      r.said = `Not sent: ${OPEN} messages above are not settled. Put one aside first.`;
+      r.said = tr(`Not sent: ${OPEN} messages above are not settled. Put one aside first.`, `전송되지 않았습니다. 처리되지 않은 메시지가 ${OPEN}개 있습니다. 먼저 하나를 정리하세요.`);
       keep(this.key);
       this.draw();
       return;
@@ -514,14 +514,27 @@ export class Box {
     m.after = looks;
     // Logged out, or found in the conversation meanwhile.
     if (kept.get(this.key) !== r || !r.sent.includes(m)) return;
-    if (failed && surely(failed)) this.not(m, failed.message, m.doubt);
+    if (failed && surely(failed)) {
+      this.not(m, failed.message, m.doubt);
+      this.down = failed.status === 503 && !m.snapshot && r.said;
+    }
     else if (!got?.result) Object.assign(m, { state: "unsure", doubt: true, looked: false, why: null });
     else if (got.result !== "elsewhere") this.take(m, got.result, got);
     else if (got.was) this.take(m, got.was.state, got.was);
-    else this.not(m, "another conversation is open there now", m.doubt);
+    else this.not(m, tr("another conversation is open there now", "지금은 다른 대화가 열려 있습니다"), m.doubt);
     keep(this.key);
     this.draw();
     this.look();
+  }
+
+  /// Pi answers again. What was not sent still is not; only the reason is out of date.
+  answers() {
+    const { r } = this;
+    if (this.down && r.said === this.down) {
+      r.said = tr("Not sent. Press Send to try again.", "전송되지 않았습니다. 다시 전송하세요.");
+      keep(this.key);
+    }
+    this.down = null;
   }
 
   take(m, state, { why = null, queued = m.queued } = {}) {
@@ -538,7 +551,7 @@ export class Box {
     }
     if (m.snapshot) {
       this.aside(m);
-      this.r.said = `Terminal snapshot not sent: ${sentence(why)}.`;
+      this.r.said = tr(`Terminal snapshot not sent: ${sentence(why)}.`, `터미널 화면을 보내지 못했습니다: ${sentence(why)}.`);
       return;
     }
     if (!this.back(m)) {
@@ -546,7 +559,7 @@ export class Box {
       return;
     }
     const same = this.r.draft === m.text && (this.r.pictures?.length ?? 0) === (m.pictures?.length ?? 0);
-    Object.assign(this.r, { id: fresh || !same ? null : m.id, said: `Not sent: ${sentence(why)}.` });
+    Object.assign(this.r, { id: fresh || !same ? null : m.id, said: tr(`Not sent: ${sentence(why)}.`, `전송되지 않았습니다: ${sentence(why)}.`) });
   }
 
   excess(m) {
@@ -571,7 +584,7 @@ export class Box {
     if (r.full) return;
     const room = Math.max(0, PICTURES - (r.pictures?.length ?? 0) - this.adding);
     const now = Array.from({ length: Math.min(room, files.length) }, (_, i) => files[i]);
-    r.said = now.length < files.length ? `At most ${PICTURES} attachments go with one message.` : null;
+    r.said = now.length < files.length ? tr(`At most ${PICTURES} attachments go with one message.`, `메시지 하나에 첨부는 ${PICTURES}개까지입니다.`) : null;
     if (now.length) adding.set(this.key, this.adding + now.length);
     this.draw();
     // One after the other: a phone has little memory.
@@ -584,7 +597,7 @@ export class Box {
           r.pictures = [...(r.pictures ?? []), item];
           r.put = r.id = null;
         }
-      } catch (e) { r.said = `Not added: ${sentence(e.message)}.`; }
+      } catch (e) { r.said = tr(`Not added: ${sentence(e.message)}.`, `첨부하지 못했습니다: ${sentence(e.message)}.`); }
       if (this.adding <= 1) adding.delete(this.key);
       else adding.set(this.key, this.adding - 1);
       if (kept.get(this.key) === r) keep(this.key);
@@ -629,7 +642,7 @@ export class Box {
           if (!this.open.delete(m)) this.open.add(m);
           this.draw();
         },
-      }, open ? "Show less" : "Show more"),
+      }, open ? tr("Show less", "접기") : tr("Show more", "더 보기")),
     ];
   }
 
@@ -676,9 +689,9 @@ export class Box {
     // At most three UTF-8 bytes per code unit. Measure only near the limit.
     const left = this.limit - (text.length * 3 >= this.limit * 0.85 ? bytes(text) : 0);
     const cap = `${this.limit / 1024} KiB`;
-    const long = left < 0 && `Over ${cap} by ${count(-left)} bytes. Shorten the message${this.twice ? " or attach a file" : ""}.`;
-    const near = left >= 0 && left <= this.limit * 0.15 && `${count(left)} bytes left of ${cap} (≈${count(Math.floor(left / 3))} Korean characters).`;
-    const none = pictures?.length > 0 && !text.trim() && "Say what Pi should do with it.";
+    const long = left < 0 && tr(`Over ${cap} by ${count(-left)} bytes. Shorten the message${this.twice ? " or attach a file" : ""}.`, `${cap} 한도를 ${count(-left)}바이트 넘었습니다. 메시지를 줄이${this.twice ? "거나 파일로 첨부하" : ""}세요.`);
+    const near = left >= 0 && left <= this.limit * 0.15 && tr(`${count(left)} bytes left of ${cap} (≈${count(Math.floor(left / 3))} Korean characters).`, `${cap} 중 ${count(left)}바이트 남음 (한글 약 ${count(Math.floor(left / 3))}자).`);
+    const none = pictures?.length > 0 && !text.trim() && tr("Say what Pi should do with it.", "첨부로 무엇을 할지 입력하세요.");
     if (off || way) this.closeVoice();
     const voice = !off && this.voice;
     const waits = Boolean(way || this.pendingWords);
@@ -725,7 +738,7 @@ export class Box {
             r.draft = e.target.value;
             // Other words are another message.
             r.id = null;
-            if (!r.draft) r.said = null;
+            r.said = null;
             keep(this.key);
             this.draw();
           },
@@ -751,11 +764,11 @@ export class Box {
               el.dispatchEvent(new Event("input", { bubbles: true }));
             } else if (!off && !e.repeat) this.press(when());
           } }),
-        voice && voice.trigger(waits, this.voiceId ?? "voice-settings"),
+        voice && voice.trigger(waits),
         actions && !off ? actions(send) : send),
       voice && !waits && voice.panel(),
-      h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding attachment\u2026") : none ? note("quiet", none) : near ? note("quiet", near) : null,
-        this.insert && !off && !way && !this.dictating && h("div.undo-insert", null, `${this.insert.kind} added`, button("Undo", () => this.undoInsert())),
+      h("div.word", null, way && !way.doubt ? note("quiet", tr("Sending\u2026", "보내는 중\u2026")) : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", tr("Adding attachment\u2026", "첨부 추가 중\u2026")) : none ? note("quiet", none) : near ? note("quiet", near) : null,
+        this.insert && !off && !way && !this.dictating && h("div.undo-insert", null, tr(`${this.insert.kind} added`, "초안에 추가했습니다"), button("Undo", () => this.undoInsert())),
         this.unsaved && note("warn", tr("Draft kept in memory only. Copy it before reloading.", "메모리에만 있는 초안입니다. 새로고침 전에 복사하세요."))));
   }
 

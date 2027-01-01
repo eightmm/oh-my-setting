@@ -5,7 +5,6 @@ import { note } from "./parts.js";
 import { tr } from './desk.js';
 
 const recognition = () => globalThis.isSecureContext && (globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition);
-const languages = [["ko-KR", "한국어"], ["en-US", "English"]];
 const AUDIO = "Audio may go to a speech service.";
 const errors = {
   "not-allowed": "Microphone access denied. Check the browser's permissions.",
@@ -20,7 +19,6 @@ export class Voice {
   constructor(draw, append, limit) {
     Object.assign(this, { draw, append, limit });
   }
-  lang = "ko-KR";
   hide = () => { this.close(); this.draw(); };
   visibility = () => { if (document.visibilityState !== "visible") this.hide(); };
 
@@ -52,7 +50,7 @@ export class Voice {
     this.notice = this.interim = "";
     try {
       const r = this.rec = new Speech();
-      r.lang = this.lang;
+      r.lang = document.documentElement.dataset?.voice === "en" ? "en-US" : "ko-KR";
       r.continuous = true;
       r.interimResults = true;
       // The browser repeats earlier results. Finals form a stable prefix.
@@ -104,11 +102,10 @@ export class Voice {
 
   /// One tap listens, the next one stops. Recognition starts within the tap itself, as browsers ask.
   /// Taken away while a message goes, it would take the focus of the button beside it along.
-  /// The arrow beside it opens what is set before a tap: the language, and where the audio goes.
-  trigger(off, settings = "voice-settings") {
+  trigger(off) {
     const can = recognition();
     const audio = tr(AUDIO, '음성이 음성 인식 서비스에 전송될 수 있습니다.');
-    const mic = tr('Voice input', '음성 입력'), options = tr('Voice settings', '음성 설정');
+    const mic = tr('Voice input', '음성 입력');
     return h("div.mics", { "data-key": "mics" },
       h("button.mic", { type: "button", class: this.rec ? "listening" : null, title: this.rec ? tr('Stop voice input', '음성 입력 중지') : can ? `${mic}. ${audio}` : mic,
         "aria-label": mic, "aria-pressed": String(!!this.rec), "aria-disabled": off || this.stopping ? "true" : null,
@@ -118,14 +115,7 @@ export class Voice {
           if (this.rec) this.stop();
           else if (can) this.start();
           else { this.open = !this.open; this.draw(); }
-        } }, icon("mic")),
-      can && [
-        h("button.mic-more", { type: "button", popovertarget: settings, title: options, "aria-label": options }, icon("down")),
-        h("div.voice-settings", { id: settings, popover: "auto", role: "dialog", "aria-label": options },
-          h("select", { "aria-label": tr('Voice language', '음성 인식 언어'), disabled: !!this.rec, onchange: (e) => { this.lang = e.target.value; } },
-            languages.map(([value, label]) => h("option", { value, selected: value === this.lang }, label))),
-          h("p.quiet", null, audio)),
-      ]);
+        } }, icon("mic")));
   }
 
   panel() {

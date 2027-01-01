@@ -197,10 +197,11 @@ export function short(n) {
 export function span(secs) {
   if (typeof secs !== "number") return "unknown";
   const s = Math.max(0, Math.round(secs));
-  if (s < 60) return `${s}s`;
-  if (s < 3600) return `${Math.floor(s / 60)}m ${s % 60}s`;
-  if (s < 86_400) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
-  return `${Math.floor(s / 86_400)}d ${Math.floor((s % 86_400) / 3600)}h`;
+  const [sec, min, hour, day] = document.documentElement.lang === "ko" ? ["초", "분", "시간", "일"] : ["s", "m", "h", "d"];
+  if (s < 60) return `${s}${sec}`;
+  if (s < 3600) return `${Math.floor(s / 60)}${min} ${s % 60}${sec}`;
+  if (s < 86_400) return `${Math.floor(s / 3600)}${hour} ${Math.floor((s % 3600) / 60)}${min}`;
+  return `${Math.floor(s / 86_400)}${day} ${Math.floor((s % 86_400) / 3600)}${hour}`;
 }
 
 /// Elapsed work omits the past suffix, but never turns a future date into a duration.

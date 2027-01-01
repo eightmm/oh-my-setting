@@ -14,7 +14,7 @@ import { inspection } from "./studio.js";
 const EVERY = 5000;
 const MAX_SHELLS = 12;
 const GAP = 20; // At most 50 scheduled writes/s, under the server's 60.
-const TERMINAL_NOTE = "Runs with your host shell authority. Do not enter passwords, keys, login codes or callback URLs; use the host or SSH terminal for /login.";
+const terminalNote = () => tr("Runs with your host shell authority. Do not enter passwords, keys, login codes or callback URLs; use the host or SSH terminal for /login.", "호스트 셸 권한으로 실행됩니다. 비밀번호, 키, 로그인 코드, 콜백 URL을 입력하지 마세요. /login은 호스트나 SSH 터미널에서 하세요.");
 const visible = () => document.visibilityState === "visible";
 const bytes = new TextEncoder();
 const validFrame = (r) => [r.x, r.y, r.cols, r.rows].every(Number.isSafeInteger) && r.x >= 0 && r.y >= 0 && r.x < r.cols && r.y < r.rows
@@ -128,7 +128,7 @@ function inspectTeam(runs, pane) {
       if (!current()) return;
       const { r } = row;
       const url = `/runs/${encodeURIComponent(r.id)}`;
-      const item = h("section", null, h("b", null, r.id));
+      const item = h("section", null, h("b", null, r.task?.slice(0, 160) || r.id), h("small.quiet", null, " ", r.id));
       results.append(item);
       try {
         const body = await get(url);
@@ -137,7 +137,7 @@ function inspectTeam(runs, pane) {
         const run = body.run, check = run.verified;
         row.r = run;
         row.label.textContent = describe(run);
-        item.append(outcome(run), h("p", null, run.task?.slice(0, 160)), agentModel(run));
+        item.append(outcome(run), agentModel(run));
         if (run.error) item.append(note("warn", `${run.error.kind}: ${run.error.message}`.slice(0, 2000)));
         if (check?.passed === false) {
           item.append(h("div.note.warn", null, `exit ${known(check.exit_code)} · `, h("code", null, check.command?.slice(0, 500)),
@@ -167,6 +167,7 @@ function inspectTeam(runs, pane) {
     for (const [path, ids] of conflicts.slice(0, 50)) results.prepend(note("warn", `${path} · ${[...ids].join(", ")}`));
     busy = false; update();
   });
+  inspect.className = "main";
   const retry = reads() === false && pane.compose && tool(tr("Draft retry for selected failures", "선택한 실패 작업 재시도 초안"), () => {
     const failed = rows.filter(({ r, check }) => check.checked && retryable(r)).map(({ r }) => r.id);
     if (!failed.length || failed.length > 8) { status.textContent = tr("Select 1–8 failed runs.", "실패한 작업 1~8개를 선택하세요."); return; }
@@ -176,7 +177,7 @@ function inspectTeam(runs, pane) {
   const selected = h("span.quiet", { role: "status" });
   const update = () => {
     const chosen = rows.filter(({ check }) => check.checked);
-    selected.textContent = tr(`${chosen.length} of 8 selected`, `${chosen.length}개 선택 · 최대 8개`);
+    selected.textContent = tr(`${chosen.length} selected · max 8`, `${chosen.length}개 선택 · 최대 8개`);
     options.disabled = busy;
     for (const { check } of rows) check.disabled = !check.checked && chosen.length >= 8;
     inspect.disabled = busy || !chosen.length || chosen.length > 8;
@@ -194,7 +195,7 @@ function inspectTeam(runs, pane) {
     }
     changed();
   };
-  const describe = r => `${r.id} · ${stateLabel(runStatus(r))} · ${[r.served_model || r.model, r.task?.slice(0, 100)].filter(Boolean).join(" · ")}`;
+  const describe = r => [r.task?.slice(0, 100), stateLabel(runStatus(r)), r.served_model || r.model, r.id].filter(Boolean).join(" · ");
   const options = h("fieldset.review-options", null,
     h("div.tools", null, tool(tr("First 8 failures", "실패 최대 8개"), () => choose(retryable)), tool(tr("Clear selection", "선택 해제"), () => choose(() => false))),
     h("div.tool-picks.review-picks", { onchange: changed }, rows.map(row => {
@@ -205,13 +206,12 @@ function inspectTeam(runs, pane) {
   const dialog = sheet(tr("Review results", "결과 검토"), picker, h("div.tools", null, inspect, retry), status, results);
   update();
 }
-function insights(runs, pane) {
+function insights(runs) {
   const ended = runs.filter((r) => !live(r)).length;
   const waiting = runs.filter((r) => ["queued", "waiting"].includes(r.status)).sort((a, b) => a.created_at - b.created_at);
   const models = Map.groupBy(runs, (r) => r.served_model || r.model || "?");
   return h("div.insights", null, h("b", null, tr(`${ended}/${runs.length} ended`, `${runs.length}개 중 ${ended}개 종료`)), h("progress", { max: runs.length, value: ended }),
     waiting.length > 0 && note("warn", tr(`Waiting: ${waiting.length} · oldest ${waiting[0].id} since `, `대기 ${waiting.length}개 · 가장 오래된 작업 ${waiting[0].id} · `), stamp(waiting[0].created_at)),
-    tool(tr("Review results", "결과 검토"), () => inspectTeam(runs, pane)),
     h("h3", null, tr("Outcomes by model", "모델별 결과")), h("small.quiet", null, tr("This page · successes / known outcomes · mean run time, not token speed", "현재 페이지 · 성공/확인된 결과 · 평균 실행 시간(토큰 속도 아님)")),
     [...models].map(([model, rows]) => {
       const { passed, completed, mean, measured } = outcomes(rows);
@@ -246,9 +246,8 @@ function board(runs, pane) {
     h("section", { "data-key": `stage ${id}`, "data-stage": id, "aria-label": `${name}, ${some(stages.get(id).length, "agent")}` },
       h("h3", null, mark(shape, tr(name)), h("span.quiet", null, count(stages.get(id).length))),
       h("ul", null, stages.get(id).map((run) => {
-        const team = teamLabel(run.group);
-        return h("li.rows", { "data-key": `card ${run.id}` }, h("p.swarm-id", null, h("span", null, team), h("span", null, `Run ${run.id}`),
-          draft && h("button.swarm-draft", { type: "button", title: tr("Add to draft", "초안에 추가"), "aria-label": tr(`Ask Pi about ${run.id} · draft`, `${run.id}에 대해 Pi에 질문 · 초안`), onclick: () => draft(run.id) }, icon("reuse"), tr("Ask Pi", "Pi에 질문"))), runRow(run));
+        return h("li.rows", { "data-key": `card ${run.id}` }, runRow(run), h("p.swarm-id", null, !!run.group && h("span", null, teamLabel(run.group)), h("span", null, tr(`Run ${run.id}`, `실행 ${run.id}`)),
+          draft && h("button.swarm-draft", { type: "button", title: tr("Add to draft", "초안에 추가"), "aria-label": tr(`Ask Pi about ${run.id} · draft`, `${run.id}에 대해 Pi에 질문 · 초안`), onclick: () => draft(run.id) }, icon("reuse"), tr("Ask Pi", "Pi에 질문"))));
       })))));
 }
 
@@ -789,7 +788,7 @@ export class Console {
         this.schedule();
       }, (message) => this.pasteHint(message), (lines, x, y) => this.scroll(lines, x, y));
       if (this.frame) this.display.paint(this.frame);
-    }).catch(() => { if (slot === this.slot) this.warn("Could not load the terminal. Close and reopen the panel."); });
+    }).catch(() => { if (slot === this.slot) this.warn(tr("Could not load the terminal. Close and reopen the panel.", "터미널을 불러오지 못했습니다. 패널을 닫고 다시 여세요.")); });
   }
 
   // The live screen is a snapshot, not an append-only stream. Read tmux history only on demand.
@@ -814,7 +813,7 @@ export class Console {
       if (reply?.result !== "ok" || reply.pane !== pane || typeof reply.history !== "string" || reply.history.length > 1048576) throw new Error("Invalid shell history");
       return reply;
     }, (r) => { past.text = r.history; }, (e) => {
-      if (this.past === past) this.pasteHint(`Could not read earlier output: ${e.message}.`);
+      if (this.past === past) this.pasteHint(tr(`Could not read earlier output: ${e.message}.`, `이전 출력을 읽지 못했습니다: ${e.message}.`));
     });
     if (this.past !== past) return;
     if (past.text === undefined) this.past = null;
@@ -845,7 +844,7 @@ export class Console {
     if (ticket !== this.clip) return;
     this.clip = null;
     if (!visible() || !this.slot.contains(document.activeElement)) return;
-    if (text === undefined) this.pasteHint("Clipboard unavailable. Use Ctrl+V, ⌘V or your device’s Paste command.");
+    if (text === undefined) this.pasteHint(tr("Clipboard unavailable. Use Ctrl+V, ⌘V or your device’s Paste command.", "클립보드를 읽을 수 없습니다. Ctrl+V, ⌘V 또는 기기의 붙여넣기를 사용하세요."));
     else this.display.paste(text);
   }
 
@@ -863,13 +862,13 @@ export class Console {
     this.clip = null;
     const empty = !this.keys && !this.insert;
     if (paste) {
-      if (this.insert) return this.pasteHint("A paste is pending. Nothing else pasted.");
-      if (bytes.encode(data).length > MESSAGE) return this.pasteHint(`Paste up to ${MESSAGE / 1024} KiB. Nothing pasted.`);
+      if (this.insert) return this.pasteHint(tr("A paste is pending. Nothing else pasted.", "먼저 붙여넣은 내용을 보내는 중입니다. 새로 붙여넣지 않았습니다."));
+      if (bytes.encode(data).length > MESSAGE) return this.pasteHint(tr(`Paste up to ${MESSAGE / 1024} KiB. Nothing pasted.`, `최대 ${MESSAGE / 1024} KiB까지 붙여넣을 수 있습니다. 붙여넣지 않았습니다.`));
       // One paste is one write, between keys typed before and after it. Never append Enter.
       this.insert = { data, at: this.keys.length };
     } else {
       if (data.length > 4096 || data.includes("\0") || bytes.encode(this.keys + data).length > 4096)
-        return this.warn("Input too long or invalid. Unsent keys were discarded.");
+        return this.warn(tr("Input too long or invalid. Unsent keys were discarded.", "입력이 너무 길거나 올바르지 않습니다. 보내지 않은 입력은 버렸습니다."));
       this.keys += data;
     }
     if (this.hint) this.pasteHint(null);
@@ -913,8 +912,8 @@ export class Console {
     }
     const retry = this.error;
     return this.request(() => this.say(value), (reply) => {
-      if (!validFrame(reply) || reply.program !== "shell") return this.warn("Invalid terminal frame.");
-      if (!retry && reply.seq !== seq + Number(writing)) return this.warn("The terminal changed elsewhere. Check it before typing.");
+      if (!validFrame(reply) || reply.program !== "shell") return this.warn(tr("Invalid terminal frame.", "터미널 화면 데이터가 올바르지 않습니다."));
+      if (!retry && reply.seq !== seq + Number(writing)) return this.warn(tr("The terminal changed elsewhere. Check it before typing.", "다른 곳에서 터미널이 바뀌었습니다. 입력하기 전에 확인하세요."));
       current.seq = reply.seq;
       if (this.tab !== "terminal" || !visible()) return;
       this.frame = reply;
@@ -932,9 +931,9 @@ export class Console {
         this.draw();
       } else if (e.status === 403) {
         this.forget();
-        this.warn("Terminal access is no longer available.");
+        this.warn(tr("Terminal access is no longer available.", "터미널 권한이 더 이상 없습니다."));
       }
-      else this.warn(`${e.message}. ${writing ? "Input may or may not have reached the terminal. " : ""}Check the screen before continuing.`);
+      else this.warn(`${e.message}. ${writing ? tr("Input may or may not have reached the terminal. ", "입력이 터미널에 전달됐는지 알 수 없습니다. ") : ""}${tr("Check the screen before continuing.", "계속하기 전에 화면을 확인하세요.")}`);
     });
   }
 
@@ -976,7 +975,7 @@ export class Console {
       return this.say({ action: "close", pane: target.pane, seq: target.seq });
     }, () => { closed = true; }, (e) => {
       if (e.status === 404) closed = true;
-      else this.warn(`Could not confirm shell closure: ${e.message}. Check the shell before trying again.`);
+      else this.warn(tr(`Could not confirm shell closure: ${e.message}. Check the shell before trying again.`, `셸이 닫혔는지 확인하지 못했습니다: ${e.message}. 다시 시도하기 전에 셸을 확인하세요.`));
     });
     if (epoch !== this.epoch) return;
     this.busy = false;
@@ -1024,14 +1023,14 @@ export class Console {
     const value = !slot ? { action: "shells" } : pane ? { action: "view", pane } : { action: "open", program: "shell", slot };
     await this.request(() => this.say(value), (reply) => {
       if (!slot) { this.shells = reply; return; }
-      if (pane && !validFrame(reply)) return this.warn("Invalid terminal frame.");
+      if (pane && !validFrame(reply)) return this.warn(tr("Invalid terminal frame.", "터미널 화면 데이터가 올바르지 않습니다."));
       if (!pane) this.shells = [...(this.shells ?? []), { slot, pane: reply.pane }].sort((a, b) => a.slot - b.slot);
       this.pane = reply.pane;
       this.shells.find((s) => s.pane === this.pane).seq = reply.seq;
       if (pane) this.frame = reply;
     }, (e) => {
       if (e.status === 404 && pane) this.forget();
-      else { this.shells = null; this.warn(`Could not access shells: ${e.message}.`); }
+      else { this.shells = null; this.warn(tr(`Could not access shells: ${e.message}.`, `셸에 접근하지 못했습니다: ${e.message}.`)); }
     });
     if (epoch === this.epoch) {
       this.busy = false;
@@ -1049,8 +1048,7 @@ export class Console {
     if (!this.owner) return null;
     const action = (key, label, glyph, click, pressed) => h("button", { type: "button", "data-action": key, title: label, "aria-label": label,
       "aria-pressed": pressed == null ? null : String(pressed), onclick: click }, icon(glyph));
-    return h("div.panel-context", null,
-      h(this.returnOwner ? "button.panel-owner" : "span.panel-owner", { title: this.owner, onclick: this.returnOwner }, this.owner),
+    const actions = [
       this.returnOwner && ["agents", "project"].includes(this.tab) && !this.run && action("pin", this.pinned ? tr("Follow selection", "선택 따라가기") : tr("Pin session", "세션 고정"), "pin", () => {
         this.pinned = !this.pinned;
         if (!this.pinned) this.followSelection();
@@ -1059,7 +1057,9 @@ export class Console {
       this.allowed && this.id && this.edit && [action("files", tr("Project files"), "file", () => this.show("files"), this.tab === "files"),
         action("review", tr("Review project changes", "프로젝트 변경 검토"), "branch", () => this.show("review"), this.tab === "review" && !this.checkpoint)],
       terminal && action("bottom", this.bottom ? tr("Dock right", "오른쪽 배치") : tr("Dock below", "하단 배치"), "down", () => { this.bottom = !this.bottom; this.draw(); }, !!this.bottom),
-      this.layouts && action("layouts", tr("Layouts", "레이아웃"), "sessions", this.layouts));
+      this.layouts && action("layouts", tr("Layouts", "레이아웃"), "sessions", this.layouts)].flat().filter(Boolean);
+    return (this.returnOwner || actions.length > 0) && h("div.panel-context", null,
+      this.returnOwner && h("button.panel-owner", { title: this.owner, onclick: this.returnOwner }, this.owner), actions);
   }
 
   render(allowed, session, active) {
@@ -1097,10 +1097,10 @@ export class Console {
     const tabs = this.reports.length ? [...TABS, ["viewer", "Viewer", "file"]] : TABS;
     const section = ["files", "review"].includes(this.tab) ? "project" : this.tab;
     return h("div.choice.ways", { role: "group", "aria-label": "Panel", onkeydown: tabKeys }, tabs.map(([tab, label, sign]) => [tab, tr(label), sign]).map(([tab, text, sign]) =>
-      h("button", { type: "button", "data-tab": tab, title: tab === "terminal" ? "Open shell · Ctrl + ` · full access as your user on this computer" : text,
+      h("button", { type: "button", "data-tab": tab, title: tab === "terminal" ? tr("Open shell · Ctrl + ` · full access as your user on this computer", "셸 열기 · Ctrl + ` · 이 컴퓨터에서 사용자와 같은 권한") : text,
         "aria-keyshortcuts": tab === "terminal" ? "Control+`" : null,
-        "aria-description": tab === "terminal" ? TERMINAL_NOTE : null,
-        "aria-label": tab === "agents" && active ? `${text}, at work` : text, "aria-pressed": String(this.open && tab === section),
+        "aria-description": tab === "terminal" ? terminalNote() : null,
+        "aria-label": tab === "agents" && active ? tr(`${text}, at work`, `${text}, 작업 중`) : text, "aria-pressed": String(this.open && tab === section),
         onclick: () => show(tab) }, icon(sign ?? tab), h("span", null, text), tab === "agents" && active && h("i.signal"))));
   }
 
@@ -1273,7 +1273,7 @@ export class Console {
 
   agents(session) {
     this.moreAgents = null;
-    if (!this.id || !session) return note("quiet", "No project is linked to this conversation.");
+    if (!this.id || !session) return note("quiet", tr("No project is linked to this conversation.", "이 대화에 연결된 프로젝트가 없습니다."));
     if (this.run) return [
       h("div.tools", null, button(tr("All agents", "전체 에이전트"), () => this.look(null)), h("a", { href: to.run(this.run.id) }, tr("Open as a page", "페이지로 열기"))),
       h("div.inside", { onclick: (e) => this.follow(e) }, this.run.view.render())];
@@ -1329,9 +1329,9 @@ export class Console {
         const filtered = !!(this.stage || this.team || this.query.trim());
         const reset = () => { this.stage = this.query = this.team = ""; this.draw(); };
         return h("div.inside", { onclick: (e) => this.follow(e) },
-          top(tr("Agents"), [agents.length > 0 && h("span.quiet", null,
+          h("div.title.panel-top", null, agents.length > 0 && h("span.quiet", null,
             tr(`${count(active)} active · ${count(agents.length - active)} ended`, `진행 ${active} · 종료 ${agents.length - active}`)),
-            this.feed && tool(tr("Messages", "메시지"), this.feed)]),
+            this.feed && tool(tr("Messages", "메시지"), this.feed)),
           goal && h("details.agent-goal.goal-fold", { "data-key": "session-goal", class: goal.state === 'paused' ? 'paused' : null },
             h("summary", null, h('span', null, [goal.state === "paused" ? tr("Goal paused", "목표 일시정지") : tr("Goal", "목표"),
               goal.total && tr(`${goal.verified}/${goal.total} verified`, `${goal.verified}/${goal.total} 검증`),
@@ -1342,7 +1342,7 @@ export class Console {
           agents.length > 0 && h("div.agent-views", { "data-key": "views" },
             choice("Agent view", [["board", tr("Board")], ["timeline", tr("Timeline")], ["insights", tr("Insights")]],
               this.agentView, (view) => { this.agentView = view; this.draw(); }),
-            rows.length > 0 && this.agentView !== "insights" && tool(tr("Review results", "결과 검토"), () => inspectTeam(rows, this)),
+            rows.length > 0 && tool(tr("Review results", "결과 검토"), () => inspectTeam(rows, this)),
             h("input.agent-search", { "data-key": "search", type: "search", maxlength: 120,
               "aria-label": tr("Search agents", "에이전트 검색"), placeholder: tr("Search agents", "에이전트 검색"), title: tr("Task, model, team or ID", "작업, 모델, 팀, ID 검색"),
               oninput: (e) => { this.searchKey = null; this.query = e.target.value; this.draw(); },
@@ -1362,12 +1362,12 @@ export class Console {
                 const value = teamValue(group);
                 return h("option", { "data-key": value, value, selected: this.team === value }, `${teamLabel(group)} (${count(members.length)})`);
               })),
-            h("div.stage-picks", null, STAGES.map(([id, label]) => {
+            (filtered || new Set(matches.map(stageOf)).size > 1) && h("div.stage-picks", null, STAGES.map(([id, label]) => {
               const n = matches.filter((r) => stageOf(r) === id).length;
               return (n || this.stage === id) ? h("button", { type: "button", "data-key": id, "aria-pressed": String(this.stage === id),
                 onclick: () => { this.stage = this.stage === id ? "" : id; this.draw(); } }, `${tr(label)} ${n}`) : null;
             }), filtered && button(tr("Clear filters", "필터 초기화"), reset))),
-          rows.length ? (this.agentView === "insights" ? insights(rows, this) : this.agentView === "timeline" ? timeline(rows) : board(rows, this)) : h("div.console-empty", null, icon("agents"),
+          rows.length ? (this.agentView === "insights" ? insights(rows) : this.agentView === "timeline" ? timeline(rows) : board(rows, this)) : h("div.console-empty", null, icon("agents"),
             note("quiet", agents.length ? tr("No matching agents", "일치하는 작업이 없습니다") : tr("No subagents yet. Delegated tasks will appear here.", "위임한 작업이 여기에 표시됩니다."))),
           commands.length > 0 && section("Commands", null, h("div.rows", null, commands.map(runRow))),
           pending || (this.moreAgents ? button(tr("Load more agents", "더 불러오기"), this.moreAgents) : next && note("quiet", tr("Showing the latest 500 runs", "최근 작업 500개까지 표시"))));
@@ -1375,34 +1375,34 @@ export class Console {
   }
 
   terminal() {
-    if (!this.id) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
-    if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.");
+    if (!this.id) return note("quiet", tr("This conversation belongs to no project, so there is no terminal for it.", "이 대화는 프로젝트에 속하지 않아 터미널이 없습니다."));
+    if (!this.allowed) return note("quiet", tr("This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.", "이 로그인에는 터미널 권한이 없습니다. 소유자 모드에서는 소유자의 Tailscale HTTPS 주소와 control 로그인을 사용하세요. 그 밖에는 서버와 로그인 모두 --control --terminal이 필요합니다."));
     const shells = this.shells ?? [];
     const connecting = this.chooseFirst || (this.busy && Boolean(this.shells));
     const free = shells.findIndex((row, i) => row.slot !== i + 1);
     const next = (free < 0 ? shells.length : free) + 1;
     return [
-      h("div.programs", { role: "group", "aria-label": "Shells", "data-key": "open" },
+      h("div.programs", { role: "group", "aria-label": tr("Shells", "셸 목록"), "data-key": "open" },
         h("div.shells", null, (shells.length ? shells : [{ slot: 1 }]).map((shell) => {
           const { slot, pane, seq } = shell;
-          const name = slot === 1 && shells.length < 2 ? "Shell" : `Shell ${slot}`;
+          const name = slot === 1 && shells.length < 2 ? tr("Shell", "셸") : tr(`Shell ${slot}`, `셸 ${slot}`);
           return h("div.shell-tab", { "data-key": pane ?? "empty" },
             h("button", { type: "button", disabled: connecting || Boolean(this.error && !this.shells), "aria-label": name,
               "aria-pressed": String(Boolean(pane && this.pane === pane)), onclick: () => this.shell(slot, pane) },
-              shells.length < 2 ? name : h("span", null, h("span.shell-label", null, "Shell "), String(slot))),
+              shells.length < 2 ? name : h("span", null, h("span.shell-label", null, tr("Shell ", "셸 ")), String(slot))),
             pane && Number.isSafeInteger(seq) && h("button.close-shell", { type: "button", disabled: this.busy || Boolean(this.error),
-              title: `Close shell ${slot} and end its running program`, "aria-label": `Close shell ${slot}`, "aria-description": "Also ends the program running in this shell.",
+              title: tr(`Close shell ${slot} and end its running program`, `셸 ${slot} 닫기 · 실행 중인 프로그램도 종료`), "aria-label": tr(`Close shell ${slot}`, `셸 ${slot} 닫기`), "aria-description": tr("Also ends the program running in this shell.", "이 셸에서 실행 중인 프로그램도 종료합니다."),
               onclick: () => this.closeShell(shell) }, icon("close")));
         })),
-        shells.length > 0 && h("button.new-shell", { type: "button", title: "New shell", "aria-label": "New shell",
+        shells.length > 0 && h("button.new-shell", { type: "button", title: tr("New shell", "새 셸"), "aria-label": tr("New shell", "새 셸"),
           disabled: this.busy || next > MAX_SHELLS, onclick: () => this.shell(next) }, "+"),
-        textSize("terminal", "Shell text size", this.draw),
-        this.pane && this.shareScreen && h("button.share-screen", { type: "button", title: "Share terminal with Pi", "aria-label": "Share terminal with Pi",
+        textSize("terminal", tr("Shell text size", "셸 글자 크기"), this.draw),
+        this.pane && this.shareScreen && h("button.share-screen", { type: "button", title: tr("Share terminal with Pi"), "aria-label": tr("Share terminal with Pi"),
           disabled: Boolean(this.error || this.past || this.busy), onclick: () => this.shareScreen() }, icon("quote")),
-        this.pane && h("button.paste", { type: "button", title: "Paste text", "aria-label": "Paste text", disabled: Boolean(this.error || this.past), onclick: () => this.paste() }, icon("paste")),
-        this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": "About this terminal" }, icon("more")),
-          h("div", null, h("p", null, TERMINAL_NOTE),
-            h("p", null, "Closing the panel leaves shells running. The × on a shell tab ends that shell. Exit before logout or attach on the host:"),
+        this.pane && h("button.paste", { type: "button", title: tr("Paste text", "텍스트 붙여넣기"), "aria-label": tr("Paste text", "텍스트 붙여넣기"), disabled: Boolean(this.error || this.past), onclick: () => this.paste() }, icon("paste")),
+        this.pane && h("details", { "data-key": this.pane }, h("summary", { "aria-label": tr("About this terminal", "터미널 정보") }, icon("more")),
+          h("div", null, h("p", null, terminalNote()),
+            h("p", null, tr("Closing the panel leaves shells running. The × on a shell tab ends that shell. Exit before logout or attach on the host:", "패널을 닫아도 셸은 계속 실행됩니다. 셸 탭의 ×를 누르면 그 셸이 종료됩니다. 로그아웃 전에 종료하거나 호스트에서 연결하세요:")),
             h("code", null, `tmux -L oms-web-${this.pane} attach`)))),
       this.hint && h("div.tty-error", { role: "status", "data-key": "hint" }, this.hint),
       this.error && h("div.tty-error", { role: "alert", "data-key": "told" }, this.error,
@@ -1410,24 +1410,24 @@ export class Console {
       this.past && h("div.term-past", { "data-key": "history", onkeydown: (e) => {
         e.stopPropagation();
         if (e.key === "Escape" || e.key === "End") { e.preventDefault(); this.resume(); }
-      } }, h("div", null, this.past.text === undefined ? "Loading earlier output…" : "Earlier output · read only",
+      } }, h("div", null, this.past.text === undefined ? tr("Loading earlier output…", "이전 출력 불러오는 중…") : tr("Earlier output · read only", "이전 출력 · 읽기 전용"),
         button("Back to live", () => this.resume())),
-      h("pre", { tabindex: "0", "aria-label": "Terminal history", "data-slot": "history" })),
-      this.pane ? h("div.term-view", { "data-key": this.pane, "data-slot": "pty", role: "region", "aria-label": "Terminal screen", inert: Boolean(this.past),
+      h("pre", { tabindex: "0", "aria-label": tr("Terminal history", "터미널 이전 출력"), "data-slot": "history" })),
+      this.pane ? h("div.term-view", { "data-key": this.pane, "data-slot": "pty", role: "region", "aria-label": tr("Terminal screen", "터미널 화면"), inert: Boolean(this.past),
         onkeydown: (event) => event.stopPropagation() })
         : h("div.term-welcome", { "data-key": "none" }, icon("terminal"),
-            connecting ? h("span", { role: "status" }, "Connecting…") : shells.length === 1 && !this.error
-              ? button(`Reconnect to Shell ${shells[0].slot}`, () => this.shell(shells[0].slot, shells[0].pane))
-              : shells.length ? "Choose a shell above"
+            connecting ? h("span", { role: "status" }, tr("Connecting…", "연결 중…")) : shells.length === 1 && !this.error
+              ? button(tr(`Reconnect to Shell ${shells[0].slot}`, `셸 ${shells[0].slot}에 다시 연결`), () => this.shell(shells[0].slot, shells[0].pane))
+              : shells.length ? tr("Choose a shell above", "위에서 셸을 선택하세요")
               : !this.error && button("Open shell", () => this.shell(1)),
-            h("p.quiet", null, "Full access as your user on this computer."),
-            h("details", null, h("summary", null, "Shell access and sign-in"), h("p", null, TERMINAL_NOTE))),
+            h("p.quiet", null, tr("Full access as your user on this computer.", "이 컴퓨터에서 사용자와 같은 권한으로 실행됩니다.")),
+            h("details", null, h("summary", null, tr("Shell access and sign-in", "셸 권한과 로그인")), h("p", null, terminalNote()))),
     ];
   }
 
   /// What is at work in it, its files in Git, its goals and what was changed.
   project() {
-    if (!this.id) return note("quiet", "No project is linked to this conversation.");
+    if (!this.id) return note("quiet", tr("No project is linked to this conversation.", "이 대화에 연결된 프로젝트가 없습니다."));
     const p = projectOf(this.id);
     return p ? this.summary(p) : part(use(`/projects/${encodeURIComponent(this.id)}`), ({ project }) => this.summary(project));
   }
@@ -1438,11 +1438,11 @@ export class Console {
     const aims = goals(p.id, p.root, true);
     const done = changes(p.id, p.root, true);
     return [
-      top(known(p.name), h("a", { href: to.project(p.id) }, "Open the project")),
+      top(known(p.name), h("a", { href: to.project(p.id) }, tr("Open the project", "프로젝트 열기"))),
       warnings.length > 0 && h("div.panel-state", null, warnings),
-      h("div.panel-state", { role: "group", "aria-label": "Work" }, p.waiting > 0 && mark("diamond", some(p.waiting, "decision")), doing(p)),
-      files && facts([["Files", h("div", null, files)]], "wide"), done, aims,
-      !aims && !done && h("div.console-empty", null, icon("projects"), note("quiet", "No goals or recorded changes yet.")),
+      h("div.panel-state", { role: "group", "aria-label": tr("Work", "작업") }, p.waiting > 0 && mark("diamond", tr(some(p.waiting, "decision"), `결정 ${count(p.waiting)}건`)), doing(p)),
+      files && facts([["Files", h("div", null, files), "파일"]], "wide"), done, aims,
+      !aims && !done && h("div.console-empty", null, icon("projects"), note("quiet", tr("No goals or recorded changes yet.", "목표나 기록된 변경이 아직 없습니다."))),
     ];
   }
 }

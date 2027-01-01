@@ -37,7 +37,7 @@ export function bring(session, id, draw) {
 }
 
 function names(all) {
-  return all.slice(0, NAMED).join(", ") + (all.length > NAMED ? ` and ${all.length - NAMED} more` : "");
+  return all.slice(0, NAMED).join(", ") + (all.length > NAMED ? tr(` and ${all.length - NAMED} more`, ` 외 ${all.length - NAMED}개`) : "");
 }
 
 export class Today {
@@ -50,7 +50,7 @@ export class Today {
   }
 
   async ask() {
-    const done = await this.actions.send("today", "Asking", "Asking\u2026", "today", {}, () => null);
+    const done = await this.actions.send("today", "Asking", tr("Asking\u2026", "요청 중\u2026"), "today", {}, () => null);
     if (done) this.before = last(PATH);
     refresh(PATH);
   }
@@ -59,25 +59,28 @@ export class Today {
     const t = use(PATH);
     const may = reads() === false;
     if (!may && t.data && !t.data.items?.length && t.data.state !== "ready") return null;
-    return h("section.today", { "data-key": "today" }, h("div.title", null, h("h2", null, "Today")), part(t, (d) => {
+    return h("section.today", { "data-key": "today" }, h("div.title", null, h("h2", null, tr("Today", "오늘 할 일"))), part(t, (d) => {
       const items = (d.items ?? []).slice(0, MOST);
       const works = d.state === "working" || (this.before !== null && this.before === d);
       const news = this.waits && !works;
       this.waits = works;
-      if (news) tell(d.state === "failed" ? "No new suggestions." : items.length ? `${some(items.length, "suggestion")}.` : "Nothing to do was found.");
+      if (news) tell(d.state === "failed" ? tr("No new suggestions.", "새 추천이 없습니다.") : items.length ? tr(`${some(items.length, "suggestion")}.`, `추천 ${items.length}건`) : tr("Nothing to do was found.", "추천할 일이 없습니다."));
       if (works) this.timer ||= setTimeout(() => { this.timer = 0; refresh(PATH); }, AGAIN);
       const failed = d.state === "failed" && !works;
       const busy = this.actions.busy;
+      const suggest = may && button(items.length || ["ready", "failed"].includes(d.state) ? tr("Suggest again", "다시 추천") : tr("Suggest what to do", "할 일 추천"), () => this.ask(), busy || works);
+      if (suggest) suggest.title = tr("One model reads a few facts of each project, once.", "모델 하나가 각 프로젝트의 주요 정보를 한 번 읽습니다.");
+      const about = [items.length || (d.state === "ready" && !works) ? [tr("From ", "생성 "), when(d.at), d.model && tr(`, by ${d.model}`, ` · ${d.model}`), "."] : works && tr("This can take a minute.", "잠시 시간이 걸릴 수 있습니다."),
+        d.left_out?.length > 0 && tr(` Not read, by their own rules: ${names(d.left_out)}.`, ` 프로젝트 설정에 따라 읽지 않음: ${names(d.left_out)}.`)].filter(Boolean);
       return [
-        failed && note("warn", "No new suggestions", d.message ? `: ${d.message.replace(/\.$/, "")}` : "", "."),
-        d.state === "ready" && !works && !items.length && h("p.note", null, "Nothing to do was found."),
+        failed && note("warn", tr("No new suggestions", "새 추천 없음"), d.message ? `: ${d.message.replace(/\.$/, "")}` : "", "."),
+        d.state === "ready" && !works && !items.length && h("p.note", null, tr("Nothing to do was found.", "추천할 일이 없습니다.")),
         this.issue && note("warn", this.issue),
         items.length > 0 && h("ol.rows", null, items.map((i, n) => this.item(i, n, may))),
         h("div.tools", null,
-          may && button(items.length || ["ready", "failed"].includes(d.state) ? "Suggest again" : "Suggest what to do", () => this.ask(), busy || works),
-          works && h("span", { role: "status" }, mark("half", "Reading your projects")),
-          h("p.quiet", null, items.length || (d.state === "ready" && !works) ? [tr("From ", "생성 "), when(d.at), d.model && tr(`, by ${d.model}`, ` · ${d.model}`), "."] : works ? tr("This can take a minute.", "잠시 시간이 걸릴 수 있습니다.") : !failed && tr("One model reads a few facts of each project, once.", "모델 하나가 각 프로젝트의 주요 정보를 한 번 읽습니다."),
-            d.left_out?.length > 0 && ` Not read, by their own rules: ${names(d.left_out)}.`)),
+          suggest,
+          works && h("span", { role: "status" }, mark("half", tr("Reading your projects", "프로젝트 읽는 중"))),
+          about.length > 0 && h("p.quiet", null, about)),
         this.actions.told({}, "today"),
       ];
     }));
@@ -96,7 +99,7 @@ export class Today {
         if (this.issue) { e.preventDefault(); this.draw(); }
       } },
         h("span.turn.num", { "aria-hidden": "true" }, n + 1), tile(id, name),
-        h("span.body", null, h("b", null, what), h("span.why", null, h("span.name", null, known(name), all.length > 1 && `, in ${there.name || "a conversation without a name"}`), " ", why))));
+        h("span.body", null, h("b", null, what), h("span.why", null, h("span.name", null, known(name), all.length > 1 && tr(`, in ${there.name || "a conversation without a name"}`, ` · ${there.name || "이름 없는 세션"}`)), " ", why))));
   }
 
   close() {

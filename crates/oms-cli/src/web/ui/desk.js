@@ -289,8 +289,8 @@ export function searchOpen(sessions, jump) {
 
 export function failures(messages, open, retry) {
   const rows = messages.filter((e) => e.failed || e.error).reverse();
-  const dialog = sheet("Failures", h("p.quiet", null, "Failed tools and replies in loaded messages. Locations are hints from their output; no commands are run."),
-    !rows.length && h("p", null, "No failures reported."), h("div.desk-list", null, rows.map((e) => {
+  const dialog = sheet("Failures", h("p.quiet", null, tr("Failed tools and replies in loaded messages. Locations are hints from their output; no commands are run.", "불러온 메시지에서 실패한 도구와 답변입니다. 위치는 출력에서 찾은 추정이며 명령을 실행하지 않습니다.")),
+    !rows.length && h("p", null, tr("No failures reported.", "실패 기록이 없습니다.")), h("div.desk-list", null, rows.map((e) => {
       const links = new Map();
       const text = String(e.text || e.error || "");
       for (const m of text.matchAll(/(?:^|[\s(])([\w./-]{1,256}\.[a-zA-Z0-9]{1,10}):([1-9]\d{0,7})\b/gm)) {
@@ -299,18 +299,18 @@ export function failures(messages, open, retry) {
         if (links.size >= 10) break;
       }
       return h("div", null, h("b", null, e.tool || e.error || e.kind, " · ", stamp(e.at)),
-        h("pre", null, text.slice(0, 4096)), h("div.tools", null, retry && tool("Draft a diagnosis", () => { if (retry(e)) dialog.close(); else alert("Draft busy, stale or full."); }), [...links].map(([label, where]) => tool(label, () => { dialog.close(); open(where); }))));
+        h("pre", null, text.slice(0, 4096)), h("div.tools", null, retry && tool("Draft a diagnosis", () => { if (retry(e)) dialog.close(); else alert(tr("Draft busy, stale or full.", "초안이 사용 중이거나 오래됐거나 가득 찼습니다.")); }), [...links].map(([label, where]) => tool(label, () => { dialog.close(); open(where); }))));
     })));
 }
 
 export function transfer(messages, targets, add) {
-  const field = h("textarea", { rows: 8, "aria-label": "Handoff text" });
+  const field = h("textarea", { rows: 8, "aria-label": tr("Handoff text", "인계 내용") });
   field.value = transcript(messages.filter((e) => e.text && Object.hasOwn(roles, e.kind)).slice(-4));
-  const status = h("p.quiet", { role: "status" }, targets.length ? "" : "Open a second session in this project first.");
-  const dialog = sheet("Hand off to another session", h("p.quiet", null, "Review the last four loaded messages. Choose a session to append text to its draft, not send it. You can change its model there."), field, status,
-    h("div.desk-list", null, targets.map((s) => tool([s.name || s.id, h("small", null, s.model || "Unknown model", " · ", s.id)], () => {
+  const status = h("p.quiet", { role: "status" }, targets.length ? "" : tr("Open a second session in this project first.", "먼저 이 프로젝트에서 세션을 하나 더 여세요."));
+  const dialog = sheet("Hand off to another session", h("p.quiet", null, tr("Review the last four loaded messages. Choose a session to append text to its draft, not send it. You can change its model there.", "불러온 마지막 메시지 네 개를 확인하세요. 세션을 고르면 그 초안에 추가하며 전송하지 않습니다. 모델은 그 세션에서 바꿀 수 있습니다.")), field, status,
+    h("div.desk-list", null, targets.map((s) => tool([s.name || s.id, h("small", null, s.model || tr("Unknown model", "모델 알 수 없음"), " · ", s.id)], () => {
       if (field.value.trim() && add(s, `Handoff for reference:\n\n${field.value}`)) dialog.close();
-      else status.textContent = "Check the text and destination. Target unavailable, busy or over the draft limit.";
+      else status.textContent = tr("Check the text and destination. Target unavailable, busy or over the draft limit.", "내용과 대상을 확인하세요. 대상을 사용할 수 없거나 사용 중이거나 초안 한도를 넘었습니다.");
     }))));
 }
 
@@ -433,6 +433,7 @@ const choices = [
   ["font", "Chat font", [["default", "System"], ["serif", "Serif"], ["mono", "Monospace"]]],
   ["leading", "Line spacing", [["normal", "Normal"], ["compact", "Compact"], ["roomy", "Roomy"]]],
   ["width", "Conversation width", [["normal", "Normal"], ["wide", "Wide"], ["full", "Full"]]],
+  ["voice", "Voice language", [["ko", "한국어"], ["en", "English"]]],
 ];
 function savedAppearance() {
   const options = {};
@@ -458,23 +459,22 @@ const korean = {
   Project: "프로젝트", Terminal: "터미널", Viewer: "뷰어", Working: "작업 중", Failed: "실패", Attention: "확인 필요", Waiting: "대기 중", Unknown: "알 수 없음", Stopped: "중지됨", Succeeded: "성공",
   queued: "대기열", waiting: "대기 중", starting: "시작 중", running: "실행 중", succeeded: "성공", failed: "실패", "timed out": "시간 초과", cancelled: "취소됨", interrupted: "중단됨", "owner gone": "담당 프로세스 종료", unknown: "알 수 없음",
   available: "사용 가능", "never connected": "연결 기록 없음", offline: "오프라인", unreachable: "연결 불가", "login required": "로그인 필요", disabled: "비활성화", expired: "만료됨", "not configured any more": "설정에서 제거됨",
-  active: "활성", paused: "일시 정지", met: "달성", stopped: "중지됨", compacting: "컨텍스트 압축 중", idle: "대기", working: "작업 중", "asks in its terminal": "터미널에서 응답 대기", busy: "사용 중",
+  active: "활성", paused: "일시정지", met: "달성", stopped: "중지됨", compacting: "컨텍스트 압축 중", idle: "대기", working: "작업 중", "asks in its terminal": "터미널에서 응답 대기", busy: "사용 중",
   "no matching completed check": "일치하는 검사 완료 기록 없음", "the check did not succeed": "검사 실패",
   "workspace or HEAD differs from the checked revision": "검사 이후 작업 폴더 또는 HEAD가 달라짐",
   "workspace changed during the check or was not fully observed": "검사 도중 작업 폴더가 바뀌었거나 일부를 확인하지 못함",
-  "check failed": "검증 실패", "verification failed": "검증 실패", "patch to review": "패치 검토 필요", "agent failed": "에이전트 실패", "command failed": "명령 실패", "waits for usage reset": "사용량 초기화 대기", "goal paused": "목표 일시 정지", "asks you": "응답 필요", "connection lost": "연결 끊김", "files missing": "파일 누락", Created: "생성", Started: "시작",
+  "check failed": "검사 실패", "verification failed": "검사 실패", "patch to review": "패치 검토 필요", "agent failed": "에이전트 실패", "command failed": "명령 실패", "waits for usage reset": "사용량 초기화 대기", "goal paused": "목표 일시정지", "asks you": "답변 필요", "connection lost": "연결 끊김", "files missing": "파일 누락", Created: "생성", Started: "시작",
   "Prompt templates": "프롬프트 템플릿", "Add prompt text to draft": "초안에 질문 추가", "Copy prompt text": "질문 복사", "Copy reply as Markdown": "마크다운으로 답변 복사", "Quote reply or selected text in draft": "답변 또는 선택한 내용을 초안에 인용", "Bookmark message": "메시지 북마크", "Remove bookmark": "북마크 해제",
   "Focus mode": "집중 모드", "Exit focus": "집중 모드 종료", "Reply history": "답변 기록 및 비교", "Edit and resend": "수정 후 다시 보내기", "Tool timeline": "도구 실행 기록", "Connection check": "연결 진단", "Preview server": "서버 미리보기", "Project style": "프로젝트 스타일", "Since last visit": "지난 방문 이후", "Suggest title": "제목 추천", "Copy paragraph": "문단 복사", "On this reply": "답변 목차", "Saved model": "저장된 모델", "Remember for project": "프로젝트에 기억", "Remembered": "저장됨", "Loading…": "불러오는 중…", "Agents": "에이전트", "Insights": "분석", "Timeline": "시간순", "Board": "보드", "List": "목록", "No matches": "일치 없음", "All messages": "모든 메시지", "Message type": "메시지 종류", "Summary": "요약", "You": "나", "Search loaded messages…": "불러온 메시지 검색…", "No matches here. Scroll up to load older messages.": "일치하는 메시지가 없습니다. 위로 스크롤해 이전 대화를 불러오세요.",
   "Share terminal with Pi": "Pi에 터미널 화면 공유", "Freeze and edit": "화면 고정 후 편집", "Send snapshot to Pi": "Pi에 한 번 보내기",
   "What should Pi check?": "무엇을 확인할까요?", "No terminal text to send.": "보낼 터미널 내용이 없습니다.", "Over limit by": "전송 한도 초과:",
   "Only the frozen text is sent. Remove secrets first. Pi keeps the message in chat history.": "고정한 내용만 한 번 보냅니다. 대화 기록에 남으니 비밀값은 먼저 지워 주세요.",
-  "Not sent. Check the chat or shorten the excerpt.": "전송하지 못했습니다. 채팅 상태를 확인하거나 내용을 줄여 주세요.",
   "Explain this terminal output and suggest the next step.": "이 터미널 출력을 설명하고 다음 단계를 제안해 줘.",
   Overview: "개요", Inbox: "받은 편지함", Projects: "프로젝트", Machines: "머신", Jobs: "작업", Usage: "사용량",
   Computer: "컴퓨터", Clusters: "클러스터", Plans: "구독 플랜", "Computer resources": "컴퓨터 자원",
   "No machines registered.": "등록된 머신이 없습니다.", "in use · saved readings": "대 사용 중 · 저장된 상태", "Not in use": "사용 안 함",
   "Next check": "다음 점검", "Check enabled machines via SSH": "사용 중인 머신을 SSH로 점검",
-  "Clusters & machines": "클러스터 및 머신", "All machines": "모든 머신", Refresh: "새로고침",
+  "All machines": "모든 머신", Refresh: "새로고침",
   "Checking…": "점검 중…", "Refreshing…": "불러오는 중…", "Retry loading": "다시 불러오기",
   "Showing older readings. Refresh failed: ": "이전 상태를 표시합니다. 새로고침 실패: ", "Could not load machines: ": "머신 목록을 불러오지 못했습니다: ",
   "Chat text": "대화 글자 크기", "Panel text": "패널 글자 크기", "Terminal text": "터미널 글자 크기",
@@ -498,15 +498,14 @@ const korean = {
   "Jump to question": "질문으로 이동", "Questions changed. Open the list again.": "질문이 바뀌었습니다. 목록을 다시 열어 주세요.",
   "Session actions": "세션 관리", "Session name": "세션 이름", Rename: "이름 변경",
   "Close session": "세션 닫기", "Close session…": "세션 닫기…", "Close this session?": "이 세션을 닫을까요?",
-  "Hand off before closing…": "닫기 전에 인계…", "Wait for this session to become idle.": "진행 중인 작업이 끝나면 다시 시도하세요.",
+  "Hand off before closing…": "닫기 전에 인계…",
   "Closing or deleting requires terminal access.": "닫기와 삭제에는 터미널 권한이 필요합니다.",
-  "This session cannot be renamed.": "이 세션은 이름을 변경할 수 없습니다.",
   "Session changed or busy. Review it again.": "세션이 바뀌었거나 작업 중입니다. 다시 확인하세요.",
   "Exit this Pi process, including its terminal. Saved history stays available in Pi’s session picker.": "터미널을 포함해 이 Pi 세션을 종료합니다. 저장된 대화는 Pi 세션 목록에 남습니다.",
   "Delete chat": "대화 삭제", "Delete chat…": "대화 삭제…", "Delete this chat?": "이 대화를 삭제할까요?",
   "Close Pi and remove this chat and its draft. The session file is kept for recovery. Project files and agent records stay.": "Pi를 종료하고 대화와 초안을 목록에서 삭제합니다. 세션 파일은 복구할 수 있도록 보관하며 프로젝트 파일과 에이전트 기록은 유지합니다.",
   "Reading preferences": "읽기 설정", Language: "언어", "Chat font": "대화 글꼴", "Line spacing": "줄 간격",
-  "Conversation width": "대화 너비", Send: "전송", Queue: "대기열에 추가", Ask: "질문 입력", Expand: "확대",
+  "Conversation width": "대화 너비", "Voice language": "음성 인식 언어", Send: "전송", Queue: "대기열에 추가", Ask: "질문 입력", Expand: "확대",
   "Pin session": "세션 고정", "Unpin session": "고정 해제", "Rename session": "세션 이름 변경", "Search open sessions": "열린 세션 검색",
   "Resume viewer": "문서 뷰어 복원", "Export loaded Markdown": "불러온 대화 내보내기 (.md)", "Files & changes": "파일 및 변경 사항", Failures: "실패 목록",
   "Session activity": "세션 활동", "Agent board": "에이전트 보드", "Edit draft": "초안 편집", Templates: "템플릿",
@@ -519,7 +518,7 @@ const korean = {
   Add: "추가", Back: "뒤로", Previous: "이전", Close: "닫기", Cancel: "취소", Copy: "복사", Undo: "실행 취소", Edit: "편집", Remove: "제거", Save: "저장", Reset: "초기화", Export: "내보내기", Download: "다운로드", Attach: "첨부", Search: "검색", Filter: "필터", Rename: "이름 변경", Draft: "초안", Restore: "복원", Trash: "휴지통", Archive: "보관함", Retry: "재시도", Dismiss: "닫기", Earlier: "이전", Latest: "최신", Start: "시작", End: "종료", Yes: "예", No: "아니요",
   "Save loaded text": "불러온 대화 저장", "Move to trash": "휴지통으로 이동", "Delete permanently": "영구 삭제", "Clear editor": "편집기 비우기", "Save draft": "초안 저장", "Copy draft here": "여기로 초안 복사", "Copy command": "명령어 복사", "Add to draft": "초안에 추가", "Copy current draft to the other session": "다른 세션에 현재 초안 복사", "Add path": "경로 추가", "Attach file": "파일 첨부", "Draft a diagnosis": "원인 분석 요청 초안 작성", "Edit a copy": "사본 편집", "Download edited copy": "편집한 사본 다운로드", "Hand off to another session": "다른 세션에 인계", "Actual size": "원본 크기", Fit: "화면에 맞추기",
   "All agents": "모든 에이전트", "Open shell": "셸 열기", "Refresh shells": "셸 새로고침", "Back to live": "실시간으로 돌아가기", "Look now": "지금 확인", "Look at the machines now": "지금 머신 확인", "Reload list": "목록 새로고침", "Try again": "다시 시도", "Send again": "다시 전송", "Show earlier": "이전 내용 보기", "Retry earlier messages": "이전 메시지 다시 불러오기", "Back into the box": "입력창으로 복원", "Ask Pi to try again": "Pi에 재시도 요청", "Ask Pi what became of it": "Pi에 처리 결과 확인", "Follow up in Pi": "Pi에서 계속", "Read the screen again": "화면 다시 읽기", "Check undo…": "되돌리기 검토…", "Open Pi here…": "여기서 Pi 열기…", "New session…": "새 세션…", "Accept…": "승인…", "Reject…": "거절…", "Apply…": "적용…", "Cancel…": "취소…",
-  "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 컴퓨터", Ended: "종료됨", Goals: "목표", "Left in your plans": "플랜 잔여량", "Needs you": "확인 필요", "Not ended": "진행 중", "Pi sessions": "Pi 세션", "Project limits": "프로젝트 제한", "Project list": "프로젝트 목록", Runs: "실행 기록", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "This computer": "이 컴퓨터", "What it had done": "이전 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
+  "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 컴퓨터", Ended: "종료됨", Goals: "목표", "Left in your plans": "남은 구독 한도", "Needs you": "확인 필요", "Not ended": "진행 중", "Pi sessions": "Pi 세션", "Project limits": "프로젝트 제한", "Project list": "프로젝트 목록", Runs: "실행 기록", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "This computer": "이 컴퓨터", "What it had done": "이전 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
   Stop: "중지", "Stop current response": "현재 답변 중지", loaded: "개 불러옴",
   System: "시스템 기본", Serif: "명조", Monospace: "고정폭", Normal: "기본", Compact: "좁게", Roomy: "여유 있게", Wide: "넓게", Full: "전체",
 };

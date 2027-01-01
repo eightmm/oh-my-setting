@@ -377,7 +377,9 @@ fn source(root: &Path, path: &str, save: Option<(&str, &str)>) -> Result<Value, 
             let _ = at::unlinkat(&dir, tmp.as_str(), at::AtFlags::empty());
         }
         done?;
-        return Ok(json!({"result":"saved"}));
+        // The save stands even if its new version cannot be read.
+        let stamp = out.metadata().ok().map(|m| version(&m));
+        return Ok(json!({"result":"saved","stamp":stamp}));
     }
     Ok(json!({"text":text,"stamp":stamp}))
 }

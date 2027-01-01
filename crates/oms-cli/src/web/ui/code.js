@@ -2,7 +2,7 @@
 // colours tell comments, strings, numbers and words of the language apart and know no grammar.
 import { h } from "./dom.js";
 import { tell } from "./parts.js";
-import { downloadText, tr } from "./desk.js";
+import { tr } from "./desk.js";
 
 /// More than this is shown in one colour.
 const MOST = 20_000;
@@ -75,7 +75,6 @@ export function listing(text, language) {
   const name = language.toLowerCase();
   const pre = h("pre", { tabindex: "0" }, coloured(text, own(NAMES, name) ?? name));
   const lines = text.split("\n").length;
-  const ext = /^(py|rs|ts|js|css|json|toml|yaml|md|sql|diff|c|cpp|java|go)$/.test(name) ? name : "txt";
   return h("div.listing", null,
     h("div.bar", null, h("span", null, language.slice(0, 24)),
       h("button", { type: "button", title: tr("Collapse or expand code", "코드 접기 또는 펼치기"), "aria-expanded": "true", onclick: (e) => {
@@ -88,7 +87,6 @@ export function listing(text, language) {
         if (on) pre.setAttribute("data-lines", Array.from({ length: lines }, (_, i) => i + 1).join("\n"));
         e.currentTarget.setAttribute("aria-pressed", String(on));
       } }, "#"),
-      h("button", { type: "button", title: tr("Download code", "코드 다운로드"), onclick: () => downloadText(`snippet.${ext}`, text) }, tr("Save")),
       h("button", { type: "button", "aria-label": `${tr("Copy this code", "코드 복사")}${language && `, ${language.slice(0, 24)}`}`, onclick: (e) => copy(e.currentTarget, text) }, tr("Copy"))),
     pre);
 }
