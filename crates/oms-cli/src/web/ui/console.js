@@ -717,12 +717,17 @@ export class Console {
     }
     else {
       if (this.unsent || (!this.awake && this.keys)) {
-        this.keys = ""; this.unsent = false;
-        this.pasteHint(tr("Your last input was not sent before you left.", "나가기 전 마지막 입력은 전송되지 않았습니다."));
+        this.unsent = false;
+        this.notSent();
       }
       this.leaving = 0;
       if (this.tab !== "terminal" || !this.error || this.passing) this.read();
     }
+  }
+
+  notSent() {
+    this.keys = ""; this.insert = null;
+    this.pasteHint(tr("Your last input was not sent before you left.", "나가기 전 마지막 입력은 전송되지 않았습니다."));
   }
 
   /// Seen, or left so lately that typed keys may still go. The other clock stops while a computer sleeps.
@@ -948,6 +953,7 @@ export class Console {
       this.keys += data;
     }
     if (this.hint) this.pasteHint(null);
+    this.typed = Date.now();
     this.idle = 0;
     if (empty) this.schedule();
     return true;
@@ -961,6 +967,8 @@ export class Console {
     }
     // Only the explicit retry may clear an uncertain input or sequence warning.
     if (!this.pane || !this.allowed || this.past || (this.error && !acknowledged && !this.passing)) return;
+    // No answer takes this long: the computer slept, and a command of before must not run now.
+    if ((this.keys || this.insert) && Date.now() - this.typed > 30_000) this.notSent();
     const current = this.shells.find((s) => s.pane === this.pane);
     const { pane, seq } = current;
     let value = { action: "view", pane };
@@ -1015,7 +1023,7 @@ export class Console {
       else if (!writing && (!retry || this.passing)) {
         this.missed = (this.missed ?? 0) + 1;
         if (this.missed === 1) this.idle = 6;
-        else if (!retry) { this.warn(tr(`${e.message}. The screen is read again every few seconds.`, `${e.message}. 몇 초마다 화면을 다시 읽습니다.`)); this.passing = true; }
+        else if (!retry) { this.warn(`${e.message}. ${this.keys || this.insert ? tr("Unsent input was discarded. ", "보내지 않은 입력은 버렸습니다. ") : ""}${tr("The screen is read again every few seconds.", "몇 초마다 화면을 다시 읽습니다.")}`); this.passing = true; }
       } else this.warn(`${e.message}. ${writing ? tr("Input may or may not have reached the terminal. ", "입력이 터미널에 전달됐는지 알 수 없습니다. ") : ""}${tr("Check the screen before continuing.", "계속하기 전에 화면을 확인하세요.")}`);
     });
   }

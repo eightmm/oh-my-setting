@@ -2229,13 +2229,18 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const pi = MIRRORED.includes(asks.kind) && use("/pi").data;
     if (!q || reads() !== false || row.twice || error) return [h('p.note.warn', { tabindex: -1 }, desk.tr('Pi waits for an answer in its terminal: ', '터미널에서 답변을 기다립니다: '), h('b', null, asks.title || asks.kind)),
       pi?.answers && pi.url && h('a', { href: pi.url, target: '_blank', rel: 'noopener noreferrer' }, desk.tr('Answer in pi-mobile', 'pi-mobile에서 답하기'))];
+    const late = desk.tr("This question is no longer available. Check Pi.", "더 이상 답할 수 없는 질문입니다. Pi를 확인하세요.");
     const reply = async (yes) => {
-      if (closed || (answer && !answer.open) || row.boot !== boot || row.turn !== turn || row.confirmation?.id !== q.id || row.twice || reads() !== false || error) return;
+      if (closed || (answer && !answer.open)) return;
+      if (row.boot !== boot || row.turn !== turn || row.confirmation?.id !== q.id || row.twice || reads() !== false || error) {
+        box.r.said = late;
+        return draw();
+      }
       const pending = answer = { id: q.id, text: desk.tr("Answering…", "답변을 보내는 중…") };
       draw();
       try {
         const res = await act(`${path}/answer`, { boot, turn, id: q.id, yes });
-        pending.text = res.result === "answered" ? desk.tr("Answered.", "답변했습니다.") : desk.tr("This question is no longer available. Check Pi.", "더 이상 답할 수 없는 질문입니다. Pi를 확인하세요.");
+        pending.text = res.result === "answered" ? desk.tr("Answered.", "답변했습니다.") : late;
       } catch (e) {
         pending.text = `${desk.tr("Answer not confirmed. Check Pi before continuing.", "응답을 확인하지 못했습니다. 진행하기 전에 Pi를 확인하세요.")} ${e.message}`;
         pending.uncertain = true;

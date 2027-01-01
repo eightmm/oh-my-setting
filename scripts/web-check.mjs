@@ -4239,11 +4239,12 @@ esac
   /// Somebody types a command and leaves at once; and a shell that ends while nobody looks.
   async leaveShell(browser) {
     const { home, f, t } = await talking(browser, { terminal: true }); const { page } = t;
-    let seq = 0, cols = 80, rows = 24, line = '', held = null, waits = 0, ended = false; const pane = 'b'.repeat(32);
+    let seq = 0, cols = 80, rows = 24, line = '', held = null, waits = 0, fail = 0, ended = false; const pane = 'b'.repeat(32);
     t.quiet = true;
     await page.route('**/projects/*/terminal', async (route) => {
       const body = route.request().postDataJSON();
       if (held) { waits++; await held.promise; } else await sleep(200);
+      if (fail && body.action === 'view') { fail--; return route.abort().catch(() => {}); }
       if (body.action === 'shells') return route.fulfill({ json: { result: 'ok', shells: ended ? [] : [{ slot: 1, pane, seq }] } }).catch(() => {});
       if (ended) return route.fulfill({ status: 404, json: { error: { kind: 'not_found', message: 'gone' } } }).catch(() => {});
       if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
@@ -4270,6 +4271,15 @@ esac
     await enter(); await page.evaluate(() => { const date = Date.now; Date.now = () => date() + 60_000; });
     held.resolve(); held = null; await sleep(600); await page.evaluate(() => { delete performance.now; }); await look('visible'); await sleep(1500);
     ok('nor after a computer slept', !line.includes('\r'), JSON.stringify(line));
+    const word = async () => (await page.locator('.tty-error').allInnerTexts()).join(), hold = async () => { waits = 0; held = Promise.withResolvers(); await t.until('a look is on its way', async () => waits === 1); };
+    const keys = async () => { await page.locator('.xterm').click(); line = ''; await page.keyboard.type('make'); await page.keyboard.press('Enter'); };
+    await hold(); await keys(); fail = 1;
+    await page.evaluate(() => { const date = Date.now; Date.now = () => date() + 3600_000; }); // a sleep that hid no page
+    held.resolve(); held = null; await t.until('a sleep in sight is told too', async () => (await word()).includes('not sent'));
+    await sleep(600); ok('and sends nothing', !line, JSON.stringify(line));
+    await hold(); fail = 1; held.resolve(); held = null; await hold(); await keys(); fail = 1; held.resolve(); held = null;
+    await t.until('keys that go with a second failed look are told', async () => (await word()).includes('Unsent input was discarded'));
+    await t.until('and the screen comes back by itself', async () => !await word(), 9000); ok('without them', !line, JSON.stringify(line));
     await look('hidden'); ended = true; await look('visible');
     await t.until('a shell that ended says so', async () => (await page.locator('.console').innerText()).includes('That shell has ended.'));
     return [home, f];
@@ -4389,6 +4399,21 @@ esac
     await t.until('a lost answer of a new name is told', async () => (await dialog.innerText()).includes('cannot be reached'));
     await name.press('Enter');
     await t.until('once more closes it: the name is there', async () => !await dialog.isVisible() && pi.row.name === 'A better name', 3000);
+    return [home, f];
+  },
+  /// Commands stand open for approval while another device answers the question.
+  async lateApproval(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
+    const q = { id: 'b'.repeat(32), title: 'Run these?', message: 'rm -r build', command: true };
+    let answers = 0; await page.route('**/answer', (route) => { answers++; return route.fulfill({ json: { result: 'answered' } }); });
+    pi.put({ state: 'asking', asks: { kind: 'confirm', title: q.title }, confirmation: q });
+    await page.getByRole('button', { name: 'Review commands…' }).click();
+    const dialog = page.locator('#ask'); await dialog.getByText('rm -r build').waitFor();
+    pi.put({ asks: { kind: 'confirm', title: 'Another?' }, confirmation: { ...q, id: 'c'.repeat(32), title: 'Another?', message: 'make deploy' } });
+    await t.until('the next question is behind it', async () => (await page.locator('.question').innerText()).includes('Another?'));
+    await dialog.getByRole('button', { name: 'Approve commands' }).click();
+    await t.until('the late approval is told', async () => (await t.main()).includes('This question is no longer available.'), 3000);
+    ok('and approves nothing', !answers && await page.getByRole('button', { name: 'Review commands…' }).isEnabled());
     return [home, f];
   },
   /// A login clears the storage of the whole address. What was written in any tab stays.
