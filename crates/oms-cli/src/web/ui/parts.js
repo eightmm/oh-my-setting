@@ -578,11 +578,11 @@ export function mobile(project) {
 export function phone() {
   const said = (...text) => h("p.note.quiet", null, text);
   return part(use("/pi"), (pi) => {
-    if (!pi.installed) return said("To talk to Pi from here, add pi-mobile: ", h("code", null, "scripts/install.sh --with mobile"), ", then /remote in Pi.");
-    if (!pi.answers) return said("No Pi session shares itself now. Type /remote in Pi.");
-    if (!pi.url) return said("/remote in Pi shows its address. OMS did not find it when oms web started.");
-    return [h("a", { href: pi.url, target: "_blank", rel: "noopener noreferrer" }, "Pi on the phone and in the browser (lists all sessions)"),
-      said("A browser must be paired there once: /remote pair. One session can be left out of the list.")];
+    if (!pi.installed) return said(tr("To talk to Pi from here, add pi-mobile: ", "여기서 Pi와 대화하려면 pi-mobile을 추가하세요: "), h("code", null, "scripts/install.sh --with mobile"), tr(", then /remote in Pi.", " 실행 후 Pi에서 /remote를 입력하세요."));
+    if (!pi.answers) return said(tr("No Pi session shares itself now. Type /remote in Pi.", "지금 공유 중인 Pi 세션이 없습니다. Pi에서 /remote를 입력하세요."));
+    if (!pi.url) return said(tr("/remote in Pi shows its address. OMS did not find it when oms web started.", "주소는 Pi에서 /remote로 볼 수 있습니다. oms web을 시작할 때 찾지 못했습니다."));
+    return [h("a", { href: pi.url, target: "_blank", rel: "noopener noreferrer" }, tr("Pi on the phone and in the browser (lists all sessions)", "휴대폰과 브라우저의 Pi (모든 세션 표시)")),
+      said(tr("A browser must be paired there once: /remote pair. One session can be left out of the list.", "브라우저는 그곳에서 한 번 연결해야 합니다: /remote pair. 세션 하나를 목록에서 뺄 수도 있습니다."))];
   });
 }
 
@@ -771,5 +771,5 @@ export function tokenAmount(n, incomplete) {
 
 export function tokens(u) {
   if (!u) return null;
-  return `${tokenAmount(u.input_tokens, u.input_incomplete)} in, ${tokenAmount(u.output_tokens, u.output_incomplete)} out`;
+  return tr(`${tokenAmount(u.input_tokens, u.input_incomplete)} in, ${tokenAmount(u.output_tokens, u.output_incomplete)} out`, `입력 ${tokenAmount(u.input_tokens, u.input_incomplete)}, 출력 ${tokenAmount(u.output_tokens, u.output_incomplete)}`);
 }

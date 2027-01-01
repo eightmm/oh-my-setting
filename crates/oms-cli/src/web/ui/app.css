@@ -1878,7 +1878,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
 }
 
 @media (max-width: 700px) {
-  input, select, textarea { font-size: 16px; }
+  input, select, textarea, .find-tools select, .review-nav select, #desk .task-board select { font-size: 16px; }
   input[type="search"] { width: 100%; }
   section { margin-top: 26px; }
   .home > header h1 { font-size: 23px; line-height: 29px; }

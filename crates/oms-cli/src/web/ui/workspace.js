@@ -195,7 +195,7 @@ export async function mobilePush(session) {
   const service = navigator.serviceWorker;
   const request = async (endpoint, enable) => {
     const r = await act(`/sessions/${encodeURIComponent(session.id)}/push`, { boot: session.boot, endpoint, enable });
-    if (r.result !== "ok") throw Error(r.why || "Pi changed. Reopen Mobile push.");
+    if (r.result !== "ok") throw Error(r.why || tr("Pi changed. Reopen Mobile push.", "Pi가 바뀌었습니다. 모바일 푸시를 다시 여세요."));
     return r;
   };
   try {
@@ -209,18 +209,18 @@ export async function mobilePush(session) {
       toggle.disabled = true;
       try {
         if (sub) {
-          if (!await sub.unsubscribe()) throw Error("Could not unsubscribe. Check browser permissions.");
+          if (!await sub.unsubscribe()) throw Error(tr("Could not unsubscribe. Check browser permissions.", "구독을 해제하지 못했습니다. 브라우저 권한을 확인하세요."));
           if (data.active) await request(sub.endpoint, false);
           status.textContent = off;
         } else {
           if (await Notification.requestPermission() !== "granted") throw Error(tr("Notification permission not granted.", "알림 권한이 없습니다."));
           await service.register("/push-worker.js", { scope: "/" });
-          const registration = await Promise.race([service.ready, new Promise((_, reject) => setTimeout(() => reject(Error("Service worker is not ready.")), 10000))]);
+          const registration = await Promise.race([service.ready, new Promise((_, reject) => setTimeout(() => reject(Error(tr("Service worker is not ready.", "서비스 워커가 준비되지 않았습니다."))), 10000))]);
           if (!dialog.open || !actions.isConnected) return;
           sub = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: data.key });
           try {
             const enabled = await request(sub.endpoint, true);
-            if (!enabled.active || enabled.key !== data.key || !actions.isConnected || !dialog.open) throw Error("Session changed. Reopen Mobile push.");
+            if (!enabled.active || enabled.key !== data.key || !actions.isConnected || !dialog.open) throw Error(tr("Session changed. Reopen Mobile push.", "세션이 바뀌었습니다. 모바일 푸시를 다시 여세요."));
           } catch (e) { await sub.unsubscribe(); throw e; }
           status.textContent = on;
         }
@@ -243,7 +243,7 @@ export function pending(session, initial) {
     try {
       const data = await act(`/sessions/${encodeURIComponent(session.id)}/queue`, { at, version, rows });
       if (!list.isConnected || !dialog.open) return;
-      if (data.result !== "ok") throw Error(data.why || "Session changed. Reopen the queue.");
+      if (data.result !== "ok") throw Error(data.why || tr("Session changed. Reopen the queue.", "세션이 바뀌었습니다. 대기열을 다시 여세요."));
       status.textContent = tr(`${data.rows.length}/8 ${data.paused ? "paused" : "pending"} · Changes take effect only after Save.`, `${data.rows.length}/8 ${data.paused ? "일시정지" : "대기 중"} · 저장해야 변경 사항이 반영됩니다.`);
       const fields = data.rows.map(make);
       function make(text) {
@@ -1793,10 +1793,10 @@ export function editCopy(name, source) {
   const original = field.value; // The textarea normalizes CRLF.
   const canLeave = () => field.value === original || confirm(tr('Discard your edits?'));
   const eol = source.includes("\r\n") ? "\r\n" : "\n";
-  const status = h("p.quiet", null, "Local text only. Download a new copy; the original file stays unchanged.");
+  const status = h("p.quiet", null, tr("Local text only. Download a new copy; the original file stays unchanged.", "로컬 텍스트만 됩니다. 새 사본을 내려받으며 원본 파일은 그대로입니다."));
   const dialog = sheet(name, status, field, h("div.tools", null, tool("Download edited copy", () => {
     downloadText(name.split("/").at(-1), field.value.replaceAll("\n", eol));
-    status.textContent = "Download requested. The source file has not changed.";
+    status.textContent = tr("Download requested. The source file has not changed.", "다운로드를 요청했습니다. 원본 파일은 그대로입니다.");
   }), tool("Reset", () => { if (canLeave()) field.value = original; })));
   dialog.oncancel = e => { if (!canLeave()) e.preventDefault(); };
   field.focus();
@@ -1808,7 +1808,7 @@ export function archive(session, entries) {
     const raw = sessionStorage.getItem(archiveKey) || "[]";
     rows = raw.length <= 1500000 && JSON.parse(raw);
     if (!Array.isArray(rows) || rows.length > 30 || !rows.every((r) => typeof r?.text === "string" && typeof r.name === "string" && Number.isFinite(r.at))) throw Error();
-  } catch { return sheet(tr("Saved conversations"), "Archive unavailable. Existing data was left alone."); }
+  } catch { return sheet(tr("Saved conversations"), tr("Archive unavailable. Existing data was left alone.", "보관함을 쓸 수 없습니다. 있던 자료는 그대로 두었습니다.")); }
   let trash = false;
   const status = h("p.quiet", { role: "status" });
   const list = h("div.desk-list");
@@ -1816,22 +1816,22 @@ export function archive(session, entries) {
   const toggle = tool("Trash", () => { trash = !trash; toggle.textContent = tr(trash ? "Archive" : "Trash"); render(); });
   function save(next) {
     const json = JSON.stringify(next);
-    if (next.length > 30 || json.length > 1500000) { status.textContent = "Archive full. Export Markdown or remove items from Trash."; return; }
-    try { sessionStorage.setItem(archiveKey, json); rows = next; render(); status.textContent = "Saved in this tab."; }
-    catch { status.textContent = "Cannot save in this tab. Nothing changed."; }
+    if (next.length > 30 || json.length > 1500000) { status.textContent = tr("Archive full. Export Markdown or remove items from Trash.", "보관함이 가득 찼습니다. Markdown으로 내보내거나 휴지통을 비우세요."); return; }
+    try { sessionStorage.setItem(archiveKey, json); rows = next; render(); status.textContent = tr("Saved in this tab.", "이 탭에 저장했습니다."); }
+    catch { status.textContent = tr("Cannot save in this tab. Nothing changed.", "이 탭에 저장할 수 없습니다. 바뀐 것은 없습니다."); }
   }
   function render() {
     const q = filter.value.trim().toLowerCase();
     list.replaceChildren(...rows.filter((r) => !!r.trash === trash && `${r.name}\n${r.text}`.toLowerCase().includes(q)).map((r) => h("div", null,
       h("details", null, h("summary", null, r.name, " · ", stamp(r.at)), h("pre.words", null, clean(r.text))),
       h("div.tools", null, tool("Export", () => downloadText("conversation.md", r.text)), tool(trash ? "Restore" : "Move to trash", () => save(rows.map((v) => v === r ? { ...r, trash: !trash } : v))),
-        trash && tool("Delete permanently", () => { if (confirm("Permanently delete this saved copy?")) save(rows.filter((v) => v !== r)); })))));
-    if (!list.childElementCount) list.textContent = "No matching snapshots.";
+        trash && tool("Delete permanently", () => { if (confirm(tr("Permanently delete this saved copy?", "이 사본을 영구 삭제할까요? 되돌릴 수 없습니다."))) save(rows.filter((v) => v !== r)); })))));
+    if (!list.childElementCount) list.textContent = tr("No matching snapshots.", "일치하는 사본이 없습니다.");
   }
   sheet(tr("Saved conversations"), h("p.quiet", null, tr("Up to 30 text snapshots in this tab, including previews. Login or logout can clear them. No Pi session is deleted.", "미리보기를 포함해 이 탭에 텍스트 사본을 최대 30개 저장합니다. 로그인이나 로그아웃하면 사라질 수 있습니다. Pi 세션은 삭제하지 않습니다.")),
     h("div.tools", null, filter, toggle, session && tool("Save loaded text", () => {
       const text = transcript(entries);
-      if (!text) { status.textContent = "No conversation text loaded."; return; }
+      if (!text) { status.textContent = tr("No conversation text loaded.", "불러온 대화 내용이 없습니다."); return; }
       save([{ name: title(session), text, at: Math.floor(Date.now() / 1000) }, ...rows]);
     })), status, list);
   render();

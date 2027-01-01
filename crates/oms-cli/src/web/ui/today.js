@@ -149,8 +149,8 @@ export function offer(p, opening, draw, visit = id => { location.hash = to.sessi
     });
   };
   const copy = async () => {
-    let said = "Copied.";
-    try { await navigator.clipboard.writeText(words); } catch { said = "Not copied. Mark the words and copy them."; }
+    let said = tr("Copied.", "복사했습니다.");
+    try { await navigator.clipboard.writeText(words); } catch { said = tr("Not copied. Mark the words and copy them.", "복사하지 못했습니다. 글을 선택해 직접 복사하세요."); }
     held.r.said = said;
     tell(said);
     draw();

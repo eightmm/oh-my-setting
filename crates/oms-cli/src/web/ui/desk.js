@@ -245,7 +245,7 @@ export function searchOpen(sessions, jump) {
           const data = await get(`/sessions/${encodeURIComponent(s.id)}?limit=50`, signal);
           if (signal.aborted || !form.isConnected || !dialog.open) return;
           const { id, boot, project_id, twice } = data.session;
-          if (twice || id !== s.id || boot !== s.boot || project_id !== s.project_id) throw Error("Session changed");
+          if (twice || id !== s.id || boot !== s.boot || project_id !== s.project_id) throw Error(tr("Session changed", "세션이 바뀌었습니다"));
           for (const e of data.entries.reverse()) {
             if (found >= 80 || !Object.hasOwn(roles, e.kind) || !e.text) continue;
             const at = searchText(e.text).indexOf(q);
@@ -340,7 +340,7 @@ export function shelf(box, templates) {
     try {
       if (next.length) sessionStorage.setItem(key, JSON.stringify(next));
       else sessionStorage.removeItem(key);
-    } catch { status.textContent = "Cannot save in this tab. Nothing changed."; return false; }
+    } catch { status.textContent = tr("Cannot save in this tab. Nothing changed.", "이 탭에 저장할 수 없습니다. 바뀐 것은 없습니다."); return false; }
     rows = next;
     editing = -1;
     if (clear) field.value = "";
@@ -350,8 +350,8 @@ export function shelf(box, templates) {
     return true;
   };
   const add = tool("Save", () => {
-    if (!field.value.trim() || field.value.length > 8192) { status.textContent = "Enter 1–8,192 characters."; return; }
-    if (editing < 0 && rows.length >= 20) { status.textContent = "Remove one of the 20 prompts first."; return; }
+    if (!field.value.trim() || field.value.length > 8192) { status.textContent = tr("Enter 1–8,192 characters.", "1~8,192자로 입력하세요."); return; }
+    if (editing < 0 && rows.length >= 20) { status.textContent = tr("Remove one of the 20 prompts first.", "프롬프트가 20개입니다. 먼저 하나를 지우세요."); return; }
     save(editing < 0 ? [...rows, field.value] : rows.with(editing, field.value), true);
   });
   function render() {

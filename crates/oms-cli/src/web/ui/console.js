@@ -1194,14 +1194,14 @@ export class Console {
     this.notice = null;
     this.draw();
     try {
-      if (!this.allowed || !this.id) throw Error("Downloads require terminal access for this login.");
+      if (!this.allowed || !this.id) throw Error(tr("Downloads require terminal access for this login.", "이 로그인은 터미널 권한이 있어야 내려받을 수 있습니다."));
       const data = await download(file.id);
       if (!this.allowed || scope !== this.reports) return;
       const url = URL.createObjectURL(data);
       try { h("a", { href: url, download: file.name }).click(); }
       finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
     } catch (error) {
-      if (scope === this.reports) this.notice = `Download failed: ${error.message}`;
+      if (scope === this.reports) this.notice = tr(`Download failed: ${error.message}`, `다운로드 실패: ${error.message}`);
     } finally { this.saving = false; this.draw(); }
   }
 
@@ -1217,10 +1217,10 @@ export class Console {
   async preview(file) {
     const warn = (message) => { this.notice = message; this.draw(); };
     this.notice = null;
-    if (file.kind !== "picture" && (!this.allowed || !this.id)) return warn("Viewing reports requires terminal access for this login.");
+    if (file.kind !== "picture" && (!this.allowed || !this.id)) return warn(tr("Viewing reports requires terminal access for this login.", "이 로그인은 터미널 권한이 있어야 보고서를 볼 수 있습니다."));
     let doc = this.reports.find((r) => r.id === file.id);
     if (!doc) {
-      if (this.reports.length >= 6 || this.pending >= 6) return warn("Close a report or wait for one to finish loading.");
+      if (this.reports.length >= 6 || this.pending >= 6) return warn(tr("Close a report or wait for one to finish loading.", "보고서를 하나 닫거나 불러오기가 끝날 때까지 기다리세요."));
       doc = { id: file.id, name: file.name, markdown: file.kind === "markdown", top: file.top, page: h("article.document", { tabindex: "0", "aria-label": file.name }) };
       doc.page.onscroll = () => { if (doc.page.isConnected) doc.top = doc.page.scrollTop; };
       doc.pinned = doc.markdown && file.pinned === true;
@@ -1252,7 +1252,7 @@ export class Console {
     try {
       const [{ report }, data] = await Promise.all([import("./report.js"), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
       if (!this.reports.includes(doc)) return;
-      if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error("Unexpected report response.");
+      if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error(tr("Unexpected report response.", "보고서 응답이 올바르지 않습니다."));
       // A .md in artifacts is a text receipt, not a restorable docs tab.
       const asMarkdown = doc.markdown || (data.kind === 'text' && /\.md$/i.test(data.name));
       const page = await report(asMarkdown ? 'markdown' : data.kind, data.text);
@@ -1284,7 +1284,7 @@ export class Console {
       this.jump(doc);
     } catch (error) {
       if (!this.reports.includes(doc)) return;
-      doc.page.replaceChildren(save, note("bad", "Cannot preview this file: ", error.message),
+      doc.page.replaceChildren(save, note("bad", tr("Cannot preview this file: ", "이 파일을 미리 볼 수 없습니다: "), error.message),
         button("Retry", () => { doc.page.replaceChildren(); this.preview(file); }));
     } finally { this.pending--; }
   }
@@ -1328,8 +1328,8 @@ export class Console {
           e.preventDefault();
           this.moveDoc(doc, this.reports[i + (e.key === "ArrowLeft" ? -1 : 1)]);
         }, onclick: () => { this.selected = doc; this.draw(); } }, doc.name),
-      doc.markdown && h("button.pin-doc", { type: "button", title: doc.pinned ? "Unpin tab" : "Pin tab",
-        "aria-label": `${doc.pinned ? "Unpin" : "Pin"} ${doc.name}`, onclick: () => {
+      doc.markdown && h("button.pin-doc", { type: "button", title: doc.pinned ? tr("Unpin tab", "탭 고정 해제") : tr("Pin tab", "탭 고정"),
+        "aria-label": tr(`${doc.pinned ? "Unpin" : "Pin"} ${doc.name}`, `${doc.name} ${doc.pinned ? "고정 해제" : "고정"}`), onclick: () => {
           doc.pinned = !doc.pinned;
           this.revealDoc = doc;
           this.reports.sort((a, b) => Number(b.pinned) - Number(a.pinned));
@@ -1557,6 +1557,6 @@ export function resources(project) {
       ["Swap / cap", free(r.project.swap_current_mib, r.project.swap_max_mib)],
       ["Tasks / cap", `${known(r.project.tasks_current)} of ${known(r.project.tasks_max)}`],
     ])),
-    project && r && !r.project && h("p.quiet", null, "No project limits reported."),
+    project && r && !r.project && h("p.quiet", null, tr("No project limits reported.", "보고된 프로젝트 한도가 없습니다.")),
   ];
 }

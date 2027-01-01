@@ -123,7 +123,7 @@ function stopped(active) {
 /// One after the other: OMS looks at one machine at a time.
 async function look(names, draw, automatic = false) {
   const current = round = emptyRound();
-  if (!automatic) tell(`Asking ${some(names.length, "machine")}, one after the other.`);
+  if (!automatic) tell(tr(`Asking ${some(names.length, "machine")}, one after the other.`, `컴퓨터 ${names.length}대에 차례로 묻는 중입니다.`));
   for (const name of names) {
     if (automatic && !canCheck()) break;
     round.at = name;
@@ -138,7 +138,7 @@ async function look(names, draw, automatic = false) {
       // This one took too long. Whatever else is refused or lost would be so for the next one too.
       if (automatic && e.status === 503 && e.kind === "busy") { refresh("/machines"); break; }
       if (e.told && e.status === 504) round.no.set(name, { at: now(), text: e.message });
-      else round.stop = { name, at: now(), text: `Stopped at ${name}: ${e.told ? e.message : "OMS did not answer"}.` };
+      else round.stop = { name, at: now(), text: tr(`Stopped at ${name}: ${e.told ? e.message : "OMS did not answer"}.`, `${name}에서 멈췄습니다: ${e.told ? e.message : "OMS가 응답하지 않음"}.`) };
     }
     refresh("/machines");
     refresh(path);
@@ -146,7 +146,7 @@ async function look(names, draw, automatic = false) {
   }
   round.at = null;
   next = Date.now() + PERIOD;
-  if (!automatic) tell(round.stop?.text ?? `The machines were asked${round.no.size ? `; ${count(round.no.size)} did not answer` : ""}.`);
+  if (!automatic) tell(round.stop?.text ?? tr(`The machines were asked${round.no.size ? `; ${count(round.no.size)} did not answer` : ""}.`, `컴퓨터에 모두 물었습니다${round.no.size ? `. ${count(round.no.size)}대는 응답하지 않았습니다` : ""}.`));
   draw();
 }
 

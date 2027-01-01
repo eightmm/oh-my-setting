@@ -328,7 +328,7 @@ async function login(code) {
 
 async function logout() {
   try { await post("/logout", {}); } catch (e) {
-    if (e.status !== 401) { said.textContent = `Could not log out: ${e.message}.`; return; }
+    if (e.status !== 401) { said.textContent = tr(`Could not log out: ${e.message}.`, `로그아웃하지 못했습니다: ${e.message}`); return; }
   }
   box.drop();
   leave();
@@ -502,7 +502,7 @@ root.addEventListener("dblclick", (e) => {
   side.width = null;
   applySide();
   saveSide();
-  said.textContent = "Navigation width reset.";
+  said.textContent = tr("Navigation width reset.", "탐색 영역 너비를 되돌렸습니다.");
 });
 
 compact.addEventListener("change", () => {
@@ -841,7 +841,7 @@ function draw(at, resize) {
 let spoken = "";
 /// Said aloud only when it changes, without the seconds.
 function say() {
-  const text = net.lost ? "Connection lost. The page keeps what it had." : stream.state === "open" ? "Live updates are on." : stream.state === "closed" ? "No live updates." : "";
+  const text = net.lost ? tr("Connection lost. The page keeps what it had.", "연결이 끊겼습니다. 화면 내용은 그대로 둡니다.") : stream.state === "open" ? tr("Live updates are on.", "실시간 갱신 중입니다.") : stream.state === "closed" ? tr("No live updates.", "실시간 갱신이 꺼졌습니다.") : "";
   if (!text || text === spoken) return;
   if (spoken || net.lost) said.textContent = text;
   spoken = text;
