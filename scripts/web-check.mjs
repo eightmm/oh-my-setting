@@ -4116,7 +4116,9 @@ esac
     cut.all = true;
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await t.until("the page knows that it has no connection", async () => (await page.locator("#app").innerText()).includes("No connection"), 8000);
-    cut.all = cut.pictures = false;
+    cut.all = false;
+    await t.until("the connection is back", async () => !(await page.locator("#app").innerText()).includes("No connection"), 40_000);
+    await sleep(500); cut.pictures = false; // for the pictures a little later
     await t.until("the picture comes when the connection is back", async () => await seen(big.locator("img")) && await seen(small), 12000);
     ok("and the words go", !(await big.innerText()).includes("Could not load") && await big.locator("img").isVisible());
     return [home, f];

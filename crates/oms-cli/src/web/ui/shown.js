@@ -35,9 +35,18 @@ export function orWhy(img) {
   img.onerror = () => loaded(false);
   return why;
 }
-// The browser asks for a picture once. What failed without a connection is asked for again with one.
+// The browser asks for a picture once. One that failed is asked for a few times more, and again when a
+// lost connection is back.
+const tries = new WeakMap();
+const again = (img) => { if (img.isConnected && img.complete && !img.naturalWidth && img.getAttribute("src")) img.src = img.src; };
+globalThis.document?.addEventListener?.("error", ({ target: img }) => {
+  const n = tries.get(img) ?? 0;
+  if (img.nodeName !== "IMG" || n > 2) return;
+  tries.set(img, n + 1);
+  setTimeout(again, [2000, 8000, 30_000][n], img);
+}, true);
 for (const back of ["online", "oms-back"]) globalThis.addEventListener?.(back, () => {
-  for (const img of document.images ?? []) if (img.complete && !img.naturalWidth && img.getAttribute("src")) img.src = img.src;
+  for (const img of document.images ?? []) { tries.delete(img); again(img); }
 });
 
 // Android can hand a new window to a custom tab, where the API navigation is
