@@ -761,6 +761,17 @@ test("a mutation deadline is distinct from a signal or assertion failure", async
 	await assert.rejects(node({}, ["-e", "for (;;) {}"], 100), error => classifyMutationError(error) === "timeout");
 });
 
+test("a constrained answer must stand alone, not just end with the expected value", async () => {
+	for (const [id, answer] of [
+		["t03", "-45"], ["t09", "70 or 105"], ["t19", "8100\n8200"], ["t36", "4,9000원"],
+		["t45", "2\n6"], ["t48", "cart:E_RESERVE\nstock:E_SHARD_LOCKED"], ["t49", "search ranks, upload resumes"],
+		["t51", "variant_a -0.81"], ["t52", "exp_03\nexp_04"], ["t53", "exp-13\n0.78"],
+	] as const) {
+		const task = tasks.find(t => t.id === id)!;
+		assert.equal((await evaluate(task, found(task), answer)).quality.hidden, false, `${id}: ${answer}`);
+	}
+});
+
 test("partial answers cannot hide behind correct release, totals or incident evidence", async () => {
 	for (const id of ["t35", "t39", "t48"]) {
 		const task = tasks.find(t => t.id === id)!;
