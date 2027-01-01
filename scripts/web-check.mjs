@@ -4454,6 +4454,27 @@ esac
     await t.until('and the next answer takes the note away', async () => answers === 1 && !(await t.main()).includes('Your answer was not sent'), 3000);
     return [home, f];
   },
+  /// What a typed command could not do, or did out of sight, is said by the draft.
+  async commandSaid(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
+    const box = page.locator('.write textarea').first(), run = async (word) => { await box.fill(word); await box.press('Enter'); };
+    const seen = (words) => page.getByText(words).locator('visible=true').and(page.locator('.box .note')).isVisible();
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { globalThis.copied = text; } }, configurable: true }));
+    pi.say('assistant', 'The reply to copy.'); await t.says('The reply to copy.');
+    await run('/copy'); await t.until('that it was copied is seen', () => seen('Copied to clipboard.'), 2000);
+    ok('and it was', await page.evaluate(() => globalThis.copied) === 'The reply to copy.');
+    await box.fill('on with it'); await t.until('the note goes when the draft goes on', async () => !await seen('Copied to clipboard.'), 2000);
+    await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw Error('denied'); }; });
+    await run('/copy'); await t.until('that it was not is seen too', () => seen('Clipboard unavailable.'), 2000);
+    t.quiet = true; // the browser writes each 409 down
+    let reply = { status: 409, json: { result: 'refused', why: 'Wait for Pi, queued messages, agents and goals to finish first.' } };
+    await page.route('**/sessions/*/reload', (route) => route.fulfill(reply));
+    await run('/reload'); await t.until('why Pi does not reload is seen', () => seen('Wait for Pi, queued messages, agents'), 2000);
+    reply = { json: { result: 'requested' } };
+    await run('/reload'); await t.until('that Pi was asked to is seen', () => seen('Reload requested.'), 2000);
+    ok('nothing was sent to Pi', !pi.got.length);
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;

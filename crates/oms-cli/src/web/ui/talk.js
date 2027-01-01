@@ -47,15 +47,15 @@ function typed(text) {
   return { text, names: [] };
 }
 
-async function copyText(text, button) {
+async function copyText(text, button, say = tell) {
   try {
     await navigator.clipboard.writeText(clean(text));
-    tell(desk.tr("Copied to clipboard.", "복사했습니다."));
+    say(desk.tr("Copied to clipboard.", "복사했습니다."));
     if (button) {
       button.replaceChildren(icon("check"));
       setTimeout(() => button.replaceChildren(icon("copy")), 1500);
     }
-  } catch { tell(desk.tr("Clipboard unavailable. Select the text to copy it.", "클립보드를 사용할 수 없습니다. 글을 선택해 복사하세요.")); }
+  } catch { say(desk.tr("Clipboard unavailable. Select the text to copy it.", "클립보드를 사용할 수 없습니다. 글을 선택해 복사하세요.")); }
 }
 
 const action = (name, image, click) => h("button.message-action", { type: "button", title: desk.tr(name), "aria-label": desk.tr(name),
@@ -803,8 +803,14 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     }
     draw();
   }
+  /// What became of a command, by the draft: what is only read aloud is not seen.
+  function say(text) {
+    if (closed || reads() !== false) return tell(text);
+    box.r.said = text;
+    draw();
+  }
   function jumpTurn(el) {
-    if (!el?.isConnected || closed) return tell(desk.tr("Questions changed. Open the list again."));
+    if (!el?.isConnected || closed) return say(desk.tr("Questions changed. Open the list again."));
     peek.textContent = "";
     rememberJump();
     place.follow = false;
@@ -1093,18 +1099,18 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function start(add) {
     const p = project(row.project_id);
-    if (!canStart(p)) { tell(desk.tr("A new session cannot be opened here now.", "지금은 여기서 새 세션을 열 수 없습니다.")); return; }
+    if (!canStart(p)) { say(desk.tr("A new session cannot be opened here now.", "지금은 여기서 새 세션을 열 수 없습니다.")); return; }
     box.closeVoice();
     opening.fresh(p, (s) => { if (typeof add === 'function') add(s); else location.hash = to.session(s.id); });
   }
   async function copyLast() {
     const message = [...list.items.values()].findLast(({ e }) => e.kind === "assistant" && e.text)?.e;
-    if (apart || !message || message.cut) { tell(desk.tr("No complete recent reply to copy. Go to the newest messages.", "복사할 완성된 최근 답변이 없습니다. 최신 메시지로 이동하세요.")); return; }
-    await copyText(message.text);
+    if (apart || !message || message.cut) { say(desk.tr("No complete recent reply to copy. Go to the newest messages.", "복사할 완성된 최근 답변이 없습니다. 최신 메시지로 이동하세요.")); return; }
+    await copyText(message.text, null, say);
   }
   function jumpTo(key, query, control) {
     const item = list.items.get(key);
-    if (closed || !item?.parts.length) { tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
+    if (closed || !item?.parts.length) { say(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
     if (!control) rememberJump();
     const el = item.parts[0].el;
     if (item.e.kind === "summary") el.querySelector("details").open = true;
@@ -1153,7 +1159,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   const messages = () => Array.from(list.items.values(), ({ e }) => e);
   function openHit(hit) {
     if (hit.boot !== row?.boot || replaced || closed) {
-      tell(desk.tr("Session changed. Search again.", "세션이 바뀌었습니다. 다시 검색하세요."));
+      say(desk.tr("Session changed. Search again.", "세션이 바뀌었습니다. 다시 검색하세요."));
       return;
     }
     pendingHit = null;
@@ -1533,13 +1539,14 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   function branch() {
     const prompts = messages().filter((e) => e.kind === "user" && e.text && !e.cut).reverse();
     const p = project(row.project_id);
-    const dialog = desk.sheet("Branch into new draft", h("p.quiet", null, desk.tr("Choose a prompt to edit in a new session. Copies loaded conversation text before it, not Pi’s internal history, tools, files or attachments. Nothing is sent.", "새 세션에서 고칠 프롬프트를 고르세요. 그 앞의 불러온 대화 글만 복사하며 Pi 내부 기록, 도구, 파일, 첨부는 복사하지 않습니다. 보내는 것은 없습니다.")),
+    const status = h("p.quiet", { role: "status" });
+    const dialog = desk.sheet("Branch into new draft", status, h("p.quiet", null, desk.tr("Choose a prompt to edit in a new session. Copies loaded conversation text before it, not Pi’s internal history, tools, files or attachments. Nothing is sent.", "새 세션에서 고칠 프롬프트를 고르세요. 그 앞의 불러온 대화 글만 복사하며 Pi 내부 기록, 도구, 파일, 첨부는 복사하지 않습니다. 보내는 것은 없습니다.")),
       h("div.desk-list", null, prompts.map((e) => desk.rawTool(e.text.slice(0, 150), () => {
         if (!canStart(p) || !writable() || list.items.get(e.id)?.e !== e) return;
         const all = messages();
         const context = desk.transcript(all.slice(0, all.indexOf(e)));
         const draft = (context ? `Previous conversation for reference only (loaded text):\n\n${context}\n\nNew request:\n` : "") + clean(e.text);
-        if (new TextEncoder().encode(draft).length > box.limit) { tell(desk.tr("Too much text for a draft. Choose an earlier prompt.", "초안으로 쓰기에 너무 깁니다. 더 앞의 프롬프트를 고르세요.")); return; }
+        if (new TextEncoder().encode(draft).length > box.limit) { status.textContent = desk.tr("Too much text for a draft. Choose an earlier prompt.", "초안으로 쓰기에 너무 깁니다. 더 앞의 프롬프트를 고르세요."); return; }
         dialog.close();
         opening.fresh(p, (s) => { space.rememberBranch(id, e.id, s.id); if (write(s.id, draft, null, s.boot)) location.hash = to.session(s.id); });
       }))), !prompts.length && note("quiet", desk.tr("No complete prompt loaded.", "불러온 완성된 프롬프트가 없습니다.")));
@@ -1573,7 +1580,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       },
       open({ e }, query) {
         const item = list.items.get(e.id);
-        if (closed || item?.e !== e) { tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
+        if (closed || item?.e !== e) { say(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
         jumpTo(e.id, query);
         // Don't retain trimmed message bodies or take a new reading anchor on each step.
         if (query && hits.length > 1) {
@@ -1593,7 +1600,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         const next = (found.at + by + ids.length) % ids.length;
         if (!original.has(list.items.get(ids[next])?.e)) {
           event.currentTarget.blur();
-          found = null; draw(); tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return;
+          found = null; draw(); say(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return;
         }
         found.at = next;
         jumpTo(ids[next], query, event.currentTarget);
@@ -1687,12 +1694,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     draw();
   }
   async function reloadPi() {
-    if (!writable() || row.state !== "idle" || row.compacting || finishing) return tell(desk.tr("Wait for Pi to be idle.", "Pi 작업이 끝나면 다시 실행하세요."));
+    if (!writable() || row.state !== "idle" || row.compacting || finishing) return say(desk.tr("Wait for Pi to be idle.", "Pi 작업이 끝나면 다시 실행하세요."));
     finishing = true;
     try {
-      await act(`${path}/reload`, { boot: row.boot, turn: row.turn });
-      tell(desk.tr("Reload requested. Pi will reload only if still idle.", "리로드를 요청했습니다. Pi가 계속 대기 중일 때만 적용됩니다."));
-    } catch (e) { tell(e.message); }
+      const reply = await act(`${path}/reload`, { boot: row.boot, turn: row.turn });
+      say(reply.result !== "requested" ? desk.reason(reply.why) : desk.tr("Reload requested. Pi will reload only if still idle.", "리로드를 요청했습니다. Pi가 계속 대기 중일 때만 적용됩니다."));
+    } catch (e) { say(e.message); }
     finally { finishing = false; if (!closed) look(); }
   }
   const commands = new Map([
@@ -2638,7 +2645,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           if (place.pane !== pane) window.scrollTo({ top: 0, left: 0, behavior: "instant" });
         } catch (err) {
           unsplit(); draw();
-          tell(`${desk.tr("Could not open split chat", "분할 대화를 열지 못했습니다")}: ${err.message}`);
+          say(`${desk.tr("Could not open split chat", "분할 대화를 열지 못했습니다")}: ${err.message}`);
           return;
         }
       }
@@ -2692,7 +2699,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           if (earlier && !paged && searched < FAR) { searched++; page(); }
           else {
             landing = null;
-            if (query) tell(desk.tr("This result is outside the loaded history. Load earlier messages and search again.", "검색 결과가 불러온 대화 범위 밖에 있습니다. 이전 메시지를 불러온 뒤 다시 검색하세요."));
+            if (query) say(desk.tr("This result is outside the loaded history. Load earlier messages and search again.", "검색 결과가 불러온 대화 범위 밖에 있습니다. 이전 메시지를 불러온 뒤 다시 검색하세요."));
           }
         }
       }
