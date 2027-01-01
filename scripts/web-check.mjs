@@ -2677,6 +2677,13 @@ esac
     await settings.click();
     await panel.locator('.share-screen').click();
     await page.getByRole('button', { name: 'Freeze and edit' }).click();
+    const excerpt = page.locator('#desk .shell-excerpt'), why = page.getByLabel('Question for Pi');
+    await excerpt.fill('demo $ trimmed'); await why.fill('Why does it wait?');
+    const look = (state) => page.evaluate((to) => { Object.defineProperty(document, 'visibilityState', { value: to, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }, state);
+    await look('hidden'); await sleep(300); await look('visible'); await sleep(300);
+    ok('a look at another window keeps the edited excerpt and its question', await why.count() === 1 && await why.inputValue() === 'Why does it wait?' && await excerpt.inputValue() === 'demo $ trimmed');
+    page.once('dialog', d => d.dismiss()); await why.press('Escape'); await sleep(100);
+    ok('Escape asks before they are dropped', await why.count() === 1 && await why.inputValue() === 'Why does it wait?');
     await page.locator('#desk').getByRole('button', { name: 'Add to draft', exact: true }).click();
     await t.until('frozen terminal text can be drafted without sending', async () => (await page.locator('.write textarea').inputValue()).includes('demo $') && !pi.got.length);
     await settings.click();

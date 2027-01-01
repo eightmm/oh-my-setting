@@ -940,12 +940,17 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       && side.allowed && side.open && side.tab === "terminal" && side.pane === pane && side.frame && !side.past
       && !side.error && !side.busy && document.visibilityState === "visible";
     if (!valid()) return;
+    // The same shell for the same login: what hides it or cuts it off for a while does not take the words of the user.
+    const same = () => row?.boot === boot && row.project_id === project && writable() && side.allowed && side.open && side.pane === pane;
     const selection = side.display?.selection();
+    let frozen;
+    const edited = () => Boolean(question.value.trim()) || (!output.readOnly && output.value !== frozen);
     const output = h("textarea.shell-excerpt", { "aria-label": desk.tr("Terminal excerpt", "터미널 내용"), spellcheck: "false", autocomplete: "off", readonly: !selection });
     const question = h("textarea", { rows: 2, maxlength: 4096, autocomplete: "off", "aria-label": desk.tr("Question for Pi", "Pi에 할 질문"), placeholder: desk.tr("What should Pi check?") });
     const status = h("p.quiet", { role: "status" });
     const freeze = desk.tool("Freeze and edit", () => {
       output.readOnly = false;
+      frozen = output.value;
       freeze.hidden = true;
       if (transfer) transfer.disabled = false;
       check();
@@ -964,14 +969,16 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     }
     output.oninput = question.oninput = check;
     const send = desk.tool("Send snapshot to Pi", () => {
-      if (!valid() || !dialog.open || !output.isConnected) return;
+      if (!dialog.open || !output.isConnected) return;
+      if (!valid()) { status.textContent = desk.tr("The terminal is not connected. Copy the text or try again.", "터미널이 연결되어 있지 않습니다. 내용을 복사하거나 다시 시도하세요."); return; }
       const text = check();
       if (!text) return;
       if (box.shareScreen(text, row.state === "working" ? when : "now")) dialog.close();
       else status.textContent = desk.tr("Not sent. Check chat and browser storage, or shorten the excerpt.", "보내지 않았습니다. 대화와 브라우저 저장 공간을 확인하거나 인용 내용을 줄이세요.");
     }, !selection);
     const draft = desk.tool(desk.tr("Add to draft", "초안에 추가"), () => {
-      if (!valid() || !dialog.open) return;
+      if (!dialog.open) return;
+      if (!valid()) { status.textContent = desk.tr("The terminal is not connected. Copy the text or try again.", "터미널이 연결되어 있지 않습니다. 내용을 복사하거나 다시 시도하세요."); return; }
       const text = check();
       if (text && side.compose(text)) dialog.close();
       else status.textContent = desk.tr("Draft unavailable", "초안에 추가할 수 없습니다");
@@ -984,8 +991,10 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     freeze.hidden = Boolean(selection);
     const dialog = desk.sheet("Share terminal with Pi", h("p.quiet", null, desk.tr("Only the frozen text is sent. Remove secrets first. Pi keeps the message in chat history.")),
       h("b", null, side.owner), output, question, status, h("div.tools", null, freeze, draft, transfer, send));
+    dialog.oncancel = (e) => { if (edited() && !confirm(desk.tr("Discard your edits?"))) e.preventDefault(); };
     let shown;
     const preview = (frame) => {
+      if ((!frame || !valid()) && dialog.open && output.isConnected && edited() && same()) return;
       if (!frame || !valid() || !dialog.open || !output.isConnected) {
         if (side.previewScreen === preview) side.previewScreen = null;
         if (output.isConnected && dialog.open) dialog.close();
@@ -998,6 +1007,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     dialog.addEventListener("close", () => { if (side.previewScreen === preview) side.previewScreen = null; }, { once: true });
     if (selection) {
       output.value = clean(selection);
+      frozen = output.value;
       check();
     } else preview(side.frame);
   };
