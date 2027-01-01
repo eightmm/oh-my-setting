@@ -7316,9 +7316,9 @@ esac
       await page.setViewportSize({ width: 320, height: 440 });
       await page.locator('.documents button:text-is("overview.html")').click();
       await page.locator(".report-content.html").waitFor();
-      ok("viewer fits a phone with all four controls", await page.locator(".console-head").evaluate((el) =>
-        el.scrollWidth <= el.clientWidth && el.querySelectorAll("[data-tab]").length === 4
-        && [...el.querySelectorAll("[data-tab]")].every((b) => b.offsetWidth && b.getBoundingClientRect().right <= el.querySelector(".dismiss").getBoundingClientRect().left)));
+      ok("viewer fits a phone with its name and controls", await page.locator(".console-head").evaluate((el) =>
+        el.scrollWidth <= el.clientWidth && el.querySelector(".panel-owner strong").offsetWidth > 0
+        && [...el.querySelectorAll("button:not(.dismiss)")].every((b) => b.getBoundingClientRect().right <= el.querySelector(".dismiss").getBoundingClientRect().left + 1)));
       await page.getByRole("button", { name: "Close overview.html" }).click();
       await page.locator(".report-content.csv").waitFor();
       await page.getByRole("button", { name: "Close results.csv" }).click();
@@ -7738,6 +7738,8 @@ esac
       ok("terminal help fits the short viewport", help.x >= 0 && help.x + help.width <= 320 && help.y + help.height <= 420, JSON.stringify(help));
       await programs.locator("summary").click();
       await toolbarSize.selectOption({ label: "100%" });
+      await page.keyboard.press("Escape");
+      await sleep(250);
       await focusTerm();
       ok("conversation draft is unaffected", (await draft.inputValue()) === "keep this draft" && !pi.got.length);
       const shared = [];

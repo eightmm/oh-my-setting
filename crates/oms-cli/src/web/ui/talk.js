@@ -1335,8 +1335,11 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         },
         finishTool(tab, restore) {
           if (split !== board) return;
+          // Taking the split away moves the draft in the page, and that drops its focus.
+          const typing = document.activeElement === box.el;
           unsplit(); draw(true);
-          if (restore) requestAnimationFrame(() => {
+          if (typing) box.el.focus({ preventScroll: true });
+          else if (restore) requestAnimationFrame(() => {
             if (closed || split || (document.activeElement !== document.body && !document.activeElement.closest('.talk > .top'))) return;
             const target = document.querySelector(`.top [data-tab="${tab}"]`);
             (target?.offsetWidth ? target : document.querySelector('.top [data-tab=agents]'))?.focus({preventScroll:true});
