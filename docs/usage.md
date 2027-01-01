@@ -285,9 +285,11 @@ in the offline sandbox, without the worker's ignored build files. This is not
 an independent model review. Neither the command nor its output should contain
 secrets: corrections can include the command and a quoted tail of a failure.
 
-`status: succeeded` describes the worker. For this mode, only `submission:
-reviewable` means a complete patch passed the check without a reported blocker.
-`oms run` exits nonzero otherwise. Check the actual diff, tests, scope and risks;
+`status: succeeded` describes the worker. For this mode, only
+`submission: reviewable` means a complete patch passed the check without a
+reported blocker. Resubmitting an already reviewable patch without a change
+is `unchanged`, not proof of a correction. `oms run` exits nonzero unless the
+submission is reviewable. Check the actual diff, tests, scope and risks;
 a green command cannot prove the criteria. There is no automatic apply, PR or merge.
 For a specific gap send only the correction with the run ID. The patch, criteria
 and command carry over; OMS resumes the conversation when possible. Web asks you

@@ -3002,6 +3002,8 @@ fn a_development_handoff_checks_only_the_patch_and_keeps_the_contract_on_correct
         ("verify", Value::Null),
         ("acceptance", json!(" ")),
         ("acceptance", json!("x".repeat(4097))),
+        ("acceptance", json!("password=hunter2")),
+        ("verify", json!("echo [redacted]")),
     ] {
         let mut wrong = ask.clone();
         wrong[key] = bad;
@@ -3041,6 +3043,12 @@ fn a_development_handoff_checks_only_the_patch_and_keeps_the_contract_on_correct
         assert_eq!(fixed["verified"]["command"], verify);
         assert_eq!(fixed["submission"], "reviewable", "{fixed}");
         assert_eq!(c.wait(id.as_str().unwrap())["verdict"], "superseded");
+        let noop = c.finish(
+            "please fix another case FAKE=look",
+            json!({"continue_run":fixed["id"]}),
+        );
+        assert_eq!(noop["verified"]["passed"], true);
+        assert_eq!(noop["submission"], "unchanged");
     }
     let blocked = c.finish("FAKE=userquestion", json!({"continue_run":fixed["id"]}));
     assert_eq!(blocked["submission"], "blocked");
@@ -3075,6 +3083,38 @@ fn a_development_handoff_checks_only_the_patch_and_keeps_the_contract_on_correct
     ]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("handoff: no_patch"));
+}
+
+#[test]
+fn a_development_handoff_never_turns_cancellation_or_timeout_into_a_free_retry() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\nworkers = 1\n");
+    let mut c = rig.serve();
+    let root = "b".repeat(32);
+    let mut request = json!({"provider":"claude","request_root":root,"action":"delegate","mode":"write","verify":"true","acceptance":"change a.txt"});
+    let id = c.run("FAKE=editgate", request.clone());
+    eventually("worker edited its copy", || {
+        rig.home.join("edited").exists()
+    });
+    c.call("agent.cancel", json!({"id":id})).unwrap();
+    let stopped = c.wait(&id);
+    assert_eq!(stopped["status"], "cancelled");
+    assert_eq!(stopped["submission"], "worker_failed");
+    assert!(stopped["patch"].is_string());
+    let denied = c.finish(
+        "finish it",
+        json!({"continue_run":id,"request_root":"d".repeat(32)}),
+    );
+    assert_eq!(denied["request_root"], root);
+    assert_eq!(denied["error"]["kind"], "limit_reached");
+    assert_eq!(denied["submission"], "worker_failed");
+    request["request_root"] = json!("a".repeat(32));
+    request["timeout_secs"] = json!(2);
+    let timeout = c.finish("FAKE=editgate", request);
+    assert_eq!(timeout["status"], "timed_out");
+    assert_eq!(timeout["submission"], "worker_failed");
+    assert!(timeout["handoff"].as_str().unwrap().contains("patch kept"));
+    assert_eq!(rig.model_calls().len(), 2);
 }
 
 #[test]

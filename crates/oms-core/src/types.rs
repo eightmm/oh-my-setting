@@ -761,6 +761,9 @@ pub struct RunRecord {
     pub pending_verify: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<String>,
+    /// A requested revision merely resubmitted an already reviewable tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged_submission: bool,
     pub owner: Option<ProcessId>,
     pub child: Option<ProcessId>,
     /// What the caller added while the run was queued or at work, and how far
@@ -851,7 +854,9 @@ impl RunRecord {
     /// A report can flag a blocker, never certify a patch.
     fn submission_issue(&self) -> Option<&'static str> {
         self.acceptance.as_ref()?;
-        if self
+        if !self.status.is_live() && self.status != RunStatus::Succeeded {
+            Some("worker_failed")
+        } else if self
             .notes
             .as_ref()
             .is_some_and(|n| n.question.is_some() || !n.unresolved.is_empty())
@@ -865,6 +870,8 @@ impl RunRecord {
             Some("not_checked")
         } else if self.verified.as_ref().is_some_and(|v| !v.passed) {
             Some("check_failed")
+        } else if self.unchanged_submission {
+            Some("unchanged")
         } else {
             None
         }
@@ -873,11 +880,7 @@ impl RunRecord {
     /// About the submitted patch, not approval or the state of the user's tree.
     pub fn handoff(&self) -> Option<&'static str> {
         self.acceptance.as_ref()?;
-        match self.status {
-            RunStatus::Succeeded => Some(self.submission_issue().unwrap_or("reviewable")),
-            s if s.is_live() => None,
-            _ => Some("worker_failed"),
-        }
+        (!self.status.is_live()).then(|| self.submission_issue().unwrap_or("reviewable"))
     }
 
     pub fn check_satisfied(&self) -> bool {
