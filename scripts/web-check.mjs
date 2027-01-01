@@ -1036,6 +1036,10 @@ esac
     await repaint('/machines');
     const map = page.locator('.where');
     await t.until('map identifies stale machines without losing rows', async () => (await map.innerText()).includes('Machine status: older reading') && (await map.locator('[data-key="fold"].work').innerText()).includes('Last: running'));
+    const gone = r => r.abort();
+    await page.route('**/api/v1/**', gone); await repaint('/machines');
+    await t.until('a lost connection is told once, not for each of them', async () => (await t.main()).includes('No connection') && !await map.locator('.failed').count(), 5000);
+    await page.unroute('**/api/v1/**', gone); await repaint('/overview'); await repaint('/machines');
     await page.route('**/api/v1/jobs', unavailable);
     await page.reload();
     await t.until('missing jobs and machines leave Pi rows visible', async () => (await map.innerText()).includes('Remote jobs: unavailable') && (await map.innerText()).includes('Machine status: unavailable') && await map.locator('.work[data-tool=pi]').count() > 0);
@@ -4521,6 +4525,39 @@ esac
     ok('nothing was sent to Pi', !pi.got.length);
     return [home, f];
   },
+  /// A refusal that gives its reason is not told as an unknown end; a copy that failed is seen on its button.
+  async reasonKept(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t, why = 'this conversation is open in two Pi processes'; t.quiet = true;
+    pi.control = () => ({ result: 'models', ok: true, model: 'local/first', effort: 'low', models: [{ model: 'local/first', levels: ['low', 'high'] }] });
+    pi.put({ model: 'local/first', effort: 'low', selectable: true }); pi.say('assistant', 'A reply to copy.'); await t.says('A reply to copy.');
+    let refuse = true; for (const path of ['choose', 'swarm']) await page.route(`**/${path}`, (r) => refuse ? r.fulfill({ status: 409, json: { error: { kind: 'refused', message: why } } }) : r.abort());
+    const choose = async () => { await page.locator('.talk > .top .model-pick').click(); const picker = page.locator('#model-picker:popover-open'); await picker.locator('[data-field="effort"]').selectOption('high'); await picker.getByText('Apply', { exact: true }).click(); };
+    await choose(); await t.until('a refused model says why', async () => { const text = await t.main(); return text.includes(why) && !text.includes('No confirmation'); }, 3000);
+    await page.getByRole('button', { name: 'Dismiss' }).click(); refuse = false; await sleep(300);
+    await choose(); await t.until('a lost one is still not called sure', async () => (await t.main()).includes('No confirmation'), 3000);
+    refuse = true; await page.locator('.write textarea').first().fill('/swarm messages'); await page.keyboard.press('Enter');
+    await t.until('the board says why it cannot be loaded', async () => { const text = await page.locator('#desk').innerText(); return text.includes(why) && text.includes('Cannot load the board'); }, 3000);
+    await page.locator('#desk').getByRole('button', { name: 'Close' }).first().click();
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw Error('denied'); } }, configurable: true }));
+    const copy = page.getByRole('button', { name: 'Copy reply as Markdown' }).last(), drawn = () => copy.locator('svg').innerHTML(), before = await drawn();
+    await copy.evaluate((e) => e.click()); await sleep(200); const failed = await drawn(); await sleep(1700);
+    ok('a failed copy is seen on its button, for a moment', failed !== before && await drawn() === before);
+    return [home, f];
+  },
+  /// What became of the last button of a phone's page is not behind the bar at its foot.
+  async outcomeSeen(browser) {
+    const { home, one } = seeded(), code = await home.up('--terminal'), f = await front(home, []);
+    const t = await Tab.open(browser, f.base, code, { viewport: { width: 390, height: 780 } }), { page } = t; t.quiet = true;
+    const project = (await t.api('/projects')).projects.find((p) => p.root === one).id;
+    let answer; await page.route('**/pin', async (r) => { await answer?.promise; return r.fulfill({ status: 409, json: { error: { kind: 'refused', message: 'the list is being written' } } }); });
+    await t.go(`#/project/${project}`); const pin = page.getByRole('button', { name: 'Pin project' });
+    const press = async () => { await pin.waitFor(); await page.evaluate(() => scrollTo(0, 1e6)); await sleep(200); await pin.evaluate((e) => e.click()); };
+    const seen = () => page.evaluate(() => { const e = document.querySelector('[data-key="told list"] .note'), r = e?.getBoundingClientRect(); return Boolean(r && e.contains(document.elementFromPoint(r.x + 20, r.y + 4)) && e.contains(document.elementFromPoint(r.x + 20, r.bottom - 4))); });
+    await press(); await t.until('why it was not pinned is in sight', async () => (await t.main()).includes('the list is being written') && await seen(), 3000);
+    answer = Promise.withResolvers(); await press(); await sleep(200); await page.evaluate(() => scrollTo(0, 0)); await sleep(200); answer.resolve(); await sleep(500);
+    ok('who scrolled on meanwhile is left there', await page.evaluate(() => scrollY) === 0, await page.evaluate(() => scrollY));
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
@@ -5828,6 +5865,9 @@ esac
     await t.until('a new diff resets marks but not the same-branch form', async () => (await dialog.textContent()).includes('+Different preview') && !await dialog.locator('.review-nav [aria-pressed=true]').count() && await subject.inputValue() === 'Keep this title');
     // Simulate the write and a new checkout without changing a branch or calling GitHub.
     const branchName = dialog.getByPlaceholder('oms/new-branch');
+    let asked = 0; const count = (d) => { asked++; d.dismiss(); };
+    page.on('dialog', count); await choose('Create & switch'); page.off('dialog', count);
+    ok('a branch without a name is not asked about: its field waits for one', !asked && await branchName.evaluate((e) => e === document.activeElement) && (await dialog.innerText()).includes('Fill in this field first.'), asked);
     await branchName.fill('oms/test-form');
     await page.route('**/studio', r => r.fulfill({ json: { output: 'Simulated branch switch' } }), { times: 1 });
     page.once('dialog', d => d.accept()); await choose('Create & switch');
@@ -7323,13 +7363,22 @@ esac
     ok("a link says where it leads", (await t.text('.entries a[href="https://docs.example.invalid/a?b=1"]')) === "the guide docs.example.invalid");
     await t.until("the end is followed still", async () => (await t.gap()) < 5);
     await t.look("written");
-    // On paper nothing stands over the lines of each sheet, and no line of code is cut.
+    // On paper nothing stands over the lines of each sheet, and no code or table is cut, as there is no scrolling.
+    await page.locator('.report .listing button[aria-pressed=false]').evaluateAll((all) => all.forEach((b) => b.click()));
     const screen = page.viewportSize(); await page.setViewportSize({ width: 794, height: 1123 }); await page.emulateMedia({ media: "print" });
     const onPaper = () => page.evaluate(() => [[...document.querySelectorAll("body *")].filter((e) => e.checkVisibility() && getComputedStyle(e).position === "fixed").map((e) => e.className),
-      [...document.querySelectorAll(".report pre")].filter((e) => e.scrollWidth > e.clientWidth).length]);
+      [...document.querySelectorAll(".report :is(pre, .wide)")].filter((e) => e.scrollWidth > e.clientWidth || e.scrollHeight > e.clientHeight).length]);
+    await page.evaluate(() => { const at = document.querySelector(".report .wide"), big = at.cloneNode(true), row = big.querySelector("tbody tr"); big.id = "big"; big.classList.add("tall"); row.replaceChildren(...Array.from({ length: 12 }, () => { const cell = document.createElement("td"); cell.textContent = "a measured value"; return cell; })); row.after(...Array.from({ length: 60 }, () => row.cloneNode(true))); at.after(big); });
     ok("a printed chat is whole", JSON.stringify(await onPaper()) === "[[],0]", JSON.stringify(await onPaper()));
+    await page.evaluate(() => document.getElementById("big").remove());
     await t.go("#/projects");
     ok("and so is another page", JSON.stringify(await onPaper()) === "[[],0]", JSON.stringify(await onPaper()));
+    if (browser.browserType().name() === "chromium") {
+      const sheets = (await page.pdf({ format: "A4" })).toString("latin1").match(/\/Type\s*\/Page\b/g).length;
+      ok("a short page takes one sheet", sheets === 1, String(sheets));
+    }
+    const ink = (theme) => page.evaluate((theme) => { const root = document.documentElement.dataset, was = root.theme; root.theme = theme; const { color } = getComputedStyle(document.querySelector("#main h1")); root.theme = was; return color; }, theme);
+    ok("a dark theme is printed with dark letters", await ink("dark") === await ink("light"), await ink("dark"));
     await page.emulateMedia({ media: null }); await page.setViewportSize(screen); await t.go("#/session/s-open"); await t.says("The energy");
     // The colours of code, on what is behind them.
     for (const colorScheme of ["light", "dark"]) {

@@ -566,7 +566,6 @@ button.omitted { margin-left: auto; min-height: 44px; white-space: nowrap; color
 .week { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 2px 24px; margin-top: 10px; color: var(--dim); font-size: 13px; }
 .week b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
 .login .age { font-weight: 400; font-size: 12px; }
-@media (min-width: 701px) { .home .login { gap: 8px; } }
 .home .login progress { height: 8px; }
 @media (min-width: 701px) {
   .home .logins { display: flex; flex-wrap: wrap; gap: 10px; }
@@ -2390,10 +2389,16 @@ body:has(main > .with-console > .console.expanded, .split-tool.chosen .console.e
 }
 /* What stays in place while one scrolls is printed on each sheet, over its lines. */
 @media print {
+  /* Browsers leave out the dark ground, and the light letters of a chosen dark theme are hard to read on paper. */
+  :root[data-theme] { color-scheme: light; }
+  .in, .talk { min-height: 0; }
   .links, .turn-rail { display: none; }
   .talk > .top { position: static; }
-  .one > header .task { max-height: none; }
-  .report pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* Paper does not scroll: what is long takes more sheets, and what is wide more lines. */
+  #main :not(img) { max-height: none; }
+  .report pre, .listing pre.numbered { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .wide table { width: 100%; }
+  .wide :is(th, td) { word-break: normal; overflow-wrap: anywhere; }
 }
 
 /* What is chosen is told by colour alone: with the colours of the system it needs them by name. */

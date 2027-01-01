@@ -69,7 +69,7 @@ export function swarmFeed(path, boot, current) {
       }
       const r = await act(`${path}/swarm`, { boot });
       if (!alive()) return;
-      if (r.result !== "feed") throw Error();
+      if (r.result !== "feed") throw Object.assign(Error(r.why ?? ""), { told: true });
       from = r.from;
       if (record?.text && from === record.from && r.posts.some(p => p.peer === from && p.id === record.id && p.mention === record.target)) record.local = true;
       members = r.limited ? [] : r.members;
@@ -93,9 +93,9 @@ export function swarmFeed(path, boot, current) {
       list.replaceChildren(...r.posts.slice().reverse().map((p) => h("article", null,
         h("small", null, p.peer === r.from ? tr("This Pi", "이 Pi") : tag(p.peer), " → ", p.mention === r.from ? tr("@you", "@나") : tag(p.mention), " · ", stamp(p.at)), h("p.words", null, p.text))));
       status.textContent = receipt() || (r.posts.length ? '' : tr('No posts yet', '게시글이 없습니다'));
-    } catch {
+    } catch (e) {
       members = [];
-      status.textContent = [receipt(), tr('Cannot load the board. Check Pi and refresh.', '게시판을 불러올 수 없습니다. Pi를 확인하고 새로고침하세요.')].filter(Boolean).join(' · ');
+      status.textContent = [receipt(), e.told && e.message, tr('Cannot load the board. Check Pi and refresh.', '게시판을 불러올 수 없습니다. Pi를 확인하고 새로고침하세요.')].filter(Boolean).join(' · ');
     } finally { busy = false; controls(); }
   }
   function receipt() {

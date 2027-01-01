@@ -177,6 +177,7 @@ export class Actions {
     this.said = null;
     this.draw();
     let done = null;
+    const place = () => `${globalThis.location?.hash} ${globalThis.scrollY}`, from = place();
     try {
       done = await act(`${this.path}/${verb}`, value);
       const said = tell(done);
@@ -190,6 +191,10 @@ export class Actions {
     }
     this.busy = null;
     this.checkStatus();
+    // It stands below its button, which can be the last of a phone's page. Who went on is left alone.
+    if (this.said) setTimeout(() => {
+      if (from === place()) document.querySelector?.(`[data-key="told ${at}"]`)?.scrollIntoView?.({ block: "nearest" });
+    }, 60);
     return done;
   }
 
