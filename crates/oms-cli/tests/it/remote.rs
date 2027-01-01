@@ -6509,6 +6509,11 @@ fn live_logs_read_both_streams_without_waiting_or_trusting_old_queue_paths() {
         ),
     );
     let args = |id| ["jobs", "--machine", "lab", "--log", id];
+    // Clap can waive a required --gpus when it conflicts with --log.
+    for flag in ["--gpu-type", "--vram-gb"] {
+        let r = rig.cli(&["jobs", "--machine", "lab", "--log", "7", flag, "16"]);
+        assert_eq!(r.status.code(), Some(2), "{flag}: {r:?}");
+    }
     let logs = rig.json(&args("running"));
     let text = logs["text"].as_str().unwrap();
     for needle in [

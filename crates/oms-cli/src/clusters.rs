@@ -14,7 +14,7 @@ pub struct Jobs {
     #[arg(long, value_name = "NAME")]
     machine: Option<String>,
     /// Read both live log tails once. Use an exact job/task ID, or running for a sole running job.
-    #[arg(long, value_name = "JOB", requires = "machine", conflicts_with_all = ["failed", "since", "gpus", "cpus", "memory_gb", "hours", "data", "build_cache", "command"])]
+    #[arg(long, value_name = "JOB", requires = "machine", conflicts_with_all = ["failed", "since", "gpus", "gpu_type", "vram_gb", "cpus", "memory_gb", "hours", "data", "build_cache", "command"])]
     log: Option<String>,
     /// Only jobs that failed, timed out or broke.
     #[arg(long)]
