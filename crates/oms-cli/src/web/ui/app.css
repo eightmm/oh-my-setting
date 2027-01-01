@@ -1003,6 +1003,14 @@ main:has(> .with-splits) { max-width: none; padding: 0; container: conversations
 main > [data-key=lost] .note { display: flex; align-items: center; gap: 10px; margin: 0; padding: 4px 10px; font-size: 14px; line-height: 19px; }
 main > [data-key=lost] button { flex: none; margin-left: auto; min-height: 44px; }
 main:has(> [data-key=lost]:not(:empty)) > .with-console { margin-top: 0; }
+/* A chat stands at its end, far below this line. Its header sticks under it, but on a phone in the bar. */
+main:has(> [data-key=lost]:not(:empty)):has(.talk):not(:has(> .with-splits)) {
+  > [data-key=lost] { position: sticky; top: var(--bar); z-index: 5; background: var(--page); }
+  @media (min-width: 1001px) {
+    > [data-key=lost] { height: 52px; overflow: hidden; }
+    .talk > .top { top: 52px; }
+  }
+}
 .grid-grip { display: none; position: absolute; grid-column-start: 2; grid-row-start: 2; inset: 0 auto 8px -8px; width: 8px; z-index: 4; cursor: col-resize; touch-action: none; }
 .grid-grip::before { content: ''; position: absolute; inset: calc(50% - 22px) 2px; border-radius: 3px; background: var(--line); }
 .grid-grip:is(:hover,:focus-visible,:active)::before { background: var(--accent); }

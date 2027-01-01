@@ -3578,6 +3578,27 @@ esac
     return [home, f];
   },
 
+  async lostLine(browser) {
+    const { home, f, t } = await talking(browser); const { page } = t;
+    const box = page.locator(".write textarea").first();
+    await box.fill("half a thought"); t.quiet = true;
+    await page.context().setOffline(true);
+    await t.until("a lost connection is told in a chat", async () => (await t.main()).includes("No connection for"), 20_000);
+    // What of the line, the header and the field is under something else, or cut.
+    for (const [width, height, big] of [[1280, 740], [1000, 740], [390, 740], [320, 600], [390, 740, true]]) {
+      await page.setViewportSize({ width, height }); await page.evaluate((big) => { document.documentElement.style.fontSize = big ? "140%" : ""; }, big); await sleep(200);
+      const got = await page.evaluate(() => { scrollTo(0, 1e6); const line = document.querySelector("main > [data-key=lost]");
+        const under = [...document.querySelectorAll("main > [data-key=lost] button, main > [data-key=lost] span, .talk > .top button, .write textarea")].filter((e) => { const r = e.getBoundingClientRect(); return e.offsetWidth && !e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); }).map((e) => e.ariaLabel || e.textContent);
+        if (line.scrollHeight > line.clientHeight + 1) under.push(`cut ${line.scrollHeight} of ${line.clientHeight}`);
+        return under.join() || (scrollY > 0 && document.documentElement.scrollWidth <= innerWidth ? "nothing" : "no place"); });
+      ok(`it is in sight and hides nothing at ${width}${big ? " with large text" : ""}`, got === "nothing", got);
+      if (opt.out) await page.screenshot({ path: join(opt.out, `lost-${width}${big ? "-big" : ""}.png`) });
+    }
+    await page.context().setOffline(false);
+    await t.until("and it goes by itself", async () => !(await t.main()).includes("No connection for"), 40_000);
+    t.quiet = false;
+    return [home, f];
+  },
   async wayBox(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
     let refuse = false, wait = 600; const sent = [];
