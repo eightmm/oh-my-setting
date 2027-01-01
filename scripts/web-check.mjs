@@ -4756,6 +4756,28 @@ esac
     return [home];
   },
 
+  /// With the colours of the system a bar is still a bar, and what is chosen still stands out.
+  async systemColours(browser) {
+    const { home } = seeded(), code = await home.up();
+    const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t; await page.emulateMedia({ forcedColors: 'active' });
+    // The colours along the middle of something, from left to right.
+    const along = async (what) => {
+      return page.evaluate(async (bytes) => {
+        const image = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: 'image/png' }));
+        const canvas = Object.assign(document.createElement('canvas'), { width: image.width, height: image.height }), c = canvas.getContext('2d'); c.drawImage(image, 0, 0);
+        return [.1, .97].map((x) => [...c.getImageData(Math.floor(image.width * x), Math.floor(image.height / 2), 1, 1).data].join());
+      }, [...await what.screenshot()]);
+    };
+    const bar = page.locator('progress').first(); await bar.waitFor(); await bar.evaluate((e) => { e.value = 50; });
+    const [full, rest] = await along(bar); ok('a bar shows how much', full !== rest, `${full} ${rest}`);
+    const back = (what) => page.locator(what).first().evaluate((e) => getComputedStyle(e).backgroundColor);
+    ok('the page one is on stands out', await back('.links a[aria-current]') !== await back('.links a:not([aria-current])'));
+    const icon = await page.locator('.links a[aria-current] > .icon').evaluate((e) => [getComputedStyle(e).color, getComputedStyle(e.parentElement).color]); ok('with its sign', icon[0] === icon[1], icon.join(' '));
+    await t.go('#/projects'); await page.locator('.choice button').first().waitFor();
+    ok('so does the chosen filter', await back('.choice [aria-pressed=true]') !== await back('.choice [aria-pressed=false]'));
+    return [home];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
