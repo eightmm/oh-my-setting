@@ -2222,6 +2222,15 @@ esac
       await t.until('returns to same visible file row without dropping selection', async () => await chosen.isChecked() && await row.evaluate(e => e === document.activeElement
         && e.getBoundingClientRect().top >= document.querySelector('.tabs').getBoundingClientRect().bottom && e.getBoundingClientRect().bottom <= innerHeight));
     }
+    // Safari tells late of a piece that is gone: the others in the same notice are still drawn.
+    await page.addInitScript(() => { const Seen = IntersectionObserver; globalThis.IntersectionObserver = class extends Seen { constructor(f, o) { super(f, o); if (o?.rootMargin === "1000px 0px") globalThis.near = f; } }; });
+    await page.reload();
+    const rest = await page.evaluate(async () => {
+      const [{ el }] = (await import("/lines.js")).windowed(["one"], (row) => row.length, (row) => document.createTextNode(row));
+      near([{ target: document.createElement("div"), isIntersecting: false }, { target: el, isIntersecting: true }]);
+      return el.textContent;
+    }).catch((e) => e.message);
+    ok("a piece of a text that is gone does not keep the others empty", rest === "one", rest);
     return [home, f];
   },
 
