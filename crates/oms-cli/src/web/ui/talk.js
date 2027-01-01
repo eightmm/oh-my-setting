@@ -74,6 +74,28 @@ function quote(body, text) {
   return `${clean(text).trim().replace(/^/gm, "> ")}\n\n`;
 }
 
+/// What is selected in the reply being written, and a function that selects it again in what took its place.
+function carry(now) {
+  const selection = document.getSelection?.(), body = now.querySelector(".report"), text = String(selection ?? "");
+  if (!text || !body?.contains(selection.anchorNode) || !body.contains(selection.focusNode)) return null;
+  const ends = [[selection.anchorNode, selection.anchorOffset], [selection.focusNode, selection.focusOffset]], range = document.createRange();
+  range.selectNodeContents(body);
+  const places = ends.map((end) => (range.setEnd(...end), String(range).length));
+  return (body) => {
+    if (!body || (String(selection) === text && ends.every(([node]) => node.isConnected))) return;
+    const [from, to] = places.map((left) => {
+      // Where two texts meet, a selection begins in the second and ends in the first.
+      const begins = left === Math.min(...places), walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+      for (let node; (node = walk.nextNode()); left -= node.length) if (left < node.length || (!begins && left === node.length)) return [node, left];
+      return null;
+    });
+    if (!from || !to) return;
+    selection.setBaseAndExtent(...from, ...to);
+    // Another text there is not what was chosen.
+    if (String(selection).trim() !== text.trim()) selection.removeAllRanges();
+  };
+}
+
 /// Highlight a rendered match without changing Markdown nodes, links or the clipboard selection.
 function showMatch(el, query, owner = el) {
   if (!query || !globalThis.CSS?.highlights || !globalThis.Highlight) return;
@@ -2592,6 +2614,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       // The place of the reader is taken now and set right once all of it is drawn.
       place.code = dock?.code;
       held = place.hold(apart);
+      const reselect = carry(now);
       const came = coming;
       coming = [];
       came.forEach(take);
@@ -2605,6 +2628,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         if (changed && !snapshot.busy && row.state === "idle") refresh(path);
       }
       if (last) current();
+      reselect?.(now.querySelector(".report") ?? [...list.el.querySelectorAll(".assistant .report")].at(-1));
       const failed = error && h("div.failed", null, gone() ? note("warn", desk.tr("This conversation is not open in any Pi now.", "이 대화가 열려 있는 Pi가 없습니다."), elsewhere())
         : silent() ? note("warn", desk.tr("No answer now: ", "지금은 응답이 없습니다: "), error.message, desk.tr(". It is asked again every few seconds.", ". 몇 초마다 다시 확인합니다."))
         : (error.kind !== "network" || !row) && note("bad", row ? desk.tr("Could not refresh: ", "새로고침하지 못했습니다: ") : desk.tr("Could not load this: ", "불러오지 못했습니다: "), error.message, "."),

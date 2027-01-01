@@ -7476,6 +7476,20 @@ esac
       pi.say("assistant", error ? "" : "All done.", error && { error }); pi.put({ state: "idle" });
       await t.until(`how it ended is heard: ${heard}`, async () => (await t.text("#said")) === heard, 4000);
     }
+    const reply = "First words to copy.\n\n- one\n- two to copy\n\nThe end is being", writes = (text) => { pi.live = text && { text, cut: 0 }; pi.touch(); };
+    const chosen = () => page.evaluate(() => String(getSelection()));
+    for (const [words, back] of [["words to", false], ["two to copy", true], ["is being", false]]) {
+      pi.put({ state: "working" }); writes(reply); await t.until("the reply is being written", async () => (await t.text(".now")).includes("is being"));
+      await page.evaluate(([words, back]) => {
+        const walk = document.createTreeWalker(document.querySelector(".now .report"), NodeFilter.SHOW_TEXT);
+        for (let node; (node = walk.nextNode());) { const i = node.data.indexOf(words), ends = [[node, i], [node, i + words.length]]; if (i >= 0) return getSelection().setBaseAndExtent(...ends[+back], ...ends[+!back]); }
+      }, [words, back]);
+      writes(`${reply} written`); await t.until("it grows", async () => (await t.text(".now")).includes("being written"));
+      ok(`what is selected stays so while a reply grows: ${words}`, await chosen() === words, await chosen());
+      writes(null); pi.say("assistant", `${reply} written.`); pi.put({ state: "idle" }); await t.until("it is done", async () => !(await t.text(".now")).includes("being"));
+      ok(`and once it is done: ${words}`, await chosen() === words, await chosen());
+    }
+    await page.evaluate(() => getSelection().removeAllRanges());
     const times = () => page.locator(".entries .who > time").evaluateAll((all) => all.slice(-3).map((e) => e.textContent));
     ok("a message of today shows its time", (await times()).every((x) => /^\d\d:\d\d$/.test(x)), await times());
     await page.clock.setFixedTime(Date.now() + 86_400_000); pi.touch();
