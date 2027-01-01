@@ -1030,7 +1030,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       pick(desk.tr("Monitor · agents and goals", "모니터링 · 에이전트와 목표"), () => { const p = panel("agents"); if (p) p.agentView = "board"; }),
       group && pick(desk.tr("Team board", "상황판"), group.board),
       pick(desk.tr("Focus mode"), () => group ? group.focusOnly(true) : toggleFocus()),
-      pick(desk.tr("Reset layout", "기본 배치"), () => { if (group) group.focusOnly(false); else { side.bottom = false; side.setSplit(undefined); side.close(true); } })),
+      pick(desk.tr("Reset layout", "기본 배치"), () => { if (group) group.resetLayout(); else { side.resetLayout(); side.close(true); } })),
       h("p.quiet", null, desk.tr("No shell starts until you select Terminal.", "터미널을 직접 선택할 때만 셸을 엽니다.")));
   }
   const swarm = () => { side.agentView = "board"; panel("agents"); };
@@ -2507,7 +2507,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       if (last && canResumeDocs()) side.resumeDocs(list.items);
       if (!allowed || dock?.project !== row?.project_id) dock = null;
       if (side.open && row?.boot && !row.twice && !pane && !split) splitChat(null, null, side);
-      if (restoreLayout && row && !error && !side.open && !split) {
+      // What this login may open decides which tools come back, and that is saved again.
+      if (restoreLayout && row && !error && !side.open && !split && reads() !== undefined) {
         const activePane = space.restoreSplit(row, cached("/sessions")?.sessions ?? []);
         if (activePane) splitChat(null, activePane);
       }

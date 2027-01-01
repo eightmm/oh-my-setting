@@ -344,7 +344,9 @@ function insertGroup(group) {
     const panes = old.panes.filter(p => !moved.has(p.id));
     if (panes.length < 2) continue;
     const active = panes.some(p => p.id === old.active) ? old.active : panes[0].id;
-    groups.set(panes[0].id, panes.length === old.panes.length ? old : { panes, active });
+    const stays = t => panes.some(p => p.id === t?.id);
+    groups.set(panes[0].id, panes.length === old.panes.length ? old : { ...old, panes, active,
+      tools: Array.isArray(old.tools) ? old.tools.filter(stays) : undefined, panel: stays(old.panel) ? old.panel : undefined });
   }
   groups.set(group.panes[0].id, group);
   if (groups.size > 16) groups.delete(groups.keys().next().value);
@@ -1194,7 +1196,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     'aria-label': tr('Resize panes', '분할 너비 조절'), title: tr('Drag or use arrow keys · Double-click to reset', '드래그 또는 방향키 · 더블클릭으로 초기화') });
   const preferredRatio = pair?.ratio ?? saved?.ratio;
   let ratio = Number.isFinite(preferredRatio) ? Math.min(.72, Math.max(.28, preferredRatio)) : .5;
+  let shown = ratio; // also while it is dragged, as each draw clears the style
   function tracks(value = ratio, save = false) {
+    shown = value;
     const desk = bar.closest('.with-splits');
     if (!desk) return;
     const room = bar.clientWidth - 8;
@@ -1236,7 +1240,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (!open()) return;
     const target = tabs.contains(document.activeElement) ? document.activeElement : panels.get(focus)?.tab;
     if (tabs.clientWidth) target?.scrollIntoView({ block: "nearest", inline: "nearest" });
-    tracks(); positionPanes();
+    tracks(grip.onpointermove ? shown : ratio); positionPanes();
     // A phone tab can become a visible side panel without a new focus event.
     followChat(focus);
   });
@@ -1427,6 +1431,11 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       },
       handoff: text => handoff(s, text),
       board: showBoard,
+      resetLayout() {
+        for (const chat of chats()) for (const was of Object.values(chat.preferences ?? {})) Object.assign(was, { bottom: false, trayHeight: undefined, loose: undefined });
+        for (const tool of toolPanes()) tool.side.resetLayout();
+        setTiles(undefined);
+      },
       focusOnly(value) { grid.classList.toggle("focused", value); arrange(s.id); primary.changed(); },
       resumeTool() {
         if (currentTool()) return arrange(currentTool().key);
@@ -1518,7 +1527,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     },
     quote(button, text) { destinations(button, text, current, open); },
     mount(slot, talk, controls) {
-      if (grid.parentNode === slot) { if (!grip.onpointermove) tracks(); positionPanes(); return; }
+      if (grid.parentNode === slot) { tracks(grip.onpointermove ? shown : ratio); positionPanes(); return; }
       main = talk;
       resize.observe(main.parentNode);
       for (const event of ['dragstart', 'dragover', 'drop']) main.parentNode.addEventListener(event, movePane, true);

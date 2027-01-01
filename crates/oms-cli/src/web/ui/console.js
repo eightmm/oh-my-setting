@@ -464,6 +464,13 @@ export class Console {
   }
 
   get pair() { return kept.get(this.layout); }
+  /// Back to the usual place and sizes, also in what is kept.
+  resetLayout() {
+    this.stopDrag(true);
+    this.bottom = this.horizontal = this.expanded = false;
+    this.trayHeight = this.loose = undefined;
+    keepPanel(this.layout, { expanded: false, bottom: false, height: undefined, width: undefined, axis: undefined, first: undefined, ratio: undefined });
+  }
   saveTools(tools, tiles, order, cuts) {
     const first = tools[0];
     if (!first) { keepPanel(this.layout, { open:false, expanded:false, workspace:undefined }); return; }
