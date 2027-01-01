@@ -851,7 +851,7 @@ fn closing_a_session_requires_terminal_access_and_never_accepts_a_path() {
     );
     let body = json!({"boot":"a1b2c3d4","turn":3});
     let web = Web::acting(&rig);
-    for op in ["close", "delete"] {
+    for op in ["close", "delete", "reload"] {
         assert_eq!(
             post(&web, &format!("sessions/{S1}/{op}"), &body).status,
             403
@@ -860,13 +860,18 @@ fn closing_a_session_requires_terminal_access_and_never_accepts_a_path() {
     drop(web);
     let mut web = Web::with(&rig, &["--control", "--terminal"]);
     web.log_in();
-    for op in ["close", "delete"] {
+    for op in ["close", "delete", "reload"] {
         let path = format!("sessions/{S1}/{op}");
         assert_eq!(
             post(&web, &path, &with(body.clone(), json!({"path":"no"}))).status,
             400
         );
-        assert_eq!(post(&web, &path, &body).json()["result"], "closing");
+        let expected = if op == "reload" {
+            "requested"
+        } else {
+            "closing"
+        };
+        assert_eq!(post(&web, &path, &body).json()["result"], expected);
         let got = pi.heard();
         assert_eq!(got.last().unwrap()["op"], op);
         assert_eq!(got.last().unwrap()["session"], S1);
@@ -1175,6 +1180,13 @@ fn nothing_that_hides_or_runs_something_gets_to_pi() {
     let reply = post(&web, &send, &with(json!({"text": long})));
     assert_eq!(reply.status, 409);
     assert!(reply.body.contains("/reload") && older.heard().is_empty());
+    for working in [false, true] {
+        let body = with(json!({"text": "한".repeat(22161), "when": "now",
+            "target": {"boot":"a1b2c3d4", "turn":4, "model":"test/model", "working":working}}));
+        let reply = post(&web, &send, &body);
+        assert_eq!(reply.status, 409);
+        assert!(reply.body.contains("/reload") && older.heard().is_empty());
+    }
 }
 
 #[cfg(target_os = "linux")]

@@ -223,6 +223,24 @@ test("pre-prompt compaction waits for the incoming turn to finish", async () => 
 	});
 });
 
+test("targeted and during sends keep the message limit, not the short control line limit", async () => {
+	for (const op of ["targeted", "during"]) await open(async ({ path, ctx, given, emit }) => {
+		if (op === "during") {
+			ctx.isIdle = () => false;
+			await emit("before_agent_start");
+		}
+		const { boot, turn, model, max_text } = await look(path);
+		const send = (text: string, more = {}) => ask(path, { op, boot, turn, model, id: id(33), text, when: "now", ...more });
+		const text = op === "targeted" ? "한".repeat(22161) : '"'.repeat(max_text);
+		assert.equal((await send(text, { turn: turn + 1 }))?.state, "refused");
+		assert.equal((await send("x".repeat(max_text + 1)))?.error?.kind, "failed");
+		assert.equal(given.length, 0);
+		assert.equal((await send(text))?.state, "handed");
+		assert.equal(given.length, 1);
+		assert.ok(given[0][0] === text);
+	});
+});
+
 test("targeted questions refuse a changed model, process, turn or pending queue", async () => {
 	await open(async ({ path, ctx, given }) => {
 		const { boot, turn, model } = await ask(path, { op: "talk" });
@@ -282,6 +300,37 @@ test("web rename checks title and turn without interrupting idle or working Pi",
 		const after = await look(path);
 		assert.deepEqual([after.name, after.state, after.turn], ["작업 중", "working", working.turn]);
 		assert.ok((await rename(change)).error);
+		assert.deepEqual(given, []);
+	});
+});
+
+test("web reload stays on one idle interactive turn and preserves terminal drafts", async () => {
+	await open(async ({ host, path, ctx, given, emit }) => {
+		const { boot, turn } = await look(path);
+		const reload = (more = {}) => ask(path, { op: "reload", boot, turn, ...more });
+		const requests: (() => boolean)[] = [];
+		host.reload = (current) => requests.push(current);
+		assert.equal((await reload()).error.kind, "unsupported");
+		ctx.mode = "tui";
+		assert.ok((await reload({ turn: turn + 1 })).error);
+		assert.ok((await reload({ boot: "old" })).error);
+		ctx.ui.getEditorText = () => "draft";
+		assert.ok((await reload()).error);
+		ctx.ui.getEditorText = () => "";
+		ctx.hasPendingMessages = () => true;
+		assert.ok((await reload()).error);
+		ctx.hasPendingMessages = () => false;
+		host.working = () => true;
+		assert.ok((await reload()).error);
+		host.working = () => false;
+		assert.equal((await reload()).accepted, "reload");
+		await look(path);
+		assert.equal(requests.length, 1);
+		const current = requests[0];
+		assert.ok(current && current());
+		ctx.isIdle = () => false;
+		await emit("before_agent_start");
+		assert.ok(!current());
 		assert.deepEqual(given, []);
 	});
 });
