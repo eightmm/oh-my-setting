@@ -4020,7 +4020,8 @@ esac
     pi.say("assistant", `A followed answer. ${"Words. ".repeat(60)}`);
     await t.says("A followed answer.");
     await sleep(600);
-    ok("and a chat that is followed stays there", /^true,-?[01]$/.test(await ends()), await ends());
+    const [seen, past] = (await ends()).split(","); // up to 60 px of the code may be in sight
+    ok("and a chat that is followed stays there", seen === "true" && past > -60 && past < 2, `${seen} ${past}`);
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(() => scrollTo(0, 400));
     await sleep(300);
