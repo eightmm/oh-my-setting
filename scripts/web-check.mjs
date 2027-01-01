@@ -4183,6 +4183,38 @@ esac
     await t.until('a shell that ended says so', async () => (await page.locator('.console').innerText()).includes('That shell has ended.'));
     return [home, f];
   },
+  /// A save whose answer got lost is known again as one's own; what somebody else wrote is not replaced.
+  async lostSave(browser) {
+    const { home, f, one, t } = await talking(browser, { terminal: true, together: true }); const { page } = t;
+    const dialog = page.locator('#desk'), area = dialog.locator('textarea'), file = join(one, 'a.txt');
+    const choose = (name) => dialog.getByRole('button', { name, exact: true }).first().click({ timeout: 4000 });
+    const told = (words) => async () => (await dialog.locator('[role=status]').first().innerText()).includes(words);
+    let lose = false;
+    t.quiet = true; page.on('dialog', (d) => d.accept());
+    await page.route('**/studio', async (route) => {
+      if (!lose) return route.fallback();
+      lose = false; await route.fetch(); return route.abort();
+    });
+    await page.locator('.talk .down').click();
+    await page.locator('#about').getByRole('button', { name: 'Conversation tools', exact: true }).click();
+    await choose('Project files'); await choose('a.txt'); await area.waitFor();
+    await area.fill('one\n'); lose = true; await choose('Save to project');
+    await t.until('a lost answer is told', told('cannot be reached'));
+    await area.fill('two\n'); await choose('Save to project');
+    await t.until('the next save goes through', told('Saved a.txt'));
+    ok('with the newest text', readFileSync(file, 'utf8') === 'two\n');
+    writeFileSync(file, 'of somebody else\n'); await area.fill('three\n'); await choose('Save to project');
+    await t.until('a file changed elsewhere is told, with a way to keep the text', told('Copy your text'));
+    ok('and neither text is lost', readFileSync(file, 'utf8') === 'of somebody else\n' && await area.inputValue() === 'three\n');
+    await dialog.press('Escape'); await dialog.waitFor({ state: 'hidden' });
+    await page.locator('.top [data-tab=project]').click(); await page.locator('.console [data-action=review]').click();
+    const review = page.locator('.panel-inspection');
+    await t.until('the changes are shown', async () => (await review.innerText()).includes('a.txt'));
+    await page.route('**/studio', (route) => route.abort());
+    await review.getByRole('button', { name: 'Refresh', exact: true }).click();
+    await t.until('without a connection they stay', async () => { const all = await review.innerText(); return all.includes('Showing earlier preview') && all.includes('a.txt'); });
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;

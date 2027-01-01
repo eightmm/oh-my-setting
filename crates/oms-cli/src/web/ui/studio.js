@@ -206,7 +206,7 @@ export function inspection(project, tab, checkpoint, current, edit, compose, han
       if (current()) { status.textContent = ""; show(data); }
     } catch (e) {
       if (!current()) return;
-      if (e.status === 503 && (previous || (files && body.querySelector('.file-tree')))) {
+      if ((e.status === 503 || e.kind === "network") && (previous || (files && body.querySelector('.file-tree')))) {
         const earlier = files ? tr('Showing earlier file list', '이전 파일 목록 표시 중') : tr('Showing earlier preview', '이전 미리보기 표시 중');
         status.textContent = `${earlier} · ${e.message}`;
       } else {
@@ -275,7 +275,7 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
       if (!body.isConnected || !dialog.open) return;
       status.textContent = "";
       show(reply);
-    } catch (e) { status.textContent = e.message; }
+    } catch (e) { status.textContent = e.message; return e; }
     finally { busy = false; }
   }
   if (page === "Sync reading list") {
@@ -331,16 +331,29 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
           files.find((b) => b.title === clean(path))?.focus();
         };
         const contents = () => text.includes("\r\n") ? area.value.replaceAll("\n", "\r\n") : area.value;
-        const save = tool("Save to project", () => {
+        let sent = null; // what a save put there, perhaps: its answer never came
+        const save = tool("Save to project", async () => {
           if (busy || area.value === original || !confirm(tr(`Replace ${path} on the server? This changes the working tree, not the Git index.`, `서버의 ${path} 파일을 바꿀까요? 작업 폴더만 변경하며 스테이징하지 않습니다.`))) return;
           const replacement = contents();
           area.readOnly = true;
-          run({ op: "save", path, stamp, text: replacement }, reply => {
-            const saved = tr(`Saved ${path}`, `저장 완료: ${path}`);
-            if (!reply.stamp) return back(saved);
-            stamp = reply.stamp; original = area.value;
-            update(); status.textContent = saved;
-          }).finally(() => { area.readOnly = false; });
+          const put = async () => {
+            const failed = await run({ op: "save", path, stamp, text: replacement }, reply => {
+              const saved = tr(`Saved ${path}`, `저장 완료: ${path}`);
+              sent = null;
+              if (!reply.stamp) return back(saved);
+              stamp = reply.stamp; original = area.value;
+              update(); status.textContent = saved;
+            });
+            if (failed && (!failed.told || failed.status === 504)) sent = replacement;
+            return failed?.kind === "changed";
+          };
+          let changed = await put();
+          if (changed && sent !== null) {
+            await run({ op: "read", path }, now => { if (now.text === sent) { stamp = now.stamp; changed = false; } });
+            if (!changed) changed = await put();
+          }
+          if (changed) status.textContent = tr("The file changed meanwhile and was not replaced. Copy your text, then open the file again.", "그사이 파일이 바뀌어 저장하지 않았습니다. 수정한 글을 복사한 뒤 파일을 다시 여세요.");
+          area.readOnly = false;
         });
         const stage = tool("Stage this file", () => {
           if (area.value !== original) { status.textContent = tr("Save before staging.", "먼저 저장한 뒤 스테이징하세요."); return; }
