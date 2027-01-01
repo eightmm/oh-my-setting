@@ -318,6 +318,8 @@ async fn read(
                 let files = root.map(|root| server.shown.named(report, dir, root));
                 Ok(json!({
                     "run": rpc::view(&run),
+                    // As the list of jobs says it: one that waits there does not run yet.
+                    "phase": run.remote.as_deref().map(machines::phase),
                     "project_id": now.and_then(|n| n.of(&run)),
                     "report": report,
                     "files": files.unwrap_or_default(),

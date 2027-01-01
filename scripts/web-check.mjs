@@ -4792,6 +4792,29 @@ esac
     return [home];
   },
 
+  /// A job that waits on a cluster is said to wait on its page too, and a stop that takes its time is told in the
+  /// language of the page, once.
+  async stoppedFar(browser) {
+    const { home, one, ids } = seeded(), now = Math.floor(Date.now() / 1000), slurm = { job: "101", held: false, state: "PENDING", rows: [], unsure: 0 };
+    const job = (more) => home.copy(ids.failed, "mwaits1", { action: "remote", status: "running", error: null, finished_at: null, task: "python train.py", remote: { id: "mwaits1", machine: "lab", project: "shop", repository: join(one, ".git"), place: "shop-0", command: "python train.py", started_at: now, seen_at: now, progress: { state: "running" }, head: null, changed: 0, commit: null, changed_there: 0, directory: null, computer: null, slurm: { ...slurm, ...more } } });
+    job(); const code = await home.up();
+    for (const [lang, waits, stop, yes, said, twice] of [["en", "queued", "Stop on lab…", "Stop it", "Cancel requested; Slurm still shows PENDING.", "cancel requested"], ["ko", "대기열", "lab에서 중지…", "중지", "취소 요청됨 · Slurm 상태 PENDING.", "취소 요청됨"]]) {
+      job(); const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, lang === "en" ? code : home.code("--control"), { viewport: { width: 390, height: 780 } }), { page } = t;
+      await page.evaluate((lang) => localStorage.setItem("oms-appearance", JSON.stringify({ lang })), lang); await page.reload();
+      await t.go("#/jobs"); const row = page.locator("main .row.job .state"); await row.waitFor();
+      await t.go("#/run/mwaits1"); const head = page.locator("main .title .state").first(); await head.waitFor();
+      ok(`${lang}: the page of a job says that it waits, as the list does`, await head.innerText() === waits, await head.innerText());
+      const state = "cancel requested; Slurm still shows PENDING";
+      await page.route("**/runs/mwaits1/stop", (r) => { job({ stopping: true, state }); return r.fulfill({ json: { result: "requested", state } }); });
+      await page.getByRole("button", { name: stop, exact: true }).click(); await page.locator("dialog[open]").getByRole("button", { name: yes, exact: true }).click();
+      await t.says(said);
+      await page.reload(); await page.locator("main .unfold").click();
+      const facts = await page.locator("main dl").first().innerText();
+      ok(`${lang}: and its details tell it once`, facts.split(twice).length === 2 && (lang === "en" || !facts.includes("cancel requested")), facts);
+    }
+    return [home];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;

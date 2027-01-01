@@ -526,6 +526,8 @@ const sentence = (text) => clean(text).replace(/^./u, (c) => c.toUpperCase());
 const WHY = [[/^waits: /, "대기 사유: "], [/^never started/, "시작하지 못함"], [/\bexit (\d+)$/, "종료 코드 $1"], [/^last heard: /, "마지막 상태: "],
   [/^on hold, not checked$/, "보류 중 · 확인하지 않음"], [/^sent, not known whether it started$/, "제출함 · 시작 여부 미확인"], [/^ended, result unknown$/, "종료됨 · 결과 미확인"]];
 export const jobWhy = (why) => tr(sentence(why), WHY.reduce((text, [from, to]) => text.replace(from, to), clean(why)));
+/// What Slurm shows of a job, or what OMS says since it was asked to cancel it.
+export const slurmState = (state) => tr(clean(known(state)), clean(known(state)).replace(/^cancel requested; (?:Slurm still shows (.+)|nobody could check yet)$/, (_, now) => `취소 요청됨 · ${now ? `Slurm 상태 ${now}` : "아직 확인하지 못함"}`));
 /// A limit is named by its length.
 export const limitName = (name) => tr(name, name.replace(/(^|-)(?:weekly|(\d+)([hd]))(?=$| )/i, (_, dash, n, unit) => (dash && " ") + (n ? n + (unit === "h" ? "시간" : "일") : "주간")));
 /// What OMS started on other machines, as it last heard, with the reason where one waits or failed.

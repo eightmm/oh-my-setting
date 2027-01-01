@@ -4223,6 +4223,7 @@ fn a_cancel_that_slurm_took_is_known_also_when_nobody_waited_for_it() {
         let stopping = run["run"]["remote"]["slurm"]["stopping"].clone();
         (run["run"]["status"].clone(), stopping)
     };
+    assert_eq!(web.read(&format!("/runs/{id}"))["phase"], "queued");
     rig.put(
         "far/slurm/fail.scancel",
         "scancel: error: Kill job error on job id 101\n",
