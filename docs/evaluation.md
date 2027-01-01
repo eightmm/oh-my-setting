@@ -4864,5 +4864,8 @@ python3 -I`. This uses the same synthetic sizes, counters and rotating order
 as plain/mixed. Each five rows must leave two patches and one rejection,
 not an adoption. At 100k rows median initial route resolution was 65.2/71.8 ms
 and same-core repeat 1.55/1.46 ms (baseline/`d7cbcdbc7b3f`). Both repeats
-read one pipe request, not the ledger. The single label lookup does not
-establish a speedup. Keep timings separate from the admission integrity tests.
+read one pipe request, not the ledger. In 20 alternating pairs isolating
+only the proposed combined verdict/application map (`110abe087ea5` vs
+`d34d49f89d80`), first lookup took 73.85/77.08 ms and summary took
+134.14/144.96 ms. Dropped that change; kept the test and benchmark. Keep
+timings separate from the admission integrity tests.

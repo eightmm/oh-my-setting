@@ -11,7 +11,7 @@ use crate::{
 use rustix::fs::{Mode as FileMode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::fs::FileExt,
@@ -745,7 +745,8 @@ struct History {
     slots: HashMap<String, usize>,
     #[allow(clippy::vec_box)] // Move pointers, not whole records, on growth and grouping.
     runs: Vec<Box<Ran>>,
-    labels: HashMap<String, (Option<Verdict>, bool)>,
+    verdicts: HashMap<String, Verdict>,
+    applied: HashSet<String>,
 }
 
 impl History {
@@ -776,21 +777,22 @@ impl History {
             | Row::Admission { .. }
             | Row::Attempt { .. } => {}
             Row::Verdict { id, verdict, .. } => {
-                self.labels.entry(id).or_default().0 = Some(verdict)
+                self.verdicts.insert(id, verdict);
             }
-            Row::Applied { id, .. } => self.labels.entry(id).or_default().1 = true,
+            Row::Applied { id, .. } => {
+                self.applied.insert(id);
+            }
             Row::Undone { id, .. } => {
-                if let Some((_, applied)) = self.labels.get_mut(&id) {
-                    *applied = false;
-                }
+                self.applied.remove(&id);
             }
         }
     }
 
     fn observations(self) -> impl Iterator<Item = Observation> {
         self.runs.into_iter().map(move |r| {
-            let (verdict, applied) = self.labels.get(&r.id).copied().unwrap_or_default();
-            (r, verdict, applied)
+            let judged = self.verdicts.get(&r.id).copied();
+            let used = self.applied.contains(&r.id);
+            (r, judged, used)
         })
     }
 }
