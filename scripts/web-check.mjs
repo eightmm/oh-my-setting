@@ -3907,6 +3907,46 @@ esac
     return [home, f];
   },
 
+  /// On a phone the pinned code stands below the chat: it is seen when it is pinned, and stays while an answer grows.
+  async pinnedCode(browser) {
+    const { home, f, one, t, pi } = await talking(browser, { terminal: true, together: true });
+    const { page } = t, dialog = page.locator("#desk");
+    const choose = (name) => dialog.getByRole("button", { name, exact: true }).first().click();
+    writeFileSync(join(one, "a.txt"), "one line of code\n".repeat(200));
+    for (let i = 0; i < 12; i++) pi.say("assistant", `Answer ${i}. ${"Some words of an answer. ".repeat(12)}`);
+    await t.says("Answer 11.");
+    await page.setViewportSize({ width: 390, height: 780 });
+    await page.evaluate(() => scrollTo(0, 400));
+    await sleep(300);
+    await page.locator(".talk .down").click();
+    await page.locator("#about").getByRole("button", { name: "Conversation tools", exact: true }).click();
+    await choose("Project files");
+    await choose("a.txt");
+    await choose("Pin beside chat");
+    const dock = page.locator(".code-dock"), top = () => dock.evaluate((e) => Math.round(e.getBoundingClientRect().top));
+    await dock.waitFor();
+    await sleep(300);
+    ok("the code is in sight when it is pinned", await top() < 780, await top());
+    await page.evaluate(() => { scrollTo(0, document.documentElement.scrollHeight - innerHeight - 40); });
+    await sleep(300);
+    const before = await top();
+    ok("the code is read above the end of the page", before > 60 && before < 300 && await page.evaluate(() => document.documentElement.scrollHeight - innerHeight - scrollY) > 20, before);
+    pi.say("assistant", `One more answer. ${"Words. ".repeat(60)}`);
+    await t.says("One more answer.");
+    await sleep(300);
+    ok("and stays where it is read when an answer comes", Math.abs(await top() - before) < 3, `${before} ${await top()}`);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.evaluate(() => scrollTo(0, 400));
+    await sleep(300);
+    const row = () => page.evaluate(() => { const e = [...document.querySelectorAll(".talk [data-entry], .talk article, .talk .said")].find((n) => n.getBoundingClientRect().bottom > 120); return e && Math.round(e.getBoundingClientRect().top); });
+    const was = [await page.evaluate(() => scrollY), await row()];
+    pi.say("assistant", "The last answer.");
+    await t.says("The last answer.");
+    await sleep(300);
+    ok("beside a chat it does not move the chat", [await page.evaluate(() => scrollY), await row()].join() === was.join(), was.join());
+    return [home, f];
+  },
+
   async wayBox(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
     let refuse = false, wait = 600; const sent = [];
