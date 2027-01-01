@@ -269,7 +269,8 @@ fn scan_open(
     mut accept: impl FnMut(Result<&str, &[u8]>),
 ) -> io::Result<()> {
     let mut line = Vec::new();
-    let mut input = BufReader::new(open);
+    // Batch large ledger reads without reserving a full buffer for small files.
+    let mut input = BufReader::with_capacity(open.limit().min(64 << 10) as usize, open);
     loop {
         line.clear();
         let mut bounded = (&mut input).take(MOST_ROW as u64 + 1);
@@ -1532,7 +1533,7 @@ mod tests {
             line(1, MOST_ROW),
             line(90, MOST_ROW + 1),
             line(2, 1),
-            line(91, 5 * MOST_ROW),
+            line(91, 15 * MOST_ROW), // starts after two full rows, crosses the read buffer
             b"\"\xff\"\n{broken\n\n".to_vec(),
             b"3\r\n".to_vec(),
             line(92, 3 * MOST_ROW),
