@@ -337,10 +337,10 @@ section { margin-top: 28px; }
 .title + section { margin-top: 16px; }
 .group { margin-top: 20px; }
 .group > summary { padding: 6px 0; }
-:is(.group, .facts details) > summary { list-style: none; }
-:is(.group, .facts details) > summary::-webkit-details-marker { display: none; }
-:is(:not(.journal) > .group, .facts details) > summary::before { content: ''; display: inline-block; width: 6px; height: 6px; margin: 0 9px 2px 1px; border: solid var(--dim); border-width: 0 1.5px 1.5px 0; rotate: -45deg; }
-:is(:not(.journal) > .group, .facts details)[open] > summary::before { rotate: 45deg; }
+:is(.group, :is(.facts, .one > header) details) > summary { list-style: none; }
+:is(.group, :is(.facts, .one > header) details) > summary::-webkit-details-marker { display: none; }
+:is(:not(.journal) > .group, :is(.facts, .one > header) details) > summary::before { content: ''; display: inline-block; width: 6px; height: 6px; margin: 0 9px 2px 1px; border: solid var(--dim); border-width: 0 1.5px 1.5px 0; rotate: -45deg; }
+:is(:not(.journal) > .group, :is(.facts, .one > header) details)[open] > summary::before { rotate: 45deg; }
 .group > summary > h2 { display: inline; }
 .group > summary .quiet { font-size: 13px; font-weight: 400; overflow-wrap: anywhere; }
 .group > :not(summary) { margin-top: 6px; }
@@ -885,7 +885,7 @@ html:has(#app[data-page^="session "]) { overscroll-behavior-y: contain; overflow
   .talk .top > .title:has(h1:not(:empty)) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 0 6px; }
   .talk .top h1 { line-height: 20px; }
   .talk .top .standing { grid-column: 1 / -1; line-height: 16px; font-size: 12px; }
-  .talk .top .ways button span { display: none; }
+  .talk .top .ways button:not([data-tab="agents"]) span { display: none; }
   @container chat-head (max-width: 640px) {
     .talk .top .context progress { display: none; }
   }
@@ -1037,7 +1037,7 @@ main:has(> [data-key=lost]:not(:empty)) > .with-console { margin-top: 0; }
 .split-roster article > button span[data-state=asking] { color: var(--warn); }
 .split-roster article > button span[data-state=error] { color: var(--bad); }
 .split-roster article small { display: block; overflow-wrap: anywhere; margin: 0 5px; }
-.split-roster article input { flex: none; min-width: 0; width: 100%; }
+#desk .split-roster article input { flex: none; min-width: 0; width: 100%; }
 .split-roster article .tools { margin: auto 0 0; gap: 4px; flex-wrap: wrap; }
 .split-roster article .tools button { font-size: 12px; padding-inline: 8px; }
 .split-roster article .tools button:last-child { margin-left: auto; color: var(--accent); background: var(--mine); }
@@ -1639,6 +1639,8 @@ div.added { padding: 10px 6px 0; gap: 18px; }
 @media (min-width: 1001px) { .undo-insert button { min-height: 28px; padding: 2px 8px; } }
 textarea { font-size: 15px; line-height: 23px; padding: 7px 10px; resize: none; display: block; width: 100%; }
 textarea[readonly] { color: var(--dim); }
+
+.box [data-key=why] > a { display: inline-flex; align-items: center; min-height: 40px; }
 
 /* Login, keys */
 .door { width: calc(100% - 32px); max-width: 400px; margin: 14vh auto 0; padding: 28px; background: var(--sheet); border-radius: 20px; }

@@ -805,7 +805,7 @@ document.addEventListener("toggle", (e) => {
   if (menu.matches('.about-info[open]') && menu.closest(':popover-open')) {
     menu.closest('.about').scrollTop = Math.max(0, menu.offsetTop - 6);
   }
-  if (menu.matches('.about[popover], .model-picker, .voice-settings, .delivery-options, #computer, #clusters, #plans')) {
+  if (menu.matches('.about[popover], .model-picker, .delivery-options, #computer, #clusters, #plans')) {
     if (e.newState === 'open' || floating?.menu === menu) {
       if (floating) menuSize.unobserve(floating.menu);
       floating = null;
