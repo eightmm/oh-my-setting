@@ -523,12 +523,17 @@ export function line(what, attrs, { lead, text, meta, side }) {
 export const jobName = (j) => /(?:^|\s)(?:--job-name[= ]|-J ?)([^\s-]\S*)/.exec(j.task ?? "")?.[1]
   || (first(j.task) || "").replace(/^(?:-\S+\s+)+/, "").replace(/^[-\u2026]\S*$/, "") || (j.job ? `Job ${j.job}` : j.id);
 const sentence = (text) => clean(text).replace(/^./u, (c) => c.toUpperCase());
+const WHY = [[/^waits: /, "대기 사유: "], [/^never started/, "시작하지 못함"], [/\bexit (\d+)$/, "종료 코드 $1"], [/^last heard: /, "마지막 상태: "],
+  [/^on hold, not checked$/, "보류 중 · 확인하지 않음"], [/^sent, not known whether it started$/, "제출함 · 시작 여부 미확인"], [/^ended, result unknown$/, "종료됨 · 결과 미확인"]];
+export const jobWhy = (why) => tr(sentence(why), WHY.reduce((text, [from, to]) => text.replace(from, to), clean(why)));
+/// A limit is named by its length.
+export const limitName = (name) => tr(name, name.replace(/(^|-)(?:weekly|(\d+)([hd]))(?=$| )/i, (_, dash, n, unit) => (dash && " ") + (n ? n + (unit === "h" ? "시간" : "일") : "주간")));
 /// What OMS started on other machines, as it last heard, with the reason where one waits or failed.
 const jobRow = (j, project) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
   lead: tile(j.project_id), text: h("b", null, jobName(j)),
   meta: [project && h('span', { title: project }, project), h("span.name", { title: j.machine }, j.machine),
     j.job && !j.why?.includes(`job ${j.job}`) && tr(`job ${j.job}`, `작업 ${j.job}`), h("span", null, tr('sent ', '제출 '), when(j.started_at)),
-    j.live && h("span.seen", null, tr('seen ', '기록 '), when(j.seen_at)), j.why && h("span.why", null, sentence(j.why))],
+    j.live && h("span.seen", null, tr('seen ', '기록 '), when(j.seen_at)), j.why && h("span.why", null, jobWhy(j.why))],
   side: state(j.phase),
 });
 export function jobLimit({ jobs, jobs_total: total, jobs_live: live }) {
@@ -726,7 +731,7 @@ function remains(q) {
   const over = reset !== null && reset <= now();
   return { over, reset, left: over ? null : left, words: over || left === null ? known("") : `${left > 0 && left < 1 ? "<1" : Math.floor(left)}%` };
 }
-const gauge = (q, left) => left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": tr(`${q.login} ${q.window}, left`, `${q.login} ${q.window} 잔여량`) });
+const gauge = (q, left) => left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": tr(`${q.login} ${q.window}, left`, `${q.login} ${limitName(q.window)} 잔여량`) });
 
 /// A reading as old as this says when it was made.
 const STALE = 1800;
@@ -751,7 +756,7 @@ function login(name, plans, compact = false) {
       onclick: () => sheet(tr("All plan limits", "전체 구독 한도"), planDetail(name, { plans })) }, hidden.length ? `+${hidden.length}` : icon("expand"))),
     rows.map(({ q, over, reset, left, words }) => h("div.window", { "data-key": q.window, title: reset === null ? tr("no reset known", "초기화 시각 미상")
       : `${over ? tr("reset", "초기화 시각 지남") : tr("resets", "초기화 예정")} ${stamp(reset).slice(0, 16)}` },
-      h("span.name", { title: q.window }, q.window), gauge(q, left) || h("span"), h("span.num", null, left === null ? tr("unknown", "미확인") : words), h("span.age", null, reset !== null && !over && age(reset)))));
+      h("span.name", { title: q.window }, limitName(q.window)), gauge(q, left) || h("span"), h("span.num", null, left === null ? tr("unknown", "미확인") : words), h("span.age", null, reset !== null && !over && age(reset)))));
 }
 
 export function planDetail(name, data, error) {

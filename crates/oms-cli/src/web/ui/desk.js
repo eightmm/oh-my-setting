@@ -637,7 +637,7 @@ const korean = {
   Stop: "중지", "Stop current response": "현재 답변 중지", loaded: "개 불러옴",
   'Interface spacing': '화면 간격',
   "not installed": "설치되지 않음", "auth required": "로그인 필요", "quota exhausted": "한도 소진", "rate limited": "요청 한도 초과", "unsupported model": "지원하지 않는 모델", "unsupported effort": "지원하지 않는 추론 수준",
-  "permission denied": "권한 거부", "billing blocked": "결제 차단", timeout: "시간 초과", "provider crashed": "제공자 비정상 종료", "malformed output": "잘못된 출력 형식", "transport error": "통신 오류", "invalid request": "잘못된 요청",
+  "permission denied": "권한 거부", "billing blocked": "결제 차단", timeout: "시간 초과", "provider crashed": "제공자 비정상 종료", code: "코드", environment: "환경", dependency: "의존성", network: "네트워크", flaky: "간헐적 실패", "pre existing": "기존 문제", "malformed output": "잘못된 출력 형식", "transport error": "통신 오류", "invalid request": "잘못된 요청",
   "limit reached": "제한 도달", "model substituted": "다른 모델로 대체됨",
   System: "시스템 기본", Serif: "명조", Monospace: "고정폭", Normal: "기본", Compact: "좁게", Roomy: "여유 있게", Wide: "넓게", Full: "전체",
 };

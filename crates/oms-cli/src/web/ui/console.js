@@ -147,7 +147,7 @@ function inspectTeam(runs, pane) {
         row.r = run;
         row.label.textContent = describe(run);
         item.append(outcome(run), agentModel(run));
-        if (run.error) item.append(note("warn", `${run.error.kind}: ${run.error.message}`.slice(0, 2000)));
+        if (run.error) item.append(note("warn", `${tr(run.error.kind.replaceAll("_", " "))}: ${run.error.message}`.slice(0, 2000)));
         if (check?.passed === false) {
           item.append(h("div.note.warn", null, `exit ${known(check.exit_code)} · `, h("code", null, check.command?.slice(0, 500)),
             h("pre.words", null, check.tail?.slice(-2000) || check.hint?.slice(0, 500) || "—")));

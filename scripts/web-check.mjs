@@ -2235,7 +2235,7 @@ esac
     const card = page.locator('main .machine[data-key="gpu-cluster"]');
     ok('cluster capacity includes unavailable resources at the observation time', /Measured 3d ago · Allocated or unavailable.*75%.*6 of 8/s.test(await card.innerText()));
     await t.go('#/machines');
-    await t.until('the free count is dated independently of the connection', async () => /answered 1m ago.*Measured 3d ago · Free GPUs.*2 × a100/s.test(await card.innerText()));
+    await t.until('the free count is dated independently of the connection', async () => /answered 1m ago.*Measured 3d ago · Free GPUs.*2\s×\sa100/s.test(await card.innerText()));
     ok('the whole capacity label fits at 320px', await card.locator('.free').evaluate(n => n.scrollWidth <= n.clientWidth + 1 && n.scrollHeight <= n.clientHeight + 1));
     if (opt.out) await card.screenshot({ path: join(opt.out, 'measured.png') });
     return [home, f];
@@ -4610,6 +4610,24 @@ esac
       const both = await page.evaluate(async () => { getSelection().selectAllChildren([...document.querySelectorAll('.entries > li')].at(-1)); document.execCommand('copy'); await new Promise((done) => setTimeout(done, 100)); return navigator.clipboard.readText(); });
       ok('a list with a formula too', /1\. first\n+2\. so \S*E = mc\^2\S* holds\n+The end\./.test(both), JSON.stringify(both));
     }
+    return [home, f];
+  },
+
+  /// Words that the server sends are read in Korean too, and a number keeps its unit beside it.
+  async serverKo(browser) {
+    const { home, ids } = seeded(), code = await home.up(), f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t, at = Math.floor(Date.now() / 1000);
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
+    const why = ['waits: Resources', 'never started: no such partition', 'exit 3', 'Slurm: TIMEOUT, exit 1', 'last heard: PENDING', 'on hold, not checked', 'ended, result unknown'];
+    const jobs = why.map((w, n) => ({ id: `k${n}`, phase: n ? 'failed' : 'queued', job: String(700 + n), machine: 'lab', live: !n, started_at: at - 60, seen_at: at - 5, task: `--job-name=w${n} a.sh`, why: w }));
+    await page.route('**/api/v1/jobs', (r) => r.fulfill({ json: { jobs, jobs_total: jobs.length, jobs_live: 1 } }));
+    await page.route('**/api/v1/machines', (r) => r.fulfill({ json: { machines: [{ name: 'lab', scheduler: 'slurm', state: 'available', last: { state: 'available', at }, looked_at: at, gpus: [{ kind: 'nvidia_geforce_rtx_4070', free: 2 }], facts: [] }] } }));
+    await page.reload(); await t.go('#/jobs'); await page.locator('main .why').first().waitFor();
+    ok('why a job waits or failed', (await page.locator('main .why').allInnerTexts()).join('|') === '대기 사유: Resources|시작하지 못함: no such partition|종료 코드 3|Slurm: TIMEOUT, 종료 코드 1|마지막 상태: PENDING|보류 중 · 확인하지 않음|종료됨 · 결과 미확인', (await page.locator('main .why').allInnerTexts()).join('|'));
+    await page.getByRole('searchbox').first().fill('대기 사유'); await t.until('and it is found by those words', async () => await page.locator('main a.job:visible').count() === 1, 2000);
+    await t.go('#/machines'); await page.locator('main .free').waitFor(); ok('a number of GPUs is not parted from their kind', (await page.locator('main .free').textContent()).includes('2\u00a0×\u00a0rtx\u00a04070'));
+    await t.go(`#/run/${ids.failed}`); await t.until('why a run failed', async () => (await t.main()).includes('제공자 비정상 종료: segfault'), 3000);
+    await t.go('#/'); await t.until('the name of a limit', async () => (await page.locator('main .login .window .name').allInnerTexts()).join() === '주간,주간', 3000);
+    ok('a longer name keeps its words', (await page.evaluate(async () => { const { limitName } = await import('/parts.js'); return ['5h', 'gemini-weekly', 'weekly (all models)', 'a-weekly-plan'].map(limitName).join(); })) === '5시간,gemini 주간,주간 (all models),a-weekly-plan');
     return [home, f];
   },
 

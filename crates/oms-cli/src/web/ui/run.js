@@ -14,6 +14,7 @@ import { excerpt, matchRange, searchText, tr } from "./desk.js";
 
 const TABS = [["report", "Report", "보고서"], ["activity", "Activity", "활동"], ["output", "Output", "출력"], ["changes", "Changes", "변경 사항"], ["files", "Files", "파일"]];
 const words = (name) => (name ? String(name).replaceAll("_", " ") : known(""));
+const kindWord = (name) => tr(words(name));
 const list = (items) => items?.length ? h("ul.plain", null, items.map((i) => h("li", null, i))) : null;
 const at = (t) => (typeof t === "number" ? h("time", { title: age(t) }, stamp(t)) : null);
 const runs = (ids) => ids?.length ? ids.map((id) => [h("a", { href: to.run(id) }, h("code", null, id)), " "]) : null;
@@ -69,7 +70,7 @@ function about(run, project, name) {
     ["Tool calls", agent && run.tools > 0 && count(run.tools), "도구 호출"],
     ["Check", agent && run.mode === "write" ? verification(run) : run.verified ? verification(run) : null, "검사"],
     ["Exit code", !agent && (live(run) ? null : known(run.exit_code ?? r?.progress?.code)), "종료 코드"],
-    ["Likely cause", run.failure_cause && [words(run.failure_cause.cause), run.failure_cause.evidence && h("div.quiet", null, run.failure_cause.evidence)], "추정 원인"],
+    ["Likely cause", run.failure_cause && [kindWord(run.failure_cause.cause), run.failure_cause.evidence && h("div.quiet", null, run.failure_cause.evidence)], "추정 원인"],
     ["Machine", r && [r.machine, r.computer && ` (${r.computer})`], "머신"],
     ["Slurm job", r?.slurm && `${known(r.slurm.job)}, ${known(r.slurm.state)}${live(run) && r.slurm.stopping ? tr(", cancel requested", ", 취소 요청됨") : ""}`, "Slurm 작업"],
     ["Commit", r?.head && [h("code", null, r.head.slice(0, 8)), r.changed > 0 && tr(` and ${some(r.changed, "uncommitted file")}`, `, 커밋 안 된 파일 ${count(r.changed)}개`)], "커밋"],
@@ -82,7 +83,7 @@ function about(run, project, name) {
     ["May write", run.mode === "write" && (agent ? tr("yes, in its own copy", "예, 별도 사본에서") : tr("yes", "예")), "쓰기 허용"],
     ["Why this one", agent && routed(run), "선택 이유"],
     ["Failed before", run.attempts?.length ? h("ul.plain", null, run.attempts.map((a) =>
-      h("li", null, h("b", null, a.provider), a.model && ` ${a.model}`, `: ${words(a.error.kind)}, ${a.error.message}`))) : null, "이전 실패"],
+      h("li", null, h("b", null, a.provider), a.model && ` ${a.model}`, `: ${kindWord(a.error.kind)}, ${a.error.message}`))) : null, "이전 실패"],
     ["Stays local", run.local_only && tr("yes", "예"), "로컬에서만"],
     ["Goes on from", runs(run.continues && [run.continues]), "이어받은 실행"],
     ["Checks", runs(run.of && [run.of]), "검사 대상"],
@@ -120,7 +121,7 @@ const EVENTS = 200;
 
 function happened(e) {
   if (e.kind === "status") return [state(e.to), e.from && h("span.quiet", null, tr(` was ${words(e.from)}`, ` (이전: ${tr(words(e.from))})`)),
-    typeof e.exit_code === "number" && tr(` exit ${e.exit_code}`, ` 종료 코드 ${e.exit_code}`), e.error && h("div", null, `${words(e.error.kind)}: ${e.error.message}`)];
+    typeof e.exit_code === "number" && tr(` exit ${e.exit_code}`, ` 종료 코드 ${e.exit_code}`), e.error && h("div", null, `${kindWord(e.error.kind)}: ${e.error.message}`)];
   if (e.kind === "activity") return e.text;
   if (e.kind === "instruction") return [tr("instruction ", "지시 "), h("code", null, e.key), ` ${words(e.delivery)}`];
   if (e.kind === "recovered") return [tr("taken over: ", "이어받음: "), e.facts.join("; ")];
@@ -358,7 +359,7 @@ export function runView(id, asked, draw, here, visitSession) {
             !command(run) && agentModel(run),
             // The heading can be cut short.
             (run.task?.trim() !== heading || heading.length > 120) && h("p.task", null, run.task || tr("no task text", "작업 설명 없음")),
-            run.error && note("bad", h("b", null, words(run.error.kind)), ": ", run.error.message,
+            run.error && note("bad", h("b", null, kindWord(run.error.kind)), ": ", run.error.message,
               run.error.resets_at ? tr(` Resets ${age(run.error.resets_at)}.`, ` 초기화 시각: ${age(run.error.resets_at)}.`) : ""),
             run.acceptance && h('p.task', null, tr('Acceptance criteria: ', '완료 조건: '), run.acceptance),
             run.submission && (run.submission === 'reviewable'
