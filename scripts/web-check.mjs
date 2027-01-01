@@ -5013,7 +5013,7 @@ esac
       return worker.unregister();
     }));
     const sent = [];
-    await page.route("**/api/v1/sessions/*/send", (r) => { sent.push(r.request().postDataJSON()); return r.fulfill({ json: { result: "handed" } }); });
+    await page.route("**/api/v1/sessions/*/send", (r) => { const ask = r.request().postDataJSON(); sent.push(ask); return r.fulfill({ json: ask.target.model === "second/model" ? { result: "refused", why: "it compacts" } : { result: "handed" } }); });
     pis[1].put({ state: "idle", project_id: project, directory: one, model: "second/model" });
     pi.put({ state: "idle", model: "first/model" });
     await page.reload();
@@ -5024,6 +5024,7 @@ esac
     page.once("dialog", (d) => d.accept());
     await choose("Send to both");
     await t.until("two targeted sends", async () => sent.length === 2);
+    await t.until("each outcome is told in words", async () => { const all = await dialog.innerText(); return all.includes("first/model: Pi has it.") && all.includes("second/model: Not sent: it compacts."); });
     ok("distinct tokens and models, same prompt", sent[0]?.id !== sent[1]?.id && sent.every((s) => s.text === "Compare this question") && new Set(sent.map((s) => s.target.model)).size === 2);
     await choose("Close");
     const draft = page.locator(".write textarea"); await draft.fill("Preserve this draft");
@@ -5035,6 +5036,7 @@ esac
     ok("edited request needs confirmation", sent.length === 2);
     page.once("dialog", (d) => d.accept()); await choose("Send");
     await t.until("edited question sent as one targeted turn", async () => sent.length === 3 && sent[2].target.model === "first/model" && sent[2].text === "Edited question");
+    await t.until("and told in words", async () => (await dialog.innerText()).includes("Pi has it."));
     await choose("Close");
     ok("separate draft preserved", await draft.inputValue() === "Preserve this draft");
     await open("Project files"); await choose("a.txt"); await choose("Pin beside chat");

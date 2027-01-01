@@ -1,5 +1,5 @@
 // Optional conversation tools. Drafts use the normal session composer.
-import { attachmentNames, closedDrafts, discardWarning } from "./box.js";
+import { attachmentNames, closedDrafts, discardWarning, outcome } from "./box.js";
 import { h, icon, stamp, clean, morph, tabKeys, apart } from "./dom.js";
 import { act, get, MESSAGE } from "./api.js";
 import { sheet, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
@@ -170,9 +170,9 @@ export function editAgain(row, e, valid, add, refresh) {
     const { boot, turn, model } = row;
     try {
       const result = await act(`/sessions/${encodeURIComponent(row.id)}/send`, { id: crypto.randomUUID().replaceAll("-", ""), text, when: "now", target: { boot, turn, model } });
-      info.textContent = `${result.result} ${result.why ?? ""}`;
+      info.textContent = outcome(result);
       sent = !result.why;
-    } catch (err) { info.textContent = `${err.message} · ${tr("Check the session before retrying.", "재시도하기 전에 대화를 확인하세요.")}`; }
+    } catch (err) { info.textContent = `${err.message} · ${tr("Check the session before retrying.", "재시도하기 전에 세션을 확인하세요.")}`; }
     refresh();
   });
   const dialog = sheet("Edit and resend", h("p.quiet", null, tr("New turn · text only. Keeps your current draft and the original message.", "새 메시지로 텍스트만 보냅니다. 현재 초안과 원본은 그대로 유지됩니다.")), input, h("div.tools", null, append, send), info);
@@ -303,9 +303,9 @@ export function askBoth(current, peers, initial, valid) {
       try {
         const token = crypto.randomUUID().replaceAll("-", "");
         const r = await act(`/sessions/${encodeURIComponent(id)}/send`, { id: token, text, when: "now", target: { boot, turn, model } });
-        results[i].textContent = `${model}: ${r.result} ${r.why || ""}`;
+        results[i].textContent = `${model}: ${outcome(r)}`;
         sent ||= !r.why;
-      } catch (e) { results[i].textContent = `${model}: ${e.message} ${tr("Check the session before retrying.", "재시도하기 전에 대화를 확인하세요.")}`; }
+      } catch (e) { results[i].textContent = `${model}: ${e.message} ${tr("Check the session before retrying.", "재시도하기 전에 세션을 확인하세요.")}`; }
     }));
     status.append(tool("Compare replies", () => compare(current, [other])));
   });

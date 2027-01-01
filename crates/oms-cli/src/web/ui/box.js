@@ -296,6 +296,9 @@ const DONE = ["delivered", "begun"];
 const TOLD = ["in_prompt", "acknowledged"];
 /// What was not taken: the text goes back into the box.
 const NOT = ["refused", "rejected", "unsupported"];
+/// What became of a text that was sent without a box.
+export const outcome = ({ result, why }) => result === "elsewhere" ? tr("Not sent: another conversation is open there now.", "전송되지 않았습니다. 지금은 다른 대화가 열려 있습니다.")
+  : NOT.includes(result) ? tr(`Not sent: ${sentence(why)}.`, `전송되지 않았습니다: ${sentence(why)}.`) : said({ state: result, why })[1];
 
 const random = () => [...crypto.getRandomValues(new Uint8Array(16))].map((b) => b.toString(16).padStart(2, "0")).join("");
 /// Only OMS itself can say that nothing was sent: before that it answers 503, and 504 after it.
