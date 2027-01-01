@@ -1454,9 +1454,10 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   }
   // Explicit close removes automatic restoration, not a manual reopen in this tab.
   function dismiss(reopen = true) {
-    const group = savedSplit(current);
+    // Opened from a later member, it is still kept under its first.
+    const group = membership(current.id);
     if (!group || (reopen && chats().length < 2)) return;
-    groups.delete(current.id);
+    groups.delete(group.panes[0].id);
     lastClosed = reopen ? group.panes : [];
     saveGroups();
   }
@@ -1642,7 +1643,7 @@ export function compare(current, sessions, draft) {
       try {
         const data = await get(`/sessions/${encodeURIComponent(s.id)}?limit=20`);
         if (data.session.id !== s.id || data.session.twice || (s.boot && data.session.boot !== s.boot)) throw Error(tr("Session changed. Reopen comparison.", "세션이 바뀌었습니다. 비교를 다시 여세요."));
-        return h("section", null, h("h3", null, title(s)), h("small", null, data.session.model || tr("Unknown model", "모델 알 수 없음")),
+        return h("section", null, h("h3", null, title(s)), h("small", null, data.session.model || tr("Unknown model", "모델 미확인")),
           h("pre.words", { tabindex: 0 }, excerpt(data.entries)), h("a", { href: `#/session/${encodeURIComponent(s.id)}`, onclick: () => dialog.close() }, tr("Open conversation", "대화 열기")));
       } catch (e) { return h("p.warn", null, e.message); }
     }));

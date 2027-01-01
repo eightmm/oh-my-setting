@@ -1672,7 +1672,8 @@ esac
     await t.until("a draft survives a reload", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
     ok("at the end again", (await t.gap()) < 5, await t.gap());
     t.quiet = true;
-    await page.evaluate(() => sessionStorage.setItem("probe", "1"));
+    const MADE = ["oms-notes p", "oms-board p", "oms-outbox p", "oms-snapshots", "oms-templates", "oms-favorites"];
+    await page.evaluate((made) => { for (const k of ["probe", ...made]) sessionStorage.setItem(k, "[]"); localStorage.setItem("oms-text-chat", "1.1"); }, MADE);
     await t.context.clearCookies();
     pi.touch();
     await t.until("logged out", async () => (await t.text()).includes("Login code"));
@@ -1680,6 +1681,7 @@ esac
     await t.go("#/session/s-open");
     await t.until("and a login", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
     ok("the storage was cleared by the login, or this proves nothing", await page.evaluate(() => !sessionStorage.getItem("probe")));
+    ok("but not notes, boards, saved chats and text sizes", await page.evaluate((made) => made.every((k) => sessionStorage.getItem(k) === "[]") && localStorage.getItem("oms-text-chat") === "1.1", MADE));
     await page.reload();
     await t.until("and a reload after it", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
     await page.evaluate(() => sessionStorage.setItem("oms-box broken", "{"));
@@ -3891,6 +3893,14 @@ esac
     await t.until('closing split restores both individual sessions', async () => !await group.count() && await page.locator(`#switcher a[href="${peerHref}"], #switcher a[href="#/session/s-open"]`).count() === 2);
     await page.setViewportSize({ width: 390, height: 400 });
     ok('phone has the same add pane launcher', await page.locator('.top .open-split').isVisible());
+    for (const width of [360, 390, 430]) {
+      await page.setViewportSize({ width, height: 400 });
+      ok(`the live dot covers no button beside the title at ${width}`, await page.evaluate(() => {
+        const dot = document.querySelector('.head .link').getBoundingClientRect();
+        return dot.width > 0 && [...document.querySelectorAll('.talk .top :is(h1, button)')].every(e => { const r = e.getBoundingClientRect(); return !r.width || r.left >= dot.right || r.right <= dot.left || r.top >= dot.bottom || r.bottom <= dot.top; });
+      }));
+    }
+    await page.setViewportSize({ width: 390, height: 400 });
     await open();
     await t.until('split with phone keyboard shows the main chat', async () => await dialog.locator(':scope > .talk').evaluate((el) => el.clientHeight > 110 && el.getBoundingClientRect().bottom <= innerHeight + 1));
     await page.setViewportSize({ width: 390, height: 812 });
@@ -4287,6 +4297,39 @@ esac
     return [home, f];
   },
 
+  async reportKo(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true });
+    const { page } = t;
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
+    const files = [['점수.csv', 'csv', '이름,값\n가,1\n나,2'], ['물.xyz', 'xyz', '3\nwater\nO 0 0 0\nH 0.9572 0 0\nH -0.24 0.9266 0'], ['파동.js', 'js', '(x)'], ['빈.html', 'html', '<p></p>']]
+      .map(([name, kind, text], i) => ({ id: `${i + 1}`.repeat(32), name, kind, text, size: text.length, artifact: true }));
+    await page.route('**/api/v1/report', (route) => { const { id } = route.request().postDataJSON(); const { name, kind, text } = files.find((x) => x.id === id); return route.fulfill({ json: { name, kind, text } }); });
+    pi.say('assistant', '보고서입니다.', { files: files.map(({ text, ...x }) => x) });
+    await page.reload(); await t.says('보고서입니다.');
+    for (const { name } of files) {
+      await page.locator('.entries button.preview').filter({ hasText: name }).click();
+      const slot = page.locator('.report-slot');
+      await t.until(`${name} is drawn`, async () => await slot.locator({ csv: '.csv', xyz: 'oms-molecule canvas', js: '.script-source', html: '.note.bad' }[name.split('.')[1]]).count() > 0);
+      if (name === '파동.js') { await slot.locator('.script-source > button').click(); await slot.locator('.warn').waitFor(); }
+      const left = await slot.evaluate((el) => {
+        const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), said = [];
+        for (let n; (n = walk.nextNode());) if (!n.parentElement.closest('pre, [hidden], .sr')) said.push(n.data);
+        for (const e of el.querySelectorAll('*')) for (const k of ['aria-label', 'title', 'placeholder']) if (e.getAttribute(k)) said.push(e.getAttribute(k));
+        return said.filter((x) => /[a-z]{3}/i.test(x.replace(/JavaScript|export default.*|[가-힣]+\.[a-z]+/g, '')));
+      });
+      ok(`${name} says nothing in English`, !left.length, left.join(' | '));
+    }
+    // A download that fails behind the chat is told in the chat.
+    await page.locator('.entries button.preview').first().click(); await page.locator('.report-slot .csv').waitFor();
+    let held; await page.route('**/api/v1/report', (route) => { held = route; });
+    await page.locator('.report-slot').getByRole('button', { name: '다운로드' }).click();
+    await t.until('the download is on its way', async () => !!held);
+    await page.locator('.split-expand').first().click();
+    await t.until('the chat has the whole room', async () => !await page.locator('.report-slot').isVisible());
+    await held.fulfill({ json: {} });
+    await t.until('the chat says that it failed', async () => await page.locator('.write, .talk').getByText('다운로드 실패').first().isVisible());
+    return [home, f];
+  },
   async compactKo(browser) {
     const { home, f, t, pi } = await talking(browser);
     const { page } = t;
@@ -4339,6 +4382,46 @@ esac
   },
 
   // What a streamed word costs: the elements the browser styles again, which is the same on every computer.
+  async splitEnds(browser) {
+    const { home, f, t, pi, pis, project } = await talking(browser, { terminal: true, together: true });
+    const { page } = t; teamChats(pis, f);
+    await page.setViewportSize({ width: 1700, height: 950 });
+    const [a, b] = pis, kept = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('oms-split-layout') ?? '[]').length);
+    await page.evaluate((panes) => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id }])), [a, b].map(({ row }) => ({ id: row.id, boot: row.boot, project })));
+    await t.go(`#/session/${b.row.id}`); await page.reload();
+    await page.locator('.write textarea').first().waitFor(); await sleep(500);
+    ok('a member opened by itself stands alone', await page.locator('.with-splits').count() === 0);
+    const split = async () => {
+      await page.locator('.write textarea').first().fill('/split'); await page.locator('.write textarea').first().press('Enter');
+      // With their words in them: until then the buttons of a pane still move.
+      await t.until('its group is back', async () => await page.locator('.with-splits .talk').evaluateAll((els) => els.length === 2 && els.every((el) => el.querySelector('.entries > :is(.user, .assistant)'))));
+      await sleep(300);
+    };
+    await split();
+    // Nobody has been in the other pane yet.
+    await page.locator('.split-remove').last().click();
+    await t.until('one chat is left', async () => await page.locator('.with-splits .talk').count() < 2);
+    await t.until('and a closed chat does not come back with it', async () => await kept() === 0);
+    await page.evaluate((panes) => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id }])), [a, b].map(({ row }) => ({ id: row.id, boot: row.boot, project })));
+    await page.reload(); await page.locator('.write textarea').first().waitFor(); await sleep(500);
+    await split();
+    // A failed download is told in the pane that shows the report.
+    await page.route('**/api/v1/report', (route) => route.request().postDataJSON().download ? route.fulfill({ json: {} })
+      : route.fulfill({ json: { name: 'note.csv', kind: 'csv', text: `${'a,'.repeat(40)}b\n${`${'1,'.repeat(40)}2\n`.repeat(100)}` } }));
+    a.say('assistant', 'A table.', { files: [{ id: 'f'.repeat(32), name: 'note.csv', kind: 'csv', size: 7, artifact: true }] });
+    await page.locator('.entries button.preview').first().click();
+    const viewer = page.locator('.split-tool[data-tool=viewer]');
+    await viewer.locator('.report-content td').first().waitFor();
+    const table = viewer.locator('.report-table'), place = () => table.evaluate((el) => [el.scrollLeft, el.scrollTop, el.closest('.split-tool').querySelector('.report-slot').scrollTop].join());
+    await table.evaluate((el) => { el.scrollLeft = 300; el.scrollTop = 200; }); const was = await place();
+    await viewer.getByRole('button', { name: /^Download/ }).first().click();
+    await t.until('the viewer says why nothing came', async () => (await viewer.innerText()).includes('Download failed'));
+    await viewer.getByRole('button', { name: 'Dismiss' }).click();
+    await t.until('and is quiet again', async () => !(await t.main()).includes('Download failed'));
+    ok('the table stays where it was read', was.startsWith('300') && await place() === was, `${was} ${await place()}`);
+    return [home, f];
+  },
+
   async drawCost(browser) {
     const { home, f, t, pi, pis, project } = await talking(browser, { together: true });
     const { page } = t; teamChats(pis, f);
@@ -4360,6 +4443,12 @@ esac
     const all = () => page.evaluate(() => document.querySelectorAll('*').length);
     const one = await cost(), of = await all();
     ok(`a streamed word leaves the rest of a long chat alone (${one} of ${of} elements)`, one > 0 && one < of / 5);
+    await t.go('#/'); await page.locator('.home').waitFor(); await sleep(300);
+    const asked = [], note = (q) => { if (/\/sessions\/s-open\?limit=/.test(q.url())) asked.push(new URL(q.url()).search); };
+    page.on('request', note);
+    await t.go('#/session/s-open'); await t.says('Entry 89:'); await sleep(600);
+    page.off('request', note);
+    ok('opening a chat reads its page once, and then only what follows', asked.filter(q => !q.includes('after=')).length === 1, asked.join(' '));
     await page.setViewportSize({ width: 1700, height: 950 });
     const panes = pis.slice(0, 4).map(({ row }) => ({ id: row.id, boot: row.boot, project }));
     await page.evaluate(panes => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id, tools: [{ id: panes[0].id, tab: 'agents' }] }])), panes);
@@ -5910,6 +5999,13 @@ esac
     await added.first().evaluate((i) => i.decode());
     ok("and made as small as a model looks at", (await added.first().evaluate((i) => `${i.naturalWidth} ${i.naturalHeight}`)) === "2000 1000");
     ok("words that come with a picture of them stay words", await paste(10, 10, "a table"));
+    pi.put({ state: "working", compacting: "threshold" });
+    await t.until("the queue is offered", async () => (await t.main()).includes("Compacting"));
+    await paste(20, 20);
+    await t.until("a picture that the queue cannot take is refused in words", async () => (await page.locator(".write").innerText()).includes("files cannot wait in the queue"));
+    ok("and not added", await added.count() === 1);
+    pi.put({ state: "idle", compacting: undefined });
+    await t.until("the queue is gone", async () => !(await t.main()).includes("Compacting"));
     // A photo that says where it was taken.
     const photo = Buffer.from(await page.evaluate(() => new Promise((r) => { const c = Object.assign(document.createElement("canvas"), { width: 80, height: 60 }); c.getContext("2d").fillRect(0, 0, 9, 9); c.toBlob(async (b) => r([...new Uint8Array(await b.arrayBuffer())]), "image/jpeg"); })));
     const place = Buffer.from("Exif\0\0MM\0*\0\0\0\x08\0\0GPS here");
@@ -6710,8 +6806,13 @@ esac
     await page.keyboard.press("Enter");
     await t.until("Enter jumps to previewed question", async () => (await active.getAttribute("aria-label")).includes("Topic 20:"));
     await page.setViewportSize({ width: 390, height: 704 });
-    await active.tap();
+    // WebKit says "mouse" in the click that follows a finger.
+    const finger = (click) => active.evaluate((el, click) => { el.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", bubbles: true })); el.dispatchEvent(new PointerEvent("click", { pointerType: click, bubbles: true })); }, click);
     const list = page.locator("#desk[open] .question-list");
+    await finger("mouse");
+    await t.until("a finger opens the questions in Safari too", async () => await list.count() === 1);
+    await page.keyboard.press("Escape"); await t.until("closed again", async () => !await list.count());
+    await active.tap();
     await list.waitFor({ timeout: 3000 });
     if (opt.out) await page.screenshot({ path: join(opt.out, "questions-touch.png") });
     const filter = page.getByRole("searchbox", { name: "Search loaded questions" });

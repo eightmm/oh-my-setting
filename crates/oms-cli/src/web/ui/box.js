@@ -591,9 +591,14 @@ export class Box {
 
   /// Files share the picture queue and limit; the draft holds only references.
   async add(files) {
-    if (!this.twice || this.off || this.way || this.enqueue || !files.length) return;
+    if (!this.twice || this.off || this.way || !files.length) return;
     const { r } = this;
     if (r.full) return;
+    if (this.enqueue) {
+      r.said = this.missed = tr('Not added: files cannot wait in the queue. Add them when Pi is ready.', '첨부하지 않았습니다. 파일은 대기열에 넣을 수 없습니다. Pi가 준비되면 추가하세요.');
+      this.draw();
+      return;
+    }
     const room = Math.max(0, PICTURES - (r.pictures?.length ?? 0) - this.adding);
     const now = Array.from({ length: Math.min(room, files.length) }, (_, i) => files[i]);
     r.said = now.length < files.length ? tr(`At most ${PICTURES} attachments go with one message.`, `메시지 하나에 첨부는 ${PICTURES}개까지입니다.`) : null;
@@ -605,7 +610,7 @@ export class Box {
       try {
         if (f.type.startsWith("image/") && !this.sees) throw Error(this.sees === null
           ? tr("This Pi takes no pictures yet: type /reload in its terminal", "이 Pi는 아직 사진을 받지 못합니다. 터미널에서 /reload를 입력하세요") : tr("The model of this conversation sees no pictures", "이 대화의 모델은 사진을 볼 수 없습니다"));
-        if (kept.get(this.key) === r && !this.off) {
+        if (kept.get(this.key) === r) {
           const item = await give(f);
           r.pictures = [...(r.pictures ?? []), item];
           r.put = r.id = null;

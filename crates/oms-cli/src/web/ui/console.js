@@ -20,9 +20,9 @@ const bytes = new TextEncoder();
 const validFrame = (r) => [r.x, r.y, r.cols, r.rows].every(Number.isSafeInteger) && r.x >= 0 && r.y >= 0 && r.x < r.cols && r.y < r.rows
   && r.cols <= 300 && r.rows <= 100 && !/[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]|\x1b(?!\[[0-9;:]{0,64}m)/.test(r.screen);
 
-const size = (mib) => (typeof mib !== "number" ? "unknown" : mib < 1024 ? `${mib} MiB` : `${(mib / 1024).toFixed(1)} GiB`);
+const size = (mib) => (typeof mib !== "number" ? tr("unknown") : mib < 1024 ? `${mib} MiB` : `${(mib / 1024).toFixed(1)} GiB`);
 const free = (left, all) => `${size(left)} of ${size(all)}`;
-const percent = (n) => (typeof n === "number" ? `${n}%` : "unknown");
+const percent = (n) => (typeof n === "number" ? `${n}%` : tr("unknown"));
 
 const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"]];
 // Same-page navigation only. Never persist handles, commands or screen contents.
@@ -1234,7 +1234,7 @@ export class Console {
       if (doc.url === url) return;
       doc.url = url;
       doc.top = doc.page.scrollTop = 0;
-      doc.page.replaceChildren(h("a.save-file", { href: url, download: file.name }, "Download"),
+      doc.page.replaceChildren(h("a.save-file", { href: url, download: file.name }, tr("Download", "다운로드")),
         pictureLink(url, file.name, h("img.artifact-image", { src: url, alt: file.name })));
       return;
     }
@@ -1247,7 +1247,7 @@ export class Console {
       doc.page.replaceChildren(note('quiet', tr('Download only. Archive contents are not inspected.', '다운로드 전용입니다. 압축 파일 내부는 검사하지 않습니다.')), save);
       return;
     }
-    doc.page.append(note("quiet", "Loading…"));
+    doc.page.append(note("quiet", tr("Loading…")));
     this.pending++;
     try {
       const [{ report }, data] = await Promise.all([import("./report.js"), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
@@ -1274,8 +1274,8 @@ export class Console {
         doc.page.replaceChildren(h('div.tools.md-modes', null, toggle, save), page, raw);
         doc.rendered();
       } else if (bar) {
-        save.title = "Download";
-        save.setAttribute("aria-label", "Download");
+        save.title = tr("Download", "다운로드");
+        save.setAttribute("aria-label", save.title);
         save.replaceChildren(icon("download"));
         bar.append(save);
         doc.page.replaceChildren(page);
@@ -1336,6 +1336,9 @@ export class Console {
           this.draw();
         } }, icon("pin")),
       !doc.pinned && h("button", { type: "button", "aria-label": tr(`Close ${doc.name}`, `${doc.name} 닫기`), onclick: () => this.drop(doc) }, icon("close"))))),
+    // Always there: a report that moved would lose its place.
+    h("div", { "data-key": "said" }, this.saving && note("quiet", tr("Preparing download…", "다운로드 준비 중…")),
+      this.notice && note("warn", this.notice, " ", button("Dismiss", () => { this.notice = null; this.draw(); }))),
     h("div.report-slot", { "data-slot": "report" })];
   }
 
@@ -1544,7 +1547,7 @@ export class Console {
 export function resources(project) {
   const reading = use(project ? `/resources?project=${encodeURIComponent(project)}` : "/resources");
   const { data: r } = reading;
-  const list = (all) => (Array.isArray(all) ? all.map(known).join(", ") : "unknown");
+  const list = (all) => (Array.isArray(all) ? all.map(known).join(", ") : tr("unknown"));
   return [
     here(reading),
     reading.error && r && note("warn", tr("Load, pressure and limits below are also from the previous reading.", "아래 부하, 자원 압력과 한도도 이전 측정값입니다.")),

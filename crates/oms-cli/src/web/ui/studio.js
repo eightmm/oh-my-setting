@@ -129,7 +129,7 @@ function filePages(load, show, status) {
         pending = null;
         const bytes = new TextEncoder().encode(request.filter).length;
         if (bytes > 256) {
-          status.textContent = `${tr('Shorten the filter', '필터를 줄여 주세요')} · ${bytes}/256 UTF-8 bytes`;
+          status.textContent = `${tr('Shorten the filter', '필터를 줄여 주세요')} · ${bytes}/256 ${tr("UTF-8 bytes", "바이트(UTF-8)")}`;
           continue;
         }
         await load(request, data => { if (!pending) show(request.filter, request.offset, data); });

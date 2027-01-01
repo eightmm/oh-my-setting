@@ -186,12 +186,13 @@ let ahead = 0;
 export const clock = (server) => { ahead = server - Date.now() / 1000; };
 export const now = () => Date.now() / 1000 + ahead;
 
-export const known = (value) => (value === null || value === undefined || value === "" ? "unknown" : value);
-export const count = (n) => (typeof n === "number" ? n.toLocaleString("en-US") : "unknown");
+const unsaid = () => (document.documentElement.lang === "ko" ? "미확인" : "unknown");
+export const known = (value) => (value === null || value === undefined || value === "" ? unsaid() : value);
+export const count = (n) => (typeof n === "number" ? n.toLocaleString("en-US") : unsaid());
 export const some = (n, one, many = `${one}s`) => `${count(n)} ${n === 1 ? one : many}`;
 
 export function short(n) {
-  if (typeof n !== "number") return "unknown";
+  if (typeof n !== "number") return unsaid();
   if (n < 10_000) return count(n);
   if (n < 999_500) return `${Math.round(n / 1000)}k`;
   if (n < 999_500_000) return `${(n / 1e6).toFixed(n < 99_500_000 ? 1 : 0)}M`;
@@ -199,7 +200,7 @@ export function short(n) {
 }
 
 export function span(secs) {
-  if (typeof secs !== "number") return "unknown";
+  if (typeof secs !== "number") return unsaid();
   const s = Math.max(0, Math.round(secs));
   const [sec, min, hour, day] = document.documentElement.lang === "ko" ? ["초", "분", "시간", "일"] : ["s", "m", "h", "d"];
   if (s < 60) return `${s}${sec}`;
@@ -211,7 +212,7 @@ export function span(secs) {
 /// Elapsed work omits the past suffix, but never turns a future date into a duration.
 export function age(at, elapsed = false) {
   const ko = document.documentElement.lang === "ko";
-  if (!Number.isFinite(at)) return ko ? "미확인" : "unknown";
+  if (!Number.isFinite(at)) return unsaid();
   const s = Math.round(now() - at);
   const size = Math.abs(s);
   const [by, unit] = size < 60 ? [1, ko ? "초" : "s"] : size < 3600 ? [60, ko ? "분" : "m"]
@@ -232,7 +233,7 @@ export function apart(p, all) {
 }
 
 export function stamp(at) {
-  if (typeof at !== "number") return "unknown";
+  if (typeof at !== "number") return unsaid();
   const d = new Date(at * 1000);
   const two = (n) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())} ${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;

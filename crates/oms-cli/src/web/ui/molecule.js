@@ -1,5 +1,6 @@
 // Only validated coordinates and explicit adjacency reach 3Dmol, never a file or a URL.
 import { h, icon, some } from "./dom.js";
+import { tr } from "./desk.js";
 import { GLViewer } from "./3dmol/viewer.mjs";
 
 const colors = { H: 0xf3f6fc, C: 0x669eb4, N: 0x4378ff, O: 0xff393f, P: 0xff9537, S: 0xffd341,
@@ -41,27 +42,28 @@ export function molecule({ atoms, bonds, inferred, protein, trace, chains, skipp
     }
   }
   const span = Math.max(...model.map((a) => Math.hypot(a.x, a.y, a.z)));
-  const summary = `${some(atoms.length, "atom")} · ${some(bonds.length, "bond")}${inferred ? " (inferred)" : ""}${skipped ? " · first model / primary sites" : ""}`;
+  const summary = tr(`${some(atoms.length, "atom")} · ${some(bonds.length, "bond")}${inferred ? " (inferred)" : ""}${skipped ? " · first model / primary sites" : ""}`,
+    `원자 ${atoms.length}개 · 결합 ${bonds.length}개${inferred ? "(거리로 추정)" : ""}${skipped ? " · 첫 모델 / 주 위치만" : ""}`);
   const rank = (key) => !counts.has("C") ? 0 : key === "C" ? 0 : key === "H" ? 1 : 2;
   const formula = [...counts].sort(([a], [b]) => rank(a) - rank(b) || a.localeCompare(b))
     .map(([el, n]) => [el, n > 1 && h("sub", null, n)]);
   let view, q = initial, zoom = 1, mode = protein ? 3 : 0, labels = false, light = false;
-  const stage = h("div.molecule-scene", { title: "Drag or use arrow keys to rotate · Scroll or pinch to zoom · 0 to reset" });
+  const stage = h("div.molecule-scene", { title: tr("Drag or use arrow keys to rotate · Scroll or pinch to zoom · 0 to reset", "드래그나 방향키로 회전 · 스크롤이나 두 손가락으로 확대 · 0으로 초기화") });
   const btn = (name, text, onclick) => h("button", { type: "button", "aria-label": name, title: name, onclick }, text);
   const pressed = (button, on) => button.setAttribute("aria-pressed", String(on));
-  const modes = ["Ball & stick", "Sticks", "Spheres", ...(protein ? [trace ? "Trace" : "Ribbon"] : [])]
+  const modes = [tr("Ball & stick", "공과 막대"), tr("Sticks", "막대"), tr("Spheres", "구"), ...(protein ? [trace ? tr("Trace", "사슬 선") : tr("Ribbon", "리본")] : [])]
     .map((name, i) => btn(name, name, () => { mode = i; paint(); }));
-  const label = btn("Labels", "Aa", () => { labels = !labels; paint(); });
+  const label = btn(tr("Labels", "원소 표시"), "Aa", () => { labels = !labels; paint(); });
   label.hidden = atoms.length > 512;
-  const contrast = btn("Light background", icon("contrast"), () => { light = !light; paint(); });
+  const contrast = btn(tr("Light background", "밝은 배경"), icon("contrast"), () => { light = !light; paint(); });
   const magnify = (f) => { zoom = Math.max(0.3, Math.min(6, zoom * f)); draw(); };
   const reset = () => { zoom = 1; q = initial; draw(); };
   const root = h("oms-molecule.molecule", null,
-    h("div.molecule-head", null, h("div", null, h("strong", null, protein ? `Protein · ${some(chains, "chain")}` : formula), h("small", null, summary)),
+    h("div.molecule-head", null, h("div", null, h("strong", null, protein ? tr(`Protein · ${some(chains, "chain")}`, `단백질 · 사슬 ${chains}개`) : formula), h("small", null, summary)),
       h("div.molecule-actions", null, label, contrast)), stage,
-    h("div.molecule-tools", { role: "group", "aria-label": "Molecule controls" },
-      h("div", null, protein && modes[3], modes.slice(0, 3)), h("div", null, btn("Zoom out", "−", () => magnify(1 / 1.2)),
-        btn("Zoom in", "+", () => magnify(1.2)), btn("Reset view", icon("reset"), reset))));
+    h("div.molecule-tools", { role: "group", "aria-label": tr("Molecule controls", "분자 보기 도구") },
+      h("div", null, protein && modes[3], modes.slice(0, 3)), h("div", null, btn(tr("Zoom out", "축소"), "−", () => magnify(1 / 1.2)),
+        btn(tr("Zoom in", "확대"), "+", () => magnify(1.2)), btn(tr("Reset view", "보기 초기화"), icon("reset"), reset))));
   const radius = (a) => mode === 2 ? radii[a.elem] || 1.7 : mode === 1 && a.bonds.length ? 0.18 : a.elem === "H" ? 0.28 : 0.41;
   let halfWidth, fallback;
   function draw() {
@@ -112,7 +114,7 @@ export function molecule({ atoms, bonds, inferred, protein, trace, chains, skipp
     canvas.className = "molecule-stage";
     canvas.tabIndex = 0;
     canvas.setAttribute("role", "img");
-    canvas.setAttribute("aria-label", `3D molecule, ${summary}. ${stage.title}`);
+    canvas.setAttribute("aria-label", tr(`3D molecule, ${summary}. ${stage.title}`, `3차원 분자, ${summary}. ${stage.title}`));
     root.dataset.engine = view ? "3dmol" : "canvas";
     const resize = new ResizeObserver(draw);
     resize.observe(stage);
