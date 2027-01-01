@@ -1110,6 +1110,13 @@ esac
       await page.locator("#desk input").fill(folder); await page.locator("#desk input").press("Enter");
       await t.until(`${folder} is refused in the language of the page`, async () => (await t.main()).includes("프로젝트 추가 실패") && (await t.main()).includes(why), 5000);
     }
+    await page.locator("#main button").filter({ hasText: "프로젝트 추가" }).click();
+    await page.locator("#desk input").fill("~/work/shop"); await page.locator("#desk input").press("Enter");
+    await page.locator('#main a[href^="#/project/"]').first().click();
+    await page.route("**/open", (r) => r.fulfill({ status: 409, json: { error: { kind: "refused", message: "`pi` is not in the PATH that `oms web` was started with" } } }));
+    await page.getByRole("button", { name: "여기서 Pi 열기…", exact: true }).click();
+    await page.locator("#ask").getByRole("button", { name: "Pi 열기", exact: true }).click();
+    await t.until("and so is a Pi that cannot be opened", async () => (await t.main()).includes("PATH에 `pi`가 없습니다"), 5000);
     return [home, f];
   },
 
