@@ -5695,6 +5695,12 @@ esac
     await t.go('#/session/s-open'); await t.says('Entry 89:'); await sleep(600);
     page.off('request', note);
     ok('opening a chat reads its page once, and then only what follows', asked.filter(q => !q.includes('after=')).length === 1, asked.join(' '));
+    await cdp.send('Performance.enable'); await page.emulateMedia({ reducedMotion: 'no-preference' });
+    const styled = async () => (await cdp.send('Performance.getMetrics')).metrics.find((m) => m.name === 'RecalcStyleCount').value;
+    await t.go('#/projects'); await page.locator('.spinWork').first().waitFor(); await sleep(1500);
+    const from = await styled(); await sleep(1000); const turns = await styled() - from;
+    ok(`an icon that turns does not draw the page again and again (${turns} times in a second)`, turns < 20 && await page.evaluate(() => document.getAnimations().some((a) => a.animationName === 'working-turn')));
+    await page.emulateMedia({ reducedMotion: 'reduce' }); await t.go('#/session/s-open');
     await page.setViewportSize({ width: 1700, height: 950 });
     const panes = pis.slice(0, 4).map(({ row }) => ({ id: row.id, boot: row.boot, project }));
     await page.evaluate(panes => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id, tools: [{ id: panes[0].id, tab: 'agents' }] }])), panes);

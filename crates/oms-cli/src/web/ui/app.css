@@ -82,8 +82,9 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .projs .shape.drawn > .icon { width: 13px; height: 13px; }
 :is(.split-tabs, .split-roster) .shape { margin-inline: 2px 7px; vertical-align: middle; --tone: currentColor; }
 .split-tabs [aria-pressed=true] .shape { color: inherit; }
-@keyframes working-turn { to { rotate: 1turn; } }
-@keyframes context-fold { 50% { scale: 1 .68; } }
+/* By transform: an icon that turns by `rotate` is drawn anew by the page, 60 times a second. */
+@keyframes working-turn { to { transform: rotate(1turn); } }
+@keyframes context-fold { 50% { transform: scale(1, .68); } }
 @media (prefers-reduced-motion: no-preference) {
   .spinWork > .icon { animation: working-turn 1.15s linear infinite; }
   .compressCtx > .icon { animation: context-fold 1.6s ease-in-out infinite; }
