@@ -711,7 +711,7 @@ a.row:hover, button.row:hover { background: var(--raise) !important; }
 .journal .group > .tools { justify-content: space-between; padding: 6px 12px; margin: 0; border-top: 1px solid var(--line); }
 .journal .tools input { flex: 1 1 180px; min-width: 0; font-size: 16px; min-height: 44px; }
 @container (max-width: 440px) { .journal .tools input { flex-basis: 100%; } }
-.journal .tools button[aria-pressed=true] { color: var(--accent); border-color: currentColor; }
+:is(.journal, #desk) .tools button[aria-pressed=true] { color: var(--accent); border-color: currentColor; }
 .journal-body .run { padding: 9px 6px; }
 .journal-body .changes { padding: 0 4px; }
 .journal-body details > summary { min-height: 44px; padding: 10px 0; cursor: pointer; }

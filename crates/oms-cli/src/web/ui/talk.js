@@ -1479,7 +1479,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     });
     const dialog = desk.sheet("Since last visit", h("p.quiet", null, since ? stamp(since) : desk.tr("Loaded messages", "불러온 메시지")),
       h("b", null, desk.tr(`${replies} replies · ${failed} failures`, `답변 ${replies}개 · 실패 ${failed}건`)),
-      h("div.desk-list", null, events.slice(-25).map((e) => desk.rawTool(`${stamp(e.at)} · ${(e.error || e.text || e.tool || "").slice(0, 240)}`, () => { dialog.close(); jumpTo(e.id); }))));
+      h("div.desk-list", null, events.slice(-25).map((e) => desk.rawTool(`${stamp(e.at)} · ${(e.error || gist(e.text ?? "") || e.tool || "").slice(0, 240)}`, () => { dialog.close(); jumpTo(e.id); }))));
   }
   function projectStyle() {
     const project = row.project_id, prefs = desk.projectStyle(project);

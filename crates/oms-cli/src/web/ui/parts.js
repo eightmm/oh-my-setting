@@ -176,18 +176,19 @@ function letters(name) {
 }
 const HUES = 10;
 /// The mark of a project, which is the same wherever it is named. Its colour goes by when OMS first
-/// saw it, so that a new project changes no other's.
+/// saw it, so that a new project and one that is archived change no other's.
 const tiles = new WeakMap(); // One colour order per overview, not per project on every draw.
 export function tile(id, name) {
-  const projects = use("/overview").data?.projects;
+  const { projects, known_projects: order } = use("/overview").data ?? {};
   if (projects && !tiles.has(projects)) {
-    const order = projects.toSorted((a, b) => (a.first_at ?? 0) - (b.first_at ?? 0) || (a.id < b.id ? -1 : 1));
-    tiles.set(projects, new Map(order.map((p, i) => [p.id, { hue: `h${i % HUES}`, name: p.name }])));
+    const names = new Map(projects.map((p) => [p.id, p.name]));
+    tiles.set(projects, new Map((order ?? [...names.keys()]).map((id, i) => [id, { hue: `h${i % HUES}`, name: names.get(id) }])));
   }
   const item = tiles.get(projects)?.get(id);
+  name ??= item?.name;
   const { hue, glyph } = projectStyle(id);
-  return !item && !name ? h("span.tile.plain", { "aria-hidden": "true" }, icon("projects"))
-    : h("span.tile", { class: /^h\d$/.test(hue) ? hue : item?.hue, "aria-hidden": "true" }, ["projects", "terminal", "branch", "agents", "jobs", "file"].includes(glyph) ? icon(glyph) : letters(name ?? item.name));
+  return !name ? h("span.tile.plain", { "aria-hidden": "true" }, icon("projects"))
+    : h("span.tile", { class: /^h\d$/.test(hue) ? hue : item?.hue, "aria-hidden": "true" }, ["projects", "terminal", "branch", "agents", "jobs", "file"].includes(glyph) ? icon(glyph) : letters(name));
 }
 
 // A display label only: a turn can still take a queued message during auto-compaction.

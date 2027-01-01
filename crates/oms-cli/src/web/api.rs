@@ -538,6 +538,9 @@ pub async fn of_run<T: Send + 'static>(
 async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
     let now = server.board.get().await?;
     let rows: Vec<_> = now.rows.iter().filter(|r| !r.archived).collect();
+    // Archived ones too, so that the colours, which go by it, stay when one is put away.
+    let mut known_projects: Vec<_> = now.rows.iter().map(|r| (r.first_at, &r.id)).collect();
+    known_projects.sort();
     let mut all = projects::Counts::default();
     let mut sessions = 0;
     for project in rows.iter().filter_map(|r| r.now.as_ref()) {
@@ -558,6 +561,7 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
         // What the pages count as waiting: a run that only failed is not among it.
         "inbox_total": now.decisions,
         "projects": rows,
+        "known_projects": known_projects.iter().map(|(_, id)| id).collect::<Vec<_>>(),
         "live": now.live,
         "snapshot_at": now.at,
     });
