@@ -10,7 +10,7 @@ import { type GitState, type Goal, type Hosted, isLive, type Methods, type Readi
 import { imported } from "./compact.ts";
 import { savedCompaction } from "./usage.ts";
 import { abroad } from "./schedule.ts";
-import { OLD } from "./view.ts";
+import { stale } from "./view.ts";
 
 export interface StatusHost {
 	recent?(): string | undefined;
@@ -94,18 +94,17 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 	if (p.billing === "metered") return `${p.id}: paid API, runs only when it is named`;
 	if (!p.quota) return `${p.id}: ${p.provider === "pi" ? "Pi reports no plan limits" : "usage unknown"}${p.auth === "unknown" ? ", login unknown" : ""}`;
 	// Some plans count many model groups; the fullest windows are the ones that matter.
-	const windows = [...p.quota.windows].sort((a, b) => b.used_percent - a.used_percent);
+	const windows = format.currentWindows(p, now).sort((a, b) => b.used_percent - a.used_percent);
+	if (!windows.length) return `${p.id}: usage unknown${p.quota.windows.length ? " after reset" : ""}`;
 	const parts = windows.slice(0, 3).map((w) => {
 		const refused = format.refusal(w.id);
 		if (refused) return `blocked: ${refused.why}, ${refused.until}`;
-		if (w.resets_at && w.resets_at <= now) return `${w.id} was reset`;
-		const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
 		const until = format.until(w.resets_at, now);
-		return `${rest > 0 && rest < 1 ? "<1" : Math.floor(rest)}% of ${w.id} left${until && ` (resets in${until})`}`;
+		return `${format.left(w.used_percent)} of ${w.id} left${until && ` (resets in${until})`}`;
 	});
 	if (windows.length > 3) parts.push(`${windows.length - 3} more windows`);
 	const age = now - p.quota.observed_at;
-	const old = age > OLD ? `, read${format.until(now + age, now)} ago` : "";
+	const old = stale(p, now) ? `, stale (read${format.until(now + age, now)} ago)` : "";
 	const spent = p.state === "exhausted" && !windows.some(w => format.refusal(w.id)) ? ", plan used up" : "";
 	return format.clean(`${p.id}: ${parts.join(", ") || "usage unknown"}${spent}${old}`);
 }

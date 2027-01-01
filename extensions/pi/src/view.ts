@@ -2,7 +2,7 @@
 // the same state gives the lines above the editor and the side pane.
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { clean, clock, flat, left, middle, refusal, seconds, until, who } from "./format.ts";
+import { clean, clock, currentWindows, flat, left, middle, refusal, seconds, until, who } from "./format.ts";
 import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
@@ -131,7 +131,7 @@ export function balance(p: Provider, group: string, theme: Paint, room: number, 
 	if (p.billing === "metered") return theme.fg("warning", "paid API");
 	if (p.billing === "unknown") return theme.fg("dim", "billing unknown");
 	const q = p.quota;
-	const open = (q?.windows ?? []).filter((w) => !w.resets_at || w.resets_at > now);
+	const open = currentWindows(p, now);
 	const windows = open.filter((w) => (w.group ?? "") === group);
 	const refused = open.filter((w) => !w.group || w.group === group).map((w) => refusal(w.id)).find(Boolean);
 	const w = fullest(windows.filter((w) => !refusal(w.id)));
@@ -177,8 +177,7 @@ function limit(p: Provider, theme: Paint, now: number, detailed: boolean, used: 
 	const age = now - p.quota.observed_at;
 	// Also a recent reading that stands in for one that failed says how old it is.
 	const old = age > OLD || p.quota.kept ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.max(1, Math.round(age / 60))}m` : `${Math.round(age / 3600)}h`} ago`) : "";
-	// After its reset a window says nothing until the next reading.
-	const open = p.quota.windows.filter((w) => !(w.resets_at && w.resets_at <= now));
+	const open = currentWindows(p, now);
 	const refused = open.map((r) => refusal(r.id)).find(Boolean);
 	if (refused) {
 		return { name, text: theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark };

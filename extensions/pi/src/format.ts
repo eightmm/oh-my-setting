@@ -273,16 +273,24 @@ export function report(run: Run): string {
 	return cut < 0 ? said : `${said}\nThe report is cut in the middle; the rest: oms_agents result with id ${run.id}, offset ${cut}.`;
 }
 
+/** A passed reset is not a new reading. Refusals last until a fresh probe. */
+export function currentWindows(p: Provider, now: number) {
+	return p.quota?.windows.filter(w => w.resets_at == null || w.resets_at > now || refusal(w.id)) ?? [];
+}
+
 export function provider(p: Provider, notes = false): string {
 	if (!p.program) return `${p.id}: not installed`;
 	const login = { ok: "logged in", required: "login required", unknown: "login unknown" }[p.auth];
 	const plan = p.plan ? ` (${p.plan})` : "";
-	const quota = p.quota
-		? `left ${p.quota.windows
+	const now = Date.now() / 1000;
+	const windows = currentWindows(p, now);
+	const quota = windows.length
+		? `left ${windows
 				.map((w) => {
 					const refused = refusal(w.id);
 					if (refused) return `${w.id.endsWith("_unread") ? "unknown" : "none"}: ${refused.why}, ${refused.until}`;
-					return `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`;
+					const when = until(w.resets_at, now);
+					return `${w.id} ${left(w.used_percent)}${when && ` (resets in${when})`}`;
 				})
 				.join(", ")}`
 		: p.provider === "pi"
@@ -293,11 +301,6 @@ export function provider(p: Provider, notes = false): string {
 	const state = { exhausted: refused ? "" : ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
 	const text = `${p.id}: ${login}, ${p.billing}${plan}, ${quota}${credits}${state}`;
 	return clean(notes ? [text, `  ${p.program} ${p.version ?? ""}${p.account ? ` account #${p.account}` : ""}`, ...p.notes.map((n) => `  ${n}`)].join("\n") : text);
-}
-
-function reset(at: number | null): string {
-	const left = until(at, Date.now() / 1000);
-	return left && ` (resets in${left})`;
 }
 
 interface Refusal {
