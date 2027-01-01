@@ -395,13 +395,14 @@ impl Manager {
             (outcome.is_ok() && call.req.base.is_none() && checkout.is_none()).then_some(began);
         self.report_locations(&mut run, &text, reusable);
         // Worker-written code runs only inside the OMS sandbox, in the copy.
+        let submitted = call.req.acceptance.is_some();
         let verify = match (&call.req.verify, &checkout) {
-            (Some(command), Some(copy)) if outcome.is_ok() => {
+            (Some(command), Some(copy)) if outcome.is_ok() && !submitted => {
                 match self
                     .boundary(&copy.path, &copy.cwd, copy.repo.as_deref(), command)
                     .await
                 {
-                    Ok(spec) => Some((spec, stop)),
+                    Ok(spec) => Some((spec, stop.clone())),
                     Err(why) => {
                         run.route.push(format!("verify did not run: {why}"));
                         None
@@ -418,6 +419,33 @@ impl Manager {
             Some(copy) => self.keep_change(&mut run, copy, verify).await,
             None => Ok(()),
         };
+        // Check what can actually be handed over. Rebuild after collecting and
+        // removing the worker copy; never trust its ignored files or build state.
+        if submitted
+            && outcome.is_ok()
+            && kept.is_ok()
+            && run.patch_identity.is_some()
+            && run.kept.is_none()
+            && run.left_out.is_empty()
+            && let Some(command) = &call.req.verify
+        {
+            let checked = async {
+                let (files, _) = self
+                    .files_of(&run)
+                    .await?
+                    .ok_or_else(|| Failure::invalid("no patch"))?;
+                self.check_stack(Path::new(&run.cwd), &at, &files, command, stop, None)
+                    .await
+            }
+            .await;
+            match checked {
+                Ok(result) => {
+                    run.verified = Some(result);
+                    run.pending_verify = None;
+                }
+                Err(e) => run.route.push(format!("verify did not run: {}", e.message)),
+            }
+        }
         if let Some(first) = inherited.filter(|_| run.patch.is_some()) {
             run.route.push(format!(
                 "continues {first}: this patch holds its changes too"
@@ -768,13 +796,31 @@ static FINDING: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static pattern")
 });
 
+// A list marker or bold label must not hide an explicit blocker.
+fn report_label(line: &str) -> Option<(&str, &str)> {
+    let line = line
+        .strip_prefix("- ")
+        .or_else(|| line.strip_prefix("* "))
+        .unwrap_or(line)
+        .trim_start();
+    let (label, value) = line.split_once(':')?;
+    let (label, value) = match label.strip_prefix("**") {
+        Some(bold) => (
+            bold.strip_suffix("**").unwrap_or(bold),
+            value.strip_prefix("**").unwrap_or(value),
+        ),
+        None => (label, value),
+    };
+    Some((label, value.strip_prefix(' ')?))
+}
+
 /// Optional labels work across plain-text and streamed CLI replies. Keep
 /// each list bounded independently. Only the final line can open a question.
 fn notes(id: &str, text: &str) -> Option<crate::types::WorkerNotes> {
     use crate::types::{WorkerNotes, WorkerQuestion};
     let mut notes = WorkerNotes::default();
     for line in text.lines().map(str::trim) {
-        let Some((label, value)) = line.split_once(": ") else {
+        let Some((label, value)) = report_label(line) else {
             continue;
         };
         let items = match label {
@@ -789,7 +835,7 @@ fn notes(id: &str, text: &str) -> Option<crate::types::WorkerNotes> {
         }
     }
     let last = text.trim().lines().next_back().unwrap_or_default().trim();
-    if let Some((kind, question)) = last.split_once(": ")
+    if let Some((kind, question)) = report_label(last)
         && matches!(kind, "Question (technical)" | "Question (user)")
         && (1..=512).contains(&question.trim().len())
     {

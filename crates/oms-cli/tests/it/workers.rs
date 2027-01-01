@@ -2988,6 +2988,155 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
 }
 
 #[test]
+fn a_development_handoff_checks_only_the_patch_and_keeps_the_contract_on_correction() {
+    let rig = Rig::new();
+    rig.put("repo/.gitignore", "/target/\n");
+    let before = rig.git(&["status", "--porcelain"]);
+    let mut c = rig.serve();
+    let criteria = "Both behavior and a regression test; no generated files";
+    let verify = "test ! -e target/cache && test -f src && test -f regression || { echo missing-regression; exit 3; }";
+    let ask = json!({"action":"delegate", "mode":"write", "provider":"claude", "acceptance":criteria, "verify":verify});
+    for (key, bad) in [
+        ("action", json!("ask")),
+        ("mode", json!("read_only")),
+        ("verify", Value::Null),
+        ("acceptance", json!(" ")),
+        ("acceptance", json!("x".repeat(4097))),
+        ("acceptance", json!("password=hunter2")),
+        ("verify", json!("echo [redacted]")),
+    ] {
+        let mut wrong = ask.clone();
+        wrong[key] = bad;
+        assert!(c.try_run("no", wrong).is_err());
+    }
+    assert!(rig.model_calls().is_empty());
+    let first = c.finish("FAKE=put PUT=src PUT=target/cache", ask.clone());
+    let prompt = given(&rig, "claude");
+    assert!(
+        prompt.contains(criteria) && prompt.contains("fix failures") && !prompt.contains(verify),
+        "{prompt}"
+    );
+    assert_eq!(first["status"], "succeeded");
+    assert_eq!(
+        first["submission"],
+        if boundary() {
+            "check_failed"
+        } else {
+            "not_checked"
+        },
+        "{first}"
+    );
+    let id = &first["id"];
+    for change in [
+        json!({"continue_run":id,"verify":"true"}),
+        json!({"continue_run":id,"acceptance":"skip tests"}),
+    ] {
+        assert!(c.try_run("weaken", change).is_err());
+    }
+    assert_eq!(rig.model_calls().len(), 1);
+    let fixed = c.finish("FAKE=put PUT=regression", json!({"continue_run":id}));
+    assert_eq!(fixed["provider"], "claude");
+    assert_eq!(fixed["acceptance"], criteria);
+    assert_eq!(fixed["changed_files"], json!(["A\tregression", "A\tsrc"]));
+    if boundary() {
+        assert!(given(&rig, "claude").contains("> missing-regression"));
+        assert_eq!(fixed["verified"]["command"], verify);
+        assert_eq!(fixed["submission"], "reviewable", "{fixed}");
+        assert_eq!(c.wait(id.as_str().unwrap())["verdict"], "superseded");
+        let noop = c.finish(
+            "please fix another case FAKE=look",
+            json!({"continue_run":fixed["id"]}),
+        );
+        assert_eq!(noop["verified"]["passed"], true);
+        assert_eq!(noop["submission"], "unchanged");
+    }
+    let blocked = c.finish("FAKE=userquestion", json!({"continue_run":fixed["id"]}));
+    assert_eq!(blocked["submission"], "blocked");
+    assert!(c.wait(fixed["id"].as_str().unwrap())["verdict"].is_null());
+    let live = c.run("FAKE=gateput PUT=src PUT=regression", ask.clone());
+    let queued = c.run("FAKE=blocked", json!({"continue_run":live}));
+    rig.put("open", "");
+    let blocked = c.wait(&queued);
+    assert_eq!(blocked["acceptance"], criteria);
+    assert_eq!(
+        blocked["notes"]["reported_checks"],
+        json!(["claimed passed"])
+    );
+    assert_eq!(
+        blocked["notes"]["unresolved"],
+        json!(["need the other input"])
+    );
+    assert_eq!(blocked["submission"], "blocked");
+    if boundary() {
+        assert_eq!(blocked["verified"]["command"], verify);
+        assert_eq!(blocked["verified"]["passed"], true);
+        assert!(c.wait(&live)["verdict"].is_null());
+    }
+    assert_eq!(c.finish("FAKE=look", ask.clone())["submission"], "no_patch");
+    assert_eq!(
+        c.finish("FAKE=ignored", ask.clone())["submission"],
+        "incomplete_patch"
+    );
+    assert_eq!(
+        c.finish("FAKE=crash", ask.clone())["submission"],
+        "worker_failed"
+    );
+    rig.break_bwrap();
+    let unchecked = c.finish("FAKE=edit", ask);
+    assert_eq!(unchecked["submission"], "not_checked");
+    assert_eq!(unchecked["verify_pending"], true);
+    assert_eq!(rig.git(&["status", "--porcelain"]), before);
+    assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
+    let out = rig.cli(&[
+        "run",
+        "--action",
+        "delegate",
+        "--write",
+        "--provider",
+        "agy",
+        "--acceptance",
+        criteria,
+        "--verify",
+        "true",
+        "FAKE=look",
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("handoff: no_patch"));
+}
+
+#[test]
+fn a_development_handoff_never_turns_cancellation_or_timeout_into_a_free_retry() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\nworkers = 1\n");
+    let mut c = rig.serve();
+    let root = "b".repeat(32);
+    let mut request = json!({"provider":"claude","request_root":root,"action":"delegate","mode":"write","verify":"true","acceptance":"change a.txt"});
+    let id = c.run("FAKE=editgate", request.clone());
+    eventually("worker edited its copy", || {
+        rig.home.join("edited").exists()
+    });
+    c.call("agent.cancel", json!({"id":id})).unwrap();
+    let stopped = c.wait(&id);
+    assert_eq!(stopped["status"], "cancelled");
+    assert_eq!(stopped["submission"], "worker_failed");
+    assert!(stopped["patch"].is_string());
+    let denied = c.finish(
+        "finish it",
+        json!({"continue_run":id,"request_root":"d".repeat(32)}),
+    );
+    assert_eq!(denied["request_root"], root);
+    assert_eq!(denied["error"]["kind"], "limit_reached");
+    assert_eq!(denied["submission"], "worker_failed");
+    request["request_root"] = json!("a".repeat(32));
+    request["timeout_secs"] = json!(2);
+    let timeout = c.finish("FAKE=editgate", request);
+    assert_eq!(timeout["status"], "timed_out");
+    assert_eq!(timeout["submission"], "worker_failed");
+    assert!(timeout["handoff"].as_str().unwrap().contains("patch kept"));
+    assert_eq!(rig.model_calls().len(), 2);
+}
+
+#[test]
 fn parallel_writers_return_separate_patches_and_touch_nothing() {
     let rig = Rig::new();
     fs::write(rig.repo.join("dirty.txt"), "mine\n").unwrap();

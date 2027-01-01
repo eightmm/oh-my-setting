@@ -33,6 +33,7 @@ pub(super) enum Request {
         write: bool,
         previous: Option<String>,
         verify: Option<String>,
+        acceptance: Option<String>,
     },
     Start {
         ticket: String,
@@ -104,7 +105,7 @@ impl Previews {
                 && manager.cfg.provider(l.kind.id()).enabled != Some(false)
                 && manager.cfg.routing.preference != Preference::LocalOnly
         };
-        let (provider, model, task, write, previous, verify) = match what {
+        let (provider, model, task, write, previous, verify, acceptance) = match what {
             Request::Logins {} => {
                 let ids: Vec<_> = manager
                     .cfg
@@ -141,7 +142,8 @@ impl Previews {
                 write,
                 previous,
                 verify,
-            } => (provider, model, task, *write, previous, verify),
+                acceptance,
+            } => (provider, model, task, *write, previous, verify, acceptance),
         };
         let task = super::talk::words(task)?;
         let verify = verify.as_deref().map(super::talk::words).transpose()?;
@@ -186,6 +188,7 @@ impl Previews {
             action: if write { Action::Delegate } else { Action::Ask },
             continue_run: previous.clone(),
             verify,
+            acceptance: acceptance.as_deref().map(super::talk::words).transpose()?,
             ..Default::default()
         };
         req.requirements.preference = Some(Preference::SubscriptionOnly);

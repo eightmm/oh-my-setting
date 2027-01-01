@@ -422,6 +422,13 @@ function teamChats(pis, f) {
 const PARTS = {
   async direct(browser) {
     const home = new Home();
+    const sandbox = !!process.env.OMS_REQUIRE_BWRAP;
+    if (sandbox) {
+      // Keep the private PATH. Only this fixture's tools are visible to the sandbox probe.
+      symlinkSync('/usr/bin/bwrap', join(home.env.PATH, 'bwrap'));
+      const config = join(home.env.XDG_CONFIG_HOME, 'oms/config.toml');
+      writeFileSync(config, `sandbox_read = ["~/bin"]\n${readFileSync(config, 'utf8')}`);
+    }
     const at = home.repo('direct');
     home.oms(at, 'run', 'seed', '--provider', 'claude');
     const code = await home.up('--terminal');
@@ -442,7 +449,13 @@ const PARTS = {
       ok('the fields stand apart', gaps.length > 3 && gaps.every(gap => gap >= 8), gaps.join());
       if (index !== 1) await dialog.locator('select').selectOption(login);
       await dialog.locator('textarea').fill(index === 2 ? `Add a regression test for the first eligible day without changing the price rules. ${task}` : task);
-      if (index === 2) await dialog.getByRole('checkbox').check();
+      if (index === 2) {
+        await dialog.getByRole('checkbox').check();
+        await dialog.getByLabel('Acceptance criteria').fill('include the new file');
+        await go('Preview');
+        await t.until('acceptance requires a check', () => dialog.getByText('Enter the offline check for this patch.').isVisible());
+        await dialog.getByPlaceholder('optional check in the copy').fill('test -f made-by-agy');
+      }
       if (index === 0) {
         let asked = 0; const no = d => { asked++; return d.dismiss(); };
         page.on('dialog', no);
@@ -481,7 +494,12 @@ const PARTS = {
       await t.until('the CLI finishes', async () => home.record(id).status === 'succeeded');
       const row = home.record(id);
       ok('only one addressed run', runs().length === 2 + index && row.provider === login && !!row.continues === (index === 1));
-      if (index === 2) ok('the change awaits review', !!row.patch && !existsSync(join(at, 'made-by-agy')));
+      if (index === 2) {
+        ok('the change awaits review', !!row.patch && !existsSync(join(at, 'made-by-agy')));
+        ok('the approved criteria reached the core', row.acceptance === 'include the new file');
+        const state = sandbox ? /Patch ready for review/ : /Not complete: not_checked/;
+        await t.until('reviewable is separate from worker exit', () => page.getByText(state).isVisible());
+      }
     }
     return [home];
   },

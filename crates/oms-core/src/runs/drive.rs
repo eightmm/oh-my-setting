@@ -716,6 +716,11 @@ fn prompt(
     }
     out.push_str(story);
     out.push_str(&scrub::redact(req.task.trim()));
+    if let Some(criteria) = &req.acceptance {
+        out.push_str(&format!(
+            "\n\nAcceptance criteria:\n{criteria}\n\nOwn this through a reviewable patch. Choose the design within scope, implement it, add relevant regression tests, run focused checks, fix failures and inspect the final diff. Do not weaken checks, push or open a PR. OMS checks the submitted patch separately, without your build outputs. Report what changed and why, actual Check: commands and outcomes, and remaining risks. Only label real blockers Unresolved:; omit that line otherwise."
+        ));
+    }
     let against = req.base.as_deref();
     match diff {
         Some(diff) => {
