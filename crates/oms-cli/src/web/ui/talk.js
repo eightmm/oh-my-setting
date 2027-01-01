@@ -325,26 +325,21 @@ class Entries {
       user: () => {
         if (e.text.trim()) item.reuse = action("Add prompt text to draft", "reuse", () => this.reuse(e));
         const copy = e.text && !e.cut && action("Copy prompt text", "copy", (b) => copyText(e.text, b));
-        part(false, who(desk.tr("You"), actions(copy)), userWords(e, this.onExpand), pictures(e), named(e.files), item.said);
+        part(false, who(desk.tr("You"), actions(copy)), userWords(e, this.onExpand), pictures(e), named(e.files, false), item.said);
       },
       assistant: () => {
         const report = (f) => ["html", "csv", "xyz", "mol", "sdf", "pdb", "cif", "js", "text", "markdown", "archive"].includes(f.kind);
         const linked = new Set();
         const button = (file, label) => {
-          const save = { title: `Download ${file.name}`, "aria-label": `Download ${file.name}` };
-          const preview = file.kind === "picture" ? h("a.preview.picture-title", { href: mediaURL(file), title: file.link || file.name, target: "_blank", rel: "noopener",
+          if (file.kind === "picture") return h("a.preview.picture-title", { href: mediaURL(file), title: file.link || file.name, target: "_blank", rel: "noopener",
             onclick: (event) => {
               if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button) return;
               event.preventDefault();
               this.preview(file);
-            } }, label) : h("button.preview", { type: "button", title: file.name, onclick: () => this.preview(file) },
+            } }, label);
+          if (file.kind === "pdf" || file.kind === "file") return h("a.preview", { href: mediaURL(file), target: "_blank", rel: "noopener" }, label);
+          return h("button.preview", { type: "button", title: file.name, onclick: () => this.preview(file) },
             label, h("span", null, file.name.split(".").at(-1).toUpperCase()));
-          if (file.kind === "picture") return preview;
-          if (file.kind === "archive") return h("button.preview", { type: "button", ...save, onclick: () => this.preview(file, true) }, label, " ↓");
-          return h("span.artifact", null, file.kind === "pdf" || file.kind === "file"
-            ? h("a.preview", { href: mediaURL(file), target: "_blank", rel: "noopener" }, label) : preview,
-          report(file) ? h("button.save-file", { type: "button", ...save, onclick: () => this.preview(file, true) }, "↓")
-            : h("a.save-file", { ...save, href: mediaURL(file), download: file.name }, "↓"));
         };
         const link = (href, label) => {
           const [path, anchor] = href.split("#", 2);
@@ -377,7 +372,7 @@ class Entries {
             }
           }
           part(false, who("Pi"), toc, body, more(e), rest && rest.filter(report).map((f) => button(f, f.name)),
-            rest && named(rest.filter((f) => !report(f))),
+            rest && named(rest.filter((f) => !report(f)), false),
             h("div.reply-meta", null, actions(body && !e.cut && action("Copy reply as Markdown", "copy", (b) => copyText(e.text, b))), item.timing), item.changes);
         }
         if (item.calls.length) part(true, item.calls.map((c) => c.el));
@@ -620,9 +615,20 @@ class Place {
       const rect = prior.getBoundingClientRect();
       if (rect.top <= edge && rect.bottom > edge) return { el: prior, top: rect.top };
     }
+    // Rows are in reading order. Skip whole screens without forcing a layout
+    // read for every message. Hidden calls have no usable bounding box.
+    let lo = 0, hi = rows.length;
+    while (lo < hi) {
+      const start = (lo + hi) >> 1;
+      let mid = start;
+      while (mid < hi && rows[mid].hidden) mid++;
+      if (mid < hi && rows[mid].getBoundingClientRect().bottom <= edge) lo = mid + 1;
+      else hi = start;
+    }
     let seen;
-    for (const row of rows) {
-      if (row.hidden || row.getBoundingClientRect().bottom <= edge) continue;
+    for (let i = lo; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.hidden) continue;
       seen ??= row;
       // Prepending to an open group moves its heading above the new calls.
       // Hold the actual call being read; only use the heading while folded.
@@ -648,12 +654,12 @@ class Place {
   }
 }
 
-export function talk(id, draw, intent = null, switchSession, visitSession, pane = null) {
+export function talk(id, draw, intent = null, visitSession, pane = null) {
   const localId = (name) => pane ? `${name}-${id}` : name;
   let replaced = false;
   const path = `/sessions/${encodeURIComponent(id)}`;
   const side = new Console(draw, id);
-  const list = new Entries((file, save) => save ? side.saveReport(file) : (pane ?? split) ? (pane ?? split).panel(id, "viewer", file) : side.preview(file), async (e) => {
+  const list = new Entries((file) => (pane ?? split) ? (pane ?? split).panel(id, "viewer", file) : side.preview(file), async (e) => {
     const boot = e.boot;
     const current = () => !closed && boot && row?.boot === boot && !row.twice && list.items.get(e.id)?.e === e;
     if (!current()) throw new Error();
@@ -679,7 +685,7 @@ export function talk(id, draw, intent = null, switchSession, visitSession, pane 
   const peek = h("div.turn-peek", { "aria-hidden": "true" });
   const rail = h("nav.turn-rail", { "aria-label": desk.tr("Jump to question"), hidden: true }, marks, peek);
   const slot = h("div", null, rail, list.el, now);
-  const place = new Place(list.el, draw, older, newer);
+  const place = new Place(list.el, followChanged, older, newer);
   // Opening output is a request to read it, not to follow its bottom on the next refresh.
   list.el.onclick = event => {
     if (!event.target.closest('.steps > button[aria-expanded="true"], .step details:not([open]) > summary')) return;
@@ -1282,13 +1288,14 @@ export function talk(id, draw, intent = null, switchSession, visitSession, pane 
     restoreLayout = false;
     const other = peer?.boot ? peer : null;
     if (split) return split.select(other);
-    if (side.open) side.close(true);
+    const panel = side.open && { id, tab: side.savedTab, docked: true };
+    if (side.open) side.close();
     focus = false;
     const board = space.splitChat(row, use("/sessions").data?.sessions ?? [], () => !closed && split === board,
       () => !closed && reads() === false, other, {
-        chat: (key, child) => talk(key, draw, null, switchSession, visitSession, { ...child, select: board.select, selected: board.selected, panel: board.panel, hideTerminal: board.hideTerminal }),
+        chat: (key, child) => talk(key, draw, null, visitSession, { ...child, select: board.select, selected: board.selected, panel: board.panel, hideTerminal: board.hideTerminal }),
         openHit, focusQuestion, read: () => look(), route: (key) => { location.hash = to.session(key); },
-        restore, sessions: () => cached('/sessions')?.sessions ?? [], changed: () => draw(), project: (key) => key && project(key)?.name,
+        restore, panel: panel || null, sessions: () => cached('/sessions')?.sessions ?? [], changed: () => draw(), project: (key) => key && project(key)?.name,
         console: () => new Console(draw, null),
         summary: paneSummary, feed, shareScreen, compose: side.compose, layouts, edit: side.edit,
         root: (key) => project(key)?.root,
@@ -2218,9 +2225,27 @@ export function talk(id, draw, intent = null, switchSession, visitSession, pane 
           g.max_workers && h("span", null, desk.tr(`Worker limit ${g.max_workers}`, `워커 한도 ${g.max_workers}`)),
           button(desk.tr("Agents", "에이전트"), () => panel("agents")))));
   }
-  function writing() {
+  function readingJumps() {
     const back = desk.tr('Back to reading', '읽던 위치');
     const end = fresh ? desk.tr(`Newest (${count(fresh)} more)`, `최신 (${count(fresh)}개 더 보기)`) : desk.tr('Newest', '최신');
+    return h('div.reading-jumps', { 'data-key': 'reading-jumps' },
+      previous?.el.isConnected && h('button', { type: 'button', 'data-key': 'previous', onclick: returnToReading, title: back, 'aria-label': back }, icon('reuse'), !found && back),
+      found && matchSteps(),
+      (apart || !place.follow) && h('button.newest', { type: 'button', 'data-key': 'newest', 'data-gap': apart ? '' : null, onclick: newest, title: end, 'aria-label': end }, !found && end, icon('down')));
+  }
+  function markSeen() {
+    if (!landing && place.follow && !place.hidden && !apart && document.visibilityState === 'visible' && list.size) {
+      const at = list.items.get(list.last).e.at;
+      if (at && !document.querySelector?.('dialog[open]') && !side.covers && !side.expanded) desk.remember(id, { seen: at, anchor: null });
+    }
+  }
+  function followChanged() {
+    // Crossing the live edge only changes this pane's floating controls.
+    const jumps = slot.closest('.talk')?.querySelector('.reading-jumps');
+    if (jumps) morph(jumps, readingJumps());
+    markSeen();
+  }
+  function writing() {
     const read = reads();
     const cell = pane ?? split;
     const stale = !box.bindDraft(row.boot, cell?.label);
@@ -2228,10 +2253,7 @@ export function talk(id, draw, intent = null, switchSession, visitSession, pane 
     box.target = cell ? target : null;
     if (read !== false || gone()) box.closeVoice();
     return h("div.box", { "data-key": `at ${id}` },
-      (found || apart || !place.follow || previous?.el.isConnected) && h("div.reading-jumps", { "data-key": "reading-jumps" },
-        previous?.el.isConnected && h("button", { type: "button", "data-key": "previous", onclick: returnToReading, title: back, 'aria-label': back }, icon("reuse"), !found && back),
-        found && matchSteps(),
-        (apart || !place.follow) && h("button.newest", { type: "button", "data-key": "newest", "data-gap": apart ? "" : null, onclick: newest, title: end, 'aria-label': end }, !found && end, icon("down"))),
+      readingJumps(),
       stale && note("warn", desk.tr("Pi restarted. Review the old draft before using it.", "Pi가 재시작했습니다. 이전 초안을 확인하세요."),
         button(desk.tr('Use draft', '초안 사용'), () => {
           if (writable() && current.boot === row.boot) { box.bindDraft(current.boot, cell?.label, true); draw(); }
@@ -2240,8 +2262,6 @@ export function talk(id, draw, intent = null, switchSession, visitSession, pane 
           type: 'button', 'data-key': `stop ${current.boot} ${current.turn}`, disabled: !!stopping, onclick: () => stop(current),
         }, desk.tr('Stop current response'))),
       row.goal && !error && !replaced && !row.twice && !row.confirmation && goalStrip(row.goal),
-      h("div.phone-tools", { "data-key": "phone-tools", hidden: !!row.confirmation || side.covers },
-        switchSession && button(desk.tr("Switch", "전환"), switchSession), button(desk.tr("Tools", "도구"), workspace), button(desk.tr("Search"), findText), button(desk.tr("Gallery"), gallery), writable() && button(desk.tr("Templates"), () => desk.shelf(box, true))),
       error?.kind === "network" && note("warn", desk.tr("Connection lost · check delivery before retrying.", "연결이 끊겼습니다. 다시 보내기 전에 전송 여부를 확인하세요."), button(desk.tr("Connection check"), diagnostics)),
       focus && button(desk.tr("Exit focus"), toggleFocus),
       switchNote && note("warn", switchNote, " ", button("Dismiss", () => { switchNote = null; draw(); })),
@@ -2524,10 +2544,7 @@ export function talk(id, draw, intent = null, switchSession, visitSession, pane 
         if (place.follow) place.end(row?.state === "working" && !!last?.live?.text && !landing);
         else held();
       }
-      if (!landing && place.follow && !place.hidden && !apart && document.visibilityState === "visible" && list.size) {
-        const at = list.items.get(list.last).e.at;
-        if (at && !document.querySelector?.("dialog[open]") && !side.covers && !side.expanded) desk.remember(id, { seen: at, anchor: null });
-      }
+      markSeen();
       markTurn();
       older();
     },

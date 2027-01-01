@@ -368,7 +368,12 @@ function saveGroups() {
 }
 function remember(panes, active) {
   lastClosed = [];
-  insertGroup({ panes, active });
+  const previous = membership(panes[0].id);
+  const panel = previous?.panel;
+  const owner = previous?.panes.find(p => p.id === panel?.id);
+  const group = { panes, active };
+  if (owner && panes.some(p => p.id === owner.id && p.boot === owner.boot && p.project === owner.project)) group.panel = panel;
+  insertGroup(group);
   saveGroups();
 }
 export function clearSplits() { assignments.clear(); groups.clear(); lastClosed = []; saveGroups(); }
@@ -521,11 +526,28 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       primary.allowed(s) && [action("files", "file", tr("Project files")), action("review", "branch", tr("Review project changes", "프로젝트 변경 검토"))],
       h("small.quiet", null, tr("Tools share one pane. Terminal opens a host shell.", "도구는 한 칸에서 전환합니다. 터미널은 호스트 셸을 엽니다."))));
   }
+  // Store presentation only, never a shell handle, a file, a run or a query.
+  function keepTool(p) {
+    const group = savedSplit(current);
+    if (!group) return;
+    if (!p) {
+      if (!group.panel) return;
+      delete group.panel;
+    } else {
+      const { side, source, docked } = p;
+      if (!group.panes.some(member => samePane(member, source.s))) return;
+      const panel = { id: source.s.id, tab: side.savedTab, docked, active: focus === utility, pinned: !!side.pinned, width: side.splitWidth, bottom: !!side.bottom };
+      if (JSON.stringify(group.panel) === JSON.stringify(panel)) return;
+      group.panel = panel;
+    }
+    saveGroups();
+  }
   function dropTool() {
     const p = panels.get(utility);
     if (!p) return false;
     const restore = p.node.contains(document.activeElement) || document.activeElement === p.tab || focus === utility;
     const tab = p.side.tab;
+    keepTool(null);
     panels.delete(utility); p.close(); p.node.remove(); p.tab.remove();
     arrange(panels.has(focus) ? focus : p.source.s.id); primary.changed();
     if (restore && focus === p.source.s.id) {
@@ -535,7 +557,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     }
     return true;
   }
-  function showTool(source, tab, docked = false, file, follow = false) {
+  function showTool(source, tab, docked = false, file, follow = false, restore = false) {
     if (!open() || !source || !panels.has(source.s.id)) return;
     if (["terminal", "review", "files"].includes(tab) && !primary.allowed(source.s)) return;
     docked ||= chats().length >= MAX_PANES;
@@ -559,6 +581,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       const owner = source.view ?? primary;
       const valid = () => open() && panels.get(utility)?.side === side && !owner.summary().error && owner.summary().row?.boot === s.boot;
       side.layouts = owner.layouts;
+      side.rememberWidth = () => { if (open() && panels.get(utility)?.side === side) keepTool(panels.get(utility)); };
       side.followSelection = () => {
         // Focusing the pin button selected the tool, not a different conversation.
         const target = panels.get(savedSplit(current)?.active);
@@ -587,6 +610,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         source.preferences = { positions, agentView, query, stage, team, bottom };
       }, render() {
         if (!side.open || owner.summary().replaced || owner.summary().row?.boot && owner.summary().row.boot !== s.boot) return dropTool();
+        keepTool(panels.get(utility));
         side.owner = `${primary.project(s.project_id) || s.directory || "Pi"} / ${title(owner.summary().row ?? s)}`;
         const next = side.render(primary.allowed(s), s.id, false);
         if (side.previewScreen) side.previewScreen(side.allowed ? side.frame : null);
@@ -608,7 +632,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     p.docked = p.side.docked = docked;
     p.node.classList.toggle("docked", docked);
     if (tab === "viewer" && file) p.side.preview(file);
-    else p.side.show(tab, false, file);
+    else p.side.show(tab, restore, file);
     if (!follow) arrange(utility);
     primary.changed();
     return p.side;
@@ -906,6 +930,8 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (id !== utility && tool?.side.expanded) tool.side.expanded = false;
     const changed = focus !== id;
     focus = id;
+    // The tab is visible immediately; reload can beat the next scheduled render.
+    if (tool && changed && !mounting) keepTool(tool);
     for (const [key, pane] of panels) {
       pane.node?.classList.toggle("chosen", key === focus);
       pane.tab.setAttribute("aria-pressed", String(key === focus));
@@ -1153,6 +1179,19 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       focus = undefined;
       arrange(peer && panels.has(peer.id) ? peer.id : (panels.has(primary.restore) ? primary.restore : current.id));
       if (focus !== current.id && (peer || primary.restore)) land = focus;
+      const panel = primary.panel ?? saved?.panel;
+      const owner = panels.get(panel?.id);
+      if (owner && (primary.panel || prior.some(p => samePane(p, owner.s)))) {
+        const tab = panel.tab === 'terminal' && primary.allowed(owner.s) ? 'terminal'
+          : panel.tab === 'agents' || !owner.s.project_id ? 'agents' : 'project';
+        const side = showTool(owner, tab, panel.docked !== false, null, true, true);
+        if (side) {
+          side.pinned = panel.pinned === true;
+          side.bottom = panel.bottom === true;
+          if (Number.isFinite(panel.width) && panel.width > 0 && panel.width <= 4096) side.loose = panel.width;
+          arrange(panel.active === true && !peer ? utility : focus);
+        }
+      }
       if (panels.size === 1 && !partial && !others.length) {
         info.textContent = tr("Open another Pi session first.", "Pi 세션을 하나 더 열어 주세요.");
       }

@@ -1,7 +1,7 @@
 // The box that writes to a Pi session or a worker, and what became of each message sent from it.
 // A message is sent when the user says so and never again by itself. The draft and what is not
 // settled stay in this tab: through a redraw, a reload and a login.
-import { count, h } from "./dom.js";
+import { count, h, icon } from "./dom.js";
 import { MESSAGE, last, post } from "./api.js";
 import { ask, button } from "./act.js";
 import { note, tell, to } from "./parts.js";
@@ -691,12 +691,12 @@ export class Box {
       e.currentTarget.classList.toggle("dropping", canAdd && e.type !== "drop");
       if (canAdd && e.type === "drop") this.add(e.dataTransfer.files);
     };
-    const send = h("button.main", { type: "button", disabled: this.target && (off || way || !this.target() || this.dictating || this.adding || !!long || !text.trim()), "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null,
+    const send = h("button.main", { type: "button", title: actions ? name : null, disabled: this.target && (off || way || !this.target() || this.dictating || this.adding || !!long || !text.trim()), "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null,
       onclick: (e) => {
         if (off) return;
         if (e?.detail) this.sendClick = performance.now();
         this.press(when());
-      } }, name);
+      } }, actions && icon('send'), name);
     // Fixed wrappers keep the field in place, including while the IME is active.
     return h("div.write", { "data-key": `box ${this.key}`, class: sees ? "sees" : null,
       ondragover: drop, ondrop: drop, ondragleave: (e) => {
@@ -711,7 +711,7 @@ export class Box {
         if (!e.detail) this.el.focus();
       }))),
       h("div.bar", { "data-key": "bar" },
-        h("div.lead", { "data-key": "lead" }, this.twice && h("label.add", { title: "Add files or pictures · files up to 8 MiB" }, h("span", { "aria-hidden": "true" }, "+"),
+        h("div.lead", { "data-key": "lead" }, this.twice && h("label.add", { title: "Add files or pictures · files up to 8 MiB" }, icon('attach'),
           h("input", { type: "file", multiple: true, "aria-label": "Add files or pictures", disabled: !canAdd,
             onchange: (e) => { this.add(e.target.files); e.target.value = ""; } }))),
         h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way || (this.target && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",

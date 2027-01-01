@@ -329,7 +329,7 @@ Drag its edge to resize it or double-click to reset. With the divider focused, t
 Home and End change its width. Escape cancels a drag. This browser remembers the width and fold.
 
 Press **Ctrl+K** or **⌘K** for **Quick switch**, also available in the sidebar and phone drawer.
-On phones, use the search icon in the page header or **Switch** above the chat composer.
+On phones, use the search icon in the page header or **Quick switch** in the drawer.
 A short screen puts the same filters in a dropdown. The list shows up to 40 matches; type more
 to narrow it. A notice marks cached session status after a failed refresh. Reopen to update it.
 Search open sessions by name, ID, model, project, status or recent words, or find a project or page. Use
@@ -490,7 +490,7 @@ or working session with control access.
   reloads the latest page in that conversation. Search again if Pi restarted or the message
   is no longer available. This does not search closed Pi files or tool
   output. **Export loaded Markdown** saves loaded questions, answers and summaries, marking previews.
-- **Edit draft** opens a multiline editor. Ctrl/⌘+S saves to the composer without sending. The
+- **Edit draft** opens a multiline editor. **Preview** renders Markdown; **Edit** returns to your original text. Ctrl/⌘+S saves to the composer without sending. The
   editor and project notes ask before discarding edits on close. The rough input estimate in the tools menu is UTF-8 bytes
   divided by three, not the model’s tokenizer. Click a pasted image to inspect it at actual size.
 - **Templates** (`/templates`) and **Outbox** (`/outbox`) store only text you explicitly save in
@@ -550,7 +550,9 @@ or working session with control access.
   take a chat from another group. It does not reattach to a restarted Pi. Closing a group
   restores individual rows.
   Reloading a group leaves each conversation's standalone panels closed without deleting their
-  settings. Escape restores the grid from an enlarged chat. If a tool is hidden behind a chat,
+  settings. The group's own panel returns with its owner, pin, placement and width. Files and review
+  return to Project; returning does not start a new shell. Close the panel to leave it closed.
+  Escape restores the grid from an enlarged chat. If a tool is hidden behind a chat,
   Escape focuses its return button or tab without closing it. Pressing Escape again never
   disbands the group. Close the split with **×** on the split bar. Removing a neighbouring pane
   with its own **×** does not select that chat or move a following panel there. Removing the
@@ -558,7 +560,7 @@ or working session with control access.
   Use **×** to dismiss a saved group while away.
   Signing out also clears the group.
   Use **＋** in the split to add a session or a tool pane. Each time you open the list it
-  shows up to 100 candidates, with the selected pane’s project first. **Move from split**
+  lets you search all open chats, with the selected pane’s project first and up to 40 results. **Move from split**
   identifies members of other groups. Live chats stay out of closed-draft recovery.
   With five or six panes the grid uses three columns when the conversation area has at least
   1080 pixels. Long drafts scroll inside a field sized to the pane, not the entire browser.
@@ -634,7 +636,7 @@ or working session with control access.
   the original checklist or synchronizes with workers. Signing out clears the board.
   On a narrow screen swipe left across ordinary message text to open conversation tools.
 - Pictures under a chat message share one horizontal strip. Scroll sideways to see more, select a
-  thumbnail to enlarge it, or use the download arrow under a file. Text links remain clickable.
+  thumbnail to enlarge it. Open a report to download it from the panel. Text links remain clickable.
 - **Gallery** (`/gallery`) collects up to 80 files and 20 messages with pictures from loaded history.
   **Project notes** (`/notes`) saves 16,000 characters per project in this tab, not in Pi’s rules.
   Add them to the draft explicitly. **Saved conversations** (`/archive`) searches and exports
@@ -712,7 +714,7 @@ only active registered project roots. Their requests are logged by operation, no
   owned UTF-8 text up to 48 KiB. The editor shows unsaved changes, lines and UTF-8 size. Ctrl/⌘+S
   asks before saving; Back, Close and Esc ask before discarding edits. If the file changed, reopen
   it. Ctrl/⌘+F searches literal text. Enter and Shift+Enter move forward and back without
-  editing. Select the line-number result to focus the match in the editor. **Highlight** previews supported
+  editing. Select the line-number result to focus the match in the editor. **Preview** renders unsaved Markdown; **Highlight** previews supported
   languages with line numbers up to 2,000 lines. **Pin beside chat** keeps a read-only snapshot;
   open Terminal for a third pane at widths of at least 1,380 px. **Stage this file** stages
   its entire saved version, replacing any partial staging of that path.
@@ -1241,8 +1243,8 @@ Choosing a new document starts a new set. Closing the panel forgets the saved se
 
 Reports belong to the **registered project**, not a shared host folder. Reading one requires a login with web terminal access
 on that request, but does not start a shell. The server recognizes up to 12 links per answer.
-A bare path such as `artifacts/summary.json` also gets a clickable file button. Press its
-name for the right panel, or **↓** for a direct download, including on a phone. **Download**
+A bare path such as `artifacts/summary.json` also gets a clickable file name. Press it to open
+the panel. Markdown files let you switch between **Preview** and **Source**. **Download**
 in the panel reads the current file again, which may differ from the open snapshot. A click or
 restoring a previously open Markdown tab requests the report (`POST /api/v1/report` with a
 server-issued ID, not a path).

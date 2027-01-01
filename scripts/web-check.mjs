@@ -2762,6 +2762,20 @@ esac
     const handle = panel.locator('.split-resize');
     const before = await panel.boundingBox(); await handle.press('ArrowLeft');
     await t.until('split dock grows using keyboard', async () => (await panel.boundingBox()).width > before.width + 10);
+    const dockWidth = (await panel.boundingBox()).width;
+    await field(0).click();
+    await page.evaluate(() => { location.hash = '#/projects'; });
+    await panel.waitFor({ state: 'detached' });
+    await page.goBack();
+    await t.until('returning to a split preserves the pinned owner and dock width', async () => await panel.isVisible() && (await owner.innerText()).includes('Owner B') && await action('pin').getAttribute('aria-pressed') === 'true' && Math.abs((await panel.boundingBox()).width - dockWidth) < 2);
+    await page.reload();
+    await t.until('reload restores the board beside the selected chat', async () => await panel.locator('.agent-search').isVisible() && await field(0).isVisible());
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.locator('.split-tabs button').last().click();
+    await panel.locator('.agent-search').waitFor();
+    await page.reload();
+    await t.until('phone returns to the open pinned panel tab', async () => await panel.locator('.agent-search').isVisible() && (await owner.innerText()).includes('Owner B'));
+    await page.setViewportSize({ width: 1740, height: 1000 });
     await action('review').click();
     const inspect = panel.locator('.panel-inspection');
     await t.until('review in place', async () => (await inspect.innerText()).includes('Inspector preview'));
@@ -2833,6 +2847,7 @@ esac
     await page.reload();
     await t.until('both mobile alerts fit without hiding the close button', async () => page.locator('.split-attention').evaluate(el => el.children.length === 2 && el.scrollWidth <= el.clientWidth && el.parentElement.lastElementChild.getBoundingClientRect().right <= innerWidth));
     if (opt.out) await page.screenshot({ path: join(opt.out, 'alerts-phone.png') });
+    ok('a dismissed split panel stays closed on reload', await panel.count() === 0);
     ok('no shell or message from layouts or review', !requests.length && pis.every(p => !p.got.length));
     return [home, f];
   },
@@ -4353,8 +4368,9 @@ esac
     ok('short view can still switch to drafts', await page.locator('#quick .destination').count() === 1);
     await page.keyboard.press('Escape');
     ok('closing the compact filter returns to the original draft', await draftField.evaluate((el) => document.activeElement === el && el.value === 'Before review'));
-    await draftField.blur(); // Dismiss the keyboard to expose the phone toolbar.
-    await page.locator('.phone-tools').getByRole('button', { name: 'Switch', exact: true }).click();
+    await draftField.blur();
+    await page.locator('button.switcher').click();
+    await page.locator('#switcher .quick-open').click();
     await shortFilter.selectOption('command');
     await page.setViewportSize(savedSize);
     await t.until('filter survives returning to full height', () => page.locator('#quick [data-scope="command"][aria-pressed=true]').isVisible());
@@ -4733,6 +4749,12 @@ esac
     await open();
     ok("estimate lives in conversation tools", /≈[\d,]+ tokens/.test(await dialog.innerText()));
     await choose("Edit draft");
+    const sample = '# Draft\n\n**test** <img src="/probe">';
+    await dialog.locator('textarea').fill(sample);
+    await choose('Preview');
+    ok('Markdown preview is inert and does not change the composer', await dialog.locator('.md-preview strong').innerText() === 'test' && !await dialog.locator('.md-preview img').count() && !await box.inputValue().then(text => text.includes('# Draft')));
+    await choose('Edit');
+    ok('Markdown roundtrip preserves the draft', await dialog.locator('textarea').inputValue() === sample);
     await dialog.locator("textarea").fill("한글 초안\nNext line");
     for (const [width, height, top, visible] of [[390, 844, 72, 405], [320, 780, 72, 270], [812, 390, 38, 216]]) {
       await page.setViewportSize({ width, height });
@@ -5483,8 +5505,11 @@ esac
     await page.locator("#desk").getByRole("button", { name: "Gallery", exact: true }).click();
     ok("gallery returns after zoom", await page.locator("#desk .gallery img").count() >= 3);
     await page.locator('#desk button[aria-label="Close"]').click();
-    await page.locator(".phone-tools").getByText("Gallery", { exact: true }).click();
-    ok("phone shortcut opens the same gallery", await page.locator("#desk .gallery img").count() >= 3);
+    ok('no download or extra toolbar across the message', !await page.locator('.entries .save-file, .box .phone-tools').count());
+    await page.locator('.talk .down').click();
+    await page.locator('.about:popover-open [data-key=clusters]').click();
+    await page.locator('#desk [data-tool="Gallery"]').click();
+    ok("phone tools open the same gallery", await page.locator("#desk .gallery img").count() >= 3);
     await page.locator('#desk button[aria-label="Close"]').click();
     await page.setViewportSize(size);
     // A picture as the clipboard of a browser has it.
@@ -5733,8 +5758,12 @@ esac
     await t.until("the conversation", async () => (await box.count()) === 1);
     for (let i = 0; i < 60 && (await on()) !== "TEXTAREA"; i++) await page.keyboard.press("Tab");
     ok("the box is reached with Tab", (await on()) === "TEXTAREA");
-    const ring = await page.evaluate(() => getComputedStyle(document.activeElement).outlineStyle);
-    ok("where the focus is can be seen", ring === "solid", ring);
+    const ring = await page.evaluate(() => {
+      const box = document.activeElement.closest('.write');
+      const style = getComputedStyle(box);
+      return box.matches(':focus-within') && style.outlineStyle === 'solid' && parseFloat(style.outlineWidth) >= 2 && style.outlineColor !== style.backgroundColor;
+    });
+    ok('keyboard focus outlines the composer once', ring && await box.evaluate(el => getComputedStyle(el).outlineStyle === 'none'));
     await page.evaluate(() => { document.querySelector("#said").textContent = ""; });
     await page.keyboard.type("by keys");
     // The microphone and its settings stand between the field and Send.
@@ -6389,6 +6418,10 @@ esac
     await page.locator(".entries button.preview").filter({ hasText: "Architecture" }).click();
     const doc = page.locator(".document");
     await doc.getByText("Architecture", { exact: true }).waitFor();
+    await doc.getByRole('button', { name: 'Markdown source' }).click();
+    ok('show original Markdown without a download in the message', (await doc.locator('.md-source').textContent()).startsWith('# Architecture') && !await doc.locator('.report').isVisible() && !await page.locator('.entries .save-file').count());
+    await doc.getByRole('button', { name: 'Preview' }).click();
+    await doc.locator('.report').waitFor();
     await doc.evaluate((el) => { el.scrollTop = 425; });
     await link.click();
     await t.until("documentation opens at the linked heading", async () => doc.locator("h4").evaluate((el) =>
@@ -6431,7 +6464,8 @@ esac
     await t.go('#/session/s-other'); await t.says('go on');
     await t.go('#/session/s-open'); await link.waitFor({ state: 'attached' });
     const resume = page.locator('#desk [data-tool="Resume viewer"]');
-    await page.locator('.phone-tools').getByText('Tools', { exact: true }).click();
+    await page.locator('.talk .down').click();
+    await page.locator('.about:popover-open [data-key=clusters]').click();
     ok('phone offers saved reports without opening any', await resume.isVisible() && !await doc.count() && reportRequests === 0);
     await resume.click({ timeout: 3000 });
     await t.until('phone restores both reports and the pin on request', async () => reportRequests === 2 && await doc.locator('h4').count() && await page.locator('[aria-label="Unpin web.md"]').isVisible());
@@ -7017,12 +7051,11 @@ esac
         ok(`download preserves ${name}`, file.suggestedFilename() === name && readFileSync(await file.path()).equals(Buffer.from(data)));
         await file.delete();
       };
-      await save(page.getByRole("button", { name: "Download table.json", exact: true }), "table.json", bytes);
-      ok("direct download uses only a receipt and does not open a panel", !await page.locator(".console").count() && requests.length === 6 && requests.at(-1)[2].download === true
-        && Object.keys(requests.at(-1)[2]).sort().join() === "download,id");
       await links.filter({ hasText: "table.json" }).click();
+      ok('only the viewer offers a download', !await page.locator('.entries .save-file').count());
       await page.locator(".document pre").waitFor();
       await save(page.locator(".document button:text-is('Download')"), "table.json", bytes);
+      ok('viewer download uses only a receipt', requests.at(-1)[2].download === true && Object.keys(requests.at(-1)[2]).sort().join() === 'download,id');
       await page.getByRole("link", { name: "Figure", exact: true }).click();
       await page.locator(".artifact-image").waitFor();
       await save(page.locator(".document a[download]"), "plot.png", png);

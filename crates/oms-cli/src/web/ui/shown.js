@@ -106,15 +106,15 @@ const image = (src, alt, f, always) => pictureLink(src, alt, h("img", { src, alt
 
 /// What a text names: pictures to be seen, and the others by their names.
 const save = (f) => h("a.save-file", { href: mediaURL(f), download: f.name, "aria-label": `Download ${f.name}` }, "Download");
-export function named(files) {
+export function named(files, downloads = true) {
   if (!files?.length) return null;
   const pictures = files.filter((f) => f.kind === "picture");
   const others = files.filter((f) => f.kind !== "picture");
   return [
     pictures.length > 0 && h("div.pictures", null, pictures.map((f) => h("figure", null,
       image(mediaURL(f), f.name, f, !!f.artifact || pictures.length > 1),
-      h("figcaption", null, h("span", { title: f.name }, f.name), " ", save(f))))),
-    others.length > 0 && h("div.named", null, others.map((f) => [chip(f), save(f)]))];
+      h("figcaption", null, h("span", { title: f.name }, f.name), downloads && save(f))))),
+    others.length > 0 && h("div.named", null, others.map((f) => [chip(f), downloads && save(f)]))];
 }
 
 /// The pictures that an entry of a conversation holds.

@@ -81,6 +81,8 @@ const ICONS = {
   terminal: "M3 4h18v16H3zM7 9l3 3-3 3M13 15h4",
   close: "M6 6l12 12M6 18L18 6",
   plus: "M5 12h14M12 5v14",
+  attach: "M20 11 11 20a5.65 5.65 0 0 1-8-8l9-9a4 4 0 0 1 5.66 5.66L9 17.32a2.35 2.35 0 0 1-3.32-3.32L14 5.68",
+  send: "M12 20V4M5 11l7-7 7 7",
   expand: "M9 4H4v5M15 4h5v5M4 15v5h5M20 15v5h-5",
   foldAll: "M7 4l5 5 5-5M7 20l5-5 5 5",
   unfoldAll: "M7 9l5-5 5 5M7 15l5 5 5-5",

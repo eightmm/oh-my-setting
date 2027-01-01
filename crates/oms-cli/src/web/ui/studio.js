@@ -2,6 +2,7 @@
 import { act, get } from "./api.js";
 import { diff } from "./diff.js";
 import { h, clean, icon } from "./dom.js";
+import { markdown } from './md.js';
 import { listing } from "./code.js";
 import { tell } from './parts.js';
 import { sheet, tool, rawTool, marks, loadMarks, saveKeys, tr } from "./desk.js";
@@ -347,12 +348,14 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
         saveKeys(area, save);
         saveKeys(search, save);
         update();
-        const highlighted = h("div.file-code", { hidden: true });
-        const preview = tool(tr("Highlight", "구문 강조"), () => {
+        const md = /\.(?:md|markdown)$/i.test(path);
+        const label = md ? tr('Markdown preview', 'Markdown 미리보기') : tr('Highlight', '구문 강조');
+        const highlighted = h(md ? 'div.md-preview' : 'div.file-code', { hidden: true, tabindex: 0 });
+        const preview = tool(label, () => {
           match.replaceChildren();
           area.hidden = !area.hidden; highlighted.hidden = !area.hidden;
-          highlighted.replaceChildren(...(area.hidden ? [codePreview(path, area.value)] : []));
-          preview.textContent = area.hidden ? tr("Edit") : tr("Highlight", "구문 강조");
+          highlighted.replaceChildren(...(area.hidden ? [md ? markdown(area.value) : codePreview(path, area.value)] : []));
+          preview.textContent = area.hidden ? tr("Edit") : label;
           if (!area.hidden) area.focus();
         });
         function find(backward) {

@@ -196,7 +196,7 @@ function followJournal([name, id], sameRun) {
 function make([name, id, tab], intent) {
   if (name === "change" && tab) return change(id, tab, draw, visitSession);
   if (name === "run" && id) return runView(id, tab, draw, undefined, visitSession);
-  if (name === "session" && id) return talk(id, draw, intent?.id === id ? intent : null, jump, visitSession);
+  if (name === "session" && id) return talk(id, draw, intent?.id === id ? intent : null, visitSession);
   if (name === "machine" && id) return machine(id, draw);
   if (["", "inbox", "projects", "jobs"].includes(name) || (name === "project" && id)) {
     const visit = history.state?.list ?? crypto.randomUUID();

@@ -460,7 +460,7 @@ export class Console {
   get splitWidth() { return validId(this.layout) ? kept.get(this.layout)?.width : this.loose; }
 
   choose(width) {
-    if (!validId(this.layout)) this.loose = width;
+    if (!validId(this.layout)) { this.loose = width; this.rememberWidth?.(); }
     else keepPanel(this.layout, { open: true, tab: this.savedTab, width });
   }
 
@@ -1162,18 +1162,42 @@ export class Console {
         pictureLink(url, file.name, h("img.artifact-image", { src: url, alt: file.name })));
       return;
     }
-    if (doc.page.firstChild) return this.jump(doc);
-    const save = button("Download", () => this.saveReport(file));
+    if (doc.page.firstChild) {
+      if (doc.anchor) doc.rendered?.();
+      return this.jump(doc);
+    }
+    const save = button(tr('Download', '다운로드'), () => this.saveReport(file));
+    if (file.kind === 'archive') {
+      doc.page.replaceChildren(note('quiet', tr('Download only. Archive contents are not inspected.', '다운로드 전용입니다. 압축 파일 내부는 검사하지 않습니다.')), save);
+      return;
+    }
     doc.page.append(note("quiet", "Loading…"));
     this.pending++;
     try {
       const [{ report }, data] = await Promise.all([import("./report.js"), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
       if (!this.reports.includes(doc)) return;
       if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error("Unexpected report response.");
-      const page = await report(data.kind, data.text);
+      // A .md in artifacts is a text receipt, not a restorable docs tab.
+      const asMarkdown = doc.markdown || (data.kind === 'text' && /\.md$/i.test(data.name));
+      const page = await report(asMarkdown ? 'markdown' : data.kind, data.text);
       if (!this.reports.includes(doc)) return;
       const bar = page.querySelector(".molecule-actions");
-      if (bar) {
+      if (asMarkdown) {
+        const raw = h('pre.md-source', { hidden: true });
+        const toggle = button('', () => show(raw.hidden));
+        const offsets = [0, 0];
+        const show = source => {
+          if (source && !raw.firstChild) raw.textContent = data.text;
+          offsets[Number(!raw.hidden)] = doc.page.scrollTop;
+          page.hidden = source;
+          raw.hidden = !source;
+          toggle.textContent = source ? tr('Preview', '미리보기') : tr('Markdown source', '원문 보기');
+          doc.page.scrollTop = offsets[Number(source)];
+        };
+        doc.rendered = () => show(false);
+        doc.page.replaceChildren(h('div.tools.md-modes', null, toggle, save), page, raw);
+        doc.rendered();
+      } else if (bar) {
         save.title = "Download";
         save.setAttribute("aria-label", "Download");
         save.replaceChildren(icon("download"));

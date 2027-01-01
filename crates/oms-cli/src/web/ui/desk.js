@@ -1,5 +1,6 @@
 // Navigation state belongs to this browser tab. No conversation text in the index.
 import { clean, count, h, icon, stamp } from "./dom.js";
+import { markdown } from './md.js';
 import { get } from "./api.js";
 
 const KEY = "oms-reading-list";
@@ -399,12 +400,23 @@ export function editor(box) {
     box.el.focus();
   });
   const canLeave = () => field.value === before || confirm(tr("Discard your edits?"));
-  const dialog = sheet("Edit draft", field, status, h("div.tools", null, save, tool("Cancel", () => { if (canLeave()) dialog.close(); })));
+  const rendered = h('div.md-preview', { hidden: true, tabindex: 0 });
+  const preview = tool(tr('Preview', '미리보기'), () => {
+    const show = rendered.hidden;
+    rendered.replaceChildren(...(show ? [markdown(field.value)] : []));
+    field.hidden = show;
+    rendered.hidden = !show;
+    preview.textContent = show ? tr('Edit', '편집') : tr('Preview', '미리보기');
+    (show ? rendered : field).focus({ preventScroll: true });
+  });
+  const dialog = sheet("Edit draft", field, rendered, status, h("div.tools", null, preview, save, tool("Cancel", () => { if (canLeave()) dialog.close(); })));
   dialog.oncancel = (e) => { if (!canLeave()) e.preventDefault(); };
   saveKeys(field, save);
+  saveKeys(rendered, save);
   field.oninput = () => {
     const bytes = new TextEncoder().encode(field.value).length;
     save.disabled = bytes > box.limit;
+    preview.disabled = save.disabled || !field.value.trim();
     const help = save.disabled ? tr("Draft too large", "초안 크기 초과") : tr("Ctrl / ⌘ S saves without sending.", "Ctrl / ⌘ S로 전송 없이 저장합니다.");
     status.textContent = `${help} · ${(bytes / 1024).toFixed(2)} / ${box.limit / 1024} KiB`;
   };
