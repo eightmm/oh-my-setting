@@ -307,12 +307,14 @@ export function failures(messages, open, retry) {
 export function transfer(messages, targets, add) {
   const field = h("textarea", { rows: 8, "aria-label": tr("Handoff text", "인계 내용") });
   field.value = transcript(messages.filter((e) => e.text && Object.hasOwn(roles, e.kind)).slice(-4));
+  const before = field.value;
   const status = h("p.quiet", { role: "status" }, targets.length ? "" : tr("Open a second session in this project first.", "먼저 이 프로젝트에서 세션을 하나 더 여세요."));
   const dialog = sheet("Hand off to another session", h("p.quiet", null, tr("Review the last four loaded messages. Choose a session to append text to its draft, not send it. You can change its model there.", "불러온 마지막 메시지 네 개를 확인하세요. 세션을 고르면 그 초안에 추가하며 전송하지 않습니다. 모델은 그 세션에서 바꿀 수 있습니다.")), field, status,
     h("div.desk-list", null, targets.map((s) => tool([s.name || s.id, h("small", null, s.model || tr("Unknown model", "모델 미확인"), " · ", s.id)], () => {
       if (field.value.trim() && add(s, `Handoff for reference:\n\n${field.value}`)) dialog.close();
       else status.textContent = tr("Check the text and destination. Target unavailable, busy or over the draft limit.", "내용과 대상을 확인하세요. 대상을 사용할 수 없거나 사용 중이거나 초안 한도를 넘었습니다.");
     }))));
+  dialog.oncancel = (e) => { if (field.value !== before && !confirm(tr("Discard your edits?"))) e.preventDefault(); };
 }
 
 // Local outbox and templates. A saved item can only be copied back to a draft, not sent.

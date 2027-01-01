@@ -5025,6 +5025,10 @@ esac
     pi.put({ state: "idle", model: "first/model" });
     await page.reload();
     await t.says("Which file is it?");
+    await open("Hand off");
+    await dialog.locator("textarea").fill("Only what matters");
+    await keeps("Hand off", "Only what matters");
+    page.once("dialog", (d) => d.accept()); await choose("Close");
     await open("Ask two models");
     await dialog.locator("textarea").fill("Compare this question");
     await keeps("Ask two models", "Compare this question");
