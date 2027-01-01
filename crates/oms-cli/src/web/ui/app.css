@@ -763,6 +763,7 @@ tbody th .quiet { font-weight: 400; }
 }
 .one > header .tools { margin-top: 8px; }
 .task { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 100ch; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 5; overflow: hidden; }
+.one > header .task { display: block; max-height: 115px; overflow: auto; }
 aside { position: sticky; top: 0; align-self: start; max-height: 100vh; overflow-y: auto; padding-bottom: 14px; }
 aside .facts { gap: 0; background: var(--sheet); border-radius: 14px; padding: 6px 16px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--line) 60%, transparent); }
 aside .facts > div:last-child { border: 0; }
@@ -2391,5 +2392,6 @@ body:has(main > .with-console > .console.expanded, .split-tool.chosen .console.e
 @media print {
   .links, .turn-rail { display: none; }
   .talk > .top { position: static; }
+  .one > header .task { max-height: none; }
   .report pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }

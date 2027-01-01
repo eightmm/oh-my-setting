@@ -35,6 +35,8 @@ export function direct(project, run, name = project) {
   const check = h('input', { placeholder: tr('optional check in the copy', '복사본에서 실행할 검사 (선택)') });
   const criteria = h('input', { placeholder: tr('optional; requires a check', '선택 사항 · 검사 필요'), maxlength: 4096 });
   const acceptance = run?.acceptance;
+  // The server takes no other check with the same criteria.
+  if (acceptance && run.verified) { check.value = run.verified.command; check.readOnly = true; }
   const goal = tr('Acceptance criteria', '완료 조건');
   const label = (title, input) => h('p', null, h('label', null, title, ' ', input));
   const status = h('div', { role: 'status' });
@@ -110,10 +112,21 @@ function names(all) {
   return all.slice(0, NAMED).join(", ") + (more > 0 ? tr(` and ${count(more)} more`, ` 외 ${count(more)}개`) : "");
 }
 
+/// What a run with criteria still lacks.
+export const lacks = ({ submission }) => ({
+  blocked: tr('its worker met a blocker', '작업자가 막힌 부분이 있습니다'),
+  check_failed: tr('its check failed', '검사에 실패했습니다'),
+  incomplete_patch: tr('the patch leaves out some changes', '패치에 빠진 변경이 있습니다'),
+  no_patch: tr('there is no patch', '패치가 없습니다'),
+  not_checked: tr('its check did not run', '검사가 실행되지 않았습니다'),
+  unchanged: tr('the correction changed nothing', '수정에서 바뀐 것이 없습니다'),
+  worker_failed: tr('its worker failed', '작업자가 실패했습니다'),
+})[submission] ?? submission;
+
 /// What the user has to know of a patch before it goes into the files.
 function patchStatus(run) {
   return [
-    run.submission && run.submission !== 'reviewable' && tr(`Incomplete: ${run.submission}.`, `미완료: ${run.submission}.`),
+    run.submission && !['reviewable', 'check_failed', 'not_checked'].includes(run.submission) && tr(`Not complete: ${lacks(run)}.`, `미완료: ${lacks(run)}.`),
     run.verified && !run.verified.passed && tr("Its check failed.", "검사에 실패했습니다."),
     run.verify_pending && tr("Its check did not run.", "검사가 실행되지 않았습니다."),
     !run.verified && !run.verify_pending && tr("No check was asked for.", "검사를 요청하지 않았습니다."),

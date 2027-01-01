@@ -3,7 +3,7 @@ import { age, count, h, known, morph, short, some, span, stamp, when } from "./d
 import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
 import { agentModel, command, decided, decision, empty, facts, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, state, tell, title, to, took, tokens, unheard } from "./parts.js";
-import { Actions, Opening, button, direct, undecided } from "./act.js";
+import { Actions, Opening, button, direct, undecided, lacks } from "./act.js";
 import { Box, draftWarning, handoff, manageDrafts } from "./box.js";
 import { markdown } from "./md.js";
 import { Output } from "./lines.js";
@@ -363,7 +363,7 @@ export function runView(id, asked, draw, here, visitSession) {
             run.acceptance && h('p.task', null, tr('Acceptance criteria: ', '완료 조건: '), run.acceptance),
             run.submission && (run.submission === 'reviewable'
               ? note('quiet', tr('Patch ready for review. Check the diff against the criteria.', '패치 검토 가능. 변경 사항이 완료 조건에 맞는지 확인하세요.'))
-              : note('warn', tr('Not complete: ', '미완료: '), run.submission)),
+              : note('warn', tr('Not complete: ', '미완료: '), lacks(run))),
             checkFailed(run) && [note("bad", h("code", null, run.verified.command), exit(run.verified.exit_code)), printed(run.verified)],
             run.status === "orphaned" && note("warn", tr("The process that owned this run is gone. The next OMS that starts settles it; its worker may still run.", "담당 프로세스가 사라졌습니다. 다음에 시작하는 OMS가 정리합니다. 워커는 아직 실행 중일 수 있습니다.")),
             live(run) && run.activity && h("p.note", null, h("b", null, tr("Now: ", "지금: ")), run.activity),

@@ -437,6 +437,7 @@ const PARTS = {
     const project = (await t.api('/projects')).projects.find(p => p.root === at).id;
     const go = name => page.getByRole('button', { name, exact: true }).click({ timeout: 5000 });
     const runs = () => readdirSync(join(home.state, 'runs')).filter(id => /^r/.test(id));
+    const criteria = `include the new file${' and leave the price rules alone'.repeat(40)}`;
     for (const [index, login, task] of [[0, 'claude', 'look'], [1, 'claude', 'correct one thing'], [2, 'agy', 'FAKE=edit']]) {
       if (index === 2) await page.setViewportSize({ width: 360, height: 800 });
       if (index !== 1) await t.go(`#/project/${project}`);
@@ -451,7 +452,7 @@ const PARTS = {
       await dialog.locator('textarea').fill(index === 2 ? `Add a regression test for the first eligible day without changing the price rules. ${task}` : task);
       if (index === 2) {
         await dialog.getByRole('checkbox').check();
-        await dialog.getByLabel('Acceptance criteria').fill('include the new file');
+        await dialog.getByLabel('Acceptance criteria').fill(criteria);
         await go('Preview');
         await t.until('acceptance requires a check', () => dialog.getByText('Enter the offline check for this patch.').isVisible());
         await dialog.getByPlaceholder('optional check in the copy').fill('test -f made-by-agy');
@@ -496,9 +497,17 @@ const PARTS = {
       ok('only one addressed run', runs().length === 2 + index && row.provider === login && !!row.continues === (index === 1));
       if (index === 2) {
         ok('the change awaits review', !!row.patch && !existsSync(join(at, 'made-by-agy')));
-        ok('the approved criteria reached the core', row.acceptance === 'include the new file');
-        const state = sandbox ? /Patch ready for review/ : /Not complete: not_checked/;
+        ok('the approved criteria reached the core', row.acceptance === criteria);
+        const state = sandbox ? /Patch ready for review/ : /Not complete: its check did not run/;
         await t.until('reviewable is separate from worker exit', () => page.getByText(state).isVisible());
+        ok('long criteria can be read to their end', await page.locator('header > .task').filter({ hasText: 'Acceptance criteria' }).evaluate((e) => e.scrollHeight <= e.clientHeight + 1 || getComputedStyle(e).overflowY === 'auto'));
+        if (sandbox) {
+          // The server takes no other check for these criteria, so the dialog has to know it.
+          await go('Continue task…');
+          await dialog.locator('textarea').fill('FAKE=edit again');
+          await go('Preview');
+          await t.until('a correction keeps its check', async () => (await dialog.locator('strong').count()) === 1 && (await dialog.innerText()).includes('test -f made-by-agy'));
+        }
       }
     }
     return [home];
