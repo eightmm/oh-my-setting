@@ -455,6 +455,9 @@ struct Run {
     /// For a run that writes: run this command in the copy afterwards and mark the patch.
     #[arg(long, value_name = "COMMAND")]
     verify: Option<String>,
+    /// Completion criteria for one delegate --write task. Requires --verify on a clean reconstruction of the patch.
+    #[arg(long)]
+    acceptance: Option<String>,
     /// You agree to pay for this run; for your own scripts, where no question can be
     /// asked. An agent has to leave this to the user.
     #[arg(long)]
@@ -1216,6 +1219,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         continue_run: args.continue_run,
         base: args.base,
         verify: args.verify,
+        acceptance: args.acceptance,
         session: Some("cli".into()),
         ..Default::default()
     };
@@ -1276,7 +1280,9 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         report(&run, &text);
     }
     Ok(match run.status {
-        RunStatus::Succeeded => ExitCode::SUCCESS,
+        RunStatus::Succeeded if run.acceptance.is_none() || run.check_satisfied() => {
+            ExitCode::SUCCESS
+        }
         RunStatus::Cancelled => ExitCode::from(130),
         _ => ExitCode::FAILURE,
     })
@@ -1545,6 +1551,9 @@ fn report(run: &RunRecord, text: &str) {
     let replaced = run.verdict == Some(Verdict::Superseded);
     let pending = run.pending_verify.is_some();
     say!("{}\n", run_line(run));
+    if let Some(state) = run.handoff() {
+        say!("handoff: {state} (not approval)");
+    }
     for scope in run
         .route
         .iter()

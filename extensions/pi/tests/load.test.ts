@@ -1301,7 +1301,7 @@ test("real Pi is told of the end of a job that its shell submitted, and only onc
  */
 function helper(r: { home: string }): string {
 	const path = join(r.home, "helper.ts");
-	writeFileSync(path, `import { existsSync } from "node:fs";
+	writeFileSync(path, `import { existsSync, writeFileSync } from "node:fs";
 export default (pi) => {
 	pi.on("input", async ({ text }) => {
 		while (text.startsWith("slow") && !existsSync(${JSON.stringify(join(r.home, "open"))})) await new Promise((r) => setTimeout(r, 10));
@@ -1310,6 +1310,7 @@ export default (pi) => {
 	});
 	pi.on("message_end", ({ message }) => message.role === "user" && JSON.stringify(message.content).includes("strip") ? { message: { role: "user", content: message.content, timestamp: message.timestamp } } : undefined);
 	pi.registerTool({ name: "dawdle", label: "dawdle", description: "waits", parameters: { type: "object", properties: {} }, execute: async (_id, _args, signal) => {
+		writeFileSync(${JSON.stringify(join(r.home, "dawdling"))}, "");
 		while (!signal.aborted || !existsSync(${JSON.stringify(join(r.home, "ended"))})) await new Promise((r) => setTimeout(r, 10));
 		throw new Error("ended");
 	} });
@@ -1726,7 +1727,9 @@ test("while Pi stops its turn it takes no message that nobody would answer", asy
 	try {
 		const path = await listening(state, session);
 		await send(path, 1, "work");
-		await until("the tool", async () => (await ask(path, { op: "talk" })).tools.length === 1);
+		// Tool start is announced before execute. An abort in between can skip the wait entirely.
+		await until("the tool is executing", () => existsSync(join(r.home, "dawdling")));
+		assert.equal((await ask(path, { op: "talk" })).tools.length, 1);
 		const { turn, boot } = await look(path);
 		assert.equal((await ask(path, { op: "stop", turn, boot })).result, "asked");
 		const stopping = { v: 1, state: "refused", why: "Pi is stopping its turn" };

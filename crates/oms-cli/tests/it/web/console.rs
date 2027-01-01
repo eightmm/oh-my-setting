@@ -139,6 +139,7 @@ fn direct_tasks_require_a_private_preview_and_never_call_pi() {
         ("paid", "claude"),
         ("previous", "r1"),
         ("verify", "true"),
+        ("acceptance", "must change a file"),
     ] {
         let mut bad = ask.clone();
         bad[name] = value.into();
@@ -178,7 +179,13 @@ fn direct_tasks_require_a_private_preview_and_never_call_pi() {
         "task":"extend the change FAKE=edit", "write":true});
     assert_eq!(post(&web, &handoff).status, 400);
     handoff["verify"] = "test -f made-by-agy && test -f made-by-claude".into();
+    handoff["acceptance"] = "keep edits from both workers".into();
     let after = perform(&handoff);
+    assert_eq!(after.handoff(), Some("reviewable"));
+    assert_eq!(
+        after.acceptance.as_deref(),
+        Some("keep edits from both workers")
+    );
     assert!(after.verified.unwrap().passed);
     assert_eq!(after.continues.as_ref(), Some(&patch.id));
     assert_eq!(after.request_root, patch.request_root);
@@ -199,6 +206,7 @@ fn direct_tasks_require_a_private_preview_and_never_call_pi() {
     assert_eq!(rig.model_calls().len(), n);
     let log = rig.read(ACTIONS);
     assert!(!log.contains("private question") && !log.contains("test -f"));
+    assert!(!log.contains("keep edits from both workers"));
 }
 
 #[test]

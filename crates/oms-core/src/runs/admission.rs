@@ -12,6 +12,14 @@ use tokio::sync::{oneshot, watch};
 /// How the refusal of a goal begins whose agents at once are all at work.
 pub(super) const GOAL_FULL: &str = "the goal of this session lets";
 
+/// Preserve cross-version claims and answer keys for ordinary tasks.
+fn task_key(task: &str, acceptance: Option<&str>) -> serde_json::Value {
+    match acceptance {
+        Some(criteria) => serde_json::json!([task, criteria]),
+        None => task.into(),
+    }
+}
+
 /// The prior turn only. Never send tool output, private reasoning or the whole chain.
 fn brief(old: &RunRecord) -> String {
     let mut out = String::from(
@@ -141,7 +149,7 @@ impl Manager {
                 &[&serde_json::json!([
                     req.action,
                     req.mode,
-                    req.task,
+                    task_key(&req.task, req.acceptance.as_deref()),
                     req.model,
                     req.provider,
                     req.profile,
@@ -249,7 +257,7 @@ impl Manager {
             asked.action,
             asked.mode(),
             asked.cwd,
-            asked.task.trim(),
+            task_key(asked.task.trim(), asked.acceptance.as_deref()),
             asked.provider,
             asked.model,
             asked.effort,
@@ -576,6 +584,20 @@ impl Manager {
                     "run {id} changed files, so its follow-up writes too, in a copy"
                 )));
             }
+            if let Some(criteria) = &old.acceptance {
+                let check = old
+                    .pending_verify
+                    .as_ref()
+                    .or_else(|| old.verified.as_ref().map(|v| &v.command));
+                if req.acceptance.as_ref().is_some_and(|a| a != criteria)
+                    || req.verify.as_ref().is_some_and(|v| Some(v) != check)
+                {
+                    return Err(Failure::invalid(
+                        "a correction keeps the original acceptance and verify; start a new task to change them",
+                    ));
+                }
+                req.acceptance.clone_from(&old.acceptance);
+            }
             let pending = old.pending_verify.take();
             if !old.status.is_live() {
                 old = self.worked(old)?;
@@ -742,6 +764,7 @@ impl Manager {
             of: req.of.clone(),
             continues: req.continue_run.clone(),
             pending_verify: req.verify.as_deref().map(super::changes::saved_check),
+            acceptance: req.acceptance.clone(),
             task_kind: req.requirements.task_kind.clone(),
             local_only: self.local_only(req),
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)

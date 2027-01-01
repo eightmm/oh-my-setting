@@ -51,6 +51,17 @@ run("a review can cover commits and says when there is nothing to see", async (r
 	await assert.rejects(r.tool("oms_agents", { action: "ask", task: "x", base: main }), /belongs to a review/);
 });
 
+run("a development handoff separates worker success from a reviewable patch", async (r) => {
+	const acceptance = "src and regression must both exist";
+	const first = await r.tool("oms_agents", { action: "delegate", provider: "claude", write: true, task: "FAKE=put PUT=src", acceptance, verify: "test -f src && test -f regression" });
+	assert.equal(first.details.run.status, "succeeded");
+	assert.match(body(first), /Patch handoff: (check_failed|not_checked)\. Not complete/);
+	const next = await r.tool("oms_agents", { action: "delegate", id: first.details.id, task: "FAKE=put PUT=regression" });
+	assert.equal(next.details.run.acceptance, acceptance);
+	assert.match(body(next), first.details.run.verified ? /Patch handoff: reviewable\. Review the diff/ : /Patch handoff: not_checked/);
+	assert.equal(existsSync(join(r.repo, "src")), false);
+});
+
 run("a user decision is confirmed in Pi before a worker gets an answer", async (r) => {
 	const result = await r.tool("oms_agents", { action: "delegate", write: true, provider: "codex", task: "FAKE=userquestion" });
 	const { id, notes } = result.details.run;

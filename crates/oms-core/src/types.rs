@@ -335,6 +335,9 @@ pub struct RunRequest {
     /// whose outcome marks the patch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify: Option<String>,
+    /// Acceptance criteria for one complete development task, retained across corrections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
     /// Accounts the user switched to: each takes the place of its provider's own
     /// login, also where the request names the provider.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -756,6 +759,11 @@ pub struct RunRecord {
     /// A requested check until it has a result. Only its presence goes on the wire.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_verify: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
+    /// A requested revision merely resubmitted an already reviewable tree.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unchanged_submission: bool,
     pub owner: Option<ProcessId>,
     pub child: Option<ProcessId>,
     /// What the caller added while the run was queued or at work, and how far
@@ -842,9 +850,43 @@ impl RunRecord {
         self.patch.is_some() && self.of.is_none() && !self.status.is_live() && !self.decided()
     }
 
-    /// Either no check was requested, or the check ran and passed.
+    /// Checked before retiring earlier patches, while the worker is still live.
+    /// A report can flag a blocker, never certify a patch.
+    fn submission_issue(&self) -> Option<&'static str> {
+        self.acceptance.as_ref()?;
+        if !self.status.is_live() && self.status != RunStatus::Succeeded {
+            Some("worker_failed")
+        } else if self
+            .notes
+            .as_ref()
+            .is_some_and(|n| n.question.is_some() || !n.unresolved.is_empty())
+        {
+            Some("blocked")
+        } else if self.kept.is_some() || !self.left_out.is_empty() {
+            Some("incomplete_patch")
+        } else if self.patch.is_none() || self.patch_identity.is_none() {
+            Some("no_patch")
+        } else if self.pending_verify.is_some() || self.verified.is_none() {
+            Some("not_checked")
+        } else if self.verified.as_ref().is_some_and(|v| !v.passed) {
+            Some("check_failed")
+        } else if self.unchanged_submission {
+            Some("unchanged")
+        } else {
+            None
+        }
+    }
+
+    /// About the submitted patch, not approval or the state of the user's tree.
+    pub fn handoff(&self) -> Option<&'static str> {
+        self.acceptance.as_ref()?;
+        (!self.status.is_live()).then(|| self.submission_issue().unwrap_or("reviewable"))
+    }
+
     pub fn check_satisfied(&self) -> bool {
-        self.pending_verify.is_none() && self.verified.as_ref().is_none_or(|v| v.passed)
+        self.pending_verify.is_none()
+            && self.verified.as_ref().is_none_or(|v| v.passed)
+            && self.submission_issue().is_none()
     }
 
     /// Moves to `next` if [`RunStatus::allows`] it, and says whether it did.

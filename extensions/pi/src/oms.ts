@@ -470,13 +470,13 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** A live instruction can fall back to a follow-up if unsupported, not if refused. */
 	async function tell(
-		{ continue_run: id, action, task, mode, provider, model, effort, profile, requirements, base, verify, timeout_secs, session }: RunRequest,
+		{ continue_run: id, action, task, mode, provider, model, effort, profile, requirements, base, verify, acceptance, timeout_secs, session }: RunRequest,
 		call: string,
 	): Promise<string | undefined> {
 		const target = live.get(id ?? "");
 		// Steering carries text only. A review needs a fresh diff, even when the first run was a review too.
 		if (stale || !target || action !== target.action || action === "review" || (mode && mode !== target.mode)) return undefined;
-		if ([provider, model, effort, profile, requirements, base, verify, timeout_secs].some((value) => value !== undefined)) return undefined;
+		if ([provider, model, effort, profile, requirements, base, verify, acceptance, timeout_secs].some((value) => value !== undefined)) return undefined;
 		// Pi's id of a call can be longer than a key may be, and two can differ in their last characters only.
 		const key = createHash("sha256").update(call).digest("hex");
 		const { run, delivery, why } = await core.call("agent.steer", { id: target.id, text: task, key, session });
@@ -664,7 +664,7 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Give paths and limits. After review reuse id + only the correction; verify starts an independent check. fast: lookup; deep: risky work. Review: uncommitted. Remote result: timeout_minutes waits for change.",
+			"Delegate a whole change: task = goal, paths and limits; write + acceptance + verify. Inspect handoff and diff; reuse id + only the correction. Action verify is independent. fast: lookup; deep: risky work. Review: uncommitted. Remote result: timeout_minutes waits for change.",
 		promptGuidelines: ["Check results. Omit provider unless named."],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
@@ -679,6 +679,7 @@ export default function oms(pi: ExtensionAPI): void {
 			profile: Type.Optional(choice(PROFILES)),
 			requirements: requirementsSchema,
 			write: Type.Optional(Type.Boolean({ description: "Return a patch" })),
+			acceptance: Type.Optional(Type.String({ description: "Testable completion criteria; delegate with write and verify. Corrections inherit both." })),
 			verify: Type.Optional(Type.String({ description: "Offline check of the patch" })),
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
@@ -692,7 +693,8 @@ export default function oms(pi: ExtensionAPI): void {
 		async execute(call, params, signal, onUpdate, ctx) {
 			// Field by field: Pi lets arguments pass that the schema does not offer.
 			const { action, task, id, provider, model, effort, profile, requirements, base: since } = params;
-			const { write, verify, background: detached, timeout_minutes } = params;
+			const { write, verify, acceptance, background: detached, timeout_minutes } = params;
+			if (acceptance !== undefined && action !== "delegate") throw new Error("Give acceptance with delegate.");
 			signal?.throwIfAborted();
 			if (params.files !== undefined && (action !== "result" || params.transcript || params.offset !== undefined || params.verdict)) throw new Error("Give files with a review result id alone.");
 			if (action === "result" || action === "cancel") {
@@ -728,6 +730,7 @@ export default function oms(pi: ExtensionAPI): void {
 				base: since,
 				mode: write === undefined ? undefined : write ? "write" : "read_only",
 				...(verify !== undefined ? { verify } : {}),
+				...(acceptance !== undefined ? { acceptance } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;

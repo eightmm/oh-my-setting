@@ -223,6 +223,8 @@ export interface Run {
 	verified?: { command: string; passed: boolean; exit_code: number | null; tail: string; hint?: string };
 	/** The requested check has no result. Older cores omit this. */
 	verify_pending?: boolean;
+	acceptance?: string;
+	submission?: string;
 	handoff?: string;
 	notes?: {
 		reported_checks: string[];
@@ -484,6 +486,7 @@ export interface RunRequest {
 	base?: string;
 	/** For a write run: a command run in its copy afterwards. */
 	verify?: string;
+	acceptance?: string;
 	/** Accounts that take the place of their provider's own login. */
 	accounts?: string[];
 	/** The account the user agreed to pay for, from a dialog and never from a model. */
