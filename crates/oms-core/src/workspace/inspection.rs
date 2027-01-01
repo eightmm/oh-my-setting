@@ -1,6 +1,6 @@
 //! Repository overview and change counts from snapshots or existing patches.
 
-use super::{alone, found, git, root, snapshot_in, tree, unquote};
+use super::{alone, found, git, snapshot_in, tree, unquote};
 use crate::types::{Failure, FailureKind, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -172,34 +172,47 @@ async fn changes_with(
     index: &Path,
     objects: Option<&Path>,
 ) -> Result<Changes> {
-    let Some(root) = root(cwd).await else {
-        return Ok(Changes::default());
+    // Resolve the worktree, its own index and the shared object store in one Git view.
+    let args = [
+        "rev-parse",
+        "--show-toplevel",
+        "--git-path",
+        "index",
+        "--git-path",
+        "objects",
+    ];
+    let paths = match git(cwd, &args, &[]).await {
+        Ok(paths) => paths,
+        Err(e)
+            if e.message.contains("not a git repository")
+                || e.message.contains("must be run in a work tree") =>
+        {
+            return Ok(Changes::default());
+        }
+        Err(e) => return Err(e),
     };
-    let alternates = if objects.is_some() {
-        let args = [
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-path",
-            "objects",
-        ];
-        let path = git(&root, &args, &[]).await?;
+    let mut paths = paths.split_terminator('\n');
+    let (Some(root), Some(own), Some(shared), None) =
+        (paths.next(), paths.next(), paths.next(), paths.next())
+    else {
+        return Err(Failure::invalid("ambiguous Git paths"));
+    };
+    let root = PathBuf::from(root);
+    let mut env = vec![("GIT_INDEX_FILE", index)];
+    let alternates;
+    if let Some(objects) = objects {
+        alternates = cwd.join(shared).canonicalize()?;
         // Git interprets a colon as an alternate directory separator.
-        if path.trim_end().contains(':') {
+        if alternates.as_os_str().as_encoded_bytes().contains(&b':') {
             return Err(Failure::invalid(
                 "cannot observe a Git object path containing a colon",
             ));
         }
-        Some(PathBuf::from(path.trim_end()))
-    } else {
-        None
-    };
-    let mut env = vec![("GIT_INDEX_FILE", index)];
-    if let (Some(objects), Some(alternates)) = (objects, alternates.as_deref()) {
         env.push(("GIT_OBJECT_DIRECTORY", objects));
-        env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates));
+        env.push(("GIT_ALTERNATE_OBJECT_DIRECTORIES", &alternates));
     }
     let look = async {
-        let (now, mut left_out) = snapshot_in(&root, index, &env).await?;
+        let (now, mut left_out) = snapshot_in(&root, &cwd.join(own), index, &env).await?;
         let mut incomplete = !left_out.is_empty();
         if since.is_none() {
             let args = [

@@ -3103,10 +3103,19 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let more = rig.cli(&["attach", id]);
     assert!(out(&more).contains("out of memory\n"), "{more:?}");
     assert_eq!(connections(&rig), before + 3);
-    // Also where nobody can tell the file of its output.
-    let mut unnamed = kept.clone();
-    unnamed["remote"]["slurm"]["rows"][0]["output"] = Value::Null;
+    // Different templates for stdout and stderr can resolve to one file.
     let record = format!(".local/state/oms/runs/{id}/run.json");
+    let mut unnamed = kept.clone();
+    let row = &mut unnamed["remote"]["slurm"]["rows"][0];
+    row["output"] = row["errors"].clone();
+    rig.put(&record, &unnamed.to_string());
+    let before = connections(&rig);
+    let shared = rig.cli(&["attach", id]);
+    assert_eq!(shared.status.code(), Some(3));
+    assert_eq!(out(&shared).matches("out of memory\n").count(), 1);
+    assert_eq!(connections(&rig), before + 2, "one check and one tail");
+    // Also where nobody can tell the file of its output.
+    unnamed["remote"]["slurm"]["rows"][0]["output"] = Value::Null;
     rig.put(&record, &unnamed.to_string());
     let more = rig.cli(&["attach", id]);
     let note = "Slurm names the file of its output no more";

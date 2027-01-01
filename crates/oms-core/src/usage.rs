@@ -648,53 +648,70 @@ type Observation = (Box<Ran>, Option<Verdict>, bool);
 fn history(
     store: &Store,
     since: i64,
-    keep: impl Fn(&Ran) -> bool,
+    mut keep: impl FnMut(&Ran) -> bool,
 ) -> (impl Iterator<Item = Observation>, bool) {
     let mut h = History::default();
     let complete = lines(&place(store, "runs.jsonl"), |text| {
         if !request_only(text)
             && let Some(row) = Row::parse(text)
         {
-            h.add(row, since, &keep);
+            h.add(row, since, &mut keep);
         }
     });
     (h.observations(), complete)
 }
 
-// Old spellings and reordered fields still go through the general reader.
+// Skip only an unambiguous top-level tag. A request ID may precede it;
+// quoted, nested and other noncanonical fields still use the general reader.
 fn request_only(text: &str) -> bool {
+    let Some(mut fields) = text.strip_prefix('{') else {
+        return false;
+    };
+    if let Some(rest) = fields.strip_prefix(r#""request_root":""#)
+        && let Some((id, tail)) = rest.split_once(r#"","#)
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        fields = tail;
+    }
+    let tag = fields
+        .strip_prefix(r#""row":""#)
+        .and_then(|s| s.split_once('"'));
     matches!(
-        text.strip_prefix(r#"{"row":""#)
-            .and_then(|s| s.split_once('"')),
-        Some((
-            "turn" | "attempt" | "admission" | "remote" | "collection",
-            _
-        ))
+        tag.map(|(name, _)| name),
+        Some("turn" | "attempt" | "admission" | "remote" | "collection")
     )
 }
 
 #[derive(Default)]
 struct History {
-    // Keep large records out of the hash buckets while the table grows.
-    runs: HashMap<String, Box<Ran>>,
+    // Keep allocations near each other when scanning; a correction can move a slot.
+    slots: HashMap<String, usize>,
+    #[allow(clippy::vec_box)] // Move pointers, not whole records, on growth and grouping.
+    runs: Vec<Box<Ran>>,
     verdicts: HashMap<String, Verdict>,
     applied: HashSet<String>,
 }
 
 impl History {
-    fn add(&mut self, row: Row, since: i64, keep: impl Fn(&Ran) -> bool) {
+    fn add(&mut self, row: Row, since: i64, keep: impl FnOnce(&Ran) -> bool) {
         match row {
             // A run settled twice, as after a recovery, counts once, as it was last.
-            // Its ID is only the key until every row is read.
-            Row::Run(mut r) => {
+            Row::Run(r) => {
                 // Every scope check, including the time window, applies to the
                 // last observation. A correction may retire an archived row.
                 if r.finished >= since && r.action != Action::Job && !r.login.is_empty() && keep(&r)
                 {
-                    let id = std::mem::take(&mut r.id);
-                    self.runs.insert(id, Box::new(r));
-                } else {
-                    self.runs.remove(&r.id);
+                    let i = *self.slots.entry(r.id.clone()).or_insert(self.runs.len());
+                    if let Some(old) = self.runs.get_mut(i) {
+                        **old = r;
+                    } else {
+                        self.runs.push(Box::new(r));
+                    }
+                } else if let Some(i) = self.slots.remove(&r.id) {
+                    self.runs.swap_remove(i);
+                    if let Some(moved) = self.runs.get(i) {
+                        *self.slots.get_mut(&moved.id).unwrap() = i;
+                    }
                 }
             }
             Row::Turn(_)
@@ -715,10 +732,9 @@ impl History {
     }
 
     fn observations(self) -> impl Iterator<Item = Observation> {
-        self.runs.into_iter().map(move |(id, mut r)| {
-            let judged = self.verdicts.get(&id).copied();
-            let used = self.applied.contains(&id);
-            r.id = id;
+        self.runs.into_iter().map(move |r| {
+            let judged = self.verdicts.get(&r.id).copied();
+            let used = self.applied.contains(&r.id);
             (r, judged, used)
         })
     }
@@ -913,14 +929,15 @@ impl Ran {
 
 type Routes = HashMap<RouteKey, Vec<Observation>>;
 
-// One small aggregate per manager, only for dry runs in the same ledger
-// second. Never cache a choice, a provider reading, admission or raw rows.
+// One small dry-run aggregate per manager. Never cache a choice, a
+// provider reading, admission or raw rows.
 type Version = ((u64, u64, i64, i64), u64);
 #[derive(PartialEq)]
-struct PreviewKey(Action, Mode, Option<String>, i64, [Option<Version>; 2]);
+struct PreviewKey(Action, Mode, Option<String>, [Option<Version>; 2]);
 
 pub(crate) struct Preview {
     key: PreviewKey,
+    valid: std::ops::RangeInclusive<i64>,
     scores: HashMap<RouteKey, Evidence>,
     costs: RouteCosts,
 }
@@ -930,7 +947,7 @@ pub(crate) struct Recent {
     store: Store,
     action: Action,
     mode: Mode,
-    runs: std::sync::OnceLock<(Routes, bool)>,
+    runs: std::sync::OnceLock<(Routes, Option<std::ops::RangeInclusive<i64>>)>,
     kind: Option<String>,
     scores: std::sync::OnceLock<HashMap<RouteKey, Evidence>>,
 }
@@ -966,7 +983,6 @@ impl Recent {
             self.action,
             self.mode,
             self.kind.clone(),
-            crate::now(),
             [version(&file.with_extension("jsonl.1"))?, version(&file)?],
         ))
     }
@@ -978,19 +994,23 @@ impl Recent {
         crate::blocking(move || {
             let mut saved = crate::runs::lock(&shared);
             let key = self.key().ok();
-            if let Some(hit) = saved.as_ref().filter(|hit| Some(&hit.key) == key.as_ref()) {
+            if let Some(hit) = saved.as_ref()
+                && Some(&hit.key) == key.as_ref()
+                && hit.valid.contains(&crate::now())
+            {
                 self.scores.get_or_init(|| hit.scores.clone());
                 return Ok((self, hit.costs.clone()));
             }
             let scores = self.evidence();
             let costs = costs(&self);
             if scores.len() <= 256
-                && self.runs.get().is_some_and(|(_, complete)| *complete)
+                && let Some((_, Some(valid))) = self.runs.get()
                 && let Some(key) = key
                 && self.key().is_ok_and(|after| after == key)
             {
                 *saved = Some(Preview {
                     key,
+                    valid: valid.clone(),
                     scores: scores.clone(),
                     costs: costs.clone(),
                 });
@@ -1018,12 +1038,19 @@ impl Recent {
         let (routes, _) = self.runs.get_or_init(|| {
             let now = crate::now();
             let mut routes = HashMap::new();
+            let mut until = i64::MAX;
             let (rows, complete) = history(&self.store, now - 4 * WEEK, |r| {
-                r.action == self.action
-                    && r.mode == self.mode
-                    && ended(r, now)
-                    && r.created >= 0
-                    && r.created <= r.finished
+                if r.action != self.action || r.mode != self.mode {
+                    return false;
+                }
+                // With unchanged files only a time boundary can change the set.
+                // Include future corrections even when they retire an older run.
+                until = until.min(if r.finished > now {
+                    r.finished - 1
+                } else {
+                    r.finished.saturating_add(4 * WEEK)
+                });
+                ended(r, now) && r.created >= 0 && r.created <= r.finished
             });
             for mut observation in rows {
                 // The route owns these strings from here on; judgments still
@@ -1034,7 +1061,7 @@ impl Recent {
                     routes.entry(key).or_insert_with(Vec::new).push(observation);
                 }
             }
-            (routes, complete)
+            (routes, complete.then_some(now..=until))
         });
         routes
     }
@@ -1642,6 +1669,14 @@ mod tests {
 
     #[test]
     fn a_run_reads_the_same_wherever_its_tag_is() {
+        assert!(request_only(r#"{"request_root":"ab12","row":"turn"}"#));
+        assert!(!request_only(r#"{"request_root":"abc","row":"run"}"#));
+        assert!(!request_only(
+            r#"{"request_root":"abc\",\"row\":\"turn\"","row":"run"}"#
+        ));
+        assert!(!request_only(
+            r#"{"request_root":"ab","extra":{"row":"turn"},"row":"run"}"#
+        ));
         let tag = r#""row":"run""#;
         let fields = r#""id":"r1","login":"l","provider":"p","model":null,"action":"ask","mode":"read_only","status":"failed","failure":"timeout","created":1,"started":null,"finished":2,"fallbacks":0,"verified":null,"patch":false,"input_tokens":3,"output_tokens":4,"credits":1,"later":{"a":[1]}"#;
         let front = Row::parse(&format!("{{{tag},{fields}}}\r\n"));
@@ -1668,6 +1703,22 @@ mod tests {
         ] {
             assert!(Row::parse(&bad).is_none(), "{bad}");
         }
+        // Retiring a row must not break later corrections to any other ID.
+        let mut history = History::default();
+        for (id, keep) in [
+            (1, true),
+            (2, true),
+            (3, true),
+            (1, false),
+            (3, true),
+            (3, false),
+        ] {
+            let text = format!("{{{tag},{fields}}}").replace("r1", &format!("r{id}"));
+            history.add(Row::parse(&text).unwrap(), 0, |_| keep);
+        }
+        let mut kept = history.observations();
+        assert_eq!(kept.next().unwrap().0.id, "r2");
+        assert!(kept.next().is_none());
         assert!(matches!(
             Row::parse(r#"{"row":"verdict","id":"r1","at":1,"verdict":"accepted"}"#),
             Some(Row::Verdict { .. })
@@ -1854,6 +1905,10 @@ mod tests {
         let (first, costs) = read(Action::Ask).await.unwrap();
         assert!(costs.contains_key(&key));
         assert_eq!(first.evidence()[&key].adopted.of, 0);
+        let window = || shared.lock().unwrap().as_ref().unwrap().valid.clone();
+        let valid = window();
+        assert!(!valid.contains(&(valid.start() - 1)), "clock rollback");
+        assert_eq!(*valid.end(), run.finished_at.unwrap() + 4 * WEEK);
         let (again, same) = read(Action::Ask).await.unwrap();
         assert_eq!(again.evidence(), first.evidence());
         assert_eq!(same, costs);
@@ -1872,6 +1927,10 @@ mod tests {
         assert_eq!(after.evidence()[&key].adopted, Share { of: 1, yes: 0 });
         fs::remove_file(archive).unwrap();
         assert!(read(Action::Ask).await.unwrap().0.evidence().is_empty());
+        run.finished_at = Some(crate::now() + 3600);
+        ran(&store, &run, "provider");
+        assert!(read(Action::Ask).await.unwrap().0.evidence().is_empty());
+        assert_eq!(*window().end(), run.finished_at.unwrap() - 1);
         fs::remove_dir_all(top).unwrap();
     }
 

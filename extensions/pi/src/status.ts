@@ -34,9 +34,11 @@ const oneLine = (text: string, length: number): string => {
 	return `${line.slice(0, splitPair ? length - 1 : length)}…`;
 };
 
+export function changedFiles(files: { path: string }[], limit: number): string {
+	return format.clean(files.slice(0, limit).map(f => f.path).join(", ")) + (files.length > limit ? ` and ${files.length - limit} more` : "");
+}
+
 /** The repository in one line. */
-export const uncommitted = ({ files }: { files: { path: string }[] }): string =>
-	files.length ? `${files.slice(0, 20).map((f) => f.path).join(", ")}${files.length > 20 ? ` and ${files.length - 20} more` : ""}` : "none";
 export function repository(g: GitState): string {
 	if (!g.name) return "not a Git repository";
 	const place = `${g.name}${g.linked ? " (linked worktree)" : ""}, ${g.branch ?? "no branch"} at ${g.commit ?? "no commit yet"}`;
@@ -133,6 +135,21 @@ function used(ctx: ExtensionContext): string {
 /** A part that cannot be read says so; the rest is still worth having. */
 const orUnknown = (error: Error) => `unknown (${oneLine(error.message, 160)})`;
 
+export async function gitFacts(core: StatusHost["core"], cwd: string): Promise<string[]> {
+	const [repo, files] = await Promise.all([
+		core.call("workspace.status", { cwd }).then(repository, orUnknown),
+		core.call("workspace.changes", { cwd, since: "HEAD" }).then(({ files }) => changedFiles(files, 20) || "none", orUnknown),
+	]);
+	return [`Repository: ${repo}`, `Files not committed: ${files}`];
+}
+
+function recentRuns(mine: Run[], limit: number) {
+	return [
+		...list("Failed, newest first:", mine.filter(r => r.error), limit),
+		...list("Finished, newest first:", mine.filter(r => !isLive(r) && !r.error), limit),
+	];
+}
+
 async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
 	// Only a full page can hide this session's older runs. Keep its own runs first,
@@ -172,8 +189,7 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 		`Main model: ${main ? describe(main) : "none"}; ${used(ctx)}`,
 		...(mine.length ? [] : ["Nothing was started in this session."]),
 		...list("Running:", mine.filter(isLive), 10),
-		...list("Failed, newest first:", mine.filter((r) => r.error), 5),
-		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 5),
+		...recentRuns(mine, 5),
 		...list("Running for other sessions in this directory:", others, 5),
 		...afar,
 		"Left of each plan:",
@@ -379,11 +395,10 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 /** What to know to pick up the work, from what OMS and Git already hold; no model is asked. */
 async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
-	const [goal, { runs }, repo, files, remote, away] = await Promise.all([
+	const [goal, { runs }, git, remote, away] = await Promise.all([
 		core.call("goal.get", { session: here }).then(({ goal }) => (goal ? aim(goal) : ["No goal is set."]), (error: Error) => [`Goal: ${orUnknown(error)}`]),
 		core.call("agent.list", { session: here, limit: format.KEPT_RUNS }),
-		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
-		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(uncommitted, orUnknown),
+		gitFacts(core, ctx.cwd),
 		core.call("github.status", { cwd: ctx.cwd }).then(({ reading }) => hosted(reading), () => []),
 		core.call("machines.status", { cwd: ctx.cwd }).then(({ work, text }) => (work.length ? elsewhere(text) : []), async () => {
 			// Do not reconnect or include a path from the failed query in the recap.
@@ -397,13 +412,11 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 	return [
 		...goal,
 		...handed(ctx),
-		`Repository: ${repo}`,
-		`Files not committed: ${format.clean(files)}`,
+		...git,
 		...remote,
 		...list("Running:", mine.filter(isLive), 5),
 		...away,
-		...list("Failed, newest first:", mine.filter((r) => r.error), 3),
-		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 3),
+		...recentRuns(mine, 3),
 		...(waiting.length ? [`Patches waiting for the user's decision: ${format.ids(waiting)}`] : []),
 		...(approved.length ? [`The user agreed to pay for every run on ${approved.join("; ")}.`] : []),
 	].join("\n");

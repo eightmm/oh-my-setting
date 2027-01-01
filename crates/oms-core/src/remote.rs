@@ -1231,15 +1231,16 @@ async fn outlast(
             *record = load(link.store, &record.id)?;
             link.held(record)?;
         }
-        let slurm = record.slurm.clone().unwrap_or_default();
-        if slurm.state != told {
-            let reason = slurm.rows.iter().find_map(|r| r.reason.clone());
+        if let Some(slurm) = &record.slurm
+            && slurm.state != told
+        {
+            let reason = slurm.rows.iter().find_map(|r| r.reason.as_deref());
             let reason = reason.map_or(String::new(), |r| format!(" ({r})"));
             on(Event::Note(format!("{}{reason}", slurm.state)));
             if let Some(why) = record.on_hold_again() {
                 on(Event::Note(why));
             }
-            told = slurm.state;
+            told.clone_from(&slurm.state);
         }
         if !record.live() {
             break;
@@ -1264,19 +1265,21 @@ async fn outlast(
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
     // Why it failed may be in a file of its own.
-    let errors = bad.clone().find_map(|r| r.errors.clone());
-    let files = [bad.chain(rows).find_map(|r| r.output.clone()), errors];
-    if files[0].is_none() {
+    let errors = bad.clone().find_map(|r| r.errors.as_deref());
+    let output = bad.chain(rows).find_map(|r| r.output.as_deref());
+    if output.is_none() {
         let why = "Slurm names the file of its output no more: it is in the directory of the job";
         on(Event::Note(why.into()));
     }
     let mut all = true;
+    // Distinct Slurm patterns can expand to the same file.
+    let files = [output, errors.filter(|p| Some(*p) != output)];
     for file in files.into_iter().flatten() {
         let vars = [
             ("DO", "tail"),
             ("PROJECT", &*record.place),
             ("ID", &*record.id),
-            ("FILE", &file),
+            ("FILE", file),
             ("MOST", "8000"),
         ];
         // The result is known; the output is an extra.
@@ -1333,7 +1336,7 @@ pub async fn attach(
 ) -> Result<Record> {
     let mut record = load(store, id)?;
     // Said before anything connects: its machine may be away, or gone from the settings.
-    let here = fetch::brought(store, &record).filter(|_| !record.live());
+    let here = fetch::brought(store, &record);
     let ended = record.seen_at;
     let ended = matches!(record.progress, Progress::Ended(_)).then_some(ended);
     here.iter().for_each(|text| on(Event::Note(text.clone())));
