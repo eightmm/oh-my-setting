@@ -461,6 +461,20 @@ const PARTS = {
       await t.until('the account is previewed', async () => (await dialog.locator('strong').innerText()).startsWith(login));
       ok('preview wraps inside the dialog', await dialog.evaluate(d => d.scrollWidth <= d.clientWidth + 1));
       ok('no model before confirmation', runs().length === 1 + index);
+      if (index === 0) {
+        const path = '**/direct';
+        await page.route(path, r => r.request().postDataJSON().action !== 'start' ? r.fallback()
+          : r.fulfill({ status: 409, json: { error: { kind: 'preview_required', message: 'preview expired' } } }));
+        t.quiet = true;
+        await go('Start task');
+        await t.until('a refused start is told', async () => (await dialog.innerText()).includes('preview expired'));
+        await page.unroute(path); t.quiet = false;
+        await go('Edit').catch(() => {});
+        const field = dialog.locator('textarea');
+        ok('the written task can be used again', await field.isEnabled() && await field.inputValue() === task);
+        await go('Preview');
+        await t.until('and is previewed again', async () => (await dialog.locator('strong').innerText()).startsWith(login));
+      }
       await go('Start task');
       await t.until('the run opens', async () => page.url() !== previous && /#\/run\//.test(page.url()));
       const id = page.url().split('#/run/')[1].split('/')[0];
