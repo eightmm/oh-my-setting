@@ -2395,3 +2395,12 @@ body:has(main > .with-console > .console.expanded, .split-tool.chosen .console.e
   .one > header .task { max-height: none; }
   .report pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
+
+/* What is chosen is told by colour alone: with the colours of the system it needs them by name. */
+@media (forced-colors: active) {
+  .split-tabs button[aria-pressed=true] { forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight; }
+  .tabs a[aria-current] { box-shadow: none; border-bottom: 3px solid Highlight; padding-bottom: 6px; }
+  .split-pane.chosen .talk, .split-pane.split-tool.chosen .console:not(.expanded), .with-splits:has(.split-grid.primary) > .talk { border-color: Highlight; }
+  .turn-mark::before { forced-color-adjust: none; background: CanvasText; }
+  .turn-mark[aria-current]::before { background: Highlight; }
+}

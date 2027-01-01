@@ -2005,6 +2005,12 @@ esac
     await box.fill('Keep offline draft');
     await grid.locator(':scope > .talk .top [data-tab=agents]').click();
     await t.until('agents available before going offline', () => grid.locator('.console').isVisible());
+    await page.emulateMedia({ forcedColors: 'active' });
+    ok('the colours of the system still tell which pane is shown', await grid.locator('.split-tabs').evaluate(el => {
+      const looks = on => getComputedStyle(el.querySelector(`button[aria-pressed=${on}]`)).backgroundColor;
+      return looks(true) !== looks(false);
+    }));
+    await page.emulateMedia({ forcedColors: 'none' });
     const notice = page.locator('main > [data-key=lost] .note');
     t.offline = true;
     await page.context().setOffline(true);
@@ -4358,6 +4364,9 @@ esac
     await t.until('a second save finds no connection', async () => away === 2 && await area.isEditable());
     away = 0; await area.fill('two\n'); await choose('Save to project');
     await t.until('the next save goes through', told('Saved a.txt'));
+    await area.fill('by keys\n'); await area.press('Tab'); await page.keyboard.press('Enter'); await t.until('a save by keys', async () => readFileSync(file, 'utf8') === 'by keys\n');
+    await t.until('leaves the focus in the text', async () => await area.isEditable() && await area.evaluate((e) => e === document.activeElement), 3000);
+    await area.fill('two\n'); await choose('Save to project'); await t.until('saved again', async () => readFileSync(file, 'utf8') === 'two\n');
     ok('with the newest text', readFileSync(file, 'utf8') === 'two\n');
     writeFileSync(file, 'of somebody else\n'); await area.fill('three\n'); await choose('Save to project');
     await t.until('a file changed elsewhere is told, with a way to keep the text', told('Copy your text'));
