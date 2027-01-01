@@ -4467,7 +4467,10 @@ esac
     await t.until('a second save finds no connection', async () => away === 2 && await field.isEditable());
     away = 0; await field.fill('two'); await press('Save queue');
     await t.until('the next save goes through', async () => saves.join('|') === 'one|two', 3000);
-    await field.fill('three'); lose = true; await press('Save queue'); await t.until('lost again', async () => saves.length === 3);
+    await dialog.getByRole('button', { name: 'Save queue', exact: true }).focus(); await page.keyboard.press('Enter');
+    await t.until('a save by keys', async () => saves.length === 3); await sleep(700);
+    ok('keeps the focus on its button', await page.evaluate(() => document.activeElement.textContent === 'Save queue'), await page.evaluate(() => document.activeElement.outerHTML.slice(0, 80)));
+    saves.pop(); await field.fill('three'); lose = true; await press('Save queue'); await t.until('lost again', async () => saves.length === 3);
     rows = []; version++; // Pi took it meanwhile
     await sleep(200); await field.fill('four'); await press('Save queue');
     await t.until('a queue that moved on is not replaced', async () => (await status()).includes('Queue changed'));

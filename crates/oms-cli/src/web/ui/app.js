@@ -985,6 +985,21 @@ document.addEventListener("focusin", (e) => {
   const menu = document.querySelector(".menu[open]");
   if (menu && !menu.contains(e.target)) menu.open = false;
 });
+// A button of a window goes off while it works, or is drawn anew, and drops the focus. Who pressed it by
+// keys finds it there again. Not in a list: the next press would be for another row.
+let refind;
+document.addEventListener("click", ({ target }) => {
+  const button = target.closest?.("dialog button"), dialog = button?.closest("dialog");
+  refind?.disconnect();
+  if (!button?.matches(":focus-visible")) return;
+  refind = new MutationObserver(() => {
+    if (!dialog.open || ![button, document.body].includes(document.activeElement)) return refind.disconnect();
+    if (document.activeElement === button) return;
+    const same = button.isConnected ? [button] : [...dialog.querySelectorAll("button")].filter((b) => b.textContent === button.textContent && b.ariaLabel === button.ariaLabel);
+    if (same.length === 1) same[0].focus({ preventScroll: true });
+  });
+  refind.observe(dialog, { subtree: true, childList: true, attributeFilter: ["disabled"] });
+}, true);
 // Split links may change the hash in their own handler. Remember the departing visit first.
 document.addEventListener("click", e => {
   if (!view?.depart || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
