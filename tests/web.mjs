@@ -1244,6 +1244,10 @@ test("a notice speaks the language of the page", async () => {
     assert.equal(desk.reason("Pi (PID 4242) did not answer"), "Pi(PID 4242)가 응답하지 않았습니다");
     assert.match(desk.reason("`pi` is not in the PATH that `oms web` was started with"), /PATH에 `pi`가 없습니다$/);
     for (const text of ["the Pi extension is not installed; run scripts/install.sh", "12 terminals are open; exit one of them first", "Turn changed. Reopen the queue."]) assert.match(desk.reason(text), /[가-힣]/);
+    const terminal = readFileSync(new URL("../crates/oms-cli/src/web/console.rs", import.meta.url), "utf8");
+    const refusals = [...terminal.matchAll(/\bconflict\(\s*"([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(refusals.length > 10);
+    assert.deepEqual(refusals.filter((text) => !/[가-힣]/.test(desk.reason(text))), [], "every refusal of the terminal has Korean words");
     for (const text of ["fatal: not a git repository", "exit 128", "constructor", ""]) assert.equal(desk.reason(text), text);
     await noticing("off");
     await noticing("ends");
