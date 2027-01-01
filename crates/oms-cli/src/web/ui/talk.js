@@ -81,18 +81,21 @@ function carry(now) {
   const ends = [[selection.anchorNode, selection.anchorOffset], [selection.focusNode, selection.focusOffset]], range = document.createRange();
   range.selectNodeContents(body);
   const places = ends.map((end) => (range.setEnd(...end), String(range).length));
-  return (body) => {
-    if (!body || (String(selection) === text && ends.every(([node]) => node.isConnected))) return;
-    const [from, to] = places.map((left) => {
-      // Where two texts meet, a selection begins in the second and ends in the first.
-      const begins = left === Math.min(...places), walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-      for (let node; (node = walk.nextNode()); left -= node.length) if (left < node.length || (!begins && left === node.length)) return [node, left];
-      return null;
-    });
-    if (!from || !to) return;
-    selection.setBaseAndExtent(...from, ...to);
-    // Another text there is not what was chosen.
-    if (String(selection).trim() !== text.trim()) selection.removeAllRanges();
+  return (bodies) => {
+    if (String(selection) === text && ends.every(([node]) => node.isConnected)) return;
+    for (const body of bodies) {
+      const [from, to] = places.map((left) => {
+        // Where two texts meet, a selection begins in the second and ends in the first.
+        const begins = left === Math.min(...places), walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        for (let node; (node = walk.nextNode()); left -= node.length) if (left < node.length || (!begins && left === node.length)) return [node, left];
+        return null;
+      });
+      if (!from || !to) continue;
+      selection.setBaseAndExtent(...from, ...to);
+      if (String(selection).trim() === text.trim()) return;
+      // Another text there is not what was chosen.
+      selection.removeAllRanges();
+    }
   };
 }
 
@@ -2628,7 +2631,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         if (changed && !snapshot.busy && row.state === "idle") refresh(path);
       }
       if (last) current();
-      reselect?.(now.querySelector(".report") ?? [...list.el.querySelectorAll(".assistant .report")].at(-1));
+      // It grew, or it is done and the next may have begun.
+      reselect?.([now.querySelector(".report"), [...list.el.querySelectorAll(".assistant .report")].at(-1)].filter(Boolean));
       const failed = error && h("div.failed", null, gone() ? note("warn", desk.tr("This conversation is not open in any Pi now.", "이 대화가 열려 있는 Pi가 없습니다."), elsewhere())
         : silent() ? note("warn", desk.tr("No answer now: ", "지금은 응답이 없습니다: "), error.message, desk.tr(". It is asked again every few seconds.", ". 몇 초마다 다시 확인합니다."))
         : (error.kind !== "network" || !row) && note("bad", row ? desk.tr("Could not refresh: ", "새로고침하지 못했습니다: ") : desk.tr("Could not load this: ", "불러오지 못했습니다: "), error.message, "."),

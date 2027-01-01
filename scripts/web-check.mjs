@@ -4475,6 +4475,8 @@ esac
     await page.keyboard.press('Enter');
     await t.until('a save by keys', async () => saves.length === 3); await sleep(700);
     ok('keeps the focus on its button', await page.evaluate(() => document.activeElement.textContent === 'Save queue'), await page.evaluate(() => document.activeElement.outerHTML.slice(0, 80)));
+    const before = saves.length; for (let n = 0; n < 30; n++) { await page.keyboard.down('Enter'); await sleep(n ? 40 : 500); } await page.keyboard.up('Enter'); await sleep(300);
+    ok('a held key saves once', saves.length === before + 1, String(saves.length - before)); saves.length = before;
     saves.pop(); await field.fill('three'); lose = true; await press('Save queue'); await t.until('lost again', async () => saves.length === 3);
     rows = []; version++; // Pi took it meanwhile
     await sleep(200); await field.fill('four'); await press('Save queue');
@@ -7541,6 +7543,11 @@ esac
       writes(null); pi.say("assistant", `${reply} written.`); pi.put({ state: "idle" }); await t.until("it is done", async () => !(await t.text(".now")).includes("being"));
       ok(`and once it is done: ${words}`, await chosen() === words, await chosen());
     }
+    pi.put({ state: "working" }); writes("One reply with a word to keep."); await t.until("one is being written", async () => (await t.text(".now")).includes("to keep"));
+    await page.evaluate(() => { const walk = document.createTreeWalker(document.querySelector(".now .report"), NodeFilter.SHOW_TEXT); for (let node; (node = walk.nextNode());) { const i = node.data.indexOf("a word"); if (i >= 0) getSelection().setBaseAndExtent(node, i, node, i + 6); } });
+    pi.say("assistant", "One reply with a word to keep."); writes("The next one has begun."); await t.until("the next begins at once", async () => (await t.text(".now")).includes("has begun"));
+    ok("what is selected in the one before stays so", await chosen() === "a word", await chosen());
+    writes(null); pi.put({ state: "idle" });
     await page.evaluate(() => getSelection().removeAllRanges());
     const times = () => page.locator(".entries .who > time").evaluateAll((all) => all.slice(-3).map((e) => e.textContent));
     ok("a message of today shows its time", (await times()).every((x) => /^\d\d:\d\d$/.test(x)), await times());
