@@ -4858,6 +4858,19 @@ esac
     return [home];
   },
 
+  /// The icon chosen for a project looks chosen, and what came since the last visit is told without the marks of its text.
+  async projectLook(browser) {
+    const { home, f, pi, t } = await talking(browser, { terminal: true, together: true }), { page } = t, desk = page.locator("#desk");
+    pi.say("assistant", "Done.\n\n## What changed\n\n- `auth.js`"); await t.says("What changed");
+    const tool = async (name) => { await page.keyboard.press("Control+/"); await desk.locator(`[data-tool="${name}"]`).click(); await desk.getByRole("heading", { name }).waitFor(); };
+    await tool("Since last visit"); const last = await desk.locator(".desk-list button").last().innerText();
+    ok("a reply is told without its marks", last.endsWith("Done. What changed - auth.js"), last);
+    await page.keyboard.press("Escape"); await tool("Project style"); await desk.getByRole("button", { name: "agents" }).click();
+    const looks = (on) => desk.locator(`.tools button[aria-pressed=${on}]`).first().evaluate((e) => { const s = getComputedStyle(e); return `${s.color} ${s.borderColor}`; });
+    ok("the chosen icon of a project looks chosen", await looks(true) !== await looks(false), await looks(true));
+    return [home, f];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
