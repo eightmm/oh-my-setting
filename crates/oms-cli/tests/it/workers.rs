@@ -3605,6 +3605,12 @@ fn agy_counts_only_the_new_steps_when_resuming_a_conversation() {
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["usage"]["input_tokens"], 10);
     assert_eq!(failed["usage"]["output_tokens"], 2);
+    // On a new conversation, a conflicting result can't erase observed steps.
+    let split = c.finish("FAKE=agysplit", json!({"provider": "agy"}));
+    assert_eq!(split["usage"]["input_tokens"], 10);
+    assert_eq!(split["usage"]["output_tokens"], 4);
+    assert_eq!(split["usage"]["input_incomplete"], true);
+    assert_eq!(split["usage"]["output_incomplete"], true);
 }
 
 #[test]
