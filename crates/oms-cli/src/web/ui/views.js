@@ -551,8 +551,8 @@ function listing(p, actions) {
   const question = () => ask(p.archived ? `Restore ${known(p.name)} to the list?` : `Archive ${known(p.name)}?`, [
     h("p", null, p.archived ? "It is listed again." : "It is left out of the project list and the overview. No file or run is deleted and nothing is stopped. You can restore it from this page."),
   ], yes, go);
-  return section("Project list", null,
-    h("div.tools", null,
+  return section(tr('Project list', '프로젝트 목록'),
+    h('div.tools.project-list-actions', null,
       !p.archived && button(p.pinned ? tr("Unpin project", "프로젝트 고정 해제") : tr("Pin project", "프로젝트 고정"), pin, actions.busy),
       button(tr(word, p.archived ? "목록에 복원…" : "보관…"), question, actions.busy || why || (!p.archived && !talks))),
     why && h("p.note.quiet", null, tr(`It cannot be archived while ${why[0]}.`, `${why[1]} 보관할 수 없습니다.`)),
@@ -603,8 +603,8 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
       mine.length > 0 && projectChats(id, d.sessions, mine),
       old.map(unreached),
       rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at), ". No Pi answers there."))),
-      none && empty(tr("None open.", "열린 세션이 없습니다.")),
-      canOpen && h("div.tools", null, fresh ? button(tr("New session…", "새 세션…"), () => opening.fresh(p, go), opening.busy)
+      none && !canOpen && empty(tr('None open.', '열린 세션이 없습니다.')),
+      canOpen && h('div.tools', null, none && h('span.quiet', null, tr('None open.', '열린 세션이 없습니다.')), fresh ? button(tr("New session…", "새 세션…"), () => opening.fresh(p, go), opening.busy)
         : button(tr("Open Pi here…", "여기서 Pi 열기…"), () => opening.ask(p, go), opening.busy)),
       opening.told({}, "open"),
       mobile(p),
@@ -637,7 +637,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
         const jobs = work.data?.jobs.filter((j) => j.project_id === id) || [];
         return [
           fold(`about ${id}`, false, [tr("Details ", "상세 정보 "), h("span.quiet", null, p.root)], facts([
-            ["Directory", h("code", null, p.root || tr("unknown: known only from remote work", "미확인 · 원격 작업으로만 확인됨")), "작업 폴더"],
+            ...(!p.root ? [['Directory', tr('unknown: known only from remote work', '미확인 · 원격 작업으로만 확인됨'), '작업 폴더']] : []),
             ["Place", [WHERE[p.presence] ? tr(...WHERE[p.presence]) : known(p.presence), p.replaced && tr(". Another repository is there now", " · 지금은 다른 저장소가 있음")], "위치"],
             ["Checkout", checkout(p), "체크아웃"],
             ["Linked worktrees", count(p.linked), "연결된 worktree"],

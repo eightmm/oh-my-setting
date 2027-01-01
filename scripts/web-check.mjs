@@ -1304,19 +1304,23 @@ esac
     for (const width of [320, 1040, 1440]) {
       await page.setViewportSize({ width, height: 740 });
       const visible = await page.locator(".console-head").evaluate((head) => {
-        const labels = [...head.querySelectorAll("[data-tab] span")];
-        const limit = head.querySelector(".expand").offsetWidth ? head.querySelector(".expand") : head.querySelector(".dismiss");
-        return labels.map((el) => el.innerText).join() === "Agents,Project,Terminal"
-          && labels.every((el) => el.offsetWidth && el.offsetTop === labels[0].offsetTop && el.getBoundingClientRect().right <= limit.getBoundingClientRect().left)
-          && head.scrollWidth <= head.clientWidth;
+        const title = head.querySelector('.panel-owner strong');
+        return !head.querySelector('[data-tab]') && title?.innerText === 'Agents' && title.offsetWidth > 0
+          && title.getBoundingClientRect().right <= head.querySelector('.dismiss').getBoundingClientRect().left
+          && head.scrollWidth <= head.clientWidth && head.offsetHeight <= 52;
       });
-      ok(`the panel tabs have room for their names at ${width}`, visible);
+      ok(`one compact title row without a tab strip at ${width}`, visible);
       ok(`model names fit the panel at ${width}`, await agent("rverify").locator(".agent-model").evaluate((el) => el.clientWidth > 0 && el.scrollWidth <= el.clientWidth + 1));
     }
-    await page.locator('.console [data-tab="project"]').click();
-    await t.until("Project shows the current checkout and project link", async () => (await t.text(".console-body")).includes("nothing changed")
-      && (await page.locator(`.console-body a[href="#/project/${project}"]`).count()) === 1);
-    await page.locator('.console [data-tab="agents"]').click();
+    const addTool = async kind => {
+      await page.locator('.split-add').click(); await page.locator(`.split-choices [data-pane=${kind}]`).click();
+    };
+    await addTool('project');
+    const projectPane = page.locator('[data-tool=project]');
+    await t.until('Project opens independently beside Agents', async () => (await projectPane.innerText()).includes('nothing changed')
+      && await agent('rverify').isVisible() && await projectPane.locator(`a[href="#/project/${project}"]`).count() === 1);
+    await projectPane.locator('.dismiss').click();
+    await page.locator('[data-tool=agents] .dismiss').focus();
     await page.keyboard.press("Escape");
     await t.until("Escape returns to Agents", async () => !await page.locator(".console").count() && await page.locator('.top [data-tab="agents"]').evaluate((e) => document.activeElement === e));
     ok("the draft survived the panel", await draft.inputValue() === "Do not send" && !pi.got.length);
@@ -1328,7 +1332,9 @@ esac
     await page.locator('.projs a[href="#/session/s-open"]').click();
     await t.until("the draft belongs to its own conversation", async () => await draft.inputValue() === "Do not send");
     await page.locator('.top [data-tab="agents"]').click();
-    await page.locator('.console [data-tab="project"]').click();
+    await addTool('project');
+    await projectPane.locator('.dismiss').click();
+    await page.locator('.split-tabs button').last().click();
     await page.keyboard.press("g");
     await page.keyboard.press("o");
     await page.keyboard.press("Escape");
@@ -1346,12 +1352,13 @@ esac
     await page.locator('.console button:text-is("Follow up in Pi")').click();
     await t.until("a follow-up from the wide panel is seen", async () => await draft.isVisible() && (await draft.inputValue()).includes("Follow up on run rfailed"), 1000);
     await draft.fill("Do not send");
-    // A phone has no room beside it: the panel closes.
+    // A phone keeps the run in its own tab while the owner has the draft.
     await page.setViewportSize({ width: 360, height: 720 });
+    await page.locator('.split-tabs button').last().click();
     await page.locator('.console button:text-is("Follow up in Pi")').click();
-    await t.until("a follow-up is seen in the box at once", async () => !await page.locator(".console").count() && await draft.isVisible() && /Do not send[^]*Follow up on run rfailed/.test(await draft.inputValue()), 1000);
+    await t.until("a follow-up is seen in the box at once", async () => !await page.locator(".console").isVisible() && await draft.isVisible() && /Do not send[^]*Follow up on run rfailed/.test(await draft.inputValue()), 1000);
     await page.locator('.top [data-tab="agents"]').click();
-    await agent("rfailed").click();
+    await t.until('returning to Agents keeps the inspected run mounted', async () => await page.locator('.console button:text-is("All agents")').isVisible());
     await page.locator('.console button:text-is("All agents")').click();
     await t.until("the focus goes back to its row", () => page.evaluate(() => document.activeElement.dataset.key === "rfailed"));
     ok("a phone shows how each ended", /check failed/.test(await t.text(".console")));
@@ -1813,7 +1820,7 @@ esac
     await page.setViewportSize({ width: 390, height: 810 });
     const tabs = grid.locator('.split-tabs button');
     await t.until('identical chat names have unique labels and a leading draft mark', () => tabs.evaluateAll(items => items.length === 3 && new Set(items.map(e => e.getAttribute('aria-label'))).size === 3 && items[1].textContent.startsWith('2 · ✎ ') && items[1].getAttribute('aria-label').includes('Draft')));
-    await grid.locator('.split-board').click();
+    await splitAction(page);
     const cards = page.locator('.split-roster article');
     await t.until('board identifies the unsent draft without exposing its contents', async () => await cards.nth(1).evaluate(el => el.querySelector('b').textContent.startsWith('2 · ') && el.innerText.includes('Draft') && !el.innerText.includes('Keep this draft')));
     await page.keyboard.press('Escape');
@@ -2569,7 +2576,7 @@ esac
     });
     await page.reload();
     await page.locator('.reply-changes a').first().click({ timeout: 4000 });
-    const panel = page.locator('.console');
+    let panel = page.locator('[data-tool=review] .console');
     await t.until('recorded changes open in the same conversation', async () => (await panel.innerText()).includes('This reply') && (await panel.innerText()).includes('after'));
     for (const width of [1480, 390, 320]) {
       await page.setViewportSize({ width, height: 740 });
@@ -2582,22 +2589,44 @@ esac
       await panel.locator('.file-back').nth(1).click();
     }
     await page.setViewportSize({ width: 1480, height: 920 });
-    await panel.locator('[data-tab=project]').focus(); await page.keyboard.press('ArrowRight');
-    ok('tab navigation does not open a shell', !actions.length && await panel.locator('[data-tab=terminal]').evaluate(el => el === document.activeElement));
-    await page.keyboard.press('Enter');
+    const addTool = async kind => { await page.locator('.split-add').click(); await page.locator(`.split-choices [data-pane=${kind}]`).click(); };
+    await addTool('agents'); await addTool('project');
+    ok('non-terminal tools never open a shell', !actions.length && await panel.isVisible());
+    await addTool('terminal');
+    panel = page.locator('[data-tool=terminal] .console');
+    await t.until('four independent tools, no grouped tabs', async () => await page.locator('.split-tool:visible').count() === 4 && !(await page.locator('.console-head .ways').count()));
+    if (opt.out) await page.screenshot({path:join(opt.out,'independent-tools.png')});
+    for (const kind of ['review','agents','project']) await page.locator(`[data-tool=${kind}] .dismiss`).click();
     await panel.locator('.share-screen:enabled').waitFor({ timeout: 4000 });
     await panel.locator('[data-action=bottom]').click();
     await t.until('normal bottom terminal leaves a usable composer', async () => {
       const a = await panel.boundingBox(), b = await page.locator('.box .write').boundingBox();
       return a.width > 900 && b.y > 0 && b.y + b.height <= a.y + 1 && a.y + a.height <= 921;
     });
+    const grip = panel.locator('.split-resize');
+    const size = await panel.boundingBox();
+    await grip.press('ArrowUp');
+    await t.until('up grows bottom terminal', async () => await grip.getAttribute('aria-orientation') === 'horizontal' && (await panel.boundingBox()).height > size.height + 10);
+    const gripBox = await grip.boundingBox();
+    await page.mouse.move(gripBox.x + gripBox.width / 2, gripBox.y + 4); await page.mouse.down();
+    await page.mouse.move(gripBox.x + gripBox.width / 2, gripBox.y - 44, { steps: 5 }); await page.mouse.up();
+    await t.until('drag increases tray height independently', async () => (await panel.boundingBox()).height >= size.height + 60);
+    const chosenHeight = (await panel.boundingBox()).height;
     if (opt.out) await page.screenshot({ path: join(opt.out, 'chat-tray.png') });
     await panel.locator('.share-screen').click();
     await page.getByRole('button', { name: 'Freeze and edit' }).click();
     await page.locator('#desk').getByRole('button', { name: 'Add to draft', exact: true }).click();
     await t.until('frozen terminal text can be drafted without sending', async () => (await page.locator('.write textarea').inputValue()).includes('demo $') && !pi.got.length);
+    await panel.locator('[data-action=right]').click();
+    await t.until('restored right dock', async () => (await panel.boundingBox()).width < 850 && await grip.getAttribute('aria-orientation') === 'vertical');
     await panel.locator('[data-action=bottom]').click();
-    await t.until('restored right dock', async () => (await panel.boundingBox()).width < 850);
+    await t.until('return to last height', async () => (await panel.boundingBox()).height === chosenHeight);
+    await grip.dblclick();
+    await t.until('double-click restores default height', async () => (await panel.boundingBox()).height === size.height);
+    await page.locator('.split-bar [aria-label="Split options"]').click();
+    await page.locator('.split-layouts:visible').click();
+    await page.getByRole('button', { name: 'Reset layout', exact: true }).click();
+    await t.until('reset puts the terminal back beside the chat', async () => (await panel.boundingBox()).width < 850 && await panel.locator('[data-action=right][aria-pressed=true]').count() === 1);
     Object.assign(change, { kind: 'turn', label: 'Message checkpoint', at: 1, left_out: [] });
     await page.setViewportSize({ width: 320, height: 680 });
     await t.go(`#/change/${pi.row.project_id}/first`);
@@ -2712,7 +2741,8 @@ esac
     const requests = [];
     await page.route('**/projects/*/terminal', route => { requests.push('shell'); return route.abort(); });
     await page.reload();
-    const panel = page.locator('.split-tool'), owner = panel.locator('.panel-owner'), chats = page.locator('.talk');
+    let panel = page.locator('[data-tool=agents]'), owner = panel.locator('.panel-owner');
+    const chats = page.locator('.talk');
     const field = n => chats.nth(n).locator('.write textarea');
     const action = key => panel.locator(`[data-action=${key}]`);
     await t.until('saved split wins over expanded standalone panels', async () => await chats.count() === 2 && await field(1).isVisible() && !await page.locator('.console').count());
@@ -2740,7 +2770,7 @@ esac
     await page.locator('.split-tabs button').nth(1).click();
     await t.until('a hidden phone panel keeps its source', async () => await field(1).isVisible() && !await owner.isVisible() && (await owner.textContent()).includes('Owner A'));
     await page.setViewportSize({ width: 960, height: 770 });
-    await t.until('tablet shows both chats but not the dock', async () => await field(0).isVisible() && await field(1).isVisible() && !await owner.isVisible());
+    await t.until('tablet tiles the tool alongside both chats', async () => await field(0).isVisible() && await field(1).isVisible() && await owner.isVisible());
     await field(0).click(); await field(1).click();
     await page.setViewportSize({ width: 1740, height: 980 });
     await t.until('visible unpinned agents follow the selected conversation after rotation', async () => await owner.isVisible() && (await owner.innerText()).includes('Owner B'));
@@ -2757,9 +2787,9 @@ esac
     await chats.first().locator('h1').press('/');
     await t.until('slash searches the focused chat, not the pinned agent board', async () => await page.locator('#quick[open] .find-tools').count() === 1);
     await page.keyboard.press('Escape');
-    await panel.locator('.split-resize').press('/');
+    await panel.locator('.agent-search').press('/');
     ok('slash inside the board still focuses its search', await panel.locator('.agent-search:focus').count() === 1);
-    const handle = panel.locator('.split-resize');
+    const handle = page.locator('.tile-handle[aria-orientation=vertical]').last();
     const before = await panel.boundingBox(); await handle.press('ArrowLeft');
     await t.until('split dock grows using keyboard', async () => (await panel.boundingBox()).width > before.width + 10);
     const dockWidth = (await panel.boundingBox()).width;
@@ -2774,12 +2804,14 @@ esac
     await page.locator('.split-tabs button').last().click();
     await panel.locator('.agent-search').waitFor();
     await page.reload();
-    await t.until('phone returns to the open pinned panel tab', async () => await panel.locator('.agent-search').isVisible() && (await owner.innerText()).includes('Owner B'));
+    await t.until('phone returns to the open pinned panel tab', async () => await panel.locator('.agent-search').isVisible() && (await owner.getAttribute('title')).includes('Owner B'));
     await page.setViewportSize({ width: 1740, height: 1000 });
-    await action('review').click();
-    const inspect = panel.locator('.panel-inspection');
+    const addTool = async kind => { await page.locator('.split-add').click(); await page.locator(`.split-choices [data-pane=${kind}]`).click(); };
+    await addTool('review');
+    panel = page.locator('[data-tool=review]'); owner = panel.locator('.panel-owner');
+    let inspect = panel.locator('.panel-inspection');
     await t.until('review in place', async () => (await inspect.innerText()).includes('Inspector preview'));
-    ok('review is under Project and unknown effort stays in the accessible name only', await panel.locator('.console-head [data-tab=project][aria-pressed=true]').count() === 1 && await chats.first().locator('.model-pick').evaluate(button => !button.querySelector('.model-effort') && button.getAttribute('aria-label').includes('effort unknown')));
+    ok('review is independent of Agents and unknown effort stays in the accessible name only', await page.locator('[data-tool=agents]').isVisible() && await panel.isVisible() && await chats.first().locator('.model-pick').evaluate(button => !button.querySelector('.model-effort') && button.getAttribute('aria-label').includes('effort unknown')));
     await inspect.getByRole('button', { name: 'Next unreviewed' }).click();
     await inspect.getByRole('button', { name: 'Reviewed', exact: true }).click();
     const refreshReview = () => inspect.getByRole('button', { name: 'Refresh', exact: true }).click();
@@ -2799,7 +2831,9 @@ esac
     const folder = '한글'.repeat(26), deep = `${folder}/${folder}/deep.txt`;
     mkdirSync(join(one, folder, folder), { recursive: true });
     writeFileSync(join(one, deep), 'Specific long file');
-    await action('files').click();
+    await panel.locator('.panel-owner').focus();
+    await addTool('files');
+    inspect = page.locator('[data-tool=files] .panel-inspection');
     await inspect.getByRole('button', { name: deep, exact: true }).click({ timeout: 4000 });
     await t.until('panel opens an exact path longer than the filter limit', async () => await page.locator('#desk textarea').count() === 1 && await page.locator('#desk textarea').inputValue() === 'Specific long file');
     await page.locator('#desk').getByRole('button', { name: 'Back' }).click();
@@ -2829,17 +2863,22 @@ esac
     await page.getByRole('button', { name: 'Hand off code' }).click();
     await page.locator('#desk .desk-list button').first().click();
     await t.until('file handoff writes only the selected peer draft', async () => (await field(0).inputValue()).includes('a.txt') && (await field(1).inputValue()).includes('Working tree'));
-    await action('review').click();
-    await t.until('switching tabs preserves inspected snapshot marks', async () => await inspect.locator('.review-nav [aria-pressed=true]').count() === 1);
+    await page.locator('[data-tool=files] .dismiss').click();
+    inspect = panel.locator('.panel-inspection');
+    await t.until('closing Files preserves independent review marks', async () => await inspect.locator('.review-nav [aria-pressed=true]').count() === 1);
     await page.setViewportSize({ width: 1240, height: 860 });
     await field(0).click();
-    await t.until('hidden dock has a direct return to its owner on a tablet', async () => !await panel.isVisible() && await page.locator('.restore-dock').isVisible() && (await page.locator('.restore-dock').innerText()).includes('Owner B'));
+    await t.until('review remains tiled on a tablet without covering either chat', async () => await panel.isVisible() && (await owner.innerText()).includes('Owner B') && await panel.evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return [...document.querySelectorAll('.talk')].every(chat => { const b = chat.getBoundingClientRect(); return b.right <= r.left || b.bottom <= r.top; });
+    }));
+    await page.setViewportSize({width:390,height:800});
     await field(0).press('Escape'); await page.keyboard.press('Escape');
-    ok('Escape offers a way back without discarding the hidden review', await panel.count() === 1 && await page.locator('.restore-dock:focus').count() === 1 && await chats.count() === 2);
-    await page.locator('.restore-dock').click({ timeout: 3000 });
+    ok('Escape offers a way back without discarding the hidden review', await panel.count() === 1 && await page.locator('.split-tabs button:focus').count() === 1 && await chats.count() === 2);
+    await page.locator('.split-tabs button').last().click({ timeout: 3000 });
     await t.until('return restores the same inspection, not a fresh panel', async () => await panel.isVisible() && await inspect.locator('.review-nav [aria-pressed=true]').count() === 1);
     await page.setViewportSize({ width: 1740, height: 1000 });
-    await action('layouts').click(); await page.locator('.layout-presets').getByText('Focus mode').click();
+    await splitAction(page, '.split-layouts'); await page.locator('.layout-presets').getByText('Focus mode').click();
     await t.until('focus keeps only owner visible', async () => await chats.filter({ visible: true }).count() === 1 && await field(1).isVisible());
     await chats.last().locator('.split-expand').click();
     pis[1].put({ state: 'asking' });
@@ -2930,6 +2969,130 @@ esac
     return [home, f];
   },
 
+  async dragGroup(browser) {
+    const { home, f, t, pis } = await talking(browser, { together: true });
+    const { page } = t;
+    teamChats(pis, f);
+    await page.setViewportSize({ width: 1760, height: 960 });
+    await page.reload();
+    const row = i => page.locator(`#switcher .proj-session[href="#/session/${pis[i].row.id}"]`);
+    const drag = (i, j) => row(i).dragTo(row(j), { timeout: 4000 });
+    const chats = page.locator('.with-splits .talk'), panel = page.locator('.split-tool');
+    await page.locator('.talk .write textarea').first().fill('Keep this draft');
+    await page.locator('.open-split').click();
+    const launcher = page.locator('.split-choices');
+    await launcher.locator('[data-pane=agents]').click();
+    await t.until('one chat and one tool share the grid', async () => await panel.isVisible() && await chats.count() === 1 && await page.locator('.split-grid[data-count="2"]').count() === 1);
+    await page.locator('.console .dismiss').click();
+    await drag(1, 0);
+    await t.until('drop on active session makes a pair', async () => await chats.count() === 2 && await chats.first().locator('textarea').inputValue() === 'Keep this draft');
+    const grip = page.locator('.grid-grip');
+    const width = async () => (await chats.first().boundingBox()).width;
+    const original = await width();
+    await grip.press('ArrowRight');
+    await t.until('keyboard grows first column', async () => await width() > original + 8);
+    const bounds = await grip.boundingBox();
+    await page.mouse.move(bounds.x + 4, bounds.y + 40); await page.mouse.down();
+    await page.mouse.move(bounds.x + 84, bounds.y + 40, { steps: 8 });
+    const held = await width(); let moved = 0;
+    for (let i = 0; i < 6; i++) { pis[0].put({ name: `채팅 레이아웃 ${i}` }); await sleep(80); moved = Math.max(moved, Math.abs(await width() - held)); }
+    ok('a redraw while dragging keeps the column', held > original + 60 && moved < 3, `${original} ${held} ${moved}`);
+    await page.mouse.up();
+    await t.until('drag grows first column', async () => await width() > original + 60);
+    const chosen = await width(); await page.reload();
+    await t.until('restores split size', async () => await chats.count() === 2 && Math.abs(await width() - chosen) < 3);
+    await grip.dblclick();
+    await t.until('double click resets split', async () => Math.abs(await width() - original) < 2);
+    const move = async edge => {
+      const host = chats.first(), box = await host.boundingBox();
+      await chats.nth(1).locator('.split-expand').dragTo(host, { targetPosition: { x: box.width * edge, y: box.height / 2 }, timeout: 4000 });
+    };
+    await move(.12);
+    await t.until('edge drop reorders without replacing draft', async () => (await chats.first().boundingBox()).x > (await chats.nth(1).boundingBox()).x && await chats.first().locator('textarea').inputValue() === 'Keep this draft');
+    await page.reload();
+    await t.until('visual order restored', async () => await chats.count() === 2 && (await chats.first().boundingBox()).x > (await chats.nth(1).boundingBox()).x);
+    await move(.5);
+    await t.until('center drop switches to tabs', async () => await page.locator('.split-tabs').isVisible() && await chats.filter({ visible: true }).count() === 1);
+    await page.keyboard.press('Escape');
+    await t.until('Escape restores the columns', async () => await chats.filter({ visible: true }).count() === 2);
+    await drag(2, 1);
+    await t.until('drop on grouped peer extends split', async () => await chats.count() === 3 && await row(2).getAttribute('aria-current') === 'page');
+    await chats.nth(1).locator('.top [data-tab=agents]').click();
+    await panel.locator('[data-action=pin]').click();
+    await t.go('#/');
+    await drag(4, 3);
+    await t.until('drop from overview opens a separate pair', async () => await chats.count() === 2 && await page.locator('#switcher .split-group').count() === 2);
+    await row(0).click();
+    await t.until('saved group retains pinned tools on sidebar selection', async () => await chats.count() === 3 && await panel.locator('[data-action=pin][aria-pressed=true]').isVisible());
+    page.once('dialog', d => d.dismiss());
+    await drag(3, 0);
+    ok('drag never merges two groups or sends a message', await chats.count() === 3 && await page.locator('#switcher .split-group').count() === 2 && !pis.some(p => p.got.length));
+    const detach = async source => {
+      const b = await source.boundingBox();
+      await page.mouse.move(b.x + b.width / 2, b.y + b.height / 2); await page.mouse.down();
+      await page.mouse.move(b.x + b.width / 2 + 23, b.y + b.height / 2, { steps: 5 });
+      const zone = page.locator('.detach-chat'); await zone.waitFor({ timeout: 2000 });
+      const dest = await zone.boundingBox();
+      await page.mouse.move(dest.x + 30, dest.y + 24, { steps: 10 }); await page.mouse.up();
+      await zone.waitFor({ state: 'detached', timeout: 2000 });
+    };
+    await detach(row(2));
+    await t.until('detach from three via sidebar keeps two', async () => await chats.count() === 2 && await row(2).isVisible());
+    await detach(chats.first().locator('.split-expand'));
+    await t.until('dragging first pane out dissolves pair without closing any Pi', async () => !await chats.count() && await row(0).count() === 1 && await row(1).count() === 1);
+    await t.go('#/'); await detach(row(3));
+    await t.until('detach inactive saved pair too', async () => !await page.locator('#switcher .split-group').count());
+    await row(0).click();
+    await t.until('detached draft remains', async () => await page.locator('.talk textarea').first().inputValue() === 'Keep this draft');
+    const geometry = () => chats.evaluateAll(nodes => nodes.map(el => {
+      const {x,y,width,height} = el.getBoundingClientRect(); return [x,y,width,height].map(Math.round);
+    }));
+    const preset = async title => {
+      await page.locator('.split-bar [aria-label="Split options"]').click({timeout:3000});
+      await page.locator(`.tile-picker button[title="${title}"]`).click({timeout:3000});
+    };
+    for (let i=1; i<=3; i++) {
+      await drag(i,i-1);
+      await t.until(`custom grid has ${i+1} sessions`, async () => await chats.count() === i+1);
+    }
+    await preset('Rows · 3 / 1');
+    const [a,b,c,d] = await geometry();
+    ok('three across above a full row', a[1] === b[1] && b[1] === c[1] && d[1] > a[1]+a[3] && d[2] > a[2]*3);
+    const upper = page.locator('.tile-handle[aria-orientation=vertical]').first();
+    await upper.press('ArrowRight');
+    const wider = await geometry();
+    ok('upper divider changes two neighbours only', wider[0][2] > a[2]+12 && wider[1][2] < b[2]-12 && wider[2][2] === c[2] && wider[3][2] === d[2]);
+    await page.locator('.tile-handle[aria-orientation=horizontal]').press('ArrowUp');
+    ok('full row has independent height', (await geometry())[3][3] > d[3]+12);
+    await drag(4,3);
+    await t.until('fifth chat joins', async () => await chats.count() === 5);
+    await preset('Columns · 1 / 2 / 2');
+    const [one,two,three,four,five] = await geometry();
+    ok('one tall and two stacked pairs', one[3] > two[3]*2 && two[0] === three[0] && four[0] === five[0] && two[1] === four[1] && three[1] === five[1]);
+    const resize = async (handle,x,y) => {
+      const r = await handle.boundingBox(), left = r.x+r.width/2, top = r.y+r.height/2;
+      await page.mouse.move(left,top); await page.mouse.down(); await page.mouse.move(left+x,top+y,{steps:6}); await page.mouse.up();
+    };
+    const rows = page.locator('.tile-handle[aria-orientation=horizontal]');
+    await resize(rows.first(),0,66);
+    const resized = await geometry();
+    ok('drag changes the middle stack only', Math.abs(resized[1][3]-two[3]-66) <= 2 && resized[2][3] < three[3]-60 && resized[3][3] === four[3] && resized[0][3] === one[3]);
+    await rows.last().press('ArrowUp');
+    const chosenTiles = await geometry();
+    ok('right stack has its own keyboard divider', chosenTiles[3][3] < four[3]-10 && chosenTiles[1][3] === resized[1][3]);
+    await page.reload();
+    await t.until('layout survives reload', async () => String(await geometry()) === String(chosenTiles));
+    await rows.first().dblclick();
+    await t.until('reset one divider without affecting the other', async () => { const g=await geometry(); return g[1][3] === two[3] && g[3][3] === chosenTiles[3][3]; });
+    const host = chats.first(), box = await host.boundingBox();
+    await chats.last().locator('.split-expand').dragTo(host, {targetPosition:{x:box.width/2,y:box.height-6},timeout:3000});
+    await t.until('outer edge drop spans workspace', async () => (await geometry())[4][2] > box.width * 3);
+    await chats.nth(3).locator('.split-expand').dragTo(host, {targetPosition:{x:box.width/2,y:65},timeout:3000});
+    const after = await geometry();
+    ok('top drop splits just one pane and keeps bottom row', after[3][0] === after[0][0] && after[3][1] < after[0][1] && after[4][2] > box.width * 3 && !pis.some(p => p.got.length));
+    return [home, f];
+  },
+
   async moveGroup(browser) {
     const { home, f, t, project, pis } = await talking(browser, { together: true });
     const { page } = t;
@@ -2941,6 +3104,16 @@ esac
     };
     const rows = page.locator('#switcher .split-group .proj-session');
     const groupIds = () => page.evaluate(() => JSON.parse(sessionStorage.getItem('oms-split-layout'))?.map(x => x.panes.map(p => p.id).join(',')));
+    await page.evaluate(groups => sessionStorage.setItem('oms-split-layout', JSON.stringify(groups)), [
+      { panes: [a, b, c], active: a.id, ratio: .6, tools: [{ id: a.id, tab: 'project' }, { id: c.id, tab: 'agents' }] }, { panes: [d, e], active: d.id }]);
+    await page.reload(); await t.go('#/'); await page.locator(`#switcher .split-group a[href="#/session/${d.id}"]`).click();
+    await page.locator('.split-add').click(); await page.locator('.split-choices .search-chats').click();
+    await page.locator('#quick input').fill(c.id); await page.locator('#quick input').press('Enter');
+    await t.until('a group that lost a chat keeps its width and the tools of the others', () => page.evaluate(id => {
+      const group = JSON.parse(sessionStorage.getItem('oms-split-layout')).find(x => x.panes[0].id === id);
+      return group.panes.length === 2 && group.ratio === .6 && group.tools.map(x => x.id).join() === id;
+    }, a.id));
+    await t.go('#/');
     await save([[a, b, c]]);
     await t.go(`#/session/${b.id}`);
     await page.locator('.talk textarea').first().fill('Back draft');
@@ -2969,7 +3142,7 @@ esac
     };
     await open();
     ok('no implicit move of grouped peers', await page.locator('.with-splits .talk').count() === 1);
-    await page.locator('.split-bar > button:last-child').click();
+    await splitAction(page, '[aria-label="Close split chat"]');
     ok('closing a solo leaves both saved groups', (await groupIds())?.length === 2);
     await open();
     const plus = page.locator('.split-add'), picker = page.locator('.split-choices'), search = picker.locator('.search-chats');
@@ -3248,7 +3421,7 @@ esac
     const panes = pis.map(({ row }) => ({ id: row.id, boot: row.boot, project: row.project_id }));
     await page.evaluate(panes => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id }])), panes);
     await page.setViewportSize({ width: 1440, height: 940 }); await t.go('#/session/s-twin-0'); await page.reload();
-    const grid = page.locator('.with-splits'), board = grid.locator('.split-board'), cards = page.locator('.split-roster article');
+    const grid = page.locator('.with-splits'), board = { click: () => splitAction(page) }, cards = page.locator('.split-roster article');
     await board.click();
     await t.until('same project names have visible distinguishing parents', () => cards.evaluateAll(els => els.length === 6 && els.every((el, i) => el.innerText.includes(i < 3 ? 'east/shop' : 'west/shop'))));
     await t.until('same-folder successful edits only, even after 300 reads', async () => await cards.locator('.board-edits.bad').count() === 3);
@@ -3351,12 +3524,19 @@ esac
     });
     await page.setViewportSize({ width: 1860, height: 1050 });
     const panes = pis.map(({ row }) => ({ id: row.id, boot: row.boot, project }));
+    await page.evaluate((panes) => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id, tools: [{ id: panes[0].id, tab: 'terminal' }] }])), panes.slice(0, 2));
+    const late = async route => { await sleep(1200); await route.continue(); };
+    await page.route('**/api/v1/overview*', late);
+    await page.reload(); await page.locator('.split-tool').waitFor();
+    ok('a late overview does not put Project in place of the saved terminal', await page.locator('.split-tool').evaluateAll(all => all.map(el => el.dataset.tool).join()) === 'terminal');
+    await page.unroute('**/api/v1/overview*', late); terminal.length = 0;
     await page.evaluate((panes) => {
       localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' }));
       sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id }]));
     }, panes);
     await page.reload();
-    const grid = page.locator('.with-splits'), chats = grid.locator('.talk'), tool = grid.locator('.split-tool');
+    const grid = page.locator('.with-splits'), chats = grid.locator('.talk');
+    let tool = grid.locator('[data-tool=agents]');
     await t.until('six real chats restored in a 3 by 2 grid', async () => await chats.evaluateAll((els) => els.length === 6 && new Set(els.map((el) => Math.round(el.getBoundingClientRect().x))).size === 3 && new Set(els.map((el) => Math.round(el.getBoundingClientRect().y))).size === 2 && els.every((el) => el.clientHeight > 300 && el.scrollWidth <= el.clientWidth + 1)));
     await t.until('goal is visible without opening agents', async () => (await grid.locator('.chat-goal').innerText()).includes('2/5'));
     await grid.locator('.split-add').click();
@@ -3374,7 +3554,7 @@ esac
     }));
     await page.setViewportSize({ width: 1860, height: 1050 });
     await grid.locator('.chat-goal button').click();
-    await t.until('agents dock keeps six chats mounted', async () => await tool.locator('[data-tab=agents][aria-pressed=true]').count() === 1 && await chats.count() === 6);
+    await t.until('agents pane keeps six chats mounted', async () => await tool.locator('.agent-search').isVisible() && await chats.count() === 6);
     if (opt.out) await page.screenshot({ path: join(opt.out, 'split-dock.png') });
     const wide = page.viewportSize();
     await page.setViewportSize({ width: 390, height: 790 });
@@ -3401,14 +3581,14 @@ esac
     await page.keyboard.press('g'); await page.keyboard.press('2');
     await page.keyboard.press('Escape');
     await t.until('Escape restores grid and focus without ungrouping', async () => await activeChat.count() === 6 && await chats.nth(1).locator('h1:focus').count() === 1);
-    await grid.locator('.split-board').click();
+    await splitAction(page);
     const cards = page.locator('.split-roster article');
     await t.until('one board card per session, no tool duplicate', async () => await cards.count() === 6 && (await cards.first().innerText()).includes('2/5'));
     ok('the team board includes the deadline for the right session only', await cards.locator('.board-goal').filter({ hasText: '마감' }).count() === 1);
     ok('split controls precede all chats in keyboard order', await grid.evaluate(el => !!(el.querySelector('.split-bar').compareDocumentPosition(el.querySelector('.talk')) & Node.DOCUMENT_POSITION_FOLLOWING)));
     await cards.nth(1).locator(':scope > button').press('Enter');
     ok('keyboard selection on board lands on chosen heading with a focus ring', await grid.locator('[data-session=s-other] h1').evaluate(el => document.activeElement === el && getComputedStyle(el).outlineStyle !== 'none'));
-    await grid.locator('.split-board').click();
+    await splitAction(page);
     for (let i = 0; i < 2; i++) {
       await cards.nth(i).locator('input').first().fill(names[i]);
       await cards.nth(i).locator('input').last().fill(i ? 'web/ui/app.css' : 'web/ui');
@@ -3422,7 +3602,8 @@ esac
     await t.until('worker request goes only to the chosen draft', async () => (await peer.locator('.write textarea').inputValue()).includes('docs/web.md') && !pis.some((p) => p.got.length));
     await peer.locator('.top [data-tab=agents]').click();
     await t.until('companion also opens its own side panel', async () => await tool.locator('.console').isVisible() && (await tool.getAttribute('aria-label')).includes(names[1]));
-    const pin = tool.locator('[data-action=pin]');
+    const boardPane = tool, pin = tool.locator('[data-action=pin]');
+    tool = grid.locator('[data-tool=terminal]');
     await pin.click(); await chats.first().locator('.write textarea').click();
     await page.keyboard.press('Control+Backquote');
     await t.until('temporary terminal belongs to the selected chat', async () => await tool.locator('.share-screen:enabled').count() === 1 && (await tool.locator('.panel-owner').innerText()).includes(names[0]));
@@ -3436,14 +3617,18 @@ esac
     }
     await page.setViewportSize(wide);
     await page.keyboard.press('Control+Backquote');
-    await t.until('terminal toggle restores the pinned board, not its composer', async () => await pin.getAttribute('aria-pressed') === 'true' && (await tool.getAttribute('aria-label')).includes(names[1]) && await chats.first().locator('textarea:focus').count() === 1);
+    await t.until('terminal toggle preserves the pinned board, not its composer', async () => await pin.getAttribute('aria-pressed') === 'true' && (await boardPane.getAttribute('aria-label')).includes(names[1]) && await chats.first().locator('textarea:focus').count() === 1);
     await pin.click(); await peer.locator('.top [data-tab=agents]').click();
     await page.keyboard.press('Control+Backquote');
     await t.until('shortcut opens the companion project terminal', async () => await tool.locator('.share-screen:enabled').count() === 1 && (await tool.getAttribute('aria-label')).includes('shop'));
     await tool.locator('[data-action=bottom]').click();
     await t.until('terminal can use the bottom of a split workspace', async () => (await tool.boundingBox()).width > (await grid.boundingBox()).width * .9 && (await tool.boundingBox()).y > 400);
     if (opt.out) await page.screenshot({ path: join(opt.out, 'bottom-terminal.png') });
-    await tool.locator('[data-action=bottom]').click();
+    const trayHeight = (await tool.boundingBox()).height;
+    await tool.locator('.split-resize').press('ArrowDown');
+    await t.until('down shrinks the shared terminal in six chats', async () => (await tool.boundingBox()).height <= trayHeight - 15);
+    await tool.locator('[data-action=right]').click();
+    await t.until('return to the side without leaving the shell', async () => (await tool.boundingBox()).width < 860 && await tool.locator('.share-screen:enabled').isVisible());
     await tool.locator('.share-screen').click();
     await page.locator('#desk .shell-excerpt').waitFor({ timeout: 3000 });
     await page.locator('#desk .tools button').first().click();
@@ -3457,6 +3642,8 @@ esac
     await t.until('terminal opens beside five chats only by request', async () => await tool.locator('.term-view').isVisible() && await chats.count() === 5 && terminal.includes('view'));
     if (opt.out) await page.screenshot({ path: join(opt.out, 'split-terminal.png') });
     await tool.locator('.dismiss').click();
+    await boardPane.locator('.dismiss').click();
+    await boardPane.waitFor({state:'detached'});
     await t.go(`#/project/${project}`);
     await t.until('five chats in project group and one outside', async () => await page.locator('main .split-set a.session').count() === 5 && await page.locator('main a.session').count() === 6);
     await page.setViewportSize({ width: 390, height: 844 });
@@ -3491,19 +3678,20 @@ esac
     await field.blur();
     await page.setViewportSize({ width: 390, height: 844 });
     await grid.locator('.talk:visible .top [data-tab=agents]').click();
+    tool = grid.locator('[data-tool=agents]');
     await t.until('phone panel leaves session tabs usable', async () => await tool.isVisible() && await tool.evaluate((el) => el.getBoundingClientRect().top >= document.querySelector('.split-tabs').getBoundingClientRect().bottom));
     for (const width of [780, 980, 1240]) {
       await page.setViewportSize({ width, height: 800 });
-      ok(`docked tool clears split navigation at ${width}`, await tool.evaluate(el => {
+      await t.until(`tiled tool clears split navigation at ${width}`, () => tool.evaluate(el => {
         const nav = [...document.querySelectorAll('.split-bar,.split-tabs')].filter(n => n.clientWidth);
         const rect = el.getBoundingClientRect();
-        return rect.height > 300 && nav.every(n => { const r = n.getBoundingClientRect(); return r.bottom <= rect.top || r.right <= rect.left; });
+        return rect.height > 165 && nav.every(n => { const r = n.getBoundingClientRect(); return r.bottom <= rect.top || r.right <= rect.left; });
       }));
     }
     await page.setViewportSize({ width: 390, height: 844 });
     await grid.locator('.split-tabs button').first().click();
     ok('switching back from mobile panel preserves all sessions', await chats.count() === 5 && !await tool.isVisible());
-    await grid.locator('.split-board').click();
+    await splitAction(page);
     await page.route('**/sessions/s-open?limit=50*', async route => {
       const response = await route.fetch(), json = await response.json();
       json.session.boot = 'different'; await route.fulfill({ response, json });
@@ -3533,7 +3721,7 @@ esac
       await page.locator(".talk .down").click();
       await page.locator("#about").getByRole("button", { name: "Split chat" }).click();
     };
-    const close = () => dialog.getByRole("button", { name: "Close split chat", exact: true }).click();
+    const close = () => splitAction(page, '[aria-label="Close split chat"]');
     await t.says("Before slash split");
     await t.until('start at the end of a long thread', () => page.evaluate(() => scrollY > innerHeight));
     if (opt.out) await page.screenshot({ path: join(opt.out, 'split-header.png') });
@@ -3587,6 +3775,7 @@ esac
     await close();
     await t.until('closing split restores both individual sessions', async () => !await group.count() && await page.locator(`#switcher a[href="${peerHref}"], #switcher a[href="#/session/s-open"]`).count() === 2);
     await page.setViewportSize({ width: 390, height: 400 });
+    ok('phone has the same add pane launcher', await page.locator('.top .open-split').isVisible());
     await open();
     await t.until('split with phone keyboard shows the main chat', async () => await dialog.locator(':scope > .talk').evaluate((el) => el.clientHeight > 110 && el.getBoundingClientRect().bottom <= innerHeight + 1));
     await page.setViewportSize({ width: 390, height: 812 });
@@ -3626,12 +3815,18 @@ esac
     await t.until("four live panes with Markdown", async () => await panels.count() === 4 && await right.locator(".report").count() > 0);
     const working = panels.filter({ hasText: 'Task 1 in progress' }).first();
     ok('working session controls', await working.locator('.write .stop').first().isVisible());
+    const control = () => working.locator('.write button.main').evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return [r.width, r.height, getComputedStyle(el).borderRadius, Math.round(el.closest('.write').getBoundingClientRect().right - r.right)];
+    });
+    const stopShape = await control();
     const steering = [];
     await page.route('**/api/v1/sessions/s-extra-0/send', (r) => { steering.push(r.request().postDataJSON()); return r.fulfill({ json: { result: 'handed' } }); });
     await working.locator('textarea').fill('Guide the running turn'); await working.locator('textarea').press('Enter');
     await t.until('working companion can steer', async () => steering[0]?.target.working && steering[0].when === 'now' && !await working.locator('textarea').inputValue());
     const followup = working.locator('textarea');
     await followup.fill('Then check output');
+    await t.until('working send stays round in the same position as stop', async () => stopShape[0] === stopShape[1] && stopShape[2] === '50%' && await working.locator('.delivery-more').isVisible() && String(await control()) === String(stopShape));
     await working.locator('.delivery-more').click(); await working.locator('.delivery-options select').selectOption('after'); await page.keyboard.press('Escape');
     const running = pis[2], confirmation = { id: 'b'.repeat(32), title: 'Check this?', message: 'Confirm the note', command: false };
     running.put({ state: 'asking', asks: { kind: 'confirm', title: confirmation.title }, confirmation });
@@ -3822,7 +4017,7 @@ esac
       await panels.last().locator('.split-remove').click();
       await page.setViewportSize({ width: 1440, height: 900 });
     }
-    await dialog.locator('.split-bar > button').last().click();
+    await splitAction(page, 'button:last-child');
     let only = false;
     await page.route('**/api/v1/projects/release/changes', (route) => route.fulfill({ json: { changes: [] } }));
     await page.route('**/api/v1/sessions/s-other?limit=50*', async (route) => {
@@ -4484,7 +4679,7 @@ esac
     await open("Project files"); await choose("a.txt"); await choose("Pin beside chat");
     await t.until("pinned copy is read-only and alongside the draft", async () => (await page.locator(".code-dock pre").textContent()) === "Browser edit\n" && await draft.inputValue() === "Preserve this draft");
     await page.locator('.top [data-tab="agents"]').click();
-    await page.locator(".with-console.with-code .console").waitFor();
+    await page.locator(".with-splits.with-code .console").waitFor();
     ok("three columns without overlap", await page.evaluate(() => {
       const rect = (q) => document.querySelector(q).getBoundingClientRect();
       return rect(".talk").right <= rect(".code-dock").left && rect(".code-dock").right <= rect(".console").left && rect(".code-dock").width > 200;
@@ -6042,6 +6237,10 @@ esac
     ok('phone settings align the theme and text size fields', await page.locator('.tail').evaluate(aligned));
     await page.locator('.tail').getByRole('button', { name: 'Reading preferences' }).click();
     ok('reading settings fit with matching field widths', await page.locator('#desk').evaluate(aligned));
+    const density = page.locator('#desk [data-pref=density]');
+    await density.selectOption('compact');
+    ok('interface spacing is saved independently', await page.evaluate(() => document.documentElement.dataset.density === 'compact' && JSON.parse(localStorage.getItem('oms-appearance')).density === 'compact'));
+    await density.selectOption('normal');
     ok('language control is named for language, not navigation', await page.locator('#desk').getByLabel(/^Language/).count() === 1);
     await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
     await page.locator('#desk [data-pref=font]').selectOption('mono');
@@ -6504,7 +6703,7 @@ esac
     await page.keyboard.press('Control+/'); await resume.click({ timeout: 3000 });
     await t.until('a missing link explains how to load it', async () => (await page.locator('#desk').innerText()).includes('Scroll up'));
     await page.keyboard.press('Escape');
-    await page.evaluate(() => scrollTo(0, 0));
+    await page.locator('.with-splits > .talk').evaluate(el => el.scrollTop = 0);
     await link.waitFor({ state: 'attached', timeout: 5000 });
     await page.keyboard.press('Control+/');
     ok('older links do not take over the panel', await resume.isVisible() && reportRequests === 2 && !await doc.count());
@@ -6572,7 +6771,7 @@ esac
       else await t.go(`#/session/${ids[i]}`);
       await t.says(`Question ${i}`);
       await t.until(`${ids[i]}: ${tab || "closed"}`, async () => tab
-        ? page.locator(`.console-head [aria-pressed=true][data-tab=${tab}]`).isVisible()
+        ? page.locator(`[data-tool=${tab}] .console-head`).isVisible()
         : !(await page.locator(".console").count()) && page.locator('.top [data-tab="terminal"]').isVisible());
       if (terminalOn && tab === "terminal") {
         await page.locator(".console .programs").waitFor();
@@ -6651,7 +6850,7 @@ esac
     const popup = page.locator("#computer:popover-open");
     await computer.click();
     await t.until("Computer is a popover, not a fourth panel tab", async () => (await popup.innerText()).includes("Swap free")
-      && !(await page.locator('[data-tab="resources"]').count()) && (await page.locator('.console-head [data-tab="terminal"][aria-pressed=true]').count()) === 1);
+      && !(await page.locator('[data-tab="resources"]').count()) && (await page.locator('[data-tool=terminal] .console-head').count()) === 1);
     await page.keyboard.press("Escape");
     await t.until("Escape closes only the computer popover", async () => !await popup.count() && await page.locator(".console").isVisible());
     await visit(2, null);
@@ -6665,10 +6864,10 @@ esac
     const draft = page.locator(".write textarea");
     await draft.fill("Keep this draft");
     await page.locator('.top [data-tab="project"]').click();
-    const split = page.locator('.with-console [role="separator"]');
+    const split = page.locator('.with-splits .grid-grip');
     await t.until("desktop panel has a draggable divider", async () => await page.locator(".console").isVisible() && await split.isVisible());
     const geometry = () => page.evaluate(() => {
-      const chat = document.querySelector(".with-console > .talk").getBoundingClientRect();
+      const chat = document.querySelector(".with-splits > .talk").getBoundingClientRect();
       const panel = document.querySelector(".with-console .console").getBoundingClientRect();
       return { chatWidth: chat.width, chatRight: chat.right, panelLeft: panel.left, panelWidth: panel.width, overflow: document.documentElement.scrollWidth > innerWidth };
     });
@@ -6728,7 +6927,9 @@ esac
     await visit(2, null);
     await visit(1, "terminal");
     await visit(1, "terminal", true);
-    await page.locator('.console-head [data-tab="agents"]').click();
+    await page.locator('.top [data-tab=agents]').click();
+    await page.locator('[data-tool=terminal] .dismiss').click();
+    await page.locator('[data-tool=terminal]').waitFor({state:'detached'});
     await visit(0, null);
     await visit(1, "agents");
     await page.keyboard.press("Escape");
@@ -7565,6 +7766,11 @@ function keyboardView(page, height, top = 0) {
 }
 
 /// A page that shows an open conversation, for a login that may write.
+async function splitAction(page, selector = '.split-board') {
+  await page.locator('.split-bar [aria-haspopup=dialog]').click({timeout:4000});
+  await page.locator('#desk .split-options').locator(selector).click({timeout:4000});
+}
+
 async function talking(browser, { terminal = false, together = false, touch = false } = {}) {
   const home = new Home({ terminal });
   const one = home.repo("shop");

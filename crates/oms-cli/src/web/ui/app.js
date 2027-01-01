@@ -9,7 +9,7 @@ import { Opening } from "./act.js";
 import { broke, canName, keepCollapsedProjects, mark, note, quickSwitch, sameSession, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
 import { appearance, clearIndex, forgetShelf, pinned, preferences, readingLimit, remember, saveIndex, sheet, tool, tr } from "./desk.js";
-import { archive, clearBoardPosts, clearSplits, savedGroups, splitLayouts } from "./workspace.js";
+import { archive, clearBoardPosts, clearSplits, detachSaved, detachTarget, joinSessions, savedGroups, splitLayouts } from "./workspace.js";
 import { clearReading, keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
@@ -531,6 +531,55 @@ function rememberSession(active) {
   if (active && active !== recent[0]) recent = [active, ...recent.filter(id => id !== active)].slice(0, 20);
 }
 
+let dragging;
+function clearSessionDrag() {
+  dragging?.target?.removeAttribute('data-join');
+  dragging?.clear?.();
+  dragging = null;
+}
+// Only a drag begun in this sidebar can change a layout. Don't expose a URL,
+// session title or draft to an editor or a different browser window.
+function sessionDrag(s) {
+  const kind = 'application/x-oms-split';
+  const accepts = e => dragging && dragging.source.id !== s.id && e.dataTransfer?.types.includes(kind);
+  return {
+    draggable: 'true',
+    ondragstart(e) {
+      clearSessionDrag();
+      const sessions = last('/sessions')?.sessions;
+      if (!sameSession(s, sessions)) return e.preventDefault();
+      dragging = { source: s, sessions, clear: detachTarget(s, kind, () => {
+        if (dragging?.source !== s) return;
+        clearSessionDrag();
+        if (!sameSession(s, last('/sessions')?.sessions) || net.lost || use('/sessions').error) return;
+        if (!view.detachChat?.(s)) { detachSaved(s); draw(true); }
+      }) };
+      e.dataTransfer.clearData(); e.dataTransfer.setData(kind, 'join'); e.dataTransfer.effectAllowed = 'move';
+    },
+    ondragover(e) {
+      if (!accepts(e)) return;
+      e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+      if (dragging.target !== e.currentTarget) dragging.target?.removeAttribute('data-join');
+      dragging.target = e.currentTarget;
+      dragging.target.setAttribute('data-join', '');
+    },
+    ondragleave(e) { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.removeAttribute('data-join'); },
+    ondragend: clearSessionDrag,
+    ondrop(e) {
+      if (!accepts(e)) return;
+      e.preventDefault(); e.stopPropagation();
+      const { source, sessions } = dragging;
+      clearSessionDrag();
+      const latest = last('/sessions')?.sessions ?? [];
+      const from = sameSession(source, latest), toRow = sameSession(s, latest);
+      if (!from || !toRow || !sameSession(s, sessions) || net.lost || use('/sessions').error)
+        return alert(tr('Sessions changed. Try again.', '세션이 변경되었습니다. 다시 시도하세요.'));
+      const route = joinSessions(from, toRow, latest, currentSession(), view.splitChat);
+      if (route) location.hash = to.session(route);
+    },
+  };
+}
+
 function visitSession(id) {
   // Two quick switches can finish before the next sidebar frame.
   rememberSession(currentSession());
@@ -581,7 +630,7 @@ function frame() {
   const selected = view.splitSelection?.();
   const active = currentSession();
   rememberSession(active);
-  const menu = over?.read_only === false ? { open: sessionMenu, id: menuFor, split: !compact.matches && view.splitChat } : null;
+  const menu = over?.read_only === false ? { open: sessionMenu, id: menuFor, split: !compact.matches && view.splitChat, drag: !compact.matches && sessionDrag } : null;
   const sessions = use("/sessions").data?.sessions ?? [];
   const taken = new Set(), panes = new Set(), sharedIds = new Set(), nested = new Map(), shared = [];
   const activeRows = [];

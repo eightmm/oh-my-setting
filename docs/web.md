@@ -516,15 +516,27 @@ or working session with control access.
 - **Fork in Pi** gives you `/oms fork SESSION ENTRY` to run in that Pi terminal with the updated
   extension. It checks the active branch and idle state, asks for confirmation, then switches Pi
   to a new session just before the selected question. It does not rewind the working directory.
-- **Split chat** (the split icon in the chat header, or the title menu on a phone, `/split`, or **Ctrl/⌘ K** → **Split chat**) shows up to six open Pi sessions.
+- **Split chat** (**＋** in the chat header, the title menu, `/split`, or **Ctrl/⌘ K** → **Split chat**) shows up to six open Pi sessions.
   Each pane uses the same chat, with its own scroll position, older messages, folded tool results,
-  search, model controls, attachments and microphone. The sessions share equal cells inline, not in a dialog.
+  search, model controls, attachments and microphone. Chat and tool panes share one inline grid.
   Two fit side by side, four form a 2×2 grid and three, five or six use three columns on wide screens.
   When pane tabs are visible, Left/Right and Home/End move focus without switching. Enter or
   Space selects the focused pane. Screen reader status updates identify the pane and conversation.
   Use **×** in any chat header to remove just that pane. The remaining conversations stay together;
   the last one opens as a normal chat. Closing the selected chat selects the next chat, or the
   previous one at the end. Closing another chat keeps your selection. Neither action stops Pi.
+  On desktop, drag a session in the sidebar onto another session to open them together, even across projects.
+  Drop a single session onto a group member to add it. Two existing groups never merge on drop.
+  Drag a member to **Detach chat** at the bottom of the sidebar to remove it without ending Pi.
+  Drag the expand button of a chat or tool toward another pane. The highlight previews its destination:
+  top/bottom or left/right divides that pane; dropping on the outer rim adds a full row or column.
+  Drop in the center to switch to tabs. Escape returns to the grid. **Split options** offers diagrams
+  for the current pane count, including three above one or one tall pane beside two stacked pairs.
+  **Automatic layout** clears the arrangement. On narrow screens the panes switch to tabs.
+  Drag the divider between adjacent panes to change their widths or heights. Each stack has its own
+  divider. With a divider focused, use the corresponding arrow keys (Shift for a larger step), Home or
+  End. Double-click or press Enter to equalize just the two neighbours. The tab remembers the sizes
+  for that group. Changing the arrangement resets the dividers.
   The project page groups the same chats. Select a member there to reopen the split at that chat.
   On Overview, split members stay together under their own projects so questions and decisions keep
   priority. For a mixed split each project shows its own members and names the other projects.
@@ -553,21 +565,26 @@ or working session with control access.
   take a chat from another group. It does not reattach to a restarted Pi. Closing a group
   restores individual rows.
   Reloading a group leaves each conversation's standalone panels closed without deleting their
-  settings. The group's own panel returns with its owner, pin, placement and width. Files and review
-  return to Project; returning does not start a new shell. Close the panel to leave it closed.
+  settings. The group's tools return with their owners, pins and sizes. Files and review
+  return to Project; returning does not start a new shell. Close an individual pane with **×**.
   Escape restores the grid from an enlarged chat. If a tool is hidden behind a chat,
   Escape focuses its return button or tab without closing it. Pressing Escape again never
-  disbands the group. Close the split with **×** on the split bar. Removing a neighbouring pane
+  disbands the group. Choose **Split options → Close split chat** to remove the group. Removing a neighbouring pane
   with its own **×** does not select that chat or move a following panel there. Removing the
   chat in the page URL changes the address and rebuilds the group with the surviving selection.
   Use **×** to dismiss a saved group while away.
   Signing out also clears the group.
-  Use **＋** in the split to add a session or a tool pane. Each time you open the list it
+  Use **＋** in a single chat or the split header to add a session or open a tool for the selected chat.
+  Choosing a tool from a single chat keeps the chat intact and does not pick a second conversation.
+  Each time you open the list it
   lets you search all open chats, with the selected pane’s project first and up to 40 results. **Move from split**
   identifies members of other groups. Live chats stay out of closed-draft recovery.
   With five or six panes the grid uses three columns when the conversation area has at least
   1080 pixels. Long drafts scroll inside a field sized to the pane, not the entire browser.
-  Open Agents, Project or Terminal from a chat to dock the panel even with six chats open.
+  **Agents**, **Project**, **Terminal**, **Project files**, **Review** and **Viewer** each occupy a separate
+  movable, resizable pane. Open them together, even with six chats. Selecting the same tool again
+  targets its existing pane rather than duplicating it. Use the button beside **＋** for the team board,
+  layouts and split options. Only outstanding alerts take extra space in the header.
   Agents and Project follow the selected chat when visible beside it, including when returning from
   phone tabs to columns, unless pinned or viewing a run. When reading older messages, resizing or
   expanding a pane keeps the leading message in place where the available scroll range permits.
@@ -577,9 +594,8 @@ or working session with control access.
   is unavailable and several others are open in that project, choose which draft to append to.
   A single eligible replacement opens directly. Neither route sends the draft.
   A Pi restart before the first view still requires you to accept the draft before using it.
-  Toggling a temporary terminal off with Ctrl + backtick brings a pinned
-  Agents or Project panel back if its session is still available and unchanged.
-  Shells belong to the project, not the chat. The layout never restores a terminal automatically.
+  Toggling a terminal off with Ctrl + backtick leaves other tools open.
+  Shells belong to the project, not the chat. Restoring the terminal pane lists shells without attaching.
   Active and paused goals appear above the composer. Expand to see turn and worker limits;
   the fraction counts verified criteria, not elapsed time. The deadline is shown in the browser’s
   local time and keeps running during a pause. A plan reset is not proof the goal has resumed.
@@ -607,8 +623,8 @@ or working session with control access.
   marks new content. When the keyboard reduces the available height, the focused pane stays
   selected. In very short windows, focusing the composer hides the repeated heading until focus leaves it.
   The selected session receives live events. The foreground page also checks all panes every three seconds,
-  including background tabs within the split. In **Split options** (sliders), **Pause periodic checks**
-  changes the sliders to a pause icon. It does not stop Pi or the selected session’s live events.
+  including background tabs within the split. In **Split options** (beside **＋**), **Pause periodic checks**
+  changes the options button to a pause icon. It does not stop Pi or the selected session’s live events.
   On a complete answer, **Quote in another draft**, an icon among its actions, lets you select a pane from the same
   project and append the answer as a Markdown quote. This never sends a message.
   A **!** badge on a split tab means a message needs a delivery check. Opening the tab alone
@@ -663,7 +679,8 @@ or working session with control access.
   the last 30 changes in reported percentage during this visit. Positive Pi cost estimates are
   not bills. Output tokens per elapsed second include waiting, not just generation. **Timeline**
   shows recorded agent events and teams; **Jobs → Compute & GPUs** brings up machine readings.
-- **Reading preferences** adjusts the font, spacing and width of the conversation, sets the language of voice input and switches the
+- In **Reading preferences**, **Interface spacing** changes list and section spacing independently of chat text and line spacing. Choose Compact, Normal or Roomy.
+  The same dialog adjusts the font and width of the conversation, sets the language of voice input and switches the
   navigation, action buttons, workspace tools and many section headings between English and
   Korean. **Language** changes the interface, not your messages. Changes to text size and
   spacing keep the leading message in view when possible. Preferences are saved per field;
@@ -821,22 +838,20 @@ answer is uncertain, check Pi rather than trying again. Questions that cannot be
 payment, sign-in and other extensions' dialogs stay in the original terminal. For plain choices,
 yes or no or a line of text, the page also links to pi-mobile where available.
 
-## Commands and the side panel
+## Commands and tool panes
 
-The conversation header opens **Agents**, **Project** or **Terminal**. On a phone, tap
-Agents to see all the tabs. On desktop, this browser remembers whether the panel is open and
-which tab you chose, its width and expansion **for each session**. A second conversation in the
+Use **＋** to add a tool. Phones show one pane at a time; switch between them in the top row.
+On desktop, the browser remembers the open tool panes and their layout **for each session**. A second conversation in the
 same project has its own layout. The browser tab remembers Markdown document IDs and offsets,
 not contents. Restoring them needs terminal access and a matching link in the loaded messages.
 Restoring the Terminal tab does not launch
 a program. On a phone, open the panel when you need it. Escape goes one step back.
 
-**Layouts** (conversation tools, the panel or Ctrl/⌘ K) switches between development,
+**Layouts** (conversation tools, split options or Ctrl/⌘ K) switches between development,
 review, multiple sessions, monitoring and focus. Development opens Files and puts the terminal
-below the chat when you next select Terminal on a large screen. Use the down arrow there to
-switch between right and bottom. In a wide split, drag the edge of a docked tool or focus the
-separator and use the arrow keys. Double-click to reset. Arrow keys on the panel buttons move
-focus without opening a shell. **Resume panel** brings back the open tool or a recent view.
+below the chat when you next select Terminal on a large screen. Use **Dock right** or **Dock below**
+in the terminal toolbar. Drag the left or top edge, or focus the separator and use the corresponding
+arrow keys. The panel remembers width and height separately. Double-click the edge to reset that size. Arrow keys on the pane tabs move focus without opening a shell. **Resume panel** brings back the open tool or a recent view.
 The quick switch also offers **Next question** when Pi asks and **Next failure** for inbox items.
 The latter skips failures marked as seen in this browser. It can find failures even when there
 are no pending decisions, and opens the inbox if no matching run remains.
@@ -852,7 +867,7 @@ Closing the panel discards the snapshots. Files and reviews are not fetched on r
 
 **Hand off** sends no message. Check the preview, then choose another open chat in the same
 project to append the excerpt to its draft. Available for selected saved code, diff text,
-loaded tool results and frozen terminal text. The split bar warns when successful edit or write
+loaded tool results and frozen terminal text. The split header warns when successful edit or write
 calls in the loaded conversations name the same path in the same directory. This is a history
 hint, not an active file lock: shell edits, path aliases and unloaded messages can be missed.
 The team board links failed runs in the recent snapshot to their details.

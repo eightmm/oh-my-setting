@@ -95,6 +95,8 @@ const ICONS = {
   power: "M12 3v9M7 5a9 9 0 1 0 10 0",
   trash: "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
   sessions: "M3 5h18v14H3zM9 5v14",
+  dockRight: "M3 4h18v16H3zM14 4v16M17.5 8v8",
+  dockBottom: "M3 4h18v16H3zM3 13h18M7 16.5h10",
   panelClose: "M3 5h18v14H3zM9 5v14M16 9l-3 3 3 3",
   paste: "M9 5H5v16h14V5h-4M9 3h6v4H9zM9 12h6M9 16h4",
   panelOpen: "M3 5h18v14H3zM9 5v14M14 9l3 3-3 3",

@@ -430,6 +430,7 @@ export function estimate(s) {
 }
 const choices = [
   ["lang", "Language", [["en", "English"], ["ko", "한국어"]]],
+  ['density', 'Interface spacing', [['normal', 'Normal'], ['compact', 'Compact'], ['roomy', 'Roomy']]],
   ["font", "Chat font", [["default", "System"], ["serif", "Serif"], ["mono", "Monospace"]]],
   ["leading", "Line spacing", [["normal", "Normal"], ["compact", "Compact"], ["roomy", "Roomy"]]],
   ["width", "Conversation width", [["normal", "Normal"], ["wide", "Wide"], ["full", "Full"]]],
@@ -520,6 +521,7 @@ const korean = {
   "All agents": "모든 에이전트", "Open shell": "셸 열기", "Refresh shells": "셸 새로고침", "Back to live": "실시간으로 돌아가기", "Look now": "지금 확인", "Look at the machines now": "지금 머신 확인", "Reload list": "목록 새로고침", "Try again": "다시 시도", "Send again": "다시 전송", "Show earlier": "이전 내용 보기", "Retry earlier messages": "이전 메시지 다시 불러오기", "Back into the box": "입력창으로 복원", "Ask Pi to try again": "Pi에 재시도 요청", "Ask Pi what became of it": "Pi에 처리 결과 확인", "Follow up in Pi": "Pi에서 계속", "Read the screen again": "화면 다시 읽기", "Check undo…": "되돌리기 검토…", "Open Pi here…": "여기서 Pi 열기…", "New session…": "새 세션…", "Accept…": "승인…", "Reject…": "거절…", "Apply…": "적용…", "Cancel…": "취소…",
   "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 컴퓨터", Ended: "종료됨", Goals: "목표", "Left in your plans": "남은 구독 한도", "Needs you": "확인 필요", "Not ended": "진행 중", "Pi sessions": "Pi 세션", "Project limits": "프로젝트 제한", "Project list": "프로젝트 목록", Runs: "실행 기록", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "This computer": "이 컴퓨터", "What it had done": "이전 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
   Stop: "중지", "Stop current response": "현재 답변 중지", loaded: "개 불러옴",
+  'Interface spacing': '화면 간격',
   System: "시스템 기본", Serif: "명조", Monospace: "고정폭", Normal: "기본", Compact: "좁게", Roomy: "여유 있게", Wide: "넓게", Full: "전체",
 };
 export const tr = (label, translation) => options.lang === "ko" && typeof label === "string" ? (translation ?? (Object.hasOwn(korean, label) ? korean[label] : label)) : label;
