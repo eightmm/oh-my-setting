@@ -133,6 +133,47 @@ test("agent outcomes count failed verification, never infer a duration or a pass
 });
 const boxes = await import(new URL("box.js", ui));
 const notices = await import(new URL("notices.js", ui));
+const live = await import(new URL("live.js", ui));
+
+test("a stream that ended without a word is opened again, and one that never beat is left alone", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const made = [], had = globalThis.EventSource;
+  globalThis.EventSource = class {
+    static CLOSED = 2;
+    on = {};
+    constructor(url) { this.url = url; made.push(this); }
+    addEventListener(name, heard) { this.on[name] = heard; }
+    close() { this.closed = true; }
+  };
+  t.after(() => { live.want(null); live.listenLive(() => {}); globalThis.EventSource = had; });
+  const told = [];
+  live.listenLive((name) => told.push(name));
+  live.want("session=s-1");
+  made[0].onopen();
+  t.mock.timers.tick(600_000);
+  assert.equal(made.length, 1, "an older server sends no beat");
+  made[0].on.beat({});
+  t.mock.timers.tick(39_000);
+  made[0].on.talk({ data: "{}" });
+  t.mock.timers.tick(39_000);
+  assert.equal(made.length, 1, "what is heard counts as well");
+  t.mock.timers.tick(1000);
+  assert.deepEqual([made.length, made[0].closed, made[1].url], [2, true, "/api/v1/stream?session=s-1"]);
+  told.length = 0;
+  made[1].onopen();
+  assert.ok(told.includes("reset"), "and what was missed is read");
+  t.mock.timers.tick(40_000);
+  assert.equal(made.length, 3, "also one that ended before its first beat");
+  made[2].onerror();
+  t.mock.timers.tick(40_000);
+  assert.equal(made.length, 4, "and one that the browser cannot open again");
+  t.mock.timers.tick(40_000);
+  assert.equal(made.length, 5, "or that never opens");
+  made[4].onopen();
+  live.want(null);
+  t.mock.timers.tick(600_000);
+  assert.equal(made.length, 5, "a closed page opens none");
+});
 const desk = await import(new URL("desk.js", ui));
 const { checklist } = await import(new URL("workspace.js", ui));
 
@@ -1198,6 +1239,7 @@ test("a notice speaks the language of the page", async () => {
     // A reason of the server keeps the number in it; an unknown one stays as it came.
     assert.equal(desk.reason("Pi (PID 4242) did not answer"), "Pi(PID 4242)가 응답하지 않았습니다");
     assert.match(desk.reason("`pi` is not in the PATH that `oms web` was started with"), /PATH에 `pi`가 없습니다$/);
+    for (const text of ["the Pi extension is not installed; run scripts/install.sh", "12 terminals are open; exit one of them first", "Turn changed. Reopen the queue."]) assert.match(desk.reason(text), /[가-힣]/);
     for (const text of ["fatal: not a git repository", "exit 128", "constructor", ""]) assert.equal(desk.reason(text), text);
     await noticing("off");
     await noticing("ends");

@@ -1905,7 +1905,9 @@ esac
     await t.go('#/projects'); await t.go('#/inbox');
     await t.until('fresh visit shows all projects', async () => await filter.inputValue() === '' && await page.getByText('Different project').count() === 1);
     await page.setViewportSize({ width: 320, height: 568 });
-    await t.go(`#/run/${ids.unchecked}/changes`);
+    let read; const slow = new Promise((r) => { read = r; });
+    await page.route(`**/runs/${ids.unchecked}/patch`, async (r) => { await slow; await r.fallback(); });
+    await page.evaluate((id) => { location.hash = `#/run/${id}/changes`; }, ids.unchecked);
     for (const label of ['Accept', 'Apply']) {
       await page.getByRole('button', { name: label + '…', exact: true }).click({ timeout: 4500 });
       const modal = page.locator('#ask[open]');
@@ -1915,6 +1917,8 @@ esac
         return warn && warn.top >= 0 && warn.bottom < innerHeight && warn.bottom <= (e.querySelector('.files')?.getBoundingClientRect().top ?? innerHeight)
           && e.scrollWidth <= e.clientWidth && document.activeElement.textContent === 'Go back';
       }), await modal.innerText());
+      if (label === 'Accept') ok('and that it cannot be applied here afterwards', (await modal.innerText()).includes('only Pi can apply it'));
+      read(); // also before the patch was read
       if (opt.out) await page.screenshot({ path: join(opt.out, `warning-${label}.png`) });
       await page.keyboard.press('Enter');
       await modal.waitFor({ state: 'hidden', timeout: 4500 });
@@ -3234,6 +3238,12 @@ esac
     ok('a redraw while dragging keeps the column', held > original + 60 && moved < 3, `${original} ${held} ${moved}`);
     await page.mouse.up();
     await t.until('drag grows first column', async () => await width() > original + 60);
+    await page.evaluate(() => getSelection().selectAllChildren(document.querySelector('.with-splits')));
+    const wide = await width(), at = await grip.boundingBox();
+    await page.mouse.move(at.x + 4, at.y + 40); await page.mouse.down();
+    await page.mouse.move(at.x - 16, at.y + 40, { steps: 8 }); await page.mouse.up();
+    await t.until('selected text is not dragged in place of the divider', async () => Math.abs(await width() - wide + 20) < 3, 2000);
+    await page.evaluate(() => getSelection().removeAllRanges());
     const chosen = await width(); await page.reload();
     await t.until('restores split size', async () => await chats.count() === 2 && Math.abs(await width() - chosen) < 3);
     await grip.dblclick();
@@ -3575,6 +3585,19 @@ esac
     await keyboardView(page);
     await tabs.nth(1).tap();
     ok('original unsent draft is still there', await field.inputValue() === draft && pis.every(p => !p.got.length));
+    // WebKit puts a pane that was hidden back to its top.
+    const old = reader.locator('.entries > li').filter({ hasText: 'Check 12' }).first();
+    const under = () => old.evaluate(el => Math.round(el.getBoundingClientRect().top - el.closest('.talk').getBoundingClientRect().top));
+    const away = async () => { await tabs.first().tap(); await t.until('the other chat is away', async () => !await reader.isVisible()); await tabs.nth(2).tap(); await sleep(300); };
+    await tabs.nth(2).tap();
+    await reader.evaluate(el => { el.scrollTop = el.scrollHeight; }); await sleep(300);
+    await away();
+    ok('a chat that was followed is at its end after another tab', await reader.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop) <= 1);
+    await old.evaluate(el => { el.closest('.talk').scrollTop += el.getBoundingClientRect().top - el.closest('.talk').getBoundingClientRect().top - 60; }); await sleep(300);
+    const before = await under();
+    await away();
+    ok('a chat that was read is at its line after another tab', Math.abs(before - 60) < 3 && Math.abs(await under() - before) < 3, `${before} ${await under()}`);
+    await tabs.nth(1).tap();
     await tabs.nth(1).press('End');
     await t.until('End reveals the last tab without switching sessions', async () => await tabs.last().evaluate(el => el === document.activeElement && el.getBoundingClientRect().right <= innerWidth) && await active.count() === 1 && await tabs.nth(1).getAttribute('aria-pressed') === 'true');
     await page.keyboard.press('ArrowRight');
@@ -4009,6 +4032,23 @@ esac
     await t.says("One more answer.");
     await sleep(300);
     ok("and stays where it is read when an answer comes", Math.abs(await top() - before) < 3, `${before} ${await top()}`);
+    const ends = () => page.evaluate(() => { const box = document.querySelector(".write").getBoundingClientRect(), code = document.querySelector(".code-dock").getBoundingClientRect(); return [box.top > 300 && box.bottom <= innerHeight, Math.round(code.top - innerHeight)].join(); });
+    await page.locator(".newest").click();
+    await t.until("the newest of the chat is above the code, with the draft", async () => /^true,-?[01]$/.test(await ends()), 3000);
+    pi.say("assistant", `A followed answer. ${"Words. ".repeat(60)}`);
+    await t.says("A followed answer.");
+    await sleep(600);
+    const [seen, past] = (await ends()).split(","); // up to 60 px of the code may be in sight
+    ok("and a chat that is followed stays there", seen === "true" && past > -60 && past < 2, `${seen} ${past}`);
+    await page.evaluate(() => {
+      document.documentElement.style.overflowAnchor = "none"; // as in WebKit
+      for (const _ of "ab") { const e = document.createElement("div"); e.className = "filler"; e.style.height = "45px"; document.querySelector(".entries").after(e); }
+    });
+    for (const _ of "abc") { await page.evaluate(() => dispatchEvent(new Event("resize"))); await sleep(150); await page.evaluate(() => document.querySelector(".filler")?.remove()); }
+    await page.evaluate(() => dispatchEvent(new Event("resize")));
+    await sleep(300);
+    ok("nor does a chat that gets shorter twice stop being followed", await page.locator(".newest").count() === 0 && /^true,-?[01]$/.test(await ends()), await ends());
+    await page.evaluate(() => { document.documentElement.style.overflowAnchor = ""; });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(() => scrollTo(0, 400));
     await sleep(300);
@@ -4045,6 +4085,31 @@ esac
     ok("the numbers are of all rows, and the plot says what it leaves out", (await says()).includes("min 1 · mean 2500.5 · max 5000 · the plot has 1 of 2 rows") && await table.locator("circle").count() === 2500, await says());
     const first = await page.evaluate(async () => (await import("/report.js")).report("csv", `A title\n${"1,2,3,4,5,6\n".repeat(4000)}`).querySelectorAll("tbody tr").length);
     ok("a title above the table does not draw more at once", first === 500, String(first));
+    return [home, f];
+  },
+
+  /// A picture that could not be loaded says so, and comes when the connection is back.
+  async pictureBack(browser) {
+    opt.socket = true; // the server looks for the file
+    const { home, f, one, t, pi } = await talking(browser);
+    const { page } = t;
+    writeFileSync(join(one, "one.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"));
+    await page.setViewportSize({ width: 390, height: 780 });
+    t.quiet = true; // the browser writes each failed request down
+    const cut = { pictures: true, all: false };
+    await page.route("**/api/v1/**", (r) => cut.all || (cut.pictures && r.request().url().includes("/shown/")) ? r.abort() : r.fallback());
+    pi.say("assistant", "Here is `one.png`.");
+    const small = page.locator(".entries a[data-picture] img"), big = page.locator("#desk .viewer");
+    const seen = (img) => img.evaluate((i) => i.complete && i.naturalWidth > 0);
+    await t.until("the picture failed", async () => await small.count() === 1 && await small.evaluate((i) => i.complete && !i.naturalWidth));
+    await page.locator(".entries a[data-picture]").click();
+    await t.until("the viewer says why there is no picture", async () => (await big.innerText()).includes("Could not load this picture."), 4000);
+    cut.all = true;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await t.until("the page knows that it has no connection", async () => (await page.locator("#app").innerText()).includes("No connection"), 8000);
+    cut.all = cut.pictures = false;
+    await t.until("the picture comes when the connection is back", async () => await seen(big.locator("img")) && await seen(small), 12000);
+    ok("and the words go", !(await big.innerText()).includes("Could not load") && await big.locator("img").isVisible());
     return [home, f];
   },
 
@@ -4213,11 +4278,12 @@ esac
   /// Somebody types a command and leaves at once; and a shell that ends while nobody looks.
   async leaveShell(browser) {
     const { home, f, t } = await talking(browser, { terminal: true }); const { page } = t;
-    let seq = 0, cols = 80, rows = 24, line = '', held = null, waits = 0, ended = false; const pane = 'b'.repeat(32);
+    let seq = 0, cols = 80, rows = 24, line = '', held = null, waits = 0, fail = 0, ended = false; const pane = 'b'.repeat(32);
     t.quiet = true;
     await page.route('**/projects/*/terminal', async (route) => {
       const body = route.request().postDataJSON();
-      if (held) { waits++; await held.promise; } else await sleep(200);
+      if (held && body.action === 'view') { waits++; await held.promise; } else await sleep(200); // a hint that goes sends a resize
+      if (fail && body.action === 'view') { fail--; return route.abort().catch(() => {}); }
       if (body.action === 'shells') return route.fulfill({ json: { result: 'ok', shells: ended ? [] : [{ slot: 1, pane, seq }] } }).catch(() => {});
       if (ended) return route.fulfill({ status: 404, json: { error: { kind: 'not_found', message: 'gone' } } }).catch(() => {});
       if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
@@ -4238,6 +4304,21 @@ esac
     await enter(); await sleep(3200); await look('visible'); held.resolve(); held = null;
     await t.until('what could not be sent is told, and not sent later', async () => (await page.locator('.tty-error').innerText().catch(() => '')).includes('not sent'));
     await sleep(1500); ok('no late Enter', !line.includes('\r'), JSON.stringify(line));
+    waits = 0; held = Promise.withResolvers(); await t.until('another answer is on its way', async () => waits === 1);
+    // The computer sleeps: its steady clock stands still, and the other one goes on.
+    await page.evaluate(() => { const now = performance.now(), date = Date.now; performance.now = () => now; Date.now = () => date() + 60_000; });
+    await enter(); await page.evaluate(() => { const date = Date.now; Date.now = () => date() + 60_000; });
+    held.resolve(); held = null; await sleep(600); await page.evaluate(() => { delete performance.now; }); await look('visible'); await sleep(1500);
+    ok('nor after a computer slept', !line.includes('\r'), JSON.stringify(line));
+    const word = async () => (await page.locator('.tty-error').allInnerTexts()).join(), hold = async () => { waits = 0; held = Promise.withResolvers(); await t.until('a look is on its way', async () => waits === 1); };
+    const keys = async () => { await page.locator('.xterm').click(); line = ''; await page.keyboard.type('make'); await page.keyboard.press('Enter'); };
+    await hold(); await keys(); fail = 1;
+    await page.evaluate(() => { const date = Date.now; Date.now = () => date() + 3600_000; }); // a sleep that hid no page
+    held.resolve(); held = null; await t.until('a sleep in sight is told too', async () => (await word()).includes('not sent'));
+    await sleep(600); ok('and sends nothing', !line, JSON.stringify(line));
+    await hold(); fail = 1; held.resolve(); held = null; await hold(); await keys(); fail = 1; held.resolve(); held = null;
+    await t.until('keys that go with a second failed look are told', async () => (await word()).includes('Unsent input was discarded'));
+    await t.until('and the screen comes back by itself', async () => !await word(), 9000); ok('without them', !line, JSON.stringify(line));
     await look('hidden'); ended = true; await look('visible');
     await t.until('a shell that ended says so', async () => (await page.locator('.console').innerText()).includes('That shell has ended.'));
     return [home, f];
@@ -4248,18 +4329,23 @@ esac
     const dialog = page.locator('#desk'), area = dialog.locator('textarea'), file = join(one, 'a.txt');
     const choose = (name) => dialog.getByRole('button', { name, exact: true }).first().click({ timeout: 4000 });
     const told = (words) => async () => (await dialog.locator('[role=status]').first().innerText()).includes(words);
-    let lose = false;
+    let lose = false, away = 0;
     t.quiet = true; page.on('dialog', (d) => d.accept());
     await page.route('**/studio', async (route) => {
+      if (away) { away++; return route.abort(); }
       if (!lose) return route.fallback();
       lose = false; await route.fetch(); return route.abort();
     });
+    writeFileSync(file, 'line\n'.repeat(400));
     await page.locator('.talk .down').click();
     await page.locator('#about').getByRole('button', { name: 'Conversation tools', exact: true }).click();
     await choose('Project files'); await choose('a.txt'); await area.waitFor();
+    ok('a long file opens at its start', await area.evaluate(async (e) => { await new Promise(requestAnimationFrame); return e === document.activeElement && e.scrollTop === 0 && e.scrollHeight > 2 * e.clientHeight; }));
     await area.fill('one\n'); lose = true; await choose('Save to project');
     await t.until('a lost answer is told', told('cannot be reached'));
-    await area.fill('two\n'); await choose('Save to project');
+    away = 1; await area.fill('not sent\n'); await choose('Save to project');
+    await t.until('a second save finds no connection', async () => away === 2 && await area.isEditable());
+    away = 0; await area.fill('two\n'); await choose('Save to project');
     await t.until('the next save goes through', told('Saved a.txt'));
     ok('with the newest text', readFileSync(file, 'utf8') === 'two\n');
     writeFileSync(file, 'of somebody else\n'); await area.fill('three\n'); await choose('Save to project');
@@ -4297,6 +4383,114 @@ esac
     await t.until('and so does a preview', async () => (await page.locator('.report-slot').innerText()).includes('could not be loaded. Reload the page.'));
     await page.unroute('**/terminal.js'); await page.unroute('**/structure.js'); await page.reload();
     await t.until('a reload brings the terminal', async () => { if (!await page.locator('.xterm').count()) await page.keyboard.press('Control+Backquote'); await sleep(300); return await page.locator('.xterm').count() === 1; });
+    return [home, f];
+  },
+  /// Many decisions in a project leave its sessions in sight.
+  async manyWaits(browser) {
+    const { home, one, ids } = seeded();
+    for (let i = 0; i < 18; i++) home.copy(ids.patch, `r${(0x100000 + i).toString(16)}${'0'.repeat(30)}`.slice(0, ids.patch.length), { task: `Waits ${i}` });
+    const code = await home.up(), pis = [], f = await front(home, pis);
+    const t = await Tab.open(browser, f.base, code), { page } = t;
+    const project = (await t.api('/projects')).projects.find((p) => p.root === one).id;
+    const { pi } = talks(home, one, project); pis.push(pi); f.join(pi);
+    const session = page.locator('#main a.session'), rest = page.locator(`#main [data-key="waits ${project}"]`);
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await t.go('#/'); await t.go(`#/project/${project}`); await session.waitFor();
+      await t.until(`its session is on the first screen at ${width}`, async () => await session.evaluate((e) => e.getBoundingClientRect().bottom <= innerHeight), 3000);
+    }
+    await rest.locator('summary').click();
+    const last = rest.locator('.rows a').last(), address = await last.getAttribute('href');
+    ok('the others unfold', await last.isVisible() && /^\d+ more that need you$/.test(await rest.locator('summary').innerText()));
+    await last.click(); await t.until('one of them opens', async () => page.url().includes(address));
+    await page.goBack(); await last.waitFor();
+    ok('and are still there on the way back', await last.isVisible());
+    return [home, f];
+  },
+  /// A queue or a name whose answer got lost is known again as one's own.
+  async lostQueue(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true, together: true }); const { page } = t;
+    pi.put({ renameable: true, state: 'idle' });
+    const dialog = page.locator('#desk'), press = (name) => dialog.getByRole('button', { name, exact: true }).last().click({ timeout: 4000 });
+    const status = async () => (await dialog.locator('[role=status]').first().innerText());
+    let rows = ['review'], version = 1, lose = false, away = 0; const saves = [];
+    t.quiet = true; page.on('dialog', (d) => d.accept());
+    await page.route('**/api/v1/sessions/*/queue', (route) => {
+      const ask = route.request().postDataJSON();
+      if (away) { away++; return route.abort(); }
+      if (ask.rows) {
+        if (ask.version !== `v${version}`) return route.fulfill({ status: 409, json: { result: 'refused', why: 'Queue changed or invalid. Reopen it.' } });
+        rows = ask.rows; version++; saves.push(rows.join());
+      }
+      if (ask.rows && lose) { lose = false; return route.abort(); }
+      return route.fulfill({ json: { result: 'ok', rows, version: `v${version}`, paused: false } });
+    });
+    await page.route('**/rename', async (route) => { if (!lose) return route.fallback(); lose = false; await route.fetch(); return route.abort(); });
+    const tools = async (name) => { await page.locator('.talk .down').click(); await page.locator('#about').getByRole('button', { name: 'Conversation tools', exact: true }).click(); await press(name); };
+    await tools('Editable queue');
+    const field = dialog.locator('textarea').first();
+    await field.fill('one'); lose = true; await press('Save queue');
+    await t.until('a lost answer is told', async () => (await status()).includes('cannot be reached'));
+    away = 1; await field.fill('not sent'); await press('Save queue');
+    await t.until('a second save finds no connection', async () => away === 2 && await field.isEditable());
+    away = 0; await field.fill('two'); await press('Save queue');
+    await t.until('the next save goes through', async () => saves.join('|') === 'one|two', 3000);
+    await field.fill('three'); lose = true; await press('Save queue'); await t.until('lost again', async () => saves.length === 3);
+    rows = []; version++; // Pi took it meanwhile
+    await sleep(200); await field.fill('four'); await press('Save queue');
+    await t.until('a queue that moved on is not replaced', async () => (await status()).includes('Queue changed'));
+    ok('and the written text stays', !rows.length && await field.inputValue() === 'four');
+    await dialog.press('Escape'); await dialog.waitFor({ state: 'hidden' });
+    await page.locator('.talk .down').click(); await page.locator('.about:popover-open').getByText('Rename session', { exact: true }).click();
+    const name = dialog.locator('input').first(); await name.fill('A better name'); lose = true; await name.press('Enter');
+    await t.until('a lost answer of a new name is told', async () => (await dialog.innerText()).includes('cannot be reached'));
+    await name.press('Enter');
+    await t.until('once more closes it: the name is there', async () => !await dialog.isVisible() && pi.row.name === 'A better name', 3000);
+    return [home, f];
+  },
+  /// Commands stand open for approval while another device answers the question.
+  async lateApproval(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
+    const q = { id: 'b'.repeat(32), title: 'Run these?', message: 'rm -r build', command: true };
+    let answers = 0; await page.route('**/answer', (route) => { answers++; return route.fulfill({ json: { result: 'answered' } }); });
+    pi.put({ state: 'asking', asks: { kind: 'confirm', title: q.title }, confirmation: q });
+    await page.getByRole('button', { name: 'Review commands…' }).click();
+    const dialog = page.locator('#ask'); await dialog.getByText('rm -r build').waitFor();
+    pi.put({ asks: { kind: 'confirm', title: 'Another?' }, confirmation: { ...q, id: 'c'.repeat(32), title: 'Another?', message: 'make deploy' } });
+    await t.until('the next question is behind it', async () => (await page.locator('.question').innerText()).includes('Another?'));
+    await dialog.getByRole('button', { name: 'Approve commands' }).click();
+    await t.until('the late approval is told', async () => (await t.main()).includes('This question is no longer available.'), 3000);
+    ok('and approves nothing', !answers && await page.getByRole('button', { name: 'Review commands…' }).isEnabled());
+    const review = async () => { await page.getByRole('button', { name: 'Review commands…' }).click(); await dialog.getByText('make deploy').waitFor(); };
+    await review(); let down = true; t.quiet = true;
+    await page.route(/\/api\/v1\/sessions\/[^/?]+\?/, (route) => down ? route.abort() : route.continue());
+    pi.say('assistant', 'A word meanwhile.'); await t.until('the connection is lost', async () => (await t.main()).includes('Connection lost'), 9000);
+    await dialog.getByRole('button', { name: 'Approve commands' }).click();
+    await t.until('a question that is still asked is not called gone', async () => { const text = await t.main(); return text.includes('Your answer was not sent') && !text.includes('no longer available'); }, 3000);
+    down = false; await t.says('A word meanwhile.', 20000); ok('nothing was approved by itself', !answers);
+    await review(); await dialog.getByRole('button', { name: 'Approve commands' }).click();
+    await t.until('and the next answer takes the note away', async () => answers === 1 && !(await t.main()).includes('Your answer was not sent'), 3000);
+    return [home, f];
+  },
+  /// What a typed command could not do, or did out of sight, is said by the draft.
+  async commandSaid(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
+    const box = page.locator('.write textarea').first(), run = async (word) => { await box.fill(word); await box.press('Enter'); };
+    const seen = (words) => page.getByText(words).locator('visible=true').and(page.locator('.box .note')).isVisible();
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { globalThis.copied = text; } }, configurable: true }));
+    pi.say('assistant', 'The reply to copy.'); await t.says('The reply to copy.');
+    await run('/copy'); await t.until('that it was copied is seen', () => seen('Copied to clipboard.'), 2000);
+    ok('and it was', await page.evaluate(() => globalThis.copied) === 'The reply to copy.');
+    await box.fill('on with it'); await t.until('the note goes when the draft goes on', async () => !await seen('Copied to clipboard.'), 2000);
+    await page.evaluate(() => { navigator.clipboard.writeText = async () => { throw Error('denied'); }; });
+    await run('/copy'); await t.until('that it was not is seen too', () => seen('Clipboard unavailable.'), 2000);
+    t.quiet = true; // the browser writes each 409 down
+    let reply = { status: 409, json: { result: 'refused', why: 'Wait for Pi, queued messages, agents and goals to finish first.' } };
+    await page.route('**/sessions/*/reload', (route) => route.fulfill(reply));
+    await run('/reload'); await t.until('why Pi does not reload is seen', () => seen('Wait for Pi, queued messages, agents'), 2000);
+    reply = { json: { result: 'requested' } };
+    await run('/reload'); await t.until('that Pi was asked to is seen', () => seen('Reload requested.'), 2000);
+    ok('nothing was sent to Pi', !pi.got.length);
     return [home, f];
   },
   /// A login clears the storage of the whole address. What was written in any tab stays.
@@ -5123,6 +5317,11 @@ esac
       if (opt.out) await page.screenshot({ path: join(opt.out, 'compact-ko.png') });
       ok('jump preserves draft and never sends', !pi.got.length && await page.locator('.write textarea').inputValue() === '그대로 둘 초안');
     }
+    await menu.click(); await page.locator('#about').getByRole('button', { name: '대화 도구', exact: true }).click();
+    await page.locator('#desk [data-tool="Connection check"]').click();
+    await t.until('the connection check names the state in Korean', async () => (await page.locator('#desk').innerText()).includes('qwen4 · 대기'), 4000);
+    await page.keyboard.press('Escape'); pi.put({ name: null, terminal: null, last: null }); await sleep(300); await page.keyboard.press('Control+k');
+    await t.until('a session without a name has a Korean one in the quick switch', async () => (await page.locator('#quick').innerText()).includes('이름 없는 세션'), 4000);
     return [home, f];
   },
 

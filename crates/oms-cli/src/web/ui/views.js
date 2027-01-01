@@ -627,6 +627,9 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
         const cut = waits.data?.total > waits.data?.items.length;
         const all = waits.data?.items.filter((i) => i.project_id === id) || [];
         const mine = all.filter(decides);
+        // Many of them leave the sessions in sight.
+        const first = mine.length > 7 ? 5 : mine.length;
+        const waitingRows = (items) => h("div.rows", null, items.map((i) => waitingRow({ ...i, task: i.task ?? aim(i) }, false)));
         // The inbox says of a goal only since when it waits.
         const aim = (i) => {
           if (i.kind !== "goal_paused" || mine.some(j => j !== i && j.kind === i.kind && j.at === i.at)) return;
@@ -650,7 +653,8 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
             ["Summary", h("div.meta", null, summary(p).map((part) => h("span", null, part))), "요약"],
           ], "wide")),
           p.waiting || mine.length ? section("Needs you", null, part(waits, () => (mine.length ? [
-            h("div.rows", null, mine.map((i) => waitingRow({ ...i, task: i.task ?? aim(i) }, false))),
+            waitingRows(mine.slice(0, first)),
+            mine.length > first && fold(`waits ${id}`, false, tr(`${count(mine.length - first)} more that need you`, `결정 필요 ${count(mine.length - first)}개 더`), waitingRows(mine.slice(first))),
             reads() && h("p.note.quiet", null, tr("To decide, open the Agent Hub with /oms in Pi, in this project.", "결정하려면 이 프로젝트의 Pi에서 /oms로 Agent Hub를 여세요.")),
             cut && mine.length < p.waiting && note("warn", tr(`This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`, `받은 편지함에는 전체 ${count(waits.data.total)}건 중 ${count(waits.data.items.length)}건만 표시됩니다. 이 프로젝트에서 결정이 필요한 항목은 모두 ${count(p.waiting)}건입니다.`)),
           ] : empty(tr(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`, `결정이 필요한 항목이 ${count(p.waiting)}건 있지만 오래되어 받은 편지함에는 표시되지 않습니다. Pi에서 /oms로 확인하세요.`))))) : null,

@@ -1,5 +1,6 @@
 // Geometry only. No file-supplied scripts, URLs or crystallographic expansion.
 import { coordinates } from "./coordinates.js";
+import { tr } from "./desk.js";
 const MAX_TEXT = 256 * 1024;
 const MAX_ATOMS = 512;
 const MAX_BONDS = 1024;
@@ -36,7 +37,7 @@ function count(text, least, most, what) {
   if (!/^\d+$/.test(text)) fail(`malformed ${what} count`);
   const value = Number(text);
   if (value < least) fail(`no ${what}s`);
-  if (value > most) fail(`too many ${what}s (at most ${most})`);
+  if (value > most) fail(tr(`too many ${what}s (at most ${most})`, `${what === "atom" ? "원자가" : "결합이"} 너무 많습니다(최대 ${most}개)`));
   return value;
 }
 
@@ -70,7 +71,7 @@ function near(atoms, max = MAX_BONDS) {
         const b = atoms[j], limit = radius + RADII.get(b.element) + SLACK;
         const squared = (a.x-b.x)**2 + (a.y-b.y)**2 + (a.z-b.z)**2;
         if (squared >= CLOSEST**2 && squared <= limit**2) {
-          if (bonds.length === max) fail(`too many bonds (at most ${max})`);
+          if (bonds.length === max) fail(tr(`too many bonds (at most ${max})`, `결합이 너무 많습니다(최대 ${max}개)`));
           bonds.push([j, i, 1]);
         }
       }
@@ -146,7 +147,7 @@ export function structure(kind, text) {
   if (!large && !["xyz", "mol", "sdf"].includes(kind)) fail("unsupported structure kind");
   if (typeof text !== "string") fail("structure text must be a string");
   const limit = large ? 2 * 1024 * 1024 : MAX_TEXT;
-  if (text.length > limit || new TextEncoder().encode(text).length > limit) fail("structure text is too large");
+  if (text.length > limit || new TextEncoder().encode(text).length > limit) fail(tr("structure text is too large", "구조 파일이 너무 큽니다"));
   const lines = text.split(/\r\n|\r|\n/, 100001);
   if (lines.length > 100000) fail("too many lines in structure");
   if (large) return coordinates(kind, lines, atom, near);

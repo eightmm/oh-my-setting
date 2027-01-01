@@ -17,6 +17,7 @@ clap = { version = "4.6", features = ["derive"] }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+miniz_oxide = "0.9"
 regex = "1.13"
 rustix = { version = "1.1", features = ["fs", "process", "system", "termios"] }
 serde = { version = "1", features = ["derive"] }

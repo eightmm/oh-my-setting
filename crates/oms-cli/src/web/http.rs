@@ -671,19 +671,61 @@ fn guard(
     Ok(())
 }
 
+/// Whether the browser unpacks deflate. `deflate;q=0` says that it does not.
+fn unpacks(headers: &HeaderMap) -> bool {
+    let all = headers.get_all(header::ACCEPT_ENCODING).iter();
+    let mut named = all
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','));
+    named.any(|one| {
+        let (name, weight) = one.split_once(';').unwrap_or((one, ""));
+        let weight = weight.split_once('=').map(|(_, q)| q.trim().parse());
+        name.trim().eq_ignore_ascii_case("deflate") && weight != Some(Ok(0.0))
+    })
+}
+
+/// A file of the page with deflate, which is made once.
+fn packed(at: usize) -> Bytes {
+    static PACKED: [OnceLock<Bytes>; FILES.len()] = [const { OnceLock::new() }; FILES.len()];
+    let pack = || miniz_oxide::deflate::compress_to_vec_zlib(FILES[at].2, 6).into();
+    PACKED[at].get_or_init(pack).clone()
+}
+
 /// The page itself, which needs no login. Its parts are the same for everybody, so a browser
 /// keeps them and asks each time only whether they changed.
 pub fn file(method: &Method, path: &str, headers: &HeaderMap) -> Result<Reply, Refusal> {
-    let file = FILES.iter().find(|(at, ..)| *at == path);
-    let (_, kind, bytes) = file.ok_or_else(|| Refusal::missing("there is no such page"))?;
+    let at = FILES.iter().position(|(at, ..)| *at == path);
+    let at = at.ok_or_else(|| Refusal::missing("there is no such page"))?;
+    let (_, kind, bytes) = FILES[at];
     reads(method)?;
-    let mut reply = Response::new(Out::Text(Bytes::from_static(bytes)));
-    let kind = HeaderValue::from_static(kind);
-    reply.headers_mut().insert(header::CONTENT_TYPE, kind);
+    // Tailscale passes on what it gets, and a phone loads all of it after an update. Only what is
+    // the same for everybody is packed: the size of an answer with secrets would tell of them.
+    let packs = [HTML, CSS, JS].contains(&kind);
+    let deflate = packs && unpacks(headers);
+    let body = if deflate {
+        packed(at)
+    } else {
+        Bytes::from_static(bytes)
+    };
+    let mut reply = Response::new(Out::Text(body));
+    let mut say = |name, value| {
+        reply
+            .headers_mut()
+            .insert(name, HeaderValue::from_static(value))
+    };
+    say(header::CONTENT_TYPE, kind);
+    if packs {
+        say(header::VARY, "accept-encoding");
+    }
+    if deflate {
+        // What zlib writes has this name. Gzip would need nine crates or a header of our own.
+        say(header::CONTENT_ENCODING, "deflate");
+    }
     if path != "/" {
         let mut hash = DefaultHasher::new();
         bytes.hash(&mut hash);
-        let tag = format!("\"{:016x}\"", hash.finish());
+        let form = if deflate { "-deflate" } else { "" };
+        let tag = format!("\"{:016x}{form}\"", hash.finish());
         let known = headers
             .get(header::IF_NONE_MATCH)
             .and_then(|v| v.to_str().ok())

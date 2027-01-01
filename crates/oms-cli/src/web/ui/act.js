@@ -205,7 +205,7 @@ export class Actions {
       h("div.tools", null,
         mine && h("button.main", { type: "button", "aria-disabled": this.busy ? "true" : null, onclick: this.busy ? null : apply(null) }, tr("Apply\u2026", "적용\u2026")),
         mine && n > 0 && got.files.length > 1 && button(tr(`Apply ${count(n)} chosen\u2026`, `선택한 ${count(n)}개 적용\u2026`), apply(files), this.busy || files?.length > MOST),
-        this.judge("patch", "patch", run)),
+        this.judge("patch", "patch", run, !run.of && (!got || got.tree))),
       mine && files?.length > MOST && note("quiet", tr(`At most ${MOST} files can be chosen, or all of them.`, `최대 ${MOST}개까지 고르거나 전체를 적용할 수 있습니다.`)),
       this.told(run, "patch"),
       run.of ? note("quiet", tr("A check wrote this: it is no change to apply.", "검사가 만든 변경이라 적용할 내용이 아닙니다."))
@@ -239,11 +239,12 @@ export class Actions {
     ].filter(Boolean), tr("Stop it", "중지"), go), this.busy);
   }
 
-  judge(at, what, patch) {
+  judge(at, what, patch, applies) {
     const send = (name, verdict) => () => this.send(at, name, tr("Recording it\u2026", "기록하는 중\u2026"), "verdict", { verdict }, ({ result }) =>
       ["", result === "already" ? tr(`It was already ${verdict}.`, `이미 기록된 판정입니다: ${name}.`) : tr(`Recorded as ${verdict}. No file was changed.`, `판정 기록: ${name}. 파일은 바꾸지 않았습니다.`)]);
     return [
-      button("Accept\u2026", () => ask(tr("Accept it as it is?", "이대로 승인할까요?"), [h("p", null, tr("This records your decision and applies nothing.", "판정만 기록합니다. 파일에는 적용하지 않습니다.")), ...(patch ? patchStatus(patch) : [])], tr("Accept", "승인"), send(tr("Accept", "승인"), "accepted")), this.busy),
+      button("Accept\u2026", () => ask(tr("Accept it as it is?", "이대로 승인할까요?"), [h("p", null, tr("This records your decision and applies nothing.", "판정만 기록합니다. 파일에는 적용하지 않습니다."),
+        applies && tr(" After that only Pi can apply it. To put it into your files now, go back and choose Apply.", " 승인한 뒤에는 Pi에서만 적용할 수 있습니다. 지금 파일에 넣으려면 돌아가서 ‘적용’을 누르세요.")), ...(patch ? patchStatus(patch) : [])], tr("Accept", "승인"), send(tr("Accept", "승인"), "accepted")), this.busy),
       button("Reject\u2026", () => ask(tr(`Reject this ${what}?`, patch ? "이 패치를 거절할까요?" : "이 결과를 거절할까요?"), [h("p", null, tr("It stays readable, and nothing here is changed.", "내용은 계속 볼 수 있고 아무것도 바뀌지 않습니다."))], tr("Reject", "거절"), send(tr("Reject", "거절"), "rejected")), this.busy),
     ];
   }
