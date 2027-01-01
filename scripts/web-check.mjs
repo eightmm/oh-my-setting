@@ -3675,6 +3675,41 @@ esac
     t.quiet = false;
     return [home, f];
   },
+  /// The login can run out while a file is edited. The text that is not saved stays, to be copied.
+  async endedEdit(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true, together: true });
+    const { page } = t, dialog = page.locator('#desk'), area = dialog.locator('textarea');
+    const choose = (name) => dialog.getByRole('button', { name, exact: true }).first().click();
+    const open = async () => {
+      await page.locator('.talk .down').click();
+      await page.locator('#about').getByRole('button', { name: 'Conversation tools', exact: true }).click();
+      await choose('Project files');
+      await choose('a.txt');
+      await area.waitFor();
+    };
+    for (const edited of [true, false]) {
+      await open();
+      if (edited) await area.fill('my edit');
+      const cookies = await t.context.cookies();
+      t.quiet = true; // the browser writes each 401 down
+      await t.context.clearCookies();
+      pi.touch();
+      await t.until('the login is over', async () => await page.locator('#code').count() === 1);
+      if (edited) {
+        ok('the edit stays when the login ends', await dialog.isVisible() && await area.inputValue() === 'my edit');
+        ok('and it is said why', (await dialog.innerText()).includes('The login ended.'));
+        page.once('dialog', (d) => d.accept());
+        await choose('Close');
+      }
+      ok('the login page is free', !await dialog.isVisible() && await page.locator('#code').isVisible());
+      await t.context.addCookies(cookies);
+      await page.reload();
+      await page.locator('.talk .down').waitFor();
+      t.quiet = false;
+    }
+    return [home, f];
+  },
+
   async wayBox(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
     let refuse = false, wait = 600; const sent = [];
@@ -4942,6 +4977,12 @@ esac
     page.once("dialog", (d) => d.dismiss());
     await projectText.press("Escape");
     ok("canceling both close paths preserves edits", await projectText.inputValue() === "Browser edit\n" && (await dialog.innerText()).includes("Unsaved"));
+    let leaving = null;
+    page.once("dialog", (d) => { leaving = d.type(); return d.dismiss(); });
+    await projectText.press("End");
+    await page.evaluate(() => { setTimeout(() => location.reload()); });
+    await t.until("a reload asks before it drops an edit", async () => leaving === "beforeunload", 3000);
+    ok("and staying keeps the edit", await projectText.inputValue() === "Browser edit\n");
     page.once("dialog", (d) => d.accept());
     await projectText.press("Control+s");
     await t.until("owner saves an existing file", async () => readFileSync(join(one, "a.txt"), "utf8") === "Browser edit\n");
@@ -6081,7 +6122,7 @@ esac
     pi.say("user", "Like this one?", { images: 1 });
     await t.says("Like this one?");
     const seen = () => page.evaluate(async () => { const all = [...document.querySelectorAll(".pictures img")]; for (const i of all) i.scrollIntoView(); await Promise.all(all.map((i) => i.decode().catch(() => {}))); return all.map((i) => i.naturalWidth); });
-    ok("a picture that a text names is seen, and one that the conversation holds", (await seen()).join() === "600,600", await seen());
+    await t.until("a picture that a text names is seen, and one that the conversation holds", async () => (await seen()).join() === "600,600");
     const opened = async (what) => {
       const [tab] = await Promise.all([t.context.waitForEvent("page"), page.click(what)]);
       const href = await page.locator(what).evaluate((e) => (e.closest("a") ?? e).href);

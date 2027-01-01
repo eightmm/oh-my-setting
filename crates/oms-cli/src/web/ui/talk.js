@@ -991,6 +991,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     freeze.hidden = Boolean(selection);
     const dialog = desk.sheet("Share terminal with Pi", h("p.quiet", null, desk.tr("Only the frozen text is sent. Remove secrets first. Pi keeps the message in chat history.")),
       h("b", null, side.owner), output, question, status, h("div.tools", null, freeze, draft, transfer, send));
+    // Not keeps(): nothing of a terminal stays on the page when the login ends.
     dialog.oncancel = (e) => { if (edited() && !confirm(desk.tr("Discard your edits?"))) e.preventDefault(); };
     let shown;
     const preview = (frame) => {

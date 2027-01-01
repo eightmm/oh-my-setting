@@ -5,7 +5,7 @@ import { h, clean, icon } from "./dom.js";
 import { markdown } from './md.js';
 import { listing } from "./code.js";
 import { tell } from './parts.js';
-import { sheet, tool, rawTool, marks, loadMarks, saveKeys, tr } from "./desk.js";
+import { sheet, keeps, tool, rawTool, marks, loadMarks, saveKeys, tr } from "./desk.js";
 
 const field = (label, max = 200) => h("input", { placeholder: tr(label), "aria-label": tr(label), maxlength: max });
 const pre = (s) => h("pre.words", { tabindex: 0 }, clean(s));
@@ -322,8 +322,9 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
         let original = area.value;
         const canLeave = () => !busy && (area.value === original || confirm(tr("Discard your edits?")));
         dialog.oncancel = (e) => { if (!canLeave()) e.preventDefault(); };
+        dialog.unsaved = () => area.value !== original;
         const back = saved => {
-          dialog.oncancel = null;
+          dialog.oncancel = dialog.unsaved = null;
           // A panel selection seeded only this file, not a second project listing.
           if (fromPanel) { dialog.close(); if (saved) tell(saved); return; }
           body.replaceChildren(bar, paths); status.textContent = saved || summary;
@@ -456,9 +457,7 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
   const name = field("oms/new-branch"), subject = field("Commit subject"), base = field("Base branch"), title = field("Draft PR title");
   const description = h("textarea", { placeholder: tr("PR description"), maxlength: 8192 });
   const fields = [name, subject, base, title, description];
-  dialog.oncancel = e => {
-    if (fields.some(input => input.value) && !confirm(tr("Discard the Git form text?", "작성 중인 Git 입력 내용을 지울까요?"))) e.preventDefault();
-  };
+  keeps(dialog, () => fields.some(input => input.value), tr("Discard the Git form text?", "작성 중인 Git 입력 내용을 지울까요?"));
   const review = () => run({ op: "review" }, data => {
     const { head, branch, tree, status: changes, diff, work } = data;
     // The selected full file can change outside the bounded Git preview.

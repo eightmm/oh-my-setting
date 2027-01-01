@@ -77,9 +77,9 @@ export const tool = (label, onclick, disabled) => rawTool(typeof label === "stri
 export function sheet(title, ...children) {
   const dialog = document.getElementById("desk");
   dialog.removeAttribute("closedby");
-  dialog.oncancel = null;
+  dialog.oncancel = dialog.unsaved = null;
   dialog.onclose = () => {
-    if (!dialog.open) { dialog.oncancel = null; dialog.replaceChildren(); }
+    if (!dialog.open) { dialog.oncancel = dialog.unsaved = null; dialog.replaceChildren(); }
   };
   dialog.replaceChildren(h("div.desk-title", null, h("h2", { id: "desk-title" }, tr(title)),
     h("button", { type: "button", "aria-label": tr("Close"), onclick: () => {
@@ -90,6 +90,15 @@ export function sheet(title, ...children) {
   dialog.scrollTop = 0;
   return dialog;
 }
+/// Text that is not saved is asked about before the window closes, and before the page goes.
+export function keeps(dialog, unsaved, question = tr("Discard your edits?")) {
+  dialog.unsaved = unsaved;
+  dialog.oncancel = (e) => { if (unsaved() && !confirm(question)) e.preventDefault(); };
+}
+globalThis.addEventListener?.("beforeunload", (e) => {
+  const dialog = document.getElementById("desk");
+  if (dialog?.open && dialog.unsaved?.()) e.preventDefault();
+});
 // Search only the controls already available to this login and links in the loaded conversation.
 export function toolbox(owner, ...sections) {
   const groups = sections.filter(Boolean);
@@ -314,7 +323,7 @@ export function transfer(messages, targets, add) {
       if (field.value.trim() && add(s, `Handoff for reference:\n\n${field.value}`)) dialog.close();
       else status.textContent = tr("Check the text and destination. Target unavailable, busy or over the draft limit.", "내용과 대상을 확인하세요. 대상을 사용할 수 없거나 사용 중이거나 초안 한도를 넘었습니다.");
     }))));
-  dialog.oncancel = (e) => { if (field.value !== before && !confirm(tr("Discard your edits?"))) e.preventDefault(); };
+  keeps(dialog, () => field.value !== before);
 }
 
 // Local outbox and templates. A saved item can only be copied back to a draft, not sent.
@@ -375,7 +384,7 @@ export function shelf(box, templates) {
     field, h("div.tools", null, add,
       tool("Copy draft here", () => { if (canLeave()) { field.value = box.text(); changed(); field.focus(); } }),
       tool("Clear editor", () => { if (canLeave()) { editing = -1; field.value = ""; changed(); render(); } })), status, list);
-  dialog.oncancel = e => { if (!canLeave()) e.preventDefault(); };
+  keeps(dialog, dirty);
   saveKeys(field, add);
   render();
 }
@@ -413,7 +422,7 @@ export function editor(box) {
     (show ? rendered : field).focus({ preventScroll: true });
   });
   const dialog = sheet("Edit draft", field, rendered, status, h("div.tools", null, preview, save, tool("Cancel", () => { if (canLeave()) dialog.close(); })));
-  dialog.oncancel = (e) => { if (!canLeave()) e.preventDefault(); };
+  keeps(dialog, () => field.value !== before);
   saveKeys(field, save);
   saveKeys(rendered, save);
   field.oninput = () => {

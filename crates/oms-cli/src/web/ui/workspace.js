@@ -2,7 +2,7 @@
 import { attachmentNames, closedDrafts, discardWarning, outcome } from "./box.js";
 import { h, icon, stamp, clean, morph, tabKeys, apart } from "./dom.js";
 import { act, get, MESSAGE } from "./api.js";
-import { sheet, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
+import { sheet, keeps, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
 import { held, named } from "./shown.js";
 import { goalTime, quickList, sameSession, sessionGlyph, sessionState, stateLabel, tell } from "./parts.js";
 
@@ -28,9 +28,7 @@ export function swarmFeed(path, boot, current) {
     list, status, reset, audience, input, size, h("div.tools.peer-controls", null, target, refresh, send));
   let members = [], busy = false, from, roster;
   input.value = record?.text || '';
-  dialog.oncancel = e => {
-    if (!record?.text && input.value && !confirm(tr('Discard this public note draft?', '작성 중인 공개 메모를 버릴까요?'))) e.preventDefault();
-  };
+  keeps(dialog, () => !record?.text && input.value, tr('Discard this public note draft?', '작성 중인 공개 메모를 버릴까요?'));
   const alive = () => dialog.open && list.isConnected && current();
   const controls = () => {
     input.readOnly = busy || !!record?.text;
@@ -176,7 +174,7 @@ export function editAgain(row, e, valid, add, refresh) {
     refresh();
   });
   const dialog = sheet("Edit and resend", h("p.quiet", null, tr("New turn · text only. Keeps your current draft and the original message.", "새 메시지로 텍스트만 보냅니다. 현재 초안과 원본은 그대로 유지됩니다.")), input, h("div.tools", null, append, send), info);
-  dialog.oncancel = (e) => { if (!sent && input.value !== before && !confirm(tr("Discard your edits?"))) e.preventDefault(); };
+  keeps(dialog, () => !sent && input.value !== before);
   input.focus();
 }
 export function serverLink() {
@@ -240,7 +238,7 @@ export function pending(session, initial) {
   const status = h("p.quiet", { role: "status" }), list = h("div.desk-list");
   const dialog = sheet(tr("Editable queue"), h("p", null, tr("Follow-ups held by the OMS extension in this Pi process. Save during a running turn. Each successful reply releases one. Stop pauses delivery; leaving Pi or reloading clears this list. Native Pi messages are separate.", "작업 중 저장하면 OMS 확장이 후속 질문을 보관하고 답변이 정상 완료될 때마다 하나씩 전송합니다. 작업 중지 시 전송을 멈추고 Pi를 종료하거나 다시 불러오면 목록이 지워집니다. Pi 기본 대기열과는 별개입니다.")), status, list);
   let busy = false, edited = () => false;
-  dialog.oncancel = (e) => { if (edited() && !confirm(tr("Discard your edits?"))) e.preventDefault(); };
+  keeps(dialog, () => edited());
   async function update(version, rows) {
     if (busy) return;
     busy = true;
@@ -311,7 +309,7 @@ export function askBoth(current, peers, initial, valid) {
   });
   const dialog = sheet(tr("Ask two models"), h("b", null, `${current.model} · ${title(current)}`), select,
     h("p.quiet", null, tr("Text only. The original draft stays unchanged. Each session uses its own conversation history and permissions.", "텍스트만 보냅니다. 원래 초안은 그대로입니다. 각 세션은 자신의 대화 기록과 권한을 사용합니다.")), prompt, send, status);
-  dialog.oncancel = (e) => { if (!sent && prompt.value !== before && !confirm(tr("Discard your edits?"))) e.preventDefault(); };
+  keeps(dialog, () => !sent && prompt.value !== before);
 }
 
 const assignments = new Map();
@@ -1793,7 +1791,7 @@ export function notes(project, append) {
       else if (field.value !== saved) status.textContent = tr("Added to draft · Unsaved", "초안에 추가됨 · 메모 저장 안 됨");
       else dialog.close();
     })));
-  dialog.oncancel = (e) => { if (field.value !== saved && !confirm(tr("Discard your edits?"))) e.preventDefault(); };
+  keeps(dialog, () => field.value !== saved);
   field.oninput = () => { status.textContent = field.value === saved ? "" : tr("Unsaved", "저장 안 됨"); };
   saveKeys(field, save);
 }
@@ -1809,7 +1807,7 @@ export function editCopy(name, source) {
     downloadText(name.split("/").at(-1), field.value.replaceAll("\n", eol));
     status.textContent = tr("Download requested. The source file has not changed.", "다운로드를 요청했습니다. 원본 파일은 그대로입니다.");
   }), tool("Reset", () => { if (canLeave()) field.value = original; })));
-  dialog.oncancel = e => { if (!canLeave()) e.preventDefault(); };
+  keeps(dialog, () => field.value !== original);
   field.focus();
 }
 
