@@ -1,6 +1,6 @@
 // What a login that may act can do, mostly to a run. Each action is asked for in a dialog, sent once,
 // and what came of it is said beside the buttons: whether it was done, the run itself shows.
-import { count, h, known, some } from "./dom.js";
+import { count, h, known, some, stamp } from "./dom.js";
 import { withheld } from "./diff.js";
 import { tr } from "./desk.js";
 import { act, get, refresh } from "./api.js";
@@ -21,6 +21,78 @@ export function ask(title, body, yes, go) {
     h("button", { type: "button", autofocus: true, onclick: back }, tr("Go back")),
     h("button.main", { type: "button", onclick: () => { back(); go(); } }, tr(yes))));
   box().showModal();
+}
+
+/// Explicitly addressed work. No Pi draft, automatic retry or automatic apply.
+export function direct(project, run) {
+  const path = `/projects/${encodeURIComponent(project)}/direct`;
+  const dialog = box();
+  const provider = h('select');
+  const model = h('input', { placeholder: tr('optional model ID', '모델 ID (선택)') });
+  const task = h('textarea', { rows: 5 });
+  const write = h('input', { type: 'checkbox', disabled: !!run });
+  write.checked = run?.mode === 'write';
+  const check = h('input', { placeholder: tr('optional check in the copy', '복사본에서 실행할 검사 (선택)') });
+  const label = (title, input) => h('p', null, h('label', null, title, ' ', input));
+  const status = h('div', { role: 'status' });
+  const preview = button(tr('Preview', '미리보기'), review);
+  const cancel = button('Go back', () => dialog.close());
+  const actions = h('div.tools', null, cancel, preview);
+  const fields = h('fieldset', { disabled: true }, label(tr('CLI account', 'CLI 계정'), provider), label(tr('Model', '모델'), model),
+    label(tr('Task', '작업'), task), label(tr('Isolated patch', '격리 패치'), write), label(tr('Check', '검사'), check));
+  check.disabled = !write.checked;
+  write.onchange = () => { check.disabled = !write.checked; };
+  dialog.replaceChildren(h('h2', { id: 'ask-title' }, tr('Direct task', '직접 실행'), ' · ', project),
+    note('quiet', tr('Subscription only, without a Pi turn. Patches are not applied automatically.', 'Pi 호출 없이 구독으로만 실행합니다. 패치는 자동 적용하지 않습니다.')),
+    run ? note('warn', run.id, ' · ', run.provider, ' · ', write.checked
+      ? tr('Continuing may replay the patch and check. Changing accounts shares the prior task, report and files, not the conversation.', '패치와 검사를 다시 실행할 수 있습니다. 계정 변경 시 대화 대신 이전 작업·보고·파일이 전달됩니다.')
+      : tr('Continue on the original account.', '기존 계정에서 이어갑니다.')) : '', fields, status, actions);
+  dialog.showModal();
+  const here = () => dialog.open && dialog.contains(fields);
+  const failed = e => status.replaceChildren(note('bad', e.message));
+  preview.disabled = true;
+  act(path, { action: 'logins' }).then(({ logins }) => {
+    if (!here()) return;
+    provider.append(h('option', { value: '' }, tr('Choose a CLI', 'CLI 선택')), ...logins.map(id => h('option', null, id)));
+    if (run) provider.value = run.provider;
+    provider.disabled = !!run && !write.checked;
+    fields.disabled = preview.disabled = false;
+    task.focus();
+  }).catch(failed);
+  async function review() {
+    if (!provider.value || !task.value.trim()) return status.replaceChildren(note('warn', tr('Choose an account and enter a task.', '계정을 선택하고 작업을 입력하세요.')));
+    fields.disabled = preview.disabled = true;
+    const edit = () => { fields.disabled = preview.disabled = false; actions.replaceChildren(cancel, preview); status.replaceChildren(); };
+    status.replaceChildren(tr('Checking…', '확인 중…'));
+    try {
+      const plan = await act(path, { action: 'preview', provider: provider.value, model: model.value.trim() || undefined,
+        task: task.value, write: write.checked, verify: write.checked && check.value.trim() || undefined, previous: run?.id });
+      if (!here()) return;
+      const room = plan.room;
+      status.replaceChildren(h('strong', null, [plan.provider, plan.model, plan.effort].filter(Boolean).join(' · ')),
+        note('quiet', room ? [room.window, tr(`${room.remaining} left`, `${room.remaining} 남음`), stamp(room.at),
+          room.kept && tr('last known', '이전 기록')].filter(Boolean).join(' · ') : tr('Remaining quota unknown', '남은 한도 미확인')),
+        note('quiet', plan.reasons.join(' · ')), note(write.checked ? 'warn' : 'quiet',
+          write.checked ? tr('Isolated patch', '격리 패치') : tr('Read only', '읽기 전용'),
+          write.checked && check.value.trim() ? ` · ${check.value.trim()}` : ''), h('pre.lines', null, task.value));
+      const start = button(tr('Start task', '작업 시작'), async () => {
+        actions.replaceChildren();
+        status.replaceChildren(tr('Starting…', '시작 중…'));
+        const wait = e => { if (here()) e.preventDefault(); };
+        dialog.addEventListener('cancel', wait);
+        try {
+          const result = await act(path, { action: 'start', ticket: plan.ticket });
+          refresh('/overview');
+          if (here()) { dialog.close(); location.hash = to.run(result.run); }
+        } catch (e) {
+          failed(e);
+          status.append(note('warn', tr('Check runs before submitting again.', '다시 요청하기 전에 실행 목록을 확인하세요.')));
+          actions.append(cancel);
+        } finally { dialog.removeEventListener('cancel', wait); }
+      });
+      actions.replaceChildren(button(tr('Edit', '수정'), edit), start);
+    } catch (e) { edit(); failed(e); }
+  }
 }
 
 function names(all) {

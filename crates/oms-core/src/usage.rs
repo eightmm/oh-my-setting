@@ -549,6 +549,63 @@ pub struct Trend {
     pub last_at: i64,
     pub last_used: f64,
     pub resets_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pace: Option<Pace>,
+}
+
+/// Observed across the whole login. Not a debit for a run or a forecast.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Pace {
+    pub since: i64,
+    pub points_per_day: f64,
+    pub runs_out_at_this_pace: bool,
+}
+
+#[derive(Default)]
+struct Interval {
+    start: i64,
+    used: f64,
+    samples: u32,
+}
+
+impl Interval {
+    fn observe(&mut self, t: &mut Trend, at: i64, used: f64, reset: Option<i64>) {
+        t.readings += 1;
+        // Never join different resets, corrections, or out-of-order samples.
+        if at < t.last_at {
+            self.samples = 0;
+            return;
+        }
+        if self.samples == 0 || reset != t.resets_at || used < t.last_used {
+            *self = Self {
+                start: at,
+                used,
+                samples: 1,
+            };
+        } else if at > t.last_at && used > t.last_used {
+            self.samples += 1;
+        }
+        (t.last_at, t.last_used, t.resets_at) = (at, used, reset);
+    }
+
+    fn pace(&self, t: &Trend, now: i64) -> Option<Pace> {
+        let reset = t.resets_at.filter(|at| *at > now)?;
+        let elapsed = t.last_at.saturating_sub(self.start);
+        if self.samples < 3
+            || elapsed < 3600
+            || now - t.last_at > 3600
+            || !(0.0..t.last_used).contains(&self.used)
+            || t.last_used >= 100.0
+        {
+            return None;
+        }
+        let rate = (t.last_used - self.used) / elapsed as f64;
+        Some(Pace {
+            since: self.start,
+            points_per_day: rate * 86400.0,
+            runs_out_at_this_pace: rate * (reset - t.last_at) as f64 >= 100.0 - t.last_used,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -1446,34 +1503,44 @@ fn grouped(
             g
         })
         .collect();
-    let mut trends: BTreeMap<(String, String), Trend> = BTreeMap::new();
+    let mut trends: BTreeMap<(String, String), (Trend, Interval)> = BTreeMap::new();
     rows(&place(store, "quota.jsonl"), |r: Reading| {
         if r.at < since || r.at > now {
             return;
         }
-        let t = trends
-            .entry((r.login, r.window))
-            .or_insert_with_key(|(login, window)| Trend {
-                login: login.clone(),
-                window: window.clone(),
-                readings: 0,
-                first_at: r.at,
-                first_used: r.used,
-                last_at: r.at,
-                last_used: r.used,
-                resets_at: r.resets_at,
-            });
-        t.readings += 1;
-        if r.at >= t.last_at {
-            (t.last_at, t.last_used, t.resets_at) = (r.at, r.used, r.resets_at);
-        }
+        let (t, interval) =
+            trends
+                .entry((r.login, r.window))
+                .or_insert_with_key(|(login, window)| {
+                    (
+                        Trend {
+                            login: login.clone(),
+                            window: window.clone(),
+                            readings: 0,
+                            first_at: r.at,
+                            first_used: r.used,
+                            last_at: r.at,
+                            last_used: r.used,
+                            resets_at: r.resets_at,
+                            pace: None,
+                        },
+                        Interval::default(),
+                    )
+                });
+        interval.observe(t, r.at, r.used, r.resets_at);
     });
     Summary {
         request: None,
         since,
         by,
         groups,
-        quota: trends.into_values().collect(),
+        quota: trends
+            .into_values()
+            .map(|(mut t, interval)| {
+                t.pace = interval.pace(&t, now);
+                t
+            })
+            .collect(),
     }
 }
 
@@ -1587,6 +1654,12 @@ pub fn text(s: &Summary) -> String {
         }
         if let Some(at) = t.resets_at.filter(|at| *at > crate::now()) {
             line += &format!(", resets in {}", crate::billing::span(at - crate::now()));
+        }
+        if let Some(pace) = &t.pace {
+            line += &format!(", {:.1} points/day across login", pace.points_per_day);
+            if pace.runs_out_at_this_pace {
+                line += " (would run out before reset at this pace)";
+            }
         }
         out.push(line);
     }
@@ -2242,6 +2315,20 @@ mod tests {
             (t[0].readings, t[0].first_used, t[0].last_used),
             (2, 40.0, 55.0)
         );
+        assert!(t[0].pace.is_none());
+        q.windows.truncate(1);
+        for (ago, used) in [(7200, 25.0), (3600, 45.0), (1, 85.0)] {
+            q.observed_at = now - ago;
+            q.windows[0].used_percent = used;
+            read(&store, "shared", &q);
+        }
+        let pace = || summary(&store, WEEK, By::Login).quota.pop().unwrap().pace;
+        let p = pace().unwrap();
+        assert!(p.runs_out_at_this_pace && p.since == now - 7200);
+        q.observed_at = now;
+        q.windows[0].used_percent = 83.0;
+        read(&store, "shared", &q);
+        assert!(pace().is_none());
         // At the cap the file is moved aside and a new one starts.
         run.id = "r3".into();
         let file = store.usage().join("runs.jsonl");

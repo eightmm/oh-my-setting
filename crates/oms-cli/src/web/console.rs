@@ -172,7 +172,7 @@ fn conflict(why: &str) -> Refusal {
     Refusal::new(StatusCode::CONFLICT, "terminal", why)
 }
 
-fn directory(root: &Path) -> Result<(u64, u64), Refusal> {
+pub(super) fn directory(root: &Path) -> Result<(u64, u64), Refusal> {
     let meta = root
         .metadata()
         .map_err(|_| conflict("project directory unavailable"))?;

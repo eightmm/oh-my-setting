@@ -120,6 +120,88 @@ fn another(rig: &Rig, web: &Web, flags: &[&str]) -> Web {
 }
 
 #[test]
+fn direct_tasks_require_a_private_preview_and_never_call_pi() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 50, RunStatus::Succeeded));
+    let web = terminals(&rig);
+    let control = another(&rig, &web, &["--control"]);
+    let other = another(&rig, &web, &["--control", "--terminal"]);
+    let path = format!("/api/v1/projects/{}/direct", project(&web, &rig));
+    let post = |w: &Web, b: &Value| w.send("POST", &path, &w.ours(), &b.to_string());
+    let ask =
+        json!({"action":"preview", "provider":"claude", "task":"private question", "write":false});
+    assert_eq!(post(&control, &ask).status, 403);
+    assert_eq!(web.send("POST", &path, "", &ask.to_string()).status, 403);
+    for (name, value) in [
+        ("provider", "pi"),
+        ("cwd", "/"),
+        ("paid", "claude"),
+        ("previous", "r1"),
+        ("verify", "true"),
+    ] {
+        let mut bad = ask.clone();
+        bad[name] = value.into();
+        assert!(post(&web, &bad).status >= 400);
+    }
+    let perform = |input: &Value| {
+        let n = rig.model_calls().len();
+        let preview = post(&web, input);
+        assert_eq!(preview.status, 200, "{}", preview.body);
+        assert!(preview.json()["room"]["remaining"].is_string());
+        let start = json!({"action":"start","ticket":preview.json()["ticket"]});
+        assert_eq!(post(&other, &start).status, 409);
+        assert_eq!(rig.model_calls().len(), n);
+        let answer = post(&web, &start);
+        assert_eq!(answer.status, 202, "{}", answer.body);
+        let id = answer.json()["run"].as_str().unwrap().to_owned();
+        eventually("direct task ended", || {
+            store.load(&id).is_ok_and(|r| !r.status.is_live())
+        });
+        let r = store.load(&id).unwrap();
+        assert_eq!(r.status, RunStatus::Succeeded, "{:?}", r.error);
+        assert_eq!(post(&web, &start).status, 409);
+        assert_eq!(rig.model_calls().len(), n + 1);
+        assert_eq!(json!(r.provider), input["provider"]);
+        r
+    };
+    let first = perform(&ask);
+    let mut next = ask.clone();
+    next["previous"] = first.id.clone().into();
+    next["task"] = "only the correction".into();
+    assert_eq!(perform(&next).continues, Some(first.id));
+    let patch = perform(
+        &json!({"action":"preview","provider":"agy","task":"FAKE=edit", "write":true, "verify":"test -f made-by-agy"}),
+    );
+    assert!(patch.patch.is_some() && patch.verified.unwrap().passed);
+    let mut handoff = json!({"action":"preview", "provider":"claude", "previous":patch.id,
+        "task":"extend the change FAKE=edit", "write":true});
+    assert_eq!(post(&web, &handoff).status, 400);
+    handoff["verify"] = "test -f made-by-agy && test -f made-by-claude".into();
+    let after = perform(&handoff);
+    assert!(after.verified.unwrap().passed);
+    assert_eq!(after.continues.as_ref(), Some(&patch.id));
+    assert_eq!(after.request_root, patch.request_root);
+    assert!(!rig.repo.join("made-by-agy").exists());
+    assert!(!rig.repo.join("made-by-claude").exists());
+    let n = rig.model_calls().len();
+    let preview = post(&web, &ask);
+    assert_eq!(preview.status, 200);
+    rig.config("[routing]\npreference = 'local-only'\n");
+    assert_eq!(
+        post(
+            &web,
+            &json!({"action":"start","ticket":preview.json()["ticket"]})
+        )
+        .status,
+        400
+    );
+    assert_eq!(rig.model_calls().len(), n);
+    let log = rig.read(ACTIONS);
+    assert!(!log.contains("private question") && !log.contains("test -f"));
+}
+
+#[test]
 fn adding_a_project_requires_host_authority_and_reuses_the_exact_directory() {
     let rig = Rig::new();
     let web = terminals(&rig);

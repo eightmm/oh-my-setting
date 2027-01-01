@@ -100,8 +100,26 @@ const text = (body: string, run?: Run, next: Next[] = []): AgentToolResult<{ id?
 	details: run ? { id: run.id, state: run.status, next_actions: next, run } : next.length ? { next_actions: next } : {},
 });
 
+/** A native Pi conversation with the web socket, billing guard and receipts only. */
+function connected(pi: ExtensionAPI): void {
+	let context: ExtensionContext | undefined;
+	const warn = (text: string) => context?.ui.notify(text, "warning");
+	const core = new Core({
+		onNotice: () => {}, // This client never starts agents or subscribes to jobs.
+		onLost: warn, onSkew: warn,
+		onRecovered: count => warn(`${count} earlier agent run(s) interrupted. Check OMS runs.`),
+	});
+	meter(pi, core);
+	const barred = guard(pi, core);
+	pi.on("session_start", (_, ctx) => { context = ctx; });
+	pi.on("session_shutdown", () => { context = undefined; return core.close(); });
+	chat(pi, core, { session: () => context?.sessionManager.getSessionId(), barred, busy: () => false, connectedOnly: true });
+}
+
 export default function oms(pi: ExtensionAPI): void {
 	const kept = shelf[KEPT];
+	// A reload must never abandon a live worker or its pending delivery.
+	if (!kept && process.env.OMS_PI_CONNECTED === "1") return connected(pi);
 	delete shelf[KEPT];
 	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */

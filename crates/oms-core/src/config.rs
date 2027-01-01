@@ -1191,6 +1191,16 @@ impl Project {
         self.deny_machines.iter().any(|m| m == "*" || m == machine)
     }
 
+    /// The service reached through Pi, not the vendor of the selected model.
+    pub(crate) fn pi_service(inner: &str) -> Option<&'static str> {
+        match inner {
+            "openai-codex" | "openai" => Some("codex"),
+            "anthropic" => Some("claude"),
+            "google-ai-ultra" | "google" | "google-vertex" => Some("agy"),
+            _ => None,
+        }
+    }
+
     /// Whether the code may not go to this model, whatever the account. Pi reaches some vendors whose
     /// own CLI may be denied; that counts as well.
     pub fn denies(&self, provider: &str, model: &str) -> bool {
@@ -1199,12 +1209,7 @@ impl Project {
             name == provider
                 || provider == "pi"
                     && (name.strip_prefix("pi/") == Some(inner)
-                        || matches!(
-                            (name.as_str(), inner),
-                            ("codex", "openai-codex" | "openai")
-                                | ("claude", "anthropic")
-                                | ("agy", "google-ai-ultra" | "google" | "google-vertex")
-                        ))
+                        || Self::pi_service(inner) == Some(name.as_str()))
         })
     }
 }
