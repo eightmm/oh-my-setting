@@ -32,6 +32,19 @@ Pi can work directly or bring in another agent as it learns more. A write worker
 | “Keep fixing this until the tests pass.” | A [goal](docs/architecture.md#a-goal) tracks the checks you approve, not just the model's claim. |
 | “Run this benchmark on the lab server.” | OMS uses a [registered machine](docs/machines.md) and records the code and the machine alongside the result. |
 
+### Choose who does the work
+
+- For work already in your Pi conversation, stay there. For a lighter new Pi session with the OMS extension installed, `OMS_PI_CONNECTED=1 pi` keeps web messages, the billing guard and usage receipts, without the OMS prompt, tools, commands or Hub. Pi still owns its model and context. No automatic delegation in that session.
+- For a self-contained job, start it directly from the [project page](docs/web.md#a-task-without-a-pi-turn) or terminal. No Pi or Codex turn is needed. Use the official login of the chosen CLI, not a Claude API login in Pi.
+
+```sh
+oms run --preference subscription-only --provider claude 'Review the parser. Cite the failing case.'
+oms run --preference subscription-only --provider agy --action delegate --write --verify 'npm test' 'Fix the parser and add a regression test.'
+oms run --preference subscription-only --continue RUN_ID 'Keep the fix. Cover empty input too.'
+```
+
+Use a short correction on the same run instead of sending all the files again. Review patches before applying them. `oms status --usage --days 1 --by login` shows shared plan readings separately from worker use.
+
 ### From the terminal
 
 Preview the route without calling a model, then run the review when ready:

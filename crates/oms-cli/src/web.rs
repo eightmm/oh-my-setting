@@ -34,6 +34,7 @@ use tokio::{
 mod act;
 mod api;
 mod console;
+mod direct;
 mod files;
 mod front;
 mod http;

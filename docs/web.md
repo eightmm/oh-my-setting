@@ -31,6 +31,32 @@ to `systemd-run --user`, adding your trusted Pi and Node directories if installe
 Check `pi --version`, `node --version` and `tmux -V` with that path before starting the service.
 Do not add project directories or an empty path component.
 
+## A task without a Pi turn
+
+With a **terminal** grant, open a local project's **Direct task…**. Choose a CLI
+login, optionally name a model as listed by `oms models`, and describe the whole
+job. This is a one-shot worker, not a simulated chat or a new Pi session. It uses
+that CLI's own subscription, not Pi's authentication. A listed login need not be
+ready. **Preview** may check its login, models and limits but sends no task to a
+model. Check the selected route, reported limiting window (if any), access and
+text before **Start task**. No other account is substituted. An isolated patch
+can include a check command; both the check and the worker run away from your
+working tree. Review the result before applying. A successful exit alone is not
+proof that the answer or patch is right.
+
+A confirmation belongs to this browser login and project directory for two
+minutes and works once. Admission is checked again. If the connection breaks,
+look at the project's runs before submitting anything again. Restart the server
+after changing settings. A server shutdown can interrupt unfinished work.
+
+From a successful direct run use **Continue task…** for a short correction.
+Use the same access. Reads stay on the same login and require a resumable
+session. For patches you can change accounts explicitly: the next worker may
+receive files, the earlier task and report, **not** the other provider's private
+conversation. Re-enter the check when continuing a checked patch. Neither
+running nor continuing applies the result. A failed run may have a partial
+patch; inspect it rather than silently starting over.
+
 ## What Overview shows
 
 First what waits for you, then how much is left in each plan: a card for each login, a line for

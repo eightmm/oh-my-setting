@@ -242,6 +242,8 @@ export interface ChatHost {
 	session(): string | undefined;
 	/** Why OMS would stop a request to Pi's model now. */
 	barred(ctx: ExtensionContext): Promise<string | undefined>;
+	/** No model-facing OMS tools are registered. */
+	connectedOnly?: boolean;
 	/** A handoff is under way. */
 	busy(): boolean;
 }
@@ -669,6 +671,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			return { ...error("elsewhere", "another conversation is open here"), ...(was ? { was: { state: was.state, why: was.why } } : {}) };
 		}
 		if (closing) return error("failed", "Pi is closing");
+		if (host.connectedOnly && (ask.op === "peer" || ask.op === "swarm" || ask.op === "tell")) return error("unsupported", "this Pi only connects to the web");
 		if (ask.op === "swarm") {
 			if (ask.boot !== self.boot) return error("elsewhere", "Pi changed");
 			const current = () => { if (closing || gone() || host.session() !== ask.session) throw Error("Conversation changed"); };

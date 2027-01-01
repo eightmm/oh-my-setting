@@ -1783,6 +1783,8 @@ dialog::backdrop { background: rgb(0 0 0 / .45); }
 @media (pointer: coarse) { .quick-hint { display: none; } }
 #ask { width: min(560px, 92vw); overflow-wrap: anywhere; }
 #ask > * { margin: 10px 0; }
+#ask fieldset { min-width: 0; }
+#ask fieldset :is(input, select) { max-width: 100%; }
 #ask > :is(:first-child, :last-child) { margin: 0; }
 #ask > .tools { justify-content: flex-end; margin-top: 16px; }
 #ask .files { max-height: 34vh; background: var(--raise); }
