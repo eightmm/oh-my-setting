@@ -191,6 +191,33 @@ fn direct_tasks_require_a_private_preview_and_never_call_pi() {
     assert_eq!(after.request_root, patch.request_root);
     assert!(!rig.repo.join("made-by-agy").exists());
     assert!(!rig.repo.join("made-by-claude").exists());
+    // A correction keeps the check of its criteria. One that did not run is named by the
+    // preview alone, which starts that command or nothing.
+    let check = handoff["verify"].take();
+    handoff.as_object_mut().unwrap().remove("verify");
+    handoff["previous"] = after.id.into();
+    rig.break_bwrap();
+    let unchecked = perform(&handoff);
+    assert!(unchecked.verified.is_none());
+    handoff["previous"] = unchecked.id.clone().into();
+    let preview = post(&web, &handoff);
+    assert_eq!(preview.json()["verify"], check, "{}", preview.body);
+    let page = web.get(&format!("/api/v1/runs/{}", unchecked.id));
+    assert_eq!(page.json()["run"]["verify_pending"], true);
+    assert!(!page.body.contains("test -f"), "{}", page.body);
+    let mut changed = unchecked.clone();
+    changed.pending_verify = Some("true".into());
+    save(&store, &changed);
+    let start = json!({"action":"start","ticket":preview.json()["ticket"]});
+    let n = rig.model_calls().len();
+    let refused = post(&web, &start).body;
+    assert!(refused.contains("keeps the original"), "{refused}");
+    assert_eq!(rig.model_calls().len(), n);
+    let mut plain = unchecked;
+    plain.acceptance = None;
+    save(&store, &plain);
+    handoff.as_object_mut().unwrap().remove("acceptance");
+    assert_eq!(post(&web, &handoff).status, 400);
     let n = rig.model_calls().len();
     let preview = post(&web, &ask);
     assert_eq!(preview.status, 200);

@@ -437,6 +437,7 @@ const PARTS = {
     const project = (await t.api('/projects')).projects.find(p => p.root === at).id;
     const go = name => page.getByRole('button', { name, exact: true }).click({ timeout: 5000 });
     const runs = () => readdirSync(join(home.state, 'runs')).filter(id => /^r/.test(id));
+    const criteria = `include the new file${' and leave the price rules alone'.repeat(40)}`;
     for (const [index, login, task] of [[0, 'claude', 'look'], [1, 'claude', 'correct one thing'], [2, 'agy', 'FAKE=edit']]) {
       if (index === 2) await page.setViewportSize({ width: 360, height: 800 });
       if (index !== 1) await t.go(`#/project/${project}`);
@@ -451,7 +452,13 @@ const PARTS = {
       await dialog.locator('textarea').fill(index === 2 ? `Add a regression test for the first eligible day without changing the price rules. ${task}` : task);
       if (index === 2) {
         await dialog.getByRole('checkbox').check();
-        await dialog.getByLabel('Acceptance criteria').fill('include the new file');
+        const written = await dialog.locator('textarea').inputValue();
+        await dialog.locator('textarea').fill(''); await dialog.getByLabel('Acceptance criteria').fill(criteria);
+        let asked = 0; const no = d => { asked++; return d.dismiss(); };
+        page.on('dialog', no); await page.keyboard.press('Escape'); await sleep(200); page.off('dialog', no);
+        ok('Escape asks before written criteria are dropped', asked === 1 && await dialog.isVisible(), String(asked));
+        if (!await dialog.isVisible()) return [home];
+        await dialog.locator('textarea').fill(written);
         await go('Preview');
         await t.until('acceptance requires a check', () => dialog.getByText('Enter the offline check for this patch.').isVisible());
         await dialog.getByPlaceholder('optional check in the copy').fill('test -f made-by-agy');
@@ -472,6 +479,9 @@ const PARTS = {
       }
       await go('Preview');
       await t.until('the account is previewed', async () => (await dialog.locator('strong').innerText()).startsWith(login));
+      const seen = name => dialog.getByRole('button', { name, exact: true }).evaluate(b => { const a = b.getBoundingClientRect(), d = b.closest('dialog').getBoundingClientRect(); return a.top >= d.top && a.bottom <= d.bottom + 1; });
+      const focused = () => page.evaluate(() => document.activeElement.textContent);
+      ok('Start is in sight, and the focus is beside it', await seen('Start task') && await focused() === 'Edit', await focused());
       ok('preview wraps inside the dialog', await dialog.evaluate(d => d.scrollWidth <= d.clientWidth + 1));
       ok('no model before confirmation', runs().length === 1 + index);
       if (index === 0) {
@@ -481,8 +491,9 @@ const PARTS = {
         t.quiet = true;
         await go('Start task');
         await t.until('a refused start is told', async () => (await dialog.innerText()).includes('preview expired'));
+        ok('the focus is on Edit again', await focused() === 'Edit', await focused());
         await page.unroute(path); t.quiet = false;
-        await go('Edit').catch(() => {});
+        await page.keyboard.press('Enter');
         const field = dialog.locator('textarea');
         ok('the written task can be used again', await field.isEnabled() && await field.inputValue() === task);
         await go('Preview');
@@ -496,9 +507,15 @@ const PARTS = {
       ok('only one addressed run', runs().length === 2 + index && row.provider === login && !!row.continues === (index === 1));
       if (index === 2) {
         ok('the change awaits review', !!row.patch && !existsSync(join(at, 'made-by-agy')));
-        ok('the approved criteria reached the core', row.acceptance === 'include the new file');
-        const state = sandbox ? /Patch ready for review/ : /Not complete: not_checked/;
+        ok('the approved criteria reached the core', row.acceptance === criteria);
+        const state = sandbox ? /Patch ready for review/ : /Not complete: its check did not run/;
         await t.until('reviewable is separate from worker exit', () => page.getByText(state).isVisible());
+        ok('long criteria can be read to their end', await page.locator('header > .task').filter({ hasText: 'Acceptance criteria' }).evaluate((e) => e.scrollHeight <= e.clientHeight + 1 || getComputedStyle(e).overflowY === 'auto'));
+        // The server takes no other check for these criteria, so the preview names it, also one that did not run.
+        await go('Continue task…');
+        await dialog.locator('textarea').fill('FAKE=edit again');
+        await go('Preview');
+        await t.until('a correction keeps its check', async () => (await dialog.locator('strong').count()) === 1 && (await dialog.innerText()).includes('test -f made-by-agy'));
       }
     }
     return [home];
@@ -1996,6 +2013,12 @@ esac
     await box.fill('Keep offline draft');
     await grid.locator(':scope > .talk .top [data-tab=agents]').click();
     await t.until('agents available before going offline', () => grid.locator('.console').isVisible());
+    await page.emulateMedia({ forcedColors: 'active' });
+    ok('the colours of the system still tell which pane is shown', await grid.locator('.split-tabs').evaluate(el => {
+      const looks = on => getComputedStyle(el.querySelector(`button[aria-pressed=${on}]`)).backgroundColor;
+      return looks(true) !== looks(false);
+    }));
+    await page.emulateMedia({ forcedColors: 'none' });
     const notice = page.locator('main > [data-key=lost] .note');
     t.offline = true;
     await page.context().setOffline(true);
@@ -4107,7 +4130,9 @@ esac
     cut.all = true;
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await t.until("the page knows that it has no connection", async () => (await page.locator("#app").innerText()).includes("No connection"), 8000);
-    cut.all = cut.pictures = false;
+    cut.all = false;
+    await t.until("the connection is back", async () => !(await page.locator("#app").innerText()).includes("No connection"), 40_000);
+    await sleep(500); cut.pictures = false; // for the pictures a little later
     await t.until("the picture comes when the connection is back", async () => await seen(big.locator("img")) && await seen(small), 12000);
     ok("and the words go", !(await big.innerText()).includes("Could not load") && await big.locator("img").isVisible());
     return [home, f];
@@ -4347,6 +4372,9 @@ esac
     await t.until('a second save finds no connection', async () => away === 2 && await area.isEditable());
     away = 0; await area.fill('two\n'); await choose('Save to project');
     await t.until('the next save goes through', told('Saved a.txt'));
+    await area.fill('by keys\n'); await area.press('Tab'); await page.keyboard.press('Enter'); await t.until('a save by keys', async () => readFileSync(file, 'utf8') === 'by keys\n');
+    await t.until('leaves the focus in the text', async () => await area.isEditable() && await area.evaluate((e) => e === document.activeElement), 3000);
+    await area.fill('two\n'); await choose('Save to project'); await t.until('saved again', async () => readFileSync(file, 'utf8') === 'two\n');
     ok('with the newest text', readFileSync(file, 'utf8') === 'two\n');
     writeFileSync(file, 'of somebody else\n'); await area.fill('three\n'); await choose('Save to project');
     await t.until('a file changed elsewhere is told, with a way to keep the text', told('Copy your text'));
@@ -7295,6 +7323,14 @@ esac
     ok("a link says where it leads", (await t.text('.entries a[href="https://docs.example.invalid/a?b=1"]')) === "the guide docs.example.invalid");
     await t.until("the end is followed still", async () => (await t.gap()) < 5);
     await t.look("written");
+    // On paper nothing stands over the lines of each sheet, and no line of code is cut.
+    const screen = page.viewportSize(); await page.setViewportSize({ width: 794, height: 1123 }); await page.emulateMedia({ media: "print" });
+    const onPaper = () => page.evaluate(() => [[...document.querySelectorAll("body *")].filter((e) => e.checkVisibility() && getComputedStyle(e).position === "fixed").map((e) => e.className),
+      [...document.querySelectorAll(".report pre")].filter((e) => e.scrollWidth > e.clientWidth).length]);
+    ok("a printed chat is whole", JSON.stringify(await onPaper()) === "[[],0]", JSON.stringify(await onPaper()));
+    await t.go("#/projects");
+    ok("and so is another page", JSON.stringify(await onPaper()) === "[[],0]", JSON.stringify(await onPaper()));
+    await page.emulateMedia({ media: null }); await page.setViewportSize(screen); await t.go("#/session/s-open"); await t.says("The energy");
     // The colours of code, on what is behind them.
     for (const colorScheme of ["light", "dark"]) {
       await page.emulateMedia({ colorScheme });

@@ -146,7 +146,7 @@ impl Previews {
             } => (provider, model, task, *write, previous, verify, acceptance),
         };
         let task = super::talk::words(task)?;
-        let verify = verify.as_deref().map(super::talk::words).transpose()?;
+        let mut verify = verify.as_deref().map(super::talk::words).transpose()?;
         if verify.as_ref().is_some_and(|v| !write || v.len() > 4096) {
             return Err(Refusal::bad("checks only for patches, up to 4 KiB"));
         }
@@ -158,6 +158,10 @@ impl Previews {
         let mode = if write { Mode::Write } else { Mode::ReadOnly };
         if let Some(run) = previous {
             let old = manager.get(run).map_err(refused)?;
+            // Its criteria stand, and their check with them. Only the preview names it.
+            if verify.is_none() && old.acceptance.is_some() {
+                verify = old.kept_check().cloned();
+            }
             if verify.is_none() && (old.pending_verify.is_some() || old.verified.is_some()) {
                 return Err(Refusal::bad(
                     "enter a check explicitly to continue a checked patch",
@@ -201,6 +205,7 @@ impl Previews {
         req.model = Some(choice.model.id.clone());
         req.effort = choice.effort.clone();
         req.requirements.route_id = Some(choice.identity(status));
+        let verify = req.verify.clone();
         let room = status.quota.as_ref().and_then(|q| {
             let group = choice.model.quota_group.as_deref();
             let w = q.fullest(group, oms_core::now())?;
@@ -221,7 +226,7 @@ impl Previews {
         });
         Ok((
             StatusCode::OK,
-            json!({"ticket":ticket,"provider":provider,"model":choice.model.id,"effort":choice.effort,"reasons":choice.reasons,"room":room}),
+            json!({"ticket":ticket,"provider":provider,"model":choice.model.id,"effort":choice.effort,"reasons":choice.reasons,"room":room,"verify":verify}),
         ))
     }
 }

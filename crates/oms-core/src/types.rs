@@ -877,6 +877,13 @@ impl RunRecord {
         }
     }
 
+    /// The check that a correction under the same criteria runs again, if it was kept whole.
+    pub fn kept_check(&self) -> Option<&String> {
+        let ran = self.verified.as_ref().map(|v| &v.command);
+        let check = self.pending_verify.as_ref().or(ran);
+        check.filter(|c| !c.contains(crate::scrub::MARK))
+    }
+
     /// About the submitted patch, not approval or the state of the user's tree.
     pub fn handoff(&self) -> Option<&'static str> {
         self.acceptance.as_ref()?;

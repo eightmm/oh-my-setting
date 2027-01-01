@@ -35,6 +35,12 @@ export function direct(project, run, name = project) {
   const check = h('input', { placeholder: tr('optional check in the copy', '복사본에서 실행할 검사 (선택)') });
   const criteria = h('input', { placeholder: tr('optional; requires a check', '선택 사항 · 검사 필요'), maxlength: 4096 });
   const acceptance = run?.acceptance;
+  // The server takes no other check with the same criteria, and names it in the preview.
+  if (acceptance) {
+    check.value = run.verified?.command ?? '';
+    check.placeholder = tr('the first check, shown in the preview', '처음 검사 그대로 · 미리보기에 표시');
+    check.readOnly = true;
+  }
   const goal = tr('Acceptance criteria', '완료 조건');
   const label = (title, input) => h('p', null, h('label', null, title, ' ', input));
   const status = h('div', { role: 'status' });
@@ -54,7 +60,7 @@ export function direct(project, run, name = project) {
   dialog.showModal();
   const here = () => dialog.open && dialog.contains(fields);
   let sending = false;
-  keeps(dialog, () => here() && !sending && task.value.trim());
+  keeps(dialog, () => here() && !sending && [task, check, criteria].some(f => !f.readOnly && f.value.trim()));
   const failed = e => status.replaceChildren(note('bad', e.message));
   preview.disabled = true;
   act(path, { action: 'logins' }).then(({ logins }) => {
@@ -68,13 +74,15 @@ export function direct(project, run, name = project) {
   async function review() {
     if (!provider.value || !task.value.trim()) return status.replaceChildren(note('warn', tr('Choose an account and enter a task.', '계정을 선택하고 작업을 입력하세요.')));
     const required = write.checked && (acceptance || criteria.value.trim()) || undefined;
-    if (required && !check.value.trim()) return status.replaceChildren(note('warn', tr('Enter the offline check for this patch.', '패치의 오프라인 검사 명령을 입력하세요.')));
+    if (required && !acceptance && !check.value.trim()) return status.replaceChildren(note('warn', tr('Enter the offline check for this patch.', '패치의 오프라인 검사 명령을 입력하세요.')));
     fields.disabled = preview.disabled = true;
     const edit = () => { fields.disabled = preview.disabled = false; actions.replaceChildren(cancel, preview); status.replaceChildren(); };
+    // The focus goes to Edit, which brings Start into view: a held Enter must not start anything.
+    const change = button(tr('Edit', '수정'), () => { edit(); task.focus(); });
     status.replaceChildren(tr('Checking…', '확인 중…'));
     try {
       const plan = await act(path, { action: 'preview', provider: provider.value, model: model.value.trim() || undefined,
-        task: task.value, write: write.checked, acceptance: required, verify: write.checked && check.value.trim() || undefined, previous: run?.id });
+        task: task.value, write: write.checked, acceptance: required, verify: write.checked && !acceptance && check.value.trim() || undefined, previous: run?.id });
       if (!here()) return;
       const room = plan.room;
       status.replaceChildren(h('strong', null, [plan.provider, plan.model, plan.effort].filter(Boolean).join(' · ')),
@@ -82,7 +90,7 @@ export function direct(project, run, name = project) {
           room.kept && tr('last known', '이전 기록')].filter(Boolean).join(' · ') : tr('Remaining quota unknown', '남은 한도 미확인')),
         note('quiet', plan.reasons.join(' · ')), note(write.checked ? 'warn' : 'quiet',
           write.checked ? tr('Isolated patch', '격리 패치') : tr('Read only', '읽기 전용'),
-          write.checked && check.value.trim() ? ` · ${check.value.trim()}` : ''), h('pre.lines', null, task.value),
+          plan.verify ? ` · ${plan.verify}` : ''), h('pre.lines', null, task.value),
         required ? h('pre.lines', null, `${goal}: ${required}`) : '');
       const start = button(tr('Start task', '작업 시작'), async () => {
         sending = true;
@@ -97,11 +105,13 @@ export function direct(project, run, name = project) {
         } catch (e) {
           failed(e);
           status.append(note('warn', tr('Check runs before submitting again.', '다시 요청하기 전에 실행 목록을 확인하세요.')));
-          actions.append(cancel, button(tr('Edit', '수정'), edit));
+          actions.append(cancel, change);
+          change.focus();
         } finally { sending = false; dialog.removeEventListener('cancel', wait); }
       });
-      actions.replaceChildren(button(tr('Edit', '수정'), edit), start);
-    } catch (e) { edit(); failed(e); }
+      actions.replaceChildren(change, start);
+      change.focus();
+    } catch (e) { edit(); failed(e); preview.focus(); }
   }
 }
 
@@ -110,10 +120,21 @@ function names(all) {
   return all.slice(0, NAMED).join(", ") + (more > 0 ? tr(` and ${count(more)} more`, ` 외 ${count(more)}개`) : "");
 }
 
+/// What a run with criteria still lacks.
+export const lacks = ({ submission }) => ({
+  blocked: tr('its worker met a blocker', '작업자가 막힌 부분이 있습니다'),
+  check_failed: tr('its check failed', '검사에 실패했습니다'),
+  incomplete_patch: tr('the patch leaves out some changes', '패치에 빠진 변경이 있습니다'),
+  no_patch: tr('there is no patch', '패치가 없습니다'),
+  not_checked: tr('its check did not run', '검사가 실행되지 않았습니다'),
+  unchanged: tr('the correction changed nothing', '수정에서 바뀐 것이 없습니다'),
+  worker_failed: tr('its worker failed', '작업자가 실패했습니다'),
+})[submission] ?? submission;
+
 /// What the user has to know of a patch before it goes into the files.
 function patchStatus(run) {
   return [
-    run.submission && run.submission !== 'reviewable' && tr(`Incomplete: ${run.submission}.`, `미완료: ${run.submission}.`),
+    run.submission && !['reviewable', 'check_failed', 'not_checked'].includes(run.submission) && tr(`Not complete: ${lacks(run)}.`, `미완료: ${lacks(run)}.`),
     run.verified && !run.verified.passed && tr("Its check failed.", "검사에 실패했습니다."),
     run.verify_pending && tr("Its check did not run.", "검사가 실행되지 않았습니다."),
     !run.verified && !run.verify_pending && tr("No check was asked for.", "검사를 요청하지 않았습니다."),

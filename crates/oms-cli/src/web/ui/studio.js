@@ -335,7 +335,7 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
         const sent = new Set(); // what saves put there, perhaps: their answers never came
         const save = tool("Save to project", async () => {
           if (busy || area.value === original || !confirm(tr(`Replace ${path} on the server? This changes the working tree, not the Git index.`, `서버의 ${path} 파일을 바꿀까요? 작업 폴더만 변경하며 스테이징하지 않습니다.`))) return;
-          const replacement = contents();
+          const replacement = contents(), keys = save.matches(":focus-visible");
           area.readOnly = true;
           const put = async () => {
             const failed = await run({ op: "save", path, stamp, text: replacement }, reply => {
@@ -355,6 +355,8 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
           }
           if (changed) status.textContent = tr("The file changed meanwhile and was not replaced. Copy your text, then open the file again.", "그사이 파일이 바뀌어 저장하지 않았습니다. 수정한 글을 복사한 뒤 파일을 다시 여세요.");
           area.readOnly = false;
+          // The button is off now and drops the focus. Who saves by keys goes on writing.
+          if (keys && save.disabled && area.isConnected) area.focus({ preventScroll: true });
         });
         const stage = tool("Stage this file", () => {
           if (area.value !== original) { status.textContent = tr("Save before staging.", "먼저 저장한 뒤 스테이징하세요."); return; }
