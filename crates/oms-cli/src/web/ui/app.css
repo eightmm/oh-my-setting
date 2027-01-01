@@ -1502,6 +1502,7 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
   .entries > li:not(:hover, :focus-within) .call-text > .message-action { opacity: 0; }
   .entries > li.user { position: relative; }
   .message-tools { position: absolute; z-index: 1; padding: 2px; background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 2px 8px #0001; }
+  .entries .message-tools > button { width: 30px; min-width: 0; min-height: 30px; } /* larger, they hide the last words of a reply */
   .message-tools > button:hover { color: var(--accent); background: var(--press); }
   .reply-meta .message-tools { right: 0; top: 50%; transform: translateY(-50%); }
   .entries > li:not(:hover, :focus-within) .message-tools { opacity: 0; pointer-events: none; }
@@ -1510,7 +1511,6 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
   .who .message-tools { right: 0; bottom: 100%; margin: 0; }
 }
 @media (min-width: 1001px) and (hover: hover) and (pointer: fine) {
-  .message-tools > button { width: 30px; min-height: 30px; }
   @container messages (min-width: 480px) {
     .entries > li.user { max-width: min(86%, 64ch, 100% - 112px); }
     .who .message-tools { right: 100%; top: 50%; bottom: auto; transform: translate(-6px, -50%); margin: 0; }

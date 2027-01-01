@@ -377,7 +377,7 @@ class Tab {
             "goes over the edge": told(all("button, a, select, input, textarea, h1, h2, h3, p, dd, td, summary, .state").filter((e) => (at(e).right > wide + 1 || at(e).left < -1) && !scrolled(e))),
             "is cut": told(all("button:not(.row, .fold), nav.links a, .state, .tag, h1, h2").filter((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== "contents" && getComputedStyle(e).display !== "inline")),
             "is squeezed out": told([...document.querySelectorAll(".row .state, .row b")].filter((e) => e.offsetParent && e.textContent.trim() && at(e.parentElement).width * at(e).width < 400)),
-            "is too small to touch": wide < 1000 ? told(all("button, select, textarea, input:not([type=checkbox]), nav a, a.row, summary, .head a").filter((e) => at(e).height < 40 && !e.closest(".chunk"))) : "",
+            "is too small to touch": wide < 1000 ? told(all("button, select, textarea, input:not([type=checkbox]), nav a, a.row, summary, .head a").filter((e) => at(e).height < 40 && !e.closest(".chunk") && !(e.closest(".message-tools") && matchMedia("(hover: hover) and (pointer: fine)").matches))) : "",
             "holds a word of the program": (document.body.innerText.match(/\b(undefined|NaN|null|\[object [A-Z]\w+\])/g) || []).join(),
           };
         });
@@ -6635,6 +6635,10 @@ esac
     const heights = new Set();
     for (let y = 80; y < 600; y += 20) { await page.mouse.move(400, y); await sleep(30); heights.add(await page.evaluate(() => document.documentElement.scrollHeight)); }
     ok("the mouse does not move the page of a narrow window", heights.size === 1, [...heights].join());
+    pi.say("assistant", "Every word up to the end of a line can be read. ".repeat(12)); await t.until("a long reply", async () => (await page.locator(".entries > li").last().innerText()).includes("Every word"));
+    const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
+    const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);
+    ok("and its tools leave the last line to be read", bottom - above < 11, `${bottom} ${above}`);
     return [home, f];
   },
 
@@ -7576,6 +7580,10 @@ esac
     await phone.says("Pi has it.");
     const seen = await phone.page.evaluate(() => { const [b, n] = [".write", ".top .ways"].map((s) => document.querySelector(s).getBoundingClientRect()); return [n.bottom, b.top, b.bottom, innerHeight, parseFloat(getComputedStyle(document.querySelector("textarea")).fontSize)]; });
     ok("the box is whole at the end of the window, in letters that do not zoom", seen[0] < seen[1] && seen[2] <= seen[3] && seen[4] >= 16, seen);
+    if (opt.browser === "chromium") {
+      const small = await phone.page.evaluate(() => [...document.querySelectorAll(".message-tools > button")].filter((e) => e.parentElement.offsetWidth > 1).map((e) => e.getBoundingClientRect()).map((r) => Math.round(Math.min(r.width, r.height))));
+      ok("the tools of a message are large enough for a finger", small.length > 0 && small.every((n) => n >= 40), small.join());
+    }
     if (opt.out) await phone.page.screenshot({ path: join(opt.out, "phone.png") });
     await phone.go("#/projects");
     if (opt.browser === "chromium") ok("a phone is not told of a key", !(await phone.page.getAttribute("input[type=search]", "placeholder")).includes("(/)"));
