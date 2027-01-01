@@ -620,6 +620,17 @@ pub(crate) fn plan(
         }
         return Err(refusal);
     }
+    // A zero fallback limit still allows picking the best first attempt. Keep
+    // independent review, explicit choices, quality bands and deep work intact.
+    if peers > 1 && want.profile != Profile::Deep {
+        let quick = history.map_or(peers, |recent| {
+            slow_last(&mut choices[..peers], recent.evidence(), kind)
+        });
+        let main = want
+            .main_provider
+            .filter(|_| want.action == Action::Delegate && pref != Preference::QualityFirst);
+        prefer_headroom(&mut choices[..quick], statuses, main);
+    }
     let keep = 1 + cfg.limits.max_fallbacks;
     let mut cut = choices.split_off(keep.min(choices.len()));
     // A local last resort appended below must still take its server/group slots.
@@ -637,12 +648,6 @@ pub(crate) fn plan(
             // Preserve the existing no-plan-cost last resort.
             choices.push(cut.remove(at));
         }
-    }
-    if peers > 1 && want.profile != Profile::Deep {
-        let quick = history.map_or(peers, |recent| {
-            slow_last(&mut choices[..peers], recent.evidence(), kind)
-        });
-        prefer_headroom(&mut choices[..quick], statuses);
     }
     let others = cut.into_iter().map(|c| Excluded {
         reason: Failure::new(
@@ -689,22 +694,49 @@ fn reliable(quota: &crate::quota::Quota, group: Option<&str>, now: i64) -> bool 
 }
 
 /// Break a material tie only inside the admitted subscription peer set.
-fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
+fn prefer_headroom(peers: &mut [Choice], statuses: &[Status], main: Option<&str>) {
+    if peers.len() < 2 {
+        return;
+    }
     let now = crate::now();
-    let used = |c: &Choice| {
-        let quota = statuses
-            .iter()
-            .find(|s| s.id == c.provider)?
-            .quota
-            .as_ref()?;
+    let login = |c: &Choice| statuses.iter().find(|s| s.id == c.provider);
+    let room = |c: &Choice| {
+        let quota = login(c)?.quota.as_ref()?;
         let group = c.model.quota_group.as_deref();
         if !reliable(quota, group, now) {
             return None;
         }
         let used = quota.fullest(group, now)?.used_percent;
-        (0.0..=100.0).contains(&used).then_some(used)
+        let mut last = Some(0);
+        for w in quota.active(group, now) {
+            if w.cause().is_some() || !(0.0..=100.0).contains(&w.used_percent) {
+                return None;
+            }
+            last = last.zip(w.resets_at).map(|(a, b)| a.max(b));
+        }
+        Some((used, last.map(|t| t.saturating_sub(now))))
     };
-    let Some(first) = used(&peers[0]) else { return };
+    // Service affinity is not proof of a shared account. Only promote a
+    // different CLI with measured room, never an unknown or retained reading.
+    let mut peers = peers;
+    if let Some(service) = main.and_then(|m| Project::pi_service(m.split('/').next()?)) {
+        let other = |c: &Choice| {
+            login(c).is_some_and(|s| s.provider != service && s.provider != "pi")
+                && room(c).is_some_and(|(used, _)| used < 70.0)
+        };
+        if login(&peers[0]).is_some_and(|s| s.provider == service) && peers.iter().any(other) {
+            peers.sort_by_key(|c| !other(c));
+            peers[0].reasons.push(format!(
+                "spare the main model's {service} service among equal plans"
+            ));
+            let n = peers.partition_point(other);
+            peers = &mut peers[..n];
+        }
+    }
+    let used = |c: &Choice| room(c).map(|r| r.0);
+    let Some((first, reset)) = room(&peers[0]) else {
+        return;
+    };
     let Some(best) = peers[1..]
         .iter()
         .try_fold(first, |best, c| Some(best.min(used(c)?)))
@@ -722,6 +754,20 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status]) {
         peers[0].reasons.push(format!(
             "quota: at least {GAP} percentage points more remaining than {previous} among equal plans"
         ));
+    } else if let Some(reset) = reset {
+        // A five-hour refresh alone says nothing about a weekly cap. Compare
+        // the last applicable resets, without estimating a per-task debit.
+        let sooner = |c: &Choice| {
+            matches!(room(c), Some((n, Some(t))) if n < 70.0 && n - first < GAP
+                && t <= 2 * 86_400 && t <= reset / 2)
+        };
+        if peers.iter().any(sooner) {
+            peers.sort_by_key(|c| !sooner(c));
+            peers[0].reasons.push(
+                "quota: all applicable windows reset within two days and at least twice as soon"
+                    .into(),
+            );
+        }
     }
 }
 
@@ -1616,12 +1662,56 @@ mod tests {
         .unwrap();
         assert_eq!(p.choices[0].model.id, "opus");
         assert_eq!(p.choices[0].effort.as_deref(), Some("high"));
-        // Delegated work has no such preference.
+        // No measured room on another service: keep the configured order.
         let w = Want {
             main_provider: Some("openai-codex"),
             ..want(Action::Delegate)
         };
         assert_eq!(ids(&go(&w, &all()).unwrap())[0], "codex");
+    }
+
+    #[test]
+    fn spare_the_main_service_only_for_interchangeable_new_delegations() {
+        let mut s = all();
+        let mut w = want(Action::Delegate);
+        w.main_provider = Some("openai-codex/any");
+        s[1] = used(s[1].clone(), 55.0);
+        let pick = |w: &Want<'_>, s: &[Status]| go(w, s).unwrap().choices.remove(0);
+        assert_eq!(pick(&w, &s).provider, "claude");
+        let mut cfg = Config::default();
+        cfg.limits.max_fallbacks = 0;
+        let p = plan(&w, &s, &cfg, &Project::default(), &|_| false).unwrap();
+        assert_eq!(ids(&p), ["claude"]);
+        s[1].quota.as_mut().unwrap().kept = true;
+        assert_eq!(pick(&w, &s).provider, "codex");
+        s[1] = used(s[1].clone(), 71.0);
+        assert_eq!(pick(&w, &s).provider, "codex");
+        s[1] = used(s[1].clone(), 10.0);
+        w.main_provider = Some("local/openai-codex");
+        assert_eq!(pick(&w, &s).provider, "codex");
+        w.main_provider = Some("openai-codex/any");
+        w.profile = Profile::Deep;
+        assert_eq!(pick(&w, &s).provider, "codex");
+        w.provider = Some("codex");
+        w.profile = Profile::Balanced;
+        assert_eq!(pick(&w, &s).provider, "codex");
+    }
+
+    #[test]
+    fn all_applicable_limits_must_refresh_sooner() {
+        let now = crate::now();
+        let mut s = all();
+        for (item, hours) in s.iter_mut().zip([158, 37, 110]) {
+            *item = used(item.clone(), 31.0);
+            item.quota.as_mut().unwrap().windows[0].resets_at = Some(now + hours * 3600);
+        }
+        let pick = |s: &[Status]| go(&want(Action::Delegate), s).unwrap().choices.remove(0);
+        assert_eq!(pick(&s).provider, "claude");
+        let long = s[0].quota.as_ref().unwrap().windows[0].clone();
+        s[1].quota.as_mut().unwrap().windows.push(long);
+        assert_eq!(pick(&s).provider, "codex");
+        s[1].quota.as_mut().unwrap().windows[1].resets_at = None;
+        assert_eq!(pick(&s).provider, "codex");
     }
 
     #[test]
