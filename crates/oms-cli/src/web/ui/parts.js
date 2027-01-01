@@ -651,7 +651,7 @@ export function runRow(run) {
 export const liveRow = (r) => line("a.row.at.alone", { href: to.run(r.id), "data-key": r.id }, {
   text: command(r) ? h("code", null, first(r.task) || r.id) : first(r.task) || tr("no task text", "작업 설명 없음"),
   // The last line that a command printed says little without the others.
-  meta: !command(r) && [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || known(r.status))],
+  meta: !command(r) && [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || stateLabel(r.status))],
   side: h("span.age", null, span(now() - r.at)),
 });
 

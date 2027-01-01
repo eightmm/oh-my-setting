@@ -505,7 +505,7 @@ function runList(id, draw, saved, remember) {
       return part(r, () => {
         const rows = [...runs.values()].sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1));
         if (!rows.length) return null;
-        const failed = rows.filter((run) => ["failed", "timed_out", "verification_failed"].includes(runStatus(run)));
+        const failed = rows.filter((run) => ["failed", "timed_out", "interrupted", "verification_failed"].includes(runStatus(run)));
         const search = journalSearch(tr('Find loaded runs', '불러온 실행 검색'), runQuery, value => { origin = null; runQuery = value; remember(snapshot()); draw(); });
         const visible = search.filter(failuresOnly ? failed : rows, r => [r.name, r.task, r.action, r.remote?.machine, runStatus(r), stateLabel(runStatus(r))]);
         const n = count(failed.length);

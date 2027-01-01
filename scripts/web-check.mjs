@@ -4815,6 +4815,24 @@ esac
     return [home];
   },
 
+  /// A run that was cut off counts as failed on the overview, so the failures of a project show it too. A worker
+  /// that has said nothing yet is told in the language of the page.
+  async cutOff(browser) {
+    const { home, one, ids } = seeded();
+    home.copy(ids.failed, "rcut1", { task: "Cut off half way", status: "interrupted", error: { kind: "interrupted", message: "the owner ended" } });
+    home.copy(ids.live, "rlive2", { task: "Says nothing yet", activity: null });
+    const code = await home.up(), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t;
+    await page.evaluate(() => localStorage.setItem("oms-appearance", JSON.stringify({ lang: "ko" }))); await page.reload();
+    await t.go(`#/project/${(await t.api("/projects")).projects.find((p) => p.root === one).id}`);
+    const row = page.locator("main .row.at", { hasText: "Says nothing yet" }); await row.waitFor();
+    ok("a worker without a word is told in Korean", (await row.innerText()).includes("실행 중") && !(await row.innerText()).includes("running"), await row.innerText());
+    const history = page.locator(".journal", { hasText: "실행 기록" }); await history.locator("summary").first().click();
+    await history.getByRole("button", { name: "실패만 보기" }).click();
+    await t.until("the others are gone", async () => await history.locator(".row", { hasText: "Review the parser" }).count() === 0, 3000);
+    ok("the failures of a project show a run that was cut off", await history.locator(".row", { hasText: "Cut off half way" }).count() === 1, await history.innerText());
+    return [home];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
