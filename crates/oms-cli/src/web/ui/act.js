@@ -74,7 +74,7 @@ export function direct(project, run) {
           room.kept && tr('last known', '이전 기록')].filter(Boolean).join(' · ') : tr('Remaining quota unknown', '남은 한도 미확인')),
         note('quiet', plan.reasons.join(' · ')), note(write.checked ? 'warn' : 'quiet',
           write.checked ? tr('Isolated patch', '격리 패치') : tr('Read only', '읽기 전용'),
-          write.checked && check.value.trim() ? ` · ${check.value.trim()}` : ''), h('pre', null, task.value));
+          write.checked && check.value.trim() ? ` · ${check.value.trim()}` : ''), h('pre.lines', null, task.value));
       const start = button(tr('Start task', '작업 시작'), async () => {
         actions.replaceChildren();
         status.replaceChildren(tr('Starting…', '시작 중…'));

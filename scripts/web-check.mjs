@@ -431,15 +431,17 @@ const PARTS = {
     const go = name => page.getByRole('button', { name, exact: true }).click({ timeout: 5000 });
     const runs = () => readdirSync(join(home.state, 'runs')).filter(id => /^r/.test(id));
     for (const [index, login, task] of [[0, 'claude', 'look'], [1, 'claude', 'correct one thing'], [2, 'agy', 'FAKE=edit']]) {
+      if (index === 2) await page.setViewportSize({ width: 360, height: 800 });
       if (index !== 1) await t.go(`#/project/${project}`);
       const previous = page.url();
       await go(index === 1 ? 'Continue task…' : 'Direct task…');
       const dialog = page.locator('#ask');
       if (index !== 1) await dialog.locator('select').selectOption(login);
-      await dialog.locator('textarea').fill(task);
+      await dialog.locator('textarea').fill(index === 2 ? `Add a regression test for the first eligible day without changing the price rules. ${task}` : task);
       if (index === 2) await dialog.getByRole('checkbox').check();
       await go('Preview');
       await t.until('the account is previewed', async () => (await dialog.locator('strong').innerText()).startsWith(login));
+      ok('preview wraps inside the dialog', await dialog.evaluate(d => d.scrollWidth <= d.clientWidth + 1));
       ok('no model before confirmation', runs().length === 1 + index);
       await go('Start task');
       await t.until('the run opens', async () => page.url() !== previous && /#\/run\//.test(page.url()));
