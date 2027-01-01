@@ -4770,6 +4770,7 @@ esac
     };
     const bar = page.locator('progress').first(); await bar.waitFor(); await bar.evaluate((e) => { e.value = 50; });
     const [full, rest] = await along(bar); ok('a bar shows how much', full !== rest, `${full} ${rest}`);
+    await bar.evaluate((e) => { e.className = 'bad'; }); const [short] = await along(bar); ok('and little of it is no colour of our own', short === full, `${short} ${full}`);
     const back = (what) => page.locator(what).first().evaluate((e) => getComputedStyle(e).backgroundColor);
     ok('the page one is on stands out', await back('.links a[aria-current]') !== await back('.links a:not([aria-current])'));
     const icon = await page.locator('.links a[aria-current] > .icon').evaluate((e) => [getComputedStyle(e).color, getComputedStyle(e.parentElement).color]); ok('with its sign', icon[0] === icon[1], icon.join(' '));

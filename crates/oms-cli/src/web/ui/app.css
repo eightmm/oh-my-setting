@@ -2411,6 +2411,6 @@ body:has(main > .with-console > .console.expanded, .split-tool.chosen .console.e
   .tabs a[aria-current] { box-shadow: none; border-bottom: 3px solid Highlight; padding-bottom: 6px; }
   .split-pane.chosen .talk, .split-pane.split-tool.chosen .console:not(.expanded), .with-splits:has(.split-grid.primary) > .talk { border-color: Highlight; }
   .turn-mark::before { forced-color-adjust: none; background: CanvasText; }
-  progress { forced-color-adjust: none; --tone: Highlight; --press: Canvas; border: 1px solid CanvasText; }
+  progress { forced-color-adjust: none; --tone: Highlight !important; --press: Canvas; border: 1px solid CanvasText; }
   .turn-mark[aria-current]::before { background: Highlight; }
 }
