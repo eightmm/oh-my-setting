@@ -1119,11 +1119,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         // turn immediately before sending, keeping both the boot and previous name.
         const { session: latest } = await get(`${path}?limit=1`);
         if (!dialog.open || !form.isConnected) return;
-        if (!writable() || latest.id !== id || latest.boot !== boot || latest.name !== name || !canName(latest) || !latest.renameable) {
+        const done = latest.id === id && latest.boot === boot && latest.name === next; // an answer got lost
+        if (!done && (!writable() || latest.id !== id || latest.boot !== boot || latest.name !== name || !canName(latest) || !latest.renameable)) {
           throw Error(desk.tr("Session changed or busy. Review it again."));
         }
-        const done = await act(`${path}/rename`, { at: { boot, turn: latest.turn }, from: name ?? null, name: next });
-        if (done.result !== "renamed") throw new Error(done.why || desk.tr("Rename not confirmed.", "이름이 바뀌었는지 확인하지 못했습니다."));
+        const reply = done ? { result: "renamed" } : await act(`${path}/rename`, { at: { boot, turn: latest.turn }, from: name ?? null, name: next });
+        if (reply.result !== "renamed") throw new Error(reply.why || desk.tr("Rename not confirmed.", "이름이 바뀌었는지 확인하지 못했습니다."));
         if (form.isConnected) dialog.close();
         refresh("/sessions"); look();
       } catch (err) { status.textContent = err.message; submit.disabled = input.readOnly = false; }

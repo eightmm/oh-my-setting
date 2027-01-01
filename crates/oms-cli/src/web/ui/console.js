@@ -711,7 +711,7 @@ export class Console {
       this.unsent = Boolean(this.insert);
       if (this.insert) { this.keys = this.keys.slice(0, this.insert.at); this.insert = null; }
       if (!this.pane || this.error || this.past) this.keys = "";
-      if (this.keys) { this.leaving = performance.now() + 3000; this.schedule(); }
+      if (this.keys) { this.leaving = Date.now() + 3000; this.schedule(); }
       this.chooseFirst = false;
       if (this.past) { this.past = null; this.draw(); }
     }
@@ -725,8 +725,8 @@ export class Console {
     }
   }
 
-  /// Seen, or left so lately that typed keys may still go.
-  get awake() { return this.leaving ? performance.now() < this.leaving : visible(); }
+  /// Seen, or left so lately that typed keys may still go. The other clock stops while a computer sleeps.
+  get awake() { return this.leaving ? Date.now() < this.leaving : visible(); }
 
   /// The next look, if there is something to look at. A failure ends it until the user asks.
   schedule(answered = false) {

@@ -4264,6 +4264,12 @@ esac
     await enter(); await sleep(3200); await look('visible'); held.resolve(); held = null;
     await t.until('what could not be sent is told, and not sent later', async () => (await page.locator('.tty-error').innerText().catch(() => '')).includes('not sent'));
     await sleep(1500); ok('no late Enter', !line.includes('\r'), JSON.stringify(line));
+    waits = 0; held = Promise.withResolvers(); await t.until('another answer is on its way', async () => waits === 1);
+    // The computer sleeps: its steady clock stands still, and the other one goes on.
+    await page.evaluate(() => { const now = performance.now(), date = Date.now; performance.now = () => now; Date.now = () => date() + 60_000; });
+    await enter(); await page.evaluate(() => { const date = Date.now; Date.now = () => date() + 60_000; });
+    held.resolve(); held = null; await sleep(600); await page.evaluate(() => { delete performance.now; }); await look('visible'); await sleep(1500);
+    ok('nor after a computer slept', !line.includes('\r'), JSON.stringify(line));
     await look('hidden'); ended = true; await look('visible');
     await t.until('a shell that ended says so', async () => (await page.locator('.console').innerText()).includes('That shell has ended.'));
     return [home, f];
@@ -4345,6 +4351,44 @@ esac
     await last.click(); await t.until('one of them opens', async () => page.url().includes(address));
     await page.goBack(); await last.waitFor();
     ok('and are still there on the way back', await last.isVisible());
+    return [home, f];
+  },
+  /// A queue or a name whose answer got lost is known again as one's own.
+  async lostQueue(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true, together: true }); const { page } = t;
+    pi.put({ renameable: true, state: 'idle' });
+    const dialog = page.locator('#desk'), press = (name) => dialog.getByRole('button', { name, exact: true }).last().click({ timeout: 4000 });
+    const status = async () => (await dialog.locator('[role=status]').first().innerText());
+    let rows = ['review'], version = 1, lose = false; const saves = [];
+    t.quiet = true; page.on('dialog', (d) => d.accept());
+    await page.route('**/api/v1/sessions/*/queue', (route) => {
+      const ask = route.request().postDataJSON();
+      if (ask.rows) {
+        if (ask.version !== `v${version}`) return route.fulfill({ status: 409, json: { result: 'refused', why: 'Queue changed or invalid. Reopen it.' } });
+        rows = ask.rows; version++; saves.push(rows.join());
+      }
+      if (ask.rows && lose) { lose = false; return route.abort(); }
+      return route.fulfill({ json: { result: 'ok', rows, version: `v${version}`, paused: false } });
+    });
+    await page.route('**/rename', async (route) => { if (!lose) return route.fallback(); lose = false; await route.fetch(); return route.abort(); });
+    const tools = async (name) => { await page.locator('.talk .down').click(); await page.locator('#about').getByRole('button', { name: 'Conversation tools', exact: true }).click(); await press(name); };
+    await tools('Editable queue');
+    const field = dialog.locator('textarea').first();
+    await field.fill('one'); lose = true; await press('Save queue');
+    await t.until('a lost answer is told', async () => (await status()).includes('cannot be reached'));
+    await field.fill('two'); await press('Save queue');
+    await t.until('the next save goes through', async () => saves.join('|') === 'one|two', 3000);
+    await field.fill('three'); lose = true; await press('Save queue'); await t.until('lost again', async () => saves.length === 3);
+    rows = []; version++; // Pi took it meanwhile
+    await sleep(200); await field.fill('four'); await press('Save queue');
+    await t.until('a queue that moved on is not replaced', async () => (await status()).includes('Queue changed'));
+    ok('and the written text stays', !rows.length && await field.inputValue() === 'four');
+    await dialog.press('Escape'); await dialog.waitFor({ state: 'hidden' });
+    await page.locator('.talk .down').click(); await page.locator('.about:popover-open').getByText('Rename session', { exact: true }).click();
+    const name = dialog.locator('input').first(); await name.fill('A better name'); lose = true; await name.press('Enter');
+    await t.until('a lost answer of a new name is told', async () => (await dialog.innerText()).includes('cannot be reached'));
+    await name.press('Enter');
+    await t.until('once more closes it: the name is there', async () => !await dialog.isVisible() && pi.row.name === 'A better name', 3000);
     return [home, f];
   },
   /// A login clears the storage of the whole address. What was written in any tab stays.
