@@ -331,6 +331,62 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
                 assert_eq!(again(&format!("\"old\", W/{tag}")), (304, true), "{name}");
                 assert_eq!(again("\"old\"").0, 200, "{name}");
             }
+            // Text goes packed to who takes that, with a tag of its own.
+            let plain = got;
+            let ask = |method: &str, takes: &str, more: &str| {
+                web.send(
+                    method,
+                    &path,
+                    &format!("Accept-Encoding: {takes}\r\n{more}"),
+                    "",
+                )
+            };
+            let got = ask("GET", "gzip, DEFLATE;q=0.5", "");
+            let packs = ["html", "css", "js", "mjs"].contains(&name.rsplit('.').next().unwrap());
+            for got in [&plain, &got] {
+                let varies = got.head.contains("vary: accept-encoding\r\n");
+                assert_eq!(varies, packs, "{name}");
+            }
+            assert!(!plain.head.contains("content-encoding"), "{name}");
+            let told = got.head.contains("content-encoding: deflate\r\n");
+            assert_eq!(told, packs, "{name}");
+            if !packs {
+                assert!(got.bytes == plain.bytes, "{name}");
+                continue;
+            }
+            assert_eq!(got.bytes[0], 0x78, "zlib and not raw: {name}");
+            let text = miniz_oxide::inflate::decompress_to_vec_zlib(&got.bytes).unwrap();
+            assert!(text == plain.bytes, "{name}");
+            assert!(got.bytes.len() < text.len(), "{name}");
+            for refuses in ["gzip", "deflate;q=0", "deflate; q=0.000, gzip", "identity"] {
+                assert!(ask("GET", refuses, "").bytes == plain.bytes, "{name}");
+            }
+            let lines = |got: &Got| -> Vec<String> {
+                let all = got.head.lines().filter(|l| !l.starts_with("date:"));
+                all.map(Into::into).collect()
+            };
+            let only = ask("HEAD", "deflate", "");
+            assert_eq!(lines(&only), lines(&got), "{name}");
+            assert!(only.bytes.is_empty(), "{name}");
+            let tag = |got: &Got| {
+                let tag = got.head.lines().find_map(|l| l.strip_prefix("etag: "));
+                tag.map(String::from)
+            };
+            if let (Some(whole), Some(packed)) = (tag(&plain), tag(&got)) {
+                let known = |takes: &str, tag: &str| {
+                    ask("GET", takes, &format!("If-None-Match: {tag}\r\n")).status
+                };
+                assert_eq!(
+                    (known("deflate", &packed), known("gzip", &whole)),
+                    (304, 304),
+                    "{name}"
+                );
+                assert_eq!(
+                    (known("deflate", &whole), known("gzip", &packed)),
+                    (200, 200),
+                    "{name}"
+                );
+            }
         }
     }
     // Its style sheet asks for the fonts that are here, once each, and for nothing else.
