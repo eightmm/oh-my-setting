@@ -988,6 +988,14 @@ impl Manager {
             if criteria.trim().is_empty() || criteria.len() > 4096 {
                 return Err(Failure::invalid("acceptance must be 1 to 4096 bytes"));
             }
+            if [criteria.as_str(), req.verify.as_deref().unwrap_or_default()]
+                .iter()
+                .any(|s| s.contains(crate::scrub::MARK) || crate::scrub::redact(s) != *s)
+            {
+                return Err(Failure::invalid(
+                    "acceptance and verify must be safe to retain unchanged for corrections",
+                ));
+            }
         }
         req.requirements.validate(
             req.model.is_some() && req.provider.is_some(),

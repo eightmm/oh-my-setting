@@ -106,9 +106,6 @@ impl Manager {
                 "task must be 1 to {MAX_TASK} bytes"
             )));
         }
-        if let Some(criteria) = &mut req.acceptance {
-            *criteria = scrub::redact(criteria).into_owned();
-        }
         let parked = restart.as_ref().map(|r| r.parked);
         if req.after_success && req.continue_run.is_none() {
             return Err(Failure::invalid("after_success needs continue_run"));
@@ -152,9 +149,11 @@ impl Manager {
                     req.accounts,
                     req.requirements,
                     req.verify,
-                    req.acceptance,
                     req.timeout_secs,
-                    req.base
+                    match &req.acceptance {
+                        Some(criteria) => serde_json::json!([req.base, criteria]),
+                        None => serde_json::json!(req.base),
+                    }
                 ])
                 .to_string()],
             );

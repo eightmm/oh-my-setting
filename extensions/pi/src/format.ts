@@ -138,7 +138,7 @@ export const SUPERSEDED = "Superseded by a later run.";
 export function checkWarning(run: Run): string | undefined {
 	if (run.verify_pending && !isLive(run)) return "did not run";
 	if (run.verified?.passed === false) return "failed";
-	if (run.handoff && run.handoff !== "reviewable") return `does not establish readiness: ${run.handoff}`;
+	if (run.submission && run.submission !== "reviewable") return `does not establish readiness: ${run.submission}`;
 	return undefined;
 }
 
@@ -146,7 +146,7 @@ export function checkWarning(run: Run): string | undefined {
 export function facts(run: Run, mode?: "whole" | "verdict"): string {
 	const code = run.exit_code === null ? "" : ` · exit code ${run.exit_code}`;
 	const out = [`[${run.id} · ${run.action} · ${who(run)} · ${run.status} · ${seconds(run)}s${code}]`];
-	if (run.handoff) out.push(`Patch handoff: ${run.handoff}. ${run.handoff === "reviewable" ? "Review the diff against acceptance before seeking approval." : "Not complete."}`);
+	if (run.submission) out.push(`Patch handoff: ${run.submission}. ${run.submission === "reviewable" ? "Review the diff against acceptance before seeking approval." : "Not complete."}`);
 	// Provider messages are not ours either; one short line each cannot pose as more.
 	const brief = (e: { kind: string; message: string }) => `${e.kind}: ${e.message.replace(/\s+/g, " ").slice(0, 400)}`;
 	for (const [index, attempt] of run.attempts.entries()) {

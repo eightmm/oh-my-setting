@@ -224,7 +224,7 @@ export interface Run {
 	/** The requested check has no result. Older cores omit this. */
 	verify_pending?: boolean;
 	acceptance?: string;
-	handoff?: string;
+	submission?: string;
 	handoff?: string;
 	notes?: {
 		reported_checks: string[];

@@ -3016,7 +3016,7 @@ fn a_development_handoff_checks_only_the_patch_and_keeps_the_contract_on_correct
     );
     assert_eq!(first["status"], "succeeded");
     assert_eq!(
-        first["handoff"],
+        first["submission"],
         if boundary() {
             "check_failed"
         } else {
@@ -3039,24 +3039,24 @@ fn a_development_handoff_checks_only_the_patch_and_keeps_the_contract_on_correct
     if boundary() {
         assert!(given(&rig, "claude").contains("> missing-regression"));
         assert_eq!(fixed["verified"]["command"], verify);
-        assert_eq!(fixed["handoff"], "reviewable", "{fixed}");
+        assert_eq!(fixed["submission"], "reviewable", "{fixed}");
         assert_eq!(c.wait(id.as_str().unwrap())["verdict"], "superseded");
     }
     let blocked = c.finish("FAKE=userquestion", json!({"continue_run":fixed["id"]}));
-    assert_eq!(blocked["handoff"], "blocked");
+    assert_eq!(blocked["submission"], "blocked");
     assert!(c.wait(fixed["id"].as_str().unwrap())["verdict"].is_null());
-    assert_eq!(c.finish("FAKE=look", ask.clone())["handoff"], "no_patch");
+    assert_eq!(c.finish("FAKE=look", ask.clone())["submission"], "no_patch");
     assert_eq!(
-        c.finish("FAKE=ignored", ask.clone())["handoff"],
+        c.finish("FAKE=ignored", ask.clone())["submission"],
         "incomplete_patch"
     );
     assert_eq!(
-        c.finish("FAKE=crash", ask.clone())["handoff"],
+        c.finish("FAKE=crash", ask.clone())["submission"],
         "worker_failed"
     );
     rig.break_bwrap();
     let unchecked = c.finish("FAKE=edit", ask);
-    assert_eq!(unchecked["handoff"], "not_checked");
+    assert_eq!(unchecked["submission"], "not_checked");
     assert_eq!(unchecked["verify_pending"], true);
     assert_eq!(rig.git(&["status", "--porcelain"]), before);
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
