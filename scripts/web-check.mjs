@@ -1825,6 +1825,10 @@ esac
     ok("Escape first releases the chooser", await login.evaluate((e) => !e.contains(document.activeElement)));
     await page.keyboard.press("Escape");
     await t.until("Escape closes only the sign-in panel", async () => await login.count() === 0 && (await box.inputValue()) === "a draft");
+    const head = page.locator('.talk > .top'), find = head.locator('.find-chat');
+    pi.put({ context: null }); await t.until('a chat whose context is unknown', async () => !await head.locator('.context').count());
+    await find.focus(); pi.put({ context: { used: 34000, window: 100000 } }); await head.locator('.context').waitFor({ timeout: 4500 });
+    ok('the focus stays on the search when the context comes', await find.evaluate((e) => e === document.activeElement), await page.evaluate(() => document.activeElement.getAttribute('aria-label')));
     return [home, f];
   },
 
@@ -1950,6 +1954,13 @@ esac
       await page.keyboard.press('Enter');
       await modal.waitFor({ state: 'hidden', timeout: 4500 });
     }
+    let late; const held = new Promise((r) => { late = r; });
+    await page.route(`**/runs/${ids.unchecked}/patch`, async (r) => { await held; await r.fallback(); });
+    await page.reload();
+    const reject = page.getByRole('button', { name: 'Reject…', exact: true });
+    await reject.focus({ timeout: 4500 }); late();
+    await page.getByRole('button', { name: 'Apply…', exact: true }).waitFor({ timeout: 4500 });
+    ok('the focus stays on Reject when Apply comes', await reject.evaluate((e) => e === document.activeElement), await page.evaluate(() => document.activeElement.textContent));
     return [home, f];
   },
 
@@ -4781,6 +4792,29 @@ esac
     return [home];
   },
 
+  /// A job that waits on a cluster is said to wait on its page too, and a stop that takes its time is told in the
+  /// language of the page, once.
+  async stoppedFar(browser) {
+    const { home, one, ids } = seeded(), now = Math.floor(Date.now() / 1000), slurm = { job: "101", held: false, state: "PENDING", rows: [], unsure: 0 };
+    const job = (more) => home.copy(ids.failed, "mwaits1", { action: "remote", status: "running", error: null, finished_at: null, task: "python train.py", remote: { id: "mwaits1", machine: "lab", project: "shop", repository: join(one, ".git"), place: "shop-0", command: "python train.py", started_at: now, seen_at: now, progress: { state: "running" }, head: null, changed: 0, commit: null, changed_there: 0, directory: null, computer: null, slurm: { ...slurm, ...more } } });
+    job(); const code = await home.up();
+    for (const [lang, waits, stop, yes, said, twice] of [["en", "queued", "Stop on lab…", "Stop it", "Cancel requested; Slurm still shows PENDING.", "cancel requested"], ["ko", "대기열", "lab에서 중지…", "중지", "취소 요청됨 · Slurm 상태 PENDING.", "취소 요청됨"]]) {
+      job(); const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, lang === "en" ? code : home.code("--control"), { viewport: { width: 390, height: 780 } }), { page } = t;
+      await page.evaluate((lang) => localStorage.setItem("oms-appearance", JSON.stringify({ lang })), lang); await page.reload();
+      await t.go("#/jobs"); const row = page.locator("main .row.job .state"); await row.waitFor();
+      await t.go("#/run/mwaits1"); const head = page.locator("main .title .state").first(); await head.waitFor();
+      ok(`${lang}: the page of a job says that it waits, as the list does`, await head.innerText() === waits, await head.innerText());
+      const state = "cancel requested; Slurm still shows PENDING";
+      await page.route("**/runs/mwaits1/stop", (r) => { job({ stopping: true, state }); return r.fulfill({ json: { result: "requested", state } }); });
+      await page.getByRole("button", { name: stop, exact: true }).click(); await page.locator("dialog[open]").getByRole("button", { name: yes, exact: true }).click();
+      await t.says(said);
+      await page.reload(); await page.locator("main .unfold").click();
+      const facts = await page.locator("main dl").first().innerText();
+      ok(`${lang}: and its details tell it once`, facts.split(twice).length === 2 && (lang === "en" || !facts.includes("cancel requested")), facts);
+    }
+    return [home];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
@@ -4860,6 +4894,7 @@ esac
     await page.keyboard.press('Escape');
     if (opt.out) await page.screenshot({ path: join(opt.out, 'split-six.png') });
     await page.setViewportSize({ width: 1120, height: 660 });
+    await sleep(300); // Pressed while the size still changes, Playwright scrolls the chat itself and it is not followed.
     await grid.locator('.chat-goal summary').click();
     await t.until('goal can be read, folded and opened in Agents without covering the short split composer', () => grid.locator('.chat-goal').evaluate(el => {
       const pane = el.closest('.talk');

@@ -2,7 +2,7 @@
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
-import { agentModel, command, decided, decision, empty, facts, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, state, tell, title, to, took, tokens, unheard } from "./parts.js";
+import { agentModel, command, decided, decision, empty, facts, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, slurmState, state, tell, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, Opening, button, direct, undecided, lacks } from "./act.js";
 import { Box, draftWarning, handoff, manageDrafts } from "./box.js";
 import { markdown } from "./md.js";
@@ -72,7 +72,7 @@ function about(run, project, name) {
     ["Exit code", !agent && (live(run) ? null : known(run.exit_code ?? r?.progress?.code)), "종료 코드"],
     ["Likely cause", run.failure_cause && [kindWord(run.failure_cause.cause), run.failure_cause.evidence && h("div.quiet", null, run.failure_cause.evidence)], "추정 원인"],
     ["Machine", r && [r.machine, r.computer && ` (${r.computer})`], "머신"],
-    ["Slurm job", r?.slurm && `${known(r.slurm.job)}, ${known(r.slurm.state)}${live(run) && r.slurm.stopping ? tr(", cancel requested", ", 취소 요청됨") : ""}`, "Slurm 작업"],
+    ["Slurm job", r?.slurm && `${known(r.slurm.job)}, ${slurmState(r.slurm.state)}${live(run) && r.slurm.stopping && !/^cancel requested/.test(r.slurm.state) ? tr(", cancel requested", ", 취소 요청됨") : ""}`, "Slurm 작업"],
     ["Commit", r?.head && [h("code", null, r.head.slice(0, 8)), r.changed > 0 && tr(` and ${some(r.changed, "uncommitted file")}`, `, 커밋 안 된 파일 ${count(r.changed)}개`)], "커밋"],
     ["Last heard of", r && [when(r.seen_at)], "마지막 확인"],
     ["Asked", stamp(run.created_at) !== stamp(run.started_at) && at(run.created_at), "요청"],
@@ -355,7 +355,7 @@ export function runView(id, asked, draw, here, visitSession) {
         const more = later(run);
         return h("div.one", null,
           h("header", null,
-            title([heading || words(run.action)], outcome(run), !live(run) && decision(run) && h("span.tag", { class: run.applied_at || run.verdict ? "" : "warn" }, decided(run))),
+            title([heading || words(run.action)], live(run) && body.phase ? state(body.phase) : outcome(run), !live(run) && decision(run) && h("span.tag", { class: run.applied_at || run.verdict ? "" : "warn" }, decided(run))),
             !command(run) && agentModel(run),
             // The heading can be cut short.
             (run.task?.trim() !== heading || heading.length > 120) && h("p.task", null, run.task || tr("no task text", "작업 설명 없음")),

@@ -4,7 +4,7 @@ import { count, h, known, some, stamp } from "./dom.js";
 import { withheld } from "./diff.js";
 import { keeps, tr } from "./desk.js";
 import { act, get, refresh } from "./api.js";
-import { command, limitName, live, note, to } from "./parts.js";
+import { command, limitName, live, note, slurmState, to } from "./parts.js";
 
 /// The server takes no more names at once.
 const MOST = 200;
@@ -229,7 +229,7 @@ export class Actions {
     const apply = (files) => () => this.apply(run, shown, files, project);
     return [
       h("div.tools", null,
-        mine && h("button.main", { type: "button", "aria-disabled": this.busy ? "true" : null, onclick: this.busy ? null : apply(null) }, tr("Apply\u2026", "적용\u2026")),
+        mine && h("button.main", { type: "button", "data-key": "apply", "aria-disabled": this.busy ? "true" : null, onclick: this.busy ? null : apply(null) }, tr("Apply\u2026", "적용\u2026")),
         mine && n > 0 && got.files.length > 1 && button(tr(`Apply ${count(n)} chosen\u2026`, `선택한 ${count(n)}개 적용\u2026`), apply(files), this.busy || files?.length > MOST),
         this.judge("patch", "patch", run, !run.of && (!got || got.tree))),
       mine && files?.length > MOST && note("quiet", tr(`At most ${MOST} files can be chosen, or all of them.`, `최대 ${MOST}개까지 고르거나 전체를 적용할 수 있습니다.`)),
@@ -255,7 +255,7 @@ export class Actions {
     const machine = known(run.remote?.machine);
     const slurm = run.remote?.slurm;
     const go = () => this.send("head", tr("Stop", "중지"), tr(`Asking ${machine} to stop it\u2026 This can take up to 150 seconds.`, `${machine}에 중지를 요청하는 중\u2026 최대 150초 걸릴 수 있습니다.`), "stop", {}, ({ result, state }) => ({
-      requested: ["", state ? `${state[0].toUpperCase()}${state.slice(1)}.` : tr("Stop requested; it has not ended yet.", "중지를 요청했습니다. 아직 끝나지 않았습니다."), true],
+      requested: ["", state ? tr(`${state[0].toUpperCase()}${state.slice(1)}.`, `${slurmState(state)}.`) : tr("Stop requested; it has not ended yet.", "중지를 요청했습니다. 아직 끝나지 않았습니다."), true],
       stopped: ["good", tr("It was stopped.", "중지했습니다.")],
       ended: ["", tr("It has ended by itself.", "스스로 끝났습니다.")],
     })[result]);

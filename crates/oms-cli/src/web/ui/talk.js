@@ -2522,7 +2522,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           catchUp ? h("span.visit-dot", { "aria-hidden": "true" }, icon(name ? "down" : "more")) : icon(name ? "down" : "more")),
         row && standing(), plan && h('small.pane-plan', { title: plan }, plan)),
       row && reads() === false && modelButton(),
-      ctx && h("button.context", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: detail, "aria-label": desk.tr(`Context: ${detail}`, `컨텍스트: ${detail}`) },
+      ctx && h("button.context", { type: "button", "data-key": "context", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: detail, "aria-label": desk.tr(`Context: ${detail}`, `컨텍스트: ${detail}`) },
         percent !== null && h("progress", { max: 100, value: Math.min(100, percent), "aria-hidden": "true" }),
         percent === null ? "CTX ?" : `CTX ${percent}%`),
       row?.boot && !row.twice && !split && !pane && h('button.open-split', { type: 'button', title: desk.tr('Add pane', '창 추가'), 'aria-label': desk.tr('Add pane', '창 추가'), 'aria-haspopup': 'dialog', onclick: addPane }, icon('plus')),
