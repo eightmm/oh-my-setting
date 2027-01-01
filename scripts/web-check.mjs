@@ -1481,8 +1481,9 @@ esac
     const { t, pi, home, f } = await talking(browser);
     const page = t.page, box = page.locator('.write textarea');
     const rows = ['first'];
-    let paused = false;
-    await page.route('**/api/v1/sessions/*/queue', (r) => {
+    let paused = false, wait = 0;
+    await page.route('**/api/v1/sessions/*/queue', async (r) => {
+      await sleep(wait);
       const req = r.request().postDataJSON();
       if (req.rows) {
         ok('queue update is versioned and scoped', req.version === '1'.repeat(32) && req.at.boot && Number.isInteger(req.at.turn));
@@ -1497,11 +1498,17 @@ esac
       await box.press('Enter');
       await t.until('queued, not sent directly', async () => rows.at(-1) === compacting && await box.inputValue() === '');
     }
-    paused = true;
+    // Somebody types on while it is queued.
+    wait = 150;
+    await box.fill('once'); await box.press('Enter'); await page.keyboard.type(' more', { delay: 30 });
+    await t.until('queued words leave the field', async () => await box.inputValue() === '' && !await box.evaluate((el) => el.readOnly));
+    await box.press('Enter'); await sleep(400);
+    ok('and are not queued again with what was typed after them', rows.join() === 'first,manual,threshold,once', rows.join());
+    rows.pop(); wait = 0; paused = true;
     await box.fill('keep draft');
     await box.press('Enter');
     await t.says('Check the editable queue', 'paused list is not rearmed');
-    ok('keeps prior order and unsent draft', rows.join() === 'first,manual,threshold' && !pi.got.length && await box.inputValue() === 'keep draft');
+    ok('keeps prior order and unsent draft', rows.join() === 'first,manual,threshold' && !pi.got.length && await box.inputValue() === 'keep draft' && !await box.evaluate((el) => el.readOnly));
     return [home, f];
   },
   async chat(browser) {
