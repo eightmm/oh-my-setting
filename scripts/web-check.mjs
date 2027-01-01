@@ -4147,8 +4147,11 @@ esac
     const { page } = t;
     mkdirSync(join(one, "artifacts"), { mode: 0o700 });
     writeFileSync(join(one, "artifacts", "runs.csv"), `step,loss,a,b,c,d\n${Array.from({ length: 5000 }, (_, i) => `${i},${5000 - i},1,2,3,4`).join("\n")}\n`, { mode: 0o600 });
+    pi.say("assistant", "**artifacts/runs.csv**에 저장했습니다. artifacts/runs.csv를 여세요.");
+    await t.until("a file named in Korean words, without a link, is offered once", async () => await page.locator(".entries button.preview").count() === 1, 3000);
     pi.say("assistant", "[Runs](artifacts/runs.csv)");
-    await page.locator(".entries button.preview").click();
+    await t.until("and a link to it", async () => await page.locator(".entries button.preview").count() === 2, 3000);
+    await page.locator(".entries button.preview").last().click();
     const table = page.locator(".report-content.csv"), rows = table.locator("tbody tr"), says = () => table.locator("output").innerText();
     await rows.first().waitFor({ timeout: 5000 });
     ok("a long table opens with its first rows, and says how many there are", await rows.count() === 500 && (await says()).startsWith("5000/5000 rows"), `${await rows.count()} ${await says()}`);

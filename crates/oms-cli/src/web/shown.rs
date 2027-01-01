@@ -146,11 +146,11 @@ fn links(text: &str) -> Vec<(&str, &'static str)> {
             if before
                 .chars()
                 .next_back()
-                .is_some_and(|c| !c.is_whitespace() && !"`'\"([".contains(c))
+                .is_some_and(|c| !c.is_whitespace() && !"`'\"([*".contains(c))
             {
                 continue;
             }
-            let stop = |c: char| c.is_whitespace() || "`'\")],;".contains(c);
+            let stop = |c: char| c.is_whitespace() || "`'\")],;*".contains(c);
             let len = after
                 .char_indices()
                 .take(REPORT_NAME + 2)
@@ -159,7 +159,13 @@ fn links(text: &str) -> Vec<(&str, &'static str)> {
             if len > REPORT_NAME + 1 {
                 continue;
             }
-            after[..len].strip_suffix('.').unwrap_or(&after[..len])
+            let word = after[..len].strip_suffix('.').unwrap_or(&after[..len]);
+            // A Korean particle follows the name without a space.
+            let end = word.rfind('.').and_then(|dot| {
+                let particle = word[dot..].find(|c: char| !c.is_ascii())?;
+                Some(dot + particle)
+            });
+            &word[..end.unwrap_or(word.len())]
         };
         let Some(kind) = report_kind(name) else {
             continue;
@@ -825,6 +831,18 @@ mod tests {
         assert!(links("../artifacts/no.txt /artifacts/no.txt https://example.org/artifacts/no.csv artifacts/.env artifacts/b.txt/other").is_empty());
         let long = format!("[l](artifacts/{}.csv)", "a".repeat(300));
         assert!(links(&long).is_empty());
+    }
+
+    #[test]
+    fn a_report_is_found_before_a_particle_and_in_bold_words() {
+        let text = "artifacts/\u{d45c}.csv\u{c640} **artifacts/a.html**\u{c5d0}, \
+                    artifacts/b.html\u{c785}\u{b2c8}\u{b2e4}. artifacts/c.\u{d45c}";
+        let all = [
+            ("\u{d45c}.csv", "csv"),
+            ("a.html", "html"),
+            ("b.html", "html"),
+        ];
+        assert_eq!(links(text), all);
     }
 
     #[test]
