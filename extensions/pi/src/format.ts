@@ -275,7 +275,9 @@ export function report(run: Run): string {
 
 /** A passed reset is not a new reading. Refusals last until a fresh probe. */
 export function currentWindows(p: Provider, now: number) {
-	return p.quota?.windows.filter(w => w.resets_at == null || w.resets_at > now || refusal(w.id)) ?? [];
+	const q = p.quota;
+	// Match Quota::active for display between refreshes. Only core admits runs.
+	return q?.windows.filter(w => refusal(w.id) || (w.resets_at ?? q.observed_at + 3600) > now) ?? [];
 }
 
 export function provider(p: Provider, notes = false): string {
@@ -297,8 +299,8 @@ export function provider(p: Provider, notes = false): string {
 			? "Pi reports no plan limits"
 			: "quota unknown";
 	const credits = p.quota ? { disabled: ", credits off", enabled: ", account has credits", unknown: ", credits unknown" }[p.quota.overage] : "";
-	const refused = p.quota?.windows.some((w) => refusal(w.id));
-	const state = { exhausted: refused ? "" : ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
+	const refused = windows.some((w) => refusal(w.id));
+	const state = { exhausted: refused || !windows.length ? "" : ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
 	const text = `${p.id}: ${login}, ${p.billing}${plan}, ${quota}${credits}${state}`;
 	return clean(notes ? [text, `  ${p.program} ${p.version ?? ""}${p.account ? ` account #${p.account}` : ""}`, ...p.notes.map((n) => `  ${n}`)].join("\n") : text);
 }

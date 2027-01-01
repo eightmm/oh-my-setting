@@ -98,7 +98,7 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 	if (!p.quota) return `${p.id}: ${p.provider === "pi" ? "Pi reports no plan limits" : "usage unknown"}${p.auth === "unknown" ? ", login unknown" : ""}`;
 	// Some plans count many model groups; the fullest windows are the ones that matter.
 	const windows = format.currentWindows(p, now).sort((a, b) => b.used_percent - a.used_percent);
-	if (!windows.length) return `${p.id}: usage unknown${p.quota.windows.length ? " after reset" : ""}`;
+	if (!windows.length) return `${p.id}: usage unknown${p.quota.windows.length ? ", refresh needed" : ""}`;
 	const parts = windows.slice(0, 3).map((w) => {
 		const refused = format.refusal(w.id);
 		if (refused) return `blocked: ${refused.why}, ${refused.until}`;
