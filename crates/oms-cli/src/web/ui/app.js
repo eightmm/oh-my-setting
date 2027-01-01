@@ -967,6 +967,16 @@ document.addEventListener("visibilitychange", () => {
   if (seen() && stream.state === "open") refreshShown();
   watch();
 });
+// A number drawn beside its text is copied as a line of its own. The browser copies; only the drawing is another meanwhile.
+document.addEventListener("copy", () => {
+  const lists = [...document.querySelectorAll(".items")].filter((list) => getSelection().containsNode(list, true));
+  const spaces = lists.flatMap((list) => [...list.querySelectorAll(":scope > .item > .dot")].map((dot) => dot.appendChild(document.createTextNode(" "))));
+  for (const list of lists) list.classList.add("copied");
+  setTimeout(() => {
+    for (const list of lists) list.classList.remove("copied");
+    for (const space of spaces) space.remove();
+  });
+}, true);
 // Tab can leave the settings menu without a click. Do not keep blocking page shortcuts.
 document.addEventListener("focusin", (e) => {
   const menu = document.querySelector(".menu[open]");

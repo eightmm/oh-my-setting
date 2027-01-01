@@ -4585,6 +4585,34 @@ esac
     return [home, f];
   },
 
+  /// What is chosen in a reply comes out as it was read: a number beside its text, no buttons.
+  async copiedList(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
+    const engine = browser.browserType().name();
+    if (engine === 'chromium') await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+    for (let i = 0; i < 12; i++) pi.say('assistant', `Earlier ${i}. ${'Some words. '.repeat(40)}`);
+    pi.say('assistant', 'First **bold**.\n\n1. one\n2. two\n   - inner\n\n     more\n\nLast words.'); await t.says('Last words.'); await sleep(300);
+    const place = () => page.evaluate(() => [scrollY, [...document.querySelectorAll('.item')].map((e) => e.getBoundingClientRect().height).join()].join(' ')), before = await place();
+    const got = await page.evaluate(async (read) => {
+      const reply = [...document.querySelectorAll('.entries > li')].at(-1); getSelection().selectAllChildren(reply);
+      let text; addEventListener('copy', () => { text = String(getSelection()); }, { once: true });
+      document.execCommand('copy'); await new Promise((done) => setTimeout(done, 100));
+      if (!read) return { text };
+      const [item] = await navigator.clipboard.read(); return { text: await navigator.clipboard.readText(), html: await (await item.getType('text/html')).text() };
+    }, engine === 'chromium');
+    // Firefox makes the text of the elements, however they are drawn.
+    if (engine !== 'firefox') ok('a number stays beside its text', /1\. one\n+2\. two\n+\u2022 inner\n+more\n+Last words\./.test(got.text), JSON.stringify(got.text));
+    ok('no button is copied with it', !/[\u2606\u2605]/.test(got.text));
+    if (got.html) ok('the form of the text is copied too', /<(strong|b)[ >]/.test(got.html));
+    ok('the page stands as before', await place() === before && !await page.locator('.copied').count(), `${before} ${await place()}`);
+    if (engine === 'chromium') {
+      pi.say('assistant', '1. first\n2. so $E = mc^2$ holds\n\nThe end.'); await t.says('The end.'); await page.locator('.entries .math .katex').first().waitFor();
+      const both = await page.evaluate(async () => { getSelection().selectAllChildren([...document.querySelectorAll('.entries > li')].at(-1)); document.execCommand('copy'); await new Promise((done) => setTimeout(done, 100)); return navigator.clipboard.readText(); });
+      ok('a list with a formula too', /1\. first\n+2\. so \S*E = mc\^2\S* holds\n+The end\./.test(both), JSON.stringify(both));
+    }
+    return [home, f];
+  },
+
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
