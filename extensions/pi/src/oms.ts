@@ -9,7 +9,7 @@ import { chat, chatBoot } from "./chat.ts";
 import { sessions } from "./sessions.ts";
 import { update } from "./compact.ts";
 import { type Approval, Consent, denied, Questions, type SessionGuard } from "./consent.ts";
-import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, onUpgrade, replaced } from "./core.ts";
+import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, onUpgrade, replaced, terminals } from "./core.ts";
 import * as format from "./format.ts";
 import type { Hub, Revision, Tab } from "./hub.ts";
 import { goals } from "./goal.ts";
@@ -1057,9 +1057,12 @@ export default function oms(pi: ExtensionAPI): void {
 
 	async function open(ctx: ExtensionContext, tab: Tab, all = false): Promise<void> {
 		context = ctx;
-		if (ctx.mode !== "tui" && tab !== "projects") {
+		if (ctx.mode !== "tui") {
 			let body: string[];
-			if (tab === "agents") body = (await core.call("agent.list", { limit: 30 })).runs.map(format.line);
+			if (tab === "projects") {
+				const { projects } = await core.call("projects.overview", { cwd: ctx.cwd, sessions: await terminals() });
+				body = projects.map((p) => `${p.current ? "*" : " "} ${format.clean(p.name)}  ${p.summary}`);
+			} else if (tab === "agents") body = (await core.call("agent.list", { limit: 30 })).runs.map(format.line);
 			else {
 				const { providers, models } = await core.call("providers.list", {});
 				if (tab === "models") {
@@ -1071,20 +1074,14 @@ export default function oms(pi: ExtensionAPI): void {
 					if (main) body.unshift(main.text);
 				}
 			}
-			return ctx.ui.notify(body.join("\n") || "No agents yet.", "info");
+			return ctx.ui.notify(body.join("\n") || (tab === "projects" ? "Nothing went on in any project this week." : "No agents yet."), "info");
 		}
-		// Only the overlay and the terminal-session listing need the Hub module.
+		// Don't load the Hub, catalogue or diff renderer until the overlay opens.
 		const session = ctx.sessionManager.getSessionId();
 		const current = sessionGuard(session);
-		const { Hub, terminals } = await import("./hub.ts");
+		const { Hub } = await import("./hub.ts");
 		current();
-		const upgrade = replaced();
-		if (upgrade) throw new Error(`${upgrade}. Type /reload before opening the Hub.`);
-		if (ctx.mode !== "tui") {
-			const { projects } = await core.call("projects.overview", { cwd: ctx.cwd, sessions: await terminals() });
-			const body = projects.map(p => `${p.current ? "*" : " "} ${format.clean(p.name)}  ${p.summary}`);
-			return ctx.ui.notify(body.join("\n") || "Nothing went on in any project this week.", "info");
-		}
+		if (pendingUpgrade || replaced()) throw new Error("OMS was updated. Type /reload before opening the Hub.");
 		// Escape closes the overlay immediately, not the goal mutation it just
 		// sent. Do not let the next command overtake it on the multiplexed RPC.
 		let pending: Promise<void> | undefined;

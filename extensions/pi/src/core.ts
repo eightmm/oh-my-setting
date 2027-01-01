@@ -1,13 +1,14 @@
 // One lazily started `oms serve` child. If it is missing or dies, calls fail
 // with a message and the next call starts a new one; Pi itself is unaffected.
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import type { Socket } from "node:net";
 import { existsSync, lstatSync, readFileSync, statSync, watch } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { promisify } from "node:util";
 import type { HudSettings } from "./hud.ts";
-import { type MainPolicy, type Methods, type Notice, type Paid, PROTOCOL_VERSION } from "./protocol.ts";
+import { type MainPolicy, type Methods, type Notice, type Paid, PROTOCOL_VERSION, type TerminalSession } from "./protocol.ts";
 
 const MAX_BUFFER = 32 * 1024 * 1024;
 const HELLO_TIMEOUT = 15_000;
@@ -137,6 +138,14 @@ export function findCore(): string {
 	if (process.env.OMS_BIN) return process.env.OMS_BIN;
 	const installed = join(homedir(), ".local", "bin", "oms");
 	return existsSync(installed) ? installed : "oms";
+}
+
+/** The CLI lists local terminal sessions; the RPC core does not know about tmux. */
+export async function terminals(): Promise<TerminalSession[]> {
+	try {
+		const { stdout } = await promisify(execFile)(findCore(), ["sessions", "--json"], { timeout: 3000 });
+		return (JSON.parse(stdout) as TerminalSession[]).map(({ name, directory, terminals, used_at }) => ({ name, directory, terminals, used_at }));
+	} catch { return []; }
 }
 
 /** The core's state folder. */

@@ -1,11 +1,10 @@
 // The Agent Hub: recent runs from every session, every project at a glance,
 // schedules, provider limits and models.
-import { execFile } from "node:child_process";
 import { basename } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Catalog } from "./catalog.ts";
-import { type Core, findCore } from "./core.ts";
+import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession, type UsageGroup } from "./protocol.ts";
 import { Diff, detail, heading, visible } from "./review.ts";
@@ -35,20 +34,6 @@ export interface HubHost {
 	redraw(): void;
 	done(): void;
 	revise?(revision: Revision): void;
-}
-
-/** OMS's terminal sessions here, as `oms sessions` lists them; none where it cannot say. */
-export function terminals(): Promise<TerminalSession[]> {
-	return new Promise((resolve) => {
-		execFile(findCore(), ["sessions", "--json"], { timeout: 3000 }, (error, out) => {
-			try {
-				const all = error ? [] : (JSON.parse(out) as TerminalSession[]);
-				resolve(all.map(({ name, directory, terminals, used_at }) => ({ name, directory, terminals, used_at })));
-			} catch {
-				resolve([]);
-			}
-		});
-	});
 }
 
 /**
