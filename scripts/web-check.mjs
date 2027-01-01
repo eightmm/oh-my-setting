@@ -5278,6 +5278,11 @@ esac
       if (opt.out) await page.screenshot({ path: join(opt.out, 'compact-ko.png') });
       ok('jump preserves draft and never sends', !pi.got.length && await page.locator('.write textarea').inputValue() === '그대로 둘 초안');
     }
+    await menu.click(); await page.locator('#about').getByRole('button', { name: '대화 도구', exact: true }).click();
+    await page.locator('#desk [data-tool="Connection check"]').click();
+    await t.until('the connection check names the state in Korean', async () => (await page.locator('#desk').innerText()).includes('qwen4 · 대기'), 4000);
+    await page.keyboard.press('Escape'); pi.put({ name: null, terminal: null, last: null }); await sleep(300); await page.keyboard.press('Control+k');
+    await t.until('a session without a name has a Korean one in the quick switch', async () => (await page.locator('#quick').innerText()).includes('이름 없는 세션'), 4000);
     return [home, f];
   },
 

@@ -382,7 +382,7 @@ export function quickSwitch(dialog, links, projects = [], sessions = [], hasDraf
   if (commands.length || shelf || next) filters.push(["command", tr("Tools", "도구")]);
   const choices = [
     ...sessions.toSorted((a, b) => pinned(b.id) - pinned(a.id) || (b.last?.at ?? 0) - (a.last?.at ?? 0)).map((s) => ({
-      href: to.session(s.id), name: s.name?.trim() || gist(s.last?.text ?? "") || s.terminal || "Conversation",
+      href: to.session(s.id), name: s.name?.trim() || gist(s.last?.text ?? "") || s.terminal || tr("Conversation", "이름 없는 세션"),
       detail: [pinned(s.id) && tr("Pinned", "고정"), unread(s) && tr("Unread", "읽지 않음"), hasDraft?.(s.id) && tr("Draft"), names.get(s.project_id) || s.directory].filter(Boolean).join(" · "),
       id: s.id, session: s, recent: recent.includes(s.id), attention: s.state === "asking" || unread(s),
       busy: ["working", "compacting", "busy"].includes(sessionState(s)), draft: hasDraft?.(s.id), pin: pinned(s.id),

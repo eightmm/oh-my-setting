@@ -5,7 +5,7 @@ import { Opening, ask, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { listing } from "./code.js";
-import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, tell, to } from "./parts.js";
+import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, stateLabel, tell, to } from "./parts.js";
 import { Box, handoff, manageDrafts, previewWords, write } from "./box.js";
 import * as desk from "./desk.js";
 import * as space from "./workspace.js";
@@ -1423,7 +1423,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const over = use("/overview"), sessions = use("/sessions");
     const state = (s) => s.error?.message || (s.busy ? desk.tr("Loading…") : s.data ? "OK" : "?");
     const dialog = desk.sheet("Connection check", h("p", null, `${location.origin} · ${navigator.onLine === false ? desk.tr("Browser offline", "브라우저 오프라인") : desk.tr("Browser online", "브라우저 온라인")}`),
-      h("p", null, `OMS · ${state(over)} / Pi · ${state(sessions)}`), h("p", null, error?.message || `${row.model || "?"} · ${sessionState(row)}`),
+      h("p", null, `OMS · ${state(over)} / Pi · ${state(sessions)}`), h("p", null, error?.message || `${row.model || "?"} · ${stateLabel(sessionState(row))}`),
       h("p.quiet", null, desk.tr("Refresh checks status only. Check delivery before sending again.", "새로고침은 상태만 확인합니다. 다시 보내기 전에 도착 여부를 확인하세요.")),
       desk.tool("Refresh", () => { dialog.close(); refresh("/overview"); refresh("/sessions"); look(); }));
   }
@@ -1445,7 +1445,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const project = row.project_id, prefs = desk.projectStyle(project);
     const change = (update) => { desk.projectStyle(project, update); draw(); projectStyle(); };
     desk.sheet("Project style", h("div.tools", null, Array.from({ length: 10 }, (_, i) => desk.tool(h("span.tile", { class: `h${i}` }, prefs.hue === `h${i}` ? "✓" : `${i + 1}`), () => change({ hue: `h${i}` })))),
-      h("div.tools", null, ["projects", "agents", "file", "terminal", "jobs", "branch"].map((glyph) => h("button", { type: "button", "aria-label": glyph, "aria-pressed": String(prefs.glyph === glyph), onclick: () => change({ glyph }) }, icon(glyph))), desk.tool("Reset", () => change({ glyph: null, hue: null }))));
+      h("div.tools", null, [["projects", "프로젝트"], ["agents", "에이전트"], ["file", "파일"], ["terminal", "터미널"], ["jobs", "작업"], ["branch", "브랜치"]].map(([glyph, ko]) => h("button", { type: "button", "aria-label": desk.tr(glyph, ko), "aria-pressed": String(prefs.glyph === glyph), onclick: () => change({ glyph }) }, icon(glyph))), desk.tool("Reset", () => change({ glyph: null, hue: null }))));
   }
   function openStudio(label, initialPath) {
     const project = row.project_id, boot = row.boot;
