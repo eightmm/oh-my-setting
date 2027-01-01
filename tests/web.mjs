@@ -22,6 +22,7 @@ class Node {
   get attributes() { return []; }
   addEventListener(name, heard) { (this.heard ??= {})[name] = heard; }
   hasAttribute(name) { return this[name] !== undefined; }
+  getAttribute(name) { return this[name] ?? null; }
   querySelector(what) { return this.childNodes.map((n) => (n.nodeName === what ? n : n.querySelector(what))).find(Boolean) ?? null; }
   querySelectorAll(what) { return what === ".math" ? this.find("math") : []; }
   focus() {}
@@ -338,6 +339,24 @@ test("output that is told of while other output is read is shown", async () => {
   output.close();
 });
 
+test("output joins split control sequences and keeps long lines windowed after redisplay", async () => {
+  const run = { text: "before\r" };
+  const { output } = following(run);
+  output.el.isConnected = false; // Drive each page explicitly, without automatic prefetch.
+  await output.end();
+  for (const part of ["\n\x1b[31", "mred\x1b[0m\n", "x".repeat(13000)]) {
+    run.text += part;
+    await output.more();
+  }
+  const [page] = output.pages;
+  const expected = "before\nred\n" + "x".repeat(13000);
+  assert.equal(output.box.textContent, expected);
+  assert.ok(page.chunks.length >= 3);
+  for (const chunk of page.chunks) { chunk.hide(); chunk.show(); }
+  assert.equal(output.box.textContent, expected);
+  output.close();
+});
+
 test("output goes on after a request that failed", async () => {
   const run = { text: "one\n", down: true };
   const { output, shown } = following(run);
@@ -471,6 +490,13 @@ test("the page of a project leads with what is to be decided, and does not repea
   const long = page.find("goal")[0].querySelector("details");
   assert.ok(long.childNodes[0].textContent.length < 250);
   assert.equal(long.textContent.replace("\u2026", ""), goals[0].progress);
+  goals[0].touched_at = 9;
+  items[1] = { ...items[0] };
+  refreshShown();
+  await until("two paused goals are not attributed by a shared timestamp", () => {
+    const rows = draw().find("wait");
+    return rows.length === 2 && rows.every(r => r.textContent.includes("resume or stop the goal") && !r.textContent.includes("make it"));
+  });
 });
 
 test("the checkout of a project that is here is shown", async () => {
@@ -527,18 +553,47 @@ test("the changes of a project are listed, and one is read", async () => {
   assert.doesNotMatch(slot.textContent, /\+x/);
 });
 
+test("Korean relative times keep durations distinct from observations and upcoming resets", async () => {
+  const { age, now } = await import(new URL("dom.js", ui));
+  const lang = document.documentElement.lang;
+  try {
+    document.documentElement.lang = "ko";
+    const at = now();
+    assert.equal(age(at - 370), "6분 전");
+    assert.equal(age(at - 370, true), "6분");
+    assert.equal(age(at + 7400, true), "2시간 후");
+    assert.equal(age(at - 3 * 86400), "3일 전");
+    assert.equal(age(null), "미확인");
+  } finally { document.documentElement.lang = lang; }
+});
+
+test("goal clocks distinguish a deadline from a plan reset and never infer completion", async () => {
+  const { goalTime } = await import(new URL("parts.js", ui));
+  const { now } = await import(new URL("dom.js", ui));
+  const next = Math.ceil(now()) + 3600;
+  const paused = { state: "paused", deadline: next };
+  assert.match(goalTime({ ...paused, until: next }).detail, /at or after the deadline/);
+  assert.match(goalTime({ ...paused, until: next - 60 }).detail, /Plan reset/);
+  assert.match(goalTime({ ...paused, deadline: 1 }).detail, /new goal/);
+  assert.match(goalTime({ state: "active", deadline: 1 }).short, /Deadline passed/);
+  assert.equal(goalTime({ state: "stopped", until: next }).detail, "");
+  assert.equal(goalTime({ state: "active" }).short, "");
+});
+
 test("a goal tells what is verified from what is only said", async () => {
   const goal = (id, state, more) => ({ id, state, objective: `goal ${id}`, reason: null, until: null, check: null, ci: false, criteria: [], last: null, turns: 3, max_turns: 20, deadline: null, directory: "/repo", started_at: 1, touched_at: 2, ...more });
   const c = (text, done, verified, run = null) => ({ text, done, verified, run, why: "no matching completed check" });
-  const goals = [goal("g2", "met", { check: "make" }), goal("g1", "paused", { reason: "it needs you.", last: { at: 1, passed: false, said: "exit 2", run: "r9" },
+  const goals = [goal("g2", "met", { check: "make", until: 100 }), goal("g1", "paused", { deadline: 4_000_000_000, reason: "it needs you.", last: { at: 1, passed: false, said: "exit 2", run: "r9" },
     criteria: [c("builds", true, true, "r7"), c("fast", true, false), c("small", false, false)] })];
   const { draw } = listed([made(1)], undefined, 0, goals);
   await until("the goals", () => draw().find("goal").length === 2);
   const [waits, over] = draw().find("goal").map((n) => n.textContent);
-  assert.match(waits, /^paused goal g1Paused: it needs you\. Resume or end it in Pi with \/oms\./);
+  assert.match(waits, /^paused goal g1it needs you\.1\/3 verified1 unverified.*Last check failedResume or end it in Pi with \/oms\./);
   assert.match(waits, /Criteria2 of 3 done, 1 verified.*Turns3 of 20.*Last checknot passed.*exit 2r9/);
   assert.match(waits, /verified builds r7said, not verified fast \(no matching completed check\)open small$/);
-  assert.match(over, /^met goal g2Met bymake/);
+  assert.match(over, /^met goal g2Turns 3\/20Met bymake/);
+  assert.doesNotMatch(over, /Goes on|Plan reset/);
+  assert.match(waits, /Deadline.*2096/);
   assert.match(draw().textContent, /1 goal that ended/);
   const none = listed([made(1)]);
   await until("the runs", () => none.draw().find("run").length);
@@ -722,7 +777,7 @@ test("a patch is applied after a look at it, as it was shown", async () => {
   });
   await press("Apply\u2026");
   await until("the question", () => dialog.open);
-  assert.match(dialog.textContent, /1 file in \/repo\. Nothing is committed\.a\.txt\+1 -1.*Its check failed\./);
+  assert.match(dialog.textContent, /1 file in \/repo\. Nothing is committed\..*Its check failed\..*a\.txt\+1 -1/);
   assert.equal(sent.length, 1, "nothing is done before the answer");
   confirm("Apply to this file");
   await until("it is told", () => text().includes("Applied 1 file in /repo. Nothing was committed."));
@@ -730,6 +785,16 @@ test("a patch is applied after a look at it, as it was shown", async () => {
   assert.ok(!dialog.open);
   const what = { path: "/runs/r1/apply", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, project: "p1", tree: "4b82" };
   assert.deepEqual(sent, [{ ...what, dry_run: true }, what]);
+});
+
+test("accepting a verdict warns about a failed check before any write", async () => {
+  const run = made(1, { mode: "write", patch: "/p", verified: { passed: false, command: "make" } });
+  const { press, confirm } = acting(run, () => assert.fail("no decision should be sent"));
+  await press("Accept…");
+  assert.match(dialog.textContent, /applies nothing\..*Its check failed\./);
+  confirm("Go back");
+  assert.equal(dialog.open, false);
+  assert.deepEqual(sent, []);
 });
 
 test("a patch that meets other changes is no error, and one that is in place asks nothing", async () => {
@@ -910,7 +975,9 @@ test("a machine is looked at only where that is allowed, and says what came of i
   assert.deepEqual(sent.map((s) => s.path), ["/machines/lab/look"]);
 });
 
-const waiting = (kind, run, at, more) => ({ kind, run, project: "repo", project_id: "p1", next: `see ${kind}`, at, ...more });
+function waiting(kind, run, at, more) {
+  return { kind, run, project: "repo", project_id: "p1", next: `see ${kind}`, at, ...more };
+}
 const box = (items, total = items.length, at = 1000) => ({ items, total, snapshot_at: at });
 const told = (inbox) => {
   notified = [];
@@ -963,6 +1030,13 @@ test("the inbox is filtered, and what is only told can be put aside", async () =
   items[0].task = "Cache the token";
   refreshShown();
   await until("what the patch is for", () => draw().find("what")[0].textContent === "Cache the token");
+  assert.match(draw().find("wait")[0].textContent, /review patch/i);
+  items[1].task = "Check changes";
+  items[1].next = "inspect partial patch";
+  refreshShown();
+  await until("the partial work is visible alongside the task", () => /Check changes.*inspect partial patch/i.test(draw().find("wait")[1].textContent));
+  delete items[1].task;
+  items[1].next = "inspect failure";
   delete items[0].task;
   // Projects of one name are not one project.
   const [plain, was] = [answer, [...items]];
@@ -980,6 +1054,12 @@ test("the inbox is filtered, and what is only told can be put aside", async () =
     const shown = pick(option.value);
     assert.ok(shown.includes(run) && !shown.includes(","), `${name}: ${shown}`);
   }
+  assert.equal(pick("").split(",").length, 4);
+  assert.equal(pick("p2"), "agent_failed r4");
+  items.splice(1, 1, { ...was[0], project_id: null, project: "p2" });
+  refreshShown();
+  await until("resolving the selected project does not expose unrelated decisions", () => select(draw()).length && /No items for this project/.test(draw().textContent));
+  assert.deepEqual(rows(), []);
   assert.equal(pick("").split(",").length, 4);
   items.splice(0, 9, ...was);
   answer = plain;
@@ -1087,8 +1167,20 @@ test("reading state is bounded, draft-free and cleared independently of the tran
   assert.deepEqual(desk.landing("pinned"), { entry: "e1", top: -30 });
   const newer = (id, kind) => desk.unread({ id, last: { kind, at: 11 } });
   assert.ok(!newer("s0", "assistant") && newer("s104", "assistant") && !newer("s104", "user"));
-  for (let i = 0; i < 51; i++) desk.star("pinned", `e${i}`);
-  assert.ok(!desk.bookmarked("pinned", "e0") && desk.bookmarked("pinned", "e50"));
+  for (let i = 0; i < 50; i++) assert.equal(desk.star("pinned", `e${i}`), true);
+  assert.equal(desk.star("pinned", "e50"), false);
+  assert.ok(desk.bookmarked("pinned", "e0") && !desk.bookmarked("pinned", "e50"));
+  assert.equal(desk.star("pinned", "e0"), true);
+  assert.equal(desk.star("pinned", "e50"), true);
+  desk.star("first", "e1");
+  for (let i = 0; i < 98; i++) desk.remember(`protected-${i}`, { pin: true });
+  assert.equal(desk.remember("new", { seen: 12 }), false);
+  assert.equal(desk.remember("new", { pin: true }), false);
+  assert.equal(desk.star("new", "e2"), false);
+  assert.ok(desk.bookmarked("first", "e1") && desk.pinned("pinned"));
+  desk.remember("protected-3", { pin: false });
+  assert.equal(desk.star("new", "e2"), true);
+  assert.equal(desk.marks().length, 100);
   desk.clearIndex();
   assert.ok(!desk.bookmarked("pinned", "e50") && !desk.pinned("pinned"));
   assert.equal(desk.estimate("한글"), 2);
@@ -1148,6 +1240,21 @@ async function talking({ post = () => chat.sent, read_only = false, terminal = f
   return { view, state, draw, slot, text, field, type, press, look, looks, fail: (how) => { fail = how; },
     mine: () => { draw(); return page.find("mine").map((m) => m.textContent); } };
 }
+
+test("two resets from the same cursor install the latest leaf only once", async (t) => {
+  const entry = { id: 'previous', kind: 'user', text: 'before reset', at: 100 };
+  const page = await talking({ now: { entries: [entry] } });
+  t.after(() => page.view.close());
+  const latest = { ...entry, id: 'latest', text: 'new answer' };
+  page.state.reset = true;
+  page.state.entries = [latest];
+  await page.look();
+  page.state.entries = [{ ...latest, text: 'duplicate snapshot' }];
+  await page.look();
+  assert.ok(page.looks.slice(-2).every(path => path.includes('after=previous')));
+  assert.match(page.text(), /new answer/);
+  assert.doesNotMatch(page.text(), /duplicate snapshot/);
+});
 
 test("a new Pi boot reloads the same leaf instead of keeping stale entry handles or losing the draft", async (t) => {
   const entry = { id: "same-leaf", kind: "user", text: "old preview", at: 100 };
@@ -1446,6 +1553,72 @@ test("a draft survives a redraw, another page, a reload and a login, and a logou
   assert.deepEqual(Object.keys(tab), []);
 });
 
+test("a new attachment between rendering and recovery cannot evict the draft or its receipt", () => {
+  boxes.drop();
+  const box = new boxes.Box(ID, "/unused", () => {}, { twice: true });
+  const file = id => ({ id, name: `${id}.txt`, size: 80 });
+  const receipt = { id: "old", text: "older", state: "lost", pictures: [file("old")] };
+  Object.assign(box.r, { draft: "new", pictures: [1, 2, 3, 4, 5].map(file), sent: [receipt] });
+  const stale = button(box.messages()[0], "Back into the box");
+  box.r.pictures.push(file(6));
+  const prior = JSON.stringify(box.r);
+  stale.onclick();
+  assert.equal(JSON.stringify(box.r), prior);
+  assert.equal(box.deliveryIssue, true);
+  assert.equal(button(box.messages()[0], "Back into the box"), undefined);
+  box.r.pictures.shift();
+  button(box.messages()[0], "Back into the box").onclick();
+  assert.equal(box.deliveryIssue, false);
+  assert.deepEqual(box.r.pictures.map(p => p.id), ["old", 2, 3, 4, 5, 6]);
+  assert.equal(box.r.draft, "older\n\nnew");
+  boxes.drop();
+});
+
+test("failed receipt storage blocks sends, shares and retries without losing the draft or earlier doubt", async () => {
+  boxes.drop();
+  sent = [];
+  let jumps = 0;
+  const box = new boxes.Box(ID, "/send", () => {}, { twice: true, goes: () => jumps++ });
+  boxes.write(ID, "still here");
+  const pending = { id: "old", state: "unsure", doubt: true, looked: true, text: "earlier", at: 1 };
+  const pictures = [{ id: "attached" }];
+  box.r.sent.push(pending);
+  box.r.pictures = pictures;
+  boxes.putBack();
+  const prior = tab[`oms-box ${ID}`];
+  const snapshot = { ...pending };
+  const deny = () => { throw new Error("full"); };
+  try {
+    globalThis.sessionStorage = { ...tab, setItem: deny };
+    await box.press("now");
+    assert.equal(box.shareScreen("private terminal", "now"), false);
+    await box.send(pending);
+    assert.deepEqual(sent, []);
+    assert.equal(jumps, 0);
+    assert.equal(box.way, undefined);
+    assert.equal(box.text(), "still here");
+    assert.equal(box.r.pictures, pictures);
+    assert.deepEqual(box.r.sent, [snapshot]);
+    assert.match(box.r.said, /delivery receipt/);
+    assert.equal(tab[`oms-box ${ID}`], prior);
+    globalThis.sessionStorage = tab;
+    answer = () => {
+      globalThis.sessionStorage = { ...tab, setItem: deny };
+      return { result: "handed" };
+    };
+    await box.press("now");
+    assert.deepEqual(sent.map(m => m.text), ["still here"]);
+    assert.equal(jumps, 1);
+    assert.equal(box.r.sent.at(-1).state, "handed");
+    globalThis.sessionStorage = tab;
+    const { Box } = await import(new URL("box.js?quota", ui));
+    const recovered = new Box(ID, "/send", () => {}, { twice: true });
+    assert.equal(recovered.text(), "");
+    assert.equal(recovered.r.sent.at(-1).state, "unsure");
+    assert.equal(recovered.r.sent.at(-1).doubt, true);
+  } finally { globalThis.sessionStorage = tab; boxes.drop(); }
+});
+
 test("terminal sharing never persists output, retries a receipt or replaces a draft", async () => {
   boxes.drop();
   sent = [];
@@ -1461,7 +1634,11 @@ test("terminal sharing never persists output, retries a receipt or replaces a dr
   assert.doesNotMatch(JSON.stringify(tab), /private excerpt/);
   const { Box } = await import(new URL("box.js?snapshot", ui));
   const again = new Box(ID, "/share", () => {}, { twice: true });
+  again.aloud();
   again.learn(again.begin(), []);
+  again.aloud();
+  assert.match(said.textContent, /Delivery uncertain/);
+  assert.doesNotMatch(said.textContent, /Send again/);
   const receipt = again.messages()[0].textContent;
   assert.match(receipt, /Delivery uncertain/);
   assert.doesNotMatch(receipt, /Send again|Back into the box/);
@@ -1622,7 +1799,8 @@ test("recall and reuse put complete text into the draft; copy uses Markdown, not
 });
 
 test("find searches loaded prompts, replies and summaries without opening tools, sending or editing", async (t) => {
-  const entries = [chat.session.entries[0], { ...chat.session.entries[1], text: "다음 Tests <script>" },
+  const decomposed = "보고서".normalize("NFD");
+  const entries = [chat.session.entries[0], { ...chat.session.entries[1], text: `İ 다음 ${decomposed}.md Tests <script>` },
     chat.session.entries[2], { ...chat.session.entries[5], text: "Tests before" }];
   const { slot, view, type, field, looks } = await talking({ now: { entries } });
   t.after(view.close);
@@ -1634,6 +1812,9 @@ test("find searches loaded prompts, replies and summaries without opening tools,
   assert.equal(search("no such host").length, 0);
   assert.equal(search("TESTS").length, 3);
   assert.equal(search("다음")[0].querySelector("mark").textContent, "다음");
+  assert.equal(search("다음".normalize("NFD"))[0].querySelector("mark").textContent, "다음");
+  assert.equal(search("보고서")[0].querySelector("mark").textContent, decomposed);
+  assert.equal(search(".md")[0].querySelector("mark").textContent, ".md");
   assert.equal(search("<script>")[0].querySelector("script"), null);
   filter.value = "summary";
   filter.onchange();
@@ -1699,6 +1880,60 @@ test("quick switch searches sessions, projects and pages; typing and IME Enter n
   key("Enter");
   assert.equal(location.hash, "#/session/s%2Fa");
   assert.equal(modal.open, false);
+});
+
+test("quick switch ranks normalized titles and project names above message mentions", async () => {
+  const { quickSwitch } = await import(new URL("parts.js", ui));
+  const modal = new Node();
+  const sessions = Array.from({ length: 50 }, (_, i) => ({ id: `s${i}`, name: `Room ${i}`, state: "idle", last: { text: "배포 점검" } }));
+  sessions.push({ id: "owner", name: "주간 배포 확인".normalize("NFD"), state: "idle" });
+  quickSwitch(modal, [], [{ id: "p1", name: "서버 배포", root: "/work/서버" }], sessions);
+  const input = modal.querySelector("input");
+  for (const query of ["배포", "배포".normalize("NFD")]) {
+    input.value = query; input.oninput();
+    const hits = modal.find("destination");
+    assert.equal(hits.length, 40);
+    assert.match(hits[0].textContent.normalize("NFC"), /주간 배포 확인/);
+    assert.match(hits[1].textContent, /서버 배포/);
+  }
+});
+
+test('quick switch prefers an exact session ID over mentions, even beyond 40 hits', async () => {
+  const { quickSwitch } = await import(new URL('parts.js', ui));
+  const modal = new Node();
+  const sessions = Array.from({ length: 45 }, (_, i) => ({ id: `other${i}`, name: `target notes ${i}`, state: 'idle', last: { at: 2 } }));
+  sessions.push({ id: 'target', name: 'Deploy', state: 'idle', last: { at: 1 } });
+  let opened;
+  quickSwitch(modal, [], [], sessions, null, { visitSession: id => { opened = id; } });
+  const input = modal.querySelector('input');
+  input.value = 'target'; input.oninput();
+  input.onkeydown({ key: 'Enter', preventDefault() {} });
+  assert.equal(opened, 'target');
+});
+
+test('quick switch distinguishes identical names and rechecks questions without redirecting', async () => {
+  const { quickSwitch } = await import(new URL('parts.js', ui));
+  const modal = new Node(), opened = [];
+  const sessions = [1, 2].map(pid => ({ id: `s${pid}`, boot: 'original', pid, project_id: null, name: 'Review', state: 'asking' }));
+  let latest = sessions;
+  quickSwitch(modal, [], [], sessions, null, { visitSession: id => opened.push(id), latest: () => latest });
+  const input = modal.querySelector('input');
+  const enter = () => input.onkeydown({ key: 'Enter', preventDefault() {} });
+  assert.match(modal.find('destination')[0].textContent, /PID 1/);
+  assert.match(modal.find('destination')[1].textContent, /PID 2/);
+  input.value = 'Next question'; input.oninput();
+  latest = [{ ...sessions[0], state: 'idle' }, sessions[1]];
+  enter();
+  assert.match(modal.textContent, /Question ended/);
+  input.value = 's1'; input.oninput();
+  for (const rows of [[], [sessions[0], sessions[0]], [{ ...sessions[0], twice: true }], [{ ...sessions[0], pid: 3 }], [{ ...sessions[0], project_id: 'new' }]]) {
+    latest = rows; enter();
+    assert.equal(modal.open, true);
+    assert.match(modal.textContent, /Session changed/);
+  }
+  latest = [{ ...sessions[0], name: 'Renamed' }];
+  enter();
+  assert.deepEqual(opened, ['s1']);
 });
 
 test("quick switch distinguishes stale sessions, result limits and filtered-out hits", async () => {
@@ -1929,7 +2164,7 @@ test("the overview shows each project with what was last said, what is at work, 
   const job = { id: "m1", project_id: "p1", machine: "hub", live: true, phase: "running", job: "77", task: "--partition=gpu --job-name=fold-7 train.sh", line: "m1 on hub: job 77", started_at: 1, seen_at: 2 };
   const quota = [{ login: "codex", window: "weekly", last_used: 90, last_at: 1, resets_at: 9e9 }];
   answer = (path) => (path === "/sessions" ? { ...chat.sessions, sessions: [{ ...chat.sessions.sessions[0], last }, { ...chat.sessions.sessions[0], id: "s2", name: null, project_id: null, state: "asking" }] }
-    : path === "/jobs" ? { jobs: [job, { ...job, id: "m2", live: false }] } : path.startsWith("/usage") ? { summary: { quota } } : path === "/machines" ? { machines: [] }
+    : path === "/jobs" ? { jobs: [job, { ...job, id: "m2", live: false }] } : path.startsWith("/usage") ? { plans: quota, summary: { quota: [] } } : path === "/machines" ? { machines: [] }
     : path === "/inbox" ? { items: [waiting("command_failed", "r8", 4), waiting("patch_review", "r7", 3), waiting("connection_lost", "r6", 2)], total: 3, decisions: 1 }
     : { read_only: false, counts, inbox_total: 7, projects: known, live: [command("c1", 9), work, command("c2", 5)] });
   forget();
@@ -1946,14 +2181,15 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.deepEqual(page.find("wait").map((n) => n["data-key"]), ["patch_review r7"], "only what is to be decided needs somebody");
   assert.equal(page.find("names")[0].textContent, "BCBioColony");
   const ways = (node) => [...(node.href === "#/inbox" ? [node.textContent] : []), ...node.childNodes.flatMap(ways)];
-  assert.deepEqual(ways(page), ["1 failed", "1 more to look at", "All 7", "2 decisions"]);
+  assert.deepEqual(ways(page), ["1 failed", "1 more to look at", "All 7"]);
+  assert.equal(page.find("card")[0].find("tally")[0].children[0].href, "#/inbox/p1");
   assert.match(page.textContent, /7 decisions and 1 question for you, 2 at work3 done and 1 failed in 24 hours1 more to look at/);
   assert.deepEqual(page.find("work").map((n) => [n.textContent.replace(/\d+[smhd]+( ago)?/, "AGE"), n.href]), [
-    ["Conversationasks you on Pi, this computerqwen4", "#/session/s2"],
-    ["Fix the parserrunningAGE on codex, this computerReads parser.rs", "#/run/r9"],
-    ["a talkworking on Pi, this computerqwen4", `#/session/${ID}`],
-    ["2 commandsrunningAGE on this computer", "#/project/p1"], // whose text says little to a person
-    ["fold-7runningAGE on hub", "#/run/m1"], // what still runs there, by the name it was given
+    ["Conversationasks youPi · Localqwen4", "#/session/s2"],
+    ["Fix the parserrunningAGEcodex · LocalReads parser.rs", "#/run/r9"],
+    ["a talkworkingPi · Localqwen4", `#/session/${ID}`],
+    ["2 commandsrunningAGECommands · LocalChoose", undefined], // opens the two commands, not the project
+    ["fold-7Last: runningAGERemote · hub", "#/run/m1"], // what still runs there, by the name it was given
   ]);
   assert.match(page.find("login")[0].textContent, /^codexread .+ agoweekly10%in /);
   assert.match(show().textContent, /A Pi process \(PID 4343\) does not answer\./);
@@ -1981,10 +2217,21 @@ test("what runs where is grouped by project and place, what stopped first, and n
   ], "what waits for somebody first, and then by name");
   const [commands, queued] = [all.projects[1].rows[2], all.projects[2].rows[2]];
   assert.deepEqual([commands.n, commands.at, commands.href, queued.more, queued.href], [2, 3, "#/project/p1", "m2, m3", "#/project/p2"]);
-  assert.deepEqual(all.places.map((p) => [p.name, p.here, p.n, Boolean(p.partly), p.href]), [
+  assert.deepEqual(all.tools.map((p) => [p.name, p.here, p.n, Boolean(p.partly), p.href]), [
     ["Pi", true, 2, false, "#/projects"], ["Commands", true, 2, false, "#/projects"], ["claude", true, 1, false, "#/usage"], ["codex", true, 1, false, "#/usage"],
-    ["far", false, 0, false, "#/machine/far"], ["hub", false, 3, true, "#/machine/hub"]]);
-  assert.equal(all.places[4].down, "unreachable", "also where nothing leads to it");
+    ["Remote jobs", undefined, 3, false, "#/jobs"]]);
+  assert.deepEqual(all.places.map((p) => [p.name, p.here, p.n, Boolean(p.partly), p.href]), [
+    ["This computer", true, 6, false, "#/machines"], ["far", false, 0, false, "#/machine/far"], ["hub", false, 3, true, "#/machine/hub"]]);
+  assert.equal(all.places[1].down, "unreachable", "also where nothing leads to it");
+  const together = gather({ projects, at, sessions: Array.from({ length: 6 }, (_, i) => talk(`s${i}`, null, "working")) });
+  assert.deepEqual(together.rows[0].members.map(m => m.href), Array.from({ length: 6 }, (_, i) => `#/session/s${i}`));
+  assert.equal(wires(together).lines.length, 1, "a group offers each destination on a single route");
+  assert.equal(together.rows[0].at, undefined, "no made-up start time for grouped Pi sessions");
+  const separate = gather({ at, sessions: ["alpha", "beta"].flatMap(directory =>
+    Array.from({ length: 4 }, (_, i) => ({ ...talk(`${directory}${i}`, null, "working"), directory }))) });
+  assert.equal(new Set(separate.rows.map(r => r.id)).size, 2, "unregistered directories do not share a wire id");
+  const removed = gather({ projects, at, jobs: [job("m4", { machine: "old lab" })] });
+  assert.equal(removed.places[0].href, "#/jobs/old%20lab", "a removed machine still leads to its jobs, not a missing machine page");
   // Each line begins at its row and ends at its place, and more of them are a thicker one.
   const { height, lines } = wires(all);
   assert.equal(lines.length, all.rows.length);
@@ -2006,25 +2253,59 @@ test("what runs where is grouped by project and place, what stopped first, and n
   assert.deepEqual([away.rows[0].tone, away.places[0].down], ["warn", "unreachable"]);
 
   // Bounds: rows of a project, projects, places.
-  assert.deepEqual(seen(gather({ projects, live: ["a", "b", "c", "d", "e"].map((p) => run(p, "p1", { provider: p })), at }))[0].slice(-1), ["2 more"]);
+  const busy = { projects, live: ["a", "b", "c", "d", "e"].map((p) => run(p, "p1", { provider: p })), at };
+  assert.deepEqual(seen(gather(busy))[0].slice(-1), ["2 more"]);
+  const expanded = gather(busy, "p1");
+  assert.equal(expanded.rows.length, 5);
+  assert.equal(expanded.tools.length, 5);
+  assert.equal(expanded.projects[0].more, 0);
+  assert.equal(wires(expanded).lines.length, 5);
+  const packed = gather({ ...busy, live: Array.from({ length: 50 }, (_, i) => run(`r${i}`, "p1", { provider: `agent${i}` })) }, "p1");
+  assert.equal(packed.rows.length, 8);
+  assert.equal(packed.projects[0].more, 42);
+  assert.deepEqual(packed.projects[0].omitted.map(w => w.id), Array.from({ length: 42 }, (_, i) => `r${i + 8}`));
+  assert.equal(packed.omitted.length, 0, 'row overflow is distinct from hidden projects');
   assert.deepEqual(seen(gather({ projects, live: ["a", "b", "c", "d"].map((id) => run(id, "p1")), at })), [["shop", "4 agents running live at login codex"]]);
   const many = Array.from({ length: 11 }, (_, i) => `x${i}`);
   const wide = gather({ projects: many.map((id) => ({ id, name: id })), live: many.map((id) => run(id, id, { provider: id })), at });
-  assert.deepEqual([wide.projects.length, wide.hidden, wide.places.length], [8, { projects: 3, bad: 0, warn: 0 }, 8]);
+  assert.deepEqual([wide.projects.length, wide.hidden, wide.tools.length], [8, { projects: 3, bad: 0, warn: 0 }, 8]);
   // What stopped is in sight whatever runs, and so is its machine. All else stays where it is.
   const nine = (projects, more) => gather({ projects: projects.map((id) => ({ id, name: id })), live: many.map((id) => run(id, id, { provider: id })), at, machines: [{ name: "zoo", state: "offline" }], ...more });
   const broken = nine(many, { jobs: [job("f1", { ...failed, project_id: "x9", machine: "yard" })], sessions: [talk("s1", "x8", "asking")] });
-  assert.deepEqual([broken.projects.slice(0, 3).map((p) => p.key), broken.places.slice(-3).map((p) => p.name)], [["x9", "x8", "x0"], ["4 more", "yard", "zoo"]]);
+  assert.deepEqual([broken.projects.slice(0, 3).map((p) => p.key), broken.places.map((p) => p.name)], [["x9", "x8", "x0"], ["This computer", "yard", "zoo"]]);
   assert.deepEqual(broken.rows.find((r) => r.id === "x9").on.name, "x9", "a row names its place also where that is only counted");
   const order = (all) => [all.projects.map((p) => p.key), all.places.map((p) => p.key)];
   assert.deepEqual(order(nine([...many].reverse())), order(nine(many)), "whichever was used last");
   const all_broken = nine(many, { jobs: many.map((id) => job(`f${id}`, { ...failed, project_id: id, machine: id })) });
   assert.deepEqual(all_broken.hidden, { projects: 3, bad: 3, warn: 0 });
+  assert.equal(all_broken.omitted.length, 6, 'each hidden project has one agent and one failed job');
+  assert.equal(all_broken.omitted.filter(w => w.tone === 'bad').length, 3);
   const far = gather({ projects, jobs: many.slice(0, 9).map((m) => job(m, { machine: m, project_id: m })), machines: [], at });
   assert.equal(far.places.length, 8);
+  const twins = gather({ projects: projects.map(p => ({ ...p, name: 'server', root: `/work/${p.id}/server` })),
+    live: projects.map(p => run(p.id, p.id)), at });
+  assert.deepEqual(twins.routes[2].map(p => p.name), ['/work/p1/server', '/work/p2/server']);
+  const hiddenHost = far.routes[1].find(p => p.key === 'machine x8');
+  assert.equal(hiddenHost.n, 0, 'the ninth machine has no drawn routes');
+  assert.deepEqual(hiddenHost.members.map(w => w.id), ['x8']);
+  const scope = packed.routes[2].find(p => p.key === 'project p1');
+  assert.equal(scope.n, 8);
+  assert.deepEqual(scope.members.map(w => w.id), Array.from({ length: 50 }, (_, i) => `r${i}`));
+  const collapsed = gather(busy);
+  assert.equal(collapsed.routes[2][0].n, 3);
+  assert.deepEqual(collapsed.routes[2][0].members.map(w => w.id), ['a', 'b', 'c', 'd', 'e']);
+  assert.deepEqual(collapsed.routes[0].find(p => p.key === 'login e').members.map(w => w.owner), ['shop']);
+  assert.equal(gather({ live: [run('alone', null)], at }).routes[2][0].key, 'project ', 'unknown project does not clear the selection');
+  const folded = gather({ projects, jobs: many.slice(0, 9).map((m, i) => job(m, { machine: m, project_id: `p${1 + i % 3}` })), at });
+  assert.equal(folded.places.at(-1).key, 'rest-host');
+  assert.deepEqual(folded.routes[1].map(p => p.key), many.slice(0, 9).map(name => `machine ${name}`));
+  assert.equal(folded.routes[0][0].n, 9);
+  assert.deepEqual(away.routes[1].map(({ key, name, n }) => ({ key, name, n })), [{ key: 'machine hub', name: 'hub', n: 1 }]);
+  assert.equal(all.routes[1].find(p => p.name === 'hub').n, 3, 'two queued jobs count twice on both the card and the picker');
   const few = gather({ projects: [{ id: "p1", name: "a" }, { id: "p2", name: "b" }, { id: "p3", name: "c" }], live: many.slice(0, 9).map((m, i) => run(m, `p${1 + (i % 3)}`, { provider: m })), at });
-  assert.deepEqual([few.places.at(-1).name, few.rows.filter((r) => r.place === "rest").length], ["2 more", 2]);
-  assert.equal(gather({ projects, live: [run("r1", "p1", { action: "ask", provider: null })], at }).places[0].name, "unknown", "what nobody knows is no name");
+  assert.deepEqual([few.tools.at(-1).name, few.rows.filter((r) => r.tool === "rest-tool").length], ["2 more", 2]);
+  assert.deepEqual(few.routes[0].map(p => p.key), many.slice(0, 9).map(name => `login ${name}`));
+  assert.equal(gather({ projects, live: [run("r1", "p1", { action: "ask", provider: null })], at }).tools[0].name, "unknown", "what nobody knows is no name");
   const both = gather({ projects, live: ["p1", "p1", "p2", "p2"].map((p, i) => run(`c${i}`, p, { action: "job", provider: null })), at });
   assert.equal(new Set(both.rows.map((r) => r.id)).size, 2, "two rows are never taken for one");
   // Also with nothing at work, what is down is told. A machine that the user closed is not.
@@ -2081,17 +2362,29 @@ test("what to do today is asked for by a press, once, and its words wait in the 
   sent = [];
   await until("the sessions", () => card().find("row")[0].href === "#/session/own");
   const [one, two] = card().find("row");
+  one.onclick({ ctrlKey: true });
+  assert.equal(draft('own'), undefined);
   one.onclick();
   assert.equal(draft("own"), "Look at the patch of shop.");
   assert.equal(two.href, "#/project/p2");
   two.onclick();
   assert.deepEqual([draft("project p2"), sent], ["Look at the patch of lab.", []]);
   // A look at another one leaves no pile, and takes nothing that the user wrote.
-  const own = (words) => { boxes.write("own", words, "p1"); return draft("own"); };
+  const own = (words) => { boxes.write("own", words, "p1", talks[1].boot); return draft("own"); };
   assert.deepEqual([own("Then this."), own("Look at the patch of shop.")], ["Then this.", "Look at the patch of shop."]);
   boxes.write("own", "My words.");
   assert.deepEqual([own("Then this."), own("My words."), own("And that.")].map((d) => d.split("\n\n").length), [3, 2, 3], draft("own"));
   assert.match(draft("own"), /^Look at the patch of shop\.\n\nMy words\.\n\nAnd that\.$/);
+  const locked = new boxes.Box('own', null, () => {});
+  assert.equal(locked.bindDraft('different-boot', 'Previous'), false);
+  locked.bindDraft('different-boot', 'Previous', true);
+  const before = draft('own');
+  let prevented = 0;
+  one.onclick({ preventDefault() { prevented++; } });
+  assert.deepEqual([prevented, draft('own')], [1, before]);
+  locked.discard(); boxes.write('own', 'x'.repeat(262144));
+  one.onclick({ preventDefault() { prevented++; } });
+  assert.deepEqual([prevented, draft('own').length], [2, 262144]);
   // Of two conversations the one that asks is written to, or else one that waits for words, and the row names it.
   const two_open = async (...states) => { talks = states.map((state, i) => session({ id: `s${i}`, project_id: "p1", state, name: i ? "the other" : null })); await open(good, /Look at/); await until("both", () => card().find("name")[0].textContent !== "shop"); const [row] = card().find("row"); return [row.href, row.find("name")[0].textContent]; };
   assert.deepEqual(await two_open("working", "asking"), ["#/session/s1", "shop, in the other"]);
@@ -2105,7 +2398,7 @@ test("what to do today is asked for by a press, once, and its words wait in the 
   // Without all of its parts the picture does not say that nothing runs.
   talks = null;
   await open(good, /Look at/);
-  await until("why", () => /Could not load this: no Pi answers/.test(show().find("where")[0].textContent));
+  await until("why", () => /Sessions: unavailable · no Pi answers/.test(show().find("where")[0].textContent));
   assert.doesNotMatch(show().textContent, /Nothing runs now/);
   talks = [];
   await open(good, /Look at/);
@@ -2123,7 +2416,7 @@ test("what to do today is asked for by a press, once, and its words wait in the 
   boxes.write("project p1", "Look at the patch of lab.");
   await page.settled();
   const [words] = page.draw().find("offer");
-  assert.match(words.textContent, /^Look at the patch of lab\.Open Pi with this\u2026CopyPut aside$/);
+  assert.match(words.textContent, /^Look at the patch of lab\.Open Pi with this\u2026CopyDiscard draft…$/);
   assert.ok(!button(page.draw(), "Open Pi here\u2026"), "one way to open it");
   button(words, "Open Pi with this\u2026").onclick();
   assert.match(dialog.textContent, /Open Pi in shop\?.*for you to send: Look at the patch of lab\./);
@@ -2131,7 +2424,7 @@ test("what to do today is asked for by a press, once, and its words wait in the 
   page.state.open = [session({ id: "new" })];
   forget();
   await page.settled();
-  button(page.draw(), "Put into the box of Pi").onclick();
+  button(page.draw(), "Move draft to a talk").onclick();
   assert.deepEqual([location.hash, draft("new"), draft("project p1"), sent], ["#/session/new", "Look at the patch of lab.", undefined, []]);
   assert.equal(page.draw().find("offer").length, 0);
   page.view.close();
@@ -2151,6 +2444,13 @@ test("overview omits empty work and zero counts, but keeps failed projects outsi
   await until("idle project names", () => show().find("names").length);
   assert.doesNotMatch(show().textContent, /0 done|0 failed|At work|Other projects|Nothing to decide/);
   assert.match(show().textContent, /idle5/);
+  projects.push(...[6, 7, 8].map(i => ({ id: `p${i}`, name: `idle${i}`, now: { counts } })));
+  forget();
+  await until("long idle list keeps a short preview", () => show().find("names").length === 2);
+  const [preview, extra] = show().find("names");
+  assert.match(preview.textContent, /idle0.*idle3/);
+  assert.doesNotMatch(preview.textContent, /idle4/);
+  assert.match(extra.textContent, /idle4.*idle8/);
   counts.commands_failed = 1;
   projects.splice(0, projects.length, ...idle.map((p) => ({ ...p, now: { counts: { ...counts, commands_failed: 0 } } })), { id: "p7", name: "review", now: { counts } });
   forget();
@@ -2162,6 +2462,10 @@ test("overview omits empty work and zero counts, but keeps failed projects outsi
   assert.match(rest.textContent, /Other projects \(6\).*idle5/);
   assert.doesNotMatch(rest.textContent, /review/);
   assert.ok(!rest.open);
+  projects.push({ id: "p8", name: "scheduler", now: { counts: { ...counts, commands_failed: 0, waiting: 2 } } });
+  forget();
+  await until("queued work is not idle", () => show().find("card").some(card => /scheduler.*2 queued/.test(card.textContent)));
+  assert.doesNotMatch(show().find("names")[0].textContent, /scheduler/);
 });
 
 test("the row of a project tells what its Pi does, what waits and what failed", async () => {
@@ -2304,14 +2608,14 @@ test("each computer shows how much of its processors, memory and GPUs is in use,
   assert.match((await open(/18 s/))[0], /GPU: the GPUs did not answer in 18 s\./);
 
   const lab = (name, room, more) => ({ name, state: "available", last: { at: 5, state: "available" }, hardware: "24 cores", looked_at: 5, off: [], room, ...more });
-  machines = [lab("hub", { cpus: [62, 128], memory_mb: [307_200, 512_000], gpus: [2, 24] }, { off: ["n4 is down"] }), lab("plain", { cpus: [8, 8], memory_mb: null, gpus: [0, 0] }), lab("big", { cpus: null, memory_mb: [0, 4_194_304], gpus: null }),
+  machines = [lab("hub", { cpus: [62, 128], memory_mb: [307_200, 512_000], gpus: [2, 24] }, { scheduler: "slurm", off: ["n4 is down"] }), lab("plain", { cpus: [8, 8], memory_mb: null, gpus: [0, 0] }), lab("big", { cpus: null, memory_mb: [0, 4_194_304], gpus: null }),
     lab("old", null), lab("mute", null, { scheduler: "slurm", nodes_error: "no controller" }), lab("far", null, { state: "unreachable", last: { at: 5, state: "unreachable" }, hardware: null, looked_at: null }), lab("shut", null, { state: "disabled" })];
   const [, hub, plain, big, old, mute, far, ...none] = await open(/hub/);
-  assert.match(hub, /^hubCPU52%66 of 128Memory40%200 of 500 GBGPU92%22 of 24n4 is downas of /);
-  assert.match(plain, /^plainCPU0%0 of 8MemoryunknownGPUnoneas of /);
-  assert.match(big, /^bigCPUunknownMemory100%4\.0 of 4\.0 TBGPUunknownas of /);
-  assert.match(old, /^old24 coresas of /);
-  assert.match(mute, /^muteIts nodes are unknown: no controlleras of /);
+  assert.match(hub, /^hubMeasured .+ ago · Allocated or unavailableCPU52%66 of 128Memory40%200 of 500 GBGPU92%22 of 24n4 is down$/);
+  assert.match(plain, /^plainMeasured .+ agoCPU0%0 of 8MemoryunknownGPUnone$/);
+  assert.match(big, /^bigMeasured .+ agoCPUunknownMemory100%4\.0 of 4\.0 TBGPUunknown$/);
+  assert.match(old, /^oldMeasured .+ ago24 cores$/);
+  assert.match(mute, /^muteMeasured .+ agoIts nodes are unknown: no controller$/);
   assert.match(far, /^farOMS has not looked at it yet\.unreachable/);
   assert.deepEqual(none, []);
   assert.match(show().textContent, /1 machine not in use by OMS\./);
@@ -2390,7 +2694,7 @@ test("the overview shows each machine that OMS may use, and what of a cluster is
   assert.match(row.textContent, /^partition old is closed; n4 is down \(gpu, 2 GPUs\); n5 is down$/);
   assert.deepEqual(more, []);
   assert.ok(page.textContent.indexOf("lab: partition") < page.textContent.indexOf("Left in your plans"));
-  assert.match(page.find("machine")[1].textContent, /^labNothing is known of it\.partition/);
+  assert.match(page.find("machine")[1].textContent, /^labMeasured \d+d agoNothing is known of it\.partition/);
   assert.match(page.textContent, /lab.*small.*1 machine not in use by OMS\./);
 });
 
@@ -2461,15 +2765,57 @@ test("jobs at work come first, and why one waits or failed can be read without a
   assert.equal(draw().find("tile")[0].textContent, "", "a drawing, where no project is known");
 });
 
+test("the job limit distinguishes missing unfinished work from missing history", async () => {
+  const row = { id: "m1", machine: "lab", job: "77", task: "train.sh", phase: "unknown", live: true, started_at: 1, seen_at: 2 };
+  const data = { jobs: [row], jobs_total: 9, jobs_live: 3 };
+  answer = path => path === "/jobs" ? data : { projects: [], machines: [] };
+  forget();
+  const view = jobs(() => {});
+  const draw = () => { begin(); const page = new Node(); page.replaceChildren(...view.render().flat(9).filter(n => n instanceof Node)); settle(); return page; };
+  await until("uncertain jobs count as not ended", () => /1 of 9.*2 unfinished jobs not shown/.test(draw().textContent));
+  data.jobs_live = 1;
+  refreshShown();
+  await until("only ended history is outside the list", () => /1 of 9/.test(draw().textContent) && !/unfinished jobs not shown/.test(draw().textContent));
+});
+
+test("Usage separates saved allowances from old plan readings across periods", async () => {
+  const at = Math.floor(Date.now() / 1000);
+  const former = { login: "gone", window: "weekly", last_used: 20, last_at: at - 7200, resets_at: null, readings: 2, first_at: at - 7500, first_used: 10 };
+  const current = { login: "lab", window: "weekly", last_used: 35, last_at: at - 10, valid_until: at + 3500, resets_at: null, kept: true };
+  const paths = new Set();
+  answer = path => {
+    paths.add(path);
+    const summary = { since: at - 86400, quota: [former], groups: [] };
+    return path.endsWith("&plans=1") ? { plans: [current], unreported: ["gone"], summary } : { summary };
+  };
+  forget();
+  const view = usage(() => {});
+  const draw = () => { begin(); const page = new Node(); page.replaceChildren(...view.render().flat(9).filter(n => n instanceof Node)); settle(); return page; };
+  await until("current limits", () => draw().find("login").length === 1);
+  const page = draw();
+  assert.doesNotMatch(page.textContent, /80%/);
+  assert.match(page.find("login")[0].textContent, /lab.*65%/);
+  assert.match(page.textContent, /Remaining quota unknown: gone/);
+  assert.match(page.find("group")[0].textContent, /gone.*weekly.*20%/);
+  button(page, "30 days").onclick();
+  await until("a separate run period", () => draw().find("group").length && paths.has("/usage?days=30&by=provider"));
+  assert.match(draw().find("login")[0].textContent, /65%/);
+  assert.deepEqual([...paths], ["/usage?days=7&by=provider&plans=1", "/usage?days=30&by=provider"]);
+});
+
 test("tokens that runs did not report are not shown as none", async () => {
+  const { tokens } = await import(new URL("parts.js", ui));
+  assert.equal(tokens({ input_tokens: 10999, input_incomplete: true, output_tokens: 6 }), "at least 10,999 in, 6 out");
   const group = (key, more) => ({ key, runs: 2, succeeded: 2, failed: 0, cancelled: 0, failures: {}, median_secs: 3, input_tokens: 5, output_tokens: 6, cached_tokens: null, unmeasured: 0, verified: { yes: 0, of: 0 }, adopted: { yes: 0, of: 0 }, ...more });
-  answer = () => ({ summary: { since: 1, quota: [], groups: [group("all"), group("some", { unmeasured: 1 }), group("none", { unmeasured: 2, input_tokens: 0, output_tokens: 0 })] } });
+  answer = () => ({ summary: { since: 1, quota: [], groups: [group("all"), group("some", { unmeasured: 1, cached_tokens: 0, cache_read_input: 5 }), group("none", { unmeasured: 2, input_tokens: 0, output_tokens: 0 }), group("partial", { input_tokens: 10999, cached_tokens: 10599, cache_read_input: 10600, input_incomplete: true })] } });
   forget();
   const view = usage(() => {});
   const draw = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
   await until("the table", () => draw().find("lean").length === 1);
-  const tokens = () => draw().find("lean")[0].childNodes[1].childNodes.map((r) => r.childNodes.filter((c) => /put tokens/.test(c["data-head"])).map((c) => c.textContent).join());
-  assert.deepEqual(tokens(), ["5,6", "at least 5,at least 6", "unknown,unknown"]);
+  const totals = draw().find("lean")[0].childNodes[1].childNodes.map((r) => r.childNodes.filter((c) => /put tokens/.test(c["data-head"])).map((c) => c.textContent).join());
+  assert.deepEqual(totals, ["5,6", "at least 5,at least 6", "unknown,unknown", "at least 10,999,6"]);
+  const cache = draw().find("lean")[0].childNodes[1].childNodes.map(r => r.childNodes.find(c => c["data-head"] === "Of input cached").textContent);
+  assert.deepEqual(cache, ["unknown", "at least 0", "unknown", "at least 10,599"]);
   button(draw(), "All numbers").onclick();
   assert.equal(draw().find("lean").length, 0);
   assert.equal(button(draw(), "Fewer numbers")["aria-pressed"], undefined, "its words tell the state");
@@ -2517,6 +2863,77 @@ const session = (more) => ({ ...chat.sessions.sessions[0], state: "idle", termin
 /// What stands in the box of a conversation, as the tab keeps it.
 const draft = (id) => JSON.parse(tab[`oms-box ${id}`] ?? "{}").draft;
 
+test("visiting another conversation cannot evict drafts or unresolved receipts at capacity", () => {
+  boxes.drop();
+  try {
+    const first = new boxes.Box("old-receipt", "/x", () => {});
+    first.r.sent.push({ id: "held", state: "unsure", doubt: true });
+    boxes.putBack();
+    for (let i = 1; i < 40; i++) boxes.write(`held${i}`, `words ${i}`);
+    const extra = new boxes.Box("new", "/x", () => {});
+    assert.equal(extra.text(), "");
+    assert.equal(first.r.sent[0]?.id, "held");
+    assert.equal(boxes.handoff("new", "more"), false);
+    assert.equal(boxes.move("held1", "new"), false);
+    assert.equal(draft("held1"), "words 1");
+    assert.equal(boxes.hasDraft("new"), false);
+    boxes.write("held2", "still editable");
+    assert.match(draft("held2"), /still editable/);
+    new boxes.Box("held3", "/x", () => {}).discard();
+    assert.equal(boxes.handoff("new", "now fits"), true);
+    assert.equal(draft("new"), "now fits");
+    assert.equal(first.r.sent[0]?.id, "held");
+  } finally { boxes.drop(); }
+});
+
+test("recovering text preserves the attached original, destination blocks and restart protection", () => {
+  boxes.drop();
+  try {
+    const a = new boxes.Box('closed', '/x', () => {}), b = new boxes.Box('project p', null, () => {});
+    boxes.write(a.key, 'tests', 'p');
+    boxes.write(b.key, 'Please run tests', 'p');
+    a.r.pictures = [{ id: 'fixture' }];
+    a.bindDraft('old', 'A');
+    for (let i = 0; i < 2; i++) {
+      assert.equal(boxes.move(a.key, b.key, 'p'), true);
+      assert.equal(draft(a.key), 'tests');
+      assert.equal(a.r.pictures.length, 1);
+      assert.equal(b.text(), 'Please run tests\n\ntests');
+    }
+    boxes.write(b.key, 'Other', 'p');
+    assert.equal(b.text(), 'Please run tests\n\ntests\n\nOther');
+    assert.equal(boxes.move(b.key, a.key, 'p', 'new'), false);
+    assert.equal(a.r.bound.boot, 'old');
+    const fresh = new boxes.Box('first-visit', '/x', () => {});
+    assert.equal(boxes.handoff(fresh.key, 'Follow up on run x: ', 'original', { run: true }), true);
+    assert.equal(fresh.bindDraft('replacement', 'New Pi'), false, 'a restart before first draw requires explicit acceptance');
+    assert.equal(fresh.r.bound.boot, 'original');
+    boxes.write('full', 'x'.repeat(262144));
+    assert.equal(boxes.move(b.key, 'full', 'p'), false);
+    assert.equal(draft(b.key), b.text());
+  } finally { boxes.drop(); }
+});
+
+test("moving a draft requires durable destination storage before clearing its source", () => {
+  boxes.drop();
+  try {
+    boxes.write("from", "source");
+    boxes.write("to", "untouched");
+    globalThis.sessionStorage = {
+      setItem(key, value) { if (key === "oms-box to") throw new Error("full"); tab.setItem(key, value); },
+      removeItem: tab.removeItem,
+    };
+    assert.equal(boxes.move("from", "to"), false);
+    assert.equal(draft("from"), "source");
+    assert.equal(draft("to"), "untouched");
+    assert.equal(new boxes.Box("to", "/x", () => {}).text(), "untouched");
+    globalThis.sessionStorage = tab;
+    assert.equal(boxes.move("from", "to"), true);
+    assert.equal(draft("from"), undefined);
+    assert.equal(draft("to"), "untouched\n\nsource");
+  } finally { globalThis.sessionStorage = tab; boxes.drop(); }
+});
+
 test("a handoff appends once to the destination draft, refusing oversize text without sending", () => {
   boxes.drop();
   sent = [];
@@ -2536,6 +2953,7 @@ test("Pi is asked about a run in its own conversation, or one of its project, an
   for (const [more, open, word, to, words] of [
     [{ session: "own" }, [far, near, own], "Follow up in Pi", "own", "Follow up on run r1: "],
     [{ session: "gone", action: "delegate" }, [far, near], "Follow up in Pi", "near", "Follow up on run r1: "],
+    [{ session: "far", ...failure }, [far, near], "Ask Pi to try again", "near", "Run r1 failed (provider crashed). Look at why and try it again."],
     [{ session: "own", ...failure }, [own], "Ask Pi to try again", "own", "Run r1 failed (provider crashed). Look at why and try it again."],
     // On another machine too, but not a second one beside a first that may be done or still there.
     [{ session: "own", ...far_away, ...failure }, [own], "Ask Pi to try again", "own", "Run r1 on lab failed (provider crashed). Look at why and try it again."],
@@ -2544,7 +2962,7 @@ test("Pi is asked about a run in its own conversation, or one of its project, an
     const { view, draw, settled } = beside(() => runView("r1", "report", () => {}), open, { run: made(1, more) });
     await settled();
     const links = (node) => [...(node.href?.startsWith("#/session/") ? [node.href] : []), ...node.childNodes.flatMap(links)];
-    assert.deepEqual(links(draw()), more.session === "own" ? ["#/session/own"] : [], "only one that is open is a link");
+    assert.deepEqual(links(draw()), open.some(s => s.id === more.session) ? [`#/session/${more.session}`] : [], "only one that is open is a link");
     if (more.remote) assert.deepEqual(offers.filter((b) => button(draw(), b)), [word]);
     button(draw(), word).onclick();
     assert.deepEqual([location.hash, draft(to), sent], [`#/session/${to}`, words, []]);
@@ -3127,12 +3545,33 @@ test("a saved Markdown tab and offset need the same session, terminal access and
   restored.of("p1"); restored.resumeDocs(items);
   assert.equal(restored.reports.length, 0);
   restored.allowed = true;
+  restored.resumeDocs(new Map());
   restored.resumeDocs(items);
+  await Promise.resolve();
+  assert.equal(restored.pendingDocs, true, 'finding a link later does not take over the panel');
+  assert.equal(sent.filter(r => r.path === '/report').length, 1);
+  assert.equal(restored.resumeDocs(items, true), true);
+  restored.render(false);
+  await Promise.resolve();
+  assert.equal(restored.pendingDocs, false, 'revoked access cancels the queued restore');
+  assert.equal(sent.filter(r => r.path === '/report').length, 1);
+  restored.render(true);
+  assert.equal(restored.resumeDocs(items, true), true);
   await until("restored document", () => restored.selected && !restored.pending);
   assert.equal(restored.tab, "viewer");
   assert.equal(restored.selected.page.scrollTop, 325);
   assert.equal(sent.filter((r) => r.path === "/report").length, 2);
-  restored.close(true);
+  restored.leave();
+  const again = new Reloaded(() => {}, 'doc-one');
+  again.of('p1'); again.allowed = true;
+  again.resumeDocs(items);
+  again.show('project');
+  await Promise.resolve();
+  assert.equal(again.tab, 'project', 'a deliberate choice wins over auto restore');
+  assert.equal(again.pendingDocs, true);
+  again.close(true);
+  assert.equal(again.pendingDocs, false, 'explicit close forgets deferred reports');
+  assert.equal(sent.filter(r => r.path === '/report').length, 2);
 });
 
 test("desktop panel choices and widths are independent per session, never a terminal process", async (t) => {
@@ -3166,6 +3605,10 @@ test("desktop panel choices and widths are independent per session, never a term
   assert.deepEqual([view.open, view.tab, view.pane], [true, "terminal", null]);
   assert.doesNotMatch(stored.get("oms-panels"), /private/);
   view.close();
+  const grouped = new Desktop(() => {}, "one");
+  grouped.of("a", false);
+  assert.deepEqual([grouped.open, grouped.pane], [false, null], "a split does not restore this session’s terminal");
+  grouped.leave();
   const next = new Desktop(() => {}, "one");
   next.of("a");
   assert.equal(next.splitWidth, 465);
@@ -3725,6 +4168,28 @@ test("a project is archived and restored only after a question, and not while it
   view.close();
 });
 
+test('the sidebar keeps a session outside known projects unless it already has a split row', async () => {
+  const { sidebar } = await import(new URL('parts.js', ui));
+  const { use } = await import(new URL('api.js', ui));
+  const loose = { id: 'no-project', pid: 42, boot: 'loose', project_id: null, state: 'idle', name: 'Unassigned' };
+  forget();
+  answer = path => path === '/sessions' ? { sessions: [loose] } : { projects: [] };
+  const draw = shared => {
+    begin();
+    const panes = new Set(shared ? use('/sessions').data?.sessions : []);
+    const nav = sidebar([], null, true, loose.id, { sessionMenu: {}, panes, sharedIds: new Set([loose.id]) });
+    settle();
+    return nav;
+  };
+  await until('unassigned session', () => draw(false).find('proj-session').length === 1);
+  const outside = draw(false);
+  assert.equal(outside.find('proj-session')[0]['aria-current'], 'page');
+  assert.equal(outside.find('session-more').length, 1);
+  assert.equal(outside.find('proj-link').length, 0);
+  assert.equal(draw(true).find('proj-session').length, 0);
+  forget();
+});
+
 test("the sidebar nests session links with exact current state, status dots, and no nested controls", async () => {
   const { sidebar } = await import(new URL("parts.js", ui));
   const { morph } = await import(new URL("dom.js", ui));
@@ -3832,6 +4297,19 @@ test("the sidebar nests session links with exact current state, status dots, and
   button(nav, "Expand all").onclick();
   assert.equal(nav.find("proj-session").length, sessions.length);
   assert.equal(stored.get("oms-projs-collapsed"), "[]");
+
+  // Active projects include decisions and jobs without an open chat. Filtering doesn't change folds.
+  projects.push({ id: "quiet", name: "Quiet" }, { id: "wait", name: "Review", waiting: 1 },
+    { id: "job", name: "Job", now: { counts: { running: 1 } } });
+  redraw();
+  button(nav, "Active").onclick();
+  assert.equal(row("quiet"), undefined);
+  assert.ok(row("wait") && row("job") && row("p1"));
+  assert.equal(nav.find("projs-filter")[0]["aria-pressed"], "true");
+  button(nav, "Active").onclick();
+  assert.ok(row("quiet"));
+  assert.equal(stored.get("oms-projs-collapsed"), "[]");
+  projects.splice(-3);
 
   // Legacy 3-arg call never guesses a current session.
   const legacy = draw("p1", true);
@@ -3948,6 +4426,22 @@ test("New session asks first, sends {fresh:true}, preserves {} reuse, and naviga
   page.view.close();
 });
 
+test('a reused terminal cannot redirect a waiting project draft to another project or ambiguous Pi', async () => {
+  for (const dest of [{ project_id: 'p2' }, { project_id: null }, { project_id: 'p1', twice: true }, { project_id: 'p1' }]) {
+    const page = beside(() => project('p1', () => {}), [], { post: () => ({ result: 'already', terminal: 'shop' }) });
+    boxes.write('project p1', 'Review the layout');
+    await page.settled();
+    button(page.draw(), 'Open Pi with this…').onclick();
+    page.state.open = [session({ id: 'candidate', ...dest })];
+    button(dialog, 'Open Pi').onclick();
+    const valid = dest.project_id === 'p1' && !dest.twice;
+    await until('destination checked', () => valid ? location.hash : /No conversation for this project|more than one conversation/.test(page.text()));
+    assert.deepEqual([draft('project p1'), draft('candidate'), location.hash, sent.length], valid
+      ? [undefined, 'Review the layout', '#/session/candidate', 1] : ['Review the layout', undefined, '', 1]);
+    page.view.close();
+  }
+});
+
 test("Opening.fresh handles already, missing, duplicate, closed, and timeout without retrying or mis-navigating", async (t) => {
   const { Opening } = await import(new URL("act.js", ui));
   const proj = { id: "p1", name: "shop", root: "/work/shop" };
@@ -4043,7 +4537,7 @@ test("Opening.fresh handles already, missing, duplicate, closed, and timeout wit
     t.after(() => { globalThis.setTimeout = realTimeout; });
 
     const navigated = [];
-    const page = beside(() => project("p1", () => {}), [existing, session({ id: "other", terminal: "shop-2", project_id: "p2" })], {
+    const page = beside(() => project("p1", () => {}), [existing], {
       post: () => ({ result: "opened", terminal: "shop-2" }),
     });
     await page.settled();

@@ -14,6 +14,7 @@ import { ICONS } from "./view.ts";
 export const TABS = ["agents", "projects", "providers", "models", "memory", "schedules"] as const;
 /** The projects tab reads files only, so it may look again this often. */
 const PROJECTS_MS = 5000;
+const READER_CHARS = 200_000;
 export type Tab = (typeof TABS)[number];
 type Selection = { files: [string]; expected_tree: string };
 export type Revision = { id: string } & NonNullable<ReturnType<Diff["selection"]>>;
@@ -63,7 +64,10 @@ export class Hub implements Component {
 	/** The last error, shown until the next key. */
 	private problem: string | undefined;
 	/** An opened report, transcript or diff; `offset` is set while it follows a run. */
-	private reader: { run: string; title: string; text: string; offset?: number; diff?: Diff } | undefined;
+	private reader: {
+		run: string; title: string; text: string; offset?: number; diff?: Diff;
+		wrapped?: { text: string; size: number; lines: string[] };
+	} | undefined;
 	/** The patch of the selected run, read once. */
 	private patch: { run: string; found?: Patch } | undefined;
 	/** The run to compare the selected one with. */
@@ -278,13 +282,13 @@ export class Hub implements Component {
 			if (this.closed || this.reader !== reader) return;
 			reader.offset = next;
 			// Long transcripts keep their end; the core stores the rest.
-			reader.text = (reader.text + format.clean(text)).slice(-200_000);
+			if (text) reader.text = (reader.text + format.clean(text)).slice(-READER_CHARS);
 		} catch (error) {
 			if (this.closed || this.reader !== reader) return;
 			// Stop following this transcript, not the Hub's run list.
 			reader.offset = undefined;
 			const reason = format.clean((error as Error).message).slice(0, 500);
-			reader.text = (reader.text + `\n\nCould not read more: ${reason}\nReopen the transcript to retry.`).slice(-200_000);
+			reader.text = (reader.text + `\n\nCould not read more: ${reason}\nReopen the transcript to retry.`).slice(-READER_CHARS);
 		}
 	}
 
@@ -448,9 +452,10 @@ export class Hub implements Component {
 			this.top += step;
 			this.follow = false;
 		} else if (step) {
-			const at = this.runs.findIndex((r) => r.id === this.current?.id);
-			this.selected = this.runs[Math.min(this.runs.length - 1, Math.max(0, at + step))]?.id;
-			if (this.current?.patch) void this.load();
+			const at = Math.max(0, this.runs.findIndex((r) => r.id === this.selected));
+			const next = this.runs[Math.min(this.runs.length - 1, Math.max(0, at + step))];
+			this.selected = next?.id;
+			if (next?.patch) void this.load();
 		} else if (key("end", "shift+g")) {
 			this.follow = true;
 		} else if (key("tab") && !this.reader) {
@@ -554,7 +559,7 @@ export class Hub implements Component {
 						: help.map((line) => theme.fg("dim", line));
 		this.wrapped = foot.length - 1;
 		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}`, ""] : [];
-		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
+		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width, run)];
 		// After the body, which knows where a diff is scrolled to.
 		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
 		const scope = this.tab === "agents" ? [
@@ -568,14 +573,13 @@ export class Hub implements Component {
 		);
 	}
 
-	private main(width: number): string[] {
+	private main(width: number, current: Run | undefined): string[] {
 		if (this.tab === "memory") return this.memory(width);
 		if (this.tab === "projects") return this.overview(width);
 		if (this.tab === "schedules") return this.schedules(width);
 		if (this.tab !== "agents") return this.catalog?.render(this.tab, this.host.theme, width, this.page) ?? [` ${format.flat(this.message)}`];
-		if (!this.runs.length) return [` ${this.host.theme.fg("dim", this.message)}`];
+		if (!current) return [` ${this.host.theme.fg("dim", this.message)}`];
 		const { theme } = this.host;
-		const current = this.current as Run;
 		// The list keeps the selection in view; details take what is left.
 		const size = Math.max(1, Math.min(this.runs.length, Math.ceil(this.page / 2)));
 		const at = this.runs.indexOf(current);
@@ -593,7 +597,7 @@ export class Hub implements Component {
 			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s${code}${stopping}  ${place}${task}`;
 		});
 		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
-		const marked = this.runs.find((r) => r.id === this.marked);
+		const marked = this.marked ? this.runs.find((r) => r.id === this.marked) : undefined;
 		const known = current.route.filter((r) => r.startsWith("overlap: "));
 		// A worker's facts begin with its status and would repeat the overlaps; a command has neither attempts nor a model.
 		const command = current.action === "job" || current.action === "remote";
@@ -663,13 +667,20 @@ export class Hub implements Component {
 	}
 
 	private scroll(text: string, width: number): string[] {
-		const diff = this.reader?.diff;
+		const reader = this.reader!;
 		const size = Math.max(10, width - 2);
-		const lines = diff ? diff.render(size) : text.trimEnd().split("\n").flatMap((l) => wrapTextWithAnsi(l, size));
+		const { diff, wrapped } = reader;
+		let lines: string[];
+		if (diff) lines = diff.render(size);
+		else if (wrapped?.text === text && wrapped.size === size) lines = wrapped.lines;
+		else {
+			lines = text.trimEnd().split("\n").flatMap((l) => wrapTextWithAnsi(l, size));
+			if (text.length <= READER_CHARS) reader.wrapped = { text, size, lines };
+		}
 		// A short last file can still be brought to the top.
 		const last = Math.max(0, lines.length - this.page, diff?.files.at(-1) ?? 0, diff?.lastHunk ?? 0);
 		this.top = this.follow ? last : Math.min(last, Math.max(0, this.top));
-		if (this.reader?.offset !== undefined && this.top === last) this.follow = true;
+		if (reader.offset !== undefined && this.top === last) this.follow = true;
 		return lines.slice(this.top, this.top + this.page).map((l) => ` ${l}`);
 	}
 }

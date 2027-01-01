@@ -274,7 +274,8 @@ test("every line fits any size and no worker escape sequence survives", async ()
 test("a transcript follows its run and cancel names the selected one", async () => {
 	const live: Run = { ...base, status: "running", finished_at: null, activity: "→ Read a.txt" };
 	const text = Array.from({ length: 500 }, (_, i) => `line ${i}`).join("\n");
-	const h = open([live], { "agent.output": { text: `${text}\n`, next: 10 }, "agent.cancel": { run: live } });
+	const output = { text: `${text}\n`, next: 10 };
+	const h = open([live], { "agent.output": output, "agent.cancel": { run: live } });
 	await h.settle();
 	assert.match(h.text(), /→ Read a\.txt/);
 	await h.press("t");
@@ -282,11 +283,16 @@ test("a transcript follows its run and cancel names the selected one", async () 
 	await h.press(UP as string);
 	const top = h.text();
 	assert.doesNotMatch(top, /line 499/);
+	assert.equal(h.text(), top);
+	output.text = "appended " + "abcdefghij ".repeat(6) + "tail\n";
+	output.next = 100;
 	await h.hub.load();
 	assert.doesNotMatch(h.text(), /line 499/, "reading back is not interrupted by new output");
 	assert.deepEqual(h.calls.findLast(([m]) => m === "agent.output")?.[1], { id: "r1", offset: 10 });
 	await h.press(END as string);
-	assert.match(h.text(), /line 499/);
+	assert.ok(h.text().includes(output.text.trim()));
+	assert.match(h.text(40), /appended[^]*\n[^]*tail/);
+	assert.ok(h.text().includes(output.text.trim()));
 	await h.press("x");
 	assert.deepEqual(h.calls.find(([m]) => m === "agent.cancel")?.[1], { id: "r1" });
 	h.hub.dispose();

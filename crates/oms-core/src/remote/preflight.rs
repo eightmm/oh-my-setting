@@ -106,15 +106,58 @@ fn before(data: Option<&str>, checks: &[&str], held: &[&str]) -> String {
     lines
 }
 
-/// A command of this computer after its requirements, for `bash -c`.
-pub fn reserved(required: &[String], line: &str) -> Result<String> {
+/// Keep foreground queues and file locks outside the local allocation. In
+/// particular, a task-spooler daemon must not inherit the reservation fd.
+/// Recognize only unambiguous argv forms, never parse a user's shell line.
+fn queued_command(words: &[String]) -> (&[String], &[String]) {
+    let mut at = match words {
+        [cmd, f, n, ..] if cmd == "tsp" && f == "-f" && n == "-n" => 3,
+        [cmd, f, ..] if cmd == "tsp" && f == "-f" => 2,
+        _ => 0,
+    };
+    if let [cmd, path, ..] = &words[at..]
+        && cmd == "flock"
+        && !path.starts_with('-')
+        && !path.is_empty()
+    {
+        at += 2;
+    }
+    if !matches!(words.get(at), Some(word) if !word.is_empty() && !word.starts_with('-')) {
+        at = 0;
+    }
+    words.split_at(at)
+}
+
+/// A local command. Queue only the short CLI invocation, not the probe script.
+pub fn reserved(required: &[String], words: &[String]) -> Result<std::process::Command> {
+    use std::process::Command;
     let (checks, held) = sorted(required, None)?;
     if held.is_empty() {
         return Err(Failure::invalid(
             "oms reserve needs gpus, gpu, vram_mb, cpus or ram_mb",
         ));
     }
-    Ok(before(None, &checks, &held) + line)
+    let (queue, command) = queued_command(words);
+    if let Some((program, args)) = queue.split_first() {
+        let mut outer = Command::new(program);
+        outer
+            .args(args)
+            .arg(std::env::current_exe()?)
+            .arg("reserve");
+        for need in required {
+            outer.arg("--require").arg(need);
+        }
+        outer.arg("--");
+        // Wrappers run a program, never a shell line or a shell builtin.
+        let argv = command.iter().map(|s| sh(s)).collect::<Vec<_>>().join(" ");
+        outer.arg(format!("exec -- {argv}"));
+        return Ok(outer);
+    }
+    let mut shell = Command::new("bash");
+    shell
+        .arg("-c")
+        .arg(before(None, &checks, &held) + &super::line(command));
+    Ok(shell)
 }
 
 /// Only the requested checks run, and only inside the actual allocation. Without one,
@@ -163,6 +206,27 @@ export OMS_RESUME_CHECKPOINT={}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_known_foreground_argv_wrappers_go_before_admission() {
+        for (args, prefix) in [
+            ("tsp -f -n flock lock program", 5),
+            ("tsp -f program", 2),
+            ("flock lock program", 2),
+            ("flock -n lock program", 0),
+            ("flock lock -c script", 0),
+            ("tsp -n program", 0),
+            ("tsp -f -L label program", 0),
+            ("flock 9", 0),
+        ] {
+            let words = args
+                .split_whitespace()
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert_eq!(super::queued_command(&words).0.len(), prefix, "{args}");
+            assert!(super::queued_command(&[args.to_owned()]).0.is_empty());
+        }
+    }
 
     #[test]
     fn what_is_checked_and_what_is_reserved_are_told_apart() {

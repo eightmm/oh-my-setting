@@ -1,60 +1,110 @@
-// Optional conversation tools. Only explicit saves put text in tab storage.
-import { h, icon, stamp, clean, morph } from "./dom.js";
+// Optional conversation tools. Drafts use the normal session composer.
+import { attachmentNames, closedDrafts, discardWarning } from "./box.js";
+import { h, icon, stamp, clean, morph, tabKeys, apart } from "./dom.js";
 import { act, get, MESSAGE } from "./api.js";
-import { sheet, tool, rawTool, transcript, downloadText, saveKeys, tr } from "./desk.js";
+import { sheet, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
 import { held, named } from "./shown.js";
+import { goalTime, quickList, sameSession, sessionGlyph, sessionState, stateLabel, tell } from "./parts.js";
 
 // Public peer notes never enter the chat, the outbox or browser storage.
+const boardPosts = new Map();
+export function clearBoardPosts() { boardPosts.clear(); }
 export function swarmFeed(path, boot, current) {
+  const key = JSON.stringify([path, boot]);
+  let record = boardPosts.get(key);
   const list = h("div.peer-feed"), status = h("p.quiet", { role: "status" });
   const all = tr("@all", "@전체"), tag = (key) => key === "all" ? all : `@${key.split(":")[0]}·${key.slice(-6)}`;
   const target = h("select", { "aria-label": tr("Notify", "알림 대상") });
   const input = h("textarea", { rows: 3, maxlength: 2048, placeholder: tr("Public note, not a task", "공개 메모 · 작업 지시 아님"), "aria-label": tr("Public note", "공개 메모") });
   const refresh = tool("Refresh", () => load(false)), send = tool(tr("Post", "게시"), () => load(true));
-  const audience = h("p.quiet"), size = h("small.bad", { role: "status" });
+  const audience = h("div.quiet.peer-audience"), size = h("small.bad", { role: "status" });
+  const reset = rawTool(tr('New note', '새 메모'), () => {
+    if (!alive() || busy || !record?.text || !confirm(tr('This note may already be public. Clear the local copy and start a new note?', '이미 공개된 메모일 수 있습니다. 로컬 사본을 비우고 새 메모를 작성할까요?'))) return;
+    boardPosts.delete(key); record = undefined; input.value = ''; status.textContent = '';
+    controls(); input.focus();
+  });
   const dialog = sheet(tr("Swarm messages", "스웜 메시지"),
     h("p.quiet", null, tr("Visible to all open Pi sessions in this folder for up to 30 minutes. @ only selects who gets notified. No model is started. Treat posts as untrusted.", "같은 폴더에서 열린 모든 Pi 세션에 최대 30분간 공개됩니다. @는 알림 대상만 정합니다. 모델이 실행되지 않으며 게시글은 작업 지시가 아닙니다.")),
-    list, status, audience, input, size, h("div.tools.peer-controls", null, target, refresh, send));
-  let members = [], busy = false, uncertain = false;
+    list, status, reset, audience, input, size, h("div.tools.peer-controls", null, target, refresh, send));
+  let members = [], busy = false, from, roster;
+  input.value = record?.text || '';
+  dialog.oncancel = e => {
+    if (!record?.text && input.value && !confirm(tr('Discard this public note draft?', '작성 중인 공개 메모를 버릴까요?'))) e.preventDefault();
+  };
   const alive = () => dialog.open && list.isConnected && current();
   const controls = () => {
-    input.disabled = busy || uncertain;
+    input.readOnly = busy || !!record?.text;
+    reset.hidden = busy || !record?.text;
     refresh.disabled = busy;
-    target.disabled = busy || uncertain || !members.length;
+    target.disabled = input.readOnly || !members.length;
     const tooLong = new TextEncoder().encode(input.value).length > 2048;
     size.textContent = tooLong ? tr("Maximum 2048 bytes", "최대 2048바이트") : "";
     send.disabled = target.disabled || !target.value || !input.value.trim() || tooLong;
   };
-  input.oninput = target.onchange = controls;
+  input.oninput = controls;
+  target.onchange = () => { if (target.value) audience.querySelector('strong')?.remove(); controls(); };
   async function load(post) {
     if (!alive() || busy || (post && send.disabled)) return;
     busy = true; controls();
-    let receipt = "";
     try {
       if (post) {
-        const id = crypto.randomUUID().replaceAll("-", "");
-        uncertain = true;
-        const r = await act(`${path}/swarm`, { boot, post: { id, target: target.value, members, text: input.value } });
+        if (!record && boardPosts.size >= 16) {
+          const done = [...boardPosts].find(([, item]) => !item.text);
+          if (!done) { status.textContent = tr('Check outstanding posts before posting again.', '미확인 게시물을 먼저 확인하세요.'); return; }
+          boardPosts.delete(done[0]);
+        }
+        const id = crypto.randomUUID().replaceAll('-', '');
+        const item = { id, from, target: target.value, text: input.value, at: Math.floor(Date.now() / 1000) };
+        boardPosts.set(key, item); record = item;
+        // Reopening awaits the same request. Settlement must not depend on this dialog.
+        item.pending = act(`${path}/swarm`, { boot, post: { id, target: item.target, members, text: item.text } }).then(r => {
+          if (r.result === 'posted' && r.id === id && Array.isArray(r.unconfirmed)) {
+            item.missing = r.unconfirmed; item.text = '';
+          }
+        }).catch(() => {}).finally(() => { delete item.pending; });
+      }
+      if (record?.pending) {
+        status.textContent = tr('Posting…', '게시 중…');
+        await record.pending;
         if (!alive()) return;
-        if (r.result !== "posted" || r.id !== id) throw Error();
-        input.value = ""; uncertain = false;
-        receipt = r.unconfirmed.length ? tr(`Posted locally · unconfirmed: ${r.unconfirmed.map(tag).join(", ")}`, `로컬 게시 · 수신 미확인: ${r.unconfirmed.map(tag).join(", ")}`) : tr("Received by all peers", "모든 세션 수신 확인");
+        input.value = record.text;
       }
       const r = await act(`${path}/swarm`, { boot });
       if (!alive()) return;
       if (r.result !== "feed") throw Error();
+      from = r.from;
+      if (record?.text && from === record.from && r.posts.some(p => p.peer === from && p.id === record.id && p.mention === record.target)) record.local = true;
       members = r.limited ? [] : r.members;
-      const selected = target.value || (target.options.length ? "" : "all");
+      const changed = roster && input.value && !record?.text && roster !== JSON.stringify(members);
+      roster = JSON.stringify(members);
+      const selected = changed ? '' : target.options.length ? target.value : record?.target ?? 'all';
       target.replaceChildren(...["all", ...members].map((key) => h("option", { value: key }, tag(key))));
       target.value = selected; // A departed member must not become @all.
-      audience.textContent = r.limited ? tr("Incomplete roster · posting unavailable", "목록 불완전 · 게시 불가") : members.length ? tr(`Public to: ${members.map(tag).join(", ")}`, `공개 대상: ${members.map(tag).join(", ")}`) : tr("No other Pi here", "같은 폴더에 다른 Pi가 없습니다");
+      const names = members.map(tag).join(', ');
+      const open = audience.querySelector('details')?.open;
+      audience.textContent = r.limited ? tr('Incomplete roster · posting unavailable', '목록 불완전 · 게시 불가') : !members.length ? tr('No other Pi here', '같은 폴더에 다른 Pi가 없습니다') : '';
+      if (members.length) {
+        if (!target.value) audience.append(h('strong', null, tr('Audience changed. Choose who to notify.', '공개 대상 변경 · 알림 대상을 다시 선택하세요.')));
+        if (members.length <= 3) audience.append(h('div', null, tr(`Public to: ${names}`, `공개 대상: ${names}`)));
+        else {
+          const details = h('details', null, h('summary', null, tr(`Public to all ${members.length} peers`, `다른 세션 ${members.length}개에 공개`)), h('div', { tabindex: 0 }, names));
+          details.open = !!open || !!changed;
+          audience.append(details);
+        }
+      }
       list.replaceChildren(...r.posts.slice().reverse().map((p) => h("article", null,
         h("small", null, p.peer === r.from ? tr("This Pi", "이 Pi") : tag(p.peer), " → ", p.mention === r.from ? tr("@you", "@나") : tag(p.mention), " · ", stamp(p.at)), h("p.words", null, p.text))));
-      status.textContent = receipt || (uncertain ? tr("Delivery unknown. Check the feed before posting again.", "수신 미확인 · 다시 게시하기 전에 확인하세요.") : r.posts.length ? "" : tr("No posts yet", "게시글이 없습니다"));
+      status.textContent = receipt() || (r.posts.length ? '' : tr('No posts yet', '게시글이 없습니다'));
     } catch {
       members = [];
-      status.textContent = receipt || (uncertain ? tr("Delivery unknown. Refresh before posting again.", "수신 미확인 · 먼저 새로고침하세요.") : tr("Cannot load the board. Check Pi and refresh.", "게시판을 불러올 수 없습니다. Pi를 확인하고 새로고침하세요."));
+      status.textContent = [receipt(), tr('Cannot load the board. Check Pi and refresh.', '게시판을 불러올 수 없습니다. Pi를 확인하고 새로고침하세요.')].filter(Boolean).join(' · ');
     } finally { busy = false; controls(); }
+  }
+  function receipt() {
+    if (!record) return '';
+    if (record.text) return record.local ? tr('Visible locally · peer delivery unknown', '로컬 게시 확인 · 다른 세션 수신 미확인') : tr('Delivery unknown. Refresh and check before writing a new note.', '게시 여부 미확인 · 새 메모 작성 전에 새로고침하고 확인하세요.');
+    const sent = record.missing.length ? tr(`Posted locally · unconfirmed: ${record.missing.map(tag).join(', ')}`, `로컬 게시 · 수신 미확인: ${record.missing.map(tag).join(', ')}`) : tr('Received by all peers', '당시 모든 세션 수신 확인');
+    return `${tr('Last post', '마지막 게시')} · ${stamp(record.at)} · ${sent}`;
   }
   load(false);
 }
@@ -254,19 +304,49 @@ export function askBoth(current, peers, initial, valid) {
     h("p.quiet", null, "Text only. The original draft stays unchanged. Each session uses its own conversation history and permissions."), prompt, send, status);
 }
 
-// Keep split drafts apart from the main composer, including across a Pi restart.
-const splits = new Map(), assignments = new Map();
+const assignments = new Map();
 const ownerKey = (s) => JSON.stringify([s.id, s.boot, s.directory]);
-// These are local planning notes, not leases. Compare paths only inside the same folder.
-function overlaps(a, b) {
-  const key = (text) => text.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
-  const path = (s) => s.trim().replace(/^\.\//, "").replace(/\/+$/, "");
-  const x = path(a.scope), y = path(b.scope);
-  return key(a.task) === key(b.task) || (x && y && (x === y || x.startsWith(`${y}/`) || y.startsWith(`${x}/`)));
+function assignment(s) {
+  const plan = assignments.get(ownerKey(s));
+  return plan ? [plan.task.trim(), plan.scope.trim()].filter(Boolean).join(' · ') : '';
+}
+// Lexical hints, never filesystem resolution: '..' may cross a symlink.
+export function scopePath(text, directory) {
+  if (!text) return '';
+  const tidy = s => (s.startsWith('/') ? '/' : '') + s.split('/').filter(part => part && part !== '.').join('/');
+  const path = tidy(text), root = tidy(directory || '');
+  if (!path || path === root) return '.';
+  const prefix = root === '/' ? root : `${root}/`;
+  return root && path.startsWith(prefix) ? path.slice(prefix.length) : path;
+}
+function overlaps(a, b, directory) {
+  const key = text => text.normalize('NFKC').trim().toLowerCase().replace(/\s+/g, ' ');
+  if (key(a.task) === key(b.task)) return true;
+  const x = scopePath(a.scope.trim(), directory), y = scopePath(b.scope.trim(), directory);
+  if (!x || !y) return false;
+  if (x === y) return true;
+  if ([x, y].some(p => p.split('/').includes('..'))) return false;
+  const below = (child, base) => base === '.' ? !child.startsWith('/') : child.startsWith(`${base}/`);
+  return below(x, y) || below(y, x);
 }
 const layoutKey = "oms-split-layout", MAX_PANES = 6;
-const groups = new Map(); // One group per primary project, most recent last.
-let layout = [];
+const groups = new Map(); // Keyed by the current route, not the owning project.
+let lastClosed = [];
+// Moving even the first pane preserves the other chats and their recency.
+function insertGroup(group) {
+  const moved = new Set(group.panes.map(p => p.id));
+  const older = [...groups.values()];
+  groups.clear();
+  for (const old of older) {
+    const panes = old.panes.filter(p => !moved.has(p.id));
+    if (panes.length < 2) continue;
+    const active = panes.some(p => p.id === old.active) ? old.active : panes[0].id;
+    groups.set(panes[0].id, panes.length === old.panes.length ? old : { panes, active });
+  }
+  groups.set(group.panes[0].id, group);
+  if (groups.size > 16) groups.delete(groups.keys().next().value);
+}
+const membership = id => [...groups.values()].find(g => g.panes.some(p => p.id === id));
 try {
   const raw = sessionStorage.getItem(layoutKey);
   if (raw && raw.length <= 65536) {
@@ -276,8 +356,7 @@ try {
       if (!Array.isArray(panes) || panes.length < 2 || panes.length > MAX_PANES || JSON.stringify(group).length > 4094 ||
           !panes.every((s) => typeof s?.id === "string" && typeof s.boot === "string" && (s.project === null || typeof s.project === "string")) ||
           new Set(panes.map((s) => s.id)).size !== panes.length || !panes.some((s) => s.id === active)) continue;
-      groups.set(panes[0].project, group);
-      layout = panes;
+      insertGroup(group);
     }
   }
 } catch { /* Storage is optional. */ }
@@ -287,32 +366,30 @@ function saveGroups() {
     else sessionStorage.removeItem(layoutKey);
   } catch { /* Keep this page's groups in memory. */ }
 }
-function remember(active) {
-  const project = layout[0]?.project;
-  groups.delete(project);
-  if (active) {
-    groups.set(project, { panes: layout, active });
-    if (groups.size > 16) groups.delete(groups.keys().next().value);
-  }
+function remember(panes, active) {
+  lastClosed = [];
+  insertGroup({ panes, active });
   saveGroups();
 }
-export function dismissSplit() { remember(null); }
-export function clearSplits() { assignments.clear(); splits.clear(); groups.clear(); layout = []; dismissSplit(); }
+export function clearSplits() { assignments.clear(); groups.clear(); lastClosed = []; saveGroups(); }
 const samePane = (a, b) => a && b && !b.twice && a.id === b.id && a.boot === b.boot && a.project === (b.project_id ?? null);
+export function savedSplit(row) {
+  const group = groups.get(row.id);
+  return samePane(group?.panes[0], row) ? group : null;
+}
 export function restoreSplit(row, sessions) {
-  const group = groups.get(row.project_id ?? null);
-  if (!group || !samePane(group.panes[0], row) || !group.panes.slice(1).some((p) => sessions.some((s) => samePane(p, s)))) return null;
-  layout = group.panes;
+  const group = savedSplit(row);
+  if (!group || !group.panes.slice(1).some((p) => sessions.some((s) => samePane(p, s)))) return null;
   return group.active;
 }
-function groupBox(rows, projects = [], button, dismiss, unavailable = false) {
+function groupBox(rows, projects = [], button, dismiss, unavailable = false, owners = rows.map(s => s.project_id)) {
   const name = tr(`Split chat · ${rows.length}`, `분할 대화 · ${rows.length}`);
-  const ids = new Set(rows.map((s) => s?.project_id).filter(Boolean));
-  const same = ids.size === 1 && rows.every((s) => s?.project_id);
-  const project = (s) => projects.find((p) => p.id === s?.project_id)?.name || s?.project_id || tr("Unassigned", "소속 미확인");
-  const scope = same ? project(rows[0]) : ids.size > 1 ? tr(`${ids.size} projects`, `프로젝트 ${ids.size}개`) : tr("Project unknown", "프로젝트 미확인");
+  const ids = new Set(owners.filter(Boolean));
+  const same = ids.size === 1 && owners.every(Boolean);
+  const project = id => projects.find(p => p.id === id)?.name || id || tr("Unassigned", "소속 미확인");
+  const scope = same ? project(owners[0]) : ids.size > 1 ? tr(`${ids.size} projects`, `프로젝트 ${ids.size}개`) : tr("Project unknown", "프로젝트 미확인");
   const items = rows.map((s, i) => {
-    const tag = !same && s ? project(s) : null;
+    const tag = !same && s ? project(s.project_id) : null;
     const item = button(s, i, tag);
     if (unavailable && tag) item.append(h("span.split-project", { title: s.directory || tag }, tag));
     return item;
@@ -326,67 +403,80 @@ function groupBox(rows, projects = [], button, dismiss, unavailable = false) {
 export function* splitLayouts(sessions, taken = new Set()) {
   if (!groups.size) return;
   const byId = new Map(sessions.map((s) => [s.id, s]));
-  for (const [project, group] of [...groups].reverse()) {
+  for (const [route, group] of [...groups].reverse()) {
     const { panes } = group;
     if (panes.some((p) => taken.has(p.id))) continue;
     const rows = panes.map((p) => samePane(p, byId.get(p.id)) ? byId.get(p.id) : null);
-    const available = Boolean(rows[0] && rows.slice(1).some(Boolean));
+    const live = panes.filter((_, i) => rows[i]);
+    const available = live.length >= 2;
     if (available) for (const row of rows) if (row) taken.add(row.id);
     yield { rows, panes, available, active: group.active,
       select(s) {
-        if (!available || groups.get(project) !== group || !rows.includes(s) || !s) return null;
-        layout = panes; remember(s.id);
-        return rows[0];
+        if (!available || groups.get(route) !== group || !s || !rows.includes(s)) return null;
+        // Any surviving peer can host the group; never substitute a restarted session.
+        groups.delete(route);
+        // A partial session list can change the route, not the saved membership.
+        remember([live[0], ...panes.filter(p => p !== live[0])], s.id);
+        return rows.find(Boolean);
       },
       forget() {
-        if (groups.get(project) !== group) return;
-        groups.delete(project); saveGroups();
+        if (groups.get(route) !== group) return;
+        groups.delete(route); saveGroups();
       },
     };
   }
 }
 export function* savedGroups(sessions, projects, taken, resume, redraw, item) {
   for (const { rows, panes, available, select, forget } of splitLayouts(sessions, taken)) {
+    const owners = panes.map(p => p.project);
     const box = groupBox(rows, projects, (s, i, tag) => {
       if (!available || !s) {
         const offline = h("button", { type: "button", "data-key": panes[i].id, disabled: true },
           h("small", null, i + 1), h("span", null, s ? title(s) : tr("Unavailable", "연결 안 됨")));
         return available ? h("li", null, offline) : offline;
       }
-      return item(s, { project: tag, select() {
+      return item(s, { project: tag, number: i + 1, select() {
         const primary = select(s);
         if (!primary) return;
         document.querySelector("#switcher:popover-open")?.hidePopover();
         resume(primary);
       } });
-    }, () => { forget(); redraw(); }, !available);
+    }, () => { forget(); redraw(); }, !available, owners);
     box.dataset.key = `saved-split:${panes[0].id}`;
-    yield { box, rows: available ? rows : [] };
+    yield { box, rows: available ? rows : [], owners: available ? owners : [] };
   }
 }
 
 export function splitChat(current, sessions, alive, writable, peer, primary) {
-  const others = sessions.filter((s) => s.boot && !s.twice && s.id !== current.id && s.id !== peer?.id);
-  const retained = new Set(layout.map((p) => p.id));
-  const rank = (s) => retained.has(s.id) ? 0 : current.project_id && current.project_id === s.project_id ? 1 : 2;
-  const options = [current, ...(peer ? [peer] : []), ...others.toSorted((a, b) => rank(a) - rank(b))].slice(0, 100);
-  const panels = new Map(), grid = h("div.split-grid"), tabs = h("div.split-tabs");
+  const saved = membership(current.id);
+  const prior = saved?.panes ?? lastClosed;
+  const others = sessions.filter(s => s.boot && !s.twice && s.id !== current.id);
+  const panels = new Map(), grid = h("div.split-grid"), tabs = h("div.split-tabs", { role: "group", "aria-label": tr("Switch pane", "분할 창 전환") });
+  // Blurring the editor on press would restore the split bar before the click lands.
+  tabs.onkeydown = tabKeys;
+  tabs.onmousedown = e => {
+    if (e.button === 0 && e.target.closest('button') && document.activeElement?.matches('.write textarea')) e.preventDefault();
+  };
+  tabs.onclick = e => e.target.closest('button')?.focus({ preventScroll: true });
   const label = (s) => `${title(s)} · ${s.model || "?"} · ${s.directory || s.project_id || s.id}`;
-  const scope = (s) => s.project_id && s.project_id === current.project_id ? tr("Same project", "같은 프로젝트") : primary.project(s.project_id) || s.project_id || tr("Unassigned", "소속 미확인");
-  const pick = h("select", { "aria-label": tr("Add conversation", "대화 추가"), onchange: () => {
-    if (!open() || !pick.value) return;
-    chooser?.close();
-    if (pick.value.startsWith("draft:")) return recover(pick.value.slice(6));
-    const s = options[Number(pick.value)];
-    if (s && pick.value) add(s);
-  } });
+  // A pane can report a restart before the next session list arrives.
+  const replaced = new Map();
+  const recoverable = d => !panels.has(d.id) && (replaced.get(d.id) === d.boot || !primary.sessions().some(s => s.id === d.id && s.boot === d.boot && !s.twice));
   const info = h("small.quiet", { role: "status" });
   const utility = Symbol("utility"), chats = () => [...panels.values()].filter((p) => p.s);
+  const number = id => chats().findIndex(p => p.s.id === id) + 1;
+  const problem = p => { const { error, delivery } = (p.view ?? primary).summary(); return error || delivery; };
   const count = () => panels.size - Number(!!panels.get(utility)?.docked);
   let focus, timer, chooser, paused = false;
-  const pause = rawTool(tr("Pause live", "갱신 중지"), () => {
+  const optionsLabel = tr("Split options", "분할 설정");
+  const pauseLabel = tr("Pause periodic checks", "주기 갱신 중지");
+  const pause = rawTool(pauseLabel, () => {
     paused = !paused;
-    pause.textContent = paused ? tr("Resume live", "갱신 재개") : tr("Pause live", "갱신 중지");
+    pause.textContent = paused ? tr("Resume periodic checks", "주기 갱신 재개") : pauseLabel;
+    more.toggleAttribute("data-paused", paused);
+    more.replaceChildren(icon(paused ? "pause" : "adjust"));
+    more.title = paused ? `${optionsLabel} · ${tr("Periodic checks paused", "주기 갱신 중지됨")}` : optionsLabel;
+    more.setAttribute("aria-label", more.title);
     if (!paused) refresh();
   });
   const close = rawTool("×", primary.close);
@@ -394,13 +484,26 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   const addLabel = tr("Add pane", "창 추가");
   const plus = h("button.split-add", { type: "button", title: addLabel, "aria-label": addLabel, onclick: menu }, "＋");
   const boardLabel = tr("Team board", "상황판");
-  const board = h("button.split-board", { type: "button", title: boardLabel, "aria-label": boardLabel, onclick: showBoard }, icon("agents"), boardLabel);
-  const more = h("button", { type: "button", "aria-label": tr("Split options", "분할 설정"), onclick: () => {
-    const dialog = sheet(tr("Split options", "분할 설정"), h("p.quiet", null, tr("Side drafts last until reload. Tools do not reopen automatically.", "보조 초안은 새로고침 전까지 유지됩니다. 도구 창은 자동으로 열리지 않습니다.")),
+  const board = h("button.split-board", { type: "button", title: boardLabel, "aria-label": boardLabel, onclick: showBoard }, icon("agents"), h("span", null, boardLabel));
+  const more = h("button", { type: "button", title: optionsLabel, "aria-label": optionsLabel, "aria-haspopup": "dialog", onclick: () => {
+    const dialog = sheet(optionsLabel, h("p.quiet", null, tr("Check all chats every 3 seconds. Pausing these checks does not stop Pi or live events in the selected chat.", "3초마다 모든 대화를 갱신합니다. 주기 갱신을 멈춰도 Pi 작업과 선택한 대화의 실시간 알림은 계속됩니다.")),
       h("div.tools", null, pause, tool("Refresh", () => { dialog.close(); refresh(); })));
-  } }, icon("more"));
-  const tools = [plus, board, info, more, close];
-  const bar = h("div.split-bar", null, tools);
+  } }, icon("adjust"));
+  const attention = h("button.split-attention", { type: "button", hidden: true, onclick: () => {
+    const waiting = chats().filter(asking);
+    if (waiting.length === 1 && !conflicts.size && !chats().some(problem)) visitQuestion(waiting[0]);
+    else showBoard();
+  } });
+  const layouts = h("button.split-layouts", { type: "button", title: tr("Layouts", "레이아웃"), "aria-label": tr("Layouts", "레이아웃"), onclick: () => (panels.get(focus)?.view ?? panels.get(focus)?.source?.view ?? primary).layouts() }, icon("sessions"));
+  const dockLabel = h("span");
+  const restoreDock = h("button.restore-dock", { type: "button", onclick: () => {
+    const p = panels.get(utility);
+    if (!p) return;
+    arrange(utility);
+    p.node.querySelector(".panel-owner")?.focus({ preventScroll: true });
+  } }, icon("restore"), dockLabel);
+  const tools = [plus, board, attention, restoreDock, info, layouts, more, close];
+  const bar = h("div.split-bar", { role: "group", "aria-label": tr("Split controls", "분할 화면 조작") }, tools);
   function menu() {
     const source = focus === utility ? panels.get(utility).source : panels.get(focus);
     const s = source.s;
@@ -408,26 +511,41 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       chooser.close();
       if (open() && panels.get(s.id) === source) showTool(source, tab);
     }, disabled);
-    pick.value = "";
+    const conversations = choices(s);
     chooser = sheet(addLabel, h("div.split-choices", null,
-      h("label", null, tr("Conversation", "대화"), pick),
+      partial && h("p.note.warn", null, tr("Some saved chats are unavailable. Reopen the split to check again. Adding or removing a chat saves only the open chats.", "저장된 일부 대화에 연결할 수 없습니다. 분할을 다시 열면 재확인합니다. 대화를 추가하거나 빼면 열린 대화만 저장됩니다.")),
+      conversations,
       h("small.quiet", null, primary.project(s.project_id) || s.project_id || title(s), " · ", title(s)),
       action("terminal", "terminal", tr("Terminal", "터미널"), !primary.allowed(s)),
       action("agents", "agents", tr("Agents", "에이전트")), action("project", "projects", tr("Project", "프로젝트"), !s.project_id),
+      primary.allowed(s) && [action("files", "file", tr("Project files")), action("review", "branch", tr("Review project changes", "프로젝트 변경 검토"))],
       h("small.quiet", null, tr("Tools share one pane. Terminal opens a host shell.", "도구는 한 칸에서 전환합니다. 터미널은 호스트 셸을 엽니다."))));
   }
   function dropTool() {
     const p = panels.get(utility);
     if (!p) return false;
+    const restore = p.node.contains(document.activeElement) || document.activeElement === p.tab || focus === utility;
+    const tab = p.side.tab;
     panels.delete(utility); p.close(); p.node.remove(); p.tab.remove();
     arrange(panels.has(focus) ? focus : p.source.s.id); primary.changed();
+    if (restore && focus === p.source.s.id) {
+      const host = p.source.node ?? main;
+      const target = [host.querySelector(`.top [data-tab="${tab}"]`), host.querySelector("h1"), plus].find(el => el?.offsetWidth);
+      target?.focus({ preventScroll: true });
+    }
     return true;
   }
-  function showTool(source, tab, docked = false) {
+  function showTool(source, tab, docked = false, file, follow = false) {
     if (!open() || !source || !panels.has(source.s.id)) return;
-    if (tab === "terminal" && !primary.allowed(source.s)) return;
+    if (["terminal", "review", "files"].includes(tab) && !primary.allowed(source.s)) return;
     docked ||= chats().length >= MAX_PANES;
     const old = panels.get(utility);
+    let pin = null;
+    if (tab === 'terminal' && old) {
+      if (old.side.tab === 'terminal') pin = old.side.returnPin;
+      else if (old.side.pinned && !old.side.run && ['project', 'agents'].includes(old.side.tab))
+        pin = { source: old.source, tab: old.side.tab, docked: old.docked };
+    }
     if (old && source !== old.source) dropTool();
     grid.classList.remove("focused");
     if (!panels.has(utility)) {
@@ -439,33 +557,143 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       node.append(host); tabs.append(button); grid.append(node);
       side.of(s.project_id ?? null); side.render(primary.allowed(s), s.id, false);
       const owner = source.view ?? primary;
+      const valid = () => open() && panels.get(utility)?.side === side && !owner.summary().error && owner.summary().row?.boot === s.boot;
+      side.layouts = owner.layouts;
+      side.followSelection = () => {
+        // Focusing the pin button selected the tool, not a different conversation.
+        const target = panels.get(savedSplit(current)?.active);
+        if (!target || target === source || !side.follows || side.expanded || grid.classList.contains('focused')) return;
+        choose(target.s.id, true);
+        arrange(utility);
+        const next = panels.get(utility);
+        next.render();
+        next.node.querySelector('[data-action=pin]')?.focus({ preventScroll: true });
+      };
+      side.edit = path => { if (valid() && primary.allowed(s)) owner.edit(path); };
+      side.handoff = text => { if (valid()) handoff(s, text); };
+      side.returnOwner = () => { if (open() && panels.get(s.id) === source) { arrange(s.id); (source.node ?? main).querySelector("h1")?.focus({ preventScroll: true }); } };
+      side.showChat = target => {
+        if (!open() || panels.get(utility)?.side !== side || !panels.has(target.id)) return false;
+        return jumpTo(target.id);
+      };
       side.feed = () => owner.feed();
-      side.compose = (text) => panels.get(utility)?.side === side && !owner.summary().error && owner.compose(text);
+      side.compose = (text) => valid() && owner.compose(text);
+      if (source.preferences) Object.assign(side, source.preferences);
       side.shareScreen = () => owner.shareScreen(side);
-      panels.set(utility, { source, side, node, tab: button, read() {}, close: () => side.close(), render() {
-        if (!side.open) return dropTool();
+      panels.set(utility, { source, side, node, tab: button, read() {}, close() {
+        source.lastTab = side.tab;
+        side.close();
+        const { positions, agentView, query, stage, team, bottom } = side;
+        source.preferences = { positions, agentView, query, stage, team, bottom };
+      }, render() {
+        if (!side.open || owner.summary().replaced || owner.summary().row?.boot && owner.summary().row.boot !== s.boot) return dropTool();
+        side.owner = `${primary.project(s.project_id) || s.directory || "Pi"} / ${title(owner.summary().row ?? s)}`;
         const next = side.render(primary.allowed(s), s.id, false);
+        if (side.previewScreen) side.previewScreen(side.allowed ? side.frame : null);
         if (host.firstChild) morph(host.firstChild, next); else host.append(next);
-        const name = tr(({ agents: "Agents", terminal: "Terminal", project: "Project", viewer: "Viewer" })[side.tab]);
+        const name = tr(({ agents: "Agents", terminal: "Terminal", project: "Project", viewer: "Viewer", files: "Project files", review: "Review" })[side.tab]);
         const shell = side.tab === "terminal";
         button.textContent = `${name} · ${shell ? primary.project(s.project_id) || s.project_id : title(owner.summary().row ?? s)}`;
         button.title = shell ? primary.root(s.project_id) || button.textContent : button.textContent;
         node.setAttribute("aria-label", button.textContent);
+        if (dockLabel.textContent !== button.textContent) {
+          dockLabel.textContent = button.textContent;
+          restoreDock.title = tr(`Resume panel: ${button.textContent}`, `패널 복귀: ${button.textContent}`);
+          restoreDock.setAttribute("aria-label", restoreDock.title);
+        }
       } });
     }
     const p = panels.get(utility);
-    p.docked = docked;
+    p.side.returnPin = pin;
+    p.docked = p.side.docked = docked;
     p.node.classList.toggle("docked", docked);
-    p.side.show(tab); arrange(utility); primary.changed();
+    if (tab === "viewer" && file) p.side.preview(file);
+    else p.side.show(tab, false, file);
+    if (!follow) arrange(utility);
+    primary.changed();
+    return p.side;
+  }
+  function handoff(s, text) {
+    if (!text?.trim() || text.length > 12000) return alert(tr("Select up to 12,000 characters.", "12,000자 이내로 선택하세요."));
+    const peers = chats().filter(p => p.s.id !== s.id && s.project_id && s.project_id === p.s.project_id);
+    const dialog = sheet(tr("Hand off to draft", "다른 대화 초안에 인계"), h("p.quiet", null, tr("Same project only · check for secrets. Nothing is sent.", "같은 프로젝트만 가능 · 민감한 내용을 확인하세요. 전송하지 않습니다.")),
+      h("pre.words", null, text), !peers.length && tr("No other conversation in this project.", "같은 프로젝트의 다른 대화가 없습니다."),
+      h("div.desk-list", null, peers.map(p => rawTool(`${title(p.s)} · ${p.s.id}`, () => {
+        const valid = [s, p.s].every(r => {
+          const source = panels.get(r.id), summary = (source?.view ?? primary).summary();
+          return source?.s === r && !summary.error && summary.row?.boot === r.boot && summary.row.project_id === s.project_id;
+        });
+        if (open() && valid && writable() && p.quote(s, text)) dialog.close();
+        else alert(tr("Draft unavailable", "초안에 추가할 수 없습니다"));
+      }))));
   }
   let boardUpdate;
+  const conflicts = new Map();
+  function asking(p) {
+    const { row, error, replaced } = (p.view ?? primary).summary();
+    return !error && !replaced && !row?.twice && row?.state === 'asking';
+  }
+  function visitQuestion(p) {
+    if (panels.get(p.s.id) !== p || !asking(p) || !jumpTo(p.s.id)) return;
+    (p.view ?? primary).focusQuestion();
+  }
+  function paneStatus(state, row) {
+    return stateLabel(state === 'asking' && row.confirmation ? 'question' : state);
+  }
+  function signals() {
+    conflicts.clear();
+    const seen = new Map();
+    const waiting = chats().filter(asking);
+    for (const p of chats()) {
+      const { edits } = (p.view ?? primary).summary();
+      if (!p.s.directory || !edits) continue;
+      for (const path of edits) {
+        const key = JSON.stringify([p.s.directory, path]);
+        if (!seen.has(key)) seen.set(key, { path, owners: [] });
+        seen.get(key).owners.push(p);
+      }
+    }
+    for (const { path, owners } of seen.values()) {
+      if (owners.length < 2) continue;
+      for (const owner of owners) {
+        if (!conflicts.has(owner)) conflicts.set(owner, []);
+        const peers = owners.filter(p => p !== owner).map(p => number(p.s.id)).join(', ');
+        conflicts.get(owner).push(`${path} · ${tr(`with ${peers}`, `${peers}번 창과 겹침`)}`);
+      }
+    }
+    const issues = chats().filter(problem).length;
+    const hidden = !(waiting.length || conflicts.size || issues);
+    if (attention.hidden !== hidden) attention.hidden = hidden;
+    const alerts = [waiting.length && tr(`Asking ${waiting.length}`, `답변 필요 ${waiting.length}`), conflicts.size && tr(`Shared edits ${conflicts.size}`, `편집 겹침 ${conflicts.size}`)].filter(Boolean);
+    if (issues) alerts.push(tr(`Check ${issues}`, `확인 ${issues}`));
+    const label = [...alerts, waiting.length === 1 && !conflicts.size && !issues ? tr('Go to question', '질문으로 이동') : boardLabel].join(' · ');
+    if (attention.title !== label) {
+      attention.title = label;
+      attention.setAttribute("aria-label", label);
+      if (alerts.length === 3) alerts.splice(1, 2, tr(`Edits ${conflicts.size} · ! ${issues}`, `겹침 ${conflicts.size} · ! ${issues}`));
+      attention.replaceChildren(...alerts.map(text => h("span", null, text)));
+    }
+  }
   function showBoard() {
-    const roster = h("div.split-roster");
-    const room = sheet(boardLabel, h("p.quiet", null, tr("Local plans until reload. Check the folder board before editing. Drafts are not sent.", "담당 메모는 이 탭에서 새로고침 전까지 유지됩니다. 편집 전 폴더 게시판을 확인하세요. 초안은 자동 전송되지 않습니다.")), roster);
-    const cards = chats().map((p) => {
+    const roster = h("div.split-roster"), questions = h('div.board-questions');
+    const room = sheet(boardLabel, questions, h("p.quiet", null, tr("Local plans until reload. Check the folder board before editing. Drafts are not sent.", "담당 메모는 이 탭에서 새로고침 전까지 유지됩니다. 편집 전 폴더 게시판을 확인하세요. 초안은 자동 전송되지 않습니다.")), roster);
+    const active = focus === utility ? panels.get(utility)?.source : panels.get(focus);
+    const projects = new Map();
+    for (const { s } of chats()) if (s.project_id && !projects.has(s.project_id)) {
+      projects.set(s.project_id, { name: primary.project(s.project_id), root: primary.root(s.project_id) || s.directory });
+    }
+    const cards = chats().map((p, i) => {
       const { s, view } = p, source = view ?? primary, key = ownerKey(s);
+      const project = projects.get(s.project_id);
+      const parent = project?.name && apart(project, [...projects.values()]);
+      const folder = parent ? `${parent}/${project.name}` : project?.name || s.directory;
       const valid = () => open() && roster.isConnected && room.open && panels.get(s.id) === p;
-      const select = () => { if (valid()) { room.close(); grid.classList.remove("focused"); arrange(s.id); } };
+      const select = () => { if (valid()) { room.close(); jumpTo(s.id); } };
+      const review = rawTool('', () => {
+        if (valid() && asking(p)) { room.close(); visitQuestion(p); }
+      });
+      review.hidden = true;
+      questions.append(review);
       const task = h("input", { maxlength: 200, placeholder: tr("Task", "담당 작업"), "aria-label": tr("Task", "담당 작업") });
       const scope = h("input", { maxlength: 240, placeholder: tr("File or folder (optional)", "담당 파일 또는 폴더 (선택)"), "aria-label": tr("File or folder", "파일 또는 폴더") });
       const old = assignments.get(key);
@@ -483,11 +711,14 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         const record = { task: task.value.trim(), scope: scope.value.trim() };
         const other = record.task && chats().find(({ s: r }) => {
           const theirs = assignments.get(ownerKey(r));
-          return r !== s && s.directory && r.directory === s.directory && theirs?.task && overlaps(record, theirs);
+          return r !== s && s.directory && r.directory === s.directory && theirs?.task.trim() && overlaps(record, theirs, s.directory);
         });
-        hint.textContent = other ? `${tr("Overlaps", "중복 범위")} · ${title(other.s)}` : "";
+        const { stale, error } = source.summary();
+        hint.textContent = other ? `${tr("Overlaps", "중복 범위")} · ${number(other.s.id)} · ${title((other.view ?? primary).summary().row ?? other.s)}`
+          : stale ? tr('Review the old draft in this pane first.', '먼저 이 창에서 이전 초안을 확인하세요.')
+          : record.scope.split('/').includes('..') ? tr('Parent paths are not resolved. Check the scope manually.', '상위 경로는 자동으로 해석하지 않습니다. 범위를 직접 확인하세요.') : '';
         hint.className = other ? "bad" : "quiet";
-        draft.disabled = !record.task || !!other || !writable() || !!source.summary().error;
+        draft.disabled = !record.task || !!other || !writable() || !!error || !!stale;
         return !draft.disabled;
       }
       task.oninput = scope.oninput = () => {
@@ -496,24 +727,64 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         if (task.value || scope.value) assignments.set(key, { task: task.value, scope: scope.value });
         if (assignments.size > 96) assignments.delete(assignments.keys().next().value);
         for (const card of cards) card.check();
+        primary.changed();
       };
+      const overlap = h('div.board-edits'), notice = h('small.board-notice');
+      let lastPaths = '';
       const feed = tool(tr("Messages", "게시판"), () => { if (valid()) { room.close(); source.feed(); } });
       const agents = tool(tr("Workers", "워커"), () => { if (valid()) { room.close(); showTool(p, "agents", true); } });
-      roster.append(h("article", { "data-session": s.id }, rawTool([name, state], select),
-        h("small.quiet", { title: s.directory }, primary.project(s.project_id) || s.directory, " · ", s.model || "?"), workers, goal, task, scope, hint,
+      const heading = rawTool([name, state], select);
+      if (active === p) {
+        heading.setAttribute('aria-current', 'true');
+        const jump = rawTool(tr(`Current chat · ${i + 1}`, `현재 대화 · ${i + 1}`), () => {
+          if (!valid()) return;
+          heading.focus({ preventScroll: true });
+          heading.scrollIntoView({ block: 'start' });
+        });
+        jump.className = 'board-current';
+        room.querySelector('.desk-title h2').after(jump);
+      }
+      roster.append(h("article", { "data-session": s.id }, heading,
+        h("small.quiet", { title: s.directory }, folder, " · ", s.model || "?"), notice, workers, goal, overlap, task, scope, hint,
         h("div.tools", null, feed, agents, draft)));
       if (s.project_id) get(`/projects/${encodeURIComponent(s.project_id)}/runs?session=${encodeURIComponent(s.id)}`).then(({ runs }) => {
         if (!valid()) return;
         const recent = runs.filter((r) => r.session === s.id).slice(0, 50);
         const live = recent.filter((r) => ["starting", "running", "orphaned"].includes(r.status));
+        const failures = recent.filter(r => ["failed", "timed_out", "verification_failed"].includes(r.status) || r.status === "succeeded" && r.verified?.passed === false);
         workers.textContent = tr(`Recent runs · ${live.length} active / ${recent.length}`, `최근 실행 · 진행 ${live.length} / ${recent.length}`);
+        if (failures.length) workers.append(rawTool(tr(`Failed ${failures.length} →`, `실패 ${failures.length} →`), () => {
+          if (!valid()) return;
+          room.close(); showTool(p, "agents", true)?.look(failures[0].id);
+        }));
       }).catch(() => { if (valid()) workers.textContent = tr("Runs unavailable", "실행 정보 없음"); });
       return { check, update() {
-        const { row, error } = source.summary();
-        name.textContent = title(row ?? s);
-        state.textContent = error ? tr("Unavailable", "연결 안 됨") : tr(row?.compacting ? "compacting" : row?.state ?? "loading");
-        const g = row?.goal;
-        goal.textContent = g ? `${g.state === "paused" ? tr("Paused", "일시정지") : tr("Goal", "목표")} ${g.total ? `${g.verified}/${g.total}` : ""} · ${g.objective}` : "";
+        const { row, error, draft: unsent, delivery } = source.summary();
+        notice.textContent = [delivery && tr('Check delivery', '전송 확인 필요'), unsent && tr('Draft', '초안')].filter(Boolean).join(' · ');
+        notice.classList.toggle('bad', !!delivery);
+        const shared = conflicts.get(p) ?? [], text = shared.join('\n');
+        if (lastPaths !== text) {
+          lastPaths = text;
+          const expanded = overlap.querySelector('details')?.open;
+          overlap.classList.toggle('bad', !!shared.length);
+          overlap.replaceChildren();
+          const label = tr('Shared edits in loaded history', '불러온 기록의 편집 겹침');
+          if (shared.length === 1) overlap.append(h('small', null, label, ' · ', text));
+          else if (shared.length) overlap.append(h('details', { open: expanded }, h('summary', null, label, ` (${shared.length})`),
+            h('div', { tabindex: 0 }, shared.map(line => h('small', null, line)))));
+        }
+        name.textContent = `${i + 1} · ${title(row ?? s)}`;
+        const status = error || row?.twice ? 'error' : row ? sessionState(row) : 'loading';
+        const label = status === 'error' ? tr('Unavailable', '연결 안 됨') : paneStatus(status, row);
+        if (state.dataset.state !== status || state.textContent !== label) {
+          state.dataset.state = status;
+          state.replaceChildren(sessionGlyph(status), label);
+        }
+        review.hidden = !asking(p);
+        if (!review.hidden) review.textContent = `${state.textContent} · ${name.textContent} →`;
+        const g = status !== 'error' && row?.goal;
+        goal.textContent = g ? [g.state === "paused" ? tr("Paused", "일시정지") : tr("Goal", "목표"),
+          g.total && `${g.verified}/${g.total}`, goalTime(g).short, g.objective].filter(Boolean).join(" · ") : "";
         feed.disabled = !!error || !writable();
         check();
       } };
@@ -525,19 +796,19 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     };
     boardUpdate();
   }
-  // Only drafts without an open companion. Reading one never targets a new Pi boot.
   function recover(key) {
-    const draft = splits.get(key);
-    pick.value = "";
-    if (!draft || draft.busy) return;
+    const draft = closedDrafts().find(d => d.id === key);
+    if (!draft || !recoverable(draft)) return;
     const text = h("textarea", { readonly: true, rows: 2, "aria-label": draft.label });
     text.value = draft.draft;
-    if (draft.pictures?.length) text.placeholder = tr("Reopen this chat to access attachments.", "첨부 파일은 해당 대화를 다시 열어 확인하세요.");
+    const count = draft.pictures?.length ?? 0;
     const back = () => { arrange(focus); plus.focus(); };
     const discard = rawTool(tr("Discard", "삭제"), () => {
-      if (splits.get(key) !== draft || draft.busy || !open()) return;
-      if (!confirm(`${tr("Discard this draft?", "이 초안을 삭제할까요?")}\n${draft.label}`)) return;
-      splits.delete(key); back();
+      if (panels.has(key) || !open()) return;
+      const question = count ? tr("Discard this draft and its attachments? Receipts are kept.", "이 초안과 첨부를 삭제할까요? 전송 기록은 유지됩니다.") : tr("Discard this draft?", "이 초안을 삭제할까요?");
+      if (!confirm(`${question}\n${draft.label}`)) return;
+      if (!recoverable(draft) || !draft.discard()) alert(discardWarning());
+      back();
     });
     const copy = rawTool(tr("Copy", "복사"), async () => {
       text.select();
@@ -545,8 +816,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       catch { text.focus(); text.select(); copy.textContent = tr("Select & copy", "선택 복사"); }
     });
     bar.replaceChildren(h("div.recovered-draft", null,
-      h("strong", null, draft.uncertain && tr("Check delivery first · ", "전송 여부 확인 필요 · "), draft.label),
-      text, copy, discard, tool("Back", back)));
+      h("strong", null, draft.label),
+      count > 0 && h("span.words", { tabindex: 0 }, tr(`Attachments: ${count}`, `첨부 ${count}개`), ' · ', attachmentNames(draft.pictures)),
+      text, draft.draft && copy, discard, tool("Back", back)));
     text.focus();
   }
   const open = () => grid.isConnected && alive();
@@ -558,12 +830,16 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   }
   const resize = new ResizeObserver(() => {
     if (!open()) return;
-    if (tabs.clientWidth) panels.get(focus)?.tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const target = tabs.contains(document.activeElement) ? document.activeElement : panels.get(focus)?.tab;
+    if (tabs.clientWidth) target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    // A phone tab can become a visible side panel without a new focus event.
+    followChat(focus);
   });
   resize.observe(tabs);
-  const home = rawTool(title(current), () => { grid.classList.remove("focused"); arrange(current.id); });
+  resize.observe(bar); // .split-grid uses display: contents and has no box to observe.
+  const home = rawTool(title(current), () => arrange(current.id));
   tabs.append(home);
-  panels.set(current.id, { s: current, tab: home, read: () => {}, quote(from, text) {
+  panels.set(current.id, { s: current, tab: home, read: primary.read, quote(from, text) {
     if (!writable() || !current.project_id || from.project_id !== current.project_id) return false;
     grid.classList.remove("focused"); arrange(current.id);
     return primary.quote(quoted(from, text));
@@ -584,73 +860,157 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     button.replaceWith(choices);
     choices.querySelector("button").focus();
   }
-  function enterMain() { if (focus !== current.id && open()) choose(current.id); }
-  function choose(id) {
+  // Every stream redraw visits every tab. Only write changed metadata, and
+  // only measure visibility when a different entry could be unread.
+  function tabLabel(tab) {
+    const issue = tab.hasAttribute("data-delivery") ? tr(" · Check delivery", " · 전송 확인 필요") : "";
+    const draft = tab.hasAttribute('data-draft') ? tr(' · Draft', ' · 초안') : '';
+    const label = `${tab.textContent} · ${tab.title}` + issue + draft + (tab.hasAttribute("data-new") ? tr(" · New activity", " · 새 활동") : "");
+    if (tab.getAttribute("aria-label") !== label) tab.setAttribute("aria-label", label);
+  }
+  function updateTab(tab, s, { row, entry, error, draft, delivery }, visible) {
+    const caption = `${number(s.id)} · ${error ? '! ' : ''}${draft ? '✎ ' : ''}${title(row ?? s)}`;
+    const state = error ? 'error' : row ? sessionState(row) : 'loading';
+    const status = [paneStatus(state, row), row && assignment(row)].filter(Boolean).join(' · ');
+    if (tab.title !== status) tab.title = status;
+    if (entry && tab.dataset.entry !== entry) {
+      if (tab.dataset.entry && !visible()) tab.setAttribute("data-new", "");
+      tab.dataset.entry = entry;
+    }
+    if (tab.textContent !== caption || tab.dataset.state !== state) {
+      tab.dataset.state = state;
+      tab.replaceChildren(sessionGlyph(state), caption);
+      primary.changed();
+    }
+    tab.toggleAttribute("data-delivery", !!delivery);
+    tab.toggleAttribute('data-draft', !!draft);
+    tabLabel(tab);
+  }
+  // Removing a neighbour must not first move the following panel to that neighbour.
+  function enterMain(e) { if (!e.target.closest('.split-remove') && focus !== current.id && open()) choose(current.id); }
+  function followChat(id, explicit = false) {
+    const tool = panels.get(utility), target = panels.get(id);
+    if (!target || id === utility || !tool?.side.follows || tool.source === target || tool.side.expanded || grid.classList.contains('focused')) return;
+    if (explicit || tool.node.offsetWidth) showTool(target, tool.side.tab, tool.docked, null, true);
+  }
+  function choose(id, explicit = false) {
     if (focus !== id) primary.changed();
     if (!mounting && id !== utility && chats().length > 1 && (focus !== id || Number(grid.dataset.count) !== count())) {
-      layout = chats().map(({ s }) => ({ id: s.id, boot: s.boot, project: s.project_id ?? null }));
-      remember(id);
+      const members = chats();
+      // Focus and tools only change selection. An explicit chat edit replaces the layout.
+      if (partial && (members.length !== previous.length || !previous.every(s => panels.get(s.id)?.s === s))) partial = false;
+      const panes = members.map(({ s }) => ({ id: s.id, boot: s.boot, project: s.project_id ?? null }));
+      remember(partial ? [panes[0], ...prior.filter(p => p.id !== current.id)] : panes, id);
     }
+    const tool = panels.get(utility);
+    if (id !== utility && tool?.side.expanded) tool.side.expanded = false;
+    const changed = focus !== id;
     focus = id;
     for (const [key, pane] of panels) {
       pane.node?.classList.toggle("chosen", key === focus);
       pane.tab.setAttribute("aria-pressed", String(key === focus));
       if (key === focus && pane.tab.hasAttribute("data-new")) {
         pane.tab.removeAttribute("data-new");
-        pane.tab.setAttribute("aria-label", pane.tab.textContent);
+        tabLabel(pane.tab);
       }
       if (key === current.id) grid.classList.toggle("primary", key === focus);
     }
+    // Only follow when the panel stays beside the selection, not behind a phone tab.
+    if (changed || explicit) followChat(id, explicit);
     panels.get(id).tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+  function jumpTo(key, hit, keepFocusMode = false) {
+    const target = panels.get(key);
+    if (!target || !open()) return false;
+    if (!keepFocusMode) grid.classList.remove("focused");
+    arrange(key);
+    (target.node ?? main).querySelector("h1")?.focus({ preventScroll: true });
+    if (hit) (target.view ?? primary).openHit(hit);
+    return true;
   }
   function arrange(id) {
     choose(id);
     if (Number(grid.dataset.count) !== count()) primary.changed();
     grid.dataset.count = count();
     if (plus.parentNode !== bar) bar.replaceChildren(...tools);
-    const drafts = [...splits].filter(([key, d]) => !d.busy && ![...panels.values()].some((p) => p.key === key));
-    pick.replaceChildren(h("option", { value: "" }, count() >= MAX_PANES ? tr("6 of 6", "6개 중 6개") : tr("Choose conversation", "대화 선택")),
-      ...(count() >= MAX_PANES ? [] : options.flatMap((s, i) => panels.has(s.id) ? [] : [h("option", { value: String(i) }, `${scope(s)} · ${label(s)}`)])));
-    if (drafts.length) pick.append(h("optgroup", { label: tr("Closed drafts · copy only", "닫은 초안 · 복사 전용") },
-      drafts.map(([key, d]) => h("option", { value: `draft:${key}` }, d.label))));
-    pick.disabled = pick.options.length === 1;
-    const summary = `${count()}/${MAX_PANES}`;
+    const summary = `${count()}/${MAX_PANES}` + (partial ? tr(` · ${prior.length - previous.length} unavailable`, ` · 연결 안 됨 ${prior.length - previous.length}개`) : "");
     if (info.textContent !== summary) info.textContent = summary;
+  }
+  function choices(source) {
+    const same = s => !!source.project_id && s.project_id === source.project_id;
+    const scope = s => same(s) ? tr('Same project', '같은 프로젝트') : primary.project(s.project_id) || s.project_id || tr('Unassigned', '소속 미확인');
+    const full = count() >= MAX_PANES;
+    const candidates = full ? [] : primary.sessions().filter(s => s.boot && !s.twice && !panels.has(s.id) && replaced.get(s.id) !== s.boot).sort((a, b) => same(b) - same(a));
+    const drafts = closedDrafts().filter(recoverable);
+    const move = s => {
+      const n = membership(s.id)?.panes.length;
+      return !n ? '' : n === 2 ? tr('Move from split · ungroups pair', '다른 분할에서 이동 · 기존 두 창 분리') : tr(`Move from split · ${n} → ${n - 1}`, `다른 분할에서 이동 · ${n} → ${n - 1}`);
+    };
+    const pid = s => s.pid ? `PID ${s.pid}` : s.id;
+    const caption = full ? tr('6 of 6', '6개 중 6개') : !candidates.length ? tr('No other open sessions', '다른 열린 세션이 없습니다')
+      : tr(`Search conversations · ${candidates.length}`, `대화 검색 · ${candidates.length}`);
+    const search = h('button.search-chats', { type: 'button', disabled: !candidates.length, onclick: () => {
+      const rows = candidates.map(s => ({ s, move: move(s), key: searchText([scope(s), primary.project(s.project_id), label(s), pid(s), s.id, s.terminal].join(' ')) }));
+      const status = h('small', { role: 'status' });
+      quickList(document.getElementById('quick'), {
+        label: tr('Add conversation', '대화 추가'), placeholder: tr('Chat, project, model or ID…', '대화, 프로젝트, 모델 또는 ID…'), emptyText: tr('No results', '검색 결과 없음'),
+        tools: () => h('div.jump-filters', null, status),
+        search(query) {
+          const words = query.split(/\s+/);
+          const hits = rows.filter(r => words.every(word => r.key.includes(word)));
+          const exact = r => searchText(r.s.id) === query || String(r.s.pid) === query;
+          status.textContent = hits.length > 40 ? tr(`First 40 of ${hits.length} · Refine search`, `${hits.length}건 중 첫 40건 · 검색어를 더 입력하세요`) : '';
+          return hits.sort((a, b) => exact(b) - exact(a)).slice(0, 40);
+        },
+        render: ({ s, move }) => h('span', null, h('b', null, title(s)), move && h('small', null, move), h('small', null, [pid(s), scope(s), s.model, s.directory].filter(Boolean).join(' · '))),
+        valid({ s }) {
+          if (open() && !panels.has(s.id) && sameSession(s, primary.sessions())) return true;
+          status.textContent = tr('Session changed. Choose again.', '세션이 바뀌었습니다. 다시 선택하세요.');
+          return false;
+        },
+        open: ({ s }) => { chooser.close(); add(s); },
+      });
+    } }, icon('search'), caption);
+    if (!drafts.length) return search;
+    const pick = h('select', { onchange: () => {
+      if (!open() || !pick.value) return;
+      chooser.close(); recover(pick.value.slice(6));
+    } }, h('option', { value: '' }, tr('Choose draft', '초안 선택')),
+      drafts.map(d => h('option', { value: `draft:${d.id}` }, d.label)));
+    return [search, h('label', null, tr('Closed drafts · copy only', '닫은 초안 · 복사 전용'), pick)];
   }
   function add(s) {
     if (panels.has(s.id)) return arrange(s.id);
     if (count() >= MAX_PANES) return alert(tr("Remove a pane first (6 maximum).", "먼저 분할 창 하나를 닫아 주세요(최대 6개)."));
-    const key = JSON.stringify([s.id, s.boot]);
-    if (!splits.has(key) && splits.size >= 20) return alert(tr("Clear a split draft first (20 maximum).", "분할 초안을 먼저 비우세요(최대 20개)."));
-    const draft = splits.get(key) ?? { session: s.id, draft: "", sent: [], label: `${label(s)} · ${s.id} · ${s.boot.slice(-8)}` };
-    splits.set(key, draft);
     const here = () => open() && panels.get(s.id) === pane;
     const tab = rawTool(title(s), () => arrange(s.id));
     const node = h("section.split-pane", { "aria-label": label(s), "data-session": s.id });
-    const enter = () => { if (focus !== s.id && here()) choose(s.id); };
+    const enter = e => { if (!e.target.closest('.split-remove') && focus !== s.id && here()) choose(s.id); };
     node.addEventListener("focusin", enter);
     node.addEventListener("click", enter, true);
-    const pane = { key, node, tab, s, read: () => view.reset(), quote(from, text) {
+    const pane = { node, tab, s, read: () => view.reset(), quote(from, text) {
       if (!here() || !writable() || !s.project_id || s.project_id !== from.project_id) return false;
       if (!view.addQuote(quoted(from, text))) return false;
       arrange(s.id); return true;
-    }, close() {
-      view.close();
-      if (!draft.busy && !draft.draft && !draft.pictures?.length && !draft.uncertain) splits.delete(key);
-    } };
+    }, close: () => view.close() };
     const remove = () => {
       if (!here()) return;
       if (panels.get(utility)?.source === pane) dropTool();
+      if (view.summary().replaced) {
+        replaced.set(s.id, s.boot);
+        if (replaced.size > 100) replaced.delete(replaced.keys().next().value);
+      }
+      const order = chats(), index = order.indexOf(pane);
       restoreQuote?.(); pane.close(); panels.delete(s.id); node.remove(); tab.remove();
-      if (panels.size === 1) { primary.close(); layout = []; return; }
-      if (chats().length === 1) { dismissSplit(); layout = []; }
-      arrange(focus !== utility && panels.has(focus) ? focus : current.id);
-      (panels.get(focus).node?.querySelector("h1") ?? plus).focus({ preventScroll: true });
+      if (chats().length === 1) dismiss(false);
+      if (panels.size === 1) { primary.close(); return true; }
+      const selected = focus === utility ? panels.get(utility)?.source.s.id : focus;
+      arrange(panels.has(selected) ? selected : (order[index + 1] ?? order[index - 1]).s.id);
+      ((panels.get(focus).node ?? main).querySelector("h1") ?? plus).focus({ preventScroll: true });
+      return true;
     };
     const view = primary.chat(s.id, {
-      s, draft, here, remove, label: label(s),
-      expand() { grid.classList.toggle("focused"); arrange(s.id); primary.changed(); },
-      focused: () => grid.classList.contains("focused"),
+      ...controls(s), remove,
       quote: (button, text) => destinations(button, text, s, here),
     });
     pane.view = view;
@@ -658,66 +1018,142 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       const next = view.render();
       if (!node.firstChild) node.append(next);
       else morph(node.firstChild, next);
-      const { row, entry, error } = view.summary();
-      if (tab.dataset.entry && entry && tab.dataset.entry !== entry && !node.clientHeight) tab.setAttribute("data-new", "");
-      if (entry) tab.dataset.entry = entry;
-      const caption = `${title(row ?? s)}${draft.draft || draft.pictures?.length ? " ✎" : ""}${error ? " · !" : ""}`;
-      if (tab.textContent !== caption) { tab.textContent = caption; primary.changed(); }
-      tab.setAttribute("aria-label", caption + (tab.hasAttribute("data-new") ? tr(" · New activity", " · 새 활동") : ""));
-      tab.dataset.state = row?.state || "loading";
+      updateTab(tab, s, view.summary(), () => node.clientHeight);
     };
     panels.set(s.id, pane); tabs.append(tab); grid.append(node);
     arrange(s.id); primary.changed();
   }
-  let mounting = true;
+  let mounting = true, land = null;
+  // A single refresh can change several panes sharing the same live region.
+  const announcements = new Map();
+  let speech;
+  function announce(row, message) {
+    announcements.set(row.id, `${clean(title(row))}: ${message}`);
+    speech ??= setTimeout(() => {
+      speech = null;
+      const lines = chats().map(({ s }, i) => announcements.has(s.id) && `${tr(`Pane ${i + 1}`, `${i + 1}번 창`)} · ${announcements.get(s.id)}`);
+      announcements.clear();
+      if (open() && lines.some(Boolean)) tell(lines.filter(Boolean).join(' '));
+    }, 120);
+  }
+  function controls(s) {
+    return { s, label: label(s), jumpTo, announce, number: () => number(s.id) || null, assignment,
+      cycle() {
+        const peers = chats(), index = peers.findIndex(p => p.s.id === s.id);
+        if (index >= 0 && peers.length > 1) jumpTo(peers[(index + 1) % peers.length].s.id, null, true);
+      },
+      handoff: text => handoff(s, text),
+      board: showBoard,
+      focusOnly(value) { if (panels.has(utility)) dropTool(); grid.classList.toggle("focused", value); arrange(s.id); primary.changed(); },
+      resumeTool() {
+        if (panels.has(utility)) return arrange(utility);
+        const source = panels.get(s.id);
+        const tab = source?.lastTab;
+        showTool(source, !tab || tab === "viewer" || tab === "terminal" ? "agents" : tab, true);
+      },
+      expand() { grid.classList.toggle("focused"); arrange(s.id); primary.changed(); },
+      focused: () => grid.classList.contains("focused"),
+    };
+  }
   // Explicit close removes automatic restoration, not a manual reopen in this tab.
-  const prior = groups.get(current.project_id ?? null)?.panes ?? layout;
-  const previous = prior.map((p) => options.find((s) => samePane(p, s))).filter(Boolean);
+  function dismiss(reopen = true) {
+    const group = savedSplit(current);
+    if (!group || (reopen && chats().length < 2)) return;
+    groups.delete(current.id);
+    lastClosed = reopen ? group.panes : [];
+    saveGroups();
+  }
+  const previous = prior.map(p => samePane(p, current) ? current : others.find(s => samePane(p, s))).filter(Boolean);
+  let partial = !!saved && previous.includes(current) && previous.length < prior.length;
   return {
+    ...controls(current), refresh, dismiss,
+    remove() {
+      if (!open()) return false;
+      const rest = chats().filter(p => p.s.id !== current.id);
+      if (!rest.length) { primary.close(); return false; }
+      // A route is just an address: keep the remaining peers in order.
+      dismiss(false);
+      const layout = rest.map(({ s }) => ({ id: s.id, boot: s.boot, project: s.project_id ?? null }));
+      const selected = focus === utility ? panels.get(utility)?.source.s.id : focus;
+      if (layout.length > 1) remember(layout, layout.some(p => p.id === selected) ? selected : layout[0].id);
+      primary.route(layout[0].id);
+      return true;
+    },
     selected: () => panels.get(focus)?.s ?? panels.get(utility)?.source.s,
-    panel: (id, tab) => showTool(panels.get(id), tab, true),
+    panel: (id, tab, file) => showTool(panels.get(id), tab, true, file),
     hideTerminal(id) {
       const p = panels.get(utility);
-      return focus === utility && p?.source.s.id === id && p.side.tab === "terminal" && dropTool();
+      if (focus !== utility || p?.source.s.id !== id || p.side.tab !== 'terminal') return false;
+      const pin = p.side.returnPin;
+      dropTool();
+      if (pin && panels.get(pin.source.s.id) === pin.source) {
+        const state = (pin.source.view ?? primary).summary();
+        if (!state.error && !state.replaced && state.row?.boot === pin.source.s.boot) {
+          const side = showTool(pin.source, pin.tab, pin.docked, null, true);
+          if (side) side.pinned = true;
+        }
+      }
+      return true;
     },
-    dismissTool: () => (focus === utility || panels.get(utility)?.docked) && dropTool(),
+    dismissLayer() {
+      if (grid.classList.contains("focused")) return jumpTo(focus);
+      const p = panels.get(utility);
+      if (!p) return false;
+      // Escape must not silently discard an inspection behind a different chat.
+      if (focus !== utility && !p.node.offsetWidth) {
+        (restoreDock.offsetWidth ? restoreDock : p.tab).focus();
+        return true;
+      }
+      if (p.side.run || p.side.expanded) { p.side.back(); return true; }
+      return dropTool();
+    },
     companion: (id) => panels.get(id)?.view,
     group(projects, item) {
       if (chats().length < 2) return null;
       return groupBox(chats().map((p) => p.s), projects, (s, i, project) => {
-        const { tab, node, view } = panels.get(s.id);
+        const { tab, view } = panels.get(s.id);
         return item(s, focus === s.id || (focus === utility && panels.get(utility)?.source.s === s), {
-          project, draft: !!view?.summary().draft,
+          project, number: i + 1, draft: !!(view ?? primary).summary().draft,
           select: () => {
             if (!open() || panels.get(s.id)?.tab !== tab) return;
             document.querySelector("#switcher:popover-open")?.hidePopover();
-            arrange(s.id);
-            (node?.querySelector("h1") ?? main.querySelector("h1"))?.focus({ preventScroll: true });
+            jumpTo(s.id);
           },
         });
       });
     },
     active: () => focus === utility ? panels.get(utility)?.source.view : panels.get(focus)?.view,
-    render() { for (const pane of panels.values()) pane.render?.(); boardUpdate?.(); },
-    drawn() { for (const pane of panels.values()) if (pane.node?.firstChild) (pane.view ?? pane.side).drawn(pane.node); },
+    render() { for (const pane of panels.values()) pane.render?.(); signals(); boardUpdate?.(); },
+    drawn() {
+      for (const pane of panels.values()) if (pane.node?.firstChild) (pane.view ?? pane.side).drawn(pane.node);
+      // The route points to the first chat. The requested chat mounts one draw later.
+      if (!land) return;
+      const heading = panels.get(land)?.node?.querySelector('h1');
+      if (focus === land && panels.has(land) && !heading) return;
+      const el = document.activeElement;
+      if (focus === land && heading && (el === document.body || el === main.querySelector('h1'))) heading.focus({ preventScroll: true });
+      land = null;
+    },
     quote(button, text) { destinations(button, text, current, open); },
-    mount(slot, talk) {
+    mount(slot, talk, controls) {
       if (grid.parentNode === slot) return;
       main = talk;
       main.addEventListener("focusin", enterMain);
       main.addEventListener("click", enterMain, true);
-      slot.replaceChildren(bar, tabs, grid);
+      controls.replaceChildren(bar, tabs);
+      slot.replaceChildren(grid);
+      // Back can land on a non-leading member. Extend its group, not a new pair.
+      if ((saved || !peer) && previous.includes(current) && previous.length > 1) previous.forEach(add);
       if (peer) add(peer);
-      else if (previous.includes(current) && previous.length > 1) previous.forEach(add);
-      else {
-        const other = options.find((s) => s.id !== current.id && current.project_id && s.project_id === current.project_id);
+      else if (!saved && panels.size === 1) {
+        const other = current.project_id && others.find(s => s.project_id === current.project_id && !membership(s.id));
         if (other) add(other);
       }
       mounting = false;
       focus = undefined;
-      arrange(peer?.id ?? (panels.has(primary.restore) ? primary.restore : current.id));
-      if (panels.size === 1 && pick.disabled && options.length === 1) {
-        pick.options[0].textContent = tr("No other open sessions", "다른 열린 세션이 없습니다");
+      arrange(peer && panels.has(peer.id) ? peer.id : (panels.has(primary.restore) ? primary.restore : current.id));
+      if (focus !== current.id && (peer || primary.restore)) land = focus;
+      if (panels.size === 1 && !partial && !others.length) {
         info.textContent = tr("Open another Pi session first.", "Pi 세션을 하나 더 열어 주세요.");
       }
       timer = setTimeout(tick, 3000);
@@ -726,16 +1162,13 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       if (!other) { menu(); return; }
       grid.classList.remove("focused"); add(other);
     },
-    update(row, entry) {
-      if (home.dataset.entry && entry && home.dataset.entry !== entry && !primary.visible()) home.setAttribute("data-new", "");
-      if (entry) home.dataset.entry = entry;
-      const name = title(row);
-      if (home.textContent !== name) { home.textContent = name; primary.changed(); }
-      home.dataset.state = row.state;
-      home.setAttribute("aria-label", name + (home.hasAttribute("data-new") ? tr(" · New activity", " · 새 활동") : ""));
+    jumpToPane(n) {
+      const p = chats()[n - 1];
+      return p && plus.parentNode === bar && jumpTo(p.s.id, null, true);
     },
+    update() { updateTab(home, current, primary.summary(), primary.visible); },
     close() {
-      clearTimeout(timer); resize.disconnect(); restoreQuote?.();
+      clearTimeout(timer); clearTimeout(speech); resize.disconnect(); restoreQuote?.();
       for (const pane of panels.values()) pane.close?.();
       main?.removeEventListener("focusin", enterMain);
       main?.removeEventListener("click", enterMain, true);
@@ -912,7 +1345,9 @@ export function notes(project, append) {
   });
   const dialog = sheet(tr("Project notes"), h("p.quiet", null, tr("Rules and reminders for this project in this tab. Never injected or sent automatically. Save an empty note to remove it.", "프로젝트별로 이 탭에만 저장하는 메모입니다. 자동으로 전송하지 않습니다. 내용을 비우고 저장하면 삭제됩니다.")), field, status,
     h("div.tools", null, save, append && tool("Add to draft", () => {
-      if (field.value.trim() && append(field.value)) dialog.close(); else status.textContent = tr("Cannot add to this draft now.", "현재 초안에 추가할 수 없습니다.");
+      if (!field.value.trim() || !append(field.value)) status.textContent = tr("Cannot add to this draft now.", "현재 초안에 추가할 수 없습니다.");
+      else if (field.value !== saved) status.textContent = tr("Added to draft · Unsaved", "초안에 추가됨 · 메모 저장 안 됨");
+      else dialog.close();
     })));
   dialog.oncancel = (e) => { if (field.value !== saved && !confirm(tr("Discard your edits?"))) e.preventDefault(); };
   field.oninput = () => { status.textContent = field.value === saved ? "" : tr("Unsaved", "저장 안 됨"); };
@@ -922,12 +1357,15 @@ export function notes(project, append) {
 export function editCopy(name, source) {
   const field = h("textarea.large-draft", { spellcheck: "false", "aria-label": "Edit text copy", maxlength: 262144 });
   field.value = source;
+  const original = field.value; // The textarea normalizes CRLF.
+  const canLeave = () => field.value === original || confirm(tr('Discard your edits?'));
   const eol = source.includes("\r\n") ? "\r\n" : "\n";
   const status = h("p.quiet", null, "Local text only. Download a new copy; the original file stays unchanged.");
-  sheet(name, status, field, h("div.tools", null, tool("Download edited copy", () => {
+  const dialog = sheet(name, status, field, h("div.tools", null, tool("Download edited copy", () => {
     downloadText(name.split("/").at(-1), field.value.replaceAll("\n", eol));
     status.textContent = "Download requested. The source file has not changed.";
-  }), tool("Reset", () => { if (confirm("Discard edits to this copy?")) field.value = source; })));
+  }), tool("Reset", () => { if (canLeave()) field.value = original; })));
+  dialog.oncancel = e => { if (!canLeave()) e.preventDefault(); };
   field.focus();
 }
 
@@ -957,7 +1395,7 @@ export function archive(session, entries) {
         trash && tool("Delete permanently", () => { if (confirm("Permanently delete this saved copy?")) save(rows.filter((v) => v !== r)); })))));
     if (!list.childElementCount) list.textContent = "No matching snapshots.";
   }
-  sheet(tr("Saved conversations"), h("p.quiet", null, "Explicit text snapshots only, including previews. Up to 30 in this tab until logout. No Pi session is deleted."),
+  sheet(tr("Saved conversations"), h("p.quiet", null, tr("Up to 30 text snapshots in this tab, including previews. Login or logout can clear them. No Pi session is deleted.", "미리보기를 포함해 이 탭에 텍스트 사본을 최대 30개 저장합니다. 로그인이나 로그아웃하면 사라질 수 있습니다. Pi 세션은 삭제하지 않습니다.")),
     h("div.tools", null, filter, toggle, session && tool("Save loaded text", () => {
       const text = transcript(entries);
       if (!text) { status.textContent = "No conversation text loaded."; return; }

@@ -6,10 +6,10 @@ import { machine } from "./machine.js";
 import { formulas } from "./math.js";
 import { change } from "./project.js";
 import { Opening } from "./act.js";
-import { canName, keepCollapsedProjects, mark, note, quickSwitch, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
+import { broke, canName, keepCollapsedProjects, mark, note, quickSwitch, sameSession, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
-import { appearance, clearIndex, forgetShelf, preferences, saveIndex, sheet, tool, tr } from "./desk.js";
-import { archive, clearSplits, savedGroups } from "./workspace.js";
+import { appearance, clearIndex, forgetShelf, pinned, preferences, readingLimit, remember, saveIndex, sheet, tool, tr } from "./desk.js";
+import { archive, clearBoardPosts, clearSplits, savedGroups, splitLayouts } from "./workspace.js";
 import { clearReading, keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
@@ -20,7 +20,7 @@ import { talk } from "./talk.js";
 const root = document.getElementById("app");
 // Mobile keyboards shrink the visual viewport without changing media queries or dvh.
 const viewport = window.visualViewport;
-function fitKeyboard() {
+function fitKeyboard(event) {
   const page = document.documentElement;
   const height = viewport.scale === 1 ? viewport.height : innerHeight;
   const top = viewport.scale === 1 ? viewport.offsetTop : 0;
@@ -28,7 +28,11 @@ function fitKeyboard() {
   page.style.setProperty("--view-top", `${top}px`);
   page.style.setProperty("--keyboard", `${Math.max(0, innerHeight - height - top)}px`);
   page.toggleAttribute("data-short-view", height < 480);
+  page.toggleAttribute("data-tiny-view", height < 300);
   page.toggleAttribute("data-split-tabs", height <= 630 || innerWidth <= 760);
+  const field = document.activeElement;
+  if (event?.type === 'resize' && (field?.matches('#desk .split-roster input, #desk .peer-feed ~ textarea') || (height < 480 && field?.matches('.split-tool.chosen input'))))
+    field.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 if (viewport) {
   fitKeyboard();
@@ -51,6 +55,7 @@ const PANELS = ["computer", "clusters", "plans"];
 let view = null;
 let here = null; // the address the view was made for
 let recent = []; // Session IDs visited in this tab, not server activity or message text.
+const listFilters = new Map(); // Only an opaque visit key goes into browser history.
 let session = "unknown"; // or "in" or "out"
 let trouble = null; // why a login failed
 let creation = new Opening("sidebar", draw);
@@ -85,15 +90,24 @@ function placeMenu({ menu, trigger, side, drawerRect }) {
   set('width', right - x);
   const beside = side && rect.right + 6 + menu.offsetWidth <= right;
   const above = rect.top - y - 6, below = bottom - rect.bottom - 6;
-  const up = !beside && (trigger.closest('.write') ? above >= menu.scrollHeight || above > below : below < menu.scrollHeight + 2 && above > below);
+  const up = menu.matches('.about') ? above > below : !beside && (trigger.closest('.write') ? above >= menu.scrollHeight || above > below : below < menu.scrollHeight + 2 && above > below);
   set('height', beside ? bottom - y : Math.max(64, up ? above : below));
   const left = beside ? rect.right + 6 : side || trigger.closest('.write') ? rect.right - menu.offsetWidth : rect.left;
   const top = beside ? rect.top - 8 : up ? rect.top - menu.offsetHeight - 6 : rect.bottom + 6;
   set('x', Math.max(x, Math.min(left, right - menu.offsetWidth)));
   set('y', Math.max(y, Math.min(top, bottom - menu.offsetHeight)));
 }
+function sidebarRow(key) {
+  return key && [...root.querySelectorAll('#switcher li[data-key]')].find(row => row.dataset.key === key);
+}
 function positionMenus() {
-  if (actions?.menu.open && actions.menu.querySelector('.session-options')) placeMenu(actions);
+  if (actions?.menu.open && actions.menu.querySelector('.session-options')) {
+    if (!actions.trigger.isConnected) {
+      const next = sidebarRow(actions.member)?.querySelector('.session-more');
+      if (next && last('/sessions')?.sessions.some(s => s.id === menuFor && s.boot === actions.boot && !s.twice)) actions.trigger = next;
+    }
+    placeMenu(actions);
+  }
   if (floating?.menu.matches(':popover-open')) placeMenu(floating);
 }
 const menuSize = new ResizeObserver(positionMenus);
@@ -104,6 +118,7 @@ for (const target of [window, viewport]) {
   }, true);
 }
 function sessionMenu(s, label, trigger) {
+  const member = trigger.closest('li')?.dataset.key;
   const switcher = document.querySelector("#switcher:popover-open");
   const drawerRect = switcher && trigger.getBoundingClientRect();
   const idle = sessionState(s) === "idle";
@@ -120,10 +135,21 @@ function sessionMenu(s, label, trigger) {
       location.hash = to.session(s.id);
     }
   }, action === "rename" ? !s.boot || s.twice : !idle || !terminal);
+  const pin = !pinned(s.id);
   const dialog = sheet("Session actions", h("p.session-label", null, label),
+    h('small.session-identity', null, [s.pid && `PID ${s.pid}`, s.model].filter(Boolean).join(' · ')),
     h("div.session-options", null,
       here[0] === "session" && here[1] !== s.id && !view.companion?.(s.id) && s.boot && view.splitChat && tool([icon("sessions"), tr("Open side by side", "나란히 열기")], () => {
         dialog.close(); switcher?.hidePopover(); view.splitChat(s);
+      }),
+      tool([icon('pin'), tr(pin ? 'Pin session' : 'Unpin session')], () => {
+        if (!sameSession(s, last('/sessions')?.sessions)) return alert(tr('Session changed. Open the menu again.', '세션이 바뀌었습니다. 메뉴를 다시 여세요.'));
+        if (!remember(s.id, { pin })) return alert(readingLimit(s.id));
+        dialog.close();
+        if (switcher?.isConnected && compact.matches && !switcher.matches(':popover-open')) switcher.showPopover();
+        trigger.focus({ preventScroll: true });
+        draw(true);
+        sidebarRow(member)?.querySelector('.session-more')?.scrollIntoView({ block: 'nearest' });
       }),
       option("Rename session", "rename"), option("Close session", "close"), option("Delete chat", "delete")),
     !idle ? note("quiet", canName(s) ? tr("Close or delete after the turn ends.", "작업이 끝난 뒤에 닫거나 삭제할 수 있습니다.") : tr("You can edit the name now and save when Pi is ready.", "지금 이름을 입력하고 대기 또는 작업 중에 저장할 수 있습니다.")) : !terminal && note("quiet", tr("Closing or deleting requires terminal access.")));
@@ -131,23 +157,65 @@ function sessionMenu(s, label, trigger) {
   trigger.setAttribute("aria-expanded", "true");
   dialog.addEventListener("close", () => {
     menuFor = null;
-    if (actions?.trigger === trigger) { menuSize.unobserve(dialog); actions = null; }
-    trigger.setAttribute("aria-expanded", "false");
+    if (actions?.menu === dialog) { menuSize.unobserve(dialog); actions = null; }
+    const target = trigger.isConnected ? trigger : sidebarRow(member)?.querySelector('.session-more');
+    target?.setAttribute("aria-expanded", "false");
+    if (!switcher && target !== trigger && document.activeElement === document.body) target?.focus({ preventScroll: true });
     if (switcher && !switcher.matches(":popover-open") && document.activeElement === document.body) document.querySelector(".switcher")?.focus();
   }, { once: true });
   dialog.setAttribute("closedby", "any");
-  actions = { menu: dialog, trigger, side: true, drawerRect };
+  actions = { menu: dialog, trigger, side: true, drawerRect, member, boot: s.boot };
   menuSize.observe(dialog);
   placeMenu(actions);
 }
 
+let journalVisit;
+function rememberList(visit, filter) {
+  listFilters.delete(visit);
+  if (filter) listFilters.set(visit, filter);
+  if (listFilters.size > 32) listFilters.delete(listFilters.keys().next().value);
+}
+
+// A run's tabs have separate Back entries. Carry only the opaque visit key along
+// that chain. Returning via Project or Escape starts an independent copy.
+function followJournal([name, id], sameRun) {
+  const detail = name === 'run' || name === 'change';
+  const saved = listFilters.get(journalVisit);
+  if (!history.state && saved?.journal) {
+    if (detail && (sameRun || (here?.[0] === 'project' && saved.href === location.hash))) {
+      history.replaceState({ journal: journalVisit }, '');
+    } else if (name === 'project' && saved.project === id && ['run', 'change'].includes(here?.[0])) {
+      const list = crypto.randomUUID();
+      rememberList(list, saved);
+      history.replaceState({ list, y: saved.pageY }, '');
+    }
+  }
+  journalVisit = detail ? history.state?.journal : undefined;
+}
+
 function make([name, id, tab], intent) {
-  if (name === "change" && tab) return change(id, tab, draw);
-  if (name === "run" && id) return runView(id, tab, draw);
-  if (name === "session" && id) return talk(id, draw, intent?.id === id ? intent : null, jump);
+  if (name === "change" && tab) return change(id, tab, draw, visitSession);
+  if (name === "run" && id) return runView(id, tab, draw, undefined, visitSession);
+  if (name === "session" && id) return talk(id, draw, intent?.id === id ? intent : null, jump, visitSession);
   if (name === "machine" && id) return machine(id, draw);
-  if (name === "project" && id) return project(id, draw);
-  const simple = { "": overview, inbox, projects, machines, jobs, usage }[name];
+  if (["", "inbox", "projects", "jobs"].includes(name) || (name === "project" && id)) {
+    const visit = history.state?.list ?? crypto.randomUUID();
+    const list = name === "project" ? project.bind(null, id) : { "": overview, inbox, projects, jobs }[name];
+    const initial = listFilters.get(visit) ?? (name === "jobs" && id ? { machine: id } : name === "inbox" ? id : undefined);
+    return list(draw, initial, filter => {
+      if (here[1] && (name === "inbox" || (name === "jobs" && filter.machine !== here[1]))) {
+        // A manual choice supersedes the card link. Never put directory names in history.
+        history.replaceState({ ...history.state, list: visit }, "", `#/${name}`);
+        here = parts();
+      } else if (history.state?.list !== visit) history.replaceState({ ...history.state, list: visit }, "");
+      if (name === 'project' && filter?.journal) {
+        journalVisit = visit;
+        filter = { ...filter, project: id, pageY: scrollY };
+      }
+      rememberList(visit, filter);
+    }, visitSession);
+  }
+  const simple = { machines, usage }[name];
   return simple ? simple(draw) : { title: () => "Not found", render: () => [title("There is no such page"), h("a", { href: "#/" }, "Go to the overview")] };
 }
 
@@ -155,6 +223,7 @@ function route() {
   const intent = requested;
   requested = null;
   quick.close();
+  keys.close();
   document.getElementById("desk").close();
   const code = /^#login=(.+)$/.exec(location.hash);
   if (code) {
@@ -169,10 +238,10 @@ function route() {
   const next = parts();
   const same = here && next[0] === "run" && here[0] === "run" && next[1] === here[1];
   const from = here && `#/${here.map(encodeURIComponent).join("/")}`;
+  followJournal(next, same);
   if (!same) view?.close?.();
   view = same ? view : make(next, intent);
   here = next;
-  if (here[0] === "session" && here[1]) recent = [here[1], ...recent.filter((id) => id !== here[1])].slice(0, 20);
   const y = history.state?.y;
   if (view.tab) {
     if (!same) scrollTo(0, 0);
@@ -183,23 +252,47 @@ function route() {
   // A conversation restores its own entry and offset, not a page pixel in history.
   if (here[0] !== "session" && !view.tab) scrollTo(0, y ?? 0);
   // Back in a list, the row that was opened has the focus again; else the heading.
-  const row = from && [...document.querySelectorAll("a.row")].find((a) => from.startsWith(a.getAttribute("href")));
+  const row = from && (view.returnRow?.(from) ?? [...document.querySelectorAll("#main a.row[href]")].find(a => {
+    const href = a.getAttribute("href");
+    return (from === href || from.startsWith(`${href}/`)) && a.getClientRects().length;
+  }));
   (row || document.querySelector("#main h1"))?.focus({ preventScroll: true });
   row?.scrollIntoView({ block: "nearest" });
 }
 
-let noted = 0;
+let noted = 0, delayed = false;
+const desk = document.getElementById("desk");
+const hold = hash => here && desk.open && !hash.startsWith("#login=") && !desk.dispatchEvent(new Event("cancel", { cancelable: true }));
+// Cancel before the browser moves the history pointer. Rebuilding the old hash would erase Forward.
+window.navigation?.addEventListener("navigate", e => {
+  if (!e.cancelable || !e.hashChange || !desk.open || !desk.oncancel) return;
+  const hash = new URL(e.destination.url).hash;
+  if (hash.startsWith("#login=")) return;
+  if (hold(hash)) { requested = null; e.preventDefault(); }
+  else desk.close();
+});
+// Older browsers have already moved. Keep the editor and render the latest hash on close.
+desk.addEventListener("close", () => {
+  if (!delayed || desk.open) return;
+  delayed = false;
+  if (here && session === "in") route();
+});
 addEventListener("scroll", () => {
   clearTimeout(noted);
-  if (here?.[0] === "session") return;
-  noted = setTimeout(() => history.replaceState({ y: scrollY }, ""), 200);
+  if (delayed || here?.[0] === "session") return;
+  noted = setTimeout(() => history.replaceState({ ...history.state, y: scrollY }, ""), 200);
 }, { passive: true });
 history.scrollRestoration = "manual";
-addEventListener("hashchange", () => { clearTimeout(noted); route(); });
+addEventListener("hashchange", () => {
+  clearTimeout(noted);
+  delayed = hold(location.hash);
+  if (!delayed) route();
+});
 
 // ---- Login
 
 async function login(code) {
+  clearBoardPosts();
   clearChecks();
   creation.close();
   creation = new Opening("sidebar", draw);
@@ -246,7 +339,10 @@ async function logout() {
 }
 
 function leave() {
+  clearBoardPosts();
+  delayed = false;
   quick.close();
+  keys.close();
   document.getElementById("desk").close();
   stopDrag(false);
   if (session === "out") return;
@@ -257,6 +353,8 @@ function leave() {
   want(null);
   view?.close?.();
   recent = [];
+  journalVisit = undefined;
+  listFilters.clear();
   clearReading(); // Closing a conversation may have saved a reading position.
   view = null;
   here = null;
@@ -425,23 +523,67 @@ const panel = (id, name, about, drawing, content, current = false) => [
 
 const hasDraft = (id) => last("/overview")?.read_only === false && box.hasDraft(id);
 
+function currentSession() {
+  return here[0] === "session" ? view.splitSelection?.()?.id ?? here[1] : null;
+}
+
+function rememberSession(active) {
+  if (active && active !== recent[0]) recent = [active, ...recent.filter(id => id !== active)].slice(0, 20);
+}
+
+function visitSession(id) {
+  // Two quick switches can finish before the next sidebar frame.
+  rememberSession(currentSession());
+  if (view.jumpToPeer?.(id)) return;
+  const sessions = last("/sessions")?.sessions ?? [];
+  for (const group of splitLayouts(sessions)) {
+    const target = group.rows.find(s => s?.id === id);
+    const primary = target && group.select(target);
+    if (!primary) continue;
+    if (here[0] === "session" && here[1] === primary.id) view.resumeSplit();
+    else location.hash = to.session(primary.id);
+    return;
+  }
+  location.hash = to.session(id);
+}
+
 function jump() {
   if (session !== "in" || quick.open) return;
   document.querySelector("#switcher:popover-open")?.hidePopover();
   const resource = use("/sessions");
   const sessions = resource.data?.sessions;
+  const commands = (view?.activeChat?.() ?? view)?.quickCommands?.() ?? [];
+  const counts = last("/overview")?.counts;
+  const unseen = notices.seen();
+  const failure = item => item.run && broke(item) && !unseen.has(notices.aside(item));
+  if (counts?.failed || counts?.commands_failed || last("/inbox")?.items.some(failure) || last("/overview")?.inbox_total) commands.push(["inbox", tr("Next failure", "다음 실패"), async () => {
+    const origin = view;
+    try {
+      const { items } = await get("/inbox");
+      if (session !== "in" || view !== origin) return;
+      const runs = [...new Set(items.filter(failure).map(item => item.run))];
+      location.hash = runs.length ? to.run(runs[(runs.indexOf(here[1]) + 1) % runs.length]) : "#/inbox";
+    } catch { if (view === origin && session === "in") location.hash = "#/inbox"; }
+  }, tr("Inbox · latest failures", "받은 편지함 · 최근 실패")]);
+  const drafts = last('/overview')?.read_only === false && box.draftShelf(sessions);
   quickSwitch(quick, LINKS, last("/overview")?.projects, sessions, hasDraft, {
-    recent, current: here[0] === "session" ? here[1] : null, available: !!sessions, stale: !!resource.error || !!net.lost,
-    commands: (view?.activeChat?.() ?? view)?.quickCommands?.() ?? [],
+    shelf: drafts.count && { extra: drafts.extra, detail: tr(`Saved in this tab · ${drafts.count}`, `이 탭에 보관 중 · ${drafts.count}건`),
+      run: () => {
+        if (last('/overview')?.read_only === false) box.manageDrafts(draw, tr('Drafts and receipts in this tab.', '이 탭에 보관된 초안과 전송 기록입니다.'), visitSession);
+      } },
+    recent, current: currentSession(), visitSession, latest: () => last('/sessions')?.sessions, available: !!sessions, stale: !!resource.error || !!net.lost,
+    commands,
   });
 }
 
 function frame() {
   const over = use("/overview").data;
   const selected = view.splitSelection?.();
+  const active = currentSession();
+  rememberSession(active);
   const menu = over?.read_only === false ? { open: sessionMenu, id: menuFor, split: !compact.matches && view.splitChat } : null;
   const sessions = use("/sessions").data?.sessions ?? [];
-  const taken = new Set(), panes = new Set(), nested = new Map(), shared = [];
+  const taken = new Set(), panes = new Set(), sharedIds = new Set(), nested = new Map(), shared = [];
   const activeRows = [];
   const group = view.splitGroup?.(over?.projects, (s, active, pane) => {
     taken.add(s.id);
@@ -450,23 +592,28 @@ function frame() {
     if (live) panes.add(live);
     return sessionItem(live ?? s, null, active, false, pane.draft || (!view.companion(s.id) && hasDraft(s.id)), live && menu, pane);
   });
-  const place = (box, rows) => {
-    const id = rows[0]?.project_id;
-    if (id && rows.every((s) => s?.project_id === id) && over?.projects?.some((p) => p.id === id)) nested.set(id, box);
-    else shared.push(box);
+  const place = (box, owners, rows) => {
+    const id = owners[0];
+    if (id && owners.every(owner => owner === id) && over?.projects?.some((p) => p.id === id)) {
+      if (!nested.has(id)) nested.set(id, []);
+      nested.get(id).push(box);
+    } else {
+      shared.push(box);
+      for (const row of rows) if (row) sharedIds.add(row.id);
+    }
   };
-  if (group) place(group, activeRows);
+  if (group) place(group, activeRows.map(s => s.project_id), activeRows);
   const resume = (primary) => {
     if (here[0] === "session" && here[1] === primary.id) view.resumeSplit();
     else location.hash = to.session(primary.id);
   };
   const savedItem = (s, pane) => sessionItem(s, null, here[0] === "session" && here[1] === s.id, false, hasDraft(s.id), menu, pane);
-  for (const { box, rows } of savedGroups(sessions, over?.projects, taken, resume, draw, savedItem)) {
+  for (const { box, rows, owners } of savedGroups(sessions, over?.projects, taken, resume, draw, savedItem)) {
     for (const s of rows) if (s) panes.add(s);
-    place(box, rows);
+    place(box, owners, rows);
   }
   const projects = sidebar(over?.projects, selected ? selected.project_id : inside(), here[0] === "session", selected?.id ?? (here[0] === "session" ? here[1] : null),
-    { start: addSession, busy: creation.busy, hasDraft, sessionMenu: menu, nested, panes, redraw: () => draw(true) });
+    { start: addSession, busy: creation.busy, hasDraft, sessionMenu: menu, nested, panes, sharedIds, jump, redraw: () => draw(true) });
   projects.id = "switcher";
   projects.prepend(...shared);
   if (compact.matches) {
@@ -482,7 +629,7 @@ function frame() {
   const links = (what, attrs) => h(what, attrs, LINKS.filter(([href]) => href !== "#/machines" && href !== "#/usage").map(([href, text]) =>
     h("a", {
       href,
-      "aria-current": href === on || href === `${on}s` ? "page" : null,
+      "aria-current": href === on ? 'page' : href === `${on}s` ? 'location' : null,
       title: collapsed ? tr(text) : null,
       "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${tr(text)}, ${over.inbox_total}` : tr(text)) : null,
     }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, tr(text)),
@@ -526,7 +673,10 @@ function frame() {
           h("label", null, h("span", null, tr("Theme")), h("select", { "aria-label": tr("Theme"), onchange: (e) => setTheme(e.target.value) },
             [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, tr(word))))),
           SIZES.map(([key, text]) => h("label", null, h("span", null, tr(text)), textSize(key, tr(text), draw))),
-          h("button", { type: "button", onclick: () => preferences(draw) }, tr("Reading preferences")),
+          h('button', { type: 'button', onclick: e => {
+            e.currentTarget.closest('details').querySelector('summary').focus({ preventScroll: true });
+            preferences(draw);
+          } }, tr('Reading preferences')),
           h("button", { type: "button", onclick: () => archive() }, tr("Saved conversations")),
           h("button.help", { type: "button", onclick: help }, tr("Keys")),
           h("button", { type: "button", onclick: logout }, tr("Log out")))),
@@ -545,16 +695,43 @@ function frame() {
         onkeydown: onResizeKey,
       })),
     // Its place stays, or what follows would be drawn anew and a field in it lose the focus.
-    h("main", { id: "main" }, h("div", { "data-key": "lost" }, net.lost && note("bad", `No connection for ${span(Date.now() / 1000 - net.lost)}. What you see is from before; it is refreshed when the server answers.`)),
+    h("main", { id: "main" }, h("div", { "data-key": "lost" }, net.lost && note("bad",
+      h("span", null, tr(`No connection for ${span(Date.now() / 1000 - net.lost)}. Showing saved data.`, `연결 끊김 ${span(Date.now() / 1000 - net.lost)} · 이전 정보입니다.`)),
+      tool(tr("Refresh status", "상태 확인"), () => refresh("/overview")))),
       h("div.side-open", { "data-key": "side-open" }, (creation.busy || creation.said) && [creation.told({}, "open"),
         creation.said && h("button", { type: "button", onclick: () => { creation.said = null; draw(); } }, "Dismiss")]),
       view.render()),
   ];
 }
 
+// Move only the navigation scroller, once per selection or explicit open. A user may
+// be looking for a different chat while the current session continues to stream.
+let revealed = null;
+function revealSelection() {
+  const nav = document.getElementById("switcher");
+  const id = currentSession();
+  if (!id || !nav || (compact.matches ? !nav.matches(":popover-open") : side.collapsed)) {
+    revealed = null;
+    return;
+  }
+  if (id === revealed) return;
+  const row = nav.querySelector('.proj-session[aria-current="page"]') ?? nav.querySelector('.here.is-collapsed > .proj-link');
+  if (!row) return;
+  const box = nav.getBoundingClientRect();
+  if (!box.height) return;
+  revealed = id;
+  const header = nav.querySelector(".projs-head");
+  const inset = compact.matches ? parseFloat(getComputedStyle(nav).scrollPaddingTop) :
+    header && (header.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING) ? header.offsetHeight : 0;
+  const bounds = row.getBoundingClientRect();
+  const top = box.top + inset + 4, bottom = box.bottom - 8;
+  if (bounds.top < top) nav.scrollTop += bounds.top - top;
+  else if (bounds.bottom > bottom) nav.scrollTop += bounds.bottom - bottom;
+}
+
 let due = 0;
 /// Many changes in a row are one draw. `at once` is for a new page.
-function draw(at) {
+function draw(at, resize) {
   if (at !== true) {
     due ||= setTimeout(() => draw(true), 16);
     return;
@@ -564,31 +741,44 @@ function draw(at) {
   if (session === "asking" || session === "out") {
     stopDrag(false);
     applySide();
+    revealed = null;
     morph(root, h("div", { id: "app" }, door()));
     document.title = "OMS login";
     return;
   }
   if (!view) return;
   const focus = document.activeElement;
+  const chat = focus?.closest?.('.with-splits .talk');
+  const member = focus?.closest?.('#switcher li[data-key]')?.dataset.key;
   const listed = focus?.closest?.(".projs div[data-key]")?.dataset.key;
   begin();
   // The address says what is there: a view may not draw over another one.
-  morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" "), "data-side": !compact.matches && side.collapsed ? "collapsed" : null }, frame()));
+  const next = h('div.in', { id: 'app', 'data-page': here.slice(0, 2).join(' '), 'data-side': !compact.matches && side.collapsed ? 'collapsed' : null }, frame());
+  // Each conversation has captured its reading position. Reflow before restoring it.
+  resize?.();
+  morph(root, next);
   const main = document.getElementById("main");
   formulas(main, draw, view.eye?.());
-  view.drawn?.(main);
+  view.drawn?.(main, focus);
+  revealSelection();
   positionMenus();
   // A project of the sidebar that was put away, or taken out again, is another node now.
-  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector(
+  const detached = !focus.isConnected && document.activeElement === document.body;
+  const row = detached && sidebarRow(member);
+  const control = row && row.querySelector(focus.matches('.session-more') ? '.session-more' : focus.matches('.session-split') ? '.session-split' : '.proj-session');
+  const again = control || (row && row.querySelector('.proj-session')) || listed && detached && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector(
     focus.matches(".proj-add") ? ".proj-add" : focus.matches(".proj-toggle") ? ".proj-toggle" : "a");
   if (again) {
-    const fold = again.closest("details");
-    if (fold) fold.open = true;
-    again.focus({ preventScroll: true });
+    for (let fold = again.closest('details'); fold; fold = fold.parentElement.closest('details')) fold.open = true;
+    const target = row && !again.offsetWidth ? row.querySelector('.proj-session') : again;
+    target?.focus({ preventScroll: true });
   }
-  if (focus !== document.activeElement && document.activeElement === document.body)
-    // What had it may be gone, such as the button of what was done. A view may also have given it to a field.
-    (focus?.isConnected ? focus : document.querySelector("#main h1"))?.focus({ preventScroll: true });
+  // A pending send can disable its button one frame before removing it. Browsers
+  // may defer the blur until after this draw, losing the pane that owned focus.
+  if (chat?.isConnected && focus.disabled && (document.activeElement === focus || document.activeElement === document.body))
+    chat.querySelector('h1')?.focus({ preventScroll: true });
+  else if (focus !== document.activeElement && document.activeElement === document.body)
+    (focus.isConnected ? focus : chat?.isConnected ? chat.querySelector('h1') : document.querySelector("#main h1"))?.focus({ preventScroll: true });
   const waits = use("/overview").data?.inbox_total;
   if (notices.on()) use("/inbox"); // for as long as it is asked for, events refresh it
   settle();
@@ -610,6 +800,9 @@ function say() {
 document.addEventListener("toggle", (e) => {
   if (PANELS.includes(e.target.id)) draw();
   const menu = e.target;
+  if (menu.matches('.about-info[open]') && menu.closest(':popover-open')) {
+    menu.closest('.about').scrollTop = Math.max(0, menu.offsetTop - 6);
+  }
   if (menu.matches('.about[popover], .model-picker, .voice-settings, .delivery-options, #computer, #clusters, #plans')) {
     if (e.newState === 'open' || floating?.menu === menu) {
       if (floating) menuSize.unobserve(floating.menu);
@@ -621,13 +814,22 @@ document.addEventListener("toggle", (e) => {
       if (!chat && !trigger?.offsetWidth) trigger = document.querySelector('[popovertarget="computer"]');
       if (trigger) {
         floating = { menu, trigger };
+        const info = menu.querySelector('.about-info');
         menuSize.observe(menu);
         placeMenu(floating);
+        if (info) {
+          menu.scrollTop = info.open ? Math.max(0, info.offsetTop - 6) : 0;
+          // Slash commands have no popover invoker. CTX opens directly at the disclosure.
+          if (!menu.contains(document.activeElement) && (info.open || !e.source))
+            menu.querySelector(info.open ? '.about-info > summary' : 'a[href], button:enabled')?.focus({ preventScroll: true });
+        }
       }
     }
   }
-  if (e.target.id === "switcher" && e.newState === "open" && e.target.matches(":popover-open") && !e.target.contains(document.activeElement)) {
-    e.target.querySelector(".quick-open")?.focus({ preventScroll: true });
+  if (e.target.id === "switcher" && e.newState === "open" && e.target.matches(":popover-open")) {
+    if (!e.target.contains(document.activeElement)) e.target.querySelector(".quick-open")?.focus({ preventScroll: true });
+    revealed = null;
+    revealSelection();
   }
 }, true);
 
@@ -669,6 +871,12 @@ document.addEventListener("focusin", (e) => {
   const menu = document.querySelector(".menu[open]");
   if (menu && !menu.contains(e.target)) menu.open = false;
 });
+// Split links may change the hash in their own handler. Remember the departing visit first.
+document.addEventListener("click", e => {
+  if (!view?.depart || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+  const link = e.target.closest("#main a[href]");
+  if (link) view.depart(link);
+}, true);
 /// The menu closes when something else is touched, or something in it was done.
 document.addEventListener("click", (e) => {
   const menu = document.querySelector(".menu[open]");
@@ -693,8 +901,8 @@ setInterval(() => {
     if (session === "in" && notices.on()) refresh("/inbox");
     return;
   }
-  // The five-second timer below already refreshes sessions, including on the minute.
-  refreshShown((path) => path !== "/sessions" && !path.endsWith("/patch"));
+  // The 5s clock below already refreshes sessions. A second tick queues a replay.
+  refreshShown((path) => path !== '/sessions' && !path.endsWith('/patch'));
   // What else a view holds is read on by events, if there are any.
   if (stream.state !== "open") view?.reset?.();
 }, EVERY);
@@ -710,14 +918,59 @@ setInterval(() => {
 
 // ---- Keys
 
-const KEYS = [["Ctrl / ⌘ K", "switch sessions, filter work or open tools"], ["g b", "previous open conversation"], ["Ctrl + `", "open or hide the terminal in a conversation"], ["Ctrl / ⌘ Shift F", "find a message in the open conversation"], ["Ctrl / ⌘ + /", "search conversation tools, bookmarks and headings"], ["↑ / ↓", "recall prompts from an empty chat box"], ["Ctrl / ⌘ Z", "undo adding a prompt or quote before editing"], ["/", "search"], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["j / k", "next, previous row"], ["Enter", "send in chat or open a row"], ["Ctrl+Enter / Shift+Enter", "new line in chat"],
-  ["Esc", "leave the search, close this, or go up"], ["?", "this list"]];
-
-function help() {
+function help(event) {
   if (keys.open) return;
-  keys.replaceChildren(h("h2", { id: "keys-title" }, "Keys"), h("dl.keys", null, KEYS.map(([k, text]) =>
-    h("div", null, h("dt", null, h("kbd", null, k)), h("dd", null, text)))), h("button", { type: "button", onclick: () => keys.close() }, "Close"));
+  const trigger = event?.currentTarget?.closest('.menu')?.querySelector('summary');
+  const group = (title, rows) => [h("h3", null, title), h("dl.keys", null, rows.map(([key, label, ko]) =>
+    h("div", null, h("dt", null, h("kbd", null, key)), h("dd", null, tr(label, ko)))))];
+  const worker = group(tr("Message a worker", "워커에게 메시지"), [
+    ["Ctrl/⌘ Enter", "Send to worker", "워커에게 전송"], ["Enter", "New line", "줄바꿈"],
+  ]);
+  const chat = group(tr("Conversation", "대화"), [
+    ["Enter", "Send to Pi", "Pi에 전송"], ["Shift+Enter / Ctrl+Enter", "New line", "줄바꿈"],
+    ["↑ / ↓", "Recall a prompt in an empty box", "빈 입력창에서 이전 요청 찾기"],
+    ["Alt + 1–9", "Insert a saved prompt", "저장한 프롬프트 삽입"],
+    ["Ctrl/⌘ Z", "Undo an insertion before editing", "편집 전 삽입 취소"],
+    ["Ctrl/⌘ Shift F", "Find a message", "대화 내용 검색"], ["Ctrl/⌘ /", "Find tools and bookmarks", "도구와 북마크 찾기"],
+    ["Ctrl + `", "Toggle terminal", "터미널 열기·닫기"],
+  ]);
+  keys.replaceChildren(h("div.desk-title", null, h("h2", { id: "keys-title" }, tr("Keys")), tool("Close", () => keys.close())),
+    ...(here[0] === "run" ? worker : chat),
+    ...group(tr("Navigation", "이동"), [["Ctrl/⌘ K", "Quick switch"], ["g b", "Previous conversation", "이전 대화"],
+      ['g 1–6', 'Select split chat', '분할 대화 선택'], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["/", "Search here (chat, files, output or list)", "현재 대화·파일·출력·목록 검색"], ["j / k", "Next / previous row", "다음 / 이전 행"],
+      ["Enter", "Open selected row", "선택한 행 열기"], ["Esc", "Dismiss or go back", "닫기 또는 돌아가기"], ["?", "Keys"]]),
+    ...(here[0] === "run" ? chat : worker));
+  // The menu item disappears on click. Return to its visible trigger on native close.
+  trigger?.focus({ preventScroll: true });
   keys.showModal();
+  keys.scrollTop = 0;
+}
+
+// Stay in the project list. Tab still visits actions; arrows only visit destinations and folds.
+function sidebarKey(e, nav, letter) {
+  if (e.ctrlKey || e.metaKey || e.shiftKey || e.target.closest('input, select, textarea, [contenteditable]')) return false;
+  const target = e.target.closest('a, button, summary');
+  if (!target) return false;
+  const row = target.closest('li')?.querySelector('.proj-session')
+    ?? (target.matches('.proj-toggle, .proj-add') ? target.parentElement.querySelector('.proj-link') : target);
+  const fold = row.matches('.proj-link') ? row.parentElement.querySelector(':scope > .proj-toggle') : null;
+  if (fold && ['ArrowLeft', 'ArrowRight'].includes(e.key)) {
+    if ((fold.getAttribute('aria-expanded') === 'true') !== (e.key === 'ArrowRight')) fold.click();
+    return true;
+  }
+  const by = ['ArrowDown', 'j'].includes(letter) ? 1 : ['ArrowUp', 'k'].includes(letter) ? -1 : 0;
+  if (!by) return false;
+  const rows = [...nav.querySelectorAll('a[href], summary, .quick-open, button.proj-sessions-all')].filter(el => {
+    const parent = el.matches('summary') ? el.parentElement.parentElement : el;
+    return !parent.closest('details:not([open])') && el.checkVisibility();
+  });
+  const at = rows.indexOf(row);
+  const next = at >= 0 ? rows[at + by] : by > 0
+    ? rows.find(el => row.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
+    : rows.findLast(el => row.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING);
+  next?.focus({ preventScroll: true });
+  next?.scrollIntoView({ block: 'nearest' });
+  return true;
 }
 
 function step(by) {
@@ -741,8 +994,26 @@ addEventListener("keydown", (e) => {
 
 let went = 0; // when g was pressed
 addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && e.repeat) return;
   if (drag && e.key === "Escape") { e.preventDefault(); stopDrag(true); return; }
-  if (e.defaultPrevented || e.altKey || e.isComposing || e.keyCode === 229 || document.querySelector("dialog[open], :popover-open") || !view || session !== "in") return;
+  if (e.defaultPrevented || e.altKey || e.isComposing || e.keyCode === 229 || !view || session !== "in") return;
+  // Some Korean layouts report a jamo even outside a text field. Keep other layouts literal.
+  const letter = /^[ㄱ-ㅎㅏ-ㅣ]$/.test(e.key) && /^Key[A-Z]$/.test(e.code) && !e.shiftKey ? e.code.slice(3).toLowerCase() : e.key;
+  const nav = e.target.closest?.('#switcher');
+  const chord = went && performance.now() - went < 1500;
+  // Plain j moves down a row. After g it belongs to the Jobs shortcut.
+  if (nav && !(chord && letter === 'j') && !document.querySelector('dialog[open], :popover-open:not(#switcher)') && sidebarKey(e, nav, letter)) {
+    went = 0;
+    e.preventDefault();
+    return;
+  }
+  const switchKey = (e.ctrlKey || e.metaKey) && !e.shiftKey && (e.key === "k" || e.code === "KeyK");
+  if (switchKey && quick.open) {
+    e.preventDefault();
+    if (!e.repeat) quick.querySelector(".quick-head button")?.click();
+    return;
+  }
+  if (document.querySelector("dialog[open], :popover-open")) return;
   const menu = document.querySelector(".menu[open]");
   if (menu) {
     if (e.key === "Escape") {
@@ -752,7 +1023,26 @@ addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (e.key !== "Escape" && document.querySelector(compact.matches ? ".console" : ".console.expanded")) return;
+  // In a narrow tool only the split navigation chord can leave the panel.
+  const overlay = e.key !== 'Escape' && document.querySelector(compact.matches ? 'main > .with-console .console, .split-tool.chosen .console' : '.console.expanded');
+  const field = e.target.closest?.('input, select, textarea');
+  if (e.key === '/' && !e.ctrlKey && !e.metaKey && !e.shiftKey && (!field || field.matches('.files input[type=checkbox]'))
+      && !e.target.isContentEditable && !e.target.closest?.('.shell-panel, .xterm')) {
+    went = 0;
+    const scope = overlay || (view.findText ? e.target.closest?.('.console') : document.getElementById('main'));
+    const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+    const search = (!overlay && e.target.closest?.('.journal')?.querySelector('details[open] input[type=search]'))
+      || [...(scope?.querySelectorAll('input[type=search]') ?? [])].find(visible);
+    const find = [...(scope?.querySelectorAll('button.find-output, button.find-file') ?? [])].find(visible);
+    if (search) search.focus();
+    else if (find) find.click();
+    else if (overlay) return;
+    else if (view.findText) (view.activeChat?.() ?? view).findText();
+    else location.hash = '#/projects';
+    e.preventDefault();
+    return;
+  }
+  if (overlay && (!overlay.closest('.split-tool') || e.ctrlKey || e.metaKey || e.shiftKey || !/^(KeyG|Digit[1-6])$/.test(e.code))) return;
   if (e.ctrlKey || e.metaKey) {
     if (e.target.closest?.(".shell-panel, .xterm")) return;
     if (!e.shiftKey && view.workspace && (e.key === "/" || e.code === "Slash")) {
@@ -761,13 +1051,12 @@ addEventListener("keydown", (e) => {
     } else if (e.shiftKey && view.findText && (e.key === "F" || e.code === "KeyF")) {
       e.preventDefault();
       (view.activeChat?.() ?? view).findText();
-    } else if (!e.shiftKey && (e.key === "k" || e.code === "KeyK")) {
+    } else if (switchKey) {
       e.preventDefault();
-      jump();
+      if (!e.repeat) jump();
     }
     return;
   }
-  const field = e.target.closest?.("input, select, textarea");
   if (e.key === "Escape") {
     if (field) {
       if (field.type === "search" && field.value) { field.value = ""; field.oninput({ target: field }); }
@@ -775,33 +1064,29 @@ addEventListener("keydown", (e) => {
     } else if (!view.activeChat?.()?.dismiss() && !view.dismiss?.() && view.up) location.hash = view.up();
     return;
   }
-  if (field) return;
-  if (went && performance.now() - went < 1500) {
+  if (field || e.target.isContentEditable || e.target.closest?.('.shell-panel, .xterm')) return;
+  if (chord) {
     went = 0;
-    if (e.key === "b") {
+    if (/^[1-6]$/.test(letter) && view.jumpToPane?.(Number(letter))) { e.preventDefault(); return; }
+    if (letter === "b") {
       const sessions = last("/sessions")?.sessions;
-      const back = recent.find((id) => !(here[0] === "session" && here[1] === id) && sessions?.some((s) => s.id === id && !s.twice));
-      if (back) location.hash = to.session(back);
+      const current = currentSession();
+      const back = recent.find((id) => id !== current && sessions?.some((s) => s.id === id && !s.twice));
+      if (back) visitSession(back);
       else jump();
       e.preventDefault();
       return;
     }
-    const link = LINKS.find(([, , k]) => k === e.key);
+    const link = LINKS.find(([, , k]) => k === letter);
     if (link) { location.hash = link[0]; e.preventDefault(); }
     return;
   }
   went = 0;
-  if (e.key === "g") went = performance.now();
-  else if (e.key === "j") step(1);
-  else if (e.key === "k") step(-1);
+  if (letter === "g") went = performance.now();
+  else if (overlay) return;
+  else if (letter === "j") step(1);
+  else if (letter === "k") step(-1);
   else if (e.key === "?") help();
-  else if (e.key === "/") {
-    const search = document.querySelector("#main input[type=search]");
-    if (search) search.focus();
-    else if (view.findText) (view.activeChat?.() ?? view).findText();
-    else location.hash = "#/projects";
-    e.preventDefault();
-  }
 });
 
 // ---- Start

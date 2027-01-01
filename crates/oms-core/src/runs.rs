@@ -366,13 +366,9 @@ impl Manager {
         limit: usize,
         keep: impl Fn(&RunRecord) -> bool,
     ) -> Result<Vec<RunRecord>> {
-        // Project membership must be resolved before taking a page. The
-        // unscoped Hub and session views can select while reading instead.
-        let mut runs = if cwd.is_some() {
-            self.store.matching(&keep)?
-        } else {
-            self.store.page(limit, &keep)?
-        };
+        let project = cwd.map(crate::projects::within);
+        let here = |r: &RunRecord| project.as_ref().is_none_or(|of| of(r));
+        let mut runs = self.store.page(limit, |r| keep(r) && here(r))?;
         // A failed final save may leave no readable record to overlay. Only
         // the owner has these results, even if an older record reappears.
         let retained: Vec<_> = lock(&self.live)
@@ -382,11 +378,9 @@ impl Manager {
             .collect();
         if !retained.is_empty() {
             runs.retain(|r| !retained.iter().any(|saved| saved.id == r.id));
-            runs.extend(retained);
+            // Membership can read the filesystem. Never check it under the live lock.
+            runs.extend(retained.into_iter().filter(here));
             store::newest_first(&mut runs);
-        }
-        if let Some(cwd) = cwd {
-            crate::projects::keep(cwd, &mut runs);
         }
         runs.truncate(limit);
         for run in &mut runs {

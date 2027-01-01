@@ -416,13 +416,15 @@ async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext, machine
 async function clusters(
 	{ core }: StatusHost,
 	cwd: string,
-	asked: { machine?: string; failed?: boolean; since_hours?: number; ram_gb?: number } & Omit<Methods["machines.fit"][0], "cwd" | "memory_gb" | "refresh">,
+	asked: { machine?: string; log?: string; failed?: boolean; since_hours?: number; ram_gb?: number } & Omit<Methods["machines.fit"][0], "cwd" | "memory_gb" | "refresh">,
 ) {
-	const { machine, failed, since_hours, ram_gb: memory_gb, ...rest } = asked;
+	const { machine, log, failed, since_hours, ram_gb: memory_gb, ...rest } = asked;
 	const want = { ...rest, memory_gb };
-	const reply = Object.values(want).some((value) => value !== undefined)
+	const fit = Object.values(want).some((value) => value !== undefined);
+	if (log !== undefined && (fit || !machine || failed || since_hours)) throw new Error("Use log with machine alone.");
+	const reply = fit
 		? core.call("machines.fit", { ...want, machine, cwd, refresh: true })
-		: core.call("machines.jobs", { machine, failed, since_secs: since_hours && Math.round(since_hours * 3600), refresh: true });
+		: core.call("machines.jobs", { machine, log, failed, since_secs: since_hours && Math.round(since_hours * 3600), refresh: true });
 	const data = await reply;
 	const text = data.text || 'No machine has scheduler = "slurm" in the configuration.';
 	// Job filters apply to the core's text. Never expose its unfiltered jobs.
@@ -558,7 +560,7 @@ export const later = (machines: boolean, agents: boolean): string =>
 	`oms_memory (keep, recall before asking again), ` +
 	`oms_team (several agents, one question), ` +
 	`oms_schedule (later, repeat, on an event)${
-		machines ? `, oms_machines (the user's other computers and Slurm clusters)` : ""
+		machines ? `, oms_machines (hosts, Slurm jobs/logs)` : ""
 	}.`;
 
 /** Providers and their models, then who a read-only ask and a write delegate would go to now, and why; no model is asked. */
@@ -684,7 +686,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		description:
 			"Git/CI/PR/jobs/limits. recap on resume. models: accounts. routes: preview. revoke_paid only on request.",
 		promptGuidelines: [
-			"For status, progress or limits call oms_status once and answer from it alone.",
+			"oms_status once for summaries. For live progress or direct checks, read logs via oms_machines or SSH.",
 		],
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
@@ -754,8 +756,8 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_machines",
 		label: "OMS machines",
 		description:
-			"Read only. machines: hosts, runs, submit help. clusters: Slurm jobs or resource fit. " +
-			"GPU types comma ordered; data SET@VERSION; build_cache: ignored file. command: exact line for snapshot history only, no secrets.",
+			"Read only. machines: hosts/runs. clusters: Slurm jobs/fit. machine+log: job ID or 'running' for live stdout/stderr. " +
+			"GPU kinds comma ordered; data SET@VERSION. command: exact history line, no secrets.",
 		outputSchema: Type.Object({
 			text: Type.String(),
 			machines: Type.Array(Type.Unknown()),
@@ -764,6 +766,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof kinds)[number]>({ type: "string", enum: kinds })),
 			machine: Type.Optional(Type.String()),
+			log: Type.Optional(Type.String()),
 			failed: Type.Optional(Type.Boolean()),
 			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
 			gpus: Type.Optional(Type.Integer({ minimum: 0 })),

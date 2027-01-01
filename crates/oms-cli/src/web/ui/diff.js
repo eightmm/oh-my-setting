@@ -1,6 +1,7 @@
 // A patch as files that can be found, folded and read line by line.
 import { count, h, some } from "./dom.js";
-import { empty, note } from "./parts.js";
+import { empty, note, quickList } from "./parts.js";
+import { searchText, tr } from "./desk.js";
 import { pieces, windowed } from "./lines.js";
 
 const HUNK = /^@@+ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
@@ -86,9 +87,34 @@ export function diff(got, more, told, chosen, revise) {
     set(true);
     go();
     // Again once what is above has its real height.
-    setTimeout(go, 80);
-    el.querySelector("button").focus({ preventScroll: true });
+    const heading = el.querySelector("button.fold");
+    heading.focus({ preventScroll: true });
+    setTimeout(() => { if (document.activeElement === heading) go(); }, 80);
   };
+  // Search loaded sections without hiding checked files or changing what Apply would do.
+  const label = tr('Find file', '파일 찾기');
+  const find = h('button.find-file', { type: 'button', 'aria-haspopup': 'dialog', onclick() {
+    const entries = blocks.map(({ path, el }, i) => ({ path, el, i, key: searchText(path) }));
+    const info = h('small', { role: 'status' });
+    quickList(document.getElementById('quick'), {
+      label, placeholder: tr('File path…', '파일 경로…'), emptyText: tr('No matching files', '일치하는 파일 없음'),
+      tools: () => h('div.jump-filters', null, info),
+      search(query) {
+        const words = query.split(/\s+/).slice(0, 12);
+        const hits = entries.filter(c => words.every(word => c.key.includes(word)));
+        if (query) hits.sort((a, b) => (b.key === query) - (a.key === query));
+        info.textContent = `${Math.min(40, hits.length)} / ${hits.length} · ${tr('Loaded files only', '불러온 파일만')}`;
+        return hits.slice(0, 40);
+      },
+      render: c => h('span.file-hit', null, c.path),
+      valid(c) {
+        if (c.el.getClientRects().length && getComputedStyle(c.el).visibility === 'visible') return true;
+        info.textContent = tr('Patch changed or hidden. Reopen the file list.', '패치가 바뀌었거나 닫혔습니다. 목록을 다시 여세요.');
+        return false;
+      },
+      open: c => jump(c.i),
+    });
+  } }, label);
   /// Only of a name as the server has it.
   const pick = (path, sure) => sure && chosen && total() > 1 && h("label.pick", null, h("input", { type: "checkbox", "aria-label": `Choose ${path}`,
     onchange: (e) => { chosen[e.target.checked ? "add" : "delete"](path); told(); } }));
@@ -108,9 +134,20 @@ export function diff(got, more, told, chosen, revise) {
     const body = h("div.lines.code", { tabindex: "0", role: "region", "aria-label": path });
     const fold = h("button.fold", { type: "button" }, h("b", null, path), " ", h("span", null, size(got.files[i])));
     const set = (to) => { fold.setAttribute("aria-expanded", String(to)); body.hidden = !to; };
-    fold.onclick = () => set(body.hidden);
+    fold.onclick = () => {
+      const file = blocks[i].el;
+      const stuck = !body.hidden && fold.getBoundingClientRect().top > file.getBoundingClientRect().top + 2;
+      set(body.hidden);
+      if (stuck) file.scrollIntoView();
+    };
     set(open);
-    blocks[i] = { path, body, set, el: h("section.file", null, h("h3", null, fold), body) };
+    const back = total() > 1 && h("button.file-back", { type: "button", "aria-label": tr(`Back to file list: ${path}`, `파일 목록으로: ${path}`),
+      onclick: () => {
+        const entry = list.childNodes[i].querySelector("button.jump");
+        entry.scrollIntoView({ block: "center" });
+        entry.focus({ preventScroll: true });
+      } }, tr("↑ Files", "↑ 목록"));
+    blocks[i] = { path, body, set, el: h("section.file", null, h("h3.file-head", null, fold, back), body) };
     parts.append(blocks[i].el);
     listed(i);
   };
@@ -146,6 +183,7 @@ export function diff(got, more, told, chosen, revise) {
   };
   const on = h("button", { type: "button", onclick: go });
   const say = () => {
+    find.hidden = blocks.length < 8;
     const left = `its last ${count(got.cut)} bytes are not shown`;
     const secret = withheld(got);
     top.replaceChildren(...(secret ? [note("quiet", secret)] : []), ...(got.cut ? [note("warn", got.next ? `This patch goes on: ${left} yet. \u201cShow more\u201d below reads on.`
@@ -173,6 +211,6 @@ export function diff(got, more, told, chosen, revise) {
   for (let i = blocks.length; i < got.files.length; i++) listed(i);
   say();
   return h("div", null, top,
-    h("div.title", null, h("h2", null, some(total(), "file")), total() > 1 && fold),
+    h("div.title", null, h("h2", null, some(total(), "file")), total() > 1 && fold, find),
     list, rest, parts, foot, wrong);
 }

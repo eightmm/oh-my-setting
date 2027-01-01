@@ -1127,6 +1127,9 @@ call count alone cannot establish which files were read or the model's context l
 Before registering a model, `python3 -I scripts/local-compare.py PORT MODEL` compares
 raw OpenAI-compatible servers on `127.0.0.1`. Use only a trusted local port. It sends six
 synthetic requests sequentially (temperature 0, 512 output tokens each; `--rounds 1` to `3`).
+For reasoning models, run a separate trial with e.g. `--effort low --max-tokens 2048`.
+The output limit includes reasoning. An omitted effort uses the server default, not necessarily
+low. Keep length-limited failures in the original results; do not pool different budgets.
 No credentials, project files, real tools or conversation history are used. It checks the
 advertised and returned model ID, strict JSON answers and a simulated tool call. Timing is
 end-to-end per HTTP request, including the first one, not server startup. Compare like-for-like

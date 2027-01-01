@@ -1654,6 +1654,34 @@ fn projects_that_cannot_be_read_now_are_not_unknown_ones() {
 }
 
 #[test]
+fn jobs_keep_older_live_work_ahead_of_recent_history_and_report_the_cut() {
+    let rig = Rig::new();
+    rig.config("[machines.lab]\nhost = \"lab\"\n");
+    let store = store(&rig);
+    save(&store, &remote_job(&rig, "m1", 1000));
+    for n in 0..100 {
+        let mut ended = remote_job(&rig, &format!("m{:x}", 0x100 + n), 10 + n);
+        ended.status = RunStatus::Failed;
+        let remote = ended.remote.as_mut().unwrap();
+        remote.progress = serde_json::from_value(json!({"state": "never"})).unwrap();
+        if n == 99 {
+            remote.seen_at = oms_core::now();
+        }
+        save(&store, &ended);
+    }
+    let web = Web::known(&rig);
+    for path in ["/jobs", "/machines/lab"] {
+        let page = web.read(path);
+        let jobs = page["jobs"].as_array().unwrap();
+        assert_eq!(jobs.len(), 100);
+        assert_eq!(jobs[0]["id"], "m1", "{path}");
+        assert_eq!(jobs[1]["id"], "m163", "{path}");
+        assert_eq!(page["jobs_total"], 101);
+        assert_eq!(page["jobs_live"], 1);
+    }
+}
+
+#[test]
 fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
     let rig = Rig::new();
     rig.config(
@@ -1954,6 +1982,9 @@ fn the_goals_of_a_project_are_shown_as_they_are_kept() {
     }
     goal["items"][0]["verified"] = true.into();
     goal["items"][0]["run"] = "r7".into();
+    let deadline = oms_core::now() + 3600;
+    goal["deadline"] = deadline.into();
+    goal["until"] = (deadline + 120).into();
     goal["progress"] = json!(format!("half with {key}"));
     goal["checks"] = json!([
         {"at": 5, "said": "old", "passed": true}, {"at": 9, "said": "exit 2", "passed": false},
@@ -1981,6 +2012,7 @@ fn the_goals_of_a_project_are_shown_as_they_are_kept() {
         json!({
             "objective": "goal s1", "state": "paused", "turns": 0, "max_turns": 7,
             "verified": 1, "total": 3, "max_workers": 2,
+            "deadline": deadline, "until": deadline + 120,
         })
     );
     for query in [
@@ -1998,6 +2030,8 @@ fn the_goals_of_a_project_are_shown_as_they_are_kept() {
         ("objective", json!("goal s1")),
         ("state", json!("paused")),
         ("reason", json!("it needs a decision")),
+        ("deadline", json!(deadline)),
+        ("until", json!(deadline + 120)),
         ("turns", json!(0)),
         ("max_turns", json!(7)),
         ("progress", json!("half with [redacted]")),

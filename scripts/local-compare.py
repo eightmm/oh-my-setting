@@ -3,6 +3,7 @@
 import argparse
 import http.client
 import json
+import re
 import statistics
 import time
 
@@ -43,19 +44,27 @@ def request(port, path, payload=None):
 
 
 def correct(name, msg, expected):
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError('duplicate key')
+        return obj
+
     try:
         if name == 'tool':
             call, = msg['tool_calls']
             if call['type'] != 'function' or call['function']['name'] != 'status':
                 return False
-            answer = json.loads(call['function']['arguments'])
+            raw = call['function']['arguments']
         else:
             if msg.get('tool_calls'):
                 return False
-            answer = json.loads(msg['content'])
+            raw = msg['content']
+        answer = json.loads(raw, object_pairs_hook=unique)
         if name == 'patch' and isinstance(answer, list) and len(answer) == 2 and all(isinstance(x, str) for x in answer):
-            end, other = [''.join(x.split()) for x in answer]
-            return end in ('start+count', 'count+start') and other in ('[]', 'list()')
+            end, other = (x.strip(' \t') for x in answer)
+            return ([s.strip(' \t') for s in end.split('+', 2)] in (['start', 'count'], ['count', 'start'])
+                    and re.fullmatch(r'\[[ \t]*\]|list[ \t]*\([ \t]*\)', other) is not None)
         return json.dumps(answer, sort_keys=True) == json.dumps(expected, sort_keys=True)
     except (KeyError, ValueError, TypeError, RecursionError):
         return False
@@ -66,6 +75,8 @@ def main():
     ap.add_argument('port', type=int)
     ap.add_argument('model')
     ap.add_argument('--rounds', type=int, choices=(1, 2, 3), default=1)
+    ap.add_argument('--effort', choices=('low', 'medium', 'high', 'xhigh'))
+    ap.add_argument('--max-tokens', type=int, choices=(512, 1024, 2048, 4096), default=512)
     args = ap.parse_args()
     if not 1 <= args.port <= 65535:
         ap.error('invalid port')
@@ -75,7 +86,9 @@ def main():
     passed = 0
     for i in range(args.rounds):
         for name, prompt, expected in CASES:
-            body = dict(model=args.model, messages=[dict(role='user', content=prompt)], temperature=0, max_tokens=512)
+            body = dict(model=args.model, messages=[dict(role='user', content=prompt)], temperature=0, max_tokens=args.max_tokens)
+            if args.effort:
+                body['reasoning_effort'] = args.effort
             if name == 'tool':
                 body['tools'] = [TOOL]
             start = time.monotonic()
@@ -91,6 +104,8 @@ def main():
             passed += ok
             usage = reply.get('usage') or {}
             print(json.dumps(dict(model=served, case=name, iteration=i + 1, ok=ok, ms=times[-1],
+                                  effort=args.effort, max_tokens=args.max_tokens,
+                                  reasoning=(usage.get('completion_tokens_details') or {}).get('reasoning_tokens'),
                                   finish=choice.get('finish_reason'), input=usage.get('prompt_tokens'),
                                   output=usage.get('completion_tokens'))), flush=True)
     total = args.rounds * len(CASES)

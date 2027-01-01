@@ -28,12 +28,14 @@ export function seen() {
   try { return new Set(JSON.parse(localStorage.getItem("oms-seen"))); } catch { return new Set(); }
 }
 export function putBack(keys) {
-  try { localStorage.setItem("oms-seen", JSON.stringify([...keys])); } catch { /* then it stays where it is */ }
+  try { localStorage.setItem("oms-seen", JSON.stringify([...keys])); return true; } catch { return false; }
 }
-/// Only what still waits is remembered, so the list stays as short as the inbox.
-export function putAside(keys, items) {
+/// Only a full inbox proves that a hidden item has gone away.
+export function putAside(keys, items, cut) {
   const there = new Set(items.map(aside));
-  putBack([...keys].filter((k) => there.has(k)));
+  const visible = [...keys].filter(k => there.has(k));
+  if (cut && visible.length < MOST) visible.push(...[...keys].filter(k => !there.has(k)).slice(visible.length - MOST));
+  return putBack(visible);
 }
 export const aside = (item) => `${key(item)} ${item.at}`;
 export const on = () => level() !== "off" && globalThis.Notification?.permission === "granted";
@@ -75,7 +77,7 @@ export function look(inbox, names) {
   if (before) for (const item of inbox.items) {
     // Into a list that was cut an old one can move up.
     const news = !before.keys.has(key(item)) && (!before.cut || item.at >= before.at - LATE);
-    if (news && wanted.includes(item.kind)) show(`${item.project}: ${item.next}`, key(item), item.run ? to.run(item.run) : item.project_id ? to.project(item.project_id) : "#/inbox");
+    if (news && wanted.includes(item.kind)) show(`${item.project}: ${item.next}`, key(item), to.waiting(item) ?? "#/inbox");
   }
   for (const [id, e] of over)
     // Else the inbox tells of it, and better.

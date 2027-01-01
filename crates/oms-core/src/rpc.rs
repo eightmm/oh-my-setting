@@ -92,6 +92,7 @@ struct Initialize {
 #[serde(deny_unknown_fields)]
 struct Mine {
     machine: Option<String>,
+    log: Option<String>,
     #[serde(default)]
     failed: bool,
     since_secs: Option<i64>,
@@ -951,9 +952,21 @@ impl Server {
                     wait: WAIT,
                     now: false,
                 };
-                let all = cluster::jobs(&manager.store, &manager.machine_config()?, &ask).await?;
-                let text = all.lines(p.failed, 25).join("\n");
-                json!({"clusters": all.clusters, "jobs": all.jobs, "text": text})
+                let cfg = manager.machine_config()?;
+                if let Some(job) = p.log {
+                    let machine = ask
+                        .machine
+                        .filter(|_| !p.failed && p.since_secs.is_none())
+                        .ok_or_else(|| {
+                            Failure::invalid("log needs a machine and no job filters")
+                        })?;
+                    let text = cluster::logs(&manager.store, &cfg, machine, &job, WAIT).await?;
+                    json!({"clusters": [], "jobs": [], "text": text})
+                } else {
+                    let all = cluster::jobs(&manager.store, &cfg, &ask).await?;
+                    let text = all.lines(p.failed, 25).join("\n");
+                    json!({"clusters": all.clusters, "jobs": all.jobs, "text": text})
+                }
             }
             "machines.fit" => {
                 let cwd: String = parse(take(&mut params, "cwd").unwrap_or_default())?;

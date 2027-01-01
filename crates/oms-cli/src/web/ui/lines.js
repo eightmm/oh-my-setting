@@ -27,13 +27,28 @@ class Chunk {
     near.observe(this.el);
   }
   show() {
+    this.release();
     if (this.shown) return;
     this.shown = true;
     this.el.style.height = "";
     this.el.replaceChildren(...this.fill());
   }
+  release() {
+    if (!this.selected) return;
+    document.removeEventListener("selectionchange", this.selected);
+    this.selected = null;
+  }
   hide() {
     if (!this.shown) return;
+    const selection = document.getSelection?.();
+    if (selection && !selection.isCollapsed && selection.containsNode(this.el, true)) {
+      if (!this.selected) {
+        this.selected = () => this.hide();
+        document.addEventListener("selectionchange", this.selected);
+      }
+      return;
+    }
+    this.release();
     // Zero in a closed file: then the last known height stays.
     this.high = this.el.offsetHeight || this.high;
     this.shown = false;
@@ -41,6 +56,7 @@ class Chunk {
     this.el.replaceChildren();
   }
   gone() {
+    this.release();
     near.unobserve(this.el);
     this.el.remove();
   }
@@ -50,15 +66,50 @@ class Chunk {
 export const pieces = (line) => line.match(/[^]{1,6000}/gu) || [line];
 
 /// Cuts `items` into chunks by number and by size.
-export function windowed(items, size, node) {
+function batches(items, size) {
   const out = [];
   for (let i = 0; i < items.length;) {
     const from = i;
     for (let chars = 0; i < items.length && i - from < LINES && chars < CHARS; i++) chars += size(items[i]);
-    const to = i;
-    out.push(new Chunk(to - from, () => items.slice(from, to).map(node)));
+    out.push(items.slice(from, i));
   }
   return out;
+}
+
+export function windowed(items, size, node) {
+  return batches(items, size).map(rows => new Chunk(rows.length, () => rows.map(node)));
+}
+
+// Reparse the joined page: even CRLF or a colour escape can span two reads.
+// Keep existing text nodes so that streaming cannot detach a reader's selection.
+function renderOutput(page) {
+  const lines = (clean(page.text).match(/[^\n]*\n|[^\n]+$/g) || []).flatMap(pieces);
+  const groups = batches(lines, line => line.length);
+  while (page.chunks.length > groups.length) page.chunks.pop().gone();
+  groups.forEach((rows, i) => {
+    const fill = () => rows.map(line => document.createTextNode(line));
+    const chunk = page.chunks[i];
+    if (!chunk) {
+      const added = new Chunk(rows.length, fill);
+      added.rows = rows;
+      page.chunks.push(added);
+      page.el.append(added.el);
+      return;
+    }
+    chunk.rows = rows;
+    chunk.fill = fill;
+    if (!chunk.shown) return;
+    const nodes = chunk.el.childNodes;
+    while (nodes.length > rows.length) nodes[nodes.length - 1].remove();
+    rows.forEach((line, j) => {
+      const node = nodes[j];
+      if (!node) chunk.el.append(document.createTextNode(line));
+      else if (node.data !== line) {
+        if (line.startsWith(node.data)) node.appendData(line.slice(node.data.length));
+        else node.data = line;
+      }
+    });
+  });
 }
 
 const PAGE = 65_536; // `store::PAGE`
@@ -123,9 +174,9 @@ export class Output {
   }
 
   put(page, first) {
-    const lines = (clean(page.text).match(/[^\n]*\n|[^\n]+$/g) || []).flatMap(pieces);
-    page.chunks = windowed(lines, (l) => l.length, (l) => document.createTextNode(l));
-    page.el = h("div", null, page.chunks.map((c) => c.el));
+    page.chunks = [];
+    page.el = h("div");
+    renderOutput(page);
     if (first) {
       this.pages.unshift(page);
       this.box.prepend(page.el);
@@ -184,8 +235,9 @@ export class Output {
     });
   }
 
-  more() {
-    return this.work(async () => {
+  async more() {
+    let moved = 0;
+    await this.work(async () => {
       const at = this.pages.at(-1)?.next ?? 0;
       const { text, next } = await this.page(`offset=${at}`);
       if (!text || next <= at) { this.atEnd = true; return; }
@@ -193,17 +245,26 @@ export class Output {
       // Output that comes in small pieces, or in the middle of a line, joins the page before it.
       const held = last ? last.next - last.start : 0;
       if (last && (held < PAGE / 2 || (held < 4 * PAGE && !/[\r\n]$/.test(last.text)))) {
-        const joined = { text: last.text + text, start: last.start, next };
-        const cut = this.cut;
-        // The height stays while the old one is taken out, or the page would jump.
-        this.box.style.minHeight = `${this.box.offsetHeight}px`;
-        this.drop(false);
-        this.put(joined, false);
-        this.cut = cut;
-        requestAnimationFrame(() => { this.box.style.minHeight = ""; });
+        last.text += text;
+        last.next = next;
+        renderOutput(last);
+        for (const c of last.chunks.slice(-2)) c.show();
       } else this.put({ text, start: at, next }, false);
-      if (this.pages.length > HELD) this.drop(true);
+      if (this.pages.length > HELD) {
+        const root = this.root(), anchor = this.pages[1].el;
+        const edge = root === document.documentElement ? 0 : root.getBoundingClientRect().top;
+        const top = anchor.getBoundingClientRect().top, before = root.scrollTop;
+        this.drop(true);
+        // Preserve the visible rows when the removed page was above them. Some
+        // browsers already do this; panels with native anchoring off do not.
+        if (anchor.isConnected && top <= edge) {
+          const delta = anchor.getBoundingClientRect().top - top;
+          if (delta) root.scrollTop += delta;
+          moved = root.scrollTop - before;
+        }
+      }
     });
+    return moved;
   }
 
   earlier() {
@@ -270,13 +331,14 @@ export class Output {
     const last = () => this.pages.at(-1)?.next ?? 0;
     if (last() >= end) return;
     const root = this.root();
-    const from = root.scrollTop;
+    let from = root.scrollTop;
     const follows = this.el.isConnected && root.scrollHeight - root.clientHeight - from < 120;
     this.atEnd = false;
     this.error = null;
     this.poking = true;
     for (let i = 0; i < 8 && !this.atEnd && !this.error; i++) {
-      await this.more();
+      // Only discount movement caused by pruning, not scrolling during the fetch.
+      from += await this.more();
       if (last() >= end) this.atEnd = true;
     }
     this.poking = false;
@@ -289,6 +351,29 @@ export class Output {
     // Whoever went up meanwhile wants to read there.
     if (follows && root.scrollTop >= from) this.bottom();
     if (!this.error) this.follow();
+  }
+
+  // Search the held rows, including chunks temporarily absent from the DOM.
+  // A retained rows array is a snapshot: renderOutput replaces it on append.
+  snapshot() {
+    return this.pages.flatMap(page => page.chunks.map(chunk => ({ chunk, rows: chunk.rows })));
+  }
+
+  reveal(chunk, index, [start, end]) {
+    chunk.show();
+    this.box.focus({ preventScroll: true });
+    const node = chunk.el.childNodes[index], selection = document.getSelection();
+    selection.setBaseAndExtent(node, start, node, end);
+    const range = selection.getRangeAt(0), root = this.root();
+    const center = () => {
+      const top = root === document.documentElement ? 0 : root.getBoundingClientRect().top;
+      root.scrollTop += range.getBoundingClientRect().top - top - root.clientHeight * 0.57;
+    };
+    center();
+    const y = root.scrollTop;
+    requestAnimationFrame(() => {
+      if (node.isConnected && root.scrollTop === y && selection.rangeCount && selection.getRangeAt(0) === range) center();
+    });
   }
 
   /// What scrolls it: the page, or the panel beside a conversation.

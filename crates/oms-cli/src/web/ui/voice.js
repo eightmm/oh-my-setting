@@ -2,6 +2,7 @@
 import { h, icon } from "./dom.js";
 import { button } from "./act.js";
 import { note } from "./parts.js";
+import { tr } from './desk.js';
 
 const recognition = () => globalThis.isSecureContext && (globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition);
 const languages = [["ko-KR", "한국어"], ["en-US", "English"]];
@@ -106,10 +107,12 @@ export class Voice {
   /// The arrow beside it opens what is set before a tap: the language, and where the audio goes.
   trigger(off, settings = "voice-settings") {
     const can = recognition();
+    const audio = tr(AUDIO, '음성이 음성 인식 서비스에 전송될 수 있습니다.');
+    const mic = tr('Voice input', '음성 입력'), options = tr('Voice settings', '음성 설정');
     return h("div.mics", { "data-key": "mics" },
-      h("button.mic", { type: "button", class: this.rec ? "listening" : null, title: this.rec ? "Stop voice input" : can ? `Voice input. ${AUDIO}` : "Voice input",
-        "aria-label": "Voice input", "aria-pressed": String(!!this.rec), "aria-disabled": off || this.stopping ? "true" : null,
-        "aria-description": can ? (this.rec ? "Tap again to finish dictating." : AUDIO) : null,
+      h("button.mic", { type: "button", class: this.rec ? "listening" : null, title: this.rec ? tr('Stop voice input', '음성 입력 중지') : can ? `${mic}. ${audio}` : mic,
+        "aria-label": mic, "aria-pressed": String(!!this.rec), "aria-disabled": off || this.stopping ? "true" : null,
+        "aria-description": can ? (this.rec ? tr('Tap again to finish dictating.', '다시 누르면 음성 입력이 끝납니다.') : audio) : null,
         onclick: () => {
           if (off) return;
           if (this.rec) this.stop();
@@ -117,17 +120,17 @@ export class Voice {
           else { this.open = !this.open; this.draw(); }
         } }, icon("mic")),
       can && [
-        h("button.mic-more", { type: "button", popovertarget: settings, title: "Voice settings", "aria-label": "Voice settings" }, icon("down")),
-        h("div.voice-settings", { id: settings, popover: "auto", role: "dialog", "aria-label": "Voice settings" },
-          h("select", { "aria-label": "Voice language", disabled: !!this.rec, onchange: (e) => { this.lang = e.target.value; } },
+        h("button.mic-more", { type: "button", popovertarget: settings, title: options, "aria-label": options }, icon("down")),
+        h("div.voice-settings", { id: settings, popover: "auto", role: "dialog", "aria-label": options },
+          h("select", { "aria-label": tr('Voice language', '음성 인식 언어'), disabled: !!this.rec, onchange: (e) => { this.lang = e.target.value; } },
             languages.map(([value, label]) => h("option", { value, selected: value === this.lang }, label))),
-          h("p.quiet", null, AUDIO)),
+          h("p.quiet", null, audio)),
       ]);
   }
 
   panel() {
     if (!this.open) return null;
-    return h("div.voice", { "data-key": "voice", role: "region", "aria-label": "Dictation" },
-      this.notice ? note("warn", this.notice, " ", button("Dismiss", this.hide)) : [note("quiet", "Voice input is not available here. Use HTTPS or localhost and a supported browser, or use your keyboard's dictation."), button("Close", this.hide)]);
+    return h("div.voice", { "data-key": "voice", role: "region", "aria-label": tr('Dictation', '받아쓰기') },
+      this.notice ? note("warn", tr(this.notice), " ", button("Dismiss", this.hide)) : [note('quiet', tr("Voice input is not available here. Use HTTPS or localhost and a supported browser, or use your keyboard's dictation.", '음성 입력을 지원하는 브라우저에서 HTTPS 또는 localhost로 열거나 키보드 받아쓰기를 사용하세요.')), button("Close", this.hide)]);
   }
 }

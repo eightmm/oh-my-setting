@@ -162,6 +162,12 @@ fn projects_of_one_name_and_origin_stay_apart_and_a_worktree_joins_its_own() {
     rig.git(&["worktree", "add", "-q", "--detach", text(&copy)]);
     let mine = [&mine[..], &[run(&rig, &mut c, &copy, 65)]].concat();
     let theirs: Vec<_> = twins.iter().map(|t| run(&rig, &mut c, t, 70)).collect();
+    // Newer runs in other projects must not displace this project's first page.
+    let page = c
+        .call("agent.list", json!({"cwd": twins[0], "limit": 1}))
+        .unwrap();
+    assert_eq!(page["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(page["runs"][0]["id"], theirs[0]);
 
     let rows = list(&rig);
     assert_eq!(rows.len(), 3, "{rows:#?}");

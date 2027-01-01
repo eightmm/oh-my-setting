@@ -982,7 +982,16 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	assert.doesNotMatch(calls.split("release 101")[1] ?? "", /scancel|scontrol (?!show )|sbatch/);
 	// An end that the HUD sees is drawn, and adds no message and no call of a model.
 	const job = join(r.home, "far/slurm/101");
-	writeFileSync(job, readFileSync(job, "utf8").replace(/^.*/, "COMPLETED"));
+	writeFileSync(join(r.home, "far/slurm/clean.queue"), "");
+	const logs = () => r.tool("oms_machines", { machine: "lab", log: "101" });
+	await assert.rejects(logs(), /PENDING/);
+	const pending = readFileSync(job, "utf8");
+	writeFileSync(job, pending.replace(/^.*/, "RUNNING"));
+	const logDir = pending.split("\n")[5]!;
+	writeFileSync(`${job}.errors`, `${logDir}/train.err\n`);
+	writeFileSync(join(logDir, "train.err"), "step=163500/200000\n");
+	assert.match(body(await logs()), /101 RUNNING[^]*stdout[^]*missing[^]*stderr[^]*step=163500\/200000/);
+	writeFileSync(job, pending.replace(/^.*/, "COMPLETED"));
 	const sent = [r.messages.length, r.calls().length];
 	const attach = `oms attach ${/(m\w+) on lab/.exec(state)?.[1]}`;
 	await r.emit("tool_execution_start", { toolCallId: "c", toolName: "bash", args: { command: attach } });

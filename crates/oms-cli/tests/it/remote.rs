@@ -6481,6 +6481,74 @@ fn a_running_server_neither_uses_stale_machine_limits_nor_expands_its_authority(
 }
 
 #[test]
+fn live_logs_read_both_streams_without_waiting_or_trusting_old_queue_paths() {
+    let rig = rig();
+    cluster(&rig);
+    rig.put("far/slurm/version", "slurm-wlm 19.05.5\n");
+    rig.put("far/slurm/clean.queue", "");
+    let dir = rig.home.join("far/work space");
+    let dir = dir.to_str().unwrap();
+    let add = |id, state, owner| {
+        job(
+            &rig,
+            "far",
+            id,
+            &[state, "None", "1", "1:00", "0:0", dir, owner],
+        )
+    };
+    add("7", "RUNNING", "me");
+    add("8", "RUNNING", "other");
+    add("9", "PENDING", "me");
+    rig.put("far/slurm/7.errors", &format!("{dir}/train.err\n"));
+    rig.put("far/work space/slurm-7.out", "old step=300\n");
+    rig.put(
+        "far/work space/train.err",
+        &format!(
+            "first{}\rstep=163500/200000\npassword=private_example_12345\n",
+            "x".repeat(50000)
+        ),
+    );
+    let args = |id| ["jobs", "--machine", "lab", "--log", id];
+    // Clap can waive a required --gpus when it conflicts with --log.
+    for flag in ["--gpu-type", "--vram-gb"] {
+        let r = rig.cli(&["jobs", "--machine", "lab", "--log", "7", flag, "16"]);
+        assert_eq!(r.status.code(), Some(2), "{flag}: {r:?}");
+    }
+    let logs = rig.json(&args("running"));
+    let text = logs["text"].as_str().unwrap();
+    for needle in [
+        "lab 7 RUNNING",
+        "stdout",
+        "old step=300",
+        "stderr",
+        "step=163500/200000",
+        "modified",
+    ] {
+        assert!(text.contains(needle), "{text}");
+    }
+    assert!(text.len() < 5000 && !text.contains("first") && !text.contains("private_example"));
+    assert_eq!(rig.read("far/slurm/calls").lines().count(), 1);
+    for id in ["8", "9", "7;exit"] {
+        assert!(!rig.cli(&args(id)).status.success());
+    }
+    add("11_2", "RUNNING", "me");
+    rig.put("far/work space/slurm-1102.out", "");
+    for id in ["running", "11"] {
+        assert!(!rig.cli(&args(id)).status.success());
+    }
+    assert!(out(&rig.cli(&args("11_2"))).contains("0 bytes"));
+    fs::remove_file(rig.home.join("far/work space/train.err")).unwrap();
+    symlink("slurm-7.out", rig.home.join("far/work space/train.err")).unwrap();
+    assert!(out(&rig.cli(&args("7"))).contains("refused"));
+    fs::remove_file(rig.home.join("far/work space/slurm-7.out")).unwrap();
+    assert!(!rig.cli(&args("7")).status.success());
+    rig.put("far/slurm/fail.squeue", "squeue: unavailable now");
+    let failed = rig.cli(&args("7"));
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("unavailable now"));
+}
+
+#[test]
 fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     let rig = rig();
     cluster(&rig);
@@ -6583,7 +6651,9 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
 
     let before = (counted(&rig), connections(&rig));
     let started = std::time::Instant::now();
+    let earliest = oms_core::now() - 86400;
     let all = rig.json(&["jobs", "--wait", "2"]);
+    let latest = oms_core::now() - 86400;
     assert!(
         started.elapsed().as_secs() < 4,
         "one slow machine holds up the rest"
@@ -6656,10 +6726,21 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         "{calls:?}"
     );
     let sacct = calls.iter().filter(|c| c.starts_with("sacct"));
-    assert!(
-        sacct.clone().all(|c| c.contains("--starttime now-86400 ")),
-        "{calls:?}"
-    );
+    for call in sacct.clone() {
+        let time = call
+            .split_once("--starttime ")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        let date = std::process::Command::new("date")
+            .args(["-d", time, "+%s"])
+            .output()
+            .unwrap();
+        let seconds = out(&date).trim().parse::<i64>().unwrap();
+        assert!((earliest..=latest).contains(&seconds), "{call}");
+    }
     assert_eq!(sacct.count(), 2);
     let ssh = rig.read("ssh-calls");
     assert!(

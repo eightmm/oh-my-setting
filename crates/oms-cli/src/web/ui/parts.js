@@ -1,12 +1,15 @@
 // Pieces that several views share.
 import { age, apart, clean, count, h, icon, known, now, short, some, span, stamp, when } from "./dom.js";
 import { refresh, use } from "./api.js";
-import { pinned, projectStyle, sheet, tr, unread } from "./desk.js";
+import { pinned, projectStyle, searchText, sheet, tr, unread } from "./desk.js";
 
 /// Addresses in the page. Only these build one, so an id can never be more than an id.
 export const to = {
   change: (project, id) => `#/change/${encodeURIComponent(project)}/${encodeURIComponent(id)}`,
+  inbox: (id) => id ? `#/inbox/${encodeURIComponent(id)}` : "#/inbox",
+  waiting: item => item.run ? to.run(item.run, item.kind === 'patch_review' ? 'changes' : null) : item.project_id ? to.project(item.project_id) : null,
   machine: (name) => `#/machine/${encodeURIComponent(name)}`,
+  jobs: (machine) => `#/jobs/${encodeURIComponent(machine)}`,
   project: (id) => `#/project/${encodeURIComponent(id)}`,
   session: (id) => `#/session/${encodeURIComponent(id)}`,
   run: (id, tab) => `#/run/${encodeURIComponent(id)}${tab ? `/${tab}` : ""}`,
@@ -25,23 +28,47 @@ const STATES = {
   // Goals.
   active: ["active", "half"], paused: ["paused", "diamond"], met: ["met", "disc"], stopped: ["stopped", "dash"],
   // Sessions of Pi.
-  compacting: ["compacting", "half"],
-  idle: ["idle", "ring"], working: ["working", "half"], asking: ["asks in its terminal", "diamond"], busy: ["busy", "bang"],
+  compacting: ['compacting', 'compressCtx'],
+  idle: ['idle', 'ring'], working: ['working', 'spinWork'], asking: ['asks in its terminal', 'diamond'], busy: ['busy', 'busyWait'],
   // What waits.
   verification_failed: ["check failed", "cross"], patch_review: ["patch to review", "diamond"],
   agent_failed: ["agent failed", "cross"], command_failed: ["command failed", "cross"],
   usage_reset: ["waits for usage reset", "ring"], goal_paused: ["goal paused", "diamond"],
   question: ["asks you", "diamond"], connection_lost: ["connection lost", "bang"], collection_partial: ["files missing", "bang"],
 };
-const TONES = { half: "live", ring: "still", disc: "good", cross: "bad", bang: "warn", diamond: "warn", dash: "still", query: "still" };
+const TONES = { spinWork: 'live', compressCtx: 'live', busyWait: 'warn', half: "live", ring: "still", disc: "good", cross: "bad", bang: "warn", diamond: "warn", dash: "still", query: "still" };
 
-export function mark(shape, text, tone = TONES[shape]) {
-  return h("span", { class: `state ${tone}` }, h("i", { class: `shape ${shape}`, "aria-hidden": "true" }), h("span", null, text));
+function glyph(shape, extra = '') {
+  const drawn = ['spinWork', 'compressCtx', 'busyWait'].includes(shape);
+  return h('i', { class: `shape ${shape}${drawn ? ' drawn' : ''}${extra}`, 'aria-hidden': 'true' }, drawn && icon(shape));
 }
-export function state(name) {
-  // A state this page does not know yet is shown as it came.
-  const [word, shape] = STATES[name] || [name ? String(name).replaceAll("_", " ") : "unknown", "query"];
-  return mark(shape, tr(word));
+export const sessionGlyph = status => glyph(STATES[status]?.[1] ?? (status === 'error' ? 'cross' : 'query'));
+export function mark(shape, text, tone = TONES[shape]) {
+  return h('span', { class: `state ${tone}` }, glyph(shape), h('span', null, text));
+}
+// A state this page does not know yet is shown as it came.
+export const stateLabel = name => tr(STATES[name]?.[0] ?? (name ? String(name).replaceAll("_", " ") : "unknown"));
+export function state(name, label = stateLabel(name)) {
+  return mark(STATES[name]?.[1] ?? "query", label);
+}
+
+// A plan reset is only an opportunity to resume. Pausing does not stop the clock.
+export function goalTime(g) {
+  const paused = g.state === "paused", clock = now();
+  const valid = at => Number.isSafeInteger(at) && at > 0 && at <= 8_640_000_000_000;
+  const deadline = (paused || g.state === "active") && valid(g.deadline) && g.deadline;
+  const reset = paused && valid(g.until) && g.until;
+  const expired = deadline && deadline <= clock;
+  const due = tr("Deadline", "마감"), plan = tr("Plan reset", "한도 초기화");
+  const short = expired ? tr("Deadline passed", "마감 지남")
+    : deadline ? `${due} ${stamp(deadline).slice(5, 16)}`
+    : reset && reset > clock ? `${plan} ${stamp(reset).slice(5, 16)}` : "";
+  const detail = [deadline && `${due} ${stamp(deadline)}`];
+  if (expired) detail.push(paused ? tr("Deadline passed. Start a new goal.", "마감이 지났습니다. 새 목표가 필요합니다.")
+    : tr("Deadline passed. Check the latest turn in Pi.", "마감이 지났습니다. Pi에서 마지막 턴을 확인하세요."));
+  else if (reset && deadline && reset >= deadline) detail.push(tr("Plan reset is at or after the deadline.", "한도 초기화가 마감과 같거나 더 늦습니다."));
+  else if (reset) detail.push(`${reset <= clock ? tr("Reset time passed", "초기화 시각 지남") : plan} ${stamp(reset)}`);
+  return { short, detail: detail.filter(Boolean).join(" · "), expired: !!expired };
 }
 
 /// The colour of a state, as the class that gives it.
@@ -88,8 +115,8 @@ export function part(r, draw) {
   if (!r.data) return h("div.failed", null, note("bad", "Could not load this: ", r.error.message, "."), again());
   // A lost connection is told once, for the whole page.
   if (!r.error || r.error.kind === "network") return draw(r.data);
-  const old = typeof r.data.now === "number" ? `This is from ${age(r.data.now)}.` : "";
-  return [h("div.failed", null, note("warn", "Could not refresh: ", r.error.message, ". ", old), again()), draw(r.data)];
+  const old = typeof r.data.now === "number" ? tr(`This is from ${age(r.data.now)}.`, `${age(r.data.now)} 기준입니다.`) : "";
+  return [h("div.failed", null, note("warn", tr("Could not refresh: ", "새로고침 실패: "), r.error.message, ". ", old), again()), draw(r.data)];
 }
 
 /// Whether the server says that it has no such thing: the core calls an unknown id a bad request.
@@ -169,14 +196,23 @@ export const canName = (s) => !s.twice && ["idle", "working"].includes(sessionSt
 const SESSION_RANK = { asking: 0, working: 1, compacting: 1, busy: 2, idle: 3 };
 const MAX_SESSIONS_PER_PROJECT = 12;
 
-export function sessionItem(s, p, current, duplicate, draft, sessionMenu, pane = null) {
+function sessionLabel(s, p) {
+  const title = s.name?.trim() || gist(s.last?.text ?? "") || (!p ? tr("Untitled session", "이름 없는 세션") : s.terminal !== p.name && s.terminal) || "Conversation";
+  return title.length > 80 ? `${title.slice(0, 79)}…` : title;
+}
+// A repeated title needs a visual cue, not the restrictions of a repeated session ID.
+export function matchingTitles(rows, label) {
+  const groups = Map.groupBy(rows, s => searchText(clean(label(s))));
+  return new Set([...groups.values()].filter(group => group.length > 1).flat());
+}
+export function sessionItem(s, p, current, duplicate, draft, sessionMenu, pane = null, namesake = false) {
   const status = sessionState(s);
-  const [word, shape] = STATES[status] ?? [known(status), "query"];
-  const title = s.name?.trim() || gist(s.last?.text ?? "") || (pane ? tr("Untitled session", "이름 없는 세션") : s.terminal !== p.name && s.terminal) || "Conversation";
-  const label = title.length > 80 ? `${title.slice(0, 79)}…` : title;
-  const extra = duplicate && `PID ${s.pid}`;
+  const word = stateLabel(status), shape = STATES[status]?.[1] ?? 'query';
+  const label = sessionLabel(s, p);
+  const extra = (duplicate || namesake) && s.pid && `PID ${s.pid}`;
+  const target = [pane?.number, label, extra].filter(Boolean).join(' · ');
   const pin = pinned(s.id), fresh = !current && unread(s);
-  const aria = [label, extra, word, draft && "Draft", pin && "Pinned", fresh && "Unread"].filter(Boolean).join(", ");
+  const aria = [pane?.number, label, extra, word, draft && "Draft", pin && "Pinned", fresh && "Unread"].filter(Boolean).join(", ");
   return h("li", { "data-key": `session:${s.id}:${s.pid}` },
     h("a.proj-session", { href: to.session(s.id), "data-state": known(status), title: aria,
       onclick: pane ? (e) => {
@@ -184,25 +220,26 @@ export function sessionItem(s, p, current, duplicate, draft, sessionMenu, pane =
         e.preventDefault(); pane.select();
       } : null,
       "aria-current": current && !duplicate ? "page" : null, "aria-label": aria },
-      h("i", { class: `proj-session-dot shape ${shape} ${TONES[shape]}`, "aria-hidden": "true" }),
-      h("span.proj-session-title", null, pin && "★ ", draft && h("small", null, "Draft · "), fresh ? h("b", null, "● ", label) : label),
-      status === "asking" && h("span.badge", null, "asks you"),
+      glyph(shape, ` ${TONES[shape]} proj-session-dot`),
+      h("span.proj-session-title", null, pane?.number && `${pane.number} · `, pin && "★ ", draft && h("small", null, tr("Draft"), " · "), fresh ? h("b", null, "● ", label) : label,
+        extra && h('span.proj-session-meta.quiet', null, extra)),
+      status === "asking" && h("span.badge", null, tr("asks you", "답변 필요")),
       status === "compacting" && h("span.proj-session-meta", null, word),
-      extra && h("span.proj-session-meta.quiet", null, extra),
       pane?.project && h("span.split-project", { title: s.directory || pane.project }, pane.project)),
     !duplicate && !s.twice && sessionMenu && h("button.session-more", {
-      type: "button", title: tr("Session actions"), "aria-label": `${tr("Session actions")}: ${label}`, "aria-haspopup": "dialog",
+      type: "button", title: tr("Session actions"), "aria-label": `${tr("Session actions")}: ${target}`, "aria-haspopup": "dialog",
       "aria-expanded": String(sessionMenu.id === s.id), onclick: (event) => sessionMenu.open(s, label, event.currentTarget) }, icon("more")),
     !pane && !current && !duplicate && !s.twice && s.boot && sessionMenu?.split && h("button.session-split", {
-      type: "button", title: tr("Open side by side", "나란히 열기"), "aria-label": `${tr("Open side by side", "나란히 열기")}: ${label}`,
+      type: "button", title: tr("Open side by side", "나란히 열기"), "aria-label": `${tr("Open side by side", "나란히 열기")}: ${target}`,
       onclick: () => sessionMenu.split(s) }, "＋"));
 }
 
 /// Nested session links under a project: open for the active project or active sessions,
 /// and folded compactly when there are multiple inactive ones.
-function projectSessions(p, all = [], { activeProject, currentSessionId, hasDraft, sessionMenu }) {
+function projectSessions(p, all = [], { activeProject, currentSessionId, hasDraft, sessionMenu, jump }) {
   if (!all.length) return null;
 
+  const namesakes = matchingTitles(all, s => sessionLabel(s, p));
   const current = (s) => activeProject && s.id === currentSessionId;
   const rank = (s) => pinned(s.id) ? -1 : unread(s) && s.state === "idle" ? 2 : SESSION_RANK[sessionState(s)] ?? 2;
   const sorted = all.toSorted((a, b) => rank(a) - rank(b) || (b.last?.at ?? 0) - (a.last?.at ?? 0));
@@ -215,18 +252,20 @@ function projectSessions(p, all = [], { activeProject, currentSessionId, hasDraf
   const n = activeProject ? 3 : 0;
   direct.push(...idle.splice(0, idle.length <= n + 1 ? idle.length : n));
   const hidden = all.length - shown.length;
-  const key = `sessions-${direct.length ? "more" : "fold"}:${p.id}`;
-  const list = (rows) => h("ul.proj-sessions", { "aria-label": `Sessions in ${p.name}` }, rows.map((s) =>
-    sessionItem(s, p, current(s), all.some((other) => other !== s && other.id === s.id), hasDraft?.(s.id), sessionMenu)));
+  const key = `sessions-${direct.length ? "more" : "fold"}:${p?.id ?? 'unassigned'}`;
+  const list = (rows) => h("ul.proj-sessions", { "aria-label": p ? `Sessions in ${p.name}` : tr('Other sessions', '기타 세션') }, rows.map((s) =>
+    sessionItem(s, p, current(s), all.some((other) => other !== s && other.id === s.id), hasDraft?.(s.id), sessionMenu, null, namesakes.has(s))));
   return [direct.length > 0 && list(direct),
     idle.length > 0 && h("details", { class: direct.length ? "proj-sessions-more" : "proj-sessions-fold", "data-key": key, open: unfolded.get(key) },
       h("summary", { onclick: (e) => remember(key, !e.currentTarget.parentNode.open) },
         direct.length ? `More sessions (${count(idle.length)})` : some(idle.length, "idle session")), list(idle)),
-    hidden > 0 && h("a.proj-sessions-all", { href: to.project(p.id) }, `${count(hidden)} more on project page`)];
+    hidden > 0 && (p ? h("a.proj-sessions-all", { href: to.project(p.id) }, `${count(hidden)} more on project page`)
+      : h('button.proj-sessions-all', { type: 'button', onclick: jump }, tr('Find session', '세션 찾기')))];
 }
 
 const FOLDS = "oms-projs-collapsed";
 const collapsed = new Set();
+let activeOnly = false;
 try {
   const raw = localStorage.getItem(FOLDS);
   const ids = raw && raw.length <= 24000 && JSON.parse(raw);
@@ -241,21 +280,28 @@ function activity(p, list) {
   const by = Map.groupBy(list, sessionState);
   const labels = [...by].map(([state, items]) => `${items.length} ${known(state)}`);
   if (runs) labels.push(some(runs, "run"));
-  const shape = by.has("asking") ? "diamond" : by.has("busy") ? "bang" : runs || by.has("working") || by.has("compacting") ? "half" : "ring";
+  const status = ['asking', 'busy', 'compacting', 'working'].find(key => by.has(key));
+  const shape = status ? STATES[status][1] : runs ? 'half' : 'ring';
   const label = labels.join(", ");
-  return h("span.proj-status", { title: label, "aria-label": label }, h("i", { class: `shape ${shape} ${TONES[shape]}`, "aria-hidden": "true" }), list.length);
+  return h("span.proj-status", { title: label, "aria-label": label }, glyph(shape, ` ${TONES[shape]}`), list.length);
 }
 
 /// The projects in the sidebar; `current` is the one that the page is about.
 export function sidebar(projects = [], current = null, session = false, currentSessionId = null, add = null) {
-  const open = new Map();
-  if (projects.length) for (const s of use("/sessions").data?.sessions ?? []) {
-    if (!s?.id || (add?.panes?.has(s) && !add.nested.has(s.project_id))) continue;
+  const open = new Map(), live = new Set();
+  for (const s of use("/sessions").data?.sessions ?? []) {
+    if (!s?.id) continue;
+    live.add(s.project_id);
+    // Shared panes already have a row, but their projects still have open sessions.
+    if (add?.panes?.has(s) && add.sharedIds?.has(s.id)) continue;
     if (!open.has(s.project_id)) open.set(s.project_id, []);
     open.get(s.project_id).push(s);
   }
-  const groups = Map.groupBy(projects, (p) => p.pinned ? "Pinned" : p.id !== current && p.idle_temporary === true && !open.has(p.id) ? "Temporary" : "Other");
+  const active = projects.filter(p => p.id === current || live.has(p.id) || p.waiting > 0 || p.now?.counts.running > 0 || p.now?.counts.waiting > 0);
+  const visible = activeOnly && active.length ? active : projects;
+  const groups = Map.groupBy(visible, (p) => p.pinned ? "Pinned" : p.id !== current && p.idle_temporary === true && !live.has(p.id) ? "Temporary" : "Other");
   const byName = Map.groupBy(projects, (p) => p.name);
+  const byId = new Set(projects.map(p => p.id));
   const ids = projects.filter((p) => open.has(p.id)).map((p) => p.id);
   const fold = (keys, close) => {
     for (const id of keys) {
@@ -267,9 +313,15 @@ export function sidebar(projects = [], current = null, session = false, currentS
     add?.redraw?.();
   };
   const expand = ids.every((id) => collapsed.has(id));
-  const header = (ids.length > 0 || add?.panes?.size) && h("header.projs-head", { "data-key": "projs-head" }, h("span.projs-title", null, tr("Projects")),
-    ids.length > 0 && h("button.projs-act", { type: "button", onclick: () => fold(ids, () => !expand) }, expand ? tr("Expand all", "모두 펼치기") : tr("Collapse all", "모두 접기")),
-    ids.length > 1 && ids.includes(current) && h("button.projs-act", { type: "button", title: "Expand only the current project", onclick: () => fold(ids, (id) => id !== current) }, tr("Current only", "현재만")));
+  const action = (glyph, label, onclick) => h("button.projs-act", { type: "button", title: label, "aria-label": label, onclick }, icon(glyph), h("span.sr-only", null, label));
+  const header = projects.length > 0 && h("header.projs-head", { "data-key": "projs-head" },
+    h("span.projs-title", null, tr("Projects"), h("span.num", null, count(visible.length))),
+    (activeOnly || (active.length > 0 && active.length < projects.length)) && h("button.projs-filter", {
+      type: "button", "aria-pressed": String(activeOnly), title: tr("Current project, open sessions, running or queued jobs and decisions", "현재 프로젝트 · 열린 세션 · 실행 중 · 작업 대기 · 결정 대기"),
+      onclick: () => { activeOnly = !activeOnly; add?.redraw?.(); },
+    }, active.length ? tr("Active", "활성") : tr("Active 0 · All shown", "활성 0 · 전체 표시")),
+    ids.length > 1 && ids.includes(current) && action("current", tr("Current only", "현재만"), () => fold(ids, (id) => id !== current)),
+    ids.length > 0 && action(expand ? "unfoldAll" : "foldAll", expand ? tr("Expand all", "모두 펼치기") : tr("Collapse all", "모두 접기"), () => fold(ids, () => !expand)));
   const onSession = Boolean(session || currentSessionId);
   const link = (p) => {
     const list = open.get(p.id) ?? [];
@@ -296,34 +348,61 @@ export function sidebar(projects = [], current = null, session = false, currentS
       !shut && projectSessions(p, rest, { activeProject, currentSessionId, hasDraft: add?.hasDraft, sessionMenu: add?.sessionMenu }));
   };
   const away = groups.get("Temporary");
+  // A Pi outside the project list still has a live conversation and its own actions.
+  const unassigned = [...open].filter(([id]) => !byId.has(id)).flatMap(([, rows]) => rows);
   return h("nav.projs", { "aria-label": "Projects" }, header,
     ["Pinned", "Other"].map((name) => groups.has(name) && [groups.has("Pinned") && h("span.projs-group", { "data-key": `group:${name}` }, tr(name, name === "Pinned" ? "고정" : "기타")), groups.get(name).map(link)]),
-    away && h("details", { "data-key": "temporary" }, h("summary", null, `Temporary (${away.length})`), away.map(link)));
+    away && h("details", { "data-key": "temporary" }, h("summary", null, `Temporary (${away.length})`), away.map(link)),
+    unassigned.length > 0 && h('div', { 'data-key': 'unassigned-sessions' },
+      h('span.projs-group', null, tr('Other sessions', '기타 세션')),
+      projectSessions(null, unassigned, { activeProject: unassigned.some(s => s.id === currentSessionId), currentSessionId,
+        hasDraft: add?.hasDraft, sessionMenu: add?.sessionMenu, jump: add?.jump })));
+}
+
+// An ID can outlive its Pi, and two live processes can share it.
+export function sameSession(s, sessions) {
+  if (!s.id || s.twice) return null;
+  const matches = sessions?.filter(n => n.id === s.id);
+  if (matches?.length !== 1) return null;
+  const [n] = matches;
+  return !n.twice && n.boot === s.boot && n.pid === s.pid && n.project_id === s.project_id ? n : null;
 }
 
 /// Search a snapshot: live updates must not move the selection underneath Enter.
-export function quickSwitch(dialog, links, projects = [], sessions = [], hasDraft, { recent = [], current, commands = [], available = true, stale = false } = {}) {
+export function quickSwitch(dialog, links, projects = [], sessions = [], hasDraft, { recent = [], current, visitSession, commands = [], shelf, available = true, stale = false, latest = () => sessions } = {}) {
   const names = new Map(projects.map((p) => [p.id, p.name]));
   let scope = "all";
   const attention = h("small"), total = h("small.jump-total", { role: "status" });
   const filters = [["all", tr("All", "전체")], ["recent", tr("Recent", "최근")], ["attention", tr("Unread or asking", "안 읽음·질문")],
     ["busy", tr("Active", "진행 중")], ["draft", tr("Drafts", "초안")], ["pin", tr("Pinned", "고정")]];
-  if (commands.length) filters.push(["command", tr("Tools", "도구")]);
+  const asking = sessions.filter(s => s.state === 'asking' && !s.twice);
+  const next = visitSession && asking.length ? asking[(asking.findIndex(s => s.id === current) + 1) % asking.length] : null;
+  const notice = h('small.jump-notice', { role: 'status' });
+  if (commands.length || shelf || next) filters.push(["command", tr("Tools", "도구")]);
   const choices = [
     ...sessions.toSorted((a, b) => pinned(b.id) - pinned(a.id) || (b.last?.at ?? 0) - (a.last?.at ?? 0)).map((s) => ({
       href: to.session(s.id), name: s.name?.trim() || gist(s.last?.text ?? "") || s.terminal || "Conversation",
-      detail: [pinned(s.id) && tr("Pinned", "고정"), unread(s) && tr("Unread", "읽지 않음"), hasDraft?.(s.id) && tr("Draft"), names.get(s.project_id) || s.directory, s.twice && `PID ${s.pid}`].filter(Boolean).join(" · "),
-      id: s.id, recent: recent.includes(s.id), attention: s.state === "asking" || unread(s),
+      detail: [pinned(s.id) && tr("Pinned", "고정"), unread(s) && tr("Unread", "읽지 않음"), hasDraft?.(s.id) && tr("Draft"), names.get(s.project_id) || s.directory].filter(Boolean).join(" · "),
+      id: s.id, session: s, recent: recent.includes(s.id), attention: s.state === "asking" || unread(s),
       busy: ["working", "compacting", "busy"].includes(sessionState(s)), draft: hasDraft?.(s.id), pin: pinned(s.id),
       status: sessionState(s), image: "sessions", other: `session ${s.model ?? ""} ${s.id} ${s.terminal ?? ""} ${s.last?.text ?? ""}`,
     })),
+    ...(shelf ? [{ image: 'file', name: tr('Manage drafts', '초안 관리'), other: 'Manage drafts', detail: shelf.detail, command: true, draft: shelf.extra, run: shelf.run }] : []),
+    ...(next ? [{ image: 'sessions', name: tr('Next question', '다음 답변 필요'), detail: next.name || next.id,
+      command: true, session: next, other: 'Next question', run: () => visitSession(next.id) }] : []),
     ...commands.map(([image, name, run, detail]) => ({ image, name: tr(name), other: name, command: true, run, detail })),
     ...links.map(([href, name, key]) => ({ href, name: tr(name), other: name, detail: tr("Page", "페이지"), key, image: name === "Overview" ? "home" : name.toLowerCase() })),
     ...projects.map((p) => ({ href: to.project(p.id), name: known(p.name), detail: p.root || "Project", image: "projects", other: "project" })),
   ];
+  for (const c of choices) c.title = searchText(clean(c.name));
+  const titles = Map.groupBy(choices.filter(c => c.id), c => c.title);
   for (const c of choices) {
+    if (c.id && (c.session.twice || titles.get(c.title).length > 1)) {
+      const s = c.session;
+      c.detail = [s.twice && tr('Duplicate ID', '중복 ID'), s.pid ? `PID ${s.pid}` : s.id, c.detail, s.model].filter(Boolean).join(' · ');
+    }
     if (c.id && c.id === current) c.detail = [tr("Current", "현재"), c.detail].filter(Boolean).join(" · ");
-    c.search = clean([c.name, c.detail, c.status, c.other].join(" ")).toLowerCase();
+    c.search = searchText(clean([c.title, c.detail, c.status, c.other].join(" ")));
   }
   quickList(dialog, {
     label: tr("Quick switch"), placeholder: tr("Search OMS…", "OMS 검색…"), emptyText: tr("No matches. Change the filter or search.", "결과가 없습니다. 필터나 검색어를 바꿔보세요."),
@@ -339,14 +418,14 @@ export function quickSwitch(dialog, links, projects = [], sessions = [], hasDraf
         filters.map(([value, label]) => h("option", { value }, label)));
       const buttons = filters.map(([key, label]) => h("button", { type: "button", "data-scope": key,
         "aria-pressed": String(scope === key), onclick: () => choose(key) }, label, key === "attention" && attention));
-      return h("div.jump-filters", { role: "group", "aria-label": name }, buttons, compact, total,
-        (!available || stale) && h("small.jump-notice", { role: "status" }, !available
-          ? tr("Session list unavailable. Reopen after connecting.", "세션 목록을 불러오지 못했습니다. 연결 후 다시 여세요.")
-          : tr("Showing saved session status. Reopen after reconnecting.", "마지막 세션 상태입니다. 다시 연결한 뒤 열어 주세요.")));
+      return h("div.jump-filters", { role: "group", "aria-label": name }, buttons, compact, total, notice);
     },
     search(query) {
       const words = query.split(/\s+/).slice(0, 12);
-      const rank = (c) => c.name.toLowerCase() === query ? 0 : c.name.toLowerCase().startsWith(query) ? 1 : 2;
+      notice.textContent = !available ? tr('Session list unavailable. Reopen after connecting.', '세션 목록을 불러오지 못했습니다. 연결 후 다시 여세요.')
+        : stale ? tr('Showing saved session status. Reopen after reconnecting.', '마지막 세션 상태입니다. 다시 연결한 뒤 열어 주세요.') : '';
+      // Searching for “draft” still puts the actual chat before the management command.
+      const rank = (c) => c.id && searchText(c.id) === query ? -1 : c.title === query ? 0 : c.run === shelf?.run && c.command ? 3 : c.title.startsWith(query) ? 1 : c.title.includes(query) ? 2 : 3;
       const order = (c) => c.id === current ? recent.length : recent.indexOf(c.id);
       const hits = choices.filter((c) => words.every((w) => c.search.includes(w)));
       const waiting = hits.filter((c) => c.attention).length;
@@ -356,16 +435,29 @@ export function quickSwitch(dialog, links, projects = [], sessions = [], hasDraf
       const n = count(matches.length);
       total.className = matches.length <= 40 && (matches.length || !hits.length) ? "jump-total brief" : "jump-total";
       total.textContent = matches.length > 40 ? tr(`First 40 of ${n} · Refine search`, `${n}건 중 첫 40건 · 검색어를 더 입력하세요`)
-        : !matches.length && hits.length ? tr(`${count(hits.length)} in All`, `전체에서 ${count(hits.length)}건`) : tr(`${n} results`, `결과 ${n}건`);
+        : !matches.length && hits.length ? tr(`${count(hits.length)} in All`, `전체에서 ${count(hits.length)}건`) : tr(some(matches.length, 'result'), `결과 ${n}건`);
       return matches.sort((a, b) => rank(a) - rank(b) || (scope === "recent" ? order(a) - order(b) : 0)).slice(0, 40);
     },
     render: (c) => [icon(c.image), h("span", null, h("b", null, c.name), h("small", null, c.detail)), c.status ? state(c.status) : c.key && h("kbd", null, `g ${c.key}`)],
-    open: (c) => { if (c.command) c.run(); else location.hash = c.href; },
+    valid(c) {
+      if (!c.session) return true;
+      const now = sameSession(c.session, latest());
+      if (now && (!c.command || now.state === 'asking')) return true;
+      notice.textContent = c.session.twice ? tr('Open in two Pi processes. Close one in Pi.', 'Pi 두 곳에서 열려 있습니다. 한쪽을 닫아 주세요.')
+        : now ? tr('Question ended. Reopen to update.', '질문이 끝났습니다. 다시 열어 주세요.')
+        : tr('Session changed or ambiguous. Reopen to update.', '세션이 바뀌었거나 구분할 수 없습니다. 다시 열어 주세요.');
+      return false;
+    },
+    open: (c) => {
+      if (c.command) c.run();
+      else if (c.id && visitSession) visitSession(c.id);
+      else location.hash = c.href;
+    },
   });
 }
 
 /// The keyboard and focus rules are the same for switching pages and finding messages.
-export function quickList(dialog, { label, placeholder, emptyText, search, render, open, tools }) {
+export function quickList(dialog, { label, placeholder, emptyText, search, render, open, tools, valid }) {
   dialog.setAttribute("aria-label", label);
   let at = 0, matches = [];
   const list = h("div.quick-list", { id: "destinations", role: "listbox", "aria-label": label });
@@ -376,7 +468,10 @@ export function quickList(dialog, { label, placeholder, emptyText, search, rende
     dialog.close();
     if (field && document.activeElement === field) field.setSelectionRange(...caret);
   };
-  const go = (c) => { close(); open(c, input.value.trim().toLowerCase()); };
+  const go = (c) => {
+    if (valid && !valid(c)) return;
+    close(); open(c, searchText(input.value.trim()));
+  };
   const select = (index) => {
     list.children[at]?.setAttribute("aria-selected", "false");
     at = index;
@@ -388,7 +483,7 @@ export function quickList(dialog, { label, placeholder, emptyText, search, rende
   };
   const empty = h("p.quiet", { role: "status" }, emptyText);
   const filter = () => {
-    const query = input.value.trim().toLowerCase();
+    const query = searchText(input.value.trim());
     matches = search(query);
     list.replaceChildren(...matches.map((c, i) => h("div.destination", { id: `dest-${i}`, role: "option", onclick: () => go(c) }, render(c, query))));
     empty.hidden = !!matches.length;
@@ -428,20 +523,27 @@ export const jobName = (j) => /(?:^|\s)(?:--job-name[= ]|-J ?)([^\s-]\S*)/.exec(
   || (first(j.task) || "").replace(/^(?:-\S+\s+)+/, "").replace(/^[-\u2026]\S*$/, "") || (j.job ? `Job ${j.job}` : j.id);
 const sentence = (text) => clean(text).replace(/^./u, (c) => c.toUpperCase());
 /// What OMS started on other machines, as it last heard, with the reason where one waits or failed.
-const jobRow = (j) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
+const jobRow = (j, project) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
   lead: tile(j.project_id), text: h("b", null, jobName(j)),
-  meta: [h("span.name", null, j.machine), j.job && !j.why?.includes(`job ${j.job}`) && `job ${j.job}`, h("span", null, "sent ", when(j.started_at)),
-    j.live && h("span.seen", null, "seen ", when(j.seen_at)), j.why && h("span.why", null, sentence(j.why))],
+  meta: [project && h('span', { title: project }, project), h("span.name", null, j.machine),
+    j.job && !j.why?.includes(`job ${j.job}`) && tr(`job ${j.job}`, `작업 ${j.job}`), h("span", null, tr('sent ', '제출 '), when(j.started_at)),
+    j.live && h("span.seen", null, tr('seen ', '기록 '), when(j.seen_at)), j.why && h("span.why", null, sentence(j.why))],
   side: state(j.phase),
 });
-export const jobTable = (jobs) => h("div.rows", null, jobs.toSorted((a, b) => Boolean(b.live) - Boolean(a.live)).map(jobRow));
+export function jobLimit({ jobs, jobs_total: total, jobs_live: live }) {
+  if (!(total > jobs.length)) return null;
+  const missing = live - jobs.filter(j => j.live).length;
+  return h("p.note.quiet", null, tr(`Loaded ${count(jobs.length)} of ${count(total)} saved jobs.`, `저장된 작업 ${count(total)}개 중 ${count(jobs.length)}개 불러옴.`),
+    missing > 0 && h("strong", null, " ", tr(`${some(missing, "unfinished job")} not shown.`, `미종료 작업 ${count(missing)}개가 더 있습니다.`)));
+}
+export const jobTable = (jobs, names) => h("div.rows", null, jobs.toSorted((a, b) => Boolean(b.live) - Boolean(a.live)).map(j => jobRow(j, names?.get(j.project_id))));
 
 /// How a machine stood when OMS last heard of it. An answer from then says nothing of now, and
 /// Tailscale is named only where it came later and speaks against it.
 export function stands({ state: name, last, tailscale: t }) {
   const at = typeof last?.at === "number" && when(last.at);
-  const against = { offline: "offline on Tailscale ", replaced: "another device has its Tailscale name " }[t?.state];
-  return h("span.stands", null, last?.state === "available" ? mark("ring", ["answered ", at]) : [state(name), at && [" ", at]],
+  const against = { offline: tr("offline on Tailscale ", "Tailscale 오프라인 "), replaced: tr("another device has its Tailscale name ", "Tailscale 이름이 다른 기기에 할당됨 ") }[t?.state];
+  return h("span.stands", null, last?.state === "available" ? mark("ring", [tr("answered ", "응답 "), at]) : [state(name), at && [" ", at]],
     against && !(t.at <= last?.at) && [", ", against, typeof t.at === "number" && when(t.at)]);
 }
 
@@ -455,10 +557,10 @@ export const lastly = (s) => s.last && [s.last.kind === "user" && h("span.quiet"
 export const model = (s) => h("span", { title: known(s.model) }, String(known(s.model)).split("/").at(-1));
 
 /// An open conversation of Pi, with the name of its project where the page does not say it.
-export const sessionRow = (s, where, split) => line("a.row.session", { class: `${where ? "" : "alone"}${split?.picked ? " picked" : ""}`, href: to.session(s.id), onclick: split?.onclick, "data-key": `${s.id} ${s.pid}`, title: s.directory }, {
+export const sessionRow = (s, where, split, namesake = false) => line("a.row.session", { class: `${where ? "" : "alone"}${split?.picked ? " picked" : ""}`, href: to.session(s.id), onclick: split?.onclick, "data-key": `${s.id} ${s.pid}`, title: s.directory }, {
   lead: where && tile(s.project_id, where),
-  text: [h("b", null, s.name || where || tr("Conversation", "이름 없는 세션")), (s.name || !where) && where && h("span.quiet", null, ` ${where}`)],
-  meta: [split?.chip, s.last && h("span.last", null, lastly(s)), model(s), !split && s.terminal && `terminal ${s.terminal}`],
+  text: [h("b", null, split?.number && `${split.number} · `, s.name || where || tr("Conversation", "이름 없는 세션")), (s.name || !where) && where && h("span.quiet", null, ` ${where}`)],
+  meta: [namesake && s.pid && `PID ${s.pid}`, split?.chip, s.last && h("span.last", null, lastly(s)), model(s), !split && s.terminal && `terminal ${s.terminal}`],
   side: [state(sessionState(s)), s.last?.at > 0 && h("span.age", null, when(s.last.at))],
 });
 /// Whether Pi can be started in the directory of a project.
@@ -517,9 +619,10 @@ export function agentModel(run) {
     served && model && model !== served && h("span.agent-selected.quiet", null, `Selected: ${model}`));
 }
 
+export const patchLabel = run => run.undecided ? tr("patch to review") : decision(run);
 export function runRow(run) {
   const isCommand = command(run);
-  const said = run.undecided ? "patch to review" : decision(run);
+  const said = patchLabel(run);
   const machine = run.remote?.machine;
   const who = isCommand ? (machine ? `on ${machine}` : "on this computer") : [
     agentModel(run), run.served_mismatch && h("span.tag.warn", null, "vendor mismatch"),
@@ -554,14 +657,15 @@ export function troubles(items) {
 
 export function waitingRow(item, named = true) {
   // What is no run waits in its project, whose own page needs no way there.
-  const where = item.run ? to.run(item.run) : named && item.project_id ? to.project(item.project_id) : null;
+  const where = item.run || named ? to.waiting(item) : null;
   const why = item.why && ![item.kind, "unknown", item.kind === "timed_out" && "timeout"].includes(item.why) && ` (${item.why.replaceAll("_", " ")})`;
-  return line(where ? "a.row.wait" : "div.row.wait", { class: named ? "" : "alone", href: where, "data-key": `${item.kind} ${item.run || item.project_id || item.project}` }, {
+  return line(where ? "a.row.wait" : "div.row.wait", { class: named ? "" : "alone", href: where, "data-key": item.run ? `${item.kind} ${item.run}` : null }, {
     lead: named && tile(item.project_id, item.project),
-    // What to do says itself beside a task: a patch is there to be reviewed.
-    text: item.task ? first(item.task) : [item.next, why],
-    meta: [named && h("span.name", null, known(item.project)), item.task && why && h("span", null, why.slice(2, -1))],
-    side: [state(item.kind), h("span.age", null, when(item.at))],
+    text: item.task ? first(item.task) : [tr(item.next), why],
+    meta: [named && h("span.name", null, known(item.project)),
+      where && item.task && item.next && item.kind !== "patch_review" && h("span.wait-next", null, tr(item.next)),
+      item.task && why && h("span", null, why.slice(2, -1))],
+    side: [item.task && item.kind === "patch_review" && item.next ? mark("diamond", tr(item.next)) : state(item.kind), h("span.age", null, when(item.at))],
   });
 }
 
@@ -570,7 +674,7 @@ const PRESENCE = { gone: "directory gone", unreachable: "unreachable", unknown: 
 /// The conversations of Pi that are open in a project and, with a state, those that are in it.
 export const openIn = (p, state) => use("/sessions").data?.sessions.filter((s) => s.project_id === p.id && (!state || s.state === state)) ?? [];
 
-const PI = { asking: ["diamond", "Pi asks"], compacting: ["half", "Pi is compacting context"], working: ["half", "Pi works"], busy: ["bang", "Pi is busy"], idle: ["ring", "Pi is idle"] };
+const PI = { asking: 'Pi asks', compacting: 'Pi is compacting context', working: 'Pi works', busy: 'Pi is busy', idle: 'Pi is idle' };
 /// What goes on in a project: its Pi, what is at work or waits for a place, and what failed.
 export function doing(p) {
   const c = p.now?.counts;
@@ -579,7 +683,7 @@ export function doing(p) {
   const failed = (c?.failed || 0) + (c?.commands_failed || 0);
   const all = [
     // Until its Pi was asked, or where that failed, nobody knows.
-    pi ? mark(...PI[pi]) : !use("/sessions").data && mark("query", "Pi unknown"),
+    pi ? state(pi, tr(PI[pi])) : !use("/sessions").data && mark("query", "Pi unknown"),
     c?.running > 0 && mark("half", some(c.running, "run")), c?.waiting > 0 && mark("ring", `${count(c.waiting)} queued`),
     failed > 0 && mark("cross", `${count(failed)} failed in 24h`),
   ].filter(Boolean);
@@ -614,7 +718,7 @@ function remains(q) {
   const over = reset !== null && reset <= now();
   return { over, reset, left: over ? null : left, words: over || left === null ? "unknown" : `${left > 0 && left < 1 ? "<1" : Math.floor(left)}%` };
 }
-const gauge = (q, left) => left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": `${q.login} ${q.window}, left` });
+const gauge = (q, left) => left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": tr(`${q.login} ${q.window}, left`, `${q.login} ${q.window} 잔여량`) });
 
 /// A reading as old as this says when it was made.
 const STALE = 1800;
@@ -622,6 +726,7 @@ const STALE = 1800;
 function login(name, plans, compact = false) {
   const all = plans.map((q) => ({ q, ...remains(q) })).sort((a, b) => (a.left ?? 101) - (b.left ?? 101));
   const oldest = Math.min(...plans.map((q) => q.last_at));
+  const kept = plans.some(q => q.kept);
   let rows = all;
   if (compact) {
     // Show actual buckets, not an average of unrelated model groups.
@@ -632,17 +737,31 @@ function login(name, plans, compact = false) {
   }
   const hidden = compact ? all.filter((r) => !rows.includes(r)) : [];
   const label = tr(`Show all ${all.length} limits for ${name}`, `${name} 한도 ${all.length}개 모두 보기`);
-  return h("article.login", { "data-key": name }, h("h3", null, name, now() - oldest > STALE && h("span.age", null, "read ", when(oldest)),
-    hidden.length > 0 && h("button.more-limits", { type: "button", title: label, "aria-label": label, "data-low": hidden.some((r) => r.left !== null && r.left < 15),
-      onclick: () => sheet(tr("All plan limits", "전체 구독 한도"), login(name, plans)) }, `+${hidden.length}`)),
-    rows.map(({ q, over, reset, left, words }) => h("div.window", { "data-key": q.window, title: reset === null ? "no reset known" : `${over ? "reset" : "resets"} ${stamp(reset).slice(0, 16)}` },
+  return h("article.login", { "data-key": name }, h("h3", null, compact ? h("span.plan-name", { title: name }, name) : name,
+    (kept || now() - oldest > STALE) && h("span.age", null, kept ? tr("saved ", "저장 ") : tr("read ", "확인 "), when(oldest)),
+    compact && h("button.more-limits", { type: "button", title: label, "aria-label": label, "data-low": hidden.some((r) => r.left !== null && r.left < 15),
+      onclick: () => sheet(tr("All plan limits", "전체 구독 한도"), planDetail(name, { plans })) }, hidden.length ? `+${hidden.length}` : icon("expand"))),
+    rows.map(({ q, over, reset, left, words }) => h("div.window", { "data-key": q.window, title: reset === null ? tr("no reset known", "초기화 시각 미상")
+      : `${over ? tr("reset", "초기화 시각 지남") : tr("resets", "초기화 예정")} ${stamp(reset).slice(0, 16)}` },
       h("span.name", { title: q.window }, q.window), gauge(q, left) || h("span"), h("span.num", null, left === null ? tr("unknown", "미확인") : words), h("span.age", null, reset !== null && (over ? tr("reset", "초기화") : age(reset))))));
+}
+
+export function planDetail(name, data, error) {
+  const rows = data?.plans?.filter(q => q.login === name);
+  return h("div", { "data-plan": name },
+    error && note("warn", tr("Could not refresh: ", "새로고침 실패: "), error.message),
+    rows?.length ? login(name, rows) : empty(tr(`Remaining quota unknown: ${name}.`, `남은 한도 미확인: ${name}.`)));
 }
 
 export const logins = (all, compact = false) => h("div.logins", null, [...new Set(all.map((q) => q.login))].map((name) => login(name, all.filter((q) => q.login === name), compact)));
 
+// Rounding up would overstate a lower bound.
+export function tokenAmount(n, incomplete) {
+  if (!Number.isFinite(n)) return tr("unknown", "미확인");
+  return incomplete ? `${tr("at least ", "최소 ")}${count(n)}` : short(n);
+}
+
 export function tokens(u) {
   if (!u) return null;
-  const least = (n, open) => `${open ? "at least " : ""}${short(n)}`;
-  return `${least(u.input_tokens, u.input_incomplete)} in, ${least(u.output_tokens, u.output_incomplete)} out`;
+  return `${tokenAmount(u.input_tokens, u.input_incomplete)} in, ${tokenAmount(u.output_tokens, u.output_incomplete)} out`;
 }

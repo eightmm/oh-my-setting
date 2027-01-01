@@ -12,7 +12,19 @@ export function clean(text) {
     .replace(UNSEEN, (c) => `<U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, "0")}>`);
 }
 
-const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown", "ondragstart", "ondragend", "ondragover", "ondragleave", "ondrop", "onbeforetoggle"];
+const ON = ["onclick", "oninput", "onchange", "onsubmit", "onkeydown", "ondragstart", "ondragend", "ondragover", "ondragleave", "ondrop", "onbeforetoggle", "ontoggle"];
+
+// Move focus within a button group. Only Enter/Space or a click changes selection.
+export function tabKeys(e) {
+  if (e.isComposing || e.keyCode === 229 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || !["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
+  const items = [...e.currentTarget.querySelectorAll("button[aria-pressed]")].filter(b => b.offsetWidth && !b.disabled);
+  if (!items.includes(e.target)) return;
+  e.preventDefault(); e.stopPropagation();
+  const step = e.key === "ArrowLeft" ? -1 : 1;
+  const next = items[e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 : (items.indexOf(e.target) + step + items.length) % items.length];
+  next.focus({ preventScroll: true });
+  next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
 
 /// h("a.row", {href}, "text", node, null): null and false are left out.
 export function h(what, attrs, ...children) {
@@ -53,6 +65,9 @@ const ICONS = {
   reuse: "M10 5l-6 6 6 6M4 11h9q7 0 7 8",
   inbox: "M4 13l3-8h10l3 8v6H4zM4 13h5l1 3h4l1-3h5",
   projects: "M3 6h6l2 2h10v11H3z",
+  spinWork: "M12 3a9 9 0 1 1-9 9M4 8l1-2",
+  compressCtx: "M4 3l5 5H4m5 0V3m11 0-5 5h5m-5 0V3M4 21l5-5H4m5 0v5m11 0-5-5h5m-5 0v5M4 12h16",
+  busyWait: "M5 3h14M5 21h14M7 3v4l5 5 5-5V3M7 21v-4l5-5 5 5v4",
   file: "M5 3h9l5 5v13H5zM14 3v6h5M9 13h6M9 17h5",
   machines: "M4 4h16v7H4zM4 13h16v7H4zM7.5 7.5h.01M7.5 16.5h.01",
   clusters: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
@@ -65,9 +80,15 @@ const ICONS = {
   contrast: "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18v18M15 5v14m3-11v8",
   terminal: "M3 4h18v16H3zM7 9l3 3-3 3M13 15h4",
   close: "M6 6l12 12M6 18L18 6",
+  plus: "M5 12h14M12 5v14",
   expand: "M9 4H4v5M15 4h5v5M4 15v5h5M20 15v5h-5",
+  foldAll: "M7 4l5 5 5-5M7 20l5-5 5 5",
+  unfoldAll: "M7 9l5-5 5 5M7 15l5 5 5-5",
+  current: "M12 2v4m0 12v4M2 12h4m12 0h4M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0M14 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
   restore: "M4 9h5V4M20 9h-5V4M9 20v-5H4M15 20v-5h5",
   more: "M5 12h.01M12 12h.01M19 12h.01",
+  adjust: "M3 7h4m4 0h10M3 17h10m4 0h4M11 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
+  pause: "M8 5v14M16 5v14",
   rename: "M4 16L16 4l4 4L8 20H4zM13 7l4 4M12 20h8",
   power: "M12 3v9M7 5a9 9 0 1 0 10 0",
   trash: "M4 6h16M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7",
@@ -130,22 +151,23 @@ export function morph(have, want) {
 // Settings and the shell toolbar edit the same browser preference, even in full screen.
 const STEPS = [0.85, 0.95, 1, 1.1, 1.25, 1.4];
 const sizes = {};
-function applySize(key, size) {
-  sizes[key] = size;
-  document.documentElement.style.setProperty(`--${key}-scale`, String(size));
+function applySize(key) {
+  document.documentElement.style.setProperty(`--${key}-scale`, String(sizes[key]));
 }
 export function restoreSize(key) {
   let kept;
   try { kept = Number(localStorage.getItem(`oms-text-${key}`)); } catch { /* the usual size */ }
-  applySize(key, STEPS.includes(kept) ? kept : 1);
+  sizes[key] = STEPS.includes(kept) ? kept : 1;
+  applySize(key);
 }
 export function textSize(key, label, draw) {
   const change = (event) => {
     const size = Number(event.target.value);
     if (!STEPS.includes(size)) return;
-    applySize(key, size);
     try { localStorage.setItem(`oms-text-${key}`, String(size)); } catch { /* for this page only */ }
-    if (key !== "terminal") return draw();
+    sizes[key] = size;
+    if (key !== 'terminal') return draw(true, () => applySize(key));
+    applySize(key);
     for (const picker of document.querySelectorAll('select[data-size="terminal"]')) picker.value = String(size);
     dispatchEvent(new Event("oms-text-size"));
   };
@@ -179,14 +201,17 @@ export function span(secs) {
   return `${Math.floor(s / 86_400)}d ${Math.floor((s % 86_400) / 3600)}h`;
 }
 
-/// One unit is enough for an age.
-export function age(at) {
-  if (typeof at !== "number") return "unknown";
+/// Elapsed work omits the past suffix, but never turns a future date into a duration.
+export function age(at, elapsed = false) {
+  const ko = document.documentElement.lang === "ko";
+  if (!Number.isFinite(at)) return ko ? "미확인" : "unknown";
   const s = Math.round(now() - at);
   const size = Math.abs(s);
-  const text = size < 60 ? `${size}s` : size < 3600 ? `${Math.floor(size / 60)}m`
-    : size < 172_800 ? `${Math.floor(size / 3600)}h` : `${Math.floor(size / 86_400)}d`;
-  return s < 0 ? `in ${text}` : `${text} ago`;
+  const [by, unit] = size < 60 ? [1, ko ? "초" : "s"] : size < 3600 ? [60, ko ? "분" : "m"]
+    : size < 172_800 ? [3600, ko ? "시간" : "h"] : [86_400, ko ? "일" : "d"];
+  const text = `${Math.floor(size / by)}${unit}`;
+  if (s < 0) return ko ? `${text} 후` : `in ${text}`;
+  return elapsed ? text : text + (ko ? " 전" : " ago");
 }
 
 /// As much of the directories above as tells projects of one name apart, and null without any.

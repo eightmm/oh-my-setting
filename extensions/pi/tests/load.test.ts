@@ -368,6 +368,8 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		session.send({ id: "1", type: "prompt", message: "내 GPU 작업 확인해 줘" });
 		await session.until(/"type":"agent_end"/);
 		assert.match(requests[3].messages[0].content, /, oms_machines \(/);
+		assert.match(requests[3].messages[0].content, /live progress or direct checks, read logs/);
+		assert.doesNotMatch(requests[3].messages[0].content, /answer from it alone/);
 		// What a machine adds is bounded, and with nothing started there nothing connects.
 		const own = JSON.stringify(requests[4].tools.find((t: { function: { name: string } }) => t.function.name === "oms_machines"));
 		assert.ok(own.length <= 900, `${own.length} characters of the oms_machines schema`);
