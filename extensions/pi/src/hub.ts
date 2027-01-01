@@ -9,7 +9,7 @@ import * as format from "./format.ts";
 import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession, type UsageGroup } from "./protocol.ts";
 import { Diff, detail, heading, visible } from "./review.ts";
 import { fireLine, line, work } from "./schedule.ts";
-import { ICONS } from "./view.ts";
+import { ICONS, span } from "./view.ts";
 
 export const TABS = ["agents", "projects", "providers", "models", "memory", "schedules"] as const;
 /** The projects tab reads files only, so it may look again this often. */
@@ -256,7 +256,9 @@ export class Hub implements Component {
 				this.host.core.call("agent.events", { id: run.id }).then(({ events }) => events, () => []),
 			]);
 			if (this.closed || this.reader !== reader) return;
-			const head = [sofar(full), format.timeline(events)].filter(Boolean).join("\n");
+			// The last lines of the facts tell the main model what it may call.
+			const facts = sofar(full).split("\n").filter((line) => !/^(Inspect with oms_changes|Revise: oms_agents)/.test(line)).join("\n");
+			const head = [facts, format.timeline(events)].filter(Boolean).join("\n");
 			const comparison = format.workspaceComparison(workspace_comparison);
 			// The candidates hold what the route says of the chosen one and the skipped.
 			const chosen = new Set(full.candidates?.find((c) => c.outcome === "chosen")?.reasons);
@@ -267,7 +269,9 @@ export class Hub implements Component {
 			const whose = isLive(full) && full.attempts.length ? "Output of the last worker that ended:\n" : heading(full);
 			const output = body.trim() ? whose + body : isLive(full) ? "No output yet." : "No output captured.";
 			// Its row shows a short name.
-			const command = run.action === "job" ? `Command: ${format.clean(full.task).slice(0, 2000)}` : "";
+			const [word, most] = run.action === "job" ? ["Command", 2000] : ["Task", 300];
+			const task = format.clean(full.task);
+			const command = task && `${word}: ${task.slice(0, most)}${task.length > most ? "…" : ""}`;
 			reader.text = [head, command, comparison, route].filter(Boolean).join("\n") + "\n\n" + output;
 		}
 		await this.load();
@@ -458,8 +462,8 @@ export class Hub implements Component {
 			if (next?.patch) void this.load();
 		} else if (key("end", "shift+g")) {
 			this.follow = true;
-		} else if (key("tab") && !this.reader) {
-			this.tab = TABS[(TABS.indexOf(this.tab) + 1) % TABS.length] ?? "agents";
+		} else if (key("tab", "shift+tab") && !this.reader) {
+			this.tab = TABS[(TABS.indexOf(this.tab) + (key("tab") ? 1 : TABS.length - 1)) % TABS.length] ?? "agents";
 			this.top = 0;
 			this.follow = false;
 			void this.load();
@@ -483,7 +487,8 @@ export class Hub implements Component {
 			this.act(this.open("transcript"));
 		} else if (key("x") && this.tab === "agents") {
 			const id = this.reader?.run ?? this.current?.id;
-			if (id) this.act(this.cancel(id));
+			if (id && this.runs.some((r) => r.id === id && isLive(r))) this.confirming = { question: `Cancel ${id}?`, yes: "cancel", act: () => this.cancel(id) };
+			else if (id) this.act(this.cancel(id));
 		} else if (this.reader?.diff && this.host.revise && key("r")) {
 			const run = this.runs.find((r) => r.id === this.reader?.run);
 			const position = this.reader.diff.selection(this.top);
@@ -528,14 +533,20 @@ export class Hub implements Component {
 		// Superseded patches and failed checks get a warning on `a`. A verifier's patch cannot be applied.
 		const apply = run && (run.verdict === "superseded" || format.checkWarning(run) || run.of) ? "" : "a apply · ";
 		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
+		const scope = this.tab === "agents" ? [
+			this.host.session ? (this.sessionOnly ? "Started here (s)" : "All sessions (s)") : "",
+			this.only ? `in ${format.flat(this.only.name)}` : "",
+		].filter(Boolean).join("  ") : "";
+		const nav = visibleWidth(tabs) + 8 <= width ? tabs : active;
+		const shown = nav === active || visibleWidth(tabs) + visibleWidth(scope) + 8 <= width;
 		const keys = this.reader?.diff
 			? `↑↓ scroll · n/p file · ${this.host.revise && !run?.of ? "r revise · " : ""}${apply ? "f apply file · " : ""}${apply}v verdict · esc back`
 			: this.reader
-				? this.reader.run ? "↑↓ scroll · end follow · x cancel · esc back" : "↑↓ scroll · esc back"
+				? `↑↓ scroll · ${this.reader.offset === undefined ? "" : "end follow · "}${this.runs.some((r) => r.id === this.reader?.run && isLive(r)) ? "x cancel · " : ""}esc back`
 				: width < 70 && (this.tab === "models" || this.tab === "providers")
 					? width < 34 ? "↵  a  r  tab  esc" : this.tab === "models" ? "↵ info  space  a  r refresh  tab" : "↵ info  a all  r refresh  tab"
 				: this.tab === "agents"
-					? `↑↓ · ${aim ? "g pause/resume · e end goal · " : ""}${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab projects · esc ${this.only ? "all projects" : "close"}`
+					? `↑↓ · ${aim ? "g pause/resume · e end goal · " : ""}${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · ${run && isLive(run) ? "x cancel · " : ""}${this.host.session && !shown ? `s ${this.sessionOnly ? "all sessions" : "this session"} · ` : ""}tab projects · esc ${this.only ? "all projects" : "close"}`
 					: this.tab === "projects"
 						? "↑↓ · enter its runs · tab next · esc close"
 						: this.tab === "memory"
@@ -562,12 +573,7 @@ export class Hub implements Component {
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width, run)];
 		// After the body, which knows where a diff is scrolled to.
 		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
-		const scope = this.tab === "agents" ? [
-			this.host.session ? (this.sessionOnly ? "Started here (s)" : "All sessions (s)") : "",
-			this.only ? `in ${format.flat(this.only.name)}` : "",
-		].filter(Boolean).join("  ") : "";
-		const nav = visibleWidth(tabs) + visibleWidth(scope) + 8 <= width ? tabs : active;
-		const title = this.reader ? theme.fg("accent", place + this.reader.title) : nav + (scope ? `  ${theme.fg("muted", scope)}` : "");
+		const title = this.reader ? theme.fg("accent", place + this.reader.title) : nav + (scope && shown ? `  ${theme.fg("muted", scope)}` : "");
 		return [rule, ` ${theme.bold("OMS")}  ${title}`, "", ...body, "", ...foot.map((line) => ` ${line}`), rule].map((l) =>
 			truncateToWidth(l, width),
 		);
@@ -594,7 +600,7 @@ export class Hub implements Component {
 			const task = run.action === "job" || run.action === "remote" ? "" : theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
 			const code = run.exit_code ? theme.fg("error", ` exit ${run.exit_code}`) : "";
 			const stopping = this.cancelling.has(run.id) ? theme.fg("dim", " · cancel requested") : "";
-			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${format.seconds(run)}s${code}${stopping}  ${place}${task}`;
+			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${span(format.seconds(run))}${code}${stopping}  ${place}${task}`;
 		});
 		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
 		const marked = this.marked ? this.runs.find((r) => r.id === this.marked) : undefined;

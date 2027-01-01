@@ -294,6 +294,9 @@ test("a transcript follows its run and cancel names the selected one", async () 
 	assert.match(h.text(40), /appended[^]*\n[^]*tail/);
 	assert.ok(h.text().includes(output.text.trim()));
 	await h.press("x");
+	assert.match(h.text(), /Cancel r1\? y cancel/);
+	assert.equal(h.calls.some(([m]) => m === "agent.cancel"), false, "a running agent is not stopped by one key");
+	await h.press("y");
 	assert.deepEqual(h.calls.find(([m]) => m === "agent.cancel")?.[1], { id: "r1" });
 	h.hub.dispose();
 });
@@ -306,9 +309,9 @@ test("x stops the run on screen, not a newer one, and a refusal is shown", async
 	await h.press("t");
 	replies["agent.list"] = { runs: [run("b"), run("a")] };
 	await h.hub.load();
-	await h.press("x");
+	await h.press("x", "y");
 	replies["agent.cancel"] = new Error("agent.cancel failed");
-	await h.press(ESC as string, "x");
+	await h.press(ESC as string, "x", "y");
 	assert.deepEqual(h.calls.filter(([m]) => m === "agent.cancel").map(([, p]) => p), [{ id: "a" }, { id: "a" }]);
 	assert.match(h.text(), /agent\.cancel failed/);
 	h.hub.dispose();
@@ -322,7 +325,7 @@ test("Hub distinguishes a cancel request from an ended run", async () => {
 	};
 	const h = open([], replies);
 	await h.settle();
-	await h.press("x");
+	await h.press("x", "y");
 	assert.match(h.text(), /Cancel requested; waiting for the run to stop/);
 	assert.doesNotMatch(h.text(), /Already ended/);
 	replies["agent.list"] = { runs: [{ ...running, status: "cancelled", finished_at: 115, summary: "partial output" }] };
