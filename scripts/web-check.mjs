@@ -1206,7 +1206,7 @@ esac
     await insights.waitFor();
     ok("outcomes and membership are scoped to this session", await insights.locator(".team-tree a").count() === 4 && (await insights.innerText()).includes("3/4 ended"));
     if (opt.out) await page.screenshot({ path: join(opt.out, "agent-insights.png") });
-    await insights.getByText("Review results").click();
+    await page.locator(".agent-views").getByText("Review results").click();
     await page.getByText("Clear selection", { exact: true }).click();
     ok("review requires a selection", await page.getByText("Review selected", { exact: true }).isDisabled());
     await page.getByText("First 8 failures", { exact: true }).click();
@@ -2963,7 +2963,10 @@ esac
     await t.go('#/'); await save([[a, b, c], [d, e]]);
     await t.until('two saved groups', async () => await rows.count() === 5);
     await t.go(`#/session/${g.id}`);
-    const open = () => page.locator('.open-split').first().click();
+    const open = async () => {
+      await page.locator('.top button.down').first().click();
+      await page.locator('.about:popover-open [data-key=sessions]').click();
+    };
     await open();
     ok('no implicit move of grouped peers', await page.locator('.with-splits .talk').count() === 1);
     await page.locator('.split-bar > button:last-child').click();
@@ -3584,8 +3587,8 @@ esac
     await close();
     await t.until('closing split restores both individual sessions', async () => !await group.count() && await page.locator(`#switcher a[href="${peerHref}"], #switcher a[href="#/session/s-open"]`).count() === 2);
     await page.setViewportSize({ width: 390, height: 400 });
-    await page.locator('.top .open-split').click();
-    await t.until('header split with phone keyboard shows the main chat', async () => await dialog.locator(':scope > .talk').evaluate((el) => el.clientHeight > 110 && el.getBoundingClientRect().bottom <= innerHeight + 1));
+    await open();
+    await t.until('split with phone keyboard shows the main chat', async () => await dialog.locator(':scope > .talk').evaluate((el) => el.clientHeight > 110 && el.getBoundingClientRect().bottom <= innerHeight + 1));
     await page.setViewportSize({ width: 390, height: 812 });
     await page.locator('button.switcher').click();
     await grouped.last().click();
@@ -3641,7 +3644,7 @@ esac
       await page.setViewportSize({ width, height });
       await t.until(`pane header cannot intercept composer taps at ${width}`, () => working.evaluate(p => {
         const chat = p.querySelector('.talk'); chat.scrollTop = chat.scrollHeight;
-        return [...chat.querySelectorAll('.write textarea,.mic-more,.delivery .main,.delivery-more')].every(el => {
+        return [...chat.querySelectorAll('.write textarea,.delivery .main,.delivery-more')].every(el => {
           const r = el.getBoundingClientRect();
           return [.2, .5, .8].every(y => el.contains(document.elementFromPoint(r.left + r.width / 2, r.top + y * r.height)));
         });
@@ -3669,6 +3672,7 @@ esac
     await t.until('split session menu acts on the named companion', async () => await page.locator('dialog[open] .session-label').innerText() === 'Release notes' && !await page.locator('dialog[open]').getByText('Open side by side').count());
     await page.keyboard.press('Escape');
     await main.fill("Draft for greeting");
+    await left.locator('.entries > li').filter({ has: page.locator('.split-quote') }).last().hover();
     await left.locator('.split-quote').last().click();
     await left.locator('.split-destinations button').filter({ hasText: 's-other' }).click();
     await t.until('a primary answer can be quoted into a companion', async () => (await right.locator('textarea').inputValue()).includes('> It is '));
@@ -3715,6 +3719,7 @@ esac
       return moved;
     });
     ok('small scrolls stay independent in a four-pane chat', Math.abs(nudge - 12) < 1, String(nudge));
+    await right.locator(".entries > li").filter({ has: page.locator(".split-quote") }).last().hover();
     await right.locator(".split-quote").last().click();
     await right.locator(".split-destinations button").filter({ hasText: "s-open" }).click();
     await t.until("quote preserves the destination text without sending", async () => (await main.inputValue()).startsWith("Draft for greeting\n\n> Release notes · s-other\n> Release notes look good.") && sent.length === 1);
@@ -4346,6 +4351,7 @@ esac
     page.once("dialog", (d) => d.accept());
     await projectText.press("Control+s");
     await t.until("owner saves an existing file", async () => readFileSync(join(one, "a.txt"), "utf8") === "Browser edit\n");
+    await t.until("a save keeps the editor open, ready to stage", async () => (await dialog.innerText()).includes("Saved a.txt") && await projectText.inputValue() === "Browser edit\n" && await dialog.getByRole("button", { name: "Stage this file", exact: true }).isEnabled());
     await choose("Close");
     const draftField = page.locator(".write textarea");
     await draftField.fill("Before review");
@@ -5194,14 +5200,15 @@ esac
     ok("clicking Stop on empty draft stops without sending", stops === stopsBeforeEnter + 1 && pi.got.length === gotBeforePrimaryStop && (await box.inputValue()) === "");
     pi.put({ state: "working", turn: 4 });
     await t.until("a new turn clears the stopping note", async () => !(await t.main()).includes("Pi was asked to stop."));
+    ok("an empty box has nothing to time", !await options.count());
+    await box.fill("then commit");
     await options.click();
     await t.until("Message options opens a native popover", async () => (await optionsPopover.count()) === 1 && await timing.isVisible());
     ok("timing select offers now and after", (await timing.locator('option[value="now"]').count()) === 1 && (await timing.locator('option[value="after"]').count()) === 1);
-    ok("Stop current response is absent without a draft", !(await optionsPopover.locator('button:text-is("Stop current response")').isVisible()));
     await timing.selectOption("after");
     await page.keyboard.press("Escape");
     await t.until("Escape closes Message options and hides timing select", async () => !(await optionsPopover.count()) && !(await timing.isVisible()) && /#\/session\/s-open$/.test(page.url()));
-    await box.fill("then commit");
+    await box.focus();
     await t.until("the queued choice is visible on the primary action", async () => await primary.innerText() === "Queue");
     await page.keyboard.press("Enter");
     await t.says("Pi has it and reads it when it is done.");
@@ -5584,6 +5591,10 @@ esac
       && readFileSync(join(home.state, "web/attachments", receipt[1]), "utf8") === "one,two\n1,2");
     pi.now("delivered");
     await t.until("the document has left the box", async () => !await file.count());
+    await t.until("the message names the file, not its place on the server", async () => {
+      const said = await page.locator(".entries .user").last().innerText();
+      return said.includes("Keep this draft") && said.includes("테스트.csv") && !/Attached files|web\/attachments/.test(said);
+    });
     // One that is on its way holds up what is written meanwhile, also from another page.
     await page.route("**/api/v1/pictures", async (r) => { await sleep(1500); await r.continue(); });
     await paste(20, 20);
@@ -5656,8 +5667,6 @@ esac
         return el.rows === 1 && row.every((r, i) => r.top < y && y < r.bottom && r.width > 0 && r.right <= innerWidth && (!i || row[i - 1].right <= r.left + 1));
       });
       ok(`one line with attachment, mic and Send at ${width}`, inline);
-      const voiceOptions = page.locator('.mic-more');
-      if (await voiceOptions.count()) ok(`voice settings target stays separate at ${width}`, await voiceOptions.evaluate(el => el.offsetWidth >= 30 && el.offsetHeight >= 40));
     }
     await page.evaluate(() => {
       window.SpeechRecognition = class {
@@ -6017,7 +6026,7 @@ esac
     ok('phone settings align the theme and text size fields', await page.locator('.tail').evaluate(aligned));
     await page.locator('.tail').getByRole('button', { name: 'Reading preferences' }).click();
     ok('reading settings fit with matching field widths', await page.locator('#desk').evaluate(aligned));
-    ok('language control is named for language, not navigation', await page.locator('#desk').getByLabel('Language').count() === 1);
+    ok('language control is named for language, not navigation', await page.locator('#desk').getByLabel(/^Language/).count() === 1);
     await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
     await page.locator('#desk [data-pref=font]').selectOption('mono');
     ok('font change keeps another tab’s language choice', await page.evaluate(() => {
