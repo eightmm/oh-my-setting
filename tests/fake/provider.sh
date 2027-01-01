@@ -184,6 +184,13 @@ hang)
     wait ;;
 gate) begin; while [ ! -e "$HOME/open" ]; do sleep 0.05; done; say "let through"; end "let through" ;;
 gatequota) begin; while [ ! -e "$HOME/open" ]; do sleep 0.05; done; fail "You have hit your usage limit." ;;
+# agy: result is conversation-wide; a completed step can be repeated.
+agysteps)
+    begin
+    for i in 4 4 6; do
+        printf '{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE","step_index":%s,"usage":{"input_tokens":2,"cache_read_tokens":3,"output_tokens":1,"thinking_tokens":1}}}\n' "$i"
+    done
+    printf '{"event":"result","result":{"status":"SUCCESS","response":"ok","usage":{"input_tokens":10,"cache_read_tokens":10,"output_tokens":7}}}\n' ;;
 # agy only: repeated text deltas around a tool step. The empty final response
 # leaves the report to the deltas.
 chatty)

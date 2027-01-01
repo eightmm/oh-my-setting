@@ -318,6 +318,18 @@ run("a newer duplicate reply clears a reset, and abort wins over a reset in flig
 	}
 });
 
+run("a local endpoint with a plan provider name does not spend the plan", async (r) => {
+	const plan = r.ctx.model;
+	for (const model of [plan, { ...plan, baseUrl: "http://localhost:8080" }, plan]) {
+		r.ctx.model = model;
+		const expected = model === plan ? "claude" : "codex";
+		const preview = await r.tool("oms_status", { about: "routes", route: { action: "delegate", write: true } });
+		const result = await r.tool("oms_agents", { action: "delegate", write: true, task: "FAKE=edit" });
+		assert.equal(result.details.run.provider, expected);
+		assert.match(body(preview), new RegExp(expected));
+	}
+});
+
 run("the footer follows a fallback even if both attempts start at the same sequence", async (r) => {
 	try {
 		await r.tool("oms_agents", { action: "delegate", write: true, task: "FAKE=auth@claude FAKE=gate@agy", background: true });

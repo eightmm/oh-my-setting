@@ -1695,8 +1695,10 @@ mod tests {
         s[1] = used(s[1].clone(), 71.0);
         assert_eq!(pick(&w, &s).provider, "codex");
         s[1] = used(s[1].clone(), 10.0);
-        w.main_provider = Some("local/openai-codex");
-        assert_eq!(pick(&w, &s).provider, "codex");
+        for main in ["local/openai-codex", "openai/any", "google/any", "google-vertex/any"] {
+            w.main_provider = Some(main);
+            assert_eq!(pick(&w, &s).provider, "codex", "{main}");
+        }
         w.main_provider = Some("openai-codex/any");
         w.profile = Profile::Deep;
         assert_eq!(pick(&w, &s).provider, "codex");
@@ -1716,8 +1718,10 @@ mod tests {
         let pick = |s: &[Status]| go(&want(Action::Delegate), s).unwrap().choices.remove(0);
         assert_eq!(pick(&s).provider, "claude");
         let mut w = want(Action::Delegate);
+        // Pi bills Anthropic separately, even on OAuth. Do not demote Claude Code.
         w.main_provider = Some("anthropic/any");
-        assert_eq!(ids(&go(&w, &s).unwrap())[0], "codex");
+        assert_eq!(pick(&s).provider, "claude");
+        assert_eq!(ids(&go(&w, &s).unwrap())[0], "claude");
         w.requirements.preference = Some(Preference::QualityFirst);
         assert_eq!(ids(&go(&w, &s).unwrap())[0], "claude");
         let long = s[0].quota.as_ref().unwrap().windows[0].clone();
