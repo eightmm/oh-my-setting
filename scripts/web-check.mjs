@@ -4631,6 +4631,36 @@ esac
     return [home, f];
   },
 
+  /// Why Pi takes nothing now, and why a message came back, in the language of the page.
+  async reasonKo(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }), { page } = t; t.quiet = true;
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' }))); await page.reload();
+    const box = page.locator('.write textarea').first(); await box.waitFor();
+    pi.put({ state: 'busy', why: 'Pi compacts or summarises' });
+    await t.until('why Pi takes no message', async () => (await t.main()).includes('메시지를 보낼 수 없습니다: Pi가 컨텍스트를 압축하거나 요약하는 중입니다.'), 3000);
+    pi.put({ state: 'idle', why: null });
+    await page.route('**/send', (r) => r.fulfill({ status: 409, json: { result: 'refused', why: 'Pi is closing' } })); await box.fill('run it'); await page.keyboard.press('Enter');
+    await t.until('why a message was not sent', async () => (await t.main()).includes('전송되지 않았습니다: Pi가 종료되는 중입니다.'), 3000);
+    await page.unroute('**/send'); await page.route('**/send', (r) => r.fulfill({ json: { result: 'lost', why: 'Pi could not store it' } })); await page.keyboard.press('Enter');
+    await t.until('why a message was lost', async () => (await t.main()).includes('전달되지 않았습니다: Pi가 저장하지 못했습니다.'), 3000);
+    return [home, f];
+  },
+
+  /// Small things that only a look at the windows showed.
+  async windowLines(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
+    await page.setViewportSize({ width: 800, height: 640 });
+    const open = async (name) => { await t.go('#/projects'); await t.go('#/session/s-open'); await page.locator('.talk .down').first().click(); await page.locator('#about').getByRole('button', { name: 'Conversation tools' }).click(); await page.locator('#desk').getByRole('button', { name, exact: true }).click(); };
+    await open('Compare sessions');
+    const off = await page.locator('#desk label', { hasText: 'Live' }).evaluate((label) => { const r = document.createRange(); r.selectNodeContents(label.lastChild); const a = r.getBoundingClientRect(), b = label.querySelector('input').getBoundingClientRect(); return Math.abs(a.top + a.height / 2 - b.top - b.height / 2); });
+    ok('a box stands at the height of its words', off < 3, off); await page.keyboard.press('Escape');
+    await open('Task progress'); const tops = await page.locator('#desk .task-board > section').evaluateAll((all) => all.map((e) => Math.round(e.getBoundingClientRect().top)));
+    ok('the four states of the board stand in one row', tops.length === 4 && new Set(tops).size === 1, tops.join()); await page.keyboard.press('Escape');
+    await open('Git & PRs'); const empty = page.locator('#desk').getByText('Nothing staged', { exact: true }); await empty.waitFor();
+    ok('that nothing is staged is said in words, not in code', await empty.evaluate((e) => getComputedStyle(e).fontFamily === getComputedStyle(document.body).fontFamily));
+    return [home, f];
+  },
+
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;

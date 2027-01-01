@@ -55,7 +55,7 @@ function paint(text) {
   });
 }
 function changesView(text, empty, source, quote) {
-  if (!text) return pre(empty);
+  if (!text) return h("p.quiet", null, empty);
   const raw = h("pre.words", { tabindex: 0 }, paint(text)), split = h("div.diff-pair", { hidden: true, tabindex: 0 });
   const chunks = reviewHunks(text);
   const seen = new Set();

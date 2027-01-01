@@ -5,7 +5,7 @@ import { count, h, icon } from "./dom.js";
 import { MESSAGE, last, post } from "./api.js";
 import { ask, button } from "./act.js";
 import { note, tell, to } from "./parts.js";
-import { sheet, tool, tr } from "./desk.js";
+import { reason as inWords, sheet, tool, tr } from "./desk.js";
 import { MOST as PICTURES, added, give } from "./shown.js";
 import { Voice } from "./voice.js";
 
@@ -261,7 +261,7 @@ const join = (a, b) => (a.trim() ? `${a}\n\n${b}` : b);
 
 // ---- What is said of a message
 
-const sentence = (why) => String(why ?? tr("for no reason that was told", "이유를 알 수 없음")).replace(/[.\s]+$/, "");
+const sentence = (why) => String(why ? inWords(why) : tr("for no reason that was told", "이유를 알 수 없음")).replace(/[.\s]+$/, "");
 const AGAIN = "If you send it once more, it may arrive twice.";
 
 /// Its tone and words, and what can be done: `again` sends the same one, `back` makes a new one of it.

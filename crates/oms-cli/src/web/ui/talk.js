@@ -2451,7 +2451,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         !gone() && !silent() && row.compacting && note("quiet", state('compacting', desk.tr('Compacting context…', '컨텍스트 압축 중…')), " ",
           { manual: desk.tr("Manual request.", "수동 요청입니다."), threshold: desk.tr("Near the context limit.", "컨텍스트 한도에 가까워졌습니다."), overflow: desk.tr("Context limit exceeded.", "컨텍스트 한도를 넘었습니다.") }[row.compacting],
           box.enqueue && button(desk.tr('Edit queue', '대기열 편집'), () => space.pending(row, box.text()))),
-        !gone() && !row.compacting && row.state === "busy" && note("quiet", desk.tr(`Pi takes no message now: ${known(row.why)}.`, `지금은 Pi에 메시지를 보낼 수 없습니다: ${known(row.why)}.`)),
+        !gone() && !row.compacting && row.state === "busy" && note("quiet", desk.tr(`Pi takes no message now: ${known(row.why && desk.reason(row.why))}.`, `지금은 Pi에 메시지를 보낼 수 없습니다: ${known(row.why && desk.reason(row.why))}.`)),
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", desk.tr("Open in two Pi processes; close one to write from here.", "두 Pi 프로세스에서 열려 있습니다. 하나를 닫아야 여기서 쓸 수 있습니다.")),
         read && note("quiet", desk.tr("This login only reads. ", "읽기 전용 로그인입니다. "), h("code", null, "oms web link --control"), desk.tr(" prints one that may write.", " 명령으로 쓰기용 링크를 만드세요."))),

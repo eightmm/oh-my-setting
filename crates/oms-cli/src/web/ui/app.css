@@ -1317,7 +1317,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 #desk .tool-filter input { flex: 1; min-width: 0; }
 #desk .tool-filter button { flex: none; font-size: 12px; padding-inline: 7px; }
 #desk:has(.studio, .team-reports, .task-board) { width: min(94vw, 960px); }
-.task-board { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr)); align-items: start; gap: 10px; margin: 12px 0; }
+.task-board { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr)); align-items: start; gap: 10px; margin: 12px 0; }
 .task-board section { padding: 10px; background: var(--press); border-radius: 12px; min-width: 0; }
 .task-board article { padding: 10px; margin-top: 8px; border-radius: 9px; background: var(--raise); overflow-wrap: anywhere; }
 .task-board article .tools { margin: 8px 0 0; gap: 4px; }

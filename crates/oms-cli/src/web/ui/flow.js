@@ -3,7 +3,7 @@
 import { age, h, known, some, svg, when } from "./dom.js";
 import { searchText, tr } from "./desk.js";
 import { last } from "./api.js";
-import { CLOSED, first, jobName, line, mark, model, quickList, sameSession, sessionState, state, stateLabel, tile, to, tone } from "./parts.js";
+import { CLOSED, first, jobName, jobWhy, line, mark, model, quickList, sameSession, sessionState, state, stateLabel, tile, to, tone } from "./parts.js";
 
 /// Projects on the one side and places on the other, and the rows of one project.
 const MOST = 8;
@@ -39,7 +39,7 @@ function works({ live, sessions, jobs, machines, seen, at }) {
   }
   const stopped = (j) => ["failed", "unknown"].includes(j.phase) && newest.get(`${j.project_id} ${j.machine}`) === j && at - j.seen_at < DAY && !seen.has(j.id);
   for (const j of jobs) if (j.live || stopped(j))
-    all.push({ kind: "job", id: j.id, job: j.job, observed: j.seen_at, project: j.project_id, place: `machine ${j.machine}`, state: j.phase === "unknown" ? "lost" : j.phase, at: j.live ? j.started_at : j.seen_at, text: jobName(j), more: first(j.why), href: to.run(j.id) });
+    all.push({ kind: "job", id: j.id, job: j.job, observed: j.seen_at, project: j.project_id, place: `machine ${j.machine}`, state: j.phase === "unknown" ? "lost" : j.phase, at: j.live ? j.started_at : j.seen_at, text: jobName(j), more: j.why && jobWhy(first(j.why)), href: to.run(j.id) });
   const down = new Set(machines.filter((m) => DOWN.includes(m.state)).map((m) => `machine ${m.name}`));
   // What runs where nobody can look may run no more.
   for (const w of all) w.tone = w.state === "lost" || (w.kind === "job" && w.state !== "failed" && down.has(w.place)) ? "warn" : tone(w.state);
