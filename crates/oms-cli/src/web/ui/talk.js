@@ -1165,7 +1165,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function activity() {
     const all = messages().filter((e) => e.kind === "assistant");
-    const bars = h("div.trend", { "aria-label": "Context used, oldest to newest" }, samples.map((s) => {
+    const bars = h("div.trend", { "aria-label": desk.tr("Context used, oldest to newest", "컨텍스트 사용량, 오래된 순") }, samples.map((s) => {
       const bar = h("i", { title: `${s}%` });
       bar.style.height = `${Math.min(100, Math.max(1, s))}%`;
       return bar;
@@ -1752,7 +1752,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const list = listed();
     if (!list.length) return null;
     const at = picked(list);
-    return h("div.tools.commands", { "data-key": "commands", role: "group", "aria-label": "Commands" },
+    return h("div.tools.commands", { "data-key": "commands", role: "group", "aria-label": desk.tr("Commands") },
       h("span.quiet", null, "Web only · not sent to Pi", list.length === 1 && list[0] !== box.text() ? " · Tab to complete" : ""),
       list.map((word) => {
         const b = button(word, () => pick(word));
@@ -2124,7 +2124,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   function modelButton() {
     const model = known(row.model), effort = known(row.effort);
     return h("button.model-pick", { type: "button", "data-key": "model-pick", onclick: openModel, "aria-haspopup": "dialog",
-      title: `${model} · effort ${effort}`, "aria-label": `Model ${model}, effort ${effort}` },
+      title: desk.tr(`${model} · effort ${effort}`, `${model} · 추론 수준 ${desk.tr(effort)}`), "aria-label": desk.tr(`Model ${model}, effort ${effort}`, `모델 ${model}, 추론 수준 ${desk.tr(effort)}`) },
       h("span.model-name", null, model.slice(model.indexOf("/") + 1)), effort !== "unknown" && h("span.model-effort", null, effort), icon("down"));
   }
 
@@ -2365,7 +2365,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         read && note("quiet", desk.tr("This login only reads. ", "읽기 전용 로그인입니다. "), h("code", null, "oms web link --control"), desk.tr(" prints one that may write.", " 명령으로 쓰기용 링크를 만드세요."))),
       // No height of its own: the list lies over what stands above the field.
       read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && !switching && suggestions()),
-      read === false && box.render({ label: "Message to Pi", hint: desk.tr("Ask"), off: finishing || gone() || row.twice || !!switching || replaced || !!stale, when: () => (row.state === "working" ? when : "now"), actions, name: desk.tr(box.enqueue || (row.state === "working" && when === "after") ? "Queue" : "Send"), sees: row.pictures ?? null }),
+      read === false && box.render({ label: desk.tr("Message to Pi", "Pi에게 보낼 메시지"), hint: desk.tr("Ask"), off: finishing || gone() || row.twice || !!switching || replaced || !!stale, when: () => (row.state === "working" ? when : "now"), actions, name: desk.tr(box.enqueue || (row.state === "working" && when === "after") ? "Queue" : "Send"), sees: row.pictures ?? null }),
       read === false && row.selectable && h("div.model-picker", { id: localId("model-picker"), "data-key": "model-picker", popover: "auto", role: "dialog", "aria-label": desk.tr('Model and effort', '모델 및 추론 수준'),
         onbeforetoggle: (e) => { if (e.newState === "closed") { picker = null; if (!closed) draw(); } } },
         h("b", null, desk.tr("Model & effort")), choices(picker)));
@@ -2393,16 +2393,16 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       type: 'button', 'data-key': glyph, popovertarget: localId('about'), popovertargetaction: 'hide', onclick: menuAction(action), ...attrs,
     }, icon(glyph), desk.tr(label));
     return h("div.top", { "data-key": "top" },
-      h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name || number ? null : "Conversation" }, number && `${number} · `, name),
-        row && h("button.down", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: catchUp ? desk.tr("Since last visit") : "About this conversation", "aria-label": "About this conversation", "aria-description": catchUp ? desk.tr("Since last visit") : null },
+      h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name || number ? null : desk.tr("Conversation", "대화") }, number && `${number} · `, name),
+        row && h("button.down", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: catchUp ? desk.tr("Since last visit") : desk.tr("About this conversation", "대화 메뉴"), "aria-label": desk.tr("About this conversation", "대화 메뉴"), "aria-description": catchUp ? desk.tr("Since last visit") : null },
           catchUp ? h("span.visit-dot", { "aria-hidden": "true" }, icon(name ? "down" : "more")) : icon(name ? "down" : "more")),
         row && standing(), plan && h('small.pane-plan', { title: plan }, plan)),
       row && reads() === false && modelButton(),
-      ctx && h("button.context", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: detail, "aria-label": `Context: ${detail}` },
+      ctx && h("button.context", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: detail, "aria-label": desk.tr(`Context: ${detail}`, `컨텍스트: ${detail}`) },
         percent !== null && h("progress", { max: 100, value: Math.min(100, percent), "aria-hidden": "true" }),
         percent === null ? "CTX ?" : `CTX ${percent}%`),
       row?.boot && !row.twice && !split && !pane && h('button.open-split', { type: 'button', title: desk.tr('Add pane', '창 추가'), 'aria-label': desk.tr('Add pane', '창 추가'), 'aria-haspopup': 'dialog', onclick: addPane }, icon('plus')),
-      row && h("button.find-chat", { type: "button", title: "Find in conversation · Ctrl/⌘ Shift F", "aria-label": "Find in conversation", onclick: findText }, icon("search")),
+      row && h("button.find-chat", { type: "button", title: `${desk.tr("Find in conversation")} · Ctrl/⌘ Shift F`, "aria-label": desk.tr("Find in conversation"), onclick: findText }, icon("search")),
       row && (split || pane ? h('button.agent-shortcut', { type:'button', 'data-tab':'agents', title:desk.tr('Agents'), 'aria-label':desk.tr('Agents'), onclick:() => panel('agents') }, icon('agents')) : !side.open && side.tabs(active(), panel)),
       cell && h("button.split-expand", { type: "button", draggable: 'true', title: desk.tr('Drag to an edge to split, center for tabs · Click to focus', '상하좌우로 끌어 분할 · 가운데로 끌어 탭 · 클릭해 확대'), "aria-label": desk.tr("Focus conversation", "대화에 집중"), "aria-pressed": String(cell.focused()), onclick: cell.expand }, "⛶"),
       cell && !split?.solo() && h("button.split-remove", { type: "button", "aria-label": desk.tr(`Remove ${cell.label} from split`, `분할에서 ${cell.label} 빼기`), onclick: cell.remove }, "×"),
@@ -2542,7 +2542,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         h("div", { "data-key": "early" }, row && earlier && (paged
           ? [note("bad", desk.tr("Could not load what was before: ", "이전 대화를 불러오지 못했습니다: "), paged.message, "."), button("Retry earlier messages", page)]
           : paging && h('span.history-loading', { role: 'status' }, desk.tr('Loading…')))),
-        h("div", { "data-key": "list", "data-slot": "talk", role: "region", "aria-label": "Conversation" }),
+        h("div", { "data-key": "list", "data-slot": "talk", role: "region", "aria-label": desk.tr("Conversation", "대화") }),
         apart && advanceError && h("div.failed", null, note("warn", advanceError), button(desk.tr("Retry"), () => { advanceError = null; newer(); draw(); })),
         h("div.mines", { "data-key": "mine" }, (row || gone()) && box.messages({ idle: row?.state === "idle", off: !writable() || box.off, closed: gone() })),
         h("div", { "data-key": "failed" }, failed || (!row && h("p.note.quiet.skeleton", { role: "status" }, desk.tr("Loading…"))),

@@ -12,13 +12,13 @@ const at = (id, what) => `/projects/${encodeURIComponent(id)}/${what}`;
 export function checkout(p) {
   if (p.presence !== "here" || p.replaced) return null;
   return part(use(at(p.id, "checkout")), ({ checkout: c, bare }) => {
-    if (!c) return "unknown";
-    if (bare) return "no files of its own: a bare Git repository";
-    if (!c.name) return "no Git repository";
-    const all = [[c.changed, "changed"], [c.staged, "of them staged"], [c.conflicts, "of them in conflict"], [c.untracked, "untracked"]].filter(([n]) => n);
-    return [c.branch ? h("b", null, c.branch) : "no branch", c.commit ? [" at ", h("code", null, c.commit)] : ", no commit yet",
-      c.ahead + c.behind > 0 && `, ${count(c.ahead)} ahead of and ${count(c.behind)} behind its upstream as last fetched`,
-      h("div.quiet", null, all.length ? `${all.map(([n, what]) => `${count(n)} ${what}`).join(", ")}${c.changed && c.added === null ? " (lines not counted)" : c.added + c.deleted ? ` (+${count(c.added)} \u2212${count(c.deleted)})` : ""}` : "nothing changed")];
+    if (!c) return tr("unknown");
+    if (bare) return tr("no files of its own: a bare Git repository", "파일이 없는 bare Git 저장소");
+    if (!c.name) return tr("no Git repository", "Git 저장소 아님");
+    const all = [[c.changed, "changed", "변경"], [c.staged, "of them staged", "그중 스테이징"], [c.conflicts, "of them in conflict", "그중 충돌"], [c.untracked, "untracked", "추적 안 함"]].filter(([n]) => n);
+    return [c.branch ? h("b", null, c.branch) : tr("no branch", "브랜치 없음"), c.commit ? [tr(" at ", " · "), h("code", null, c.commit)] : tr(", no commit yet", " · 커밋 없음"),
+      c.ahead + c.behind > 0 && tr(`, ${count(c.ahead)} ahead of and ${count(c.behind)} behind its upstream as last fetched`, ` · 마지막으로 가져온 업스트림보다 ${count(c.ahead)}개 앞, ${count(c.behind)}개 뒤`),
+      h("div.quiet", null, all.length ? `${all.map(([n, what, ko]) => tr(`${count(n)} ${what}`, `${ko} ${count(n)}개`)).join(", ")}${c.changed && c.added === null ? tr(" (lines not counted)", " (줄 수 미집계)") : c.added + c.deleted ? ` (+${count(c.added)} \u2212${count(c.deleted)})` : ""}` : tr("nothing changed", "변경 없음"))];
   });
 }
 

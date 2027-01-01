@@ -247,7 +247,7 @@ export function pending(session, initial) {
       status.textContent = tr(`${data.rows.length}/8 ${data.paused ? "paused" : "pending"} · Changes take effect only after Save.`, `${data.rows.length}/8 ${data.paused ? "일시정지" : "대기 중"} · 저장해야 변경 사항이 반영됩니다.`);
       const fields = data.rows.map(make);
       function make(text) {
-        const field = h("textarea", { rows: 3, maxlength: 4096, "aria-label": "Follow-up" });
+        const field = h("textarea", { rows: 3, maxlength: 4096, "aria-label": tr("Follow-up", "이어서 보낼 메시지") });
         field.value = text;
         return field;
       }
@@ -1765,7 +1765,7 @@ export function plan(entries, jump, project, append) {
 
 export function notes(project, append) {
   const key = `oms-notes ${project}`;
-  const field = h("textarea", { rows: 12, maxlength: 16000, "aria-label": "Project notes" });
+  const field = h("textarea", { rows: 12, maxlength: 16000, "aria-label": tr("Project notes", "프로젝트 메모") });
   try { field.value = sessionStorage.getItem(key) ?? ""; } catch { /* still usable as a scratchpad */ }
   const status = h("p.quiet", { role: "status" });
   let saved = field.value;
@@ -1788,7 +1788,7 @@ export function notes(project, append) {
 }
 
 export function editCopy(name, source) {
-  const field = h("textarea.large-draft", { spellcheck: "false", "aria-label": "Edit text copy", maxlength: 262144 });
+  const field = h("textarea.large-draft", { spellcheck: "false", "aria-label": tr("Edit text copy", "글 사본 편집"), maxlength: 262144 });
   field.value = source;
   const original = field.value; // The textarea normalizes CRLF.
   const canLeave = () => field.value === original || confirm(tr('Discard your edits?'));
@@ -1812,7 +1812,7 @@ export function archive(session, entries) {
   let trash = false;
   const status = h("p.quiet", { role: "status" });
   const list = h("div.desk-list");
-  const filter = h("input", { type: "search", placeholder: "Search saved conversations", oninput: render });
+  const filter = h("input", { type: "search", placeholder: tr("Search saved conversations", "저장된 대화 검색"), oninput: render });
   const toggle = tool("Trash", () => { trash = !trash; toggle.textContent = tr(trash ? "Archive" : "Trash"); render(); });
   function save(next) {
     const json = JSON.stringify(next);

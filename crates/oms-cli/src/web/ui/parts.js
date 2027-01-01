@@ -254,7 +254,7 @@ function projectSessions(p, all = [], { activeProject, currentSessionId, hasDraf
   direct.push(...idle.splice(0, idle.length <= n + 1 ? idle.length : n));
   const hidden = all.length - shown.length;
   const key = `sessions-${direct.length ? "more" : "fold"}:${p?.id ?? 'unassigned'}`;
-  const list = (rows) => h("ul.proj-sessions", { "aria-label": p ? `Sessions in ${p.name}` : tr('Other sessions', '기타 세션') }, rows.map((s) =>
+  const list = (rows) => h("ul.proj-sessions", { "aria-label": p ? tr(`Sessions in ${p.name}`, `${p.name}의 세션`) : tr('Other sessions', '기타 세션') }, rows.map((s) =>
     sessionItem(s, p, current(s), all.some((other) => other !== s && other.id === s.id), hasDraft?.(s.id), sessionMenu, null, namesakes.has(s))));
   return [direct.length > 0 && list(direct),
     idle.length > 0 && h("details", { class: direct.length ? "proj-sessions-more" : "proj-sessions-fold", "data-key": key, open: unfolded.get(key) },
@@ -561,7 +561,7 @@ export const model = (s) => h("span", { title: known(s.model) }, String(known(s.
 export const sessionRow = (s, where, split, namesake = false) => line("a.row.session", { class: `${where ? "" : "alone"}${split?.picked ? " picked" : ""}`, href: to.session(s.id), onclick: split?.onclick, "data-key": `${s.id} ${s.pid}`, title: s.directory }, {
   lead: where && tile(s.project_id, where),
   text: [h("b", null, split?.number && `${split.number} · `, s.name || where || tr("Conversation", "이름 없는 세션")), (s.name || !where) && where && h("span.quiet", null, ` ${where}`)],
-  meta: [namesake && s.pid && `PID ${s.pid}`, split?.chip, s.last && h("span.last", null, lastly(s)), model(s), !split && s.terminal && `terminal ${s.terminal}`],
+  meta: [namesake && s.pid && `PID ${s.pid}`, split?.chip, s.last && h("span.last", null, lastly(s)), model(s), !split && s.terminal && tr(`terminal ${s.terminal}`, `터미널 ${s.terminal}`)],
   side: [state(sessionState(s)), s.last?.at > 0 && h("span.age", null, when(s.last.at))],
 });
 /// Whether Pi can be started in the directory of a project.
@@ -661,7 +661,7 @@ export function troubles(items) {
 export function waitingRow(item, named = true) {
   // What is no run waits in its project, whose own page needs no way there.
   const where = item.run || named ? to.waiting(item) : null;
-  const why = item.why && ![item.kind, "unknown", item.kind === "timed_out" && "timeout"].includes(item.why) && ` (${item.why.replaceAll("_", " ")})`;
+  const why = item.why && ![item.kind, "unknown", item.kind === "timed_out" && "timeout"].includes(item.why) && ` (${tr(item.why.replaceAll("_", " "))})`;
   return line(where ? "a.row.wait" : "div.row.wait", { class: named ? "" : "alone", href: where, "data-key": item.run ? `${item.kind} ${item.run}` : null }, {
     lead: named && tile(item.project_id, item.project),
     text: item.task ? first(item.task) : [tr(item.next), why],
@@ -702,7 +702,12 @@ export const flags = (p) => [
 ];
 
 /// The server joins the parts of a summary with dots.
-export const summary = (p) => (p.now?.summary || "nothing within a week").split(" \u00b7 ");
+const COUNTED = [["patch(es)? waits?", "검토할 패치"], ["goals? paused", "멈춘 목표"], ["running", "실행 중"], ["waiting", "대기"], ["agents? failed", "에이전트 실패"],
+  ["commands? failed", "명령 실패"], ["done", "완료"], ["goals? active", "진행 중인 목표"], ["sessions?", "세션"], ["worktrees?", "worktree"]].map(([en, ko]) => [RegExp(`^(\\+?\\d+) ${en}$`), `${ko} $1`]);
+export const summary = (p) => (p.now?.summary || "nothing within a week").split(" \u00b7 ").map((said) => {
+  const [en, ko] = [...COUNTED, [/^changed (\w+) ago$/, "$1 전 변경"], [/^nothing within a week$/, "최근 7일간 기록 없음"], [/^quiet$/, "기록 없음"]].find(([en]) => en.test(said)) ?? [];
+  return tr(said, en && said.replace(en, ko));
+});
 
 export function projectRow(p) {
   return line("a.row.project", { href: to.project(p.id), "data-key": p.id }, {

@@ -105,7 +105,7 @@ export function pictureLink(src, label, body, always = false) {
 const image = (src, alt, f, always) => pictureLink(src, alt, h("img", { src, alt, loading: "lazy", width: f?.width, height: f?.height }), always);
 
 /// What a text names: pictures to be seen, and the others by their names.
-const save = (f) => h("a.save-file", { href: mediaURL(f), download: f.name, "aria-label": `Download ${f.name}` }, "Download");
+const save = (f) => h("a.save-file", { href: mediaURL(f), download: f.name, "aria-label": tr(`Download ${f.name}`, `${f.name} 다운로드`) }, tr("Download", "다운로드"));
 export function named(files, downloads = true) {
   if (!files?.length) return null;
   const pictures = files.filter((f) => f.kind === "picture");
@@ -132,7 +132,7 @@ export const added = (pictures, away) => pictures?.length > 0 && h("div.added", 
   h("figure", { "data-key": p.id },
     p.name ? h("figcaption.attached", null, h("b", { title: p.name }, p.name), h("span.quiet", null, bytes(p.size)))
       : enlarge(p, n),
-    away && h("button", { type: "button", "aria-label": `Take ${p.name ? "file" : "picture"} ${n + 1} away`, onclick: (e) => away(p, e) }, "\u00d7"))));
+    away && h("button", { type: "button", "aria-label": tr(`Take ${p.name ? "file" : "picture"} ${n + 1} away`, `${p.name ? "파일" : "사진"} ${n + 1} 빼기`), onclick: (e) => away(p, e) }, "\u00d7"))));
 
 /// Gives a picture of the user to OMS, drawn anew: smaller, and without the place where a phone took
 /// it.
