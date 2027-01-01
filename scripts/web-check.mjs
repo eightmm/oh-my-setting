@@ -4540,6 +4540,20 @@ esac
     ok('a failed copy is seen on its button, for a moment', failed !== before && await drawn() === before);
     return [home, f];
   },
+  /// What became of the last button of a phone's page is not behind the bar at its foot.
+  async outcomeSeen(browser) {
+    const { home, one } = seeded(), code = await home.up('--terminal'), f = await front(home, []);
+    const t = await Tab.open(browser, f.base, code, { viewport: { width: 390, height: 780 } }), { page } = t; t.quiet = true;
+    const project = (await t.api('/projects')).projects.find((p) => p.root === one).id;
+    let answer; await page.route('**/pin', async (r) => { await answer?.promise; return r.fulfill({ status: 409, json: { error: { kind: 'refused', message: 'the list is being written' } } }); });
+    await t.go(`#/project/${project}`); const pin = page.getByRole('button', { name: 'Pin project' });
+    const press = async () => { await pin.waitFor(); await page.evaluate(() => scrollTo(0, 1e6)); await sleep(200); await pin.evaluate((e) => e.click()); };
+    const seen = () => page.evaluate(() => { const e = document.querySelector('[data-key="told list"] .note'), r = e?.getBoundingClientRect(); return Boolean(r && e.contains(document.elementFromPoint(r.x + 20, r.y + 4)) && e.contains(document.elementFromPoint(r.x + 20, r.bottom - 4))); });
+    await press(); await t.until('why it was not pinned is in sight', async () => (await t.main()).includes('the list is being written') && await seen(), 3000);
+    answer = Promise.withResolvers(); await press(); await sleep(200); await page.evaluate(() => scrollTo(0, 0)); await sleep(200); answer.resolve(); await sleep(500);
+    ok('who scrolled on meanwhile is left there', await page.evaluate(() => scrollY) === 0, await page.evaluate(() => scrollY));
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
