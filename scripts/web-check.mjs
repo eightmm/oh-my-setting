@@ -4677,6 +4677,34 @@ esac
     return [home, f];
   },
 
+  /// Korean breaks between words, on a narrow phone too, and nothing gets wider by it.
+  async wholeWords(browser) {
+    const { home, one } = seeded(); home.oms(one, 'run', '인사말과 설정 파일을 고쳐 주고 시험도 함께 추가해 줘', '--provider', 'codex');
+    const id = readdirSync(join(home.state, 'runs')).find((id) => home.record(id).task.startsWith('인사말')), code = await home.up('--terminal');
+    const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code, { viewport: { width: 320, height: 720 } }), { page } = t;
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' }))); await page.reload(); await page.locator('main').waitFor();
+    let breaks = 0;
+    for (const at of ['#/', `#/run/${id}`, '#/machines']) {
+      await t.go(at); await page.evaluate(() => document.fonts.ready); await sleep(400);
+      const seen = await page.evaluate(() => {
+        const main = document.querySelector('main'), walk = document.createTreeWalker(main, NodeFilter.SHOW_TEXT), range = document.createRange(), inside = []; let breaks = 0;
+        for (let n; (n = walk.nextNode());) {
+          if (!/[가-힣]/.test(n.data) || !n.parentElement.checkVisibility()) continue;
+          for (let i = 1, last; i < n.data.length; i++) {
+            range.setStart(n, i); range.setEnd(n, i + 1); const box = range.getClientRects()[0]; if (!box?.width) continue;
+            if (last !== undefined && box.top > last + 6) { breaks++; if (/[가-힣]/.test(n.data[i]) && /\S/.test(n.data[i - 1])) inside.push(`${n.data.slice(0, i)}|${n.data.slice(i)}`); }
+            last = box.top;
+          }
+        }
+        return { inside, breaks, wide: document.documentElement.scrollWidth - innerWidth };
+      });
+      breaks += seen.breaks;
+      ok(`no word is broken at ${at.slice(0, 6)}`, !seen.inside.length && seen.wide <= 0, JSON.stringify(seen));
+    }
+    ok('there were lines to break', breaks > 1, String(breaks));
+    return [home];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;

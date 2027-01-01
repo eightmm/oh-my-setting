@@ -4,7 +4,7 @@ import { count, h, known, some, stamp } from "./dom.js";
 import { withheld } from "./diff.js";
 import { keeps, tr } from "./desk.js";
 import { act, get, refresh } from "./api.js";
-import { command, live, note, to } from "./parts.js";
+import { command, limitName, live, note, to } from "./parts.js";
 
 /// The server takes no more names at once.
 const MOST = 200;
@@ -86,7 +86,7 @@ export function direct(project, run, name = project) {
       if (!here()) return;
       const room = plan.room;
       status.replaceChildren(h('strong', null, [plan.provider, plan.model, plan.effort].filter(Boolean).join(' · ')),
-        note('quiet', room ? [room.window, tr(`${room.remaining} left`, `${room.remaining} 남음`), stamp(room.at),
+        note('quiet', room ? [limitName(room.window), tr(`${room.remaining} left`, `${room.remaining} 남음`), stamp(room.at),
           room.kept && tr('last known', '이전 기록')].filter(Boolean).join(' · ') : tr('Remaining quota unknown', '남은 한도 미확인')),
         note('quiet', plan.reasons.join(' · ')), note(write.checked ? 'warn' : 'quiet',
           write.checked ? tr('Isolated patch', '격리 패치') : tr('Read only', '읽기 전용'),
