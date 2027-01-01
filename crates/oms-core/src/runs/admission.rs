@@ -106,6 +106,9 @@ impl Manager {
                 "task must be 1 to {MAX_TASK} bytes"
             )));
         }
+        if let Some(criteria) = &mut req.acceptance {
+            *criteria = scrub::redact(criteria).into_owned();
+        }
         let parked = restart.as_ref().map(|r| r.parked);
         if req.after_success && req.continue_run.is_none() {
             return Err(Failure::invalid("after_success needs continue_run"));
@@ -149,6 +152,7 @@ impl Manager {
                     req.accounts,
                     req.requirements,
                     req.verify,
+                    req.acceptance,
                     req.timeout_secs,
                     req.base
                 ])
@@ -256,6 +260,7 @@ impl Manager {
             asked.continue_run,
             asked.base,
             asked.verify,
+            asked.acceptance,
             asked.of,
             asked.accounts,
             member.as_ref().map(|m| (&m.group, &m.salt))
@@ -576,6 +581,20 @@ impl Manager {
                     "run {id} changed files, so its follow-up writes too, in a copy"
                 )));
             }
+            if let Some(criteria) = &old.acceptance {
+                let check = old
+                    .pending_verify
+                    .as_ref()
+                    .or_else(|| old.verified.as_ref().map(|v| &v.command));
+                if req.acceptance.as_ref().is_some_and(|a| a != criteria)
+                    || req.verify.as_ref().is_some_and(|v| Some(v) != check)
+                {
+                    return Err(Failure::invalid(
+                        "a correction keeps the original acceptance and verify; start a new task to change them",
+                    ));
+                }
+                req.acceptance.clone_from(&old.acceptance);
+            }
             let pending = old.pending_verify.take();
             if !old.status.is_live() {
                 old = self.worked(old)?;
@@ -742,6 +761,7 @@ impl Manager {
             of: req.of.clone(),
             continues: req.continue_run.clone(),
             pending_verify: req.verify.as_deref().map(super::changes::saved_check),
+            acceptance: req.acceptance.clone(),
             task_kind: req.requirements.task_kind.clone(),
             local_only: self.local_only(req),
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)

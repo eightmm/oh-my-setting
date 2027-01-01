@@ -598,6 +598,9 @@ impl Manager {
 
     /// Checks what every run of a group needs before any starts.
     fn admit_group(&self, req: &mut RunRequest) -> Result<()> {
+        if req.acceptance.is_some() {
+            return Err(Failure::invalid("acceptance belongs to a single delegate"));
+        }
         if let Some(root) = &req.request_root {
             crate::usage::request::validate(root)?;
         }

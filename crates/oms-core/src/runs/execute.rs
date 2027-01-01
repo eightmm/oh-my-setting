@@ -394,13 +394,14 @@ impl Manager {
             (outcome.is_ok() && call.req.base.is_none() && checkout.is_none()).then_some(began);
         self.report_locations(&mut run, &text, reusable);
         // Worker-written code runs only inside the OMS sandbox, in the copy.
+        let submitted = call.req.acceptance.is_some();
         let verify = match (&call.req.verify, &checkout) {
-            (Some(command), Some(copy)) if outcome.is_ok() => {
+            (Some(command), Some(copy)) if outcome.is_ok() && !submitted => {
                 match self
                     .boundary(&copy.path, &copy.cwd, copy.repo.as_deref(), command)
                     .await
                 {
-                    Ok(spec) => Some((spec, stop)),
+                    Ok(spec) => Some((spec, stop.clone())),
                     Err(why) => {
                         run.route.push(format!("verify did not run: {why}"));
                         None
@@ -417,6 +418,33 @@ impl Manager {
             Some(copy) => self.keep_change(&mut run, copy, verify).await,
             None => Ok(()),
         };
+        // Check what can actually be handed over. Rebuild after collecting and
+        // removing the worker copy; never trust its ignored files or build state.
+        if submitted
+            && outcome.is_ok()
+            && kept.is_ok()
+            && run.patch_identity.is_some()
+            && run.kept.is_none()
+            && run.left_out.is_empty()
+            && let Some(command) = &call.req.verify
+        {
+            let checked = async {
+                let (files, _) = self
+                    .files_of(&run)
+                    .await?
+                    .ok_or_else(|| Failure::invalid("no patch"))?;
+                self.check_stack(Path::new(&run.cwd), &at, &files, command, stop, None)
+                    .await
+            }
+            .await;
+            match checked {
+                Ok(result) => {
+                    run.verified = Some(result);
+                    run.pending_verify = None;
+                }
+                Err(e) => run.route.push(format!("verify did not run: {}", e.message)),
+            }
+        }
         if let Some(first) = inherited.filter(|_| run.patch.is_some()) {
             run.route.push(format!(
                 "continues {first}: this patch holds its changes too"

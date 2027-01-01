@@ -979,6 +979,16 @@ impl Manager {
                 "name the provider together with a model: `pi` for one of Pi's, like LOGIN/MODEL",
             ));
         }
+        if let Some(criteria) = &req.acceptance {
+            if req.action != Action::Delegate || req.mode() != Mode::Write || req.verify.is_none() {
+                return Err(Failure::invalid(
+                    "acceptance needs delegate, write and verify",
+                ));
+            }
+            if criteria.trim().is_empty() || criteria.len() > 4096 {
+                return Err(Failure::invalid("acceptance must be 1 to 4096 bytes"));
+            }
+        }
         req.requirements.validate(
             req.model.is_some() && req.provider.is_some(),
             self.cfg.routing.preference,
@@ -1064,7 +1074,7 @@ impl Manager {
             local,
             local_named: true,
             profile_named: req.profile.is_some(),
-            task_bytes: req.task.len(),
+            task_bytes: req.task.len() + req.acceptance.as_ref().map_or(0, String::len),
             diff_bytes: diff,
         }
     }

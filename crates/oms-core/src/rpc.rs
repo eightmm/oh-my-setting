@@ -386,6 +386,9 @@ pub fn view(run: &RunRecord) -> Value {
         map.remove("local_config");
         map.remove("pending_verify");
         map.insert("verify_pending".into(), run.pending_verify.is_some().into());
+        if let Some(handoff) = run.handoff() {
+            map.insert("handoff".into(), handoff.into());
+        }
         if let Some(note) = run.checkpoint() {
             map.insert("handoff".into(), note.into());
         }
