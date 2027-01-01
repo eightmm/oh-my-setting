@@ -598,7 +598,8 @@ export function trialTotal(main: {input: number; output: number; cached: number;
 		const s = ledger?.summary;
 		// A correct sum can hide a charge moved from the main to a worker.
 		// Even a zero estimate is evidence of an outstanding admission.
-		if (ledger?.unlinked !== 0 || s?.rotated !== false || s.workers !== workers.length || (s.budget_denied_before_start ?? 0) !== refused ||
+		if (ledger?.unlinked !== 0 || s?.rotated !== false || s.pi_total_mismatches ||
+			s.workers !== workers.length || (s.budget_denied_before_start ?? 0) !== refused ||
 			s.pending_without_estimate !== 0 || s.pending_estimated_tokens !== null || s.pending_estimates_overflow ||
 			s.attempts !== workers.length - refused || s.admitted_workers !== s.attempts || s.admitted_retries !== 0 || s.attempts_missing_tokens !== 0 ||
 			s.main?.missing !== 0 || s.main.reports !== s.turns || s.main.input !== main.input || s.main.output !== main.output ||

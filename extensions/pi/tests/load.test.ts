@@ -2409,7 +2409,7 @@ test("a controlled Pi RPC worker takes steering during the same run, with only r
 			const route = await core.call("route.resolve", { ...follow, action: "ask" });
 			assert.match(JSON.stringify(route.candidates), /fresh local session with a brief/);
 			await assert.rejects(core.call("route.resolve", { ...follow, action: "verify", mode: "read_only" }), /no provider session/);
-			await assert.rejects(core.call("route.resolve", { ...follow, action: "ask", cwd: r.home }), /no provider session/);
+			await assert.rejects(core.call("route.resolve", { ...follow, action: "ask", cwd: r.home }), /worked in another repository/);
 		} finally { await core.close(); }
 		const latest = revision.details.run.id;
 		const third = await r.tool("oms_agents", {action: "ask", id: latest, task: "now check spelling"});

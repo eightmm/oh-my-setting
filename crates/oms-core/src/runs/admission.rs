@@ -183,8 +183,8 @@ impl Manager {
             let id = id.as_str();
             after = lock(&self.live).get(id).map(|l| l.done.clone());
             let mut old = self.get(id)?;
+            self.at_home(&old, &cwd).await?;
             if old.mode == Mode::Write {
-                self.at_home(&old, &cwd).await?;
                 self.recollect(old).await;
                 // Collection or a live predecessor may have just finished.
                 old = self.get(id)?;
@@ -510,18 +510,22 @@ impl Manager {
         ))
     }
 
-    /// A change goes on from files of its own repository only.
+    /// Saved conversations, like patches, belong to one worktree. Two
+    /// unrelated directories outside Git do not form a worktree either.
     pub(super) async fn at_home(&self, old: &RunRecord, cwd: &Path) -> Result<()> {
-        if old.mode == Mode::Write
-            && cwd != Path::new(&old.cwd)
-            && workspace::root(cwd).await != workspace::root(Path::new(&old.cwd)).await
-        {
-            let id = &old.id;
-            return Err(Failure::invalid(format!(
-                "run {id} worked in another repository"
-            )));
+        let from = Path::new(&old.cwd);
+        if cwd == from {
+            return Ok(());
         }
-        Ok(())
+        if let Some(here) = workspace::root(cwd).await
+            && workspace::root(from).await == Some(here)
+        {
+            return Ok(());
+        }
+        let id = &old.id;
+        Err(Failure::invalid(format!(
+            "run {id} worked in another repository"
+        )))
     }
 
     /// How a follow-up goes on with an earlier run. Fills in what that run settles:

@@ -249,7 +249,7 @@ pub async fn root(cwd: &Path) -> Option<PathBuf> {
     let out = git(cwd, &["rev-parse", "--show-toplevel"], &[])
         .await
         .ok()?;
-    Some(PathBuf::from(out.trim_end()))
+    Some(PathBuf::from(out.strip_suffix('\n')?))
 }
 
 /// The files below a directory that Git does not ignore, one per line, cut where
@@ -321,16 +321,18 @@ async fn resolve(root: &Path, name: &str, kind: &str) -> Result<String> {
 /// Writes the files as they are now into the object store and returns the tree,
 /// with the paths that were left out.
 pub(crate) async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
-    snapshot_in(root, index, &[("GIT_INDEX_FILE", index)]).await
+    let own = own_index(root).await?;
+    snapshot_in(root, &own, index, &[("GIT_INDEX_FILE", index)]).await
 }
 
 async fn snapshot_in(
     root: &Path,
+    own: &Path,
     index: &Path,
     env: &[(&str, &Path)],
 ) -> Result<(String, Vec<String>)> {
     // A copy of the real index knows which files did not change.
-    if copy_index(&own_index(root).await?, index).is_err()
+    if copy_index(own, index).is_err()
         && git(root, &["rev-parse", "--verify", "-q", "HEAD"], &[])
             .await
             .is_ok()
@@ -344,7 +346,7 @@ async fn snapshot_in(
 
 async fn own_index(root: &Path) -> Result<PathBuf> {
     let own = git(root, &["rev-parse", "--git-path", "index"], &[]).await?;
-    Ok(root.join(own.trim_end()))
+    Ok(root.join(own.strip_suffix('\n').unwrap_or(&own)))
 }
 
 /// Git looks closer at files as new as the index. A copy with a later time would
@@ -741,7 +743,7 @@ pub(crate) async fn history_tree(cwd: &Path, head: &str) -> Result<(String, Stri
 pub async fn project(cwd: &Path) -> Option<(String, PathBuf)> {
     let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
     let common = git(cwd, &args, &[]).await.ok()?;
-    let common = PathBuf::from(common.trim_end());
+    let common = PathBuf::from(common.strip_suffix('\n').unwrap_or(&common));
     let named = match common.file_name()?.to_str()? {
         ".git" => common.parent()?,
         _ => &common,

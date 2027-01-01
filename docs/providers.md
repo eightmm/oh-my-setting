@@ -211,6 +211,9 @@ Use `ask` for a read-only question. Follow the **latest** result ID, not the
 original one if the work has moved on. `verify` is a separate check, not an
 instruction to the author. No follow-up applies changes to the user's files.
 
+A follow-up stays in its worktree, even for a read: a saved conversation
+can contain project data. Outside Git, use the original directory.
+
 Pi workers use `--no-session`. For a successful local read in the same session
 and directory, OMS can instead start the same model with a short brief: the
 last task (1 KiB), last acknowledged or in-prompt correction (512 bytes), and
@@ -603,8 +606,10 @@ Pi cache reads and writes are already included
 in the input figure. `uncached` excludes cache reads; `input_excluding_cache`
 excludes both reads and writes and is unknown without both counts.
 `pi_total_tokens` preserves the positive `totalTokens` values supplied by Pi
-for main turns and compactions. `pi_missing_totals` counts the others. Pi may
-normalize this figure itself. It is not a separate charge, a worker total or
+for main turns and compactions. `pi_missing_totals` counts the others.
+`pi_total_mismatches` counts individual retained totals that disagree with
+complete input (including cache reads and writes) plus output. Missing or
+partial components cannot prove agreement. Pi may normalize this figure itself. It is not a separate charge, a worker total or
 a substitute for an invoice. Credits and missing reports have their own fields.
 A null count is unknown. Reported sums can be partial when a provider omitted
 usage, a write failed, results are still pending or older rows rotated out.

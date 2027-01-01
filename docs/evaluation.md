@@ -4815,3 +4815,22 @@ all six cases at 100k rows, read characters fell by 34%/40% (plain/mixed),
 not necessarily disk traffic. Empty logs were slower. With `scripts/git-bench.py
 --baseline OLD --candidate NEW --repeats 5`, Git calls stayed at 1,026 per
 side with no SSH. Neither experiment demonstrates a general speedup.
+
+### Execution efficiency: comparison fixed before changes (#1288)
+
+Pin `827e362ff048` and its grader, not the installed CLI. Rotate Native Pi,
+that baseline and the final branch under the same login, model, effort,
+permissions and deadlines per block. Use `t06,t35,t48,v01` as **known**
+regression probes. Keep unexamined tasks, corrections and explicit fan-out
+separate. Do not suggest delegation or machines in natural prompts. Report
+scope, final checks, failures and missing receipts before comparing elapsed
+time or observed usage. One to three trials are smoke only; repeat key arms
+at least five times, ten if noisy. No pooling across revisions or models.
+
+Check input including cache reads and writes against each Pi turn and keep
+Pi's own total separate. Count failed attempts and compactions once. Never
+interpret catalogue prices as charges, allocation as utilization, or a
+shared quota delta as attributable spend. Separate launch, first lookup,
+same-core repeat, and end-to-end delivery. Use the existing route, Git,
+web and paired probes. Remote tests use only synthetic inputs, short jobs
+within registered limits, fixed replay keys and independent result checks.

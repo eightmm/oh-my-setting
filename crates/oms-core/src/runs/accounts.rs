@@ -939,7 +939,7 @@ impl Manager {
                 req.cwd
             )));
         };
-        if workspace::root(Path::new(&author.cwd)).await != Some(here) {
+        if req.cwd != author.cwd && workspace::root(Path::new(&author.cwd)).await != Some(here) {
             return Err(Failure::invalid(format!(
                 "run {of} worked in another repository"
             )));

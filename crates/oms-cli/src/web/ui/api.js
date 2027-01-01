@@ -87,8 +87,9 @@ let wanted = new Set();
 
 /// The resource at `path`, for as long as the view that is drawn asks for it.
 export function use(path) {
-  wanted.add(path);
   let r = kept.get(path);
+  if (r && wanted.has(path)) return r;
+  wanted.add(path);
   if (!r) {
     r = { path, data: null, error: null, busy: false, again: false, timer: 0, begun: -APART };
     kept.set(path, r);
