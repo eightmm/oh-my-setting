@@ -109,7 +109,8 @@ impl Choice {
         }
     }
 
-    pub(crate) fn identity(&self, s: &Status) -> String {
+    /// Bind an explicit request to the login, model and effort from a preview.
+    pub fn identity(&self, s: &Status) -> String {
         let m = &self.model;
         crate::cache::name(
             "route",

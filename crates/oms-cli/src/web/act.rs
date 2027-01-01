@@ -74,6 +74,7 @@ pub struct Acts {
     log: Mutex<PathBuf>,
     studio: Semaphore,
     marks: PathBuf,
+    direct: super::direct::Previews,
 }
 
 #[derive(Clone, Copy)]
@@ -99,6 +100,7 @@ pub enum Verb {
     Answer,
     Terminal,
     Studio,
+    Direct,
     Open,
     Add,
     Listing(Listing),
@@ -125,6 +127,7 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
         let verb = match verb {
             "terminal" => Verb::Terminal,
             "studio" => Verb::Studio,
+            "direct" => Verb::Direct,
             "open" => Verb::Open,
             "undo" => Verb::Undo,
             "archive" | "unarchive" => Verb::Listing(Listing::Archive(verb == "archive")),
@@ -181,6 +184,7 @@ enum Act {
     Choose(talk::Choice),
     Answer(talk::Answer),
     Terminal(console::Action),
+    Direct(super::direct::Request),
     Studio(studio::Request),
     /// Whether another Pi is asked for, beside one that is open there.
     Open(bool),
@@ -267,6 +271,7 @@ impl Verb {
             Self::Add => {
                 parse(body, "a project directory").map(|Folder { directory }| Act::Add(directory))
             }
+            Self::Direct => parse(body, "a direct task or its confirmation").map(Act::Direct),
             Self::Open => {
                 let form = "{\"fresh\": true or false, or none}";
                 parse(body, form).map(|Opening { fresh }| Act::Open(fresh))
@@ -383,6 +388,7 @@ impl Act {
             Self::Cancel => json!({"act": "cancel"}),
             Self::Stop => json!({"act": "stop"}),
             Self::Look(check) => json!({"act": "look", "automatic": check.automatic}),
+            Self::Direct(req) => json!({"act":"direct", "operation":req.name()}),
             Self::Open(_) => json!({"act": "open"}),
             Self::Add(_) => json!({"act": "add_project"}),
             Self::Today => json!({"act": "today"}),
@@ -497,6 +503,7 @@ pub async fn act(
             Some("session")
         }
         Act::Open(_)
+        | Act::Direct(_)
         | Act::Studio(_)
         | Act::Listing(_)
         | Act::Undo(_)
@@ -611,6 +618,7 @@ impl Acts {
             log: Mutex::new(dir.join("actions.jsonl")),
             studio: Semaphore::new(1),
             marks: dir.join("reading.json"),
+            direct: Default::default(),
         }
     }
 
@@ -692,6 +700,7 @@ fn logged(server: &Server, mut line: Value, run: impl FnOnce() -> Done) -> Done 
     line["step"] = "ended".into();
     // Pi may repeat what it was sent, and nobody's words are kept here.
     let talks = line["session"].is_string()
+        || line["act"] == "direct"
         || line["act"] == "tell"
         || line["act"] == "terminal"
         || line["act"] == "add_project"
@@ -764,6 +773,7 @@ async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
                 json!({"result":"registered", "id":entry.id}),
             ))
         }
+        Act::Direct(req) => server.acts.direct.run(server, login, id, req).await,
         Act::Open(fresh) => open(server, id, *fresh).await,
         Act::Listing(change) => listing(server, id, *change).await,
         Act::Today => today::ask(server),
