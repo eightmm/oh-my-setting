@@ -2171,7 +2171,7 @@ main:has(.console) { max-width: none; }
 }
 .shell-panel, .shell-panel .console-head { color-scheme: dark; --sheet: #202329; --ink: #e4e7ed; --dim: #acb6c4; --press: #2a2e35; --line: #353941; --accent: #8cddcc; color: var(--ink); }
 .console.shell-panel { background: #111317; }
-.shell-panel .console-body { gap: 0; padding: 0; overflow: visible; }
+.shell-panel .console-body { container-type: size; gap: 0; padding: 0; overflow: visible; }
 .shell-panel .note { margin: 14px; }
 .programs { container-type: inline-size; display: flex; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--line); }
 .programs button, .programs summary { display: flex; align-items: center; min-height: 36px; font-size: 13px; border-radius: 0; border: 0; background: transparent; color: var(--dim); padding-inline: 10px; }
@@ -2196,7 +2196,7 @@ main:has(.console) { max-width: none; }
   .programs { padding-inline: 3px; }
   .programs button, .programs summary { padding-inline: 6px; }
 }
-.programs details > div { position: absolute; top: 100%; right: 0; background: var(--sheet); width: min(288px, 85vw); max-height: calc(100dvh - 116px); overflow: auto; overflow-wrap: anywhere; padding: 14px; border: 1px solid var(--line); border-radius: 12px; z-index: 8; }
+.programs details > div { position: absolute; top: 100%; right: 0; background: var(--sheet); width: min(288px, 85vw); max-height: calc(100cqh - 48px); overflow: auto; overflow-wrap: anywhere; padding: 14px; border: 1px solid var(--line); border-radius: 12px; z-index: 8; }
 .programs code { display: block; margin-top: 10px; }
 .term-welcome { margin: auto; display: grid; justify-items: center; gap: 8px; padding: 12px; text-align: center; max-height: 100%; overflow: auto; }
 .term-welcome :is(p, details) { max-width: 36ch; font-size: 13px; color: var(--dim); }
