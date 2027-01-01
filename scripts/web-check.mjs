@@ -3719,6 +3719,48 @@ esac
     }
     return [home, f];
   },
+
+  /// One more event of a run draws one more row: the others are left alone. Each run shows its own.
+  async sameActivity(browser) {
+    const { home, ids } = seeded(), code = await home.up();
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    const runs = [ids.long, ids.patch], seq = { [ids.long]: 150, [ids.patch]: 150 };
+    let asked = 0;
+    for (const id of runs) {
+      const real = await t.api(`/runs/${id}`);
+      await page.route(`**/api/v1/runs/${id}`, (r) => r.fulfill({ json: { ...real, now: real.now + ++asked, run: { ...real.run, status: "running", finished_at: null, seq: seq[id] } } }));
+      await page.route(`**/api/v1/runs/${id}/events?*`, (r) => {
+        const after = Number(new URL(r.request().url()).searchParams.get("after"));
+        return r.fulfill({ json: { events: Array.from({ length: Math.max(0, seq[id] - after) }, (_, n) => ({ seq: after + n + 1, at: real.now - 9000 + after + n, kind: "activity", text: `step ${after + n + 1} of ${id}` })) } });
+      });
+    }
+    const rows = page.locator("#main .log li");
+    const own = async (id, n) => await rows.count() === n && (await rows.allInnerTexts()).every((text, k) => text.endsWith(`step ${n - k} of ${id}`));
+    await t.go(`#/run/${runs[0]}/activity`);
+    await t.until("the events of a run", () => own(runs[0], 150));
+    await page.evaluate(() => {
+      const create = document.createElement.bind(document);
+      window.made = 0;
+      document.createElement = (...a) => { if (a[0] === "time") window.made++; return create(...a); };
+    });
+    for (let n = 151; n < 154; n++) {
+      seq[runs[0]] = n;
+      await page.evaluate(async (id) => (await import("/api.js")).refresh(`/runs/${id}`), runs[0]);
+      await t.until(`event ${n} stands above the others`, () => own(runs[0], n));
+    }
+    await sleep(300);
+    const made = await page.evaluate(() => { delete document.createElement; return window.made; });
+    ok("three events do not draw the others again", made < 60, `${made}`);
+    for (const [id, n] of [[runs[1], 150], [runs[0], 153], [runs[1], 150]]) {
+      await t.go(`#/run/${id}/activity`);
+      await t.until(`another run shows its own events, ${n}`, () => own(id, n));
+    }
+    await page.goBack();
+    await t.until("and Back those of the one before", () => own(runs[0], 153));
+    await t.go(`#/run/${runs[0]}`); await t.go(`#/run/${runs[0]}/activity`);
+    await t.until("they are back after another tab", () => own(runs[0], 153), 3000);
+    return [home, f];
+  },
   /// A report that did not change is not built again with each event; one that did is.
   async sameReport(browser) {
     const { home, ids } = seeded(), code = await home.up();
