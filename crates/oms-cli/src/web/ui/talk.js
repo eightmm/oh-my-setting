@@ -1919,7 +1919,9 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         box.learn(n, got.sent, (m) => list.sent.has(m) || got.entries.some((e) => e.web === m));
         const status = sessionState(row);
         if (before && before !== status) {
-          const message = { idle: desk.tr('Pi is done.', 'Pi 작업이 끝났습니다.'), working: desk.tr('Pi works.', 'Pi가 작업 중입니다.'),
+          // The red line below it is not heard.
+          const why = before !== 'compacting' && (got.entries.at(-1) ?? list.items.get(list.last)?.e)?.error;
+          const message = { idle: why === 'stopped' ? desk.tr('Stopped.', '중지됐습니다.') : why ? `${desk.tr('Pi ended with an error:', 'Pi 작업이 오류로 끝났습니다:')} ${why.slice(0, 200)}` : desk.tr('Pi is done.', 'Pi 작업이 끝났습니다.'), working: desk.tr('Pi works.', 'Pi가 작업 중입니다.'),
             compacting: desk.tr('Pi is compacting context.', 'Pi가 컨텍스트를 압축하고 있습니다.'),
             asking: row.confirmation ? desk.tr('Pi waits for your answer above the draft.', '입력창 위에서 답변을 기다립니다.') : desk.tr('Pi waits for an answer in its terminal.', '터미널에서 답변을 기다립니다.') }[status] ?? `Pi is ${status}.`;
           if (pane || split) (pane ?? split).announce(row, message);
