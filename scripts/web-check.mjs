@@ -4684,6 +4684,7 @@ esac
     await t.go('#/machines'); await page.locator('main .free').waitFor(); ok('a number of GPUs is not parted from their kind', (await page.locator('main .free').textContent()).includes('2\u00a0×\u00a0rtx\u00a04070'));
     await t.go(`#/run/${ids.failed}`); await t.until('why a run failed', async () => (await t.main()).includes('제공자 비정상 종료: segfault'), 3000);
     await t.go('#/'); await t.until('the name of a limit', async () => (await page.locator('main .login .window .name').allInnerTexts()).join() === '주간,주간', 3000);
+    ok('the name of every panel', await page.evaluate(async () => { const { tr } = await import('/desk.js'); return ['Agents', 'Project', 'Terminal', 'Project files', 'Review', 'Viewer'].map((name) => tr(name)).join(); }) === '에이전트,프로젝트,터미널,프로젝트 파일,검토,뷰어');
     ok('a longer name keeps its words', (await page.evaluate(async () => { const { limitName } = await import('/parts.js'); return ['5h', 'gemini-weekly', 'weekly (all models)', 'a-weekly-plan'].map(limitName).join(); })) === '5시간,gemini 주간,주간 (all models),a-weekly-plan');
     return [home, f];
   },

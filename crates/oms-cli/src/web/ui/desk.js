@@ -685,7 +685,7 @@ const korean = {
   "Open shell": "셸 열기", "Refresh shells": "셸 새로고침", "Back to live": "실시간으로 돌아가기", "Look now": "지금 확인", "Look at the machines now": "지금 머신 확인", "Reload list": "목록 새로고침", "Try again": "다시 시도", "Send again": "다시 전송", "Retry earlier messages": "이전 메시지 다시 불러오기", "Back into the box": "입력창으로 복원", "Ask Pi to try again": "Pi에 재시도 요청", "Ask Pi what became of it": "Pi에 처리 결과 묻기", "Follow up in Pi": "Pi에서 계속", "Read the screen again": "화면 다시 읽기", "Check undo…": "되돌리기 검토…", "Accept…": "승인…", "Reject…": "거절…", "Cancel…": "취소…",
   "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 머신", Ended: "종료됨", Goals: "목표", "Needs you": "결정 필요", "Not ended": "미종료", "Project limits": "프로젝트 한도", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "What it had done": "그때까지 한 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
   Stop: "중지", "Stop current response": "현재 답변 중지", loaded: "개 불러옴",
-  'Interface spacing': '화면 간격',
+  'Interface spacing': '화면 간격', Review: '검토',
   "not installed": "설치되지 않음", "auth required": "로그인 필요", "quota exhausted": "한도 소진", "rate limited": "요청 한도 초과", "unsupported model": "지원하지 않는 모델", "unsupported effort": "지원하지 않는 추론 수준",
   "permission denied": "권한 거부", "billing blocked": "결제 차단", timeout: "시간 초과", "provider crashed": "제공자 비정상 종료", code: "코드", environment: "환경", dependency: "의존성", network: "네트워크", flaky: "간헐적 실패", "pre existing": "기존 문제", "malformed output": "잘못된 출력 형식", "transport error": "통신 오류", "invalid request": "잘못된 요청",
   "limit reached": "제한 도달", "model substituted": "다른 모델로 대체됨",
