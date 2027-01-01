@@ -1225,9 +1225,12 @@ the failure signature alone. The extension goes on with a message
 the user sees (`goal: not met yet (cargo test: exit 1); continue toward: …`), which
 names the criteria not verified, each with its command, and warns of a coming stop. When the goal ends the
 model is asked once to report. A turn that ended in an error pauses the goal; for a
-usage or rate limit until Pi's "try again in" time, or else the reset of the one OMS
-account whose vendor matches Pi's model, if there is one, its reset is ahead and within
-24 h; never sooner than a minute, and longer for each limit in a row (1, 5, 15, 60
+usage or rate limit until Pi's "try again in" time, if known and within 24 h.
+Pi does not infer a reset from a worker's allowance: even a single CLI account
+of the same service need not share the login or quota. Older clients that
+supply a plan instead of a time get a fallback only for a single matching
+plan service without separate quota groups. Never sooner than a minute,
+and longer for each limit in a row (1, 5, 15, 60
 minutes). An error of billing or quota (`insufficient_quota`, "billing hard limit", "billing
 details", "payment required") that
 does not say when to try again ends the

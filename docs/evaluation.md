@@ -4834,3 +4834,38 @@ shared quota delta as attributable spend. Separate launch, first lookup,
 same-core repeat, and end-to-end delivery. Use the existing route, Git,
 web and paired probes. Remote tests use only synthetic inputs, short jobs
 within registered limits, fixed replay keys and independent result checks.
+
+### Plan identity and continuation (#1300 baseline)
+
+Use the comparison above with `18975e57f5dd` (before the worker acceptance
+contract) as both baseline and grader. Keep that comparison separate from
+integration against `be8b1c46b9c9` (#1297). `110abe087ea5` was the initial
+candidate; `d7cbcdbc7b3f` includes the later goal and accounting corrections.
+In the initial Luna comparison the five small cases t01/t02/t04/t06/t09
+all passed in all arms. Median time through grading was 9.787/10.312/10.461 s
+(Native/baseline/candidate), total input excluding cache 7285/12876/16261.
+In t09 both OMS arms searched for tools, and the candidate also asked for
+status. Reducing the initial schema did not reduce overall input here.
+In t35/t48/v01/v02/v04 each arm passed four of five. None of those thirty
+trials launched a worker. Do not mix forced delegation with these outcomes.
+
+For AGY, compare step deltas to the change in **conversation** totals with
+an unchanged login and session. Check the initial result, a correction, a
+fresh equivalent request, then change the input and require a new read.
+On five Gemini read pairs at `713125a7b6fb` the correction used 65947 input
+including cache versus 127031 for fresh requests; all ten passed. Both
+write corrections started a different provider session; one cost more
+input than the initial implementation. These are neither quota debits nor
+an estimate for automatic delegation.
+
+Reuse `scripts/route-bench.py --baseline OLD --candidate NEW --ledger-only
+--ledger judged --repeats 10` under `python3 -I scripts/scratch.py --in-place
+python3 -I`. This uses the same synthetic sizes, counters and rotating order
+as plain/mixed. Each five rows must leave two patches and one rejection,
+not an adoption. At 100k rows median initial route resolution was 65.2/71.8 ms
+and same-core repeat 1.55/1.46 ms (baseline/`d7cbcdbc7b3f`). Both repeats
+read one pipe request, not the ledger. In 20 alternating pairs isolating
+only the proposed combined verdict/application map (`110abe087ea5` vs
+`d34d49f89d80`), first lookup took 73.85/77.08 ms and summary took
+134.14/144.96 ms. Dropped that change; kept the test and benchmark. Keep
+timings separate from the admission integrity tests.

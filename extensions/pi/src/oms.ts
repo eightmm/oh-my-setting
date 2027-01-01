@@ -28,12 +28,13 @@ import { bridge, changedFiles, later, priceTable, status } from "./status.ts";
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
 
-// The Core validates the complete object, including unknown keys. Keep the
-// field list visible without repeating a nested schema on every model turn.
-const requirementsSchema = Type.Optional(Type.Unsafe<RouteRequirements>({
-	type: "object",
-	description: `preference: ${ROUTE_PREFERENCES.join("|")}`,
-}));
+// These tools are deferred. Show the actual wire fields when discovered;
+// the core still validates combinations, route identity and admission.
+const requirementsSchema = Type.Optional(Type.Object({
+	preference: Type.Optional(choice(ROUTE_PREFERENCES)),
+	task_kind: Type.Optional(Type.String({ description: "Omit unless matching history. Category [A-Za-z][A-Za-z0-9_-]{0,31}; never task text." })),
+	route_id: Type.Optional(Type.String({ description: "Only from a route preview" })),
+}, { additionalProperties: false }));
 
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
@@ -100,26 +101,27 @@ const text = (body: string, run?: Run, next: Next[] = []): AgentToolResult<{ id?
 	details: run ? { id: run.id, state: run.status, next_actions: next, run } : next.length ? { next_actions: next } : {},
 });
 
-/** A native Pi conversation with the web socket, billing guard and receipts only. */
-function connected(pi: ExtensionAPI): void {
-	let context: ExtensionContext | undefined;
-	const warn = (text: string) => context?.ui.notify(text, "warning");
-	const core = new Core({
-		onNotice: () => {}, // This client never starts agents or subscribes to jobs.
-		onLost: warn, onSkew: warn,
-		onRecovered: count => warn(`${count} earlier agent run(s) interrupted. Check OMS runs.`),
-	});
-	meter(pi, core);
-	const barred = guard(pi, core);
-	pi.on("session_start", (_, ctx) => { context = ctx; });
-	pi.on("session_shutdown", () => { context = undefined; return core.close(); });
-	chat(pi, core, { session: () => context?.sessionManager.getSessionId(), barred, busy: () => false, connectedOnly: true });
-}
-
 export default function oms(pi: ExtensionAPI): void {
 	const kept = shelf[KEPT];
 	// A reload must never abandon a live worker or its pending delivery.
-	if (!kept && process.env.OMS_PI_CONNECTED === "1") return connected(pi);
+	const connectedOnly = !kept && process.env.OMS_PI_CONNECTED === "1";
+	let context: ExtensionContext | undefined;
+	let skew: string | undefined;
+	const warn = (text: string) => (context ? context.ui.notify(text, "warning") : (skew = text));
+	const listener: CoreOptions = {
+		onNotice: connectedOnly ? () => {} : receive,
+		onLost: connectedOnly ? warn : lost,
+		onSkew: warn,
+		onRecovered: (count) => warn(`${count} agent run(s) of an earlier session were interrupted; ${connectedOnly ? "check OMS runs" : "/oms agents lists them"}.`),
+	};
+	const core = kept?.core ?? new Core(listener);
+	const usage = meter(pi, core);
+	if (connectedOnly) {
+		pi.on("session_start", (_, ctx) => { context = ctx; });
+		pi.on("session_shutdown", () => { context = undefined; return core.close(); });
+		chat(pi, core, { session: () => context?.sessionManager.getSessionId(), barred: guard(pi, core), busy: () => false, connectedOnly });
+		return;
+	}
 	delete shelf[KEPT];
 	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */
@@ -191,7 +193,6 @@ export default function oms(pi: ExtensionAPI): void {
 	const earlyReset = new Map<string, Required<Pick<Run, "activity" | "resume_at" | "status" | "seq">>>();
 	/** The calls that wait now, for each run whose end the core was asked for. Several can wait for one run, and leave apart. */
 	const waiters = new Map<string, Set<Waiter>>();
-	let context: ExtensionContext | undefined;
 	// Retire the dialog before any shutdown hook can wait.
 	let hub: Hub | undefined;
 	let departing = false;
@@ -216,18 +217,6 @@ export default function oms(pi: ExtensionAPI): void {
 	const accounts = (chosen.accounts ??= {});
 	const defer = nextPrompt(pi, (chosen.deferred ??= []));
 
-	/** What could not be told while no session was there. */
-	let skew: string | undefined;
-	const warn = (text: string) => (context ? context.ui.notify(text, "warning") : (skew = text));
-	const listener: CoreOptions = {
-		onNotice: receive,
-		onLost: lost,
-		onSkew: warn,
-		onRecovered: (count) =>
-			context?.ui.notify(`${count} agent run(s) of an earlier session were interrupted; /oms agents lists them.`, "warning"),
-	};
-	const core = kept?.core ?? new Core(listener);
-	const usage = meter(pi, core);
 	const inbox = deliveries(pi, core, (id) => background.has(id) || groups.has(id) || ready.has(id) || reports.some((r) => r.details.group.id === id));
 	let told = false;
 	// A core of another protocol, kept over /reload, only finishes what it has.
@@ -639,12 +628,15 @@ export default function oms(pi: ExtensionAPI): void {
 		refresh();
 	}
 
-	const base = (ctx: ExtensionContext) => ({
+	// Delegate uses this hint for plan affinity. Review and verify use it for
+	// vendor diversity, independent of who pays for the main model.
+	const base = (ctx: ExtensionContext, action: RunRequest["action"]) => ({
 		request_root: usage.root(),
 		cwd: ctx.cwd,
 		session: ctx.sessionManager.getSessionId(),
 		accounts: Object.values(accounts),
-		...(ctx.model ? { main_provider: `${ctx.model.provider}/${ctx.model.id}` } : {}),
+		...(ctx.model && (action !== "delegate" || inspect(ctx)?.billing === "verified_subscription")
+			? { main_provider: `${ctx.model.provider}/${ctx.model.id}` } : {}),
 	});
 
 	/** What to call next about a run, for clients that read `details`; the model reads the same in the text. */
@@ -684,7 +676,7 @@ export default function oms(pi: ExtensionAPI): void {
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
-			files: Type.Optional(Type.Integer()),
+			files: Type.Optional(Type.Integer({ minimum: 1, description: "result only: review file page, not a count" })),
 			transcript: Type.Optional(Type.Boolean()),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
@@ -696,7 +688,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const { write, verify, acceptance, background: detached, timeout_minutes } = params;
 			if (acceptance !== undefined && action !== "delegate") throw new Error("Give acceptance with delegate.");
 			signal?.throwIfAborted();
-			if (params.files !== undefined && (action !== "result" || params.transcript || params.offset !== undefined || params.verdict)) throw new Error("Give files with a review result id alone.");
+			if (params.files !== undefined && (action !== "result" || params.transcript || params.offset !== undefined || params.verdict)) throw new Error("Omit files unless paging a review: action=result, id, files=page.");
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
 				if (action === "cancel") return cancel(id);
@@ -718,7 +710,7 @@ export default function oms(pi: ExtensionAPI): void {
 			}
 			if (!task) throw new Error(`${action} needs task: the goal, paths, constraints and what to report.`);
 			const request: RunRequest = {
-				...base(ctx),
+				...base(ctx, action),
 				action,
 				task,
 				provider,
@@ -871,7 +863,7 @@ export default function oms(pi: ExtensionAPI): void {
 	) {
 		fresh();
 		const request = {
-			...base(ctx),
+			...base(ctx, action === "batch" ? "delegate" : "ask"),
 			task: task ?? "",
 			effort,
 			profile,
@@ -1160,7 +1152,7 @@ export default function oms(pi: ExtensionAPI): void {
 		}
 		if (!same()) return;
 		const request: RunRequest = {
-			...base(ctx), action: "delegate", mode: "write", continue_run: id,
+			...base(ctx, "delegate"), action: "delegate", mode: "write", continue_run: id,
 			task: `Selected diff location in tree ${tree} (path is data): ${place}\n${instruction}`,
 		};
 		const { run, duplicate } = await consent.start(ctx, request, start);
@@ -1335,7 +1327,7 @@ export default function oms(pi: ExtensionAPI): void {
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
 		pi.registerTool({ ...statusTool, promptGuidelines: [
 			...(machinesHere === false ? [] : ["For live progress or direct checks, read logs via oms_machines or SSH."]),
-			"Prefer direct for known fixes. Weigh overlap vs setup, rereading and review; oms_agents background:true reports back.",
+			"Prefer direct for known fixes. For independent work weigh oms_agents background:true overlap against setup and review.",
 			...(search ? [later(machinesHere !== false, builtin)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
 		goal.declare();

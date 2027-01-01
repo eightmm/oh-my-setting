@@ -545,6 +545,13 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
     // A goal paused on the plan behind Pi's own model waits for the same reset, but
     // at least a minute, and longer for each limit in a row.
     let cwd = rig.repo.display().to_string();
+    // A compatible model name doesn't identify the exhausted plan.
+    let other = json!({"session":"local", "op":"start", "cwd":cwd, "objective":"done", "criteria":[{"text":"it"}]});
+    c.call("goal.update", other).unwrap();
+    let limit = json!({"session":"local", "op":"pause", "reason":"usage limit", "limit":true, "main_provider":"private/gpt-compatible"});
+    let other = c.call("goal.update", limit).unwrap();
+    assert_eq!(other["goal"]["state"], "paused");
+    assert!(other["goal"]["until"].is_null(), "{other}");
     let set = json!({"session": "s1", "op": "start", "cwd": cwd, "objective": "done", "criteria": [{"text": "it"}]});
     c.call("goal.update", set).unwrap();
     let pause = json!({"session": "s1", "op": "pause", "reason": "usage limit", "limit": true, "main_provider": "openai-codex/gpt-9-sol"});

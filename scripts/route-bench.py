@@ -10,6 +10,8 @@ fake provider's one-second delay. Synthetic ledgers bypass normal rotation.
 Use --ledger many-kinds for 1 ask : 4 reviews, or mixed for one each of
 ask, review, admission, remote and collection per five rows. Reordered has
 those same rows with request_root before the tag on request-only rows.
+Judged has two patches per five rows: one applied, rejected and undone,
+one not judged. The rejection must survive undo; the application must not.
 With --ledger-only, each size gets a new server. After provider discovery,
 measure the first, repeated, scoped, detailed, paired and summary requests.
 Linux rchar counts all reads including pipes; read_bytes is storage I/O.
@@ -251,11 +253,17 @@ def seed(home, count, now, ledger_kind="plain"):
                       preparation_ms=50, transfer_ms=1, allocations=[
                           dict(task=i, submitted=now-30, gpu_seconds=0) for i in range(3)]),
                 event("collection", attempt=now-30, collection_ms=120))
+    elif ledger_kind == "judged":
+        patch = dict(row, action="delegate", mode="write", patch=True)
+        rows = (patch, dict(row="applied", at=now), dict(row="verdict", at=now, verdict="rejected"),
+                dict(row="undone", at=now), patch)
     else:
         rows = (row,) if ledger_kind == "plain" else (row, review, review, review, review)
     with ledger.open("wb") as out:
         for index in range(count):
-            out.write(encode(dict(rows[index % len(rows)], id=f"synthetic-{index}")))
+            offset = index % len(rows)
+            first = index - offset if ledger_kind == "judged" and offset < 4 else index
+            out.write(encode(dict(rows[offset], id=f"synthetic-{first}")))
     return ledger.stat().st_size
 
 
@@ -267,7 +275,12 @@ def route_ok(result, details=False):
 
 
 def check_summary(result, count, kind):
-    expected = count * 2 // 5 if kind in ("mixed", "reordered") else count
+    expected = count * 2 // 5 if kind in ("mixed", "reordered", "judged") else count
+    if kind == "judged":
+        groups = result["summary"]["groups"]
+        require(sum(g["patches"] for g in groups) == expected, "patch count mismatch")
+        require(sum(g["adopted"]["of"] for g in groups) == count // 5 and
+                not any(g["adopted"]["yes"] for g in groups), "verdict or undo lost")
     for field, factor in (("runs", 1), ("input_tokens", 10), ("output_tokens", 5)):
         require(sum(g[field] for g in result["summary"]["groups"]) == expected * factor,
                 f"synthetic ledger {field} mismatch")
@@ -421,7 +434,7 @@ def main():
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--repeats", type=int, default=10)
     parser.add_argument("--ledger-only", action="store_true")
-    parser.add_argument("--ledger", choices=("plain", "many-kinds", "mixed", "reordered"), default="plain")
+    parser.add_argument("--ledger", choices=("plain", "many-kinds", "mixed", "reordered", "judged"), default="plain")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 100:
         parser.error("--repeats must be between 1 and 100")
