@@ -321,16 +321,18 @@ async fn resolve(root: &Path, name: &str, kind: &str) -> Result<String> {
 /// Writes the files as they are now into the object store and returns the tree,
 /// with the paths that were left out.
 pub(crate) async fn snapshot(root: &Path, index: &Path) -> Result<(String, Vec<String>)> {
-    snapshot_in(root, index, &[("GIT_INDEX_FILE", index)]).await
+    let own = own_index(root).await?;
+    snapshot_in(root, &own, index, &[("GIT_INDEX_FILE", index)]).await
 }
 
 async fn snapshot_in(
     root: &Path,
+    own: &Path,
     index: &Path,
     env: &[(&str, &Path)],
 ) -> Result<(String, Vec<String>)> {
     // A copy of the real index knows which files did not change.
-    if copy_index(&own_index(root).await?, index).is_err()
+    if copy_index(own, index).is_err()
         && git(root, &["rev-parse", "--verify", "-q", "HEAD"], &[])
             .await
             .is_ok()

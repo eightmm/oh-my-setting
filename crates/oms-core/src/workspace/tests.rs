@@ -354,6 +354,13 @@ async fn a_turn_is_compared_with_the_files_before_it() {
     );
     let look = async |since: Option<&str>| changes(&repo, since, &index).await.unwrap();
     let before = look(None).await.tree.unwrap();
+    let sub = repo.join("nested folder");
+    let objects = tmp.join("scratch objects");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::create_dir(&objects).unwrap();
+    let nested = observe(&sub, &index, &objects).await.unwrap();
+    assert_eq!(nested.root, repo);
+    assert_eq!(nested.tree.as_ref(), Some(&before));
     let status = "git status --porcelain > ../status";
     sh(&repo, status);
     let same = look(Some(&before)).await;
