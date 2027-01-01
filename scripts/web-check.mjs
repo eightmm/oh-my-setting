@@ -3755,12 +3755,15 @@ esac
       if (edited) {
         ok('the edit stays when the login ends', await dialog.isVisible() && await area.inputValue() === 'my edit');
         ok('and it is said why', (await dialog.innerText()).includes('The login ended.'));
+        await page.evaluate((code) => { location.hash = `login=${code}`; }, home.code('--control', '--terminal'));
+        await t.until('a login link in the same tab works', async () => await page.locator('#code').count() === 0 && page.url().endsWith('#/') && (await t.text()).includes('Overview'));
+        ok('and leaves the edit too', await dialog.isVisible() && await area.inputValue() === 'my edit');
         page.once('dialog', (d) => d.accept());
         await choose('Close');
       }
-      ok('the login page is free', !await dialog.isVisible() && await page.locator('#code').isVisible());
-      await t.context.addCookies(cookies);
-      await page.reload();
+      ok('the page is free', !await dialog.isVisible() && (edited || await page.locator('#code').isVisible()));
+      if (!edited) await t.context.addCookies(cookies);
+      await t.go('#/session/s-open'); await page.reload();
       await page.locator('.talk .down').waitFor();
       t.quiet = false;
     }

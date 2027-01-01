@@ -219,13 +219,16 @@ function make([name, id, tab], intent) {
   return simple ? simple(draw) : { title: () => tr("Not found", "페이지 없음"), render: () => [title("There is no such page"), h("a", { href: "#/" }, tr("Go to the overview", "개요로 이동"))] };
 }
 
+let kept = false; // text that outlived a login stays through the next one
 function route() {
   const intent = requested;
   requested = null;
   quick.close();
   keys.close();
-  document.getElementById("desk").close();
   const code = /^#login=(.+)$/.exec(location.hash);
+  kept = Boolean((code || kept) && desk.open && desk.unsaved?.());
+  if (!kept) desk.close();
+  else if (!code) kept = false;
   if (code) {
     // Out of the address and the history before anything else.
     history.replaceState(null, "", "#/");
