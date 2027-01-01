@@ -2,10 +2,14 @@
 
 /// Before a stream that was closed for good is opened again.
 const AGAIN = 5000;
+/// The server beats every 15 s. A connection can also end without a word, as when the server lost
+/// its power or the network changed on the way; the browser then holds it for open.
+const SILENT = 40_000;
 
 export const stream = { state: "off" };
 let source = null;
 let timer = 0;
+let silence = 0;
 let wanted = null; // what is watched, `run=ID` or `session=ID`, "" for nothing; null while no stream may be open
 let opened = null;
 let told = () => {};
@@ -20,6 +24,7 @@ function set(state) {
 
 function close() {
   clearTimeout(timer);
+  clearTimeout(silence);
   timer = 0;
   source?.close();
   source = null;
@@ -32,6 +37,16 @@ function open() {
   set("connecting");
   const mine = new EventSource(`/api/v1/stream${wanted ? `?${wanted}` : ""}`);
   source = mine;
+  let beats = false; // an older server does not say so
+  const heard = () => {
+    clearTimeout(silence);
+    if (beats) silence = setTimeout(open, SILENT);
+  };
+  mine.addEventListener("beat", () => {
+    if (source !== mine) return;
+    beats = true;
+    heard();
+  });
   mine.onopen = () => {
     if (source !== mine) return;
     set("open");
@@ -40,6 +55,7 @@ function open() {
   };
   mine.onerror = () => {
     if (source !== mine) return;
+    clearTimeout(silence); // the browser knows
     set("connecting");
     told("broken", {});
     // The browser itself tries again unless it closed the stream, as after an error status.
@@ -51,6 +67,7 @@ function open() {
   for (const name of ["run", "output", "gone", "talk", "sessions", "reset"])
     mine.addEventListener(name, (e) => {
       if (source !== mine) return;
+      heard();
       let data = {};
       try { data = JSON.parse(e.data) || {}; } catch { /* a hint that cannot be read is none */ }
       told(name, data);

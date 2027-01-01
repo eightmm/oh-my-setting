@@ -95,8 +95,8 @@ impl Stream {
             return Poll::Ready(text);
         }
         ready!(self.beat.poll_tick(cx));
-        // A write is what shows that nobody reads any more.
-        let beat = Bytes::from_static(b": \n\n");
+        // A write is what shows that nobody reads any more, and to a page that it still hears us.
+        let beat = Bytes::from_static(b"event: beat\ndata: {}\n\n");
         Poll::Ready((self.allowed)().then_some(beat))
     }
 }
