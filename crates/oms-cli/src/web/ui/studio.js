@@ -331,7 +331,7 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
           files.find((b) => b.title === clean(path))?.focus();
         };
         const contents = () => text.includes("\r\n") ? area.value.replaceAll("\n", "\r\n") : area.value;
-        let sent = null; // what a save put there, perhaps: its answer never came
+        const sent = new Set(); // what saves put there, perhaps: their answers never came
         const save = tool("Save to project", async () => {
           if (busy || area.value === original || !confirm(tr(`Replace ${path} on the server? This changes the working tree, not the Git index.`, `서버의 ${path} 파일을 바꿀까요? 작업 폴더만 변경하며 스테이징하지 않습니다.`))) return;
           const replacement = contents();
@@ -339,17 +339,17 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
           const put = async () => {
             const failed = await run({ op: "save", path, stamp, text: replacement }, reply => {
               const saved = tr(`Saved ${path}`, `저장 완료: ${path}`);
-              sent = null;
+              sent.clear();
               if (!reply.stamp) return back(saved);
               stamp = reply.stamp; original = area.value;
               update(); status.textContent = saved;
             });
-            if (failed && (!failed.told || failed.status === 504)) sent = replacement;
+            if (failed && (!failed.told || failed.status === 504)) sent.add(replacement);
             return failed?.kind === "changed";
           };
           let changed = await put();
-          if (changed && sent !== null) {
-            await run({ op: "read", path }, now => { if (now.text === sent) { stamp = now.stamp; changed = false; } });
+          if (changed && sent.size) {
+            await run({ op: "read", path }, now => { if (sent.has(now.text)) { stamp = now.stamp; changed = false; } });
             if (!changed) changed = await put();
           }
           if (changed) status.textContent = tr("The file changed meanwhile and was not replaced. Copy your text, then open the file again.", "그사이 파일이 바뀌어 저장하지 않았습니다. 수정한 글을 복사한 뒤 파일을 다시 여세요.");

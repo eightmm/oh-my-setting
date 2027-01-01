@@ -238,7 +238,7 @@ export function pending(session, initial) {
   const status = h("p.quiet", { role: "status" }), list = h("div.desk-list");
   const dialog = sheet(tr("Editable queue"), h("p", null, tr("Follow-ups held by the OMS extension in this Pi process. Save during a running turn. Each successful reply releases one. Stop pauses delivery; leaving Pi or reloading clears this list. Native Pi messages are separate.", "작업 중 저장하면 OMS 확장이 후속 질문을 보관하고 답변이 정상 완료될 때마다 하나씩 전송합니다. 작업 중지 시 전송을 멈추고 Pi를 종료하거나 다시 불러오면 목록이 지워집니다. Pi 기본 대기열과는 별개입니다.")), status, list);
   let busy = false, edited = () => false;
-  let sent = null; // what a save put there, perhaps: its answer never came
+  const sent = new Set(); // what saves put there, perhaps: their answers never came
   const ask = (version, rows) => act(`/sessions/${encodeURIComponent(session.id)}/queue`, { at, version, rows });
   keeps(dialog, () => edited());
   async function update(version, rows) {
@@ -247,14 +247,14 @@ export function pending(session, initial) {
     status.textContent = tr("Working…");
     try {
       let data = await ask(version, rows);
-      if (data.result === "refused" && sent) {
+      if (data.result === "refused" && sent.size) {
         const now = await ask();
-        if (now.result === "ok" && JSON.stringify(now.rows) === sent) data = await ask(now.version, rows);
+        if (now.result === "ok" && sent.has(JSON.stringify(now.rows))) data = await ask(now.version, rows);
       }
       if (!list.isConnected || !dialog.open) return;
       if (data.result !== "ok") throw Error(data.why || tr("Session changed. Reopen the queue.", "세션이 바뀌었습니다. 대기열을 다시 여세요."));
       status.textContent = tr(`${data.rows.length}/8 ${data.paused ? "paused" : "pending"} · Changes take effect only after Save.`, `${data.rows.length}/8 ${data.paused ? "일시정지" : "대기 중"} · 저장해야 변경 사항이 반영됩니다.`);
-      sent = null;
+      sent.clear();
       const fields = data.rows.map(make), texts = () => JSON.stringify(fields.map((f) => f.value)), saved = texts();
       edited = () => texts() !== saved;
       function make(text) {
@@ -278,7 +278,7 @@ export function pending(session, initial) {
       }
       render();
     } catch (e) {
-      if (rows && e.kind && (!e.told || e.status === 504)) sent = JSON.stringify(rows);
+      if (rows && e.kind && (!e.told || e.status === 504)) sent.add(JSON.stringify(rows));
       status.textContent = e.message;
     }
     finally { busy = false; }

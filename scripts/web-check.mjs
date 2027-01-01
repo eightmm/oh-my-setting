@@ -4290,9 +4290,10 @@ esac
     const dialog = page.locator('#desk'), area = dialog.locator('textarea'), file = join(one, 'a.txt');
     const choose = (name) => dialog.getByRole('button', { name, exact: true }).first().click({ timeout: 4000 });
     const told = (words) => async () => (await dialog.locator('[role=status]').first().innerText()).includes(words);
-    let lose = false;
+    let lose = false, away = 0;
     t.quiet = true; page.on('dialog', (d) => d.accept());
     await page.route('**/studio', async (route) => {
+      if (away) { away++; return route.abort(); }
       if (!lose) return route.fallback();
       lose = false; await route.fetch(); return route.abort();
     });
@@ -4301,7 +4302,9 @@ esac
     await choose('Project files'); await choose('a.txt'); await area.waitFor();
     await area.fill('one\n'); lose = true; await choose('Save to project');
     await t.until('a lost answer is told', told('cannot be reached'));
-    await area.fill('two\n'); await choose('Save to project');
+    away = 1; await area.fill('not sent\n'); await choose('Save to project');
+    await t.until('a second save finds no connection', async () => away === 2 && await area.isEditable());
+    away = 0; await area.fill('two\n'); await choose('Save to project');
     await t.until('the next save goes through', told('Saved a.txt'));
     ok('with the newest text', readFileSync(file, 'utf8') === 'two\n');
     writeFileSync(file, 'of somebody else\n'); await area.fill('three\n'); await choose('Save to project');
@@ -4369,10 +4372,11 @@ esac
     pi.put({ renameable: true, state: 'idle' });
     const dialog = page.locator('#desk'), press = (name) => dialog.getByRole('button', { name, exact: true }).last().click({ timeout: 4000 });
     const status = async () => (await dialog.locator('[role=status]').first().innerText());
-    let rows = ['review'], version = 1, lose = false; const saves = [];
+    let rows = ['review'], version = 1, lose = false, away = 0; const saves = [];
     t.quiet = true; page.on('dialog', (d) => d.accept());
     await page.route('**/api/v1/sessions/*/queue', (route) => {
       const ask = route.request().postDataJSON();
+      if (away) { away++; return route.abort(); }
       if (ask.rows) {
         if (ask.version !== `v${version}`) return route.fulfill({ status: 409, json: { result: 'refused', why: 'Queue changed or invalid. Reopen it.' } });
         rows = ask.rows; version++; saves.push(rows.join());
@@ -4386,7 +4390,9 @@ esac
     const field = dialog.locator('textarea').first();
     await field.fill('one'); lose = true; await press('Save queue');
     await t.until('a lost answer is told', async () => (await status()).includes('cannot be reached'));
-    await field.fill('two'); await press('Save queue');
+    away = 1; await field.fill('not sent'); await press('Save queue');
+    await t.until('a second save finds no connection', async () => away === 2 && await field.isEditable());
+    away = 0; await field.fill('two'); await press('Save queue');
     await t.until('the next save goes through', async () => saves.join('|') === 'one|two', 3000);
     await field.fill('three'); lose = true; await press('Save queue'); await t.until('lost again', async () => saves.length === 3);
     rows = []; version++; // Pi took it meanwhile
