@@ -1119,7 +1119,7 @@ test("only a confirmed budget refusal before any dispatch can close a trial with
 	assert.deepEqual(trialTotal(main, [], null), {input: 100, output: 20}, "native has no OMS ledger");
 	// A matching grand total cannot certify the split or close pending work.
 	for (const change of [
-		{main: {...summary.main, input: 99}, worker: {...summary.worker, input: 10}},
+		{pi_total_mismatches: 2}, {main: {...summary.main, input: 99}, worker: {...summary.worker, input: 10}},
 		{main: {...summary.main, cached: 49}}, {main: {...summary.main, cache_write: null}},
 		{worker: {...summary.worker, output: 1}}, {worker: {...summary.worker, missing: 1}},
 		{main_and_workers: {...summary.main_and_workers, reports: 2}}, {pending_without_estimate: 1},
