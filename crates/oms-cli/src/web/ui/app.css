@@ -2390,6 +2390,9 @@ body:has(main > .with-console > .console.expanded, .split-tool.chosen .console.e
 }
 /* What stays in place while one scrolls is printed on each sheet, over its lines. */
 @media print {
+  /* Browsers leave out the dark ground, and the light letters of a chosen dark theme are hard to read on paper. */
+  :root[data-theme] { color-scheme: light; }
+  .in, .talk { min-height: 0; }
   .links, .turn-rail { display: none; }
   .talk > .top { position: static; }
   .one > header .task { max-height: none; }

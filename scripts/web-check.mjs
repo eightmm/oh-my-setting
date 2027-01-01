@@ -7330,6 +7330,12 @@ esac
     ok("a printed chat is whole", JSON.stringify(await onPaper()) === "[[],0]", JSON.stringify(await onPaper()));
     await t.go("#/projects");
     ok("and so is another page", JSON.stringify(await onPaper()) === "[[],0]", JSON.stringify(await onPaper()));
+    if (browser.browserType().name() === "chromium") {
+      const sheets = (await page.pdf({ format: "A4" })).toString("latin1").match(/\/Type\s*\/Page\b/g).length;
+      ok("a short page takes one sheet", sheets === 1, String(sheets));
+    }
+    const ink = (theme) => page.evaluate((theme) => { const root = document.documentElement.dataset, was = root.theme; root.theme = theme; const { color } = getComputedStyle(document.querySelector("#main h1")); root.theme = was; return color; }, theme);
+    ok("a dark theme is printed with dark letters", await ink("dark") === await ink("light"), await ink("dark"));
     await page.emulateMedia({ media: null }); await page.setViewportSize(screen); await t.go("#/session/s-open"); await t.says("The energy");
     // The colours of code, on what is behind them.
     for (const colorScheme of ["light", "dark"]) {
