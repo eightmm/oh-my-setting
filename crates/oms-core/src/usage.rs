@@ -569,21 +569,23 @@ struct Interval {
 }
 
 impl Interval {
-    fn observe(&mut self, t: &Trend, r: &Reading) {
-        // Do not join different resets, corrections, or out-of-order samples.
-        if self.samples == 0
-            || r.resets_at != t.resets_at
-            || r.used < t.last_used
-            || r.at < t.last_at
-        {
+    fn observe(&mut self, t: &mut Trend, at: i64, used: f64, reset: Option<i64>) {
+        t.readings += 1;
+        // Never join different resets, corrections, or out-of-order samples.
+        if at < t.last_at {
+            self.samples = 0;
+            return;
+        }
+        if self.samples == 0 || reset != t.resets_at || used < t.last_used {
             *self = Self {
-                start: r.at,
-                used: r.used,
+                start: at,
+                used,
                 samples: 1,
             };
-        } else if r.at > t.last_at && r.used > t.last_used {
+        } else if at > t.last_at && used > t.last_used {
             self.samples += 1;
         }
+        (t.last_at, t.last_used, t.resets_at) = (at, used, reset);
     }
 
     fn pace(&self, t: &Trend, now: i64) -> Option<Pace> {
@@ -1506,29 +1508,26 @@ fn grouped(
         if r.at < since || r.at > now {
             return;
         }
-        let (t, interval) = trends
-            .entry((r.login.clone(), r.window.clone()))
-            .or_insert_with_key(|(login, window)| {
-                (
-                    Trend {
-                        login: login.clone(),
-                        window: window.clone(),
-                        readings: 0,
-                        first_at: r.at,
-                        first_used: r.used,
-                        last_at: r.at,
-                        last_used: r.used,
-                        resets_at: r.resets_at,
-                        pace: None,
-                    },
-                    Interval::default(),
-                )
-            });
-        interval.observe(t, &r);
-        t.readings += 1;
-        if r.at >= t.last_at {
-            (t.last_at, t.last_used, t.resets_at) = (r.at, r.used, r.resets_at);
-        }
+        let (t, interval) =
+            trends
+                .entry((r.login, r.window))
+                .or_insert_with_key(|(login, window)| {
+                    (
+                        Trend {
+                            login: login.clone(),
+                            window: window.clone(),
+                            readings: 0,
+                            first_at: r.at,
+                            first_used: r.used,
+                            last_at: r.at,
+                            last_used: r.used,
+                            resets_at: r.resets_at,
+                            pace: None,
+                        },
+                        Interval::default(),
+                    )
+                });
+        interval.observe(t, r.at, r.used, r.resets_at);
     });
     Summary {
         request: None,

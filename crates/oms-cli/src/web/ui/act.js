@@ -1,6 +1,6 @@
 // What a login that may act can do, mostly to a run. Each action is asked for in a dialog, sent once,
 // and what came of it is said beside the buttons: whether it was done, the run itself shows.
-import { count, h, known, some } from "./dom.js";
+import { count, h, known, some, stamp } from "./dom.js";
 import { withheld } from "./diff.js";
 import { tr } from "./desk.js";
 import { act, get, refresh } from "./api.js";
@@ -70,7 +70,7 @@ export function direct(project, run) {
       if (!here()) return;
       const room = plan.room;
       status.replaceChildren(h('strong', null, [plan.provider, plan.model, plan.effort].filter(Boolean).join(' · ')),
-        note('quiet', room ? [room.window, tr(`${room.remaining} left`, `${room.remaining} 남음`), new Date(room.at * 1000).toLocaleString(),
+        note('quiet', room ? [room.window, tr(`${room.remaining} left`, `${room.remaining} 남음`), stamp(room.at),
           room.kept && tr('last known', '이전 기록')].filter(Boolean).join(' · ') : tr('Remaining quota unknown', '남은 한도 미확인')),
         note('quiet', plan.reasons.join(' · ')), note(write.checked ? 'warn' : 'quiet',
           write.checked ? tr('Isolated patch', '격리 패치') : tr('Read only', '읽기 전용'),
