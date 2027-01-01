@@ -3877,6 +3877,29 @@ esac
     return [home, f];
   },
 
+  /// The parts of a page come one after the other: what is there already does not move then.
+  async steady(browser) {
+    const { home } = seeded(), code = await home.up();
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    await page.setViewportSize({ width: 390, height: 780 });
+    await page.addInitScript(() => {
+      window.moved = 0;
+      new PerformanceObserver((l) => { for (const e of l.getEntries()) if (!e.hadRecentInput) window.moved += e.value; }).observe({ type: "layout-shift", buffered: true });
+    });
+    await page.route("**/api/v1/**", async (r) => { if (r.request().method() === "GET" && !r.request().url().includes("/stream")) await sleep(60); await r.fallback().catch(() => {}); });
+    for (const hash of ["#/", "#/usage"]) {
+      await t.go(hash);
+      await sleep(900);
+      await page.reload();
+      await page.waitForSelector("#main h1");
+      await sleep(1500);
+      const moved = await page.evaluate(() => window.moved);
+      ok(`${hash} stands still while it loads again`, moved < 0.1, moved.toFixed(3));
+      ok(`${hash} holds no room when all is there`, await page.evaluate(() => !document.querySelector("#main section[style]")));
+    }
+    return [home, f];
+  },
+
   async wayBox(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
     let refuse = false, wait = 600; const sent = [];

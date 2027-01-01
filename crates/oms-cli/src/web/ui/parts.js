@@ -110,7 +110,7 @@ export const note = (tone, ...text) => h("p", { class: `note ${tone}`, role: ton
 
 /// Loading, failed, stale and there are four different things to see.
 export function part(r, draw) {
-  if (!r.data && !r.error) return h("p.note.quiet", { role: "status" }, tr("Loading\u2026", "불러오는 중\u2026"));
+  if (!r.data && !r.error) return h("p.note.quiet.loading", { role: "status" }, tr("Loading\u2026", "불러오는 중\u2026"));
   const again = () => h("button", { type: "button", onclick: () => refresh(r.path) }, tr("Try again", "다시 시도"));
   if (!r.data) return h("div.failed", null, note("bad", tr("Could not load this: ", "불러오지 못했습니다: "), r.error.message, "."), again());
   // A lost connection is told once, for the whole page.
