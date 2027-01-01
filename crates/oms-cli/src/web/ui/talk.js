@@ -1716,6 +1716,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (!entry || (effort && !entry.levels.includes(effort)) || (model === from && (!effort || effort === previous))) return;
     switching = "applying";
     switchNote = null;
+    // Its button goes now. With the focus still in here, closing gives it back to where it came from.
+    modelMenu().focus({ preventScroll: true });
     draw(true);
     try {
       const result = await act(`${path}/choose`, { boot, turn, from, previous, model, ...(effort ? { effort } : {}) });
@@ -2490,7 +2492,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       // No height of its own: the list lies over what stands above the field.
       read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && !switching && suggestions()),
       read === false && box.render({ label: desk.tr("Message to Pi", "Pi에게 보낼 메시지"), hint: desk.tr("Ask"), off: finishing || gone() || row.twice || !!switching || replaced || !!stale, when: () => (row.state === "working" ? when : "now"), actions, name: desk.tr(box.enqueue || (row.state === "working" && when === "after") ? "Queue" : "Send"), sees: row.pictures ?? null }),
-      read === false && row.selectable && h("div.model-picker", { id: localId("model-picker"), "data-key": "model-picker", popover: "auto", role: "dialog", "aria-label": desk.tr('Model and effort', '모델 및 추론 수준'),
+      read === false && row.selectable && h("div.model-picker", { id: localId("model-picker"), "data-key": "model-picker", tabindex: "-1", popover: "auto", role: "dialog", "aria-label": desk.tr('Model and effort', '모델 및 추론 수준'),
         onbeforetoggle: (e) => { if (e.newState === "closed") { picker = null; if (!closed) draw(); } } },
         h("b", null, desk.tr("Model & effort")), choices(picker)));
   }

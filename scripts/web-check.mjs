@@ -1410,6 +1410,18 @@ esac
     await t.until("independent work stays accessible", () => only("rlive1"));
     await team.selectOption("");
     await t.until("all teams restores the original session", () => only("rdocs", "rfailed", "rlive1", "rverify"));
+    let ended = false;
+    await page.route(/\/runs\?session=s-open$/, async (route) => {
+      const response = await route.fetch(), json = await response.json();
+      await route.fulfill({ response, json: { ...json, runs: json.runs.map((r) => ended && r.id === "rlive1" ? { ...r, status: "succeeded", finished_at: r.created_at + 60 } : r) } });
+    });
+    const going = board.locator('li[data-key="card rlive1"]');
+    for (const [what, stage] of [["a.row", "succeeded"], ["button", "working"]]) {
+      await going.locator(what).focus();
+      ended = !ended; await page.evaluate(async (path) => (await import("/api.js")).refresh(path), `/projects/${project}/runs?session=s-open`);
+      await board.locator(`[data-stage=${stage}] li[data-key="card rlive1"]`).waitFor();
+      ok(`the focus goes along when its run is ${stage}`, await going.locator(what).evaluate((e) => e === document.activeElement), await page.evaluate(() => document.activeElement.textContent));
+    }
     ok("board replaces the duplicate list", !await views.getByText("List").count());
     const search = page.locator(".agent-search");
     for (const [term, ...ids] of [["보고서".normalize("NFD"), "rfailed"], ["reads a.txt", "rlive1"], ["patch to review", "rdocs", "rverify"]]) {
@@ -6727,6 +6739,20 @@ esac
     const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
     const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);
     ok("and its tools leave the last line to be read", bottom - above < 11, `${bottom} ${above}`);
+    for (const [key, from] of [["Tab", ".talk > .top button"], ["Shift+Tab", ".write textarea"]]) {
+      const stops = [];
+      await page.locator(from).last().focus();
+      for (let n = 0; n < 60; n++) {
+        await page.keyboard.press(key); await sleep(20);
+        const at = await page.evaluate(() => {
+          const e = document.activeElement, r = e.getBoundingClientRect(), top = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+          return e.closest(".entries") && { name: e.ariaLabel || e.textContent.slice(0, 30), seen: Boolean(top && (e.contains(top) || top.contains(e))) };
+        });
+        if (at) stops.push(at);
+      }
+      const hidden = stops.filter((s) => !s.seen).map((s) => s.name);
+      ok(`${key} brings what it reaches in a chat into view`, stops.length > 20 && !hidden.length, `${hidden.length} of ${stops.length}: ${hidden.slice(0, 4)}`);
+    }
     return [home, f];
   },
 
@@ -6956,6 +6982,15 @@ esac
     await picker.getByText("Apply", { exact: true }).click();
     await t.until("only the session effort changed", async () => (await chip.getAttribute("title")) === "local/first · effort high" && !await picker.count());
     ok("choice names the model and turn as seen", controls[1].boot === pi.row.boot && controls[1].turn === pi.row.turn && controls[1].from === "local/first" && controls[1].previous === "low" && controls[1].effort === "high");
+    for (const [from, effort] of [[chip, "low"], [box, "high"]]) {
+      await box.fill(from === box ? "/model" : "Preserve this draft");
+      await from.press("Enter");
+      await picker.locator('[data-field="effort"]').selectOption(effort);
+      await picker.locator(".main:enabled").press("Enter");
+      await t.until(`${effort} is applied`, async () => (await chip.getAttribute("title")) === `local/first · effort ${effort}` && !await picker.count());
+      await t.until("the focus is back where the picker was opened", () => from.evaluate((e) => e === document.activeElement));
+    }
+    controls.length = 2; await box.fill("Preserve this draft");
     await chip.click();
     const modelFilter = picker.getByRole("searchbox");
     await modelFilter.fill("second plan");

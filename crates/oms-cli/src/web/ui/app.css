@@ -1421,6 +1421,8 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 .entries { list-style: none; container: messages / inline-size; }
 /* The root scroll padding already accounts for the sticky mobile header. */
 .entries > :is(.user, .assistant, .summary) { scroll-margin-top: 84px; }
+/* What Tab reaches stands between the head and the box for a message, not behind them. */
+.entries :is(a, button, summary, pre, [tabindex]) { scroll-margin-block: 84px 120px; }
 .turn-rail { position: fixed; left: calc(var(--side-w, 240px) + 5px); top: 50dvh; transform: translateY(-50%); width: 27px; z-index: 1; }
 [data-side=collapsed] .turn-rail { left: 65px; }
 .turn-marks { position: relative; max-height: 42dvh; overflow-y: auto; overscroll-behavior: contain; scrollbar-width: none; }
