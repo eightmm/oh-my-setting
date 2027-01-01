@@ -683,7 +683,7 @@ function frame() {
       title: collapsed ? tr(text) : null,
       "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${tr(text)}, ${over.inbox_total}` : tr(text)) : null,
     }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, tr(text)),
-      text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null)));
+      text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": tr(`${over.inbox_total} waiting`, `결정 필요 ${over.inbox_total}건`) }, over.inbox_total) : null)));
   if (compact.matches && here[0] === "session") projects.prepend(links("div.pages"));
   const find = h("button.quick-open", { type: "button", onclick: jump, title: `${tr("Quick switch")} · Ctrl/⌘ K`, "aria-label": tr("Quick switch"), "aria-keyshortcuts": "Control+k Meta+k" },
     icon("search"), !collapsed && h("span", null, tr("Quick switch")), !collapsed && !compact.matches && h("kbd", null, "Ctrl / ⌘ K"));

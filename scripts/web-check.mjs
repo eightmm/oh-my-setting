@@ -6775,8 +6775,13 @@ esac
     await page.keyboard.press("Enter");
     await t.until("Enter jumps to previewed question", async () => (await active.getAttribute("aria-label")).includes("Topic 20:"));
     await page.setViewportSize({ width: 390, height: 704 });
-    await active.tap();
+    // WebKit says "mouse" in the click that follows a finger.
+    const finger = (click) => active.evaluate((el, click) => { el.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", bubbles: true })); el.dispatchEvent(new PointerEvent("click", { pointerType: click, bubbles: true })); }, click);
     const list = page.locator("#desk[open] .question-list");
+    await finger("mouse");
+    await t.until("a finger opens the questions in Safari too", async () => await list.count() === 1);
+    await page.keyboard.press("Escape"); await t.until("closed again", async () => !await list.count());
+    await active.tap();
     await list.waitFor({ timeout: 3000 });
     if (opt.out) await page.screenshot({ path: join(opt.out, "questions-touch.png") });
     const filter = page.getByRole("searchbox", { name: "Search loaded questions" });

@@ -871,13 +871,15 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     marks.replaceChildren(...questions.map(({ e }, i) => {
       const label = questionText(e);
       const dot = h("button.turn-mark", { type: "button", tabindex: -1, "aria-label": `${i + 1}. ${label}`, onclick: (event) => {
-        if (event?.pointerType === "touch") return questionsAt(i);
+        // WebKit calls the click of a finger one of a mouse.
+        if (event?.pointerType && dot.touched) return questionsAt(i);
         jumpTurn(rows[i]);
       } });
       const show = () => {
         peek.replaceChildren(h("b", null, `${i + 1} / ${rows.length} · ${desk.tr("loaded", "불러옴")}`), h("span", null, label));
         peek.style.top = `${dot.offsetTop - marks.scrollTop + dot.offsetHeight / 2}px`;
       };
+      dot.addEventListener("pointerdown", (event) => { dot.touched = event.pointerType === "touch"; });
       dot.addEventListener("keydown", (event) => {
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
         const at = { ArrowUp: i - 1, ArrowDown: i + 1, Home: 0, End: rows.length - 1 }[event.key];

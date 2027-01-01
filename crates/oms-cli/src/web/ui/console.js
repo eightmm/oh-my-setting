@@ -20,9 +20,9 @@ const bytes = new TextEncoder();
 const validFrame = (r) => [r.x, r.y, r.cols, r.rows].every(Number.isSafeInteger) && r.x >= 0 && r.y >= 0 && r.x < r.cols && r.y < r.rows
   && r.cols <= 300 && r.rows <= 100 && !/[\x00-\x08\x0b-\x1a\x1c-\x1f\x7f-\x9f]|\x1b(?!\[[0-9;:]{0,64}m)/.test(r.screen);
 
-const size = (mib) => (typeof mib !== "number" ? "unknown" : mib < 1024 ? `${mib} MiB` : `${(mib / 1024).toFixed(1)} GiB`);
+const size = (mib) => (typeof mib !== "number" ? tr("unknown") : mib < 1024 ? `${mib} MiB` : `${(mib / 1024).toFixed(1)} GiB`);
 const free = (left, all) => `${size(left)} of ${size(all)}`;
-const percent = (n) => (typeof n === "number" ? `${n}%` : "unknown");
+const percent = (n) => (typeof n === "number" ? `${n}%` : tr("unknown"));
 
 const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"]];
 // Same-page navigation only. Never persist handles, commands or screen contents.
@@ -1547,7 +1547,7 @@ export class Console {
 export function resources(project) {
   const reading = use(project ? `/resources?project=${encodeURIComponent(project)}` : "/resources");
   const { data: r } = reading;
-  const list = (all) => (Array.isArray(all) ? all.map(known).join(", ") : "unknown");
+  const list = (all) => (Array.isArray(all) ? all.map(known).join(", ") : tr("unknown"));
   return [
     here(reading),
     reading.error && r && note("warn", tr("Load, pressure and limits below are also from the previous reading.", "아래 부하, 자원 압력과 한도도 이전 측정값입니다.")),
