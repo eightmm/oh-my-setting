@@ -627,7 +627,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
     up: () => "#/projects",
     render() {
       const r = use(`/projects/${encodeURIComponent(id)}`);
-      if (unheard(r)) return [title("Project ", h("code", null, id)), note("warn", tr("OMS knows no project with this id.", "이 ID의 프로젝트가 없습니다.")),
+      if (unheard(r)) return [title(tr("Project ", "프로젝트 "), h("code", null, id)), note("warn", tr("OMS knows no project with this id.", "이 ID의 프로젝트가 없습니다.")),
         h("a", { href: "#/projects" }, tr("Go to the projects", "프로젝트 목록으로"))];
       if (r.data) name = String(known(r.data.project.name));
       return [title(name, r.data && flags(r.data.project), taken(r.data), tile(id, name)), part(r, ({ project: p }) => {

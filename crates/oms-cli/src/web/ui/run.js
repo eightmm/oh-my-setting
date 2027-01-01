@@ -346,7 +346,7 @@ export function runView(id, asked, draw, here, visitSession) {
     render() {
       const r = use(path);
       body = r.data;
-      if (unheard(r) || gone) return [title("Run ", h("code", null, id)),
+      if (unheard(r) || gone) return [title(tr("Run ", "실행 "), h("code", null, id)),
         note("warn", tr("OMS keeps no record of this run: it was removed, or never was here.", "이 실행의 기록이 없습니다. 삭제됐거나 여기에 없던 실행입니다.")), h("a", { href: "#/" }, tr("Go to the overview", "개요로 이동"))];
       return part(r, () => {
         const { run } = body;

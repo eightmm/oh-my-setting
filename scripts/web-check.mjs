@@ -4948,6 +4948,22 @@ esac
     return [home, f];
   },
 
+  /// A change that later edits keep from being undone, and the pages of what is gone, in Korean.
+  async undoKo(browser) {
+    const { home, one, ids } = seeded(); home.copy(ids.asked, ids.live, {}); const code = await home.up();
+    const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t; t.quiet = true;
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' }))); await page.reload();
+    const project = (await t.api('/projects')).projects.find((p) => p.name === 'shop').id, { tree } = await t.api(`/runs/${ids.patch}/patch`);
+    await page.evaluate(async ([id, body]) => (await import('/api.js')).act(`/runs/${id}/apply`, body), [ids.patch, { project, tree, dry_run: false }]);
+    writeFileSync(join(one, 'a.txt'), 'quite other words\n');
+    await t.go(`#/change/${project}/${(await t.api(`/projects/${project}/changes`)).changes[0].id}`); await page.locator('main button', { hasText: '되돌리기 검토' }).click();
+    await t.until('why a change cannot be undone', async () => (await t.main()).includes('그 뒤에 같은 위치가 수정되어 되돌릴 수 없습니다: a.txt'), 5000);
+    for (const [path, name] of [['run', '실행'], ['project', '프로젝트'], ['machine', '머신']]) {
+      await t.go(`#/${path}/gone1`); await t.until(`the title of a ${path} that is gone`, async () => (await page.locator('main .title').first().innerText()).split(/\s+/).join(' ') === `${name} gone1`, 5000);
+    }
+    return [home];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;

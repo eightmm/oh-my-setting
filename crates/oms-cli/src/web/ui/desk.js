@@ -694,6 +694,8 @@ const korean = {
 export const tr = (label, translation) => options.lang === "ko" && typeof label === "string" ? (translation ?? (Object.hasOwn(korean, label) ? korean[label] : label)) : label;
 /// A reason of the server. One that is not known here stays as it came.
 export function reason(text) {
+  const [, files] = /^later edits conflict: (.+)$/s.exec(text) ?? [];
+  if (files) return tr(text, `그 뒤에 같은 위치가 수정되어 되돌릴 수 없습니다: ${files}`);
   const [part] = Object.hasOwn(korean, text) ? [] : /\d+/.exec(text) ?? [];
   return tr(text, part && korean[text.replace(part, "#")]?.replace("#", part));
 }
