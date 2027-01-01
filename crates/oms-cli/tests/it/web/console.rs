@@ -148,6 +148,7 @@ fn direct_tasks_require_a_private_preview_and_never_call_pi() {
         let n = rig.model_calls().len();
         let preview = post(&web, input);
         assert_eq!(preview.status, 200, "{}", preview.body);
+        assert!(preview.json()["room"]["remaining"].is_string());
         let start = json!({"action":"start","ticket":preview.json()["ticket"]});
         assert_eq!(post(&other, &start).status, 409);
         assert_eq!(rig.model_calls().len(), n);
@@ -173,7 +174,29 @@ fn direct_tasks_require_a_private_preview_and_never_call_pi() {
         &json!({"action":"preview","provider":"agy","task":"FAKE=edit", "write":true, "verify":"test -f made-by-agy"}),
     );
     assert!(patch.patch.is_some() && patch.verified.unwrap().passed);
+    let mut handoff = json!({"action":"preview", "provider":"claude", "previous":patch.id,
+        "task":"extend the change FAKE=edit", "write":true});
+    assert_eq!(post(&web, &handoff).status, 400);
+    handoff["verify"] = "test -f made-by-agy && test -f made-by-claude".into();
+    let after = perform(&handoff);
+    assert!(after.verified.unwrap().passed);
+    assert_eq!(after.continues.as_ref(), Some(&patch.id));
+    assert_eq!(after.request_root, patch.request_root);
     assert!(!rig.repo.join("made-by-agy").exists());
+    assert!(!rig.repo.join("made-by-claude").exists());
+    let n = rig.model_calls().len();
+    let preview = post(&web, &ask);
+    assert_eq!(preview.status, 200);
+    rig.config("[routing]\npreference = 'local-only'\n");
+    assert_eq!(
+        post(
+            &web,
+            &json!({"action":"start","ticket":preview.json()["ticket"]})
+        )
+        .status,
+        400
+    );
+    assert_eq!(rig.model_calls().len(), n);
     let log = rig.read(ACTIONS);
     assert!(!log.contains("private question") && !log.contains("test -f"));
 }
