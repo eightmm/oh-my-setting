@@ -21,6 +21,7 @@ const PATH = 100;
 /** An ordinary request, and the extra room a JSON-escaped chat message can need. */
 const LINE = 64 * KIB;
 const TEXT = 256 * KIB;
+const isSend = (op: unknown) => op === "send" || op === "targeted" || op === "during";
 const CONNECTIONS = 16;
 const IDLE_MS = 5000;
 /** One page of the conversation: entries given, entries looked at, bytes of text. */
@@ -660,7 +661,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		// It can start the core and read a large file, so the rest is looked at after it.
 		let barred: string | undefined;
 		let file: boolean | undefined = false;
-		if ((ask.op === "send" || ask.op === "targeted" || ask.op === "during") && here && ask.session === host.session()) {
+		if (isSend(ask.op) && here && ask.session === host.session()) {
 			const first = ask.first as First;
 			if (first && first.boot !== self.boot && isId(ask.id)) file = await written(here.sessionManager.getSessionFile(), ask.id, gone);
 			if (!gone() && here) barred = await host.barred(here);
@@ -763,7 +764,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			let said: object | undefined;
 			try {
 				const request = JSON.parse(text);
-				if (size > LINE && request?.op !== "send") return void socket.destroy();
+				if (size > LINE && !isSend(request?.op)) return void socket.destroy();
 				said = await answer(request, () => gone);
 			} catch (e) {
 				said = error("failed", (e as Error).message.slice(0, KIB));

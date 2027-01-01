@@ -1175,6 +1175,13 @@ fn nothing_that_hides_or_runs_something_gets_to_pi() {
     let reply = post(&web, &send, &with(json!({"text": long})));
     assert_eq!(reply.status, 409);
     assert!(reply.body.contains("/reload") && older.heard().is_empty());
+    for working in [false, true] {
+        let body = with(json!({"text": "한".repeat(22161), "when": "now",
+            "target": {"boot":"a1b2c3d4", "turn":4, "model":"test/model", "working":working}}));
+        let reply = post(&web, &send, &body);
+        assert_eq!(reply.status, 409);
+        assert!(reply.body.contains("/reload") && older.heard().is_empty());
+    }
 }
 
 #[cfg(target_os = "linux")]

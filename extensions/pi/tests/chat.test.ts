@@ -223,6 +223,24 @@ test("pre-prompt compaction waits for the incoming turn to finish", async () => 
 	});
 });
 
+test("targeted and during sends keep the message limit, not the short control line limit", async () => {
+	for (const op of ["targeted", "during"]) await open(async ({ path, ctx, given, emit }) => {
+		if (op === "during") {
+			ctx.isIdle = () => false;
+			await emit("before_agent_start");
+		}
+		const { boot, turn, model, max_text } = await look(path);
+		const send = (text: string, more = {}) => ask(path, { op, boot, turn, model, id: id(33), text, when: "now", ...more });
+		const text = op === "targeted" ? "한".repeat(22161) : '"'.repeat(max_text);
+		assert.equal((await send(text, { turn: turn + 1 }))?.state, "refused");
+		assert.equal((await send("x".repeat(max_text + 1)))?.error?.kind, "failed");
+		assert.equal(given.length, 0);
+		assert.equal((await send(text))?.state, "handed");
+		assert.equal(given.length, 1);
+		assert.ok(given[0][0] === text);
+	});
+});
+
 test("targeted questions refuse a changed model, process, turn or pending queue", async () => {
 	await open(async ({ path, ctx, given }) => {
 		const { boot, turn, model } = await ask(path, { op: "talk" });
