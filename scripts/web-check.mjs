@@ -5101,6 +5101,7 @@ esac
     ok('phone has the same add pane launcher', await page.locator('.top .open-split').isVisible());
     for (const width of [360, 390, 430]) {
       await page.setViewportSize({ width, height: 400 });
+      await page.locator('.head .link').waitFor({ state: 'attached' });
       ok(`the live dot covers no button beside the title at ${width}`, await page.evaluate(() => {
         const dot = document.querySelector('.head .link').getBoundingClientRect();
         return dot.width > 0 && [...document.querySelectorAll('.talk .top :is(h1, button)')].every(e => { const r = e.getBoundingClientRect(); return !r.width || r.left >= dot.right || r.right <= dot.left || r.top >= dot.bottom || r.bottom <= dot.top; });
