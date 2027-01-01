@@ -1,5 +1,6 @@
 // Never attach a parsed node, URL, style or event handler supplied by a report.
 import { h, svg } from "./dom.js";
+import { tr } from "./desk.js";
 
 const MAX = 20_000;
 const ALLOW = new Set(("div section article header footer h2 h3 h4 h5 h6 p blockquote pre hr figure figcaption " +
@@ -15,14 +16,14 @@ function html(text) {
   // attributes against CSP; omit them here too. The allowlist below is authoritative.
   let tags = 0;
   inert.innerHTML = text.replace(/<[a-z][^<>]*/gi, (tag) => {
-    if (++tags > MAX) throw Error("Too many elements to preview.");
+    if (++tags > MAX) throw Error(tr("Too many elements to preview.", "요소가 너무 많아 미리 볼 수 없습니다."));
     return tag.replace(/(\s)style(?=\s*=)/gi, "$1data-style");
   });
   let nodes = 1;
   function walk(parent, depth) {
     const out = [];
     for (const el of parent.childNodes) {
-      if (++nodes > MAX || depth > 40) throw Error("Too many elements or nesting levels to preview.");
+      if (++nodes > MAX || depth > 40) throw Error(tr("Too many elements or nesting levels to preview.", "요소나 중첩 단계가 너무 많아 미리 볼 수 없습니다."));
       if (el.nodeType === Node.TEXT_NODE) { out.push(el.data); continue; }
       if (el.namespaceURI !== "http://www.w3.org/1999/xhtml" || OMIT.has(el.localName)) continue;
       const tag = el.localName === "h1" ? "h2" : el.localName;
@@ -48,18 +49,18 @@ function csv(text) {
   const rows = [];
   let cells = [], nodes = 5;
   for (let i = 0; i < text.length;) {
-    if ((nodes += 2) > MAX) throw Error("Too many cells to preview.");
+    if ((nodes += 2) > MAX) throw Error(tr("Too many cells to preview.", "칸이 너무 많아 미리 볼 수 없습니다."));
     let value;
     if (text[i] === '"') {
       const start = ++i;
       for (;;) {
         i = text.indexOf('"', i);
-        if (i < 0) throw Error("Unclosed quoted CSV field.");
+        if (i < 0) throw Error(tr("Unclosed quoted CSV field.", "CSV에 닫히지 않은 따옴표가 있습니다."));
         if (text[i + 1] !== '"') break;
         i += 2;
       }
       value = text.slice(start, i++).replaceAll('""', '"');
-      if (i < text.length && !",\r\n".includes(text[i])) throw Error("Unexpected text after a CSV quote.");
+      if (i < text.length && !",\r\n".includes(text[i])) throw Error(tr("Unexpected text after a CSV quote.", "CSV의 닫는 따옴표 뒤에 다른 글자가 있습니다."));
     } else {
       const start = i;
       while (i < text.length && !",\r\n".includes(text[i])) i++;
@@ -78,8 +79,8 @@ function csv(text) {
   }
   const headers = rows.shift();
   const body = h("tbody"), stats = h("output"), chart = h("div.csv-plot");
-  const filter = h("input", { type: "search", maxlength: 160, placeholder: "Filter rows", "aria-label": "Filter rows" });
-  const metric = h("select", { "aria-label": "Plot column" }, h("option", null, "Plot column…"),
+  const filter = h("input", { type: "search", maxlength: 160, placeholder: tr("Filter rows", "행 필터"), "aria-label": tr("Filter rows", "행 필터") });
+  const metric = h("select", { "aria-label": tr("Plot column", "그래프로 볼 열") }, h("option", null, tr("Plot column…", "그래프로 볼 열…")),
     headers.map((s, i) => h("option", null, `${i + 1} · ${s.slice(0, 60)}`)));
   let column = -1, ascending = true;
   const headings = headers.map((label, i) => h("th", null, h("button", { type: "button", onclick: () => {
@@ -106,19 +107,19 @@ function csv(text) {
       });
     }
     body.replaceChildren(...visible.map((row) => h("tr", null, row.map((s) => h("td", null, s)))));
-    stats.textContent = `${visible.length}/${rows.length} rows`;
+    stats.textContent = tr(`${visible.length}/${rows.length} rows`, `${rows.length}행 중 ${visible.length}행`);
     chart.replaceChildren();
     if (!metric.selectedIndex) return;
     const values = visible.map((r) => number(r[metric.selectedIndex - 1]));
     const data = values.filter((n) => n !== null);
-    stats.textContent += ` · ${data.length} numeric`;
+    stats.textContent += tr(` · ${data.length} numeric`, ` · 숫자 ${data.length}개`);
     if (!data.length) return;
     const min = Math.min(...data), max = Math.max(...data), scale = Math.max(Math.abs(min), Math.abs(max)) || 1;
     const mean = data.reduce((s, n) => s + n / scale, 0) / data.length * scale;
-    stats.textContent += ` · min ${min} · mean ${Number(mean.toPrecision(6))} · max ${max}`;
+    stats.textContent += tr(` · min ${min} · mean ${Number(mean.toPrecision(6))} · max ${max}`, ` · 최소 ${min} · 평균 ${Number(mean.toPrecision(6))} · 최대 ${max}`);
     const y = (n) => min === max ? 40 : 76 - 72 * (n / scale - min / scale) / (max / scale - min / scale);
-    const points = values.flatMap((n, i) => n === null ? [] : [svg("circle", { cx: 4 + 312 * i / Math.max(1, values.length - 1), cy: y(n), r: 2 }, svg("title", {}, `Row ${i + 1}: ${n}`))]);
-    chart.append(svg("svg", { viewBox: "0 0 320 80", role: "img", "aria-label": "Numeric values by displayed row, scaled from minimum to maximum" }, ...points));
+    const points = values.flatMap((n, i) => n === null ? [] : [svg("circle", { cx: 4 + 312 * i / Math.max(1, values.length - 1), cy: y(n), r: 2 }, svg("title", {}, tr(`Row ${i + 1}: ${n}`, `${i + 1}행: ${n}`)))]);
+    chart.append(svg("svg", { viewBox: "0 0 320 80", role: "img", "aria-label": tr("Numeric values by displayed row, scaled from minimum to maximum", "표시된 행 순서의 숫자 값, 최소에서 최대까지") }, ...points));
   }
   filter.oninput = metric.onchange = display;
   display();
@@ -127,9 +128,9 @@ function csv(text) {
 }
 
 export function report(kind, text) {
-  if (typeof text !== "string" || new TextEncoder().encode(text).length > 2 * 1024 * 1024) throw Error("Expected text up to 2 MiB.");
+  if (typeof text !== "string" || new TextEncoder().encode(text).length > 2 * 1024 * 1024) throw Error(tr("Expected text up to 2 MiB.", "2 MiB 이하의 텍스트만 볼 수 있습니다."));
   text = text.replace(/^\uFEFF/, "");
-  if (!text.trim()) throw Error("The report is empty.");
+  if (!text.trim()) throw Error(tr("The report is empty.", "보고서가 비어 있습니다."));
   if (kind === "markdown") return import("./md.js").then(({ markdown }) => markdown(text));
   if (kind === "text") return h("div.report-content", null, h("pre", { tabindex: "0" }, text));
   if (kind === "js") return import("./plot.js").then(({ plot }) => plot(text));
@@ -140,8 +141,8 @@ export function report(kind, text) {
     });
   }
   if (kind === "csv") return csv(text);
-  if (kind !== "html") throw Error("Unsupported report type.");
+  if (kind !== "html") throw Error(tr("Unsupported report type.", "지원하지 않는 보고서 형식입니다."));
   const body = html(text);
-  if (!body.textContent.trim()) throw Error("No static text or tables. This report may require scripts.");
+  if (!body.textContent.trim()) throw Error(tr("No static text or tables. This report may require scripts.", "표시할 글이나 표가 없습니다. 스크립트가 필요한 보고서일 수 있습니다."));
   return body;
 }

@@ -939,8 +939,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       && !side.error && !side.busy && document.visibilityState === "visible";
     if (!valid()) return;
     const selection = side.display?.selection();
-    const output = h("textarea.shell-excerpt", { "aria-label": "Terminal excerpt", spellcheck: "false", autocomplete: "off", readonly: !selection });
-    const question = h("textarea", { rows: 2, maxlength: 4096, autocomplete: "off", "aria-label": "Question for Pi", placeholder: desk.tr("What should Pi check?") });
+    const output = h("textarea.shell-excerpt", { "aria-label": desk.tr("Terminal excerpt", "터미널 내용"), spellcheck: "false", autocomplete: "off", readonly: !selection });
+    const question = h("textarea", { rows: 2, maxlength: 4096, autocomplete: "off", "aria-label": desk.tr("Question for Pi", "Pi에 할 질문"), placeholder: desk.tr("What should Pi check?") });
     const status = h("p.quiet", { role: "status" });
     const freeze = desk.tool("Freeze and edit", () => {
       output.readOnly = false;
@@ -1179,10 +1179,10 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         const cost = priced.reduce((n, e) => n + e.estimated_usd, 0);
         const measured = times.filter((t) => t.took > 0 && Number.isSafeInteger(t.output) && t.output > 0);
         const rate = measured.reduce((n, t) => n + t.output, 0) / measured.reduce((n, t) => n + t.took, 0);
-        return h("div", null, h("b", null, model || desk.tr("Unknown model", "알 수 없는 모델")),
-          h("small", null, `${desk.tr("Pi estimate (not billed cost)", "Pi 추정치(청구액 아님)")}: ${priced.length && Number.isFinite(cost) ? `$${cost.toPrecision(4)} (${priced.length}/${rows.length})` : desk.tr("unknown", "알 수 없음")} · ${desk.tr("output tokens/s since prompt", "프롬프트 이후 초당 출력 토큰")}: ${measured.length ? rate.toFixed(1) : desk.tr("unknown", "알 수 없음")}`), h("small", null,
+        return h("div", null, h("b", null, model || desk.tr("Unknown model", "모델 미확인")),
+          h("small", null, `${desk.tr("Pi estimate (not billed cost)", "Pi 추정치(청구액 아님)")}: ${priced.length && Number.isFinite(cost) ? `$${cost.toPrecision(4)} (${priced.length}/${rows.length})` : desk.tr("unknown")} · ${desk.tr("output tokens/s since prompt", "프롬프트 이후 초당 출력 토큰")}: ${measured.length ? rate.toFixed(1) : desk.tr("unknown")}`), h("small", null,
           desk.tr(`${rows.length} model responses · ${known.length ? count(known.reduce((n, e) => n + e.tokens, 0)) : "unknown"} tokens (${known.length}/${rows.length} reported) · mean time from prompt ${times.length ? span(times.reduce((n, t) => n + t.took, 0) / times.length) : "unknown"}`,
-        `모델 답변 ${rows.length}개 · 토큰 ${known.length ? count(known.reduce((n, e) => n + e.tokens, 0)) : "알 수 없음"} (${known.length}/${rows.length} 보고됨) · 프롬프트부터 평균 ${times.length ? span(times.reduce((n, t) => n + t.took, 0) / times.length) : "알 수 없음"}`)));
+        `모델 답변 ${rows.length}개 · 토큰 ${known.length ? count(known.reduce((n, e) => n + e.tokens, 0)) : desk.tr("unknown")} (${known.length}/${rows.length} 보고됨) · 프롬프트부터 평균 ${times.length ? span(times.reduce((n, t) => n + t.took, 0) / times.length) : desk.tr("unknown")}`)));
       })), h("h3", null, desk.tr("Context · this visit", "컨텍스트 · 이번 방문")), samples.length && bars || null,
       h("p.quiet", null, samples.length ? `${samples.join(" → ")}%` : desk.tr("No reported usage yet.", "아직 보고된 사용량이 없습니다.")));
   }
@@ -1264,7 +1264,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     render();
     const projectId = row.project_id;
     if (!projectId) { changes.textContent = desk.tr("No linked project.", "연결된 프로젝트가 없습니다."); return; }
-    changes.textContent = "Loading…";
+    changes.textContent = desk.tr("Loading…");
     get(`/projects/${encodeURIComponent(projectId)}/changes`).then(({ changes: rows }) => {
       if (closed || !dialog.open || !changes.isConnected || row.project_id !== projectId) return;
       connectChanges(rows);
@@ -1380,7 +1380,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   function diagnostics() {
     const over = use("/overview"), sessions = use("/sessions");
     const state = (s) => s.error?.message || (s.busy ? desk.tr("Loading…") : s.data ? "OK" : "?");
-    const dialog = desk.sheet("Connection check", h("p", null, `${location.origin} · ${navigator.onLine === false ? "Offline" : desk.tr("Browser online", "브라우저 온라인")}`),
+    const dialog = desk.sheet("Connection check", h("p", null, `${location.origin} · ${navigator.onLine === false ? desk.tr("Browser offline", "브라우저 오프라인") : desk.tr("Browser online", "브라우저 온라인")}`),
       h("p", null, `OMS · ${state(over)} / Pi · ${state(sessions)}`), h("p", null, error?.message || `${row.model || "?"} · ${sessionState(row)}`),
       h("p.quiet", null, desk.tr("Refresh checks status only. Check delivery before sending again.", "새로고침은 상태만 확인합니다. 다시 보내기 전에 도착 여부를 확인하세요.")),
       desk.tool("Refresh", () => { dialog.close(); refresh("/overview"); refresh("/sessions"); look(); }));
@@ -2279,8 +2279,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         h("span.quiet", null, desk.tr("From Pi · not verified online", "Pi 제공 · 온라인 확인 안 함")),
         h("button.dismiss", { type: "button", title: desk.tr("Close"), "aria-label": desk.tr("Close"), onclick: () => { closeSignIn(); draw(); } }, icon("close"))),
       h("div.login-summary", null,
-        h("span", null, h("span.quiet", null, desk.tr("Provider: ", "제공자: ")), h("b", null, provider || desk.tr("unknown", "알 수 없음"))),
-        h("span", null, h("span.quiet", null, desk.tr("Auth: ", "인증: ")), h("b", null, auth || desk.tr("unknown", "알 수 없음")))),
+        h("span", null, h("span.quiet", null, desk.tr("Provider: ", "제공자: ")), h("b", null, provider || desk.tr("unknown"))),
+        h("span", null, h("span.quiet", null, desk.tr("Auth: ", "인증: ")), h("b", null, auth || desk.tr("unknown")))),
       h("ol.login-steps", null,
         h("li", null, desk.tr("Open Pi’s own original host or SSH terminal (not the web Terminal)", "Pi가 실행 중인 호스트의 터미널이나 SSH를 여세요(웹 터미널 아님)"),
           terminal ? [desk.tr(", e.g. ", ", 예: "), h("code", null, `oms --session ${terminal}`)] : null, "."),
@@ -2428,7 +2428,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
             h('summary', null, icon('adjust'), desk.tr('Session info', '세션 정보'), ctx && h('small', null, percent === null ? 'CTX ?' : `CTX ${percent}%`), icon('down')),
             facts([
               [desk.tr('Context', '컨텍스트'), [detail ?? desk.tr('Usage unknown', '사용량 미상'), summaryId && item('compressCtx', desk.tr(`Last loaded summary · ${count(compacted.tokens_before)} tokens before`, `최근 압축 요약 보기 · 압축 전 ${count(compacted.tokens_before)} 토큰`), () => jumpTo(summaryId), { class: 'compact-jump' })]],
-              [desk.tr('Model', '모델'), [known(row.model), h('div.quiet', null, row.selectable ? desk.tr(`Effort: ${known(row.effort)}`, `추론 강도: ${known(row.effort)}`) : desk.tr('Change with /model in Pi’s terminal.', 'Pi 터미널에서 /model로 변경하세요.'))]],
+              [desk.tr('Model', '모델'), [known(row.model), h('div.quiet', null, row.selectable ? desk.tr(`Effort: ${known(row.effort)}`, `추론 수준: ${known(row.effort)}`) : desk.tr('Change with /model in Pi’s terminal.', 'Pi 터미널에서 /model로 변경하세요.'))]],
               [desk.tr('In a terminal', '터미널 연결'), row.terminal && SAFE_TERMINAL.test(row.terminal) ? h('code', null, `oms --session ${row.terminal}`) : desk.tr('not one that OMS opened', 'OMS에서 연 세션이 아닙니다.')],
             ]), item('handoff', desk.tr('Sign in to Pi', 'Pi 로그인'), openSignIn))),
         reads() === false && use('/overview').data?.terminal === true && h('div.about-list.about-end', { 'data-key': 'finish' }, [false, true].map((remove) => {

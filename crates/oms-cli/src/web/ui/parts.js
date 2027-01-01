@@ -351,7 +351,7 @@ export function sidebar(projects = [], current = null, session = false, currentS
   const away = groups.get("Temporary");
   // A Pi outside the project list still has a live conversation and its own actions.
   const unassigned = [...open].filter(([id]) => !byId.has(id)).flatMap(([, rows]) => rows);
-  return h("nav.projs", { "aria-label": "Projects" }, header,
+  return h("nav.projs", { "aria-label": tr("Projects") }, header,
     ["Pinned", "Other"].map((name) => groups.has(name) && [groups.has("Pinned") && h("span.projs-group", { "data-key": `group:${name}` }, tr(name, name === "Pinned" ? "고정" : "기타")), groups.get(name).map(link)]),
     away && h("details", { "data-key": "temporary" }, h("summary", null, tr(`Temporary (${away.length})`, `임시 (${away.length})`)), away.map(link)),
     unassigned.length > 0 && h('div', { 'data-key': 'unassigned-sessions' },

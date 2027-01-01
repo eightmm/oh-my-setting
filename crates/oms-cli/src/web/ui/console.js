@@ -1234,7 +1234,7 @@ export class Console {
       if (doc.url === url) return;
       doc.url = url;
       doc.top = doc.page.scrollTop = 0;
-      doc.page.replaceChildren(h("a.save-file", { href: url, download: file.name }, "Download"),
+      doc.page.replaceChildren(h("a.save-file", { href: url, download: file.name }, tr("Download", "다운로드")),
         pictureLink(url, file.name, h("img.artifact-image", { src: url, alt: file.name })));
       return;
     }
@@ -1247,7 +1247,7 @@ export class Console {
       doc.page.replaceChildren(note('quiet', tr('Download only. Archive contents are not inspected.', '다운로드 전용입니다. 압축 파일 내부는 검사하지 않습니다.')), save);
       return;
     }
-    doc.page.append(note("quiet", "Loading…"));
+    doc.page.append(note("quiet", tr("Loading…")));
     this.pending++;
     try {
       const [{ report }, data] = await Promise.all([import("./report.js"), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
@@ -1274,8 +1274,8 @@ export class Console {
         doc.page.replaceChildren(h('div.tools.md-modes', null, toggle, save), page, raw);
         doc.rendered();
       } else if (bar) {
-        save.title = "Download";
-        save.setAttribute("aria-label", "Download");
+        save.title = tr("Download", "다운로드");
+        save.setAttribute("aria-label", save.title);
         save.replaceChildren(icon("download"));
         bar.append(save);
         doc.page.replaceChildren(page);

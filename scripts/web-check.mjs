@@ -4264,6 +4264,30 @@ esac
     return [home, f];
   },
 
+  async reportKo(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true });
+    const { page } = t;
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
+    const files = [['점수.csv', 'csv', '이름,값\n가,1\n나,2'], ['물.xyz', 'xyz', '3\nwater\nO 0 0 0\nH 0.9572 0 0\nH -0.24 0.9266 0'], ['파동.js', 'js', '(x)'], ['빈.html', 'html', '<p></p>']]
+      .map(([name, kind, text], i) => ({ id: `${i + 1}`.repeat(32), name, kind, text, size: text.length, artifact: true }));
+    await page.route('**/api/v1/report', (route) => { const { id } = route.request().postDataJSON(); const { name, kind, text } = files.find((x) => x.id === id); return route.fulfill({ json: { name, kind, text } }); });
+    pi.say('assistant', '보고서입니다.', { files: files.map(({ text, ...x }) => x) });
+    await page.reload(); await t.says('보고서입니다.');
+    for (const { name } of files) {
+      await page.locator('.entries button.preview').filter({ hasText: name }).click();
+      const slot = page.locator('.report-slot');
+      await t.until(`${name} is drawn`, async () => await slot.locator({ csv: '.csv', xyz: 'oms-molecule canvas', js: '.script-source', html: '.note.bad' }[name.split('.')[1]]).count() > 0);
+      if (name === '파동.js') { await slot.locator('.script-source > button').click(); await slot.locator('.warn').waitFor(); }
+      const left = await slot.evaluate((el) => {
+        const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT), said = [];
+        for (let n; (n = walk.nextNode());) if (!n.parentElement.closest('pre, [hidden], .sr')) said.push(n.data);
+        for (const e of el.querySelectorAll('*')) for (const k of ['aria-label', 'title', 'placeholder']) if (e.getAttribute(k)) said.push(e.getAttribute(k));
+        return said.filter((x) => /[a-z]{3}/i.test(x.replace(/JavaScript|export default.*|[가-힣]+\.[a-z]+/g, '')));
+      });
+      ok(`${name} says nothing in English`, !left.length, left.join(' | '));
+    }
+    return [home, f];
+  },
   async compactKo(browser) {
     const { home, f, t, pi } = await talking(browser);
     const { page } = t;

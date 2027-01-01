@@ -309,7 +309,7 @@ export function transfer(messages, targets, add) {
   field.value = transcript(messages.filter((e) => e.text && Object.hasOwn(roles, e.kind)).slice(-4));
   const status = h("p.quiet", { role: "status" }, targets.length ? "" : tr("Open a second session in this project first.", "먼저 이 프로젝트에서 세션을 하나 더 여세요."));
   const dialog = sheet("Hand off to another session", h("p.quiet", null, tr("Review the last four loaded messages. Choose a session to append text to its draft, not send it. You can change its model there.", "불러온 마지막 메시지 네 개를 확인하세요. 세션을 고르면 그 초안에 추가하며 전송하지 않습니다. 모델은 그 세션에서 바꿀 수 있습니다.")), field, status,
-    h("div.desk-list", null, targets.map((s) => tool([s.name || s.id, h("small", null, s.model || tr("Unknown model", "모델 알 수 없음"), " · ", s.id)], () => {
+    h("div.desk-list", null, targets.map((s) => tool([s.name || s.id, h("small", null, s.model || tr("Unknown model", "모델 미확인"), " · ", s.id)], () => {
       if (field.value.trim() && add(s, `Handoff for reference:\n\n${field.value}`)) dialog.close();
       else status.textContent = tr("Check the text and destination. Target unavailable, busy or over the draft limit.", "내용과 대상을 확인하세요. 대상을 사용할 수 없거나 사용 중이거나 초안 한도를 넘었습니다.");
     }))));
@@ -457,8 +457,8 @@ export function appearance(key) {
 const korean = {
   "review patch": "패치 검토", "inspect partial patch": "남은 부분 패치 확인", "inspect failed verification": "검사 결과 확인", "inspect failure": "실패 원인 확인",
   "check usage reset": "사용량 초기화 확인", "resume or stop the goal": "목표 재개 또는 중단", "its state is as last seen; check the machine": "마지막으로 확인한 상태입니다. 머신을 확인하세요.",
-  Project: "프로젝트", Terminal: "터미널", Viewer: "뷰어", Working: "작업 중", Failed: "실패", Attention: "확인 필요", Waiting: "대기 중", Unknown: "알 수 없음", Stopped: "중지됨", Succeeded: "성공",
-  queued: "대기열", waiting: "대기 중", starting: "시작 중", running: "실행 중", succeeded: "성공", failed: "실패", "timed out": "시간 초과", cancelled: "취소됨", interrupted: "중단됨", "owner gone": "담당 프로세스 종료", unknown: "알 수 없음",
+  Project: "프로젝트", Terminal: "터미널", Viewer: "뷰어", Working: "작업 중", Failed: "실패", Attention: "확인 필요", Waiting: "대기 중", Unknown: "미확인", Stopped: "중지됨", Succeeded: "성공",
+  queued: "대기열", waiting: "대기 중", starting: "시작 중", running: "실행 중", succeeded: "성공", failed: "실패", "timed out": "시간 초과", cancelled: "취소됨", interrupted: "중단됨", "owner gone": "담당 프로세스 종료", unknown: "미확인",
   available: "사용 가능", "never connected": "연결 기록 없음", offline: "오프라인", unreachable: "연결 불가", "login required": "로그인 필요", disabled: "비활성화", expired: "만료됨", "not configured any more": "설정에서 제거됨",
   active: "활성", paused: "일시정지", met: "달성", stopped: "중지됨", compacting: "컨텍스트 압축 중", idle: "대기", working: "작업 중", "asks in its terminal": "터미널에서 응답 대기", busy: "사용 중",
   "no matching completed check": "일치하는 검사 완료 기록 없음", "the check did not succeed": "검사 실패",

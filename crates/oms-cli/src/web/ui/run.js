@@ -40,7 +40,7 @@ function routed(run) {
 
 function used(run) {
   const u = run.usage;
-  if (!u) return live(run) ? tr("none reported yet", "아직 보고 없음") : tr("unknown, none reported", "알 수 없음, 보고 없음");
+  if (!u) return live(run) ? tr("none reported yet", "아직 보고 없음") : tr("unknown, none reported", "미확인, 보고 없음");
   // Older records say 0 where nobody knew.
   const cached = u.cached_tokens_known === true || (u.cached_tokens_known === undefined && u.cached_tokens > 0);
   return [h("div", { title: tr(`${count(u.input_tokens)} in, ${count(u.output_tokens)} out`, `입력 ${count(u.input_tokens)}, 출력 ${count(u.output_tokens)}`) }, tokens(u)),
