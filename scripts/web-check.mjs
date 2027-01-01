@@ -1641,7 +1641,8 @@ esac
     await t.until("a draft survives a reload", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
     ok("at the end again", (await t.gap()) < 5, await t.gap());
     t.quiet = true;
-    await page.evaluate(() => sessionStorage.setItem("probe", "1"));
+    const MADE = ["oms-notes p", "oms-board p", "oms-outbox p", "oms-snapshots", "oms-templates", "oms-favorites"];
+    await page.evaluate((made) => { for (const k of ["probe", ...made]) sessionStorage.setItem(k, "[]"); localStorage.setItem("oms-text-chat", "1.1"); }, MADE);
     await t.context.clearCookies();
     pi.touch();
     await t.until("logged out", async () => (await t.text()).includes("Login code"));
@@ -1649,6 +1650,7 @@ esac
     await t.go("#/session/s-open");
     await t.until("and a login", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
     ok("the storage was cleared by the login, or this proves nothing", await page.evaluate(() => !sessionStorage.getItem("probe")));
+    ok("but not notes, boards, saved chats and text sizes", await page.evaluate((made) => made.every((k) => sessionStorage.getItem(k) === "[]") && localStorage.getItem("oms-text-chat") === "1.1", MADE));
     await page.reload();
     await t.until("and a reload after it", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
     await page.evaluate(() => sessionStorage.setItem("oms-box broken", "{"));
@@ -4286,6 +4288,15 @@ esac
       });
       ok(`${name} says nothing in English`, !left.length, left.join(' | '));
     }
+    // A download that fails behind the chat is told in the chat.
+    await page.locator('.entries button.preview').first().click(); await page.locator('.report-slot .csv').waitFor();
+    let held; await page.route('**/api/v1/report', (route) => { held = route; });
+    await page.locator('.report-slot').getByRole('button', { name: '다운로드' }).click();
+    await t.until('the download is on its way', async () => !!held);
+    await page.locator('.split-expand').first().click();
+    await t.until('the chat has the whole room', async () => !await page.locator('.report-slot').isVisible());
+    await held.fulfill({ json: {} });
+    await t.until('the chat says that it failed', async () => await page.locator('.write, .talk').getByText('다운로드 실패').first().isVisible());
     return [home, f];
   },
   async compactKo(browser) {
@@ -4351,7 +4362,9 @@ esac
     ok('a member opened by itself stands alone', await page.locator('.with-splits').count() === 0);
     const split = async () => {
       await page.locator('.write textarea').first().fill('/split'); await page.locator('.write textarea').first().press('Enter');
-      await t.until('its group is back', async () => await page.locator('.with-splits .talk').count() === 2);
+      // With their words in them: until then the buttons of a pane still move.
+      await t.until('its group is back', async () => await page.locator('.with-splits .talk').evaluateAll((els) => els.length === 2 && els.every((el) => el.querySelector('.entries > :is(.user, .assistant)'))));
+      await sleep(300);
     };
     await split();
     // Nobody has been in the other pane yet.
@@ -4363,15 +4376,18 @@ esac
     await split();
     // A failed download is told in the pane that shows the report.
     await page.route('**/api/v1/report', (route) => route.request().postDataJSON().download ? route.fulfill({ json: {} })
-      : route.fulfill({ json: { name: 'note.csv', kind: 'csv', text: 'a,b\n1,2' } }));
+      : route.fulfill({ json: { name: 'note.csv', kind: 'csv', text: `${'a,'.repeat(40)}b\n${`${'1,'.repeat(40)}2\n`.repeat(100)}` } }));
     a.say('assistant', 'A table.', { files: [{ id: 'f'.repeat(32), name: 'note.csv', kind: 'csv', size: 7, artifact: true }] });
     await page.locator('.entries button.preview').first().click();
     const viewer = page.locator('.split-tool[data-tool=viewer]');
     await viewer.locator('.report-content td').first().waitFor();
+    const table = viewer.locator('.report-table'), place = () => table.evaluate((el) => [el.scrollLeft, el.scrollTop, el.closest('.split-tool').querySelector('.report-slot').scrollTop].join());
+    await table.evaluate((el) => { el.scrollLeft = 300; el.scrollTop = 200; }); const was = await place();
     await viewer.getByRole('button', { name: /^Download/ }).first().click();
     await t.until('the viewer says why nothing came', async () => (await viewer.innerText()).includes('Download failed'));
     await viewer.getByRole('button', { name: 'Dismiss' }).click();
     await t.until('and is quiet again', async () => !(await t.main()).includes('Download failed'));
+    ok('the table stays where it was read', was.startsWith('300') && await place() === was, `${was} ${await place()}`);
     return [home, f];
   },
 
@@ -5955,7 +5971,7 @@ esac
     pi.put({ state: "working", compacting: "threshold" });
     await t.until("the queue is offered", async () => (await t.main()).includes("Compacting"));
     await paste(20, 20);
-    await t.until("a picture that the queue cannot take is refused in words", async () => (await page.locator(".write").innerText()).includes("Queue accepts text"));
+    await t.until("a picture that the queue cannot take is refused in words", async () => (await page.locator(".write").innerText()).includes("files cannot wait in the queue"));
     ok("and not added", await added.count() === 1);
     pi.put({ state: "idle", compacting: undefined });
     await t.until("the queue is gone", async () => !(await t.main()).includes("Compacting"));

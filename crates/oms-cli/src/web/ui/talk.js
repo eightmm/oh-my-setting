@@ -2353,8 +2353,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       switching === "refreshing" && error && note("warn", desk.tr("Checking the active model… ", "사용 중인 모델 확인 중… "), button("Refresh", () => look())),
       resume && sessions(),
       (opening.busy || opening.said) && opening.told({}, "open"),
-      // An open viewer says it itself.
-      !(side.open && side.tab === "viewer") && [side.saving && note("quiet", desk.tr("Preparing download…", "다운로드 준비 중…")),
+      // A viewer in sight says it itself.
+      (side.saving || side.notice) && !(side.open && side.tab === "viewer" && side.body?.offsetWidth) && [side.saving && note("quiet", desk.tr("Preparing download…", "다운로드 준비 중…")),
         side.notice && note("warn", side.notice, " ", button("Dismiss", () => { side.notice = null; draw(); }))],
       signIn && loginPanel(),
       h("div", { "data-key": "why" },

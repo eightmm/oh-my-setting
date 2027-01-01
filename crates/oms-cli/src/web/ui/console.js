@@ -1336,8 +1336,9 @@ export class Console {
           this.draw();
         } }, icon("pin")),
       !doc.pinned && h("button", { type: "button", "aria-label": tr(`Close ${doc.name}`, `${doc.name} 닫기`), onclick: () => this.drop(doc) }, icon("close"))))),
-    this.saving && note("quiet", tr("Preparing download…", "다운로드 준비 중…")),
-    this.notice && note("warn", this.notice, " ", button("Dismiss", () => { this.notice = null; this.draw(); })),
+    // Always there: a report that moved would lose its place.
+    h("div", { "data-key": "said" }, this.saving && note("quiet", tr("Preparing download…", "다운로드 준비 중…")),
+      this.notice && note("warn", this.notice, " ", button("Dismiss", () => { this.notice = null; this.draw(); }))),
     h("div.report-slot", { "data-slot": "report" })];
   }
 

@@ -8,7 +8,7 @@ import { change } from "./project.js";
 import { Opening } from "./act.js";
 import { broke, canName, keepCollapsedProjects, mark, note, quickSwitch, sameSession, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
-import { appearance, clearIndex, forgetShelf, pinned, preferences, readingLimit, remember, saveIndex, sheet, tool, tr } from "./desk.js";
+import { appearance, clearIndex, forgetShelf, keepShelf, pinned, preferences, readingLimit, remember, saveIndex, sheet, tool, tr } from "./desk.js";
 import { archive, clearBoardPosts, clearSplits, detachSaved, detachTarget, joinSessions, savedGroups, splitLayouts } from "./workspace.js";
 import { clearReading, keepPanel, resources } from "./console.js";
 import * as notices from "./notices.js";
@@ -300,7 +300,7 @@ async function login(code) {
   trouble = null;
   draw();
   try {
-    const [chosen, level, put] = [theme(), notices.level(), notices.seen()];
+    const [chosen, level, put, shelve] = [theme(), notices.level(), notices.seen(), keepShelf()];
     // The browser may empty its cache before it hands over the answer. Given up, the code is used and no login there.
     await post("/login", { code: code.trim() }, {}, LONG);
     // The login clears what the browser kept.
@@ -309,6 +309,7 @@ async function login(code) {
     notices.putBack(put);
     keepCollapsedProjects();
     box.putBack();
+    shelve();
     saveIndex();
     appearance();
     saveSide();

@@ -261,7 +261,6 @@ const join = (a, b) => (a.trim() ? `${a}\n\n${b}` : b);
 
 // ---- What is said of a message
 
-const textOnly = () => tr('Queue accepts text up to 4 KiB. Your draft is unchanged.', '대기열에는 4 KiB 이하의 글만 담을 수 있습니다. 초안은 유지됩니다.');
 const sentence = (why) => String(why ?? tr("for no reason that was told", "이유를 알 수 없음")).replace(/[.\s]+$/, "");
 const AGAIN = "If you send it once more, it may arrive twice.";
 
@@ -459,7 +458,7 @@ export class Box {
       const text = r.draft;
       this.enqueuing = true;
       try {
-        if (r.pictures?.length || bytes(text) > 4096) throw Error(textOnly());
+        if (r.pictures?.length || bytes(text) > 4096) throw Error(tr('Queue accepts text up to 4 KiB. Your draft is unchanged.', '대기열에는 4 KiB 이하의 글만 담을 수 있습니다. 초안은 유지됩니다.'));
         const result = await this.enqueue(text);
         if (r.draft === text) Object.assign(r, { draft: '', id: null });
         r.said = result;
@@ -596,7 +595,7 @@ export class Box {
     const { r } = this;
     if (r.full) return;
     if (this.enqueue) {
-      r.said = this.missed = textOnly();
+      r.said = this.missed = tr('Not added: files cannot wait in the queue. Add them when Pi is ready.', '첨부하지 않았습니다. 파일은 대기열에 넣을 수 없습니다. Pi가 준비되면 추가하세요.');
       this.draw();
       return;
     }

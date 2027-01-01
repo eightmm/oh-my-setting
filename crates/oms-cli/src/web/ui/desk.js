@@ -557,9 +557,21 @@ export function projectStyle(id, update) {
     return map.get(id) || {};
   } catch { return {}; }
 }
+/// What people made in this tab, and the sizes of the text.
+const SHELF = /^oms-(?:(?:project-prefs|favorites|branches|templates|snapshots|split-layout)$|(?:notes|board|outbox) )/;
+const SIZES = /^oms-text-/;
+/// A login clears what the browser kept. What this gives puts it back.
+export function keepShelf() {
+  const kept = [];
+  try {
+    for (const [store, names] of [[sessionStorage, SHELF], [localStorage, SIZES]])
+      for (const [key, value] of Object.entries(store)) if (names.test(key)) kept.push([store, key, value]);
+  } catch { /* unavailable */ }
+  return () => { try { for (const [store, key, value] of kept) store.setItem(key, value); } catch { /* unavailable */ } };
+}
 export function forgetShelf() {
   projectPrefs = undefined;
   try {
-    for (const key of Object.keys(sessionStorage)) if (["oms-project-prefs", "oms-favorites", "oms-branches", "oms-templates"].includes(key) || key === "oms-snapshots" || key.startsWith("oms-notes ") || key.startsWith("oms-board ") || key.startsWith("oms-outbox ")) sessionStorage.removeItem(key);
+    for (const key of Object.keys(sessionStorage)) if (SHELF.test(key)) sessionStorage.removeItem(key);
   } catch { /* unavailable */ }
 }
