@@ -3634,7 +3634,7 @@ esac
     await field.focus();
     pis[3].put({ state: 'asking' });
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-    await t.until('a hidden question names its pane and leaves the draft focused', async () => (await t.text('#said')).includes('Pane 4 · 모바일 테스트: Pi waits') && (await tabs.nth(3).getAttribute('aria-label')).includes('asks in its terminal') && await field.evaluate(el => el === document.activeElement));
+    await t.until('a hidden question names its pane and leaves the draft focused', async () => (await t.text('#said')).includes('Pane 4 · 모바일 테스트: Pi waits') && (await tabs.nth(3).getAttribute('aria-label')).includes('asks you') && await field.evaluate(el => el === document.activeElement));
     // Keep the request pending through a draw: a disabled button can blur before removal.
     const delaySend = async route => {
       if (route.request().method() !== 'POST') return route.continue();
@@ -4705,6 +4705,22 @@ esac
     }
     ok('there were lines to break', breaks > 1, String(breaks));
     return [home];
+  },
+
+  /// Who opens the inbox while Pi asks is not told that nothing is wanted.
+  async inboxAsks(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }), { page } = t, asks = page.locator('[data-key=asks]');
+    await t.go('#/inbox'); await t.says('Nothing needs you.'); ok('no line without a question', !await asks.count());
+    const q = { id: 'b'.repeat(32), title: 'Keep the note?', message: 'notes.txt', command: false };
+    pi.put({ state: 'asking', asks: { kind: 'confirm', title: q.title }, confirmation: q });
+    await t.until('the question is told', async () => await asks.count() && await asks.innerText() === '1 question for you' && !(await t.main()).includes('Nothing needs you'));
+    ok('a finger can hit it', (await asks.locator('a').boundingBox()).height >= 32, JSON.stringify(await asks.locator('a').boundingBox()));
+    await t.go('#/'); await t.until('every list has the same word for it', async () => { const all = await t.main(); return all.includes('asks you') && !all.includes('terminal'); });
+    await t.go('#/inbox'); await asks.locator('a').click();
+    await t.until('it leads to the question', async () => (await page.locator('.question').innerText()).includes('Keep the note?'));
+    pi.put({ state: 'idle', asks: null, confirmation: undefined });
+    await t.go('#/inbox'); await t.until('and goes with it', async () => !await asks.count() && (await t.main()).includes('Nothing needs you.'));
+    return [home, f];
   },
 
   /// Small things that only a look at the windows showed.

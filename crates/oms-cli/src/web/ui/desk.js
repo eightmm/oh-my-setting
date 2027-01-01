@@ -614,7 +614,7 @@ const korean = {
   Project: "프로젝트", Terminal: "터미널", Viewer: "뷰어", Working: "작업 중", Failed: "실패", Attention: "확인 필요", Waiting: "대기 중", Unknown: "미확인", Stopped: "중지됨", Succeeded: "성공",
   queued: "대기열", waiting: "대기 중", starting: "시작 중", running: "실행 중", succeeded: "성공", failed: "실패", "timed out": "시간 초과", cancelled: "취소됨", interrupted: "중단됨", "owner gone": "담당 프로세스 종료", unknown: "미확인",
   available: "사용 가능", "never connected": "연결 기록 없음", offline: "오프라인", unreachable: "연결 불가", "login required": "로그인 필요", disabled: "비활성화", expired: "만료됨", "not configured any more": "설정에서 제거됨",
-  active: "활성", paused: "일시정지", met: "달성", stopped: "중지됨", compacting: "컨텍스트 압축 중", idle: "대기", working: "작업 중", "asks in its terminal": "터미널에서 응답 대기", busy: "사용 중",
+  active: "활성", paused: "일시정지", met: "달성", stopped: "중지됨", compacting: "컨텍스트 압축 중", idle: "대기", working: "작업 중", busy: "사용 중",
   "no matching completed check": "일치하는 검사 완료 기록 없음", "the check did not succeed": "검사 실패",
   "workspace or HEAD differs from the checked revision": "검사 이후 작업 폴더 또는 HEAD가 달라짐",
   "workspace changed during the check or was not fully observed": "검사 도중 작업 폴더가 바뀌었거나 일부를 확인하지 못함",

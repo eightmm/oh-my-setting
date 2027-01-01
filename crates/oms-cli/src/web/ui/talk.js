@@ -2224,7 +2224,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
 
   function standing() {
-    const item = gone() ? mark("dash", desk.tr("not open", "열려 있지 않음")) : silent() ? mark("bang", desk.tr("no answer", "응답 없음")) : state(row.confirmation ? "question" : sessionState(row));
+    const item = gone() ? mark("dash", desk.tr("not open", "열려 있지 않음")) : silent() ? mark("bang", desk.tr("no answer", "응답 없음")) : state(sessionState(row));
     return h("div.standing", { "data-key": "standing", title: item.textContent }, item);
   }
 

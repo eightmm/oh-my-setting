@@ -360,7 +360,7 @@ export function runView(id, asked, draw, here, visitSession) {
             // The heading can be cut short.
             (run.task?.trim() !== heading || heading.length > 120) && h("p.task", null, run.task || tr("no task text", "작업 설명 없음")),
             run.error && note("bad", h("b", null, kindWord(run.error.kind)), ": ", run.error.message,
-              run.error.resets_at ? tr(` Resets ${age(run.error.resets_at)}.`, ` 초기화 시각: ${age(run.error.resets_at)}.`) : ""),
+              run.error.resets_at ? tr(` · Resets ${age(run.error.resets_at)}.`, ` · 초기화 시각: ${age(run.error.resets_at)}.`) : ""),
             run.acceptance && h('p.task', null, tr('Acceptance criteria: ', '완료 조건: '), run.acceptance),
             run.submission && (run.submission === 'reviewable'
               ? note('quiet', tr('Patch ready for review. Check the diff against the criteria.', '패치 검토 가능. 변경 사항이 완료 조건에 맞는지 확인하세요.'))

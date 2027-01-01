@@ -2315,7 +2315,7 @@ test("the overview shows each project with what was last said, what is at work, 
   const [one, two] = open();
   assert.equal(one.textContent, "a talkAll tests pass.workingqwen4");
   assert.equal(one.href, `#/session/${ID}`);
-  assert.match(two.textContent, /\/work\/repo.*asks in its terminal/);
+  assert.match(two.textContent, /\/work\/repo.*asks you/);
   const page = show();
   assert.match(page.find("card")[0].textContent, /^SHshop.*2 decisions$/);
   assert.deepEqual(page.find("wait").map((n) => n["data-key"]), ["patch_review r7"], "only what is to be decided needs somebody");

@@ -29,7 +29,7 @@ const STATES = {
   active: ["active", "half"], paused: ["paused", "diamond"], met: ["met", "disc"], stopped: ["stopped", "dash"],
   // Sessions of Pi.
   compacting: ['compacting', 'compressCtx'],
-  idle: ['idle', 'ring'], working: ['working', 'spinWork'], asking: ['asks in its terminal', 'diamond'], busy: ['busy', 'busyWait'],
+  idle: ['idle', 'ring'], working: ['working', 'spinWork'], asking: ['asks you', 'diamond'], busy: ['busy', 'busyWait'],
   // What waits.
   verification_failed: ["check failed", "cross"], patch_review: ["patch to review", "diamond"],
   agent_failed: ["agent failed", "cross"], command_failed: ["command failed", "cross"],

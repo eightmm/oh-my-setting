@@ -802,9 +802,6 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (panels.get(p.s.id) !== p || !asking(p) || !jumpTo(p.s.id)) return;
     (p.view ?? primary).focusQuestion();
   }
-  function paneStatus(state, row) {
-    return stateLabel(state === 'asking' && row.confirmation ? 'question' : state);
-  }
   function signals() {
     conflicts.clear();
     const seen = new Map();
@@ -940,7 +937,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         }
         name.textContent = `${i + 1} · ${title(row ?? s)}`;
         const status = error || row?.twice ? 'error' : row ? sessionState(row) : 'loading';
-        const label = status === 'error' ? tr('Unavailable', '연결 안 됨') : paneStatus(status, row);
+        const label = status === 'error' ? tr('Unavailable', '연결 안 됨') : stateLabel(status);
         if (state.dataset.state !== status || state.textContent !== label) {
           state.dataset.state = status;
           state.replaceChildren(sessionGlyph(status), label);
@@ -1305,7 +1302,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   function updateTab(tab, s, { row, entry, error, draft, delivery }, visible) {
     const caption = `${number(s.id)} · ${error ? '! ' : ''}${draft ? '✎ ' : ''}${title(row ?? s)}`;
     const state = error ? 'error' : row ? sessionState(row) : 'loading';
-    const status = [paneStatus(state, row), row && assignment(row)].filter(Boolean).join(' · ');
+    const status = [stateLabel(state), row && assignment(row)].filter(Boolean).join(' · ');
     if (tab.title !== status) tab.title = status;
     if (entry && tab.dataset.entry !== entry) {
       if (tab.dataset.entry && !visible()) tab.setAttribute("data-new", "");

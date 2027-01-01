@@ -745,7 +745,7 @@ tbody th .quiet { font-weight: 400; }
 .came .num { white-space: nowrap; }
 .came .state { white-space: normal; overflow-wrap: anywhere; }
 .came .tools { margin: 0; }
-.came .tools a { display: inline-flex; align-items: center; min-height: 40px; }
+main .tools > a { display: inline-flex; align-items: center; min-height: 40px; }
 .came ~ section { scroll-margin: 44px 0 12px; }
 .picture { display: block; max-width: 100%; height: auto; border: 1px solid var(--line); background: #fff; }
 .came ~ section .lines { max-height: 70vh; overflow: auto; }

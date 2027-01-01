@@ -1374,7 +1374,8 @@ runtime: no imports, DOM, arbitrary code execution or script execution inside HT
 
 The inbox begins with what wants a decision: a patch that nobody has decided on, also one whose
 check failed, a paused goal and a question of an agent. Only these are counted, beside "Inbox", at
-each project and on the overview. What only failed within a day, or lost its connection, is one
+each project and on the overview. What Pi itself asks is no item and is not counted; a line above the
+items tells of it and leads to its conversation. What only failed within a day, or lost its connection, is one
 group below, folded to its count if there is a decision. "Mark as seen" puts that aside, in this
 browser and until it changes. **Show as new** reverses this. Focus follows the group after either
 operation. A partial list retains off-page read markers within a 1,000-item budget; a storage

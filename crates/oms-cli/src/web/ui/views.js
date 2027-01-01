@@ -75,14 +75,19 @@ const NONE = (here) => empty(...reads() === false && use("/overview").data?.term
 /// What waits is shown first, and only so much of it: the inbox has all.
 const TOP = 4;
 
+/// What Pi asks is no item of the inbox: how much it is, and where the first is answered.
+function asked(only) {
+  const all = (use("/sessions").data?.sessions ?? []).filter(s => s.state === "asking" && (!only || s.project_id === only)), first = all.find(s => !s.twice);
+  return [all.length, [tr(`${some(all.length, "question")} for you`, `질문 ${count(all.length)}건`), first && to.session(first.id)]];
+}
+
 /// How it all stands, in words.
 function standing(d) {
   const talks = use("/sessions").data?.sessions ?? [];
-  const [wait, asks, works] = [d.inbox_total, talks.filter(s => s.state === "asking").length, d.counts.running + talks.filter(working).length];
+  const [asks, question] = asked();
+  const [wait, works] = [d.inbox_total, d.counts.running + talks.filter(working).length];
   if (!wait && !asks && !works) return tr("Overview");
-  // What Pi asks is not in the inbox, so it is not in that number.
-  const asker = talks.find(s => s.state === "asking" && !s.twice);
-  const parts = [wait > 0 && [tr(`${some(wait, "decision")}${asks ? " and" : " for you"}`, `결정 필요 ${count(wait)}건`)], asks > 0 && [tr(`${some(asks, "question")} for you`, `질문 ${count(asks)}건`), asker && to.session(asker.id)], works > 0 && [tr(`${count(works)} at work`, `진행 중 ${count(works)}건`)]].filter(Boolean);
+  const parts = [wait > 0 && [tr(`${some(wait, "decision")}${asks ? " and" : " for you"}`, `결정 필요 ${count(wait)}건`)], asks > 0 && question, works > 0 && [tr(`${count(works)} at work`, `진행 중 ${count(works)}건`)]].filter(Boolean);
   // Each part stays on one line.
   return parts.map(([text, href], i) => [i > 0 && " ", h("span", null, href ? h("a", { href }, text) : text, i < parts.length - 1 && !text.endsWith(" and") && ",")]);
 }
@@ -355,7 +360,8 @@ export function inbox(draw, only = "", remember) {
       const tools = (...more) => h("div.tools", { "data-key": "tools" }, more,
         reads() && h("span.quiet", null, tr("This page only reads. To decide, open /oms in Pi.", "읽기 전용 페이지입니다. 결정은 Pi에서 /oms로 하세요.")));
       return [title("Inbox", taken(r.data)), part(r, (d) => {
-        if (!d.total && !only && !d.items.length) return [tools(), empty(tr("Nothing needs you.", "확인할 항목이 없습니다."))];
+        const [asks, [text, href]] = asked(only), question = asks > 0 && h("div.tools", { "data-key": "asks" }, href ? h("a", { href }, text) : text);
+        if (!d.total && !only && !d.items.length) return [tools(), question || empty(tr("Nothing needs you.", "확인할 항목이 없습니다."))];
         const all = owners(d.items, only);
         const here = only ? d.items.filter((i) => whose(i) === only) : d.items;
         const cut = d.total > d.items.length;
@@ -373,6 +379,7 @@ export function inbox(draw, only = "", remember) {
         return [
           tools((all.length > 1 || !!only) && h("label", null, tr("Project ", "프로젝트 "), h("select", { onchange: (e) => choose(e.target.value) },
               h("option", { value: "", selected: !only }, tr("all", "전체")), all.map(([id, name]) => h("option", { "data-key": id, value: id, selected: id === only }, name))))),
+          question,
           section("Needs you", null, wanted.length ? waitingList(wanted) : empty(noneHere),
             only && !here.length && d.items.length > 0 && h("button.inbox-all", { type: "button", onclick: () => choose("") }, tr("Show all projects", "전체 프로젝트 보기"))),
           failed && note('warn', tr('Could not save the read status in this browser.', '이 브라우저에 읽음 상태를 저장할 수 없습니다.')),
