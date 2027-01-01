@@ -285,6 +285,7 @@ impl Manager {
             delta: String::new(),
             usage: None,
             last_step: None,
+            missing_step: false,
             error: None,
             done: false,
             answered: false,
@@ -380,7 +381,14 @@ impl Manager {
             (Some(why), Ok(exit)) if exit.end == End::Cancelled => Err(why),
             (_, exit) => exit.and_then(|exit| seen.outcome(&exit, &text, limit)),
         };
-        let usage = seen.usage.take();
+        let mut usage = seen.usage.take();
+        if seen.missing_step
+            && let Some(u) = &mut usage
+        {
+            u.input_incomplete = true;
+            u.output_incomplete = true;
+            u.cached_tokens_known = Some(false);
+        }
         let mut run = self.update(call.id, |_| {}).expect("run is live");
         if let Some(root) = &run.request_root {
             let endpoint = run.child.as_ref().and(call.choice.model.execution_location);
@@ -477,6 +485,7 @@ struct Collector<'a> {
     delta: String,
     usage: Option<Usage>,
     last_step: Option<u64>,
+    missing_step: bool,
     error: Option<Failure>,
     done: bool,
     /// A turn gave its final answer, and another turn began after it.
@@ -582,19 +591,23 @@ impl Collector<'_> {
                 // Terminal updates are ordered and may be repeated.
                 if index.is_some() && index > self.last_step {
                     self.last_step = index;
+                    self.missing_step |= !usage.has_tokens();
                     Usage::record(&mut self.usage, usage);
                 } else if index.is_none() || index < self.last_step {
-                    let u = self.usage.get_or_insert_default();
-                    u.input_incomplete = true;
-                    u.output_incomplete = true;
-                    u.cached_tokens_known = Some(false);
+                    self.missing_step = true;
                 }
             }
             Event::Usage(usage) if self.call.login.kind == Kind::Agy => {
                 // Result totals include previous turns. They can cover this
                 // whole process only when it started a new conversation.
-                if self.call.resume.is_none() && (usage.has_tokens() || self.usage.is_none()) {
+                if self.call.resume.is_none()
+                    && (self.usage.as_ref().is_none_or(|u| !u.has_tokens())
+                        || (usage.has_tokens()
+                            && !usage.input_incomplete
+                            && !usage.output_incomplete))
+                {
                     self.usage = Some(usage);
+                    self.missing_step = false;
                 }
             }
             Event::Usage(usage) => Usage::record(&mut self.usage, usage),

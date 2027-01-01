@@ -580,13 +580,13 @@ export const later = (machines: boolean, agents: boolean): string =>
 
 /** Providers and their models, then who a read-only ask and a write delegate would go to now, and why; no model is asked. */
 async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Promise<string> {
-	const route = (mode: "read_only" | "write", action: "delegate" | "ask" = mode === "write" ? "delegate" : "ask") =>
+	const route = (action: "delegate" | "ask") =>
 		host.core
-			.call("route.resolve", { ...host.base(ctx, action), action, task: "", mode })
+			.call("route.resolve", { ...host.base(ctx, action), action, task: "", mode: action === "delegate" ? "write" : "read_only" })
 			.then(({ candidates }) => candidates, (e: Error) => e.message);
 	// Both routes should use the login and quota readings shown in this view.
 	const { providers, models: shelves } = await host.core.call("providers.list", { refresh: true });
-	const [read, write] = await Promise.all([route("read_only"), route("write")]);
+	const [read, write] = await Promise.all([route("ask"), route("delegate")]);
 	const out = providers.map((p) => (p.program ? format.models(p, shelves, all) : format.provider(p)));
 	if (!all) out.push(...format.hidden(shelves, "about=all_models"));
 	const most = 20;

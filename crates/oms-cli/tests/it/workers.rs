@@ -3594,6 +3594,17 @@ fn agy_counts_only_the_new_steps_when_resuming_a_conversation() {
     assert_eq!(next["usage"]["input_tokens"], 10);
     assert_eq!(next["usage"]["cached_tokens"], 6);
     assert_eq!(next["usage"]["output_tokens"], 2);
+    let gap = c.finish("FAKE=agygap", json!({"continue_run": next["id"]}));
+    assert_eq!(gap["usage"]["input_tokens"], 10);
+    assert_eq!(gap["usage"]["input_incomplete"], true);
+    assert_eq!(gap["usage"]["output_incomplete"], true);
+    assert_eq!(gap["usage"]["cached_tokens_known"], false);
+    let absent = c.finish("another", json!({"continue_run": gap["id"]}));
+    assert!(absent["usage"].is_null());
+    let failed = c.finish("FAKE=agyerror", json!({"continue_run": absent["id"]}));
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["usage"]["input_tokens"], 10);
+    assert_eq!(failed["usage"]["output_tokens"], 2);
 }
 
 #[test]
