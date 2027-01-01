@@ -532,7 +532,8 @@ class Place {
       // A redraw calls look again before the next wheel/touch delta. Remaining
       // close to the end is not a request to undo a small upward scroll.
       // Who went on from the end of the chat to the pinned code reads that, and follows nothing.
-      if (gap <= 1) this.follow = gap > -PAST || !this.under();
+      // A chat that only became shorter moved nobody.
+      if (gap <= 1) this.follow = gap > -PAST || !this.under() || (was && Math.abs(top - this.y) < 1);
       else if (top < this.y) {
         this.follow = false;
         if (this.target != null) {
@@ -577,7 +578,7 @@ class Place {
   /// Where the pinned code begins if it stands below the chat, as on a narrow page.
   under() {
     const code = !this.pane && this.code?.closest(".code-dock")?.getBoundingClientRect();
-    if (!code) return null;
+    if (!code?.height) return null; // also while it is hidden
     const list = this.list.getBoundingClientRect();
     return code.top >= list.bottom && code.left < list.right ? code : null;
   }

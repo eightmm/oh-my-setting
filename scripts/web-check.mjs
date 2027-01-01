@@ -4022,6 +4022,15 @@ esac
     await sleep(600);
     const [seen, past] = (await ends()).split(","); // up to 60 px of the code may be in sight
     ok("and a chat that is followed stays there", seen === "true" && past > -60 && past < 2, `${seen} ${past}`);
+    await page.evaluate(() => {
+      document.documentElement.style.overflowAnchor = "none"; // as in WebKit
+      for (const _ of "ab") { const e = document.createElement("div"); e.className = "filler"; e.style.height = "45px"; document.querySelector(".entries").after(e); }
+    });
+    for (const _ of "abc") { await page.evaluate(() => dispatchEvent(new Event("resize"))); await sleep(150); await page.evaluate(() => document.querySelector(".filler")?.remove()); }
+    await page.evaluate(() => dispatchEvent(new Event("resize")));
+    await sleep(300);
+    ok("nor does a chat that gets shorter twice stop being followed", await page.locator(".newest").count() === 0 && /^true,-?[01]$/.test(await ends()), await ends());
+    await page.evaluate(() => { document.documentElement.style.overflowAnchor = ""; });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.evaluate(() => scrollTo(0, 400));
     await sleep(300);
