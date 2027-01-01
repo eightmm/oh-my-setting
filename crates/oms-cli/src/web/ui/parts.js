@@ -337,7 +337,7 @@ export function sidebar(projects = [], current = null, session = false, currentS
       `프로젝트 작업 ${count(runs)}개 · 시작 중, 실행 중 또는 추적이 끊긴 에이전트와 로컬·원격 작업입니다. 대기 작업과 Pi 세션은 제외합니다.`);
     return h("div", { "data-key": p.id, class: cls },
       h("a.proj-link", { href: to.project(p.id), title: p.root, "aria-current": !activeProject ? null : onSession ? "true" : "page" },
-        tile(p.id, p.name), h("span", null, p.name ?? "unknown", above && h("small", null, ` ${above}`)),
+        tile(p.id, p.name), h("span", null, p.name ?? known(""), above && h("small", null, ` ${above}`)),
         running && h("span.proj-runs.num", { title: running, "aria-label": running }, icon("jobs"), count(runs)),
         shut && activity(p, list), p.waiting ? h("span.badge.num", { "aria-label": tr(`${p.waiting} waiting`, `결정 필요 ${p.waiting}건`) }, p.waiting) : null),
       list.length > 0 && h("button.proj-toggle", { type: "button", "data-key": "toggle", "aria-expanded": String(!shut),
@@ -591,7 +591,7 @@ export const first = (text) => clean(text || "").trim().split("\n", 1)[0].slice(
 export function took(run) {
   if (typeof run.started_at !== "number") return null;
   if (typeof run.finished_at === "number") return span(run.finished_at - run.started_at);
-  return live(run) ? span(now() - run.started_at) : "unknown";
+  return live(run) ? span(now() - run.started_at) : known("");
 }
 
 /// What became of the patch of a run, or null without one.
@@ -724,7 +724,7 @@ function remains(q) {
   const reset = typeof q.resets_at === "number" ? q.resets_at : null;
   // What was said before the window began anew says nothing of this one.
   const over = reset !== null && reset <= now();
-  return { over, reset, left: over ? null : left, words: over || left === null ? "unknown" : `${left > 0 && left < 1 ? "<1" : Math.floor(left)}%` };
+  return { over, reset, left: over ? null : left, words: over || left === null ? known("") : `${left > 0 && left < 1 ? "<1" : Math.floor(left)}%` };
 }
 const gauge = (q, left) => left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": tr(`${q.login} ${q.window}, left`, `${q.login} ${q.window} 잔여량`) });
 

@@ -1946,8 +1946,6 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .write .bar button.main:has(.icon) { padding: 0; }
   .write .mics .mic { width: 32px; }
   .write textarea { padding-inline: 4px; }
-  /* Badge the computer button instead of taking another column beside the title. */
-  [data-page^="session "] .head .link { left: 74px; right: auto; top: 4px; pointer-events: none; }
   .side-computer { width: 30px; }
   .head:has(.side-computer) { gap: 2px; }
   .talk h1 { font-size: 14px; }
@@ -1956,6 +1954,8 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
 /* On narrow phones put the two extra readings inside Computer, leaving the title intact. */
 .more-readings { display: none; }
 @media (max-width: 470px) {
+  /* Badge the computer button instead of taking another column beside the title. */
+  [data-page^="session "] .head .link { left: 74px; right: auto; top: 4px; pointer-events: none; }
   .head .link { flex: none; }
   .head .link :is(.state > span, .quiet) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   [data-page^="session "] .head > :is([popovertarget=clusters], [popovertarget=plans]) { display: none; }

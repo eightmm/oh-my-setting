@@ -2126,7 +2126,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const model = known(row.model), effort = known(row.effort);
     return h("button.model-pick", { type: "button", "data-key": "model-pick", onclick: openModel, "aria-haspopup": "dialog",
       title: desk.tr(`${model} · effort ${effort}`, `${model} · 추론 수준 ${desk.tr(effort)}`), "aria-label": desk.tr(`Model ${model}, effort ${effort}`, `모델 ${model}, 추론 수준 ${desk.tr(effort)}`) },
-      h("span.model-name", null, model.slice(model.indexOf("/") + 1)), effort !== "unknown" && h("span.model-effort", null, effort), icon("down"));
+      h("span.model-name", null, model.slice(model.indexOf("/") + 1)), row.effort && row.effort !== "unknown" && h("span.model-effort", null, effort), icon("down"));
   }
 
   function choices(p) {

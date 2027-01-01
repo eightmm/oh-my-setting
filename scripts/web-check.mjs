@@ -3860,6 +3860,14 @@ esac
     await t.until('closing split restores both individual sessions', async () => !await group.count() && await page.locator(`#switcher a[href="${peerHref}"], #switcher a[href="#/session/s-open"]`).count() === 2);
     await page.setViewportSize({ width: 390, height: 400 });
     ok('phone has the same add pane launcher', await page.locator('.top .open-split').isVisible());
+    for (const width of [360, 390, 430]) {
+      await page.setViewportSize({ width, height: 400 });
+      ok(`the live dot covers no button beside the title at ${width}`, await page.evaluate(() => {
+        const dot = document.querySelector('.head .link').getBoundingClientRect();
+        return dot.width > 0 && [...document.querySelectorAll('.talk .top :is(h1, button)')].every(e => { const r = e.getBoundingClientRect(); return !r.width || r.left >= dot.right || r.right <= dot.left || r.top >= dot.bottom || r.bottom <= dot.top; });
+      }));
+    }
+    await page.setViewportSize({ width: 390, height: 400 });
     await open();
     await t.until('split with phone keyboard shows the main chat', async () => await dialog.locator(':scope > .talk').evaluate((el) => el.clientHeight > 110 && el.getBoundingClientRect().bottom <= innerHeight + 1));
     await page.setViewportSize({ width: 390, height: 812 });
