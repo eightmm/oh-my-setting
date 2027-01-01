@@ -394,7 +394,7 @@ export function shelf(box, templates) {
 /// A row that was moved keeps the focus, so it can go on: at the same arrow, or at the other one at the end.
 export function keepArrow(row, by) {
   const arrow = (up) => [...row.querySelectorAll("button:enabled")].find((b) => b.textContent === (up ? "↑" : "↓"));
-  (arrow(by < 0) ?? arrow(by > 0))?.focus({ preventScroll: true });
+  (arrow(by < 0) ?? arrow(by > 0))?.focus();
 }
 
 export function saveKeys(field, save) {
@@ -463,7 +463,7 @@ function savedAppearance() {
     for (const [key, , values] of choices) if (values.some(([v]) => v === saved?.[key])) options[key] = saved[key];
   } catch { /* use defaults */ }
   // Until a language is chosen here, it is that of the browser.
-  if (!options.lang && navigator.language?.startsWith("ko")) options.lang = "ko";
+  if (!options.lang && /^ko\b/.test(navigator.language)) options.lang = "ko";
   return options;
 }
 const options = savedAppearance();

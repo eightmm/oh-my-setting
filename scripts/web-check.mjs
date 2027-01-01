@@ -1430,8 +1430,8 @@ esac
     await page.locator(".agent-search").fill("");
     await page.locator('.stage-picks [data-key="failed"]').click();
     await t.until("one tap isolates failed checks", () => only("rfailed", "rverify"));
-    await page.getByText("Clear filters", { exact: true }).click();
-    await t.until("and the search has the focus", () => page.evaluate(() => document.activeElement.matches(".agent-search")), 2000);
+    await page.getByText("Clear filters", { exact: true }).focus(); await page.keyboard.press("Enter");
+    await t.until("and the search has the focus, by keys", () => page.evaluate(() => document.activeElement.matches(".agent-search")), 2000);
     await t.until("clear restores all stages", () => only("rdocs", "rfailed", "rlive1", "rverify"));
     await agent("rverify").waitFor();
     for (const width of [320, 1040, 1440]) {
@@ -4726,6 +4726,34 @@ esac
     pi.put({ state: 'idle', asks: null, confirmation: undefined });
     await t.go('#/inbox'); await t.until('and goes with it', async () => !await asks.count() && (await t.main()).includes('Nothing needs you.'));
     return [home, f];
+  },
+
+  /// A row that goes down a long list by its arrow stays in sight.
+  async movedRow(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true }), { page } = t; await page.setViewportSize({ width: 1280, height: 760 });
+    await page.evaluate(() => sessionStorage.setItem('oms-templates', JSON.stringify(Array.from({ length: 20 }, (_, i) => `Prompt ${i} ${'with some words in it '.repeat(8)}`)))); await page.reload();
+    await page.locator('.write textarea').first().waitFor(); await page.keyboard.press('Control+/'); await page.locator('#desk button').filter({ hasText: /^Templates/ }).first().click();
+    await page.locator('#desk .desk-list > div').first().getByRole('button', { name: '\u2193', exact: true }).focus();
+    for (let k = 0; k < 12; k++) { await page.keyboard.press('Enter'); await sleep(40); }
+    const at = await page.evaluate(() => { const e = document.activeElement, r = e.getBoundingClientRect(), d = e.closest('dialog')?.getBoundingClientRect(); return { on: e.textContent, row: e.closest('.desk-list > div')?.querySelector('p').textContent.slice(0, 9), seen: Boolean(d && r.top >= d.top && r.bottom <= d.bottom) }; });
+    ok('the row and its arrow are in sight after twelve steps', at.on === '\u2193' && at.row === 'Prompt 0 ' && at.seen, JSON.stringify(at));
+    return [home, f];
+  },
+
+  /// A key held down presses a button once, and a finger on a wide screen hits what it aims at.
+  async oncePressed(browser) {
+    const { home, one } = seeded(), code = await home.up('--terminal');
+    const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code, { viewport: { width: 1180, height: 820 }, hasTouch: true }), { page } = t;
+    const project = (await t.api('/projects')).projects.find((p) => p.root === one).id; let pins = 0;
+    await page.route(/\/(un)?pin$/, (r) => { pins++; return r.continue(); });
+    await t.go(`#/project/${project}`); await page.getByRole('button', { name: 'Pin project' }).focus();
+    for (let n = 0; n < 12; n++) { await page.keyboard.down('Enter'); await sleep(n ? 60 : 500); } await page.keyboard.up('Enter');
+    await t.until('the project is pinned', async () => await page.getByRole('button', { name: 'Unpin project' }).count() === 1); ok('by one request', pins === 1, String(pins));
+    await page.keyboard.press('Enter'); await t.until('the next press is one again', async () => pins === 2);
+    await t.go('#/'); const links = page.locator('.home section > .title > a, .home .title > .resource-page'); await links.first().waitFor();
+    const low = await links.evaluateAll((all) => all.map((a) => [a.textContent, a.getBoundingClientRect().height]).filter(([, h]) => h < 40));
+    ok('links beside the headings are high enough', await links.count() > 0 && !low.length, JSON.stringify(low));
+    return [home];
   },
 
   /// Small things that only a look at the windows showed.
