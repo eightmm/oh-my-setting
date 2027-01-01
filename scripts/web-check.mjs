@@ -3704,6 +3704,13 @@ esac
     if (await page.locator('.console').count()) { await box.click(); await page.keyboard.press('Control+Backquote'); await sleep(300); }
     await box.click(); await page.keyboard.press('Control+Backquote');
     await t.until('and takes them when nothing else was chosen', async () => (await at()).includes('xterm'));
+    const copied = () => page.evaluate(() => { const key = new KeyboardEvent('keydown', { key: 'C', code: 'KeyC', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+      let text = null; document.addEventListener('copy', (e) => { text = e.clipboardData.getData('text/plain'); }, { once: true });
+      document.activeElement.dispatchEvent(key); return [key.defaultPrevented, text]; });
+    ok('Ctrl+Shift+C without a selection stays with the browser', !(await copied())[0]);
+    const screen = await page.locator('.xterm-screen').boundingBox();
+    await page.mouse.dblclick(screen.x + 10, screen.y + 8);
+    const [kept, text] = await copied(); ok('and copies what is selected in the terminal', kept && text === 'demo', `${kept} ${text}`);
     return [home, f];
   },
   /// A login clears the storage of the whole address. What was written in any tab stays.
