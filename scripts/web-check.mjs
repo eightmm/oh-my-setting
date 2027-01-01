@@ -4687,6 +4687,10 @@ esac
     await page.getByRole('searchbox').first().fill('대기 사유'); await t.until('and it is found by those words', async () => await page.locator('main a.job:visible').count() === 1, 2000);
     await t.go('#/machines'); await page.locator('main .free').waitFor(); ok('a number of GPUs is not parted from their kind', (await page.locator('main .free').textContent()).includes('2\u00a0×\u00a0rtx\u00a04070'));
     await t.go(`#/run/${ids.failed}`); await t.until('why a run failed', async () => (await t.main()).includes('제공자 비정상 종료: segfault'), 3000);
+    for (const [message, said] of [['exit code 2', '명령 실패: 종료 코드 2'], ['FAILED with exit code 1', '명령 실패: FAILED, 종료 코드 1'], ['no exit code 3 here', '명령 실패: no exit code 3 here']]) {
+      home.copy(ids.failed, 'rended1', { error: { kind: 'command_failed', message } }); await t.go('#/'); await t.go('#/run/rended1');
+      await t.until(`how a command ended: ${message}`, async () => (await t.main()).includes(said), 3000);
+    }
     await t.go('#/'); await t.until('the name of a limit', async () => (await page.locator('main .login .window .name').allInnerTexts()).join() === '주간,주간', 3000);
     ok('the name of every panel', await page.evaluate(async () => { const { tr } = await import('/desk.js'); return ['Agents', 'Project', 'Terminal', 'Project files', 'Review', 'Viewer'].map((name) => tr(name)).join(); }) === '에이전트,프로젝트,터미널,프로젝트 파일,검토,뷰어');
     ok('a longer name keeps its words', (await page.evaluate(async () => { const { limitName } = await import('/parts.js'); return ['5h', 'gemini-weekly', 'weekly (all models)', 'a-weekly-plan'].map(limitName).join(); })) === '5시간,gemini 주간,주간 (all models),a-weekly-plan');
@@ -4942,6 +4946,22 @@ esac
     await desk.getByRole("button", { name: "새 글.md" }).click(); await desk.getByRole("button", { name: "Stage this file" }).click(); await desk.getByText("Staged 새 글.md").waitFor();
     await desk.getByRole("button", { name: "Refresh Git" }).click(); await t.until("its change is told by its name", async () => (await desk.textContent()).includes("새 글.md : +1"), 3000);
     return [home, f];
+  },
+
+  /// A change that later edits keep from being undone, and the pages of what is gone, in Korean.
+  async undoKo(browser) {
+    const { home, one, ids } = seeded(); home.copy(ids.asked, ids.live, {}); const code = await home.up();
+    const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t; t.quiet = true;
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' }))); await page.reload();
+    const project = (await t.api('/projects')).projects.find((p) => p.name === 'shop').id, { tree } = await t.api(`/runs/${ids.patch}/patch`);
+    await page.evaluate(async ([id, body]) => (await import('/api.js')).act(`/runs/${id}/apply`, body), [ids.patch, { project, tree, dry_run: false }]);
+    writeFileSync(join(one, 'a.txt'), 'quite other words\n');
+    await t.go(`#/change/${project}/${(await t.api(`/projects/${project}/changes`)).changes[0].id}`); await page.locator('main button', { hasText: '되돌리기 검토' }).click();
+    await t.until('why a change cannot be undone', async () => (await t.main()).includes('그 뒤에 같은 위치가 수정되어 되돌릴 수 없습니다: a.txt'), 5000);
+    for (const [path, name] of [['run', '실행'], ['project', '프로젝트'], ['machine', '머신']]) {
+      await t.go(`#/${path}/gone1`); await t.until(`the title of a ${path} that is gone`, async () => (await page.locator('main .title').first().innerText()).split(/\s+/).join(' ') === `${name} gone1`, 5000);
+    }
+    return [home];
   },
 
   /// Small things that only a look at the windows showed.
@@ -6396,7 +6416,7 @@ esac
     pi.put({ context: { used: 34000, window: 100000 }, renameable: true });
     pi.say("assistant", "", { calls: [{ name: "read", id: "read1", args: "path: src/hello.ts" }] });
     pi.say("tool", "const greeting = 'hello';", { call: "read1", tool: "read" });
-    pi.say("tool", "src/hello.ts:1:2 expected a name", { failed: true, tool: "bash", call: "check" });
+    pi.say("tool", "src/hello.ts:1:2 expected a name\n시험/로그인.test.js:12 failed", { failed: true, tool: "bash", call: "check" });
     pi.say("assistant", "## Greeting\n\nHere is a shorter example.\n\n```ts\nconst say = 'Hi';\nconsole.log(say);\n```\n\n- [x] Write\n- [ ] Verify", { model: "local/test", tokens: 342, output_tokens: 32, estimated_usd: 0.0123 });
     await t.says("Here is a shorter example.");
     const reply = page.locator(".entries > .assistant").filter({ hasText: "shorter example" });
@@ -6509,6 +6529,7 @@ esac
     pi.put({ name: 'Renamed greeting' });
     await open();
     await choose("Failures");
+    ok("a place in a file that is not English is found too", await dialog.getByRole("button", { name: "시험/로그인.test.js:12", exact: true }).count() === 1);
     await choose("src/hello.ts:1");
     ok("a failed location filters the tree", await dialog.locator('input[type="search"]').inputValue() === "src/hello.ts");
     await choose('src/hello.ts · recorded');

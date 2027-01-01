@@ -6,7 +6,7 @@ import { MESSAGE, download, get, post, use } from "./api.js";
 import { mediaURL, orWhy, pictureLink } from "./shown.js";
 import { button } from "./act.js";
 import { here } from "./computers.js";
-import { agentModel, choice, command, doing, facts, flags, goalTime, live, mark, note, outcome, part, patchLabel, project as projectOf, reads, runRow, runStatus, section, stateLabel, tell, to } from "./parts.js";
+import { agentModel, choice, command, doing, facts, failWhy, flags, goalTime, live, mark, note, outcome, part, patchLabel, project as projectOf, reads, runRow, runStatus, section, stateLabel, tell, to } from "./parts.js";
 import { changes, checkout, goals } from "./project.js";
 import { runView } from "./run.js";
 import { inspection } from "./studio.js";
@@ -147,7 +147,7 @@ function inspectTeam(runs, pane) {
         row.r = run;
         row.label.textContent = describe(run);
         item.append(outcome(run), agentModel(run));
-        if (run.error) item.append(note("warn", `${tr(run.error.kind.replaceAll("_", " "))}: ${run.error.message}`.slice(0, 2000)));
+        if (run.error) item.append(note("warn", `${tr(run.error.kind.replaceAll("_", " "))}: ${failWhy(run.error.message)}`.slice(0, 2000)));
         if (check?.passed === false) {
           item.append(h("div.note.warn", null, `exit ${known(check.exit_code)} · `, h("code", null, check.command?.slice(0, 500)),
             h("pre.words", null, check.tail?.slice(-2000) || check.hint?.slice(0, 500) || "—")));

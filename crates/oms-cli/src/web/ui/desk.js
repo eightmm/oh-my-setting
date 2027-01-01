@@ -305,7 +305,7 @@ export function failures(messages, open, retry) {
     !rows.length && h("p", null, tr("No failures reported.", "실패 기록이 없습니다.")), h("div.desk-list", null, rows.map((e) => {
       const links = new Map();
       const text = String(e.text || e.error || "");
-      for (const m of text.matchAll(/(?:^|[\s(])([\w./-]{1,256}\.[a-zA-Z0-9]{1,10}):([1-9]\d{0,7})\b/gm)) {
+      for (const m of text.matchAll(/(?:^|[\s(])([\p{L}\p{N}_./-]{1,256}\.[a-zA-Z0-9]{1,10}):([1-9]\d{0,7})\b/gmu)) {
         const path = m[1].replace(/^\.\//, ""), line = Number(m[2]);
         links.set(`${path}:${line}`, { path, line });
         if (links.size >= 10) break;
@@ -694,6 +694,8 @@ const korean = {
 export const tr = (label, translation) => options.lang === "ko" && typeof label === "string" ? (translation ?? (Object.hasOwn(korean, label) ? korean[label] : label)) : label;
 /// A reason of the server. One that is not known here stays as it came.
 export function reason(text) {
+  const [, files] = /^later edits conflict: (.+)$/s.exec(text) ?? [];
+  if (files) return tr(text, `그 뒤에 같은 위치가 수정되어 되돌릴 수 없습니다: ${files}`);
   const [part] = Object.hasOwn(korean, text) ? [] : /\d+/.exec(text) ?? [];
   return tr(text, part && korean[text.replace(part, "#")]?.replace("#", part));
 }

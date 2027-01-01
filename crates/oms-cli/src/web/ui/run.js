@@ -2,7 +2,7 @@
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
-import { agentModel, command, decided, decision, empty, facts, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, slurmState, state, tell, title, to, took, tokens, unheard } from "./parts.js";
+import { agentModel, command, decided, decision, empty, facts, failWhy, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, slurmState, state, tell, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, Opening, button, direct, undecided, lacks } from "./act.js";
 import { Box, draftWarning, handoff, manageDrafts } from "./box.js";
 import { markdown } from "./md.js";
@@ -83,7 +83,7 @@ function about(run, project, name) {
     ["May write", run.mode === "write" && (agent ? tr("yes, in its own copy", "예, 별도 사본에서") : tr("yes", "예")), "쓰기 허용"],
     ["Why this one", agent && routed(run), "선택 이유"],
     ["Failed before", run.attempts?.length ? h("ul.plain", null, run.attempts.map((a) =>
-      h("li", null, h("b", null, a.provider), a.model && ` ${a.model}`, `: ${kindWord(a.error.kind)}, ${a.error.message}`))) : null, "이전 실패"],
+      h("li", null, h("b", null, a.provider), a.model && ` ${a.model}`, `: ${kindWord(a.error.kind)}, ${failWhy(a.error.message)}`))) : null, "이전 실패"],
     ["Stays local", run.local_only && tr("yes", "예"), "로컬에서만"],
     ["Goes on from", runs(run.continues && [run.continues]), "이어받은 실행"],
     ["Checks", runs(run.of && [run.of]), "검사 대상"],
@@ -121,7 +121,7 @@ const EVENTS = 200;
 
 function happened(e) {
   if (e.kind === "status") return [state(e.to), e.from && h("span.quiet", null, tr(` was ${words(e.from)}`, ` (이전: ${tr(words(e.from))})`)),
-    typeof e.exit_code === "number" && tr(` exit ${e.exit_code}`, ` 종료 코드 ${e.exit_code}`), e.error && h("div", null, `${kindWord(e.error.kind)}: ${e.error.message}`)];
+    typeof e.exit_code === "number" && tr(` exit ${e.exit_code}`, ` 종료 코드 ${e.exit_code}`), e.error && h("div", null, `${kindWord(e.error.kind)}: ${failWhy(e.error.message)}`)];
   if (e.kind === "activity") return e.text;
   if (e.kind === "instruction") return [tr("instruction ", "지시 "), h("code", null, e.key), ` ${words(e.delivery)}`];
   if (e.kind === "recovered") return [tr("taken over: ", "이어받음: "), e.facts.join("; ")];
@@ -346,7 +346,7 @@ export function runView(id, asked, draw, here, visitSession) {
     render() {
       const r = use(path);
       body = r.data;
-      if (unheard(r) || gone) return [title("Run ", h("code", null, id)),
+      if (unheard(r) || gone) return [title(tr("Run ", "실행 "), h("code", null, id)),
         note("warn", tr("OMS keeps no record of this run: it was removed, or never was here.", "이 실행의 기록이 없습니다. 삭제됐거나 여기에 없던 실행입니다.")), h("a", { href: "#/" }, tr("Go to the overview", "개요로 이동"))];
       return part(r, () => {
         const { run } = body;
@@ -359,7 +359,7 @@ export function runView(id, asked, draw, here, visitSession) {
             !command(run) && agentModel(run),
             // The heading can be cut short.
             (run.task?.trim() !== heading || heading.length > 120) && h("p.task", null, run.task || tr("no task text", "작업 설명 없음")),
-            run.error && note("bad", h("b", null, kindWord(run.error.kind)), ": ", run.error.message,
+            run.error && note("bad", h("b", null, kindWord(run.error.kind)), ": ", failWhy(run.error.message),
               run.error.resets_at ? tr(` · Resets ${age(run.error.resets_at)}.`, ` · 초기화 시각: ${age(run.error.resets_at)}.`) : ""),
             run.acceptance && h('p.task', null, tr('Acceptance criteria: ', '완료 조건: '), run.acceptance),
             run.submission && (run.submission === 'reviewable'

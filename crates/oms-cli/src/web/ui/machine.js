@@ -24,7 +24,7 @@ export function machine(name, draw) {
     up: () => "#/machines",
     render() {
       const r = use(path);
-      if (unheard(r)) return [title("Machine ", h("code", null, name)), note("warn", tr("The configuration has no machine of this name.", "설정에 이 이름의 머신이 없습니다.")),
+      if (unheard(r)) return [title(tr("Machine ", "머신 "), h("code", null, name)), note("warn", tr("The configuration has no machine of this name.", "설정에 이 이름의 머신이 없습니다.")),
         h("a", { href: "#/machines" }, tr("Go to the machines", "머신 목록으로"))];
       return [title(name, r.data && (CLOSED[r.data.state] ? omsState(r.data.state) : stands(r.data))), part(r, (m) => {
         const may = reads() === false && !CLOSED[m.state];
