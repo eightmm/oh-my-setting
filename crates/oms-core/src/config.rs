@@ -1191,8 +1191,17 @@ impl Project {
         self.deny_machines.iter().any(|m| m == "*" || m == machine)
     }
 
-    /// The service reached through Pi, not the vendor of the selected model.
-    pub(crate) fn pi_service(inner: &str) -> Option<&'static str> {
+    /// A plan-capable service, not proof of a particular login or shared pool.
+    pub(crate) fn pi_plan_service(model: &str) -> Option<&'static str> {
+        let inner = model.split('/').next()?;
+        crate::provider::pi::PLANS
+            .iter()
+            .find(|(id, _)| *id == inner)?;
+        Self::pi_service(inner)
+    }
+
+    /// Denials also apply to non-plan access through Pi.
+    fn pi_service(inner: &str) -> Option<&'static str> {
         match inner {
             "openai-codex" | "openai" => Some("codex"),
             "anthropic" => Some("claude"),

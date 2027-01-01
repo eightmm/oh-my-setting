@@ -720,12 +720,7 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status], main: Option<&str>
     // Service affinity is not proof of a shared account. Only promote a
     // different CLI with measured room, never an unknown or retained reading.
     let mut peers = peers;
-    if let Some(inner) = main.and_then(|m| m.split('/').next())
-        && crate::provider::pi::PLANS
-            .iter()
-            .any(|(id, _)| *id == inner)
-        && let Some(service) = Project::pi_service(inner)
-    {
+    if let Some(service) = main.and_then(Project::pi_plan_service) {
         let other = |c: &Choice| {
             login(c).is_some_and(|s| s.provider != service && s.provider != "pi")
                 && room(c).is_some_and(|(used, _)| used < 70.0)
