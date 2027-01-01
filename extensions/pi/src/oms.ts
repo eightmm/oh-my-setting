@@ -101,26 +101,27 @@ const text = (body: string, run?: Run, next: Next[] = []): AgentToolResult<{ id?
 	details: run ? { id: run.id, state: run.status, next_actions: next, run } : next.length ? { next_actions: next } : {},
 });
 
-/** A native Pi conversation with the web socket, billing guard and receipts only. */
-function connected(pi: ExtensionAPI): void {
-	let context: ExtensionContext | undefined;
-	const warn = (text: string) => context?.ui.notify(text, "warning");
-	const core = new Core({
-		onNotice: () => {}, // This client never starts agents or subscribes to jobs.
-		onLost: warn, onSkew: warn,
-		onRecovered: count => warn(`${count} earlier agent run(s) interrupted. Check OMS runs.`),
-	});
-	meter(pi, core);
-	const barred = guard(pi, core);
-	pi.on("session_start", (_, ctx) => { context = ctx; });
-	pi.on("session_shutdown", () => { context = undefined; return core.close(); });
-	chat(pi, core, { session: () => context?.sessionManager.getSessionId(), barred, busy: () => false, connectedOnly: true });
-}
-
 export default function oms(pi: ExtensionAPI): void {
 	const kept = shelf[KEPT];
 	// A reload must never abandon a live worker or its pending delivery.
-	if (!kept && process.env.OMS_PI_CONNECTED === "1") return connected(pi);
+	const connectedOnly = !kept && process.env.OMS_PI_CONNECTED === "1";
+	let context: ExtensionContext | undefined;
+	let skew: string | undefined;
+	const warn = (text: string) => (context ? context.ui.notify(text, "warning") : (skew = text));
+	const listener: CoreOptions = {
+		onNotice: connectedOnly ? () => {} : receive,
+		onLost: connectedOnly ? warn : lost,
+		onSkew: warn,
+		onRecovered: (count) => warn(`${count} agent run(s) of an earlier session were interrupted; ${connectedOnly ? "check OMS runs" : "/oms agents lists them"}.`),
+	};
+	const core = kept?.core ?? new Core(listener);
+	const usage = meter(pi, core);
+	if (connectedOnly) {
+		pi.on("session_start", (_, ctx) => { context = ctx; });
+		pi.on("session_shutdown", () => { context = undefined; return core.close(); });
+		chat(pi, core, { session: () => context?.sessionManager.getSessionId(), barred: guard(pi, core), busy: () => false, connectedOnly });
+		return;
+	}
 	delete shelf[KEPT];
 	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */
@@ -192,7 +193,6 @@ export default function oms(pi: ExtensionAPI): void {
 	const earlyReset = new Map<string, Required<Pick<Run, "activity" | "resume_at" | "status" | "seq">>>();
 	/** The calls that wait now, for each run whose end the core was asked for. Several can wait for one run, and leave apart. */
 	const waiters = new Map<string, Set<Waiter>>();
-	let context: ExtensionContext | undefined;
 	// Retire the dialog before any shutdown hook can wait.
 	let hub: Hub | undefined;
 	let departing = false;
@@ -217,18 +217,6 @@ export default function oms(pi: ExtensionAPI): void {
 	const accounts = (chosen.accounts ??= {});
 	const defer = nextPrompt(pi, (chosen.deferred ??= []));
 
-	/** What could not be told while no session was there. */
-	let skew: string | undefined;
-	const warn = (text: string) => (context ? context.ui.notify(text, "warning") : (skew = text));
-	const listener: CoreOptions = {
-		onNotice: receive,
-		onLost: lost,
-		onSkew: warn,
-		onRecovered: (count) =>
-			context?.ui.notify(`${count} agent run(s) of an earlier session were interrupted; /oms agents lists them.`, "warning"),
-	};
-	const core = kept?.core ?? new Core(listener);
-	const usage = meter(pi, core);
 	const inbox = deliveries(pi, core, (id) => background.has(id) || groups.has(id) || ready.has(id) || reports.some((r) => r.details.group.id === id));
 	let told = false;
 	// A core of another protocol, kept over /reload, only finishes what it has.
