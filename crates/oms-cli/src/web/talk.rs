@@ -1238,7 +1238,7 @@ async fn once<T: DeserializeOwned>(
     }
     let (met, mut io) = open.swap_remove(0);
     let pid = met.pid;
-    if request["op"] == "send"
+    if matches!(request["op"].as_str(), Some("send" | "targeted" | "during"))
         && let Some(text) = request["text"].as_str()
         && text.len() as u64 > met.max_text.as_u64().unwrap_or(WORDS as u64)
     {
