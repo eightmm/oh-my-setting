@@ -1013,7 +1013,7 @@ test("the machine list says when each last answered, and folds those that OMS do
   button(draw(), "Reload list").onclick();
   await until("new inventory", () => draw().textContent.includes("lab2"));
   // An answer from then is not said to be one of now, and Tailscale is named only where it differs.
-  assert.deepEqual(draw().find("machine").slice(0, 4).map((m) => m.textContent.replace(/\d+d ago/g, "AGO")), ["plainnever connectedOMS has not looked at it yet.",
+  assert.deepEqual(draw().find("machine").slice(0, 4).map((m) => m.textContent.replace(/\d+d ago/g, "AGO")), ["plainnever connectedNo hardware details yet.",
     "worksanswered AGOworks is good", "awayanswered AGO, offline on Tailscale AGOn4 is down, AGOaway is good", "shutunreachable AGOshut is good"]);
   const [closed] = draw().find("group");
   assert.match(closed.textContent, /^3 machines that OMS does not connect tolab0linux.*lab1linux.*lab2linux/);
@@ -2758,7 +2758,7 @@ test("each computer shows how much of its processors, memory and GPUs is in use,
   assert.match(big, /^bigMeasured .+ agoCPUunknownMemory100%4\.0 of 4\.0 TBGPUunknown$/);
   assert.match(old, /^oldMeasured .+ ago24 cores$/);
   assert.match(mute, /^muteMeasured .+ agoIts nodes are unknown: no controller$/);
-  assert.match(far, /^farOMS has not looked at it yet\.unreachable/);
+  assert.match(far, /^farNo hardware details yet\.unreachable/);
   assert.deepEqual(none, []);
   assert.match(show().textContent, /1 machine not in use by OMS\./);
   // Nothing connects by itself, and who only reads cannot make it.

@@ -27,7 +27,7 @@ const size = (n, all) => {
 };
 
 /// Of a computer without numbers. What a cluster's own login node has is not what the cluster has.
-const said = (m) => (!m.looked_at ? tr("OMS has not looked at it yet.", "아직 확인한 적이 없습니다.") : !m.scheduler ? m.hardware || tr("Nothing is known of it.", "알려진 정보가 없습니다.")
+const said = (m) => (!m.looked_at ? tr("No hardware details yet.", "하드웨어 정보가 아직 없습니다.") : !m.scheduler ? m.hardware || tr("Nothing is known of it.", "알려진 정보가 없습니다.")
   : m.nodes_error ? tr(`Its nodes are unknown: ${m.nodes_error}`, `노드 상태 미확인: ${m.nodes_error}`) : m.off?.length ? tr("None of its nodes takes jobs.", "작업을 받는 노드가 없습니다.") : tr("Its nodes are read at the next look.", "노드는 다음 점검 때 읽습니다."));
 
 const row = (what, attrs, name, meters, meta) => line(what, attrs, { lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")),

@@ -726,7 +726,7 @@ const machineRow = (m) => line("a.row.machine", { href: to.machine(m.name), "dat
   lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, m.name),
   meta: CLOSED.includes(m.state) ? [m.tailscale?.os, m.role] : [stands(m),
     m.gpus?.length > 0 && h("span.free.stands", null, measured(m), " · ", free(m.gpus)), ill(m, !m.gpus?.length),
-    h("span.what", null, m.note || m.hardware || tr("OMS has not looked at it yet.", "아직 확인한 적이 없습니다."))],
+    h("span.what", null, m.note || m.hardware || tr("No hardware details yet.", "하드웨어 정보가 아직 없습니다."))],
   side: m.state === "expired" && omsState(m.state),
 });
 
