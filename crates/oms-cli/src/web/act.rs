@@ -91,8 +91,7 @@ pub enum Verb {
     Rename,
     Queue,
     Push,
-    Close,
-    Delete,
+    Finish(&'static str),
     Models,
     Swarm,
     Choose,
@@ -143,8 +142,9 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
             (id, "rename") => Some((Verb::Rename, id)),
             (id, "queue") => Some((Verb::Queue, id)),
             (id, "push") => Some((Verb::Push, id)),
-            (id, "close") => Some((Verb::Close, id)),
-            (id, "delete") => Some((Verb::Delete, id)),
+            (id, "close") => Some((Verb::Finish("close"), id)),
+            (id, "delete") => Some((Verb::Finish("delete"), id)),
+            (id, "reload") => Some((Verb::Finish("reload"), id)),
             (id, "models") => Some((Verb::Models, id)),
             (id, "swarm") => Some((Verb::Swarm, id)),
             (id, "choose") => Some((Verb::Choose, id)),
@@ -178,7 +178,7 @@ enum Act {
     Rename(talk::Rename),
     Queue(talk::Queue),
     Push(talk::Push),
-    Finish(talk::Turn, bool),
+    Finish(talk::Turn, &'static str),
     Models,
     Swarm(talk::Swarm),
     Choose(talk::Choice),
@@ -358,9 +358,9 @@ impl Verb {
             Self::Rename => parse::<talk::Rename>(body, "a turn, previous name and new name")?
                 .checked()
                 .map(Act::Rename),
-            Self::Close | Self::Delete => {
+            Self::Finish(op) => {
                 let what: talk::Turn = parse(body, "an idle session turn and boot")?;
-                Ok(Act::Finish(what.checked()?, matches!(self, Self::Delete)))
+                Ok(Act::Finish(what.checked()?, op))
             }
             Self::Halt => {
                 let what: talk::Turn = parse(body, "{\"turn\": NUMBER, \"boot\": BOOT}")?;
@@ -414,9 +414,7 @@ impl Act {
             }
             Self::Tell(what) => json!({"act": "tell", "id": what.id, "bytes": what.text.len()}),
             Self::Send(what) => json!({"act": "send", "id": what.id, "bytes": what.text.len()}),
-            Self::Finish(what, delete) => {
-                json!({"act": if *delete { "delete" } else { "close" }, "turn": what.turn})
-            }
+            Self::Finish(what, op) => json!({"act": op, "turn": what.turn}),
             Self::Halt(what) => json!({"act": "stop", "turn": what.turn}),
             Self::Push(_) => json!({"act":"push"}),
             Self::Queue(_) => json!({"act":"queue"}),
@@ -443,7 +441,7 @@ pub async fn act(
     allowed(server, door, &known, request.headers())?;
     if matches!(
         verb,
-        Verb::Terminal | Verb::Studio | Verb::Push | Verb::Close | Verb::Delete | Verb::Add
+        Verb::Terminal | Verb::Studio | Verb::Push | Verb::Finish(_) | Verb::Add
     ) && !(server.terminal && known.terminal)
     {
         return Err(Refusal::new(
@@ -764,7 +762,7 @@ async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
         Act::Rename(what) => talk::rename(server, id, what).await,
         Act::Queue(what) => talk::queue(server, id, what).await,
         Act::Push(what) => talk::push(server, id, what).await,
-        Act::Finish(what, delete) => talk::finish(server, id, what, *delete).await,
+        Act::Finish(what, op) => talk::finish(server, id, what, op).await,
         Act::Models => talk::models(server, id, None).await,
         Act::Swarm(what) => talk::swarm(server, id, what).await,
         Act::Choose(choice) => talk::models(server, id, Some(choice)).await,

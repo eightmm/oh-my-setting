@@ -1685,7 +1685,17 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     look(); // Only a read begun after the answer can unlock sending.
     draw();
   }
+  async function reloadPi() {
+    if (!writable() || row.state !== "idle" || row.compacting || finishing) return tell(desk.tr("Wait for Pi to be idle.", "Pi 작업이 끝나면 다시 실행하세요."));
+    finishing = true;
+    try {
+      await act(`${path}/reload`, { boot: row.boot, turn: row.turn });
+      tell(desk.tr("Reload requested. Pi will reload only if still idle.", "리로드를 요청했습니다. Pi가 계속 대기 중일 때만 적용됩니다."));
+    } catch (e) { tell(e.message); }
+    finally { finishing = false; if (!closed) look(); }
+  }
   const commands = new Map([
+    ["/reload", reloadPi],
     ["/swarm", swarm], ["/swarm board", swarm], ["/swarm messages", feed], ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => { help = false; closeSignIn(); document.getElementById("computer")?.showPopover(); }],
     ["/login", openSignIn], ["/clusters", () => document.getElementById("clusters")?.showPopover()],
     ["/plans", () => document.getElementById("plans")?.showPopover()], ["/new", start], ["/session", about], ["/context", showInfo], ["/find", findText], ["/model", openModel], ["/copy", copyLast],
@@ -1697,6 +1707,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     ...["usage", "jobs", "machines", "projects"].map((name) => [`/${name}`, () => { location.hash = `#/${name}`; }]),
   ]);
   const available = (word) => {
+    if (word === "/reload") return writable() && use("/overview").data?.terminal === true;
     if (word === "/diff") return !!row?.project_id && writable() && use("/overview").data?.terminal === true;
     if (word === "/notes") return !!row?.project_id;
     if (word === "/swarm messages") return !!row && writable();
@@ -1704,7 +1715,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   };
   box.command = (word) => {
     if (word === "/help") return () => { help = true; };
-    const run = available(word) && commands.get(word);
+    const run = available(word) ? commands.get(word) : undefined;
     return run && (() => { help = resume = false; run(); });
   };
   const matches = () => {

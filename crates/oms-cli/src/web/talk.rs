@@ -1238,7 +1238,7 @@ async fn once<T: DeserializeOwned>(
     }
     let (met, mut io) = open.swap_remove(0);
     let pid = met.pid;
-    if request["op"] == "send"
+    if matches!(request["op"].as_str(), Some("send" | "targeted" | "during"))
         && let Some(text) = request["text"].as_str()
         && text.len() as u64 > met.max_text.as_u64().unwrap_or(WORDS as u64)
     {
@@ -1436,14 +1436,18 @@ pub async fn rename(server: &Server, session: &str, what: &Rename) -> Done {
 }
 
 /// Only Pi knows the current session file. The web never supplies a path or signals a PID.
-pub async fn finish(server: &Server, session: &str, what: &Turn, delete: bool) -> Done {
-    let op = if delete { "delete" } else { "close" };
+pub async fn finish(server: &Server, session: &str, what: &Turn, op: &str) -> Done {
     let request = json!({"v":1, "op":op, "session":session, "turn":what.turn, "boot":what.boot});
     once(server, session, &request, TALK, |reply: Value| {
         if reply["accepted"] == op {
-            (StatusCode::OK, json!({"result":"closing"}))
+            let state = if op == "reload" {
+                "requested"
+            } else {
+                "closing"
+            };
+            (StatusCode::OK, json!({"result":state}))
         } else {
-            refused("Pi did not confirm shutdown. Check the session before trying again.")
+            refused("Pi did not confirm the request. Check the session before trying again.")
         }
     })
     .await
