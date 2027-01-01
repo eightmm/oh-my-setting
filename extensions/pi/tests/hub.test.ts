@@ -337,7 +337,8 @@ test("limits and models are fetched once, on demand", async () => {
 		id: "kiro", provider: "kiro", vendor: "multiple", transport: "official_cli", program: "/bin/kiro-cli", version: "3", auth: "ok",
 		auth_method: "BuilderId", plan: "kiro pro", account: "0a1b2c3d", state: "exhausted", billing: "subscription", models_source: "x", notes: ["a note"],
 		models: [{ id: "m1", efforts: ["low"], default_effort: null, quota_group: null, context_window: 272000 }], checked_at: 1,
-		quota: { windows: [{ id: "monthly", group: null, used_percent: 3.9, resets_at: null }], overage: "unknown", observed_at: 1, source: "x" },
+		// Stale at 30 minutes, still valid for display until the one-hour cutoff.
+		quota: { windows: [{ id: "monthly", group: null, used_percent: 3.9, resets_at: null }], overage: "unknown", observed_at: Date.now() / 1000 - 2700, source: "x" },
 		capabilities: { write: "unsupported" },
 	};
 	const replies: Record<string, unknown> = { "agent.list": { runs: [] }, "providers.list": { providers: [provider] }, "projects.overview": { projects: [] } };
@@ -360,6 +361,7 @@ test("limits and models are fetched once, on demand", async () => {
 	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);
 	// A core that sends its view of the models: the newest, and `a` for all of them.
 	const shelf = { id: "kiro", lines: ["  m2  low  default"], all: ["  m2  low  default", "  m1  low"] };
+	provider.quota.observed_at = 1;
 	replies["providers.list"] = { providers: [{ ...provider, models: [...provider.models, { ...provider.models[0], id: "m2" }] }], models: [shelf] };
 	await h.press("r");
 	assert.deepEqual(h.calls.filter(([m]) => m === "providers.list").at(-1)?.[1], { refresh: true, local_health: true });
@@ -369,6 +371,8 @@ test("limits and models are fetched once, on demand", async () => {
 	assert.match(h.text(), /a compact · tab next/);
 	await h.press(ENTER as string);
 	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}m1 {2}low\n/);
+	assert.match(h.text(), /quota unknown/);
+	assert.doesNotMatch(h.text(), /96%|plan used up/);
 	await h.press(ESC as string, "a", ENTER as string);
 	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n[^]*pressing a lists all current variants\./);
 	await h.press(ESC as string);
