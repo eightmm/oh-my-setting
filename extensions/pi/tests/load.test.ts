@@ -350,6 +350,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		const fields = requests[1].tools.find((t: Request) => t.function.name === "oms_agents").function.parameters.properties;
 		assert.match(fields.files.description, /result.*page/i);
 		assert.ok(fields.requirements.properties.preference.enum.includes("subscription-only"));
+		assert.match(fields.requirements.properties.task_kind.description, /omit.*history.*never task text/i);
 		assert.equal(fields.requirements.additionalProperties, false);
 		// The search the rule gives finds that tool alone.
 		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status", "oms_team"]);

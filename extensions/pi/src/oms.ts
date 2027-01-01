@@ -32,7 +32,7 @@ const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type
 // the core still validates combinations, route identity and admission.
 const requirementsSchema = Type.Optional(Type.Object({
 	preference: Type.Optional(choice(ROUTE_PREFERENCES)),
-	task_kind: Type.Optional(Type.String()),
+	task_kind: Type.Optional(Type.String({ description: "Omit unless matching history. Category [A-Za-z][A-Za-z0-9_-]{0,31}; never task text." })),
 	route_id: Type.Optional(Type.String({ description: "Only from a route preview" })),
 }, { additionalProperties: false }));
 
