@@ -4281,6 +4281,28 @@ esac
     await t.until('a reload brings the terminal', async () => { if (!await page.locator('.xterm').count()) await page.keyboard.press('Control+Backquote'); await sleep(300); return await page.locator('.xterm').count() === 1; });
     return [home, f];
   },
+  /// Many decisions in a project leave its sessions in sight.
+  async manyWaits(browser) {
+    const { home, one, ids } = seeded();
+    for (let i = 0; i < 18; i++) home.copy(ids.patch, `r${(0x100000 + i).toString(16)}${'0'.repeat(30)}`.slice(0, ids.patch.length), { task: `Waits ${i}` });
+    const code = await home.up(), pis = [], f = await front(home, pis);
+    const t = await Tab.open(browser, f.base, code), { page } = t;
+    const project = (await t.api('/projects')).projects.find((p) => p.root === one).id;
+    const { pi } = talks(home, one, project); pis.push(pi); f.join(pi);
+    const session = page.locator('#main a.session'), rest = page.locator(`#main [data-key="waits ${project}"]`);
+    for (const [width, height] of [[1440, 900], [390, 844]]) {
+      await page.setViewportSize({ width, height });
+      await t.go('#/'); await t.go(`#/project/${project}`); await session.waitFor();
+      await t.until(`its session is on the first screen at ${width}`, async () => await session.evaluate((e) => e.getBoundingClientRect().bottom <= innerHeight), 3000);
+    }
+    await rest.locator('summary').click();
+    const last = rest.locator('.rows a').last(), address = await last.getAttribute('href');
+    ok('the others unfold', await last.isVisible() && /^\d+ more that need you$/.test(await rest.locator('summary').innerText()));
+    await last.click(); await t.until('one of them opens', async () => page.url().includes(address));
+    await page.goBack(); await last.waitFor();
+    ok('and are still there on the way back', await last.isVisible());
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
