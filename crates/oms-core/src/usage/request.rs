@@ -377,6 +377,7 @@ pub struct Summary {
     compactions: usize,
     pi_total_tokens: Option<u64>,
     pi_missing_totals: usize,
+    pi_total_mismatches: usize,
     workers: usize,
     budget_denied_before_start: usize,
     jobs: usize,
@@ -717,6 +718,18 @@ pub(super) fn collect(
         .count()
         == 1;
     for t in turns.values() {
+        // Compare before summing: opposite discrepancies can cancel. Pi's
+        // total is independent evidence, not another charge or a budget.
+        if let (Some(total), Some(u)) = (t.pi_total, &t.usage)
+            && u.has_tokens()
+            && !u.input_incomplete
+            && !u.output_incomplete
+            && u.cached_read_tokens().is_some()
+            && u.valid_write().is_some()
+            && u.input_tokens.checked_add(u.output_tokens) != Some(total)
+        {
+            summary.pi_total_mismatches += 1;
+        }
         wall_known &= t.started_ms > 0 && t.started_ms <= t.finished_ms;
         begin = begin.min(t.started_ms);
         end = end.max(t.finished_ms);
@@ -900,29 +913,27 @@ impl Summary {
             )
         };
         let e = &self.worker_endpoints;
+        let mut notes = String::new();
+        if self.rotated {
+            notes.push_str(" Earlier request records rotated out.");
+        }
+        if self.damaged_receipts {
+            notes.push_str(
+                " Damaged or unsupported receipts: partial counts exclude unreadable rows.",
+            );
+        }
+        if self.conflicting_receipts {
+            notes.push_str(" Conflicting receipts: partial counts use the first retained report.");
+        }
+        if self.pending_estimates_overflow {
+            notes.push_str(" Pending estimates overflowed: sum unknown, any configured token limit is exhausted.");
+        }
+        if self.pi_total_mismatches > 0 {
+            notes.push_str(" Pi totals differ from reported token components.");
+        }
         let refused = match self.budget_denied_before_start {
             0 => String::new(),
             n => format!(" Request budget refused {n} before start."),
-        };
-        let gap = if self.rotated {
-            " Earlier request records rotated out."
-        } else {
-            ""
-        };
-        let damage = if self.damaged_receipts {
-            " Damaged or unsupported receipts: partial counts exclude unreadable rows."
-        } else {
-            ""
-        };
-        let conflict = if self.conflicting_receipts {
-            " Conflicting receipts: partial counts use the first retained report."
-        } else {
-            ""
-        };
-        let estimates = if self.pending_estimates_overflow {
-            " Pending estimates overflowed: sum unknown, any configured token limit is exhausted."
-        } else {
-            ""
         };
         let unsettled = self
             .unsettled_attempts
@@ -964,7 +975,7 @@ impl Summary {
             )
         };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}.{missing}{unsettled}{refused}{remote}{endpoints}{checks}{gap}{damage}{conflict}{estimates}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}.{missing}{unsettled}{refused}{remote}{endpoints}{checks}{notes}",
             self.request_root,
             self.turns,
             self.workers,
