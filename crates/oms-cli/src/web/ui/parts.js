@@ -526,7 +526,7 @@ const sentence = (text) => clean(text).replace(/^./u, (c) => c.toUpperCase());
 /// What OMS started on other machines, as it last heard, with the reason where one waits or failed.
 const jobRow = (j, project) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
   lead: tile(j.project_id), text: h("b", null, jobName(j)),
-  meta: [project && h('span', { title: project }, project), h("span.name", null, j.machine),
+  meta: [project && h('span', { title: project }, project), h("span.name", { title: j.machine }, j.machine),
     j.job && !j.why?.includes(`job ${j.job}`) && tr(`job ${j.job}`, `작업 ${j.job}`), h("span", null, tr('sent ', '제출 '), when(j.started_at)),
     j.live && h("span.seen", null, tr('seen ', '기록 '), when(j.seen_at)), j.why && h("span.why", null, sentence(j.why))],
   side: state(j.phase),

@@ -2271,6 +2271,18 @@ esac
     await machine.selectOption('');
     await t.until('changing the machine retires the deep link', async () => page.url().endsWith('#/jobs') && await shown.count() === 100);
     ok('browsing saved jobs never initiates a machine check', looks === 0);
+    await t.go('#/jobs');
+    ok('a job tells the whole name of its machine', await page.locator('main a.job .name').evaluateAll((all, long) => all.some(e => e.title === long), LONG));
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
+    Object.assign(jobs[0], { live: true, phase: 'queued' });
+    for (const m of machines) m.off = ['n4 is down'];
+    await page.reload();
+    const word = page.locator('.job-filters .choice button').nth(1);
+    await t.until('a filter and its section have one name in Korean', async () => (await word.innerText()).startsWith('미종료') && await page.getByRole('heading', { name: '미종료' }).count() === 1, 3000);
+    await t.go('#/');
+    const link = page.locator('.outages a');
+    await link.waitFor();
+    ok('the link to stopped machines has room for a finger', (await link.boundingBox()).height >= 24, String((await link.boundingBox()).height));
     return [home, f];
   },
 
@@ -5987,6 +5999,18 @@ esac
     await page.click('button:text-is("Ask Pi what became of it")');
     await t.until("one that was lost elsewhere is asked about", async () => /Run mlost1 on lab ended without a known result\. .*do not start it again before that is known\.$/.test(await box.inputValue()));
     ok("nothing was sent by itself", !pi.got.length);
+    const english = await box.inputValue();
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
+    await page.reload(); await box.waitFor(); await box.fill('');
+    for (const [hash, name, want] of [['rfail1', 'Pi에 재시도 요청', /실패했어\(.+\)\. 이유를 확인하고 다시 시도해 줘\.$/], ['mlost1', 'Pi에 처리 결과 확인', /^lab에서 한 실행 mlost1의 결과를 알 수 없어/]]) {
+      await t.go(`#/run/${hash}`);
+      await page.locator('main button').filter({ hasText: name }).click();
+      await t.until(`a Korean page asks Pi in Korean about ${hash}`, async () => want.test(await box.inputValue()), 3000);
+      await box.fill('');
+    }
+    await box.fill(english);
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'en' })));
+    await page.reload(); await box.waitFor();
     await t.go(`#/project/${project}`);
     ok("the project links it, and opens no second one", (await page.locator(".row.session").count()) === 1 && !(await page.locator('button:text-is("Open Pi here\u2026")').count()), await t.main());
     await t.look("project-open");

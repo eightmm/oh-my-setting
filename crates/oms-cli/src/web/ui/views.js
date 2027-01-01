@@ -795,7 +795,7 @@ export function jobs(draw, filters = {}, remember) {
             return words.every(word => fields.includes(word));
           });
           const live = found.filter(j => j.live), over = found.filter(j => !j.live);
-          const groups = [["all", tr("All", "전체"), found], ["live", tr("Not ended", "미종료"), live], ["over", tr("Ended"), over]];
+          const groups = [["all", tr("All", "전체"), found], ["live", tr("Not ended"), live], ["over", tr("Ended"), over]];
           const search = tr("Search jobs", "작업 검색");
           return [
             h("div.tools.job-filters", { "data-key": "job-filters" },

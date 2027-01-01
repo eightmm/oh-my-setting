@@ -259,13 +259,14 @@ export function runView(id, asked, draw, here, visitSession) {
   /// Buttons for what Pi can be asked about a run that ended.
   function later(run) {
     if (live(run) || !asks()) return null;
-    const on = run.remote ? ` on ${run.remote.machine}` : "";
+    const [on, there] = run.remote ? [` on ${run.remote.machine}`, `${run.remote.machine}에서 한 `] : ["", ""];
     // Its work may be done, or go on: a second one could meet it.
     const lost = run.action === "remote" && run.status === "interrupted";
     return [
-      ["ask", "delegate"].includes(run.action) && button("Follow up in Pi", () => ask(`Follow up on run ${id}: `), opening.busy),
-      lost && button("Ask Pi what became of it", () => ask(`Run ${id}${on} ended without a known result. Find out what became of it, and do not start it again before that is known.`), opening.busy),
-      FAILED.includes(run.status) && !lost && button("Ask Pi to try again", () => ask(`Run ${id}${on} failed (${words(run.error?.kind ?? run.status)}). ${run.patch ? "Inspect the partial patch and the failure first. Check what can be reused before retrying; do not apply or discard the patch without confirmation." : "Look at why and try it again."}`), opening.busy),
+      ["ask", "delegate"].includes(run.action) && button("Follow up in Pi", () => ask(tr(`Follow up on run ${id}: `, `실행 ${id}에 이어서: `)), opening.busy),
+      lost && button("Ask Pi what became of it", () => ask(tr(`Run ${id}${on} ended without a known result. Find out what became of it, and do not start it again before that is known.`, `${there}실행 ${id}의 결과를 알 수 없어. 어떻게 됐는지 확인하고, 그 전에는 다시 시작하지 마.`)), opening.busy),
+      FAILED.includes(run.status) && !lost && button("Ask Pi to try again", () => ask(tr(`Run ${id}${on} failed (${words(run.error?.kind ?? run.status)}). ${run.patch ? "Inspect the partial patch and the failure first. Check what can be reused before retrying; do not apply or discard the patch without confirmation." : "Look at why and try it again."}`,
+        `${there}실행(${id})이 실패했어(${words(run.error?.kind ?? run.status)}). ${run.patch ? "먼저 일부만 남은 패치와 실패 이유를 살펴봐. 다시 시도하기 전에 재사용할 수 있는 것을 확인하고, 내 확인 없이 패치를 적용하거나 버리지 마." : "이유를 확인하고 다시 시도해 줘."}`)), opening.busy),
     ].filter(Boolean);
   }
 
@@ -440,7 +441,7 @@ export function runView(id, asked, draw, here, visitSession) {
   /// become a word of the user.
   function revise(file, span) {
     const { tree } = patch.got;
-    ask(`Revise file ${file} of the patch of run ${id}${tree ? `, tree ${tree}` : ""}, @@ ${span} @@: `);
+    ask(tr(`Revise file ${file} of the patch of run ${id}${tree ? `, tree ${tree}` : ""}, @@ ${span} @@: `, `실행 ${id} 패치의 파일 ${file}${tree ? `, tree ${tree}` : ""}, @@ ${span} @@ 수정: `));
   }
 
   function findOutput(o) {
