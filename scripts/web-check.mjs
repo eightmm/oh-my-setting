@@ -7363,11 +7363,14 @@ esac
     ok("a link says where it leads", (await t.text('.entries a[href="https://docs.example.invalid/a?b=1"]')) === "the guide docs.example.invalid");
     await t.until("the end is followed still", async () => (await t.gap()) < 5);
     await t.look("written");
-    // On paper nothing stands over the lines of each sheet, and no line of code is cut.
+    // On paper nothing stands over the lines of each sheet, and no code or table is cut, as there is no scrolling.
+    await page.locator('.report .listing button[aria-pressed=false]').evaluateAll((all) => all.forEach((b) => b.click()));
     const screen = page.viewportSize(); await page.setViewportSize({ width: 794, height: 1123 }); await page.emulateMedia({ media: "print" });
     const onPaper = () => page.evaluate(() => [[...document.querySelectorAll("body *")].filter((e) => e.checkVisibility() && getComputedStyle(e).position === "fixed").map((e) => e.className),
-      [...document.querySelectorAll(".report pre")].filter((e) => e.scrollWidth > e.clientWidth).length]);
+      [...document.querySelectorAll(".report :is(pre, .wide)")].filter((e) => e.scrollWidth > e.clientWidth || e.scrollHeight > e.clientHeight).length]);
+    await page.evaluate(() => { const at = document.querySelector(".report .wide"), big = at.cloneNode(true), row = big.querySelector("tbody tr"); big.id = "big"; big.classList.add("tall"); row.replaceChildren(...Array.from({ length: 12 }, () => { const cell = document.createElement("td"); cell.textContent = "a measured value"; return cell; })); row.after(...Array.from({ length: 60 }, () => row.cloneNode(true))); at.after(big); });
     ok("a printed chat is whole", JSON.stringify(await onPaper()) === "[[],0]", JSON.stringify(await onPaper()));
+    await page.evaluate(() => document.getElementById("big").remove());
     await t.go("#/projects");
     ok("and so is another page", JSON.stringify(await onPaper()) === "[[],0]", JSON.stringify(await onPaper()));
     if (browser.browserType().name() === "chromium") {

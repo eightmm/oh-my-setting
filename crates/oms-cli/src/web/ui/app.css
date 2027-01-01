@@ -2394,8 +2394,11 @@ body:has(main > .with-console > .console.expanded, .split-tool.chosen .console.e
   .in, .talk { min-height: 0; }
   .links, .turn-rail { display: none; }
   .talk > .top { position: static; }
-  .one > header .task { max-height: none; }
-  .report pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+  /* Paper does not scroll: what is long takes more sheets, and what is wide more lines. */
+  #main :not(img) { max-height: none; }
+  .report pre, .listing pre.numbered { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .wide table { width: 100%; }
+  .wide :is(th, td) { word-break: normal; overflow-wrap: anywhere; }
 }
 
 /* What is chosen is told by colour alone: with the colours of the system it needs them by name. */
