@@ -1,7 +1,7 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
 import { age, apart, count, h, icon, known, morph, now, short, some, span, stamp, svg, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
-import { Actions, Opening, ask, button } from "./act.js";
+import { Actions, Opening, ask, button, direct } from "./act.js";
 import { computers, here, measured } from "./computers.js";
 import { sheet, tr } from "./desk.js";
 import { Flow } from "./flow.js";
@@ -606,6 +606,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
       none && !canOpen && empty(tr('None open.', '열린 세션이 없습니다.')),
       canOpen && h('div.tools', null, none && h('span.quiet', null, tr('None open.', '열린 세션이 없습니다.')), fresh ? button(tr("New session…", "새 세션…"), () => opening.fresh(p, go), opening.busy)
         : button(tr("Open Pi here…", "여기서 Pi 열기…"), () => opening.ask(p, go), opening.busy)),
+      canOpen && use('/overview').data?.terminal && button(tr('Direct task…', '직접 실행…'), () => direct(id)),
       opening.told({}, "open"),
       mobile(p),
     ];

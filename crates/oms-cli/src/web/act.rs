@@ -462,6 +462,9 @@ pub async fn act(
     };
     let body = api::body(request, most).await?;
     let act = verb.read(&body)?;
+    if matches!(act, Act::Direct(_)) {
+        console::authorised(server, &known)?;
+    }
     if body.len() > BODY
         && !matches!(
             act,

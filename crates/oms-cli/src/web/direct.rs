@@ -17,7 +17,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::{
     path::Path,
-    sync::{Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -49,7 +49,8 @@ impl Request {
 struct Preview {
     at: Instant,
     ticket: String,
-    login: String,
+    login: Arc<()>,
+    directory: (u64, u64),
     request: RunRequest,
 }
 #[derive(Default)]
@@ -65,11 +66,19 @@ impl Previews {
         console::authorised(server, login)?;
         let manager = &server.manager;
         let cwd = act::root(server, id)?;
+        let directory = console::directory(&cwd)?;
         let session = format!("web-direct-{id}");
         let previews = || {
             let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
             all.retain(|p| p.at.elapsed() < Duration::from_secs(120));
             all
+        };
+        let eligible = |l: &oms_core::config::Login| {
+            l.kind != Kind::Pi
+                && !l.account.metered
+                && l.account.key_env.is_none()
+                && manager.cfg.provider(l.kind.id()).enabled != Some(false)
+                && manager.cfg.routing.preference != Preference::LocalOnly
         };
         let (provider, model, task, write, previous, verify) = match what {
             Request::Logins {} => {
@@ -77,10 +86,7 @@ impl Previews {
                     .cfg
                     .logins()
                     .into_iter()
-                    .filter(|l| {
-                        l.kind != Kind::Pi
-                            && manager.cfg.provider(l.kind.id()).enabled != Some(false)
-                    })
+                    .filter(eligible)
                     .map(|l| l.id)
                     .take(64)
                     .collect();
@@ -89,8 +95,12 @@ impl Previews {
             Request::Start { ticket } => {
                 let req = {
                     let mut all = previews();
-                    let at=all.iter().position(|p| p.ticket==*ticket && p.login==login.name && p.request.session.as_ref()==Some(&session) && Path::new(&p.request.cwd)==cwd)
-                        .ok_or_else(||Refusal::new(StatusCode::CONFLICT,"preview_required","preview expired, moved or already used; check runs before trying again"))?;
+                    let at = all.iter().position(|p| {
+                        p.ticket == *ticket && Arc::ptr_eq(&p.login, &login.id)
+                            && p.directory == directory && p.request.session.as_ref() == Some(&session)
+                            && Path::new(&p.request.cwd) == cwd
+                    }).ok_or_else(|| Refusal::new(StatusCode::CONFLICT, "preview_required",
+                        "preview expired, moved or already used; check runs before trying again"))?;
                     all.swap_remove(at).request
                 };
                 console::authorised(server, login)?;
@@ -109,20 +119,12 @@ impl Previews {
                 verify,
             } => (provider, model, task, *write, previous, verify),
         };
-        if task.trim().is_empty()
-            || task.len() > 32 * 1024
-            || (!write && verify.is_some())
-            || verify
-                .as_ref()
-                .is_some_and(|v| v.len() > 4096 || v.trim().is_empty())
-        {
-            return Err(Refusal::bad(
-                "expected a task up to 32 KiB; checks only for patches, up to 4 KiB",
-            ));
+        let task = super::talk::words(task)?;
+        let verify = verify.as_deref().map(super::talk::words).transpose()?;
+        if verify.as_ref().is_some_and(|v| !write || v.len() > 4096) {
+            return Err(Refusal::bad("checks only for patches, up to 4 KiB"));
         }
-        if manager.cfg.login(provider).map_err(refused)?.kind == Kind::Pi
-            || manager.cfg.routing.preference == Preference::LocalOnly
-        {
+        if !eligible(&manager.cfg.login(provider).map_err(refused)?) {
             return Err(Refusal::bad(
                 "direct runs require a subscription CLI allowed here",
             ));
@@ -130,6 +132,11 @@ impl Previews {
         let mode = if write { Mode::Write } else { Mode::ReadOnly };
         if let Some(run) = previous {
             let old = manager.get(run).map_err(refused)?;
+            if verify.is_none() && (old.pending_verify.is_some() || old.verified.is_some()) {
+                return Err(Refusal::bad(
+                    "enter a check explicitly to continue a checked patch",
+                ));
+            }
             if old.session.as_ref() != Some(&session)
                 || Path::new(&old.cwd) != cwd
                 || old.status != RunStatus::Succeeded
@@ -149,11 +156,12 @@ impl Previews {
             session: Some(session),
             provider: Some(provider.clone()),
             model: model.clone(),
-            task: task.clone(),
+            request_root: Some(hex(&random::<16>().map_err(refused)?)),
+            task,
             mode: Some(mode),
             action: if write { Action::Delegate } else { Action::Ask },
             continue_run: previous.clone(),
-            verify: verify.clone(),
+            verify,
             ..Default::default()
         };
         req.requirements.preference = Some(Preference::SubscriptionOnly);
@@ -175,7 +183,8 @@ impl Previews {
         all.push(Preview {
             at: Instant::now(),
             ticket: ticket.clone(),
-            login: login.name.clone(),
+            login: login.id.clone(),
+            directory,
             request: req,
         });
         Ok((

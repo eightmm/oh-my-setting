@@ -3,7 +3,7 @@ import { age, count, h, known, morph, short, some, span, stamp, when } from "./d
 import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
 import { agentModel, command, decided, decision, empty, facts, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, state, tell, title, to, took, tokens, unheard } from "./parts.js";
-import { Actions, Opening, button, undecided } from "./act.js";
+import { Actions, Opening, button, direct, undecided } from "./act.js";
 import { Box, draftWarning, handoff, manageDrafts } from "./box.js";
 import { markdown } from "./md.js";
 import { Output } from "./lines.js";
@@ -336,6 +336,8 @@ export function runView(id, asked, draw, here, visitSession) {
             run.status === "orphaned" && note("warn", tr("The process that owned this run is gone. The next OMS that starts settles it; its worker may still run.", "담당 프로세스가 사라졌습니다. 다음에 시작하는 OMS가 정리합니다. 워커는 아직 실행 중일 수 있습니다.")),
             live(run) && run.activity && h("p.note", null, h("b", null, tr("Now: ", "지금: ")), run.activity),
             reads() === false && actions.head(run, now, more),
+            body.project_id && run.session === `web-direct-${body.project_id}` && run.status === 'succeeded' && reads() === false && use('/overview').data?.terminal &&
+              button(tr('Continue task…', '작업 이어가기…'), () => direct(body.project_id, run)),
             more && opening.told({}, "open"), instruct(run)),
           h("aside", { class: unfolded ? "unfolded" : "" },
             h("button.unfold", { type: "button", "aria-expanded": String(unfolded), onclick: () => { unfolded = !unfolded; draw(); } }, tr("Facts", "상세 정보"),
