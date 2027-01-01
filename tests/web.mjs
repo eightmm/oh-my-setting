@@ -70,6 +70,7 @@ Object.assign(globalThis, {
   getComputedStyle: () => ({ lineHeight: "20px", paddingTop: "0px", paddingBottom: "0px" }), sessionStorage: tab, addEventListener() {}, removeEventListener() {}, innerWidth: 1440,
   Node, innerHeight: 0, scrollY: 0, scrollTo() {}, requestAnimationFrame: setImmediate,
   IntersectionObserver: class { constructor(seen) { this.seen = seen; } observe(target) { this.seen([{ target, isIntersecting: true }]); } unobserve() {} disconnect() {} },
+  ResizeObserver: class { observe() {} unobserve() {} disconnect() {} },
   document: { visibilityState: "visible", getElementById: (id) => (id === "said" ? said : dialog), createElement: (nodeName) => Object.assign(new Node(), { nodeName }), createElementNS: (_, nodeName) => Object.assign(new Node(), { nodeName }), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
 });
 

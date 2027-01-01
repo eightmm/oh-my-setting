@@ -2663,6 +2663,16 @@ esac
     });
     for (const { anchor, move, delta, gap } of positions) ok(`log rollover anchoring ${anchor}, user movement ${move}`,
       move ? Math.abs(delta - move) <= 1 : gap <= 1, JSON.stringify({ delta, gap }));
+    // Turned, the page lays the lines out anew: who was at the end still is, and hears of more.
+    await page.evaluate(() => getSelection().removeAllRanges());
+    const below = () => page.evaluate(() => Math.round(document.documentElement.scrollHeight - innerHeight - scrollY)), ends = [];
+    await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight)); await sleep(300);
+    log += `${'of what it writes here '.repeat(12)}\n`.repeat(80); await append('so far\n'); await sleep(300);
+    for (const [width, height] of [[820, 1180], [1180, 820], [390, 780], [780, 390], [390, 780]]) { await page.setViewportSize({ width, height }); await sleep(500); ends.push(await below()); }
+    await append('after that\n'); await sleep(300); ends.push(await below());
+    ok('an output that is turned stays at its end', ends.every(by => by <= 2), ends.join());
+    await page.evaluate(() => scrollBy(0, -400)); await sleep(500); log += 'and more\n'; f.tell('output', { id: ids.live, end: log.length }); await sleep(1500);
+    ok('and leaves who goes up after that', await below() > 300, await below());
     return [home, f];
   },
 
@@ -4960,6 +4970,22 @@ esac
     await t.until('why a change cannot be undone', async () => (await t.main()).includes('그 뒤에 같은 위치가 수정되어 되돌릴 수 없습니다: a.txt'), 5000);
     for (const [path, name] of [['run', '실행'], ['project', '프로젝트'], ['machine', '머신']]) {
       await t.go(`#/${path}/gone1`); await t.until(`the title of a ${path} that is gone`, async () => (await page.locator('main .title').first().innerText()).split(/\s+/).join(' ') === `${name} gone1`, 5000);
+    }
+    return [home];
+  },
+
+  /// A row that is opened right after the list was moved: Back finds the same place.
+  async listPlace(browser) {
+    const { home, ids } = seeded(); for (let i = 0; i < 21; i++) home.copy(ids.patch, `rplace${i}`, { task: `Change number ${i}` });
+    const code = await home.up(), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code, { viewport: { width: 390, height: 780 } }), { page } = t;
+    await t.go('#/inbox'); await page.locator('main a.row').nth(20).waitFor();
+    for (const y of [700, 300]) {
+      const href = await page.evaluate(async (y) => {
+        scrollTo(0, y); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const row = [...document.querySelectorAll('main a.row')].find((a) => a.getBoundingClientRect().top > 200); row.click(); return row.hash;
+      }, y);
+      await t.until(`the row at ${y} opens`, () => page.evaluate((href) => location.hash === href && !document.querySelector('main a.row'), href));
+      await page.goBack(); await t.until(`Back finds ${y}`, () => page.evaluate((y) => location.hash === '#/inbox' && Math.abs(scrollY - y) < 2, y), 3000);
     }
     return [home];
   },
