@@ -3216,6 +3216,12 @@ esac
     ok('a redraw while dragging keeps the column', held > original + 60 && moved < 3, `${original} ${held} ${moved}`);
     await page.mouse.up();
     await t.until('drag grows first column', async () => await width() > original + 60);
+    await page.evaluate(() => getSelection().selectAllChildren(document.querySelector('.with-splits')));
+    const wide = await width(), at = await grip.boundingBox();
+    await page.mouse.move(at.x + 4, at.y + 40); await page.mouse.down();
+    await page.mouse.move(at.x - 16, at.y + 40, { steps: 8 }); await page.mouse.up();
+    await t.until('selected text is not dragged in place of the divider', async () => Math.abs(await width() - wide + 20) < 3, 2000);
+    await page.evaluate(() => getSelection().removeAllRanges());
     const chosen = await width(); await page.reload();
     await t.until('restores split size', async () => await chats.count() === 2 && Math.abs(await width() - chosen) < 3);
     await grip.dblclick();

@@ -1234,6 +1234,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   }
   grip.onpointerdown = e => {
     if (e.button || !e.isPrimary || grip.onpointermove) return;
+    e.preventDefault(); grip.focus({ preventScroll: true }); // or selected text is dragged in its place
     const box = bar.getBoundingClientRect();
     grip.setPointerCapture(e.pointerId);
     grip.onpointermove = move => {
