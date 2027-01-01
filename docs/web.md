@@ -913,7 +913,10 @@ before starting another. The web limit is 20 open OMS terminal sessions in total
 
 **Commands.** Type `/` for a scrollable list above the input, then type to filter. Tap a match,
 use Up/Down and Enter, or press Escape to keep the draft. Tab completes a unique match.
-Enter also runs an exact command. `/help` opens the list. In the main chat, Enter or Send
+Enter also runs an exact command. `/help` opens the list.
+With terminal access, `/reload` requests a reload of the selected interactive Pi, not a page refresh.
+It never sends a model prompt or terminal keystrokes. Finish work and clear any terminal draft first.
+The request is not retried if Pi gets busy or the selected turn changes. Older extensions need one `/reload` in Pi's own terminal. In the main chat, Enter or Send
 sends your message; Ctrl+Enter or Shift+Enter adds a new line. Enter used to finish composing
 text does not send it. This does not change shell keys or the separate worker instruction box.
 `/swarm` and `/swarm board` show the current session's OMS board. They do not start AGY or send a message. **Ask Pi** adds a run reference and a status question to your draft, not to a shared worker feed. Goal progress counts verified criteria, not finished workers.

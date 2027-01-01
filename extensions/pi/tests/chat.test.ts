@@ -286,6 +286,37 @@ test("web rename checks title and turn without interrupting idle or working Pi",
 	});
 });
 
+test("web reload stays on one idle interactive turn and preserves terminal drafts", async () => {
+	await open(async ({ host, path, ctx, given, emit }) => {
+		const { boot, turn } = await look(path);
+		const reload = (more = {}) => ask(path, { op: "reload", boot, turn, ...more });
+		const requests: (() => boolean)[] = [];
+		host.reload = (current) => requests.push(current);
+		assert.equal((await reload()).error.kind, "unsupported");
+		ctx.mode = "tui";
+		assert.ok((await reload({ turn: turn + 1 })).error);
+		assert.ok((await reload({ boot: "old" })).error);
+		ctx.ui.getEditorText = () => "draft";
+		assert.ok((await reload()).error);
+		ctx.ui.getEditorText = () => "";
+		ctx.hasPendingMessages = () => true;
+		assert.ok((await reload()).error);
+		ctx.hasPendingMessages = () => false;
+		host.working = () => true;
+		assert.ok((await reload()).error);
+		host.working = () => false;
+		assert.equal((await reload()).accepted, "reload");
+		await look(path);
+		assert.equal(requests.length, 1);
+		const current = requests[0];
+		assert.ok(current && current());
+		ctx.isIdle = () => false;
+		await emit("before_agent_start");
+		assert.ok(!current());
+		assert.deepEqual(given, []);
+	});
+});
+
 test("web shutdown is pinned to an idle turn; only delete retires the current Pi-managed file", async () => {
 	for (const op of ["close", "delete"]) await open(async ({ path, ctx, host }) => {
 		const dir = stateRoot(), file = join(dir, `time_${SESSION}.jsonl`);
