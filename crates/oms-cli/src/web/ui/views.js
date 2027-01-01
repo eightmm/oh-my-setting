@@ -864,7 +864,9 @@ export function usage(draw) {
         s?.quota?.length > 0 && fold("plan readings", false, tr("Recorded plan readings", "기간별 한도 기록"),
           empty(tr("Last recorded usage per window, not current balances. Unchanged readings may be omitted.", "각 한도의 마지막 사용률 기록입니다. 현재 잔여량이 아니며, 같은 값은 기록에서 생략될 수 있습니다.")),
           table(tr("Recorded plan readings", "기간별 한도 기록"), [[tr("Login", "계정")], [tr("Window", "한도 기간")], [tr("Last recorded", "마지막 기록")], [tr("Used", "사용률"), n]], s.quota.map(q => ({
-            key: JSON.stringify([q.login, q.window]), cells: [q.login, q.window, stamp(q.last_at), Number.isFinite(q.last_used) ? tr(`${count(q.last_used)}% used`, `${count(q.last_used)}% 사용`) : tr("unknown", "미확인")],
+            key: JSON.stringify([q.login, q.window]), cells: [q.login, q.window, stamp(q.last_at), [Number.isFinite(q.last_used) ? tr(`${count(q.last_used)}% used`, `${count(q.last_used)}% 사용`) : tr("unknown", "미확인"),
+              q.pace && h('div.quiet', null, tr(`${q.pace.points_per_day.toFixed(1)} points/day across login`, `계정 전체 하루 ${q.pace.points_per_day.toFixed(1)}%p`)),
+              q.pace?.runs_out_at_this_pace && h('strong.warn', null, tr('At this pace: limit before reset', '이 속도면 갱신 전 소진'))]],
           }))))];
     },
   };
