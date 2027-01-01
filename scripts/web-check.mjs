@@ -4893,6 +4893,27 @@ esac
     return [home, f];
   },
 
+  /// On a phone a field keeps room for its words next to the buttons of its line.
+  async fieldRoom(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t, desk = page.locator("#desk");
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 780 });
+      for (const [name, field] of [["Compare sessions", "select"], ["Saved conversations", "input"], ["Git & PRs", "input"]]) {
+        await page.keyboard.press("Control+/"); await desk.locator(`[data-tool="${name}"]`).click(); await desk.locator(`.tools > ${field}`).first().waitFor();
+        const wide = await desk.locator(`.tools > ${field}`).evaluateAll((all) => all.map((e) => Math.round(e.getBoundingClientRect().width)));
+        ok(`${name} at ${width}`, wide.length && Math.min(...wide) >= 140, wide.join());
+        await page.keyboard.press("Escape");
+      }
+      await page.keyboard.press("Control+/"); await desk.locator('[data-tool="Task progress"]').click();
+      if (width === 390) { await desk.locator("form input").first().fill("Mend the login"); await page.keyboard.press("Enter"); }
+      const card = desk.locator(".task-board article").first(); await card.waitFor();
+      const [tall, narrow] = await card.evaluate((e) => [e.offsetHeight, Math.min(...[...e.querySelectorAll("button")].map((b) => b.offsetWidth))]);
+      ok(`a card of the board at ${width} keeps to one line, with buttons a finger can hit`, tall < 110 && narrow >= 40, `${tall} ${narrow}`);
+      await page.keyboard.press("Escape");
+    }
+    return [home, f];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
