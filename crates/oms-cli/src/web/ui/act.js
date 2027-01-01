@@ -29,17 +29,22 @@ function names(all) {
 }
 
 /// What the user has to know of a patch before it goes into the files.
-function warnings(run, got, look) {
+function patchStatus(run) {
   return [
-    run.verified && !run.verified.passed && "Its check failed.",
-    run.verify_pending && "Its check did not run.",
-    !run.verified && !run.verify_pending && "No check was asked for.",
-    run.status !== "succeeded" && "The run did not succeed: this is a partial patch.",
+    run.verified && !run.verified.passed && tr("Its check failed.", "검사에 실패했습니다."),
+    run.verify_pending && tr("Its check did not run.", "검사가 실행되지 않았습니다."),
+    !run.verified && !run.verify_pending && tr("No check was asked for.", "검사를 요청하지 않았습니다."),
+    run.status !== "succeeded" && tr("The run did not succeed: this is a partial patch.", "작업이 성공하지 못했습니다. 일부 변경만 남은 패치입니다."),
+  ].filter(Boolean).map(text => note("warn", text));
+}
+
+function warnings(run, got, look) {
+  return patchStatus(run).concat([
     look.left_out?.length && `Submodules are left out: ${names(look.left_out)}.`,
     got.cut && `${count(got.cut)} bytes of the patch are not shown on this page${got.next ? " yet" : ""}.`,
     withheld(got) && `${withheld(got)} It goes in as it is; oms result ${run.id} --patch prints it.`,
     got.redacted && "Keys in it are hidden on this page and will be written as they are.",
-  ].filter(Boolean).map((text) => note("warn", text));
+  ].filter(Boolean).map((text) => note("warn", text)));
 }
 
 function applied(done) {
@@ -116,7 +121,7 @@ export class Actions {
       h("div.tools", null,
         mine && button("Apply\u2026", apply(null), this.busy),
         mine && got.files.length > 1 && button(n ? `Apply ${count(n)} chosen\u2026` : "Apply chosen files\u2026", apply(files), this.busy || !n || files?.length > MOST),
-        this.judge("patch", "patch")),
+        this.judge("patch", "patch", run)),
       mine && files?.length > MOST && note("quiet", `At most ${MOST} files can be chosen, or all of them.`),
       this.told(run, "patch"),
       run.of ? note("quiet", "A check wrote this: it is no change to apply.")
@@ -150,11 +155,11 @@ export class Actions {
     ].filter(Boolean), "Stop it", go), this.busy);
   }
 
-  judge(at, what) {
+  judge(at, what, patch) {
     const send = (name, verdict) => () => this.send(at, name, "Recording it\u2026", "verdict", { verdict }, ({ result }) =>
       ["", result === "already" ? `It was already ${verdict}.` : `Recorded as ${verdict}. No file was changed.`]);
     return [
-      button("Accept\u2026", () => ask("Accept it as it is?", [h("p", null, "This records your decision and applies nothing.")], "Accept", send("Accept", "accepted")), this.busy),
+      button("Accept\u2026", () => ask(tr("Accept it as it is?", "이대로 수락할까요?"), [h("p", null, tr("This records your decision and applies nothing.", "판정만 기록합니다. 파일에는 적용하지 않습니다.")), ...(patch ? patchStatus(patch) : [])], "Accept", send("Accept", "accepted")), this.busy),
       button("Reject\u2026", () => ask(`Reject this ${what}?`, [h("p", null, "It stays readable, and nothing here is changed.")], "Reject", send("Reject", "rejected")), this.busy),
     ];
   }
@@ -168,9 +173,9 @@ export class Actions {
     const size = (f) => (f.added === null ? "binary" : [h("span.added", null, `+${count(f.added)}`), " ", h("span.deleted", null, `-${count(f.deleted)}`)]);
     ask(files ? "Apply the chosen files?" : "Apply this patch?", [
       h("p", null, `${some(look.total, "file")} in `, h("code", null, look.directory), ". Nothing is committed."),
+      ...warnings(run, got, look),
       h("ul.files", { tabindex: "0", role: "region", "aria-label": "Files" }, look.files.map((f) => h("li.row.jump", null, h("span.name", null, f.path), h("span.num", null, size(f))))),
       look.total > look.files.length && h("p.quiet", null, `and ${count(look.total - look.files.length)} more`),
-      ...warnings(run, got, look),
     ].filter(Boolean), look.total === 1 ? "Apply to this file" : "Apply to these files",
     async () => {
       const done = await this.send("patch", "Apply", "Applying it\u2026", "apply", value, applied);
@@ -228,7 +233,7 @@ export class Opening extends Actions {
     this.busy = { at, text: `${how} as ${name}. Waiting for it to answer\u2026` };
     this.draw();
     let found = null;
-    let duplicate = false;
+    let duplicate = false, mismatch = false;
     for (let i = 0; i < LOOKS && !this.closed; i++) {
       if (i) {
         await new Promise((r) => setTimeout(r, 1000));
@@ -236,25 +241,26 @@ export class Opening extends Actions {
       }
       const all = await get("/sessions").catch(() => null);
       if (this.closed) break;
-      if (fresh || project.result === "registered") {
-        const onTerminal = (all?.sessions ?? []).filter((s) => s.terminal === name);
-        const match = onTerminal.find((s) => project.id && s.project_id === project.id && s.id);
-        if (match && (onTerminal.length > 1 || match.twice || all.sessions.some((s) => s !== match && s.id === match.id))) {
-          duplicate = true;
-          break;
-        }
-        found = match;
-      } else {
-        found = all?.sessions.find((s) => s.terminal === name) ?? null;
+      // A reused terminal can now be running Pi in a different project.
+      const onTerminal = (all?.sessions ?? []).filter(s => s.terminal === name);
+      const match = onTerminal.find(s => project.id && s.project_id === project.id && s.id);
+      if (match && (onTerminal.length > 1 || match.twice || all.sessions.some(s => s !== match && s.id === match.id))) {
+        duplicate = true;
+        break;
       }
-      if (found) break;
+      if (match) { found = match; break; }
+      if (onTerminal.length) {
+        mismatch = true;
+        if (done.result === "already" && project.result !== "registered") break;
+      }
     }
     this.busy = null;
     // Whoever has gone to another page stays there.
     if (this.closed) return;
     refresh("/sessions");
     if (found) then(found);
-    else if (duplicate) this.said = { at, tone: "warn", text: [`Started as ${name}, but more than one conversation answers there. Pick the one you want from the session list, or look with `, h("code", null, `oms --session ${name}`), "."] };
+    else if (duplicate) this.said = { at, tone: "warn", text: [`${how} as ${name}, but more than one conversation answers there. Pick the one you want from the session list, or look with `, h("code", null, `oms --session ${name}`), "."] };
+    else if (mismatch) this.said = { at, tone: "warn", text: tr(`No conversation for this project on ${name}. Check the session list.`, `${name}에서 이 프로젝트의 대화를 찾지 못했습니다. 세션 목록을 확인하세요.`) };
     else this.said = { at, tone: "warn", text: [`${how} as ${name}. It does not answer yet: Pi may be asking something. Look with `, h("code", null, `oms --session ${name}`), "."] };
     this.draw();
   }

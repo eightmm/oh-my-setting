@@ -28,13 +28,27 @@ let changed = () => {};
 let denied = () => {};
 export const listen = (onchange, ondenied) => { changed = onchange; denied = ondenied; };
 
+function requestSignal(wait, cancel) {
+  const timeout = AbortSignal.timeout(wait);
+  if (!cancel) return timeout;
+  if (cancel.aborted) return cancel;
+  if (AbortSignal.any) return AbortSignal.any([timeout, cancel]);
+  const combined = new AbortController();
+  for (const signal of [timeout, cancel]) {
+    signal.addEventListener('abort', () => combined.abort(signal.reason), { signal: combined.signal });
+  }
+  return combined.signal;
+}
+
 async function ask(path, init, wait = WAIT, download = false) {
   let reply;
   let body;
   try {
-    reply = await fetch(BASE + path, { ...init, cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(wait) });
+    const signal = requestSignal(wait, init?.signal);
+    reply = await fetch(BASE + path, { ...init, cache: "no-store", credentials: "same-origin", signal });
     body = download && reply.ok && reply.headers.get("content-type") === "application/octet-stream" ? await reply.blob() : await reply.text();
   } catch (e) {
+    if (init?.signal?.aborted) throw e; // Cancelling a search says nothing about connectivity.
     const slow = e.name === "TimeoutError";
     net.lost ??= Date.now() / 1000;
     throw new Fault("network", slow ? `the server did not answer within ${wait / 1000} s` : "the server cannot be reached", 0);
@@ -57,7 +71,7 @@ async function ask(path, init, wait = WAIT, download = false) {
   throw fault;
 }
 
-export const get = (path) => ask(path);
+export const get = (path, signal) => ask(path, { signal });
 export const download = (id) => ask("/report", { method: "POST", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" },
   body: JSON.stringify({ id, download: true }) }, 70_000, true);
 export const post = (path, value, more, wait) =>

@@ -2,9 +2,10 @@
 // A message is sent when the user says so and never again by itself. The draft and what is not
 // settled stay in this tab: through a redraw, a reload and a login.
 import { count, h } from "./dom.js";
-import { MESSAGE, post } from "./api.js";
-import { button } from "./act.js";
-import { note, tell } from "./parts.js";
+import { MESSAGE, last, post } from "./api.js";
+import { ask, button } from "./act.js";
+import { note, tell, to } from "./parts.js";
+import { sheet, tool, tr } from "./desk.js";
 import { MOST as PICTURES, added, give } from "./shown.js";
 import { Voice } from "./voice.js";
 
@@ -48,29 +49,29 @@ const adding = new Map();
 let looks = 0;
 
 const empty = (r) => !r.draft && !r.pictures?.length && !r.sent.length;
-function keep(key) {
-  // Split drafts belong to a specific Pi boot and never go into sessionStorage.
-  if (typeof key === "object") return;
-  const r = kept.get(key);
+function store(key, next) {
   try {
-    if (!empty(r)) sessionStorage.setItem(PLACE + key, JSON.stringify(r));
+    if (!empty(next)) sessionStorage.setItem(PLACE + key, JSON.stringify(next));
     else sessionStorage.removeItem(PLACE + key);
-    memoryOnly.delete(r);
-  } catch { if (r) memoryOnly.add(r); }
+    memoryOnly.delete(kept.get(key));
+    return true;
+  } catch { return false; }
+}
+function keep(key) {
+  const r = kept.get(key);
+  if (r && !store(key, r)) memoryOnly.add(r);
 }
 
 function record(key) {
-  if (typeof key === "object") return key;
-  // The one used last stands last.
-  const r = kept.get(key) ?? { draft: "", id: null, said: null, sent: [] };
-  kept.delete(key);
-  kept.set(key, r);
-  if (kept.size > MOST) {
-    const all = [...kept].slice(0, -1);
-    const [old] = all.find(([, o]) => empty(o)) ?? all.find(([, o]) => !o.sent.some((m) => flying.has(m.id))) ?? [];
-    kept.delete(old);
-    try { sessionStorage.removeItem(PLACE + old); } catch { /* as above */ }
+  if (kept.has(key)) return kept.get(key);
+  const r = { draft: "", id: null, said: null, sent: [] };
+  // A redraw, including a background split pane, must not evict a real draft.
+  if (kept.size >= MOST) {
+    const spare = [...kept].find(([id, o]) => empty(o) && !adding.has(id));
+    if (!spare) return { ...r, full: true };
+    kept.delete(spare[0]);
   }
+  kept.set(key, r);
   return r;
 }
 
@@ -78,6 +79,109 @@ function record(key) {
 export function hasDraft(key) {
   const r = kept.get(key);
   return Boolean(r?.draft || r?.pictures?.length);
+}
+
+// Do not keep an entire former chat alive just to check for unfinished input.
+const writers = new WeakMap();
+function editing(r) {
+  const box = writers.get(r)?.deref();
+  return box?.dictating || (box?.composing && box.el?.isConnected);
+}
+export const discardWarning = () => tr('Draft changed or storage unavailable. Check it again before discarding.', '초안이 바뀌었거나 저장소를 사용할 수 없습니다. 다시 확인 후 삭제하세요.');
+
+// The picker reads the same drafts as the chat. Discard never clears receipts.
+export function closedDrafts(boundOnly = true) {
+  return [...kept].flatMap(([id, r]) => {
+    if ((boundOnly && !r.bound) || !hasDraft(id) || editing(r) || adding.has(id) || r.sent.some(m => flying.has(m.id))) return [];
+    const { draft, pictures } = r;
+    const bound = r.bound;
+    return [{ id, draft, pictures, boot: bound?.boot, label: bound?.label, discard() {
+      if (kept.get(id) !== r || r.bound?.boot !== bound?.boot || r.draft !== draft || r.pictures !== pictures || editing(r) || adding.has(id) || r.sent.some(m => flying.has(m.id))) return false;
+      const next = { ...r, draft: "", pictures: [], id: null, put: null, said: null, bound: null };
+      if (!store(id, next)) return false;
+      Object.assign(r, next);
+      return true;
+    } }];
+  });
+}
+
+const fullMessage = () => tr(`Draft storage full (${MOST}/${MOST}). Review drafts and delivery receipts.`, `초안 보관함이 가득 찼습니다(${MOST}/${MOST}). 초안과 전송 기록을 확인하세요.`);
+export const draftWarning = () => tr("Draft unchanged. Check the destination session, uploads, message size and tab storage.", "초안을 변경하지 않았습니다. 대상 세션, 업로드, 메시지 크기와 탭 저장 공간을 확인하세요.");
+function copyWords(label, text) {
+  return tool(label, async e => {
+    const el = e.currentTarget;
+    try { await navigator.clipboard.writeText(text); el.textContent = tr("Copied", "복사 완료"); }
+    catch {
+      if (!el.isConnected || document.querySelector('dialog[open]') && !el.closest('dialog[open]')) return;
+      const input = h('textarea', { readonly: true, rows: 3, 'aria-label': label });
+      input.value = text;
+      if (el.closest('.draft-shelf')) {
+        el.parentNode.before(input);
+        el.textContent = tr('Select & copy', '선택 복사');
+        el.onclick = () => { input.focus(); input.select(); };
+      } else sheet(label, tr('Clipboard unavailable. Copy the selected text.', '클립보드를 사용할 수 없습니다. 선택한 글을 복사하세요.'), input);
+      input.focus(); input.select();
+      tell(tr('Text selected. Copy manually.', '글을 선택했습니다. 직접 복사하세요.'));
+      return;
+    }
+    tell(el.textContent);
+  });
+}
+const records = () => [...kept].filter(([, r]) => !empty(r));
+// The switcher needs only a count, never draft contents or attachment names.
+export function draftShelf(sessions = []) {
+  const live = new Set(sessions.map(s => s.id));
+  const rows = records();
+  return { count: rows.length, extra: rows.some(([key, r]) => !live.has(key) || !hasDraft(key) || r.sent.length) };
+}
+export function attachmentNames(pictures) {
+  return (pictures ?? []).slice(0, PICTURES).map(p => p?.name || (p?.width && p?.height ? `${p.width} × ${p.height}` : tr("Picture", "그림"))).join(" · ");
+}
+export function manageDrafts(draw, message = fullMessage(), visit) {
+  const drafts = new Map(closedDrafts(false).map(d => [d.id, d]));
+  const labelSearch = tr("Find a draft", "초안 찾기");
+  const search = h("input", { type: "search", placeholder: labelSearch, "aria-label": labelSearch });
+  const noResult = h("p.quiet", { role: "status", hidden: true }, tr("No matches", "검색 결과 없음"));
+  const live = new Map(last('/sessions')?.sessions?.map(s => [s.id, s]));
+  const projects = new Map(last('/overview')?.projects?.map(p => [p.id, p.name]));
+  const rows = records().map(([key, r]) => {
+    const draft = drafts.get(key);
+    const href = key.startsWith("run ") ? to.run(key.slice(4)) : key.startsWith("project ") ? to.project(key.slice(8)) : to.session(key);
+    const name = key.startsWith('project ') && projects.get(key.slice(8));
+    const session = live.get(key);
+    const chat = !key.startsWith('run ') && !key.startsWith('project ');
+    const changed = session && r.bound && r.bound.boot !== session.boot;
+    const label = session?.name || draft?.label || (name && `${tr('Project', '프로젝트')} · ${name}`) || key;
+    const context = chat && [projects.get(session?.project_id ?? r.project), label !== key && key.slice(-8),
+      !session ? tr('Not in session list', '세션 목록에 없음') : session.twice ? tr('Multiple processes', '여러 프로세스에서 열림') : changed && tr('Pi restarted', 'Pi 재시작됨')].filter(Boolean).join(' · ');
+    const files = attachmentNames(r.pictures);
+    const open = e => {
+      if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+      dialog.close();
+      if (visit && session && !session.twice && !changed) { e.preventDefault(); visit(key); }
+    };
+    const preview = previewWords(r.draft) ?? r.draft;
+    const info = [context, editing(r) && tr('Input in progress', '입력 중'), r.pictures?.length && tr(`Attachments: ${r.pictures.length}`, `첨부 ${r.pictures.length}개`),
+      r.sent.length && tr(`Receipts: ${r.sent.length}`, `전송 기록 ${r.sent.length}개`)].filter(Boolean);
+    return h("div", { "data-find": `${label} ${key} ${context || ''} ${preview} ${files}`.normalize().toLowerCase() }, h("a.words", { href, onclick: open }, label),
+      preview && h("p.words", null, preview), info.length > 0 && h("small", null, info.join(" · ")),
+      files && h('p.words.quiet', null, files),
+      h("div.tools", null,
+        draft?.draft && copyWords(tr("Copy draft", "초안 복사"), draft.draft),
+        draft && tool(tr("Discard draft", "초안 삭제"), () => {
+          if (!confirm(`${tr("Discard this draft and its attachments? Receipts are kept.", "이 초안과 첨부를 삭제할까요? 전송 기록은 유지됩니다.")}\n${label}${context ? ` · ${context}` : ''}`)) return;
+          if (!draft.discard()) return manageDrafts(draw, discardWarning(), visit);
+          dialog.close(); draw();
+        })));
+  });
+  search.oninput = () => {
+    const query = search.value.trim().normalize().toLowerCase();
+    for (const row of rows) row.hidden = !row.dataset.find.includes(query);
+    noResult.hidden = rows.some(row => !row.hidden);
+  };
+  const dialog = sheet(tr("Manage drafts", "초안 관리"), h("p", null, message), h("div.tools", null, search), noResult, h("div.desk-list.draft-shelf", null, rows));
+  noResult.hidden = rows.length > 0;
+  search.focus();
 }
 
 /// A login clears what the browser kept.
@@ -94,31 +198,64 @@ export function drop() {
 let ready = null; // the box to write in next
 /// Puts words into a box, after what stands there. The user sends them. Those that were only proposed,
 /// for a `project`, make room for the next proposal as long as nobody changed them.
-export function write(key, words, project) {
+export function write(key, words, project, boot) {
   const r = record(key);
+  if (r.full) { alert(fullMessage()); return false; }
+  if (project || boot) {
+    if (receive(key, boot, next => append(next, words, project))) return true;
+    tell(draftWarning());
+    return false;
+  }
+  append(r, words, project);
+  keep(key);
+  ready = key;
+  return true;
+}
+function append(r, words, project) {
   const before = r.draft;
   const rest = project && r.put && before.endsWith(r.put) ? before.slice(0, -r.put.length).trimEnd() : before;
   r.draft = (project ? rest.includes(words) : rest.endsWith(words)) ? rest : join(rest, words);
   if (r.draft !== before) r.id = null;
   r.put = project && r.draft !== rest ? words : null;
   if (project) r.project = project;
-  keep(key);
-  ready = key;
 }
-// A handoff must not overwrite, exceed the limit, or race a pending send in the other box.
-export function handoff(key, text) {
+// Cross-box operations must be durable before navigating or releasing the original.
+function receive(key, boot, change) {
   const target = record(key);
-  if (target.sent.some((m) => flying.has(m.id)) || bytes(join(target.draft, text)) > MESSAGE) return false;
-  write(key, text);
+  if (target.full || editing(target) || adding.has(key) || target.sent.some(m => flying.has(m.id))) return false;
+  const bound = target.bound?.boot === boot ? target.bound : null;
+  if (hasDraft(key) && target.bound && !bound) return false;
+  // Bind before navigation: Pi can restart before its first composer is drawn.
+  const next = { ...target, bound: bound ?? (boot ? { boot, label: key } : null) };
+  change(next);
+  if (bytes(next.draft) > MESSAGE || !store(key, next)) return false;
+  Object.assign(target, next);
+  ready = key;
   return true;
 }
-/// Takes what stands in one box to another.
-export function move(from, to, project) {
+export function handoff(key, text, boot, { run = false } = {}) {
+  return receive(key, boot, next => {
+    // A previous run prompt can already have the user's answer after its prefix.
+    if (run && (next.draft.startsWith(text) || next.draft.includes(`\n\n${text}`))) return;
+    append(next, text);
+  });
+}
+/// Recover text as user-owned, not a replaceable Today suggestion. Never move attachments between sessions.
+export function move(from, to, project, boot) {
   const r = record(from);
-  const { draft, put } = r;
-  Object.assign(r, { draft: "", id: null, said: null });
+  if (r.full || !r.draft || from === to || adding.has(from) || r.sent.some(m => flying.has(m.id))) return false;
+  if (!receive(to, boot, next => {
+    if (next.draft !== r.draft && !next.draft.endsWith(`\n\n${r.draft}`)) {
+      next.draft = join(next.draft, r.draft);
+      next.id = null;
+    }
+    next.put = null;
+    if (project) next.project = project;
+  })) return false;
+  if (r.pictures?.length) return true;
+  Object.assign(r, { draft: "", id: null, said: null, put: null, bound: null });
   keep(from);
-  write(to, draft, put === draft ? project : null);
+  return true;
 }
 const join = (a, b) => (a.trim() ? `${a}\n\n${b}` : b);
 
@@ -128,18 +265,23 @@ const sentence = (why) => String(why ?? "for no reason that was told").replace(/
 const AGAIN = "If you send it once more, it may arrive twice.";
 
 /// Its tone and words, and what can be done: `again` sends the same one, `back` makes a new one of it.
-function said(m, idle) {
-  switch (m.state) {
-    case "sending": return ["quiet", "Sending\u2026"];
-    case "handed": return ["quiet", !m.queued ? "Pi has it." : idle ? "Pi keeps it and reads it with the next message."
-      : `Pi has it and reads it ${m.when === "after" ? "when it is done" : "after its current step"}.`];
-    case "delivered": return ["quiet", "In the conversation."];
-    case "begun": return ["quiet", "Pi answers."];
-    case "returned": return ["warn", `Taken back into the terminal's input line; it may have been sent from there. ${AGAIN}`, "back"];
-    case "lost": return ["bad", `Not delivered: ${sentence(m.why)}.`, "back"];
-    case "unknown": return ["warn", `Not known whether it arrived${m.why ? `: ${sentence(m.why)}` : ""}. ${AGAIN}`, "back"];
-    case "unsure": return m.looked ? ["warn", `Not known whether it arrived. ${m.why ? `The last try was not sent: ${sentence(m.why)}. ` : ""}\u201cSend again\u201d sends the same one, not a second.`, "again"]
-      : ["quiet", "No answer came. Looking whether it arrived\u2026"];
+function said(m, idle, closed = false) {
+  // Visible receipts and live announcements must offer the same safe recovery.
+  const looked = m.state === 'unsure' && m.looked;
+  if (looked && m.snapshot) return ['warn', tr('Delivery uncertain. Check Pi before sharing again.', '전달 여부가 불확실합니다. 다시 공유하기 전에 Pi에서 확인하세요.'), 'back'];
+  const reason = m.why ? `: ${sentence(m.why)}` : "";
+  switch (looked && (closed || m.target) ? 'unknown' : m.state) {
+    case "sending": return ["quiet", tr("Sending…", "보내는 중…")];
+    case "handed": return ["quiet", !m.queued ? tr("Pi has it.", "Pi에 전달했습니다.") : idle ? tr("Pi keeps it and reads it with the next message.", "Pi가 다음 메시지와 함께 읽습니다.")
+      : m.when === "after" ? tr("Pi has it and reads it when it is done.", "현재 답변이 끝나면 Pi가 읽습니다.") : tr("Pi has it and reads it after its current step.", "현재 단계가 끝나면 Pi가 읽습니다.")];
+    case "delivered": return ["quiet", tr("In the conversation.", "대화에 반영됐습니다.")];
+    case "begun": return ["quiet", tr("Pi answers.", "Pi가 답변 중입니다.")];
+    case "returned": return ["warn", tr(`Taken back into the terminal's input line; it may have been sent from there. ${AGAIN}`, "터미널 입력창으로 돌아갔습니다. 이미 터미널에서 보냈다면 중복될 수 있습니다."), "back"];
+    case "lost": return ["bad", tr(`Not delivered: ${sentence(m.why)}.`, `전달되지 않았습니다${reason}.`), "back"];
+    case "unknown": return ["warn", tr(`Not known whether it arrived${reason}. ${AGAIN}`, `전달 여부를 확인할 수 없습니다${reason}. 다시 보내면 중복될 수 있습니다.`), "back"];
+    case "unsure": return m.looked ? ["warn", tr(`Not known whether it arrived. ${reason ? `The last try was not sent${reason}. ` : ""}“Send again” sends the same one, not a second.`,
+      `전달 여부를 확인할 수 없습니다. ${reason ? `마지막 시도는 전송되지 않았습니다${reason}. ` : ""}‘다시 전송’은 같은 메시지 ID로 재시도합니다.`), "again"]
+      : ["quiet", tr("No answer came. Looking whether it arrived…", "응답이 없어 전달 여부를 확인 중입니다…")];
     // Of a worker.
     case "queued": return ["quiet", "Kept for its prompt, which has not been sent yet."];
     case "in_prompt": return ["good", "It is in the worker's prompt."];
@@ -181,7 +323,7 @@ export class Box {
 
   discard() {
     this.closeVoice();
-    Object.assign(this.r, { draft: "", pictures: [], sent: [], id: null, put: null, said: null });
+    Object.assign(this.r, { draft: "", pictures: [], sent: [], id: null, put: null, said: null, bound: null });
     keep(this.key);
   }
 
@@ -197,7 +339,7 @@ export class Box {
     const { r } = this;
     const phrase = this.pendingWords ? `${this.pendingWords} ${words}` : words;
     const text = spoken(r.draft, phrase);
-    if (bytes(text) > this.limit) return false;
+    if (r.full || bytes(text) > this.limit) return false;
     if (this.composing || this.pendingWords) { this.pendingWords = phrase; return true; }
     this.insert = this.past = null;
     Object.assign(r, { draft: text, id: null });
@@ -214,9 +356,27 @@ export class Box {
   }
 
   get adding() { return adding.get(this.key) ?? 0; }
+  get unsaved() { return memoryOnly.has(this.r); }
 
   get r() { return record(this.key); }
+  staleDraft(boot) {
+    const { bound } = this.r;
+    return !!bound && bound.boot !== boot && hasDraft(this.key);
+  }
+  // A normal draft can enter a split without being edited. Persist its boot then, too.
+  bindDraft(boot, label, accept = false) {
+    const r = this.r;
+    if (!accept && this.staleDraft(boot)) return false;
+    if ((label || accept || (r.bound && !hasDraft(this.key))) && (r.bound?.boot !== boot || r.bound?.label !== label)) {
+      r.bound = label ? { boot, label } : null;
+      if (hasDraft(this.key)) keep(this.key);
+    }
+    return true;
+  }
   get way() { return this.r.sent.find((m) => flying.has(m.id)); }
+  get deliveryIssue() {
+    return this.r.sent.some(m => ["lost", "returned", "unknown", "unsure"].includes(m.state));
+  }
 
   /// What stands in the box: while it is sent for the first time, the message itself.
   text() {
@@ -226,6 +386,7 @@ export class Box {
 
   addPrompt(words, kind = "Prompt") {
     const { r } = this;
+    if (r.full) { alert(fullMessage()); return false; }
     if (!words) r.said = "Could not load the full prompt. Your draft is unchanged.";
     else if (r.draft.endsWith(words)) { ready = this.key; tell(`${kind} already in draft.`); }
     else if (bytes(join(r.draft, words)) > this.limit) r.said = `${kind} not added: the draft would exceed ${this.limit / 1024} KiB.`;
@@ -255,7 +416,7 @@ export class Box {
   /// Browse only prompts already loaded in this conversation. Never keep another copy on disk.
   recall(e) {
     if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return false;
-    if (!this.history || this.way || this.dictating || this.adding || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return false;
+    if (!this.history || this.r.full || this.way || this.dictating || this.adding || e.altKey || e.metaKey || e.ctrlKey || e.shiftKey) return false;
     const { r, el } = this;
     if (!r.draft && e.key === "ArrowUp") this.past = { words: ["", ...this.history()], at: 0 };
     const p = this.past;
@@ -291,49 +452,58 @@ export class Box {
     }
     const { r } = this;
     if (this.dictating || this.way || this.adding || !r.draft.trim() || bytes(r.draft) > this.limit) return;
-    if (this.off || r.busy) return;
+    if (this.off) return;
     if (this.command && /^[!/]/.test(r.draft.trim())) return this.shortcut(r.draft.trim());
-    if (this.targeted) return this.targeted();
-    r.sent = r.sent.filter((m) => !TOLD.includes(m.state));
-    if (r.sent.length >= OPEN) {
+    const target = this.target?.();
+    if (this.target && !target) return;
+    const sent = r.sent.filter((m) => !TOLD.includes(m.state));
+    if (sent.length >= OPEN) {
       r.said = `Not sent: ${OPEN} messages above are not settled. Put one aside first.`;
       keep(this.key);
       this.draw();
       return;
     }
-    const m = { id: r.id ?? random(), text: r.draft, ...(r.pictures?.length && { pictures: r.pictures }), at: Date.now(), ...(this.twice && { when, boot: this.boot }) };
-    r.sent.push(m);
-    this.insert = this.past = null;
-    Object.assign(r, { draft: "", pictures: [], id: null, said: null });
-    this.goes();
-    await this.send(m);
+    const m = { id: r.id ?? random(), text: r.draft, ...(r.pictures?.length && { pictures: r.pictures }), at: Date.now(), ...(this.twice && { when, boot: this.boot }), target };
+    await this.send(m, null, { sent: [...sent, m], draft: "", pictures: [], id: null, said: null });
   }
 
   /// Only the receipt survives a reload. Neither the draft nor the retry queue holds terminal output.
   shareScreen(text, when) {
-    if (this.targeted || !this.twice || this.off || this.way || this.adding || this.dictating || this.composing || this.r.sent.length >= OPEN) return false;
+    const target = this.target?.();
+    if (this.r.full || (this.target && !target) || !this.twice || this.off || this.way || this.adding || this.dictating || this.composing || this.r.sent.length >= OPEN) return false;
     if (!text || bytes(text) > this.limit) return false;
-    const m = { id: random(), text: "Terminal snapshot", snapshot: true, at: Date.now(), when, boot: this.boot };
-    this.r.said = null;
-    this.r.sent.push(m);
-    this.goes();
-    void this.send(m, text);
-    return true;
+    const m = { id: random(), text: "Terminal snapshot", snapshot: true, at: Date.now(), when, boot: this.boot, target };
+    return Boolean(this.send(m, text, { sent: [...this.r.sent, m], said: null }));
+  }
+
+  // Stage synchronously: never POST while a reload could bring back the old unsent draft.
+  send(m, snapshot, update) {
+    const { r } = this;
+    if (this.way || (m.snapshot && !snapshot) || (m.target && m.doubt) || (!update && !r.sent.includes(m))) return;
+    const prior = m.state;
+    m.state = "sending";
+    if (!store(this.key, { ...r, ...update, said: null })) {
+      m.state = prior;
+      r.said = tr("Not sent: cannot save a delivery receipt. Free browser storage or use the terminal.", "전송 기록을 저장할 수 없어 보내지 않았습니다. 브라우저 저장 공간을 확보하거나 터미널을 사용하세요.");
+      this.draw();
+      return;
+    }
+    r.said = null;
+    if (update) Object.assign(r, update);
+    if (update && !snapshot) this.insert = this.past = null;
+    flying.add(m.id);
+    if (update) this.goes();
+    this.draw();
+    return this.deliver(r, m, snapshot);
   }
 
   /// Sends it once. An `m.doubt` tells that an earlier try may have arrived.
-  async send(m, snapshot) {
-    if (this.way || (m.snapshot && !snapshot)) return;
-    const { r } = this;
-    flying.add(m.id);
-    m.state = "sending";
-    keep(this.key);
-    this.draw();
+  async deliver(r, m, snapshot) {
     const first = this.twice && m.doubt && { boot: m.boot, age: Math.max(0, Math.floor((Date.now() - m.at) / 1000)) };
     let got = null;
     let failed = null;
     try {
-      const body = { id: m.id, text: snapshot ?? m.text, ...(this.twice && { when: m.when }), ...(first && { first }) };
+      const body = { id: m.id, text: snapshot ?? m.text, ...(this.twice && { when: m.when }), ...(first && { first }), ...(m.target && { target: m.target }) };
       for (const { id, name } of m.pictures ?? []) {
         if (name) (body.files ??= []).push({ id, name });
         else (body.pictures ??= []).push(id);
@@ -355,6 +525,7 @@ export class Box {
   }
 
   take(m, state, { why = null, queued = m.queued } = {}) {
+    if (m.target?.working && why?.includes("does not know")) why += " · Run /reload in this Pi terminal when idle.";
     if (NOT.includes(state)) this.not(m, why, false, state !== "refused");
     else Object.assign(m, { state, why, queued, doubt: false });
   }
@@ -370,26 +541,34 @@ export class Box {
       this.r.said = `Terminal snapshot not sent: ${sentence(why)}.`;
       return;
     }
-    const room = this.back(m);
+    if (!this.back(m)) {
+      Object.assign(m, { state: "lost", why, doubt: false });
+      return;
+    }
     const same = this.r.draft === m.text && (this.r.pictures?.length ?? 0) === (m.pictures?.length ?? 0);
-    Object.assign(this.r, { id: fresh || !same ? null : m.id, said: `Not sent: ${sentence(why)}.${room}` });
+    Object.assign(this.r, { id: fresh || !same ? null : m.id, said: `Not sent: ${sentence(why)}.` });
   }
 
-  /// Its text goes back into the box, as a new message. Gives a sentence on what found no room.
+  excess(m) {
+    return Math.max(0, (m.pictures?.length ?? 0) + (this.r.pictures?.length ?? 0) + this.adding - PICTURES);
+  }
+
+  /// Recovery is all or nothing, even if an upload started since the last draw.
   back(m) {
     const { r } = this;
+    if (!r.sent.includes(m) || this.excess(m)) return false;
     this.aside(m);
     r.draft = r.draft.trim() ? join(m.text, r.draft) : m.text;
-    const pictures = [...(m.pictures ?? []), ...(r.pictures ?? [])];
-    r.pictures = pictures.slice(0, PICTURES);
+    r.pictures = [...(m.pictures ?? []), ...(r.pictures ?? [])];
     r.id = null;
-    return pictures.length > PICTURES ? ` ${pictures.length - PICTURES} of the attachments found no room: at most ${PICTURES} go with one message.` : "";
+    return true;
   }
 
   /// Files share the picture queue and limit; the draft holds only references.
   async add(files) {
     if (!this.twice || this.off || this.way || !files.length) return;
     const { r } = this;
+    if (r.full) return;
     const room = Math.max(0, PICTURES - (r.pictures?.length ?? 0) - this.adding);
     const now = Array.from({ length: Math.min(room, files.length) }, (_, i) => files[i]);
     r.said = now.length < files.length ? `At most ${PICTURES} attachments go with one message.` : null;
@@ -400,10 +579,10 @@ export class Box {
       try {
         if (f.type.startsWith("image/") && !this.sees) throw Error(this.sees === null
           ? "This Pi takes no pictures yet: type /reload in its terminal" : "The model of this conversation sees no pictures");
-        if ((this.key === r || kept.get(this.key) === r) && !this.off) {
+        if (kept.get(this.key) === r && !this.off) {
           const item = await give(f);
           r.pictures = [...(r.pictures ?? []), item];
-          r.id = null;
+          r.put = r.id = null;
         }
       } catch (e) { r.said = `Not added: ${sentence(e.message)}.`; }
       if (this.adding <= 1) adding.delete(this.key);
@@ -455,20 +634,29 @@ export class Box {
   }
 
   /// The messages that are not settled, oldest first.
-  messages({ idle = false, off = false } = {}) {
+  messages({ idle = false, off = false, closed = false } = {}) {
     const { r } = this;
     this.idle = idle;
     return r.sent.filter((m) => m !== this.way || m.doubt).map((m) => {
-      const [tone, text, offer] = said(m, idle);
+      const [tone, text, offer] = said(m, idle, closed);
+      const back = !closed && !m.snapshot && offer === "back";
+      const excess = back && this.excess(m);
       const act = (go) => () => { go(); keep(this.key); this.draw(); };
       return h("div.mine", { "data-key": m.id },
         this.words(m),
         added(m.pictures),
-        note(tone, m.snapshot && offer === "again" ? "Delivery uncertain. Check Pi before sharing again." : text),
+        note(tone, text),
+        excess > 0 && note("warn", tr(`Free ${excess} attachment ${excess === 1 ? "slot" : "slots"} before restoring. Both messages are unchanged.`, `복원하려면 첨부 ${excess}개를 더 넣을 공간이 필요합니다. 두 메시지 모두 그대로 두었습니다.`)),
         (offer || DONE.includes(m.state) || !this.twice) && m.state !== "sending" && h("div.tools", null,
-          !m.snapshot && offer === "again" && button("Send again", () => this.send(m), off || this.way || this.dictating),
-          !m.snapshot && offer === "back" && button("Back into the box", act(() => { r.said = this.back(m).trim() || null; }), this.way),
-          button(offer ? "Put aside" : "Close", act(() => this.aside(m)))));
+          closed && offer && !m.snapshot && m.text && copyWords(tr("Copy text", "글 복사"), m.text),
+          !closed && !m.snapshot && offer === "again" && button("Send again", () => this.send(m), off || this.way || this.dictating),
+          back && button("Back into the box", act(() => {
+            if (!this.way && !this.dictating && !this.composing && this.back(m)) { r.said = null; ready = this.key; }
+          }), this.way || this.dictating || excess || (this.twice && off)),
+          offer ? button(tr("Remove receipt…", "전송 기록 삭제…"), () => ask(tr("Remove receipt?", "전송 기록을 삭제할까요?"),
+            [h("p", null, tr("Remove this message and its attachments from the tab. This does not cancel delivery.", "이 탭의 메시지와 첨부를 삭제합니다. 전송을 취소하지는 않습니다."))],
+            tr("Remove receipt", "전송 기록 삭제"), act(() => { if (!flying.has(m.id)) this.aside(m); })))
+            : button("Close", act(() => this.aside(m)))));
     });
   }
 
@@ -476,6 +664,12 @@ export class Box {
   render({ label, hint, name = "Send", off = false, when = () => "now", sees, actions }) {
     const { r, way } = this;
     this.sees = sees;
+    if (r.full) {
+      this.closeVoice();
+      this.off = true;
+      return h("div.write", { "data-key": `full ${this.key}` }, note("warn", fullMessage()),
+        tool(tr("Manage drafts", "초안 관리"), () => manageDrafts(this.draw)));
+    }
     const pictures = way && !way.doubt && !way.snapshot ? way.pictures : r.pictures;
     const text = this.text();
     if (this.insert && r.draft !== this.insert.after) this.insert = null;
@@ -497,18 +691,18 @@ export class Box {
       e.currentTarget.classList.toggle("dropping", canAdd && e.type !== "drop");
       if (canAdd && e.type === "drop") this.add(e.dataTransfer.files);
     };
-    const send = h("button.main", { type: "button", disabled: this.targeted && (off || this.sendBlocked || this.dictating || this.adding || !!long || !text.trim()), "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null,
+    const send = h("button.main", { type: "button", disabled: this.target && (off || way || !this.target() || this.dictating || this.adding || !!long || !text.trim()), "aria-disabled": off || way || this.dictating || this.adding || long || !text.trim() ? "true" : null,
       onclick: (e) => {
         if (off) return;
         if (e?.detail) this.sendClick = performance.now();
         this.press(when());
       } }, name);
     // Fixed wrappers keep the field in place, including while the IME is active.
-    return h("div.write", { "data-key": `box ${this.key.session ?? this.key}`, class: sees ? "sees" : null,
+    return h("div.write", { "data-key": `box ${this.key}`, class: sees ? "sees" : null,
       ondragover: drop, ondrop: drop, ondragleave: (e) => {
         if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.classList.remove("dropping");
       } },
-      h("div.held", { "data-key": "held" }, added(pictures, !way && !r.busy && ((p, e) => {
+      h("div.held", { "data-key": "held" }, added(pictures, !way && !off && ((p, e) => {
         r.pictures = r.pictures.filter((o) => o !== p);
         r.id = null;
         keep(this.key);
@@ -520,10 +714,11 @@ export class Box {
         h("div.lead", { "data-key": "lead" }, this.twice && h("label.add", { title: "Add files or pictures · files up to 8 MiB" }, h("span", { "aria-hidden": "true" }, "+"),
           h("input", { type: "file", multiple: true, "aria-label": "Add files or pictures", disabled: !canAdd,
             onchange: (e) => { this.add(e.target.files); e.target.value = ""; } }))),
-        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way || (this.targeted && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
+        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way || (this.target && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
           "aria-description": this.twice ? "Enter sends. Ctrl+Enter or Shift+Enter adds a new line." : null,
           oninput: (e) => {
             const { r } = this;
+            if (r.full) { this.draw(); return; }
             // Editing a visible partial phrase takes ownership of it; ignore late revisions.
             if (this.previewing) { this.voice.close(); this.previewing = false; }
             this.insert = this.past = null;
@@ -556,12 +751,12 @@ export class Box {
               el.dispatchEvent(new Event("input", { bubbles: true }));
             } else if (!off && !e.repeat) this.press(when());
           } }),
-        voice && voice.trigger(waits, this.key.session ? `voice-settings-${this.key.session}` : "voice-settings"),
+        voice && voice.trigger(waits, this.voiceId ?? "voice-settings"),
         actions && !off ? actions(send) : send),
       voice && !waits && voice.panel(),
       h("div.word", null, way && !way.doubt ? note("quiet", "Sending\u2026") : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", "Adding attachment\u2026") : none ? note("quiet", none) : near ? note("quiet", near) : null,
         this.insert && !off && !way && !this.dictating && h("div.undo-insert", null, `${this.insert.kind} added`, button("Undo", () => this.undoInsert())),
-        memoryOnly.has(r) && note("warn", "Draft kept in memory only. Copy it before reloading.")));
+        this.unsaved && note("warn", tr("Draft kept in memory only. Copy it before reloading.", "메모리에만 있는 초안입니다. 새로고침 전에 복사하세요."))));
   }
 
   /// As many lines as the text takes, up to half of what is seen of the page.
@@ -607,6 +802,7 @@ export class Box {
       });
     }
     this.el = el;
+    if (el && writers.get(this.r)?.deref() !== this) writers.set(this.r, new WeakRef(this));
     if (el && !this.composing) {
       const text = this.text();
       const interim = !this.pendingWords && this.voice?.interim;
@@ -631,10 +827,10 @@ export class Box {
 
   /// Says it when a message has come further.
   aloud() {
-    const all = this.r.sent.map((m) => `${m.id} ${m.state}`).join() + (this.r.said ?? "");
+    const all = this.r.sent.map((m) => `${m.id} ${m.state} ${!!m.looked}`).join() + (this.r.said ?? "");
     if (this.told !== null && all !== this.told) {
       const last = this.r.sent.at(-1);
-      const words = this.r.said ?? (this.arrived ? "In the conversation." : last && said(last, this.idle)[1]);
+      const words = this.r.said ?? (this.arrived ? tr("In the conversation.", "대화에 반영됐습니다.") : last && said(last, this.idle)[1]);
       if (words) tell(words);
     }
     this.told = all;

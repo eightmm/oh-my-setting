@@ -3,16 +3,17 @@ import { clean, count, h, icon, stamp } from "./dom.js";
 import { get } from "./api.js";
 
 const KEY = "oms-reading-list";
+const SESSIONS = 100, STARS = 50;
 const index = new Map();
 const text = (s) => typeof s === "string" && s.length > 0 && s.length <= 256;
 try {
   const raw = sessionStorage.getItem(KEY);
   const saved = raw && raw.length < 512000 && JSON.parse(raw);
-  if (Array.isArray(saved)) for (const pair of saved.slice(-100)) {
+  if (Array.isArray(saved)) for (const pair of saved.slice(-SESSIONS)) {
     if (!Array.isArray(pair)) continue;
     const [id, r] = pair;
     if (text(id) && r && Array.isArray(r.stars)) index.set(id, {
-      pin: r.pin === true, seen: Number.isFinite(r.seen) ? r.seen : 0, stars: r.stars.filter(text).slice(-50),
+      pin: r.pin === true, seen: Number.isFinite(r.seen) ? r.seen : 0, stars: r.stars.filter(text).slice(-STARS),
       anchor: text(r.anchor) && Number.isFinite(r.top) ? r.anchor : null, top: r.top,
     });
   }
@@ -36,19 +37,32 @@ export function loadMarks(rows) {
 }
 export const pinned = (id) => !!index.get(id)?.pin;
 export const unread = (s) => !!index.get(s.id)?.seen && s.last?.at > index.get(s.id).seen && s.last.kind !== "user";
-export const bookmarked = (id, key) => index.get(id)?.stars.includes(key) ?? false;
+export const bookmarks = id => index.get(id)?.stars;
+export const bookmarked = (id, key) => bookmarks(id)?.includes(key) ?? false;
 export const anchor = (id) => index.get(id)?.anchor;
 export function remember(id, changes) {
   const old = index.get(id) ?? { stars: [] };
-  if (Object.keys(changes).every((key) => old[key] === changes[key])) return;
+  if (Object.keys(changes).every((key) => old[key] === changes[key])) return true;
+  // Passive reading must never displace an explicit pin or bookmark.
+  if (!index.has(id) && index.size >= SESSIONS) {
+    const expendable = [...index].find(([, r]) => !r.pin && !r.stars.length);
+    if (!expendable) return false;
+    index.delete(expendable[0]);
+  }
   index.delete(id);
   index.set(id, { ...old, ...changes });
-  if (index.size > 100) index.delete([...index.keys()].find((key) => !pinned(key) && key !== id) ?? index.keys().next().value);
   saveIndex();
+  return true;
 }
 export function star(id, key) {
-  const stars = index.get(id)?.stars ?? [];
-  remember(id, { stars: stars.includes(key) ? stars.filter((k) => k !== key) : [...stars, key].slice(-50) });
+  const stars = bookmarks(id) ?? [];
+  const next = stars.includes(key) ? stars.filter(k => k !== key) : [...stars, key];
+  return next.length <= STARS && remember(id, { stars: next });
+}
+export function readingLimit(id) {
+  return bookmarks(id)?.length >= STARS
+    ? tr(`This conversation has ${STARS} bookmarks. Remove one before adding another.`, `이 대화에는 북마크가 ${STARS}개 있습니다. 하나를 해제한 후 추가하세요.`)
+    : tr(`All ${SESSIONS} sessions have pins or bookmarks. Free one by removing its pins and bookmarks.`, `세션 ${SESSIONS}개 모두 고정 또는 북마크가 있습니다. 한 세션의 고정과 북마크를 해제하세요.`);
 }
 export function landing(id) {
   const hit = destination;
@@ -75,7 +89,7 @@ export function sheet(title, ...children) {
   return dialog;
 }
 // Search only the controls already available to this login and links in the loaded conversation.
-export function toolbox(...sections) {
+export function toolbox(owner, ...sections) {
   const groups = sections.filter(Boolean);
   let saved = [];
   try { const keys = JSON.parse(sessionStorage.getItem("oms-favorites")); if (Array.isArray(keys)) saved = keys.slice(-8); } catch { /* memory only */ }
@@ -92,7 +106,7 @@ export function toolbox(...sections) {
       const keys = picks.filter((p) => p.check.checked).map((p) => p.name);
       if (keys.length > 8) { status.textContent = tr("Choose up to eight.", "8개까지 선택하세요."); return; }
       try { sessionStorage.setItem("oms-favorites", JSON.stringify(keys)); } catch { status.textContent = tr("Storage unavailable", "저장할 수 없습니다"); return; }
-      toolbox(...sections);
+      toolbox(owner, ...sections);
     }));
   });
   // Move rather than clone: every command has a single keyboard stop and search result.
@@ -115,7 +129,7 @@ export function toolbox(...sections) {
   const empty = h("p.quiet", { hidden: true }, tr("No matches. Try a shorter search.", "일치하는 결과가 없습니다. 더 짧게 검색해 보세요."));
   const list = h("div.tool-results", null, groups, empty);
   const bar = h("div.tool-filter", null, icon("search"), input, total, edit);
-  const dialog = sheet("Conversation tools", h("div.toolbox", null, bar, list));
+  const dialog = sheet([tr('Conversation tools'), owner].filter(Boolean).join(' · '), h('div.toolbox', null, bar, list));
   for (const group of groups) group.hidden = false;
   for (const { button } of rows) button.hidden = false;
   function filter() {
@@ -164,51 +178,111 @@ export function transcript(messages) {
     `## ${roles[e.kind]} · ${stamp(e.at)}\n\n${clean(e.text)}${e.cut ? "\n\n[…preview only]" : ""}`).join("\n\n");
 }
 
+export const searchText = value => value.normalize("NFC").toLowerCase();
+
+// NFC and case conversion can change offsets. Keep marks and DOM ranges on the original text.
+let segments;
+export function matchRange(value, at, length) {
+  if (!length || (value.normalize("NFC") === value && value.toLowerCase().length === value.length)) return [at, at + length];
+  segments ??= new Intl.Segmenter();
+  let pos = 0, start;
+  for (const { index, segment } of segments.segment(value)) {
+    pos += searchText(segment).length;
+    if (pos > at) start ??= index;
+    if (pos >= at + length) return [start, index + segment.length];
+  }
+  return [0, 0];
+}
+
+export function excerpt(value, at, length) {
+  const [first, end] = matchRange(value, at, length);
+  const start = Math.max(0, first - 32);
+  return [start ? "…" : "", value.slice(start, first), length > 0 && h("mark", null, value.slice(first, end)),
+    value.slice(end, end + 96), end + 96 < value.length ? "…" : ""];
+}
+
 // A bounded explicit search. Keep only snippets, not a second transcript cache. Sessions
 // that could not be read count separately. Never poll or resubmit on a connection error.
-export function searchOpen(sessions, here, jump) {
-  const input = h("input", { type: "search", maxlength: 120, required: true, placeholder: "Words in recent messages", "aria-label": "Search open sessions" });
+export function searchOpen(sessions, jump) {
+  const input = h("input", { type: "search", maxlength: 120, required: true, placeholder: tr("Words in recent messages", "최근 메시지 검색"), "aria-label": tr("Search open sessions") });
   const status = h("p.quiet", { role: "status" });
   const list = h("div.desk-list");
   const run = h("button.main", { type: "submit" }, tr("Search"));
   const all = sessions.filter((s) => s.id && !s.twice).slice(0, 20);
+  let active;
+  input.oninput = () => { list.replaceChildren(); status.textContent = ''; };
+  input.onkeydown = (event) => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (event.key === 'Enter' && (active || event.repeat)) event.preventDefault();
+    if (event.key === 'ArrowDown' && list.firstElementChild) {
+      event.preventDefault(); list.firstElementChild.focus();
+    }
+  };
+  list.onkeydown = (event) => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const button = event.target.closest('button');
+    if (!button || !['ArrowDown', 'ArrowUp'].includes(event.key)) return;
+    event.preventDefault();
+    (event.key === 'ArrowDown' ? button.nextElementSibling : button.previousElementSibling ?? input)?.focus();
+  };
   const form = h("form.tools", { onsubmit: async (event) => {
     event.preventDefault();
-    const q = input.value.trim().toLowerCase();
-    if (run.disabled || !q) return;
-    run.disabled = input.disabled = true;
+    if (active) { active.abort(); return; }
+    const q = searchText(input.value.trim());
+    if (!q) return;
+    active = new AbortController();
+    const { signal } = active;
+    input.readOnly = true;
+    run.textContent = tr('Stop search', '검색 중지');
     list.replaceChildren();
     let errors = 0, found = 0, cursor = 0, done = 0;
     const next = async () => {
-      while (form.isConnected && dialog.open && cursor < all.length && found < 80) {
+      while (!signal.aborted && form.isConnected && dialog.open && cursor < all.length && found < 80) {
         const s = all[cursor++];
         try {
-          const data = await get(`/sessions/${encodeURIComponent(s.id)}?limit=50`);
-          if (!form.isConnected || !dialog.open) return;
+          const data = await get(`/sessions/${encodeURIComponent(s.id)}?limit=50`, signal);
+          if (signal.aborted || !form.isConnected || !dialog.open) return;
+          const { id, boot, project_id, twice } = data.session;
+          if (twice || id !== s.id || boot !== s.boot || project_id !== s.project_id) throw Error("Session changed");
           for (const e of data.entries.reverse()) {
             if (found >= 80 || !Object.hasOwn(roles, e.kind) || !e.text) continue;
-            const at = e.text.toLowerCase().indexOf(q);
+            const at = searchText(e.text).indexOf(q);
             if (at < 0) continue;
             found++;
-            const key = e.id;
-            list.append(tool([h("small", null, s.name || s.terminal || s.id, " · ", roles[e.kind], " · ", stamp(e.at)),
-              h("span", null, e.text.slice(Math.max(0, at - 35), at), h("mark", null, e.text.slice(at, at + q.length)), e.text.slice(at + q.length, at + q.length + 90))], () => {
+            const hit = { id: s.id, boot, entry: e.id, query: q };
+            list.append(tool([h("small", null, s.name || s.terminal || s.id, " · ", tr(roles[e.kind]), " · ", stamp(e.at)),
+              h("span", null, excerpt(e.text, at, q.length))], () => {
               dialog.close();
-              if (s.id === here) jump(key, q);
-              else { destination = { id: s.id, entry: key, query: q }; location.hash = `#/session/${encodeURIComponent(s.id)}`; }
+              if (jump(hit)) return;
+              destination = hit;
+              location.hash = `#/session/${encodeURIComponent(hit.id)}`;
             }));
           }
-        } catch { errors++; }
-        status.textContent = `${++done}/${all.length} sessions · ${found} matches · ${errors} unavailable`;
+        } catch { if (signal.aborted) return; errors++; }
+        done++;
+        status.textContent = progress();
       }
     };
-    status.textContent = "Searching…";
+    const progress = () => tr(`${done}/${all.length} sessions · ${found} matches · ${errors} unavailable`, `세션 ${done}/${all.length} · 결과 ${found}건 · 조회 실패 ${errors}건`);
+    status.textContent = tr("Searching…", "검색 중…");
     await Promise.all([next(), next()]);
     if (!form.isConnected || !dialog.open) return;
-    if (found >= 80) status.textContent += " · first 80 results";
-    run.disabled = input.disabled = false;
+    active = null;
+    status.textContent = progress();
+    if (signal.aborted) status.textContent += ' · ' + tr('Stopped');
+    else if (found >= 80) status.textContent += tr(" · first 80 results", " · 처음 80건만 표시");
+    input.readOnly = false;
+    run.textContent = tr('Search');
   } }, input, run);
-  const dialog = sheet("Search open sessions", h("p.quiet", null, `Recent 50 entries per session · ${all.length} of ${sessions.length} open · no tool outputs`), form, status, list);
+  const dialog = sheet("Search open sessions", h("p.quiet", null, tr(`Recent 50 entries per session · ${all.length} of ${sessions.length} open · no tool outputs`, `열린 세션 ${sessions.length}개 중 ${all.length}개 · 세션별 최근 50건 · 도구 출력 제외`)), form, status, list);
+  // A queued close from the previous sheet can arrive after this one has opened.
+  const close = dialog.onclose;
+  dialog.onclose = () => {
+    if (dialog.open) return;
+    active?.abort();
+    dialog.onclose = close;
+    close();
+  };
   input.focus();
 }
 
@@ -256,6 +330,10 @@ export function shelf(box, templates) {
   const status = h("p.quiet", { role: "status" });
   const list = h("div.desk-list");
   let editing = -1;
+  const dirty = () => field.value !== (rows[editing] ?? "");
+  const canLeave = () => !dirty() || confirm(tr("Discard your edits?"));
+  const changed = () => { status.textContent = dirty() ? tr("Unsaved", "저장 안 됨") : ""; };
+  field.oninput = changed;
   const save = (next, clear = false) => {
     try {
       if (next.length) sessionStorage.setItem(key, JSON.stringify(next));
@@ -264,7 +342,8 @@ export function shelf(box, templates) {
     rows = next;
     editing = -1;
     if (clear) field.value = "";
-    status.textContent = "Saved in this tab.";
+    if (dirty()) changed();
+    else status.textContent = tr("Saved in this tab.", "이 탭에 저장했습니다.");
     render();
     return true;
   };
@@ -278,14 +357,22 @@ export function shelf(box, templates) {
     list.replaceChildren(...rows.map((s, i) => {
       const shift = (by) => save(rows.with(i, rows[i + by]).with(i + by, s));
       return h("div", null, templates && i < 9 && h("kbd", null, `Alt + ${i + 1}`), h("p.words", null, s.slice(0, 240), s.length > 240 && "…"), h("div.tools", null,
-        tool("Add to draft", () => { dialog.close(); box.addPrompt(s); }),
-        tool("Edit", () => { editing = i; field.value = s; render(); field.focus(); }),
+        tool("Add to draft", () => {
+          if (!box.addPrompt(s)) status.textContent = tr("Cannot add to this draft now.", "현재 초안에 추가할 수 없습니다.");
+          else if (dirty()) status.textContent = tr("Added to draft · Unsaved", "초안에 추가됨 · 편집 내용 저장 안 됨");
+          else dialog.close();
+        }),
+        tool("Edit", () => { if (canLeave()) { editing = i; field.value = s; changed(); render(); field.focus(); } }),
         tool("↑", () => shift(-1), i === 0 || editing >= 0), tool("↓", () => shift(1), i === rows.length - 1 || editing >= 0),
         tool("Remove", () => save(rows.filter((_, n) => n !== i)), editing >= 0)));
     }));
   }
   const dialog = sheet(templates ? "Prompt templates" : "Outbox", h("p.quiet", null, templates ? tr("Reusable text in this tab. No attachments.", "이 탭에서만 재사용하는 텍스트입니다. 첨부는 제외됩니다.") : tr("Unsent text for this session. Nothing goes to Pi automatically. Messages already handed to Pi stay in Pi’s queue.", "이 세션의 미전송 텍스트입니다. 자동 전송하지 않으며 이미 전달한 메시지는 Pi 대기열에 남습니다.")),
-    field, h("div.tools", null, add, tool("Copy draft here", () => { field.value = box.text(); field.focus(); }), tool("Clear editor", () => { editing = -1; field.value = ""; render(); })), status, list);
+    field, h("div.tools", null, add,
+      tool("Copy draft here", () => { if (canLeave()) { field.value = box.text(); changed(); field.focus(); } }),
+      tool("Clear editor", () => { if (canLeave()) { editing = -1; field.value = ""; changed(); render(); } })), status, list);
+  dialog.oncancel = e => { if (!canLeave()) e.preventDefault(); };
+  saveKeys(field, add);
   render();
 }
 
@@ -330,28 +417,39 @@ export function estimate(s) {
   return Math.ceil(new TextEncoder().encode(s).length / 3);
 }
 const choices = [
-  ["lang", "Navigation", [["en", "English"], ["ko", "한국어"]]],
+  ["lang", "Language", [["en", "English"], ["ko", "한국어"]]],
   ["font", "Chat font", [["default", "System"], ["serif", "Serif"], ["mono", "Monospace"]]],
   ["leading", "Line spacing", [["normal", "Normal"], ["compact", "Compact"], ["roomy", "Roomy"]]],
   ["width", "Conversation width", [["normal", "Normal"], ["wide", "Wide"], ["full", "Full"]]],
 ];
-const options = {};
-try {
-  const raw = localStorage.getItem("oms-appearance");
-  const saved = raw && raw.length < 500 && JSON.parse(raw);
-  for (const [key, , values] of choices) if (values.some(([v]) => v === saved?.[key])) options[key] = saved[key];
-} catch { /* use defaults */ }
-export function appearance() {
+function savedAppearance() {
+  const options = {};
+  try {
+    const raw = localStorage.getItem('oms-appearance');
+    const saved = raw && raw.length < 500 && JSON.parse(raw);
+    for (const [key, , values] of choices) if (values.some(([v]) => v === saved?.[key])) options[key] = saved[key];
+  } catch { /* use defaults */ }
+  return options;
+}
+const options = savedAppearance();
+export function appearance(key) {
   document.documentElement.lang = options.lang === "ko" ? "ko" : "en";
   for (const [key, value] of Object.entries(options)) document.documentElement.setAttribute(`data-${key}`, value);
-  try { localStorage.setItem("oms-appearance", JSON.stringify(options)); } catch { /* memory only */ }
+  // Another tab can change the other fields while this dialog is open.
+  const saved = key ? { ...savedAppearance(), [key]: options[key] } : options;
+  try { localStorage.setItem('oms-appearance', JSON.stringify(saved)); } catch { /* memory only */ }
 }
 // Translate only interface labels, never text from a session, a model or the disk.
 const korean = {
+  "review patch": "패치 검토", "inspect partial patch": "남은 부분 패치 확인", "inspect failed verification": "검사 결과 확인", "inspect failure": "실패 원인 확인",
+  "check usage reset": "사용량 초기화 확인", "resume or stop the goal": "목표 재개 또는 중단", "its state is as last seen; check the machine": "마지막으로 확인한 상태입니다. 머신을 확인하세요.",
   Project: "프로젝트", Terminal: "터미널", Viewer: "뷰어", Working: "작업 중", Failed: "실패", Attention: "확인 필요", Waiting: "대기 중", Unknown: "알 수 없음", Stopped: "중지됨", Succeeded: "성공",
   queued: "대기열", waiting: "대기 중", starting: "시작 중", running: "실행 중", succeeded: "성공", failed: "실패", "timed out": "시간 초과", cancelled: "취소됨", interrupted: "중단됨", "owner gone": "담당 프로세스 종료", unknown: "알 수 없음",
   available: "사용 가능", "never connected": "연결 기록 없음", offline: "오프라인", unreachable: "연결 불가", "login required": "로그인 필요", disabled: "비활성화", expired: "만료됨", "not configured any more": "설정에서 제거됨",
   active: "활성", paused: "일시 정지", met: "달성", stopped: "중지됨", compacting: "컨텍스트 압축 중", idle: "대기", working: "작업 중", "asks in its terminal": "터미널에서 응답 대기", busy: "사용 중",
+  "no matching completed check": "일치하는 검사 완료 기록 없음", "the check did not succeed": "검사 실패",
+  "workspace or HEAD differs from the checked revision": "검사 이후 작업 폴더 또는 HEAD가 달라짐",
+  "workspace changed during the check or was not fully observed": "검사 도중 작업 폴더가 바뀌었거나 일부를 확인하지 못함",
   "check failed": "검증 실패", "verification failed": "검증 실패", "patch to review": "패치 검토 필요", "agent failed": "에이전트 실패", "command failed": "명령 실패", "waits for usage reset": "사용량 초기화 대기", "goal paused": "목표 일시 정지", "asks you": "응답 필요", "connection lost": "연결 끊김", "files missing": "파일 누락", Created: "생성", Started: "시작",
   "Prompt templates": "프롬프트 템플릿", "Add prompt text to draft": "초안에 질문 추가", "Copy prompt text": "질문 복사", "Copy reply as Markdown": "마크다운으로 답변 복사", "Quote reply or selected text in draft": "답변 또는 선택한 내용을 초안에 인용", "Bookmark message": "메시지 북마크", "Remove bookmark": "북마크 해제",
   "Focus mode": "집중 모드", "Exit focus": "집중 모드 종료", "Reply history": "답변 기록 및 비교", "Edit and resend": "수정 후 다시 보내기", "Tool timeline": "도구 실행 기록", "Connection check": "연결 진단", "Preview server": "서버 미리보기", "Project style": "프로젝트 스타일", "Since last visit": "지난 방문 이후", "Suggest title": "제목 추천", "Copy paragraph": "문단 복사", "On this reply": "답변 목차", "Saved model": "저장된 모델", "Remember for project": "프로젝트에 기억", "Remembered": "저장됨", "Loading…": "불러오는 중…", "Agents": "에이전트", "Insights": "분석", "Timeline": "시간순", "Board": "보드", "List": "목록", "No matches": "일치 없음", "All messages": "모든 메시지", "Message type": "메시지 종류", "Summary": "요약", "You": "나", "Search loaded messages…": "불러온 메시지 검색…", "No matches here. Scroll up to load older messages.": "일치하는 메시지가 없습니다. 위로 스크롤해 이전 대화를 불러오세요.",
@@ -371,6 +469,18 @@ const korean = {
   "As the device": "기기 설정 사용", Light: "밝게", Dark: "어둡게", "Go back": "돌아가기",
   Settings: "설정", Theme: "테마", Keys: "단축키", "Log out": "로그아웃", "Quick switch": "빠른 전환",
   "Conversation tools": "대화 도구", "Find in conversation": "대화 검색", "New session": "새 세션",
+  "Microphone access denied. Check the browser's permissions.": "마이크 접근이 거부됐습니다. 브라우저 권한을 확인하세요.",
+  "Speech recognition is not allowed here.": "여기서는 음성 인식이 허용되지 않습니다.",
+  "The microphone is unavailable.": "마이크를 사용할 수 없습니다.",
+  "No speech detected. Try again.": "음성이 감지되지 않았습니다. 다시 시도하세요.",
+  "The speech service could not be reached.": "음성 인식 서비스에 연결하지 못했습니다.",
+  "The browser does not support this language.": "브라우저에서 지원하지 않는 언어입니다.",
+  "Voice input could not start. Check microphone permissions.": "음성 입력을 시작할 수 없습니다. 마이크 권한을 확인하세요.",
+  "The speech service did not finish. Check the last phrase.": "인식이 끝나지 않았습니다. 마지막 문장을 확인하세요.",
+  "Voice input stopped.": "음성 입력이 중지됐습니다.",
+  "Voice input stopped. Try keyboard dictation instead.": "음성 입력이 중지됐습니다. 키보드 받아쓰기를 사용하세요.",
+  "Dictation too long. Try a shorter message.": "받아쓰기가 너무 깁니다. 짧게 나눠 말하세요.",
+  "Too many phrases. Try a shorter message.": "문장이 너무 많습니다. 짧게 나눠 말하세요.",
   "Model & effort": "모델 및 추론 수준", "Let Pi choose": "Pi가 선택", "Check status": "상태 다시 확인",
   "Search loaded questions": "불러온 질문 검색", "No matching questions": "일치하는 질문이 없습니다",
   "Jump to question": "질문으로 이동", "Questions changed. Open the list again.": "질문이 바뀌었습니다. 목록을 다시 열어 주세요.",
@@ -383,10 +493,10 @@ const korean = {
   "Exit this Pi process, including its terminal. Saved history stays available in Pi’s session picker.": "터미널을 포함해 이 Pi 세션을 종료합니다. 저장된 대화는 Pi 세션 목록에 남습니다.",
   "Delete chat": "대화 삭제", "Delete chat…": "대화 삭제…", "Delete this chat?": "이 대화를 삭제할까요?",
   "Close Pi and remove this chat and its draft. The session file is kept for recovery. Project files and agent records stay.": "Pi를 종료하고 대화와 초안을 목록에서 삭제합니다. 세션 파일은 복구할 수 있도록 보관하며 프로젝트 파일과 에이전트 기록은 유지합니다.",
-  "Reading preferences": "읽기 설정", Navigation: "탐색 메뉴", "Chat font": "대화 글꼴", "Line spacing": "줄 간격",
+  "Reading preferences": "읽기 설정", Language: "언어", "Chat font": "대화 글꼴", "Line spacing": "줄 간격",
   "Conversation width": "대화 너비", Send: "전송", Queue: "대기열에 추가", Ask: "질문 입력", Expand: "확대",
   "Pin session": "세션 고정", "Unpin session": "고정 해제", "Rename session": "세션 이름 변경", "Search open sessions": "열린 세션 검색",
-  "Export loaded Markdown": "불러온 대화 내보내기 (.md)", "Files & changes": "파일 및 변경 사항", Failures: "실패 목록",
+  "Resume viewer": "문서 뷰어 복원", "Export loaded Markdown": "불러온 대화 내보내기 (.md)", "Files & changes": "파일 및 변경 사항", Failures: "실패 목록",
   "Session activity": "세션 활동", "Agent board": "에이전트 보드", "Edit draft": "초안 편집", Templates: "템플릿",
   Outbox: "보낼 편지함", "Hand off": "작업 인계", "Branch into new draft": "새 세션에서 초안 편집", Bookmarks: "북마크", Headings: "목차",
   "Project files": "프로젝트 파일", "Pi history": "Pi 대화 기록", "Sync reading list": "읽기 목록 동기화", "Ask two models": "두 모델에 질문", "Git & PRs": "Git 및 PR", "Fork in Pi": "Pi에서 분기", "Compare sessions": "세션 비교", "Split chat": "분할 대화", Gallery: "결과물 모아보기", "Project notes": "프로젝트 메모", "Task progress": "작업 진행률", "Saved conversations": "저장한 대화",
@@ -396,7 +506,7 @@ const korean = {
   "Use server copy": "서버 목록 가져오기", "Publish this tab": "현재 탭 목록 올리기", "Search next files": "다음 파일 검색", "Save to project": "프로젝트에 저장", "More files": "파일 더 보기", "Commit staged": "스테이징한 변경 커밋", "Create & switch": "브랜치 생성 및 전환", "Refresh Git": "Git 새로고침", "List GitHub PRs": "GitHub PR 목록", "Create draft PR": "초안 PR 생성",
   Add: "추가", Back: "뒤로", Previous: "이전", Close: "닫기", Cancel: "취소", Copy: "복사", Undo: "실행 취소", Edit: "편집", Remove: "제거", Save: "저장", Reset: "초기화", Export: "내보내기", Download: "다운로드", Attach: "첨부", Search: "검색", Filter: "필터", Rename: "이름 변경", Draft: "초안", Restore: "복원", Trash: "휴지통", Archive: "보관함", Retry: "재시도", Dismiss: "닫기", Earlier: "이전", Latest: "최신", Start: "시작", End: "종료", Yes: "예", No: "아니요",
   "Save loaded text": "불러온 대화 저장", "Move to trash": "휴지통으로 이동", "Delete permanently": "영구 삭제", "Clear editor": "편집기 비우기", "Save draft": "초안 저장", "Copy draft here": "여기로 초안 복사", "Copy command": "명령어 복사", "Add to draft": "초안에 추가", "Copy current draft to the other session": "다른 세션에 현재 초안 복사", "Add path": "경로 추가", "Attach file": "파일 첨부", "Draft a diagnosis": "원인 분석 요청 초안 작성", "Edit a copy": "사본 편집", "Download edited copy": "편집한 사본 다운로드", "Hand off to another session": "다른 세션에 인계", "Actual size": "원본 크기", Fit: "화면에 맞추기",
-  "All agents": "모든 에이전트", "Open shell": "셸 열기", "Refresh shells": "셸 새로고침", "Back to live": "실시간으로 돌아가기", "Look now": "지금 확인", "Look at the machines now": "지금 머신 확인", "Reload list": "목록 새로고침", "Try again": "다시 시도", "Send again": "다시 전송", "Show earlier": "이전 내용 보기", "Retry earlier messages": "이전 메시지 다시 불러오기", "Back into the box": "입력창으로 복원", "Put aside": "따로 보관", "Ask Pi to try again": "Pi에 재시도 요청", "Ask Pi what became of it": "Pi에 처리 결과 확인", "Follow up in Pi": "Pi에서 계속", "Read the screen again": "화면 다시 읽기", "Check undo…": "되돌리기 검토…", "Open Pi here…": "여기서 Pi 열기…", "New session…": "새 세션…", "Accept…": "승인…", "Reject…": "거절…", "Apply…": "적용…", "Cancel…": "취소…",
+  "All agents": "모든 에이전트", "Open shell": "셸 열기", "Refresh shells": "셸 새로고침", "Back to live": "실시간으로 돌아가기", "Look now": "지금 확인", "Look at the machines now": "지금 머신 확인", "Reload list": "목록 새로고침", "Try again": "다시 시도", "Send again": "다시 전송", "Show earlier": "이전 내용 보기", "Retry earlier messages": "이전 메시지 다시 불러오기", "Back into the box": "입력창으로 복원", "Ask Pi to try again": "Pi에 재시도 요청", "Ask Pi what became of it": "Pi에 처리 결과 확인", "Follow up in Pi": "Pi에서 계속", "Read the screen again": "화면 다시 읽기", "Check undo…": "되돌리기 검토…", "Open Pi here…": "여기서 Pi 열기…", "New session…": "새 세션…", "Accept…": "승인…", "Reject…": "거절…", "Apply…": "적용…", "Cancel…": "취소…",
   "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 컴퓨터", Ended: "종료됨", Goals: "목표", "Left in your plans": "플랜 잔여량", "Needs you": "확인 필요", "Not ended": "진행 중", "Pi sessions": "Pi 세션", "Project limits": "프로젝트 제한", "Project list": "프로젝트 목록", Runs: "실행 기록", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "This computer": "이 컴퓨터", "What it had done": "이전 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
   Stop: "중지", "Stop current response": "현재 답변 중지", loaded: "개 불러옴",
   System: "시스템 기본", Serif: "명조", Monospace: "고정폭", Normal: "기본", Compact: "좁게", Roomy: "여유 있게", Wide: "넓게", Full: "전체",
@@ -406,8 +516,7 @@ export function preferences(draw) {
   return sheet(tr("Reading preferences"), ...choices.map(([key, title, values]) => h("label.tools", null, tr(title),
     h("select", { "data-pref": key, onchange: (e) => {
       options[key] = e.target.value;
-      appearance();
-      draw();
+      draw(true, () => appearance(key));
       if (key === "lang") preferences(draw).querySelector('[data-pref="lang"]').focus();
     } },
       values.map(([v, label]) => h("option", { value: v, selected: options[key] === v }, tr(label)))))));

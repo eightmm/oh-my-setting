@@ -37,7 +37,7 @@ const NO_USE = { no_tool: "there is an NVIDIA GPU, but no nvidia-smi", fails: "n
 /// This computer as it is now. Its processors are in use by what ran or waited in the last minute.
 export function here(reading = use("/resources")) {
   const [{ data: host, error }, { data: gpu, error: no }] = [reading, use("/gpu")];
-  const why = !gpu ? no?.message : gpu.state === "works" ? gpu.why && `Not read again: ${gpu.why}` : gpu.state !== "none" && [NO_USE[gpu.state] ?? "unknown", gpu.why].filter(Boolean).join(": ");
+  const why = !gpu ? null : gpu.state === "works" ? gpu.why && `Not read again: ${gpu.why}` : gpu.state !== "none" && [NO_USE[gpu.state] ?? "unknown", gpu.why].filter(Boolean).join(": ");
   // Of the whole computer, as the load is: OMS itself may be allowed fewer.
   const [load, threads] = [host?.load?.[0], host?.threads ?? host?.cpus];
   const cards = gpu?.cards ?? [];
@@ -48,14 +48,23 @@ export function here(reading = use("/resources")) {
     used("Memory", room(host?.available_mib, host?.memory_mib), size),
     cards.map((c, i) => [meter(nth("GPU", i), share(c.busy_percent, 100), "busy", `${c.name}: ${c.usage}`),
       meter(nth("VRAM", i), share(c.used_mb, c.memory_mb), size(c.used_mb, c.memory_mb), `The memory of ${c.name}`)])),
-  [error && error.kind !== "network" && !host && h("span.off", null, `${error.message}.`), why && h("span.off", null, `GPU: ${why}.`),
+  [error && h("span.off", null, host ? tr("CPU and memory · older reading: ", "CPU·메모리 이전 측정값: ") : tr("CPU and memory: ", "CPU·메모리: "), error.message, "."),
+    no && h("span.off", null, gpu ? tr("GPU · older reading: ", "GPU 이전 측정값: ") : "GPU: ", no.message, "."),
+    why && h("span.off", null, `GPU: ${why}.`),
     cards.length > 0 && h("span", null, [...new Set(cards.map((c) => c.name))].join(", "))]);
 }
 
-const machine = (m, told) => row("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, m.name,
-  m.room && Object.values(m.room).some(Boolean) ? h("span.meters", null, used("CPU", m.room.cpus, (n, all) => `${count(n)} of ${count(all)}`),
-    used("Memory", m.room.memory_mb, size), used("GPU", m.room.gpus, (n, all) => `${count(n)} of ${count(all)}`)) : h("span.what", null, said(m)),
-  [told, ill(m, false), (m.last?.state !== "available" || ["offline", "replaced"].includes(m.tailscale?.state)) && stands(m), m.looked_at && h("span.stands", null, "as of ", when(m.looked_at))]);
+// Connection checks and hardware observations have independent clocks.
+export const measured = m => m.looked_at ? [tr("Measured ", "측정 "), when(m.looked_at)] : tr("Reading time unknown", "측정 시각 미상");
+
+function machine(m, told) {
+  const bars = m.room && Object.values(m.room).some(Boolean);
+  const quantity = (n, all) => `${count(n)} of ${count(all)}`;
+  return row("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, m.name,
+    [(m.looked_at || bars) && h("span.stands", null, measured(m), bars && m.scheduler && tr(" · Allocated or unavailable", " · 할당 또는 사용 불가")),
+      bars ? h("span.meters", null, used("CPU", m.room.cpus, quantity), used("Memory", m.room.memory_mb, size), used("GPU", m.room.gpus, quantity)) : h("span.what", null, said(m))],
+    [told, ill(m, false), (m.last?.state !== "available" || ["offline", "replaced"].includes(m.tailscale?.state)) && stands(m)]);
+}
 
 /// The last saved readings, not a request to connect. A cluster's login node is not its capacity.
 export function clusters(draw) {

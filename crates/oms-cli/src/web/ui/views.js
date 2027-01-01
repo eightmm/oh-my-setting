@@ -1,35 +1,37 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
-import { age, apart, count, h, icon, known, now, short, some, span, stamp, svg, when } from "./dom.js";
+import { age, apart, count, h, icon, known, morph, now, short, some, span, stamp, svg, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button } from "./act.js";
-import { computers } from "./computers.js";
+import { computers, measured } from "./computers.js";
 import { sheet, tr } from "./desk.js";
 import { Flow } from "./flow.js";
-import { changes, checkout, goals, journal } from "./project.js";
+import { changes, checkout, goals, journal, journalSearch } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
-import { CLOSED, broke, canOpenPi, choice, decides, empty, facts, flags, fold, ill, jobTable, lastly, line, liveRow, logins, mark, mobile, model, note, omsState, openIn, part, projectRow, reads, runRow, runStatus, section, sessionRow, sessionState, stands, state, summary, table, taken, tile, title, to, troubles, unheard, unreached, waitingRow } from "./parts.js";
+import { CLOSED, broke, canOpenPi, choice, decides, empty, facts, flags, fold, ill, jobLimit, jobName, jobTable, lastly, line, liveRow, logins, mark, matchingTitles, mobile, model, note, omsState, openIn, part, planDetail, projectRow, reads, runRow, runStatus, section, sessionRow, sessionState, stands, state, stateLabel, summary, table, taken, tile, title, to, tokenAmount, troubles, unheard, unreached, waitingRow } from "./parts.js";
 import { Today, offer } from "./today.js";
 import { splitLayouts } from "./workspace.js";
 
 const waitingList = (items) => h("div.rows", null, items.map((i) => waitingRow(i)));
 
-const whose = (item) => item.project_id ?? item.project;
+// A directory basename can be identical to a registered project's ID.
+const whose = (item) => item.project_id ?? `name:${item.project}`;
 /// The projects of these items by what tells them apart, each with a name that does so too.
-function owners(items) {
+function owners(items, only) {
   const known = use("/overview").data?.projects ?? [];
-  const all = [...new Map(items.map((i) => [whose(i), i.project]))].map(([id, name]) => ({ id, name, root: known.find((p) => p.id === id)?.root }));
+  const names = new Map(items.map((i) => [whose(i), i.project]));
+  if (only && !names.has(only)) names.set(only, known.find(p => p.id === only)?.name ?? tr("Selected project", "선택한 프로젝트"));
+  const all = [...names].map(([id, name]) => ({ id, name, root: known.find((p) => p.id === id)?.root }));
   const label = (p) => (all.some((o) => o !== p && o.name === p.name) ? `${p.name} ${apart(p, all) || p.id}` : p.name);
   return all.map((p) => [p.id, label(p)]).sort(([, a], [, b]) => (a < b ? -1 : 1));
 }
 
 /// Search, filter and order of a list of projects, kept while the page is open. What `more` makes stands beside them.
-function projectList(draw, more) {
-  let text = "";
-  let only = "all";
-  let by = "first";
+function projectList(draw, more, filters) {
+  let { text = "", only = "all", by = "first" } = filters;
+  const change = () => { Object.assign(filters, { text, only, by }); draw(); };
   const FILTERS = {
     all: [tr("All", "전체"), () => true], waiting: [tr("Needs you"), (p) => p.waiting > 0 || openIn(p, "asking").length > 0],
-    live: [tr("At work"), (p) => (p.now && p.now.counts.running + p.now.counts.waiting > 0) || openIn(p, "working").length > 0],
+    live: [tr("At work"), (p) => p.now?.counts.running > 0 || p.now?.counts.waiting > 0 || openIn(p).some(working)],
     failed: [tr("Failed", "실패"), (p) => p.now && p.now.counts.failed + p.now.counts.commands_failed > 0],
     away: [tr("Not here", "위치 확인 필요"), (p) => p.presence !== "here" || p.replaced],
   };
@@ -47,11 +49,11 @@ function projectList(draw, more) {
     if (ORDERS[by]) shown.sort(ORDERS[by]);
     return [
       h("div.tools", null,
-        h("input", { type: "search", "aria-label": tr("Search projects", "프로젝트 검색"), placeholder: `${tr("Search projects", "프로젝트 검색")}${matchMedia("(hover: hover) and (pointer: fine)").matches ? " (/)" : ""}`, value: text, oninput: (e) => { text = e.target.value; draw(); } }),
+        h("input", { type: "search", "aria-label": tr("Search projects", "프로젝트 검색"), placeholder: `${tr("Search projects", "프로젝트 검색")}${matchMedia("(hover: hover) and (pointer: fine)").matches ? " (/)" : ""}`, maxlength: 4096, value: text, oninput: (e) => { text = e.target.value; change(); } }),
         choice(tr("Show", "표시"), Object.entries(FILTERS).filter(([name, [, test]]) => name !== "away" || name === only || projects.some(test))
-          .map(([name, [word, test]]) => [name, [word, r.data && h("span.num", null, ` ${found.filter(test).length}`)]]), only, (v) => { only = v; draw(); }),
-        h("label", null, tr("Order ", "정렬 "), h("select", { onchange: (e) => { by = e.target.value; draw(); } },
-          h("option", { value: "first" }, tr("Needs you first", "확인 필요 우선")), h("option", { value: "used" }, tr("Last used", "최근 사용순")), h("option", { value: "name" }, tr("Name", "이름순")))),
+          .map(([name, [word, test]]) => [name, [word, r.data && h("span.num", null, ` ${found.filter(test).length}`)]]), only, (v) => { only = v; change(); }),
+        h("label", null, tr("Order ", "정렬 "), h("select", { onchange: (e) => { by = e.target.value; change(); } },
+          h("option", { value: "first", selected: by === "first" }, tr("Recommended", "추천순")), h("option", { value: "used", selected: by === "used" }, tr("Last used", "최근 사용순")), h("option", { value: "name", selected: by === "name" }, tr("Name", "이름순")))),
         more()),
       part(r, () => (shown.length ? h("div.rows", null, shown.map(projectRow))
         : projects.length ? empty(tr("No project fits this search and filter.", "일치하는 프로젝트가 없습니다."), " ", button(tr("Clear filters", "필터 초기화"), (e) => {
@@ -59,7 +61,7 @@ function projectList(draw, more) {
           input.value = text = "";
           only = "all";
           input.focus();
-          draw();
+          change();
         })) : none)),
     ];
   };
@@ -72,8 +74,8 @@ const TOP = 4;
 
 /// How it all stands, in words.
 function standing(d) {
-  const talks = (state) => use("/sessions").data?.sessions.filter((s) => s.state === state).length ?? 0;
-  const [wait, asks, works] = [d.inbox_total, talks("asking"), d.counts.running + talks("working")];
+  const talks = use("/sessions").data?.sessions ?? [];
+  const [wait, asks, works] = [d.inbox_total, talks.filter(s => s.state === "asking").length, d.counts.running + talks.filter(working).length];
   if (!wait && !asks && !works) return tr("Overview");
   // What Pi asks is not in the inbox, so it is not in that number.
   const parts = [wait > 0 && tr(`${some(wait, "decision")}${asks ? " and" : " for you"}`, `결정 필요 ${count(wait)}건`), asks > 0 && tr(`${some(asks, "question")} for you`, `질문 ${count(asks)}건`), works > 0 && tr(`${count(works)} at work`, `진행 중 ${count(works)}건`)].filter(Boolean);
@@ -92,74 +94,104 @@ function splitLink(group, s) {
 }
 const splitName = (n) => tr(`Split chat · ${n}`, `분할 대화 · ${n}`);
 const splitChip = (label) => h("span.split-chip", null, label);
+function splitSet(group, members, render) {
+  const peers = group.rows.filter(Boolean);
+  const picked = peers.find(s => s.id === group.active) ?? peers[0];
+  const label = splitName(group.panes.length), missing = group.panes.length - peers.length;
+  const owners = new Set(group.panes.map(p => p.project));
+  const scope = owners.has(null) ? tr("Project unknown", "프로젝트 미확인") : tr(`${owners.size} projects`, `프로젝트 ${owners.size}개`);
+  const projects = owners.size > 1 && (use("/overview").data?.projects ?? []);
+  const names = projects && [...owners].map(id => projects.find(p => p.id === id)?.name || id || tr("Unassigned", "소속 미확인")).join(" + ");
+  return h("div.rows.split-set", { "data-key": `layout:${members[0].id}`, role: "group", "aria-label": label },
+    h("header", null, icon("sessions"), h("b", null, label),
+      names && h("small", { title: names }, scope),
+      missing > 0 && h("small", null, tr(`${missing} unavailable`, `연결 안 됨 ${missing}개`)),
+      h("a", { href: to.session(picked.id), onclick: splitLink(group, picked) }, tr("Open split", "분할 열기"), " →")),
+    names && members.length < peers.length && h("small.split-owners", { title: names }, names),
+    h("div.split-members", null, members.map(s => render(s, { onclick: splitLink(group, s), picked: s === picked, number: group.rows.indexOf(s) + 1 }))));
+}
 function projectChats(id, sessions, mine) {
   const blocks = [], included = new Set();
+  const namesakes = matchingTitles(mine, s => s.name?.trim() || tr('Conversation', '이름 없는 세션'));
   for (const group of splitLayouts(sessions)) {
     if (!group.available || !group.rows.some((s) => s?.project_id === id)) continue;
     const peers = group.rows.filter(Boolean);
-    const picked = peers.find((s) => s.id === group.active) ?? peers[0];
-    const n = new Set(peers.map((s) => s.project_id)).size;
     const projects = use("/overview").data?.projects ?? [];
-    const label = splitName(peers.length);
-    blocks.push(h("div.rows.split-set", { "data-key": `layout:${peers[0].id}`, role: "group", "aria-label": label },
-      h("header", null, icon("sessions"), h("b", null, label),
-        n > 1 && h("small", null, tr(`${n} projects`, `프로젝트 ${n}개`)),
-        h("a", { href: to.session(peers[0].id), onclick: splitLink(group, picked) }, tr("Open split", "분할 열기"), " →")),
-      peers.map((s) => {
-        included.add(s);
-        const other = s.project_id !== id && (projects.find((p) => p.id === s.project_id)?.name || s.project_id || tr("Unassigned", "소속 미확인"));
-        return sessionRow(s, null, { onclick: splitLink(group, s), picked: s === picked,
-          chip: [other && splitChip(other), s === picked && splitChip(tr("Last selected", "마지막 선택"))] });
-      })));
+    blocks.push(splitSet(group, peers, (s, link) => {
+      included.add(s);
+      const other = s.project_id !== id && (projects.find((p) => p.id === s.project_id)?.name || s.project_id || tr("Unassigned", "소속 미확인"));
+      return sessionRow(s, null, { ...link, chip: [other && splitChip(other), link.picked && splitChip(tr("Last selected", "마지막 선택"))] }, namesakes.has(s));
+    }));
   }
   const rest = mine.filter((s) => !included.has(s));
-  return [blocks, rest.length > 0 && h("div.rows", null, rest.map((s) => sessionRow(s)))];
+  return [blocks, rest.length > 0 && h("div.rows", null, rest.map((s) => sessionRow(s, null, null, namesakes.has(s))))];
+}
+// Keep mixed groups under their respective projects so a quiet peer cannot outrank a question.
+function boardChats(talks, links, where) {
+  const seen = new Set();
+  return talks.map(s => {
+    const group = links.get(s);
+    if (!group) return where ? sessionRow(s, where(s)) : h("a.session", { href: to.session(s.id), "data-key": `${s.id} ${s.pid}`, title: s.directory },
+      s.name && h("b", null, s.name), (s.last || !s.name) && h("span.last", null, s.last ? lastly(s) : tr("Open the conversation", "대화 열기")),
+      h("span.meta", null, state(sessionState(s)), model(s)));
+    if (seen.has(group)) return null;
+    seen.add(group);
+    const members = group.rows.filter(peer => peer && talks.includes(peer));
+    return splitSet(group, members, (peer, link) => h("a.session", { href: to.session(peer.id), onclick: link.onclick,
+      "data-key": peer.id, title: peer.directory, class: link.picked ? "picked" : null },
+      h("b", null, `${link.number} · `, peer.name || peer.last?.text?.slice(0, 80) || peer.terminal || peer.id), state(sessionState(peer)),
+      h("small", null, where && [where(peer), " · "], link.picked && [tr("Last selected", "마지막 선택"), " · "], model(peer)),
+      link.picked && peer.name && peer.last?.text && h("small.latest", null, lastly(peer))));
+  });
 }
 function card(p, talks, silent, links) {
   const c = p.now?.counts ?? {};
   const failed = (c.failed || 0) + (c.commands_failed || 0);
   return h("article.card", { "data-key": p.id },
     h("a.top", { href: to.project(p.id) }, tile(p.id, p.name), h("b", null, known(p.name)), h("span.age", null, p.used_at ? when(p.used_at) : null)),
-    talks.map((s) => h("a.session", { href: to.session(s.id), onclick: links.get(s)?.onclick, "data-key": `${s.id} ${s.pid}`, title: s.directory },
-      s.name && h("b", null, s.name), (s.last || !s.name) && h("span.last", null, s.last ? lastly(s) : tr("Open the conversation", "대화 열기")),
-      h("span.meta", null, links.get(s)?.chip, state(sessionState(s)), model(s)))),
+    boardChats(talks, links),
     silent.map((o) => h("p.session.quiet", { "data-key": o.terminal }, `Terminal ${o.terminal} is not reachable from here: type /reload in it.`)),
-    (p.waiting > 0 || c.running > 0 || failed > 0 || c.done > 0) && h("div.tally", null,
-      p.waiting > 0 && h("a", { href: "#/inbox" }, mark("diamond", tr(some(p.waiting, "decision"), `결정 필요 ${p.waiting}건`))),
-      (c.running > 0 || failed > 0 || c.done > 0) && h("a", { href: to.project(p.id) },
+    (p.waiting > 0 || c.running > 0 || c.waiting > 0 || failed > 0 || c.done > 0) && h("div.tally", null,
+      p.waiting > 0 && h("a", { href: to.inbox(p.id) }, mark("diamond", tr(some(p.waiting, "decision"), `결정 필요 ${p.waiting}건`))),
+      (c.running > 0 || c.waiting > 0 || failed > 0 || c.done > 0) && h("a", { href: to.project(p.id) },
+        c.waiting > 0 && mark("ring", tr(`${count(c.waiting)} queued`, `대기 ${count(c.waiting)}건`)),
         c.running > 0 && mark("half", tr(`${c.running} at work`, `진행 중 ${c.running}건`)),
         failed > 0 && mark("cross", tr(`${failed} failed`, `실패 ${failed}건`)), c.done > 0 && h("span.quiet", null, tr(`${c.done} done`, `완료 ${c.done}건`)))));
 }
+
+const working = s => ["working", "compacting", "busy"].includes(sessionState(s));
 
 /// The projects with an open conversation, work or a decision as cards, and the others by name.
 function board(projects) {
   return part(use("/sessions"), (d) => {
     const links = new Map();
     for (const group of splitLayouts(d.sessions)) if (group.available) {
-      const peers = group.rows.filter(Boolean);
-      for (const s of peers) links.set(s, { onclick: splitLink(group, s), chip: splitChip(splitName(peers.length)) });
+      for (const s of group.rows) if (s) links.set(s, group);
     }
     const talks = (p) => d.sessions.filter((s) => s.project_id === p.id);
     const silent = (p) => d.others.filter((o) => o.project_id === p.id);
     const failed = (p) => p.now?.counts.failed > 0 || p.now?.counts.commands_failed > 0;
-    const up = (p) => talks(p).length + silent(p).length > 0 || p.waiting > 0 || p.now?.counts.running > 0 || failed(p);
-    const rank = (p) => (p.waiting > 0 || talks(p).some((s) => s.state === "asking") ? 0 : talks(p).some((s) => s.state === "working") || p.now?.counts.running ? 1 : 2);
+    const up = (p) => talks(p).length + silent(p).length > 0 || p.waiting > 0 || p.now?.counts.running > 0 || p.now?.counts.waiting > 0 || failed(p);
+    const rank = (p) => (p.waiting > 0 || talks(p).some((s) => s.state === "asking") ? 0 : talks(p).some(working) || p.now?.counts.running ? 1 : p.now?.counts.waiting ? 2 : 3);
     const busy = projects.filter(up).sort((a, b) => rank(a) - rank(b) || (b.used_at ?? 0) - (a.used_at ?? 0));
     // One that only stands open is a line; the cards are for what goes on or waits.
-    const still = (p) => rank(p) === 2 && silent(p).length === 0 && !failed(p);
+    const still = (p) => rank(p) === 3 && silent(p).length === 0 && !failed(p);
     const rest = projects.filter((p) => !up(p));
-    const names = h("div.names", null, rest.map((p) =>
+    const preview = busy.length ? 0 : TOP;
+    const more = rest.length > preview + TOP ? rest.slice(preview) : [];
+    const names = rows => h("div.names", null, rows.map((p) =>
       h("a", { href: to.project(p.id), "data-key": p.id, title: p.root }, tile(p.id, p.name), h("span", null, known(p.name)))));
     const ids = new Set(projects.map((p) => p.id));
     const lost = d.sessions.filter((s) => !ids.has(s.project_id));
     return [
       busy.some((p) => !still(p)) && h("div.cards", null, busy.filter((p) => !still(p)).map((p) => card(p, talks(p), silent(p), links))),
-      busy.some(still) && h("div.rows.open", null, busy.filter(still).flatMap((p) => talks(p).map((s) => sessionRow(s, p.name, links.get(s))))),
-      lost.length > 0 && h("div.rows", null, lost.map((s) => sessionRow(s, s.directory, links.get(s)))),
+      busy.some(still) && h("div.rows.open", null, busy.filter(still).flatMap(p => boardChats(talks(p), links, () => p.name))),
+      lost.length > 0 && h("div.rows", null, boardChats(lost, links, s => s.directory)),
       d.others.filter((o) => !ids.has(o.project_id)).map(unreached),
       d.silent.map((s) => note("warn", `A Pi process (PID ${s.pid}) does not answer.`)),
-      rest.length > 0 && h("div.calm", { "data-key": "other-projects" }, busy.length && rest.length > TOP
-        ? fold("other-projects", false, `Other projects (${count(rest.length)})`, names) : names),
+      rest.length > 0 && h("div.calm", { "data-key": "other-projects" },
+        !more.length ? names(rest) : [preview > 0 && names(rest.slice(0, preview)),
+          fold("other-projects", false, tr(`Other projects (${count(more.length)})`, `다른 프로젝트 (${count(more.length)})`), names(more))]),
       !projects.length && NONE(),
       !d.sessions.length && !d.others.length && empty("No Pi session is open. ", h("code", null, "oms"), " in the directory of a project starts one."),
     ];
@@ -171,7 +203,7 @@ function mix(groups, total) {
   const rows = groups.filter((g) => g.runs > 0).sort((a, b) => b.runs - a.runs);
   if (rows.length > 5) {
     const rest = rows.splice(4);
-    rows.push({ key: `Other (${rest.length})`, runs: rest.reduce((n, g) => n + g.runs, 0) });
+    rows.push({ key: tr(`Other (${rest.length})`, `기타 (${rest.length})`), runs: rest.reduce((n, g) => n + g.runs, 0) });
   }
   let offset = 0;
   const arcs = rows.map(({ runs }) => {
@@ -183,7 +215,7 @@ function mix(groups, total) {
   return h("a.run-mix", { href: "#/usage" },
     h("span.run-ring", null, svg("svg", { viewBox: "0 0 100 100", "aria-hidden": "true" }, ...arcs), h("b", null, short(total))),
     h("div", null, h("h3", null, tr("Worker runs · 7 days", "워커 실행 · 최근 7일")),
-      h("ul", { "aria-label": "Recorded runs that ended, by provider" }, rows.map(({ key, runs }) =>
+      h("ul", { "aria-label": tr("Recorded runs that ended, by provider", "제공자별 종료된 실행 기록") }, rows.map(({ key, runs }) =>
         h("li", null, h("span", null, known(key)), h("b", null, count(runs)))))));
 }
 
@@ -191,36 +223,35 @@ function mix(groups, total) {
 function spent(groups, chart) {
   const sum = (key) => groups.reduce((n, g) => n + (g[key] ?? 0), 0);
   const runs = sum("runs");
-  if (!runs) return empty("No completed worker runs recorded in the last 7 days.");
+  if (!runs) return empty(tr("No completed worker runs recorded in the last 7 days.", "최근 7일간 종료된 워커 실행 기록이 없습니다."));
   const unmeasured = sum("unmeasured");
-  const amount = (n, partly) => `${partly ? tr("at least ", "최소 ") : ""}${short(n)}`;
-  const tokens = (key, open) => (unmeasured === runs ? "unknown" : amount(sum(key), unmeasured > 0 || groups.some((g) => g[open])));
+  const tokens = (key, open) => tokenAmount(unmeasured === runs ? null : sum(key), unmeasured > 0 || groups.some((g) => g[open]));
   const cached = groups.some((g) => typeof g.cached_tokens === "number");
   const partly = unmeasured > 0 || sum("cache_read_input") < sum("input_tokens") || groups.some((g) => g.input_incomplete);
   const input = tokens("input_tokens", "input_incomplete"), output = tokens("output_tokens", "output_incomplete");
-  const cache = cached && amount(sum("cached_tokens"), partly);
+  const cache = cached && tokenAmount(sum("cached_tokens"), partly);
+  const metric = (label, value) => h("div", null, h("dt", null, label), h("dd", null, value));
+  const totals = h("dl", null, metric(tr("Input tokens", "입력 토큰"), input),
+    cached && metric(tr("Of input cached", "캐시된 입력 토큰"), cache), metric(tr("Output tokens", "출력 토큰"), output));
   if (chart && Number.isSafeInteger(runs) && groups.every((g) => Number.isSafeInteger(g.runs) && g.runs >= 0)) {
-    const metric = (label, value) => h("div", null, h("dt", null, label), h("dd", null, value));
-    return h("div.week-chart", null, mix(groups, runs), h("dl", null,
-      metric(tr("Input tokens", "입력 토큰"), input), cached && metric(tr("Of input cached", "캐시된 입력 토큰"), cache), metric(tr("Output tokens", "출력 토큰"), output)));
+    return h("div.week-chart", null, mix(groups, runs), totals);
   }
-  return h("p.spent", null, "Last 7 days · ", h("b", null, some(runs, "worker run")), ": tokens in ", h("b", null, input),
-    cached && [", of them from the cache ", h("b", null, cache)], ", out ", h("b", null, output));
+  return h("div.spent", null, h("b", null, tr(`Last 7 days · ${some(runs, 'worker run')}`, `최근 7일 · 워커 실행 ${count(runs)}회`)), totals);
+}
+
+// Historical changes omit repeated readings and have no validity deadline.
+// Only the saved allowance snapshot can answer what remains now.
+const PLANS = "/usage?days=7&by=provider&plans=1";
+function balances({ plans, unreported }, compact = false) {
+  return [plans?.length ? logins(plans, compact) : empty(tr("No plan readings yet. Run ", "저장된 한도가 없습니다. OMS 호스트에서 "), h("code", null, "oms status"), tr(" on the OMS host to check your providers.", "로 확인하세요.")),
+    unreported?.length > 0 && empty(tr(`Remaining quota unknown: ${unreported.join(", ")}.`, `남은 한도 미확인: ${unreported.join(", ")}.`))];
 }
 
 /// What is left of each plan and what a week used, above everything else on the main page.
 export function remaining(chart = false) {
   return h("section.quota", { "data-key": "quota" },
     h("div.title", null, h("h2", null, tr("Left in your plans", "남은 구독 한도")), h("a.resource-page", { href: "#/usage" }, tr("Usage"))),
-    part(use("/usage?days=7&by=provider&plans=1"), ({ summary: s, plans, unreported }) => {
-      const all = plans ?? s.quota ?? [];
-      const silent = unreported ?? [];
-      return [
-        all.length ? logins(all, chart)
-          : empty("No plan readings yet. Run ", h("code", null, "oms status"), " on the OMS host to check your providers."),
-        h("div.week", null, s.groups && spent(s.groups, chart), silent.length > 0 && empty(`Remaining quota unknown: ${silent.join(", ")}.`)),
-      ];
-    }));
+    part(use(PLANS), data => [balances(data, chart), h("div.week", null, data.summary.groups && spent(data.summary.groups, chart))]));
 }
 
 
@@ -244,12 +275,17 @@ function picture(flow, d) {
   const all = ["/sessions", "/jobs", "/machines"].map(use);
   if (all.some((r) => !r.data && !r.error)) return part({}, null);
   const [talks, work, clusters] = all.map((r) => r.data);
-  return [all.map((r) => part(r, () => null)),
-    flow.render({ ...d, sessions: talks?.sessions, jobs: work?.jobs, machines: clusters?.machines, at: now(), seen: new Set([...seen()].map((k) => k.split(" ")[1])) }, all.every((r) => r.data))];
+  const labels = [tr("Sessions", "세션"), tr("Remote jobs", "원격 작업"), tr("Machine status", "머신 상태")];
+  const stale = Boolean(all[1].error || all[2].error);
+  return [all.map((r, i) => r.error && h("div.failed", { "data-key": r.path },
+    note(r.data ? "warn" : "bad", labels[i], r.data ? tr(": older reading · ", ": 이전 기록 · ") : tr(": unavailable · ", ": 불러오지 못함 · "), r.error.message),
+    h("button", { type: "button", onclick: () => refresh(r.path) }, tr("Try again", "다시 시도")))),
+    work && work.jobs_live > work.jobs.length && jobLimit(work),
+    flow.render({ ...d, stale, sessions: talks?.sessions, jobs: work?.jobs, machines: clusters?.machines, at: now(), seen: new Set([...seen()].map((k) => k.split(" ")[1])) }, all.every((r) => !r.error))];
 }
 
-export function overview(draw) {
-  const flow = new Flow(draw);
+export function overview(draw, saved, remember, visitSession) {
+  const flow = new Flow(draw, saved, remember, visitSession);
   const today = new Today(draw);
   return {
     title: () => "Overview",
@@ -261,60 +297,94 @@ export function overview(draw) {
         const waits = use("/inbox");
         const clusters = use("/machines");
         const failures = tr(`${count(failed)} failed`, `실패 ${count(failed)}건`);
+        const hasWork = d.projects.length > 0 || d.live?.length > 0 || use('/sessions').data?.sessions.some(s => sessionState(s) !== 'idle');
+        const map = hasWork && picture(flow, d);
         return h("div.home", null,
           h("header", null, h("h1", { tabindex: "-1" }, standing(d)),
             h("p.quiet", null, (c.done > 0 || failed > 0) && h("span", null, c.done > 0 && tr(`${count(c.done)} done`, `완료 ${count(c.done)}건`),
               c.done && failed ? tr(" and ", " · ") : "", failed > 0 && h("a", { href: "#/inbox" }, failures), tr(" in 24 hours", " · 최근 24시간")),
               waits.data && odd(waits.data), taken(d)),
-            clusters.data && outages(clusters.data)),
+            clusters.data && h("div.outages", null, outages(clusters.data))),
           remaining(true),
           d.inbox_total > 0 && h("section.first", { "data-key": "first" }, h("div.title", null, h("h2", null, tr("Needs you")), h("a", { href: "#/inbox" }, tr(`All ${count(d.inbox_total)}`, `전체 ${count(d.inbox_total)}건`))),
-            part(waits, (i) => waitingList(i.items.filter(decides).slice(0, TOP)))),
-          d.projects.length > 0 && [today.render(), h("section.where", { "data-key": "where" }, h("div.title", null, h("h2", null, tr("What runs where", "실행 현황"))), picture(flow, d))],
-          h("div.beside", { "data-key": "beside" },
-            computers(clusters, draw)),
+            part(waits, i => {
+              const pending = i.items.filter(decides).slice(0, TOP);
+              return pending.length ? waitingList(pending) : empty(tr('No decisions in the loaded list. Check the inbox.', '현재 목록에 결정할 항목이 없습니다. 받은 편지함을 확인하세요.'));
+            })),
+          map && h("section.where", { "data-key": "where" }, h("div.title", null, h("h2", { tabindex: '-1' }, tr("What runs where", "실행 현황")), flow.picker()), map),
+          h("div.home-rail", { "data-key": "home-rail" },
+            d.projects.length > 0 && today.render(),
+            h("div.beside", { "data-key": "beside" }, computers(clusters, draw))),
           h("section.board", { "data-key": "board" }, h("div.title", null, h("h2", null, tr("Projects")), h("a", { href: "#/projects" }, tr(`All ${count(d.projects.length)}`, `전체 ${count(d.projects.length)}개`))), board(d.projects)));
       });
     },
-    drawn: (main) => flow.drawn(main),
+    drawn(main) {
+      flow.drawn(main);
+      // The sheet sits outside main. Reuse the overview's clock and allowance request.
+      const panel = main.ownerDocument?.querySelector("#desk[open] [data-plan]");
+      if (panel) {
+        const { data, error } = use(PLANS);
+        morph(panel, planDetail(panel.dataset.plan, data, error));
+      }
+    },
+    returnRow: from => flow.returnRow(from),
     close: () => today.close(),
   };
 }
 
-export function inbox(draw) {
-  let only = "";
+export function inbox(draw, only = "", remember) {
+  let focus, failed = false;
   return {
     title: () => "Inbox",
+    drawn(main) {
+      if (!focus) return;
+      if (document.activeElement === document.body) main.querySelector(`[data-key="inbox ${focus}"] > summary`)?.focus();
+      focus = null;
+    },
     render() {
       const r = use("/inbox");
       const tools = (...more) => h("div.tools", { "data-key": "tools" }, more, !none() && setting(draw),
         reads() && h("span.quiet", null, "This page only reads. To decide, open /oms in Pi."));
       return [title("Inbox", taken(r.data)), part(r, (d) => {
-        if (!d.items.length) return [tools(), empty("Nothing needs you.")];
-        const all = owners(d.items);
-        const one = all.some(([id]) => id === only);
-        const here = one ? d.items.filter((i) => whose(i) === only) : d.items;
+        if (!d.total && !only && !d.items.length) return [tools(), empty("Nothing needs you.")];
+        const all = owners(d.items, only);
+        const here = only ? d.items.filter((i) => whose(i) === only) : d.items;
+        const cut = d.total > d.items.length;
+        const choose = value => { only = value; remember?.(only); draw(); };
+        const noneHere = cut ? tr("No matching decisions in the part shown.", "표시된 목록에 결정할 항목이 없습니다.")
+          : only && !here.length ? tr("No items for this project.", "이 프로젝트의 항목이 없습니다.") : tr("Nothing to decide.", "결정할 항목이 없습니다.");
         const wanted = here.filter(decides);
         const before = seen();
         const [old, news] = [true, false].map((was) => here.filter((i) => !decides(i) && before.has(aside(i)) === was));
-        const put = (keys) => { putAside(keys, d.items); draw(); };
+        const put = (keys, target) => {
+          failed = !putAside(keys, d.items, cut);
+          if (!failed) focus = target;
+          draw(true);
+        };
         return [
-          tools(all.length > 1 && h("label", null, "Project ", h("select", { onchange: (e) => { only = e.target.value; draw(); } },
-              h("option", { value: "", selected: !one }, "all"), all.map(([id, name]) => h("option", { value: id, selected: id === only }, name))))),
-          section("Needs you", null, wanted.length ? waitingList(wanted) : empty("Nothing to decide.")),
+          tools((all.length > 1 || !!only) && h("label", null, tr("Project ", "프로젝트 "), h("select", { onchange: (e) => choose(e.target.value) },
+              h("option", { value: "", selected: !only }, tr("all", "전체")), all.map(([id, name]) => h("option", { "data-key": id, value: id, selected: id === only }, name))))),
+          section("Needs you", null, wanted.length ? waitingList(wanted) : empty(noneHere),
+            only && !here.length && d.items.length > 0 && h("button.inbox-all", { type: "button", onclick: () => choose("") }, tr("Show all projects", "전체 프로젝트 보기"))),
+          failed && note('warn', tr('Could not save the read status in this browser.', '이 브라우저에 읽음 상태를 저장할 수 없습니다.')),
           news.length > 0 && fold("inbox news", !wanted.length, troubles(news),
-            h("div.tools", null, h("button", { type: "button", onclick: () => put(new Set([...seen(), ...news.map(aside)])) }, `Mark ${count(news.length)} as seen`)), waitingList(news)),
-          old.length > 0 && fold("inbox seen", false, `${count(old.length)} seen in this browser`,
-            h("div.tools", null, h("button", { type: "button", onclick: () => put(new Set([...seen()].filter((k) => !old.some((i) => aside(i) === k)))) }, "Show as new")), waitingList(old)),
-          d.total > d.items.length && empty(`The first ${count(d.items.length)} of ${count(d.total)}.`),
+            h("div.tools", null, h("button", { type: "button", onclick: () => put(new Set([...seen(), ...news.map(aside)]), 'seen') }, tr(`Mark ${count(news.length)} as seen`, `${count(news.length)}건 읽음으로 표시`))), waitingList(news)),
+          old.length > 0 && fold("inbox seen", false, tr(`${count(old.length)} seen in this browser`, `이 브라우저에서 읽은 항목 ${count(old.length)}건`),
+            h("div.tools", null, h("button", { type: "button", onclick: () => put(new Set([...seen()].filter((k) => !old.some((i) => aside(i) === k))), 'news') }, tr('Show as new', '읽지 않음으로 표시'))), waitingList(old)),
+          cut && empty(`The first ${count(d.items.length)} of ${count(d.total)}.`),
         ];
       }), none() && empty(none())];
     },
   };
 }
 
-export function projects(draw) {
-  let all = false, draft = "";
+export function projects(draw, filters = {}, remember) {
+  let all = filters.all ?? false, draft = "";
+  const change = () => {
+    filters.all = all;
+    remember?.(filters);
+    draw();
+  };
   const opening = new Opening("projects", draw);
   const allowed = () => reads() === false && use("/overview").data?.terminal === true;
   const label = () => tr("Add project", "프로젝트 추가");
@@ -339,7 +409,7 @@ export function projects(draw) {
       h("button.main", { type: "submit" }, tr("Add & open Pi", "추가하고 Pi 열기"))));
     input.focus();
   }
-  const list = projectList(draw, () => h("label.check", null, h("input", { type: "checkbox", checked: all, onchange: (e) => { all = e.target.checked; draw(); } }), tr(" Archived too", " 보관된 프로젝트 포함")));
+  const list = projectList(change, () => h("label.check", null, h("input", { type: "checkbox", checked: all, onchange: (e) => { all = e.target.checked; change(); } }), tr(" Archived too", " 보관된 프로젝트 포함")), filters);
   return {
     title: () => "Projects",
     close: () => { opening.closed = true; },
@@ -355,9 +425,13 @@ const MOST = 200;
 
 /// The runs of one project: the first page is refreshed, and of the older ones those that
 /// events name.
-function runList(id, draw) {
+function runList(id, draw, saved, remember) {
   const path = `/projects/${encodeURIComponent(id)}/runs`;
-  let failuresOnly = false;
+  const limit = saved?.limit ?? PAGE;
+  let failuresOnly = saved?.failuresOnly ?? false;
+  let runQuery = saved?.runQuery ?? '';
+  let origin = saved?.journal === `runs ${id}` ? saved.row : null;
+  const snapshot = () => ({ failuresOnly, runQuery, limit: Math.min(MOST, Math.max(PAGE, runs.size)) });
   const runs = new Map();
   const late = new Map(); // read by themselves now, and whether they changed again since
   let read = null; // the first page that was last taken in
@@ -407,7 +481,7 @@ function runList(id, draw) {
   }
   return {
     render() {
-      const r = use(`${path}?limit=${PAGE}`);
+      const r = use(`${path}?limit=${limit}`);
       if (r.data && read !== r.data) {
         read = r.data;
         top(read);
@@ -416,23 +490,30 @@ function runList(id, draw) {
         const rows = [...runs.values()].sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1));
         if (!rows.length) return null;
         const failed = rows.filter((run) => ["failed", "timed_out", "verification_failed"].includes(runStatus(run)));
-        const visible = failuresOnly ? failed : rows;
+        const search = journalSearch(tr('Find loaded runs', '불러온 실행 검색'), runQuery, value => { origin = null; runQuery = value; remember(snapshot()); draw(); });
+        const visible = search.filter(failuresOnly ? failed : rows, r => [r.name, r.task, r.action, r.remote?.machine, runStatus(r), stateLabel(runStatus(r))]);
         const n = count(failed.length);
+        if (origin && visible.some(row => row.id === origin)) origin = null;
+        const olderButton = next && h('button', { type: 'button', 'aria-disabled': String(busy), onclick: () => older(PAGE, next) }, busy ? tr('Loading…', '불러오는 중…') : tr('Show older runs', '이전 실행 더 보기'));
         return journal(`runs ${id}`, "jobs", tr("Run history", "실행 기록"), `${count(rows.length)}${next ? "+" : ""}`,
           rows[0].name || rows[0].task || rows[0].id,
           failed.length ? h("span.journal-alert", null, tr(`${n} failed`, `실패 ${n}건`)) : h("span.age", null, when(rows[0].created_at)),
-          h("div.tools", null, h("small.quiet", null, failuresOnly ? tr(`${n} failed of ${count(rows.length)} loaded`, `불러온 ${count(rows.length)}건 중 실패 ${n}건`) : tr(`${count(rows.length)} loaded`, `${count(rows.length)}건 불러옴`)),
-            (failed.length > 0 || failuresOnly) && h("button", { type: "button", "aria-pressed": String(failuresOnly), onclick: () => { failuresOnly = !failuresOnly; draw(); } }, tr("Failures only", "실패만 보기"))),
-          visible.length ? h("div.rows", null, visible.map(runRow)) : empty(tr("No failures in the loaded runs.", "불러온 기록에 실패한 실행이 없습니다.")),
+          h("div.tools", null, search.field, h("small.quiet", { role: 'status' }, tr(`${count(visible.length)} of ${count(rows.length)} loaded`, `불러온 ${count(rows.length)}건 중 ${count(visible.length)}건`)),
+            (failed.length > 0 || failuresOnly) && h("button", { type: "button", "aria-pressed": String(failuresOnly), onclick: e => { e.currentTarget.closest('.journal').querySelector('.journal-body').scrollTop = 0; origin = null; failuresOnly = !failuresOnly; remember(snapshot()); draw(); } }, tr("Failures only", "실패만 보기"))),
+          origin && h('div.journal-return', { tabindex: -1, 'data-key': 'return' },
+            h('p.quiet', null, runs.has(origin) ? tr('The previous run no longer matches these filters.', '이전 실행이 현재 필터와 일치하지 않습니다.')
+              : tr(`Previous run not found in ${count(rows.length)} loaded.`, `불러온 ${count(rows.length)}건에서 이전 실행을 찾지 못했습니다.`)), olderButton),
+          visible.length ? h("div.rows", null, visible.map(runRow)) : !origin && empty(runQuery.trim() ? tr('No matching runs loaded.', '불러온 실행 중 일치하는 항목이 없습니다.') : tr("No failures in the loaded runs.", "불러온 기록에 실패한 실행이 없습니다.")),
           error && note("bad", "Could not load older runs: ", error.message, "."),
-          next && h("button", { type: "button", disabled: busy, onclick: () => older(PAGE, next) }, busy ? "Loading\u2026" : tr("Show older runs", "이전 실행 더 보기")));
+          !origin && olderButton);
       });
     },
     event(name, e) {
       if (name === "gone") runs.delete(e.id);
       else if (name === "run" && runs.has(e.id) && !read.runs.some((r) => r.id === e.id)) reread(e.id);
     },
-    reset() { if (runs.size > PAGE) older(Math.min(MOST, runs.size)); },
+    snapshot,
+    reset() { if (runs.size > limit) older(Math.min(MOST, runs.size)); },
   };
 }
 
@@ -475,24 +556,45 @@ function listing(p, actions) {
 
 const WHERE = { here: "on this computer", gone: "its directory is gone", unreachable: "its disk is unreachable now", unknown: "unknown" };
 
-export function project(id, draw) {
-  const list = runList(id, draw);
+export function project(id, draw, saved, remember = () => {}, visitSession) {
+  let changeQuery = saved?.changeQuery ?? '';
+  const save = state => remember({ ...state, changeQuery });
+  const list = runList(id, draw, saved, save);
+  let pending = null;
+  function restore(main) {
+    const row = [...main.querySelectorAll(pending.member ? 'a.session' : '.journal a[href]')].find(a =>
+      pending.member ? a.dataset.key === pending.member : a.hash === pending.href && a.closest('[data-key]')?.dataset.key === pending.row
+        && a.closest('.journal').dataset.key === pending.journal);
+    if (!row) {
+      const notice = pending.journal === `runs ${id}` && main.querySelector('.journal-return');
+      if (notice) pending = null;
+      return notice || undefined;
+    }
+    const older = row.closest('.journal-body details');
+    if (older) older.open = true;
+    const body = row.closest('.journal-body');
+    if (body) body.scrollTop = pending.y;
+    pending = null;
+    return row;
+  }
   const opening = new Opening(id, draw);
   const listed = new Actions(id, draw, `/projects/${encodeURIComponent(id)}`);
   let name = id;
   /// The conversations that are open in it, and ways to open one or start a new one.
-  const talks = (p) => section(tr("Pi sessions", "Pi 세션"), null, part(use("/sessions"), (d) => {
+  const talks = (p) => {
+    const words = offer(p, opening, draw, visitSession);
+    return section(tr("Pi sessions", "Pi 세션"), null, words, part(use("/sessions"), d => sessions(p, d, words)));
+  };
+  const sessions = (p, d, words) => {
     const mine = d.sessions.filter((s) => s.project_id === id);
     const old = d.others.filter((o) => o.project_id === id);
     const known = new Set([...mine, ...old].map((s) => s.terminal));
     const rest = (p.now?.sessions ?? []).filter((s) => !known.has(s.name));
     const none = !mine.length && !old.length && !rest.length;
-    const words = offer(p, opening, draw);
     const canOpen = canOpenPi(p);
     const fresh = !none || Boolean(words);
     const go = (s) => { location.hash = to.session(s.id); };
     return [
-      words,
       mine.length > 0 && projectChats(id, d.sessions, mine),
       old.map(unreached),
       rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at), ". No Pi answers there."))),
@@ -502,7 +604,7 @@ export function project(id, draw) {
       opening.told({}, "open"),
       mobile(p),
     ];
-  }));
+  };
   return {
     title: () => name,
     up: () => "#/projects",
@@ -517,7 +619,13 @@ export function project(id, draw) {
         const all = waits.data?.items.filter((i) => i.project_id === id) || [];
         const mine = all.filter(decides);
         // The inbox says of a goal only since when it waits.
-        const aim = (i) => i.kind === "goal_paused" && use(`/projects/${encodeURIComponent(id)}/goals`).data?.goals.find((g) => g.state === "paused" && g.touched_at === i.at)?.objective;
+        const aim = (i) => {
+          if (i.kind !== "goal_paused" || mine.some(j => j !== i && j.kind === i.kind && j.at === i.at)) return;
+          const data = use(`/projects/${encodeURIComponent(id)}/goals`).data;
+          if (!data || data.total > data.goals.length) return;
+          const matches = data.goals.filter(g => g.state === "paused" && g.touched_at === i.at);
+          if (matches.length === 1) return matches[0].objective;
+        };
         const news = all.filter((i) => !decides(i));
         const runs = use("/overview").data?.live?.filter((w) => w.project_id === id && w.action !== "remote") ?? [];
         const work = use("/jobs");
@@ -529,7 +637,7 @@ export function project(id, draw) {
             ["Checkout", checkout(p)],
             ["Linked worktrees", count(p.linked)],
             ["Last used", [p.used_at ? when(p.used_at) : "unknown",
-              p.last_possible_use > (p.used_at ?? 0) && h("div.quiet", null, `maybe as late as ${age(p.last_possible_use)}`)]],
+              p.last_possible_use > (p.used_at ?? 0) && h("div.quiet", null, tr(`maybe as late as ${age(p.last_possible_use)}`, `최근 사용 가능 시점: ${age(p.last_possible_use)}`))]],
             ["First seen", typeof p.first_at === "number" ? stamp(p.first_at) : "unknown"],
             ["Summary", h("div.meta", null, summary(p).map((part) => h("span", null, part)))],
           ], "wide")),
@@ -542,12 +650,45 @@ export function project(id, draw) {
           runs.length > 0 && section("At work", null, h("div.rows", null, runs.map((w) => liveRow(w)))),
           news.length > 0 && fold(`news ${id}`, false, [tr("Inbox"), " · ", cut && tr("At least ", "최소 "), troubles(news)], h("div.rows", null, news.map((i) => waitingRow(i, false)))),
           goals(id, p.root),
-          jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
-          changes(id, p.root),
+          jobs.length || work.error ? section("Started on other machines", null, part(work, data => [
+            data.jobs_total > data.jobs.length && empty(tr("Only jobs in the global list are shown.", "전체 작업 목록에 포함된 기록만 표시합니다."), " ", h("a", { href: "#/jobs" }, tr("Jobs"))),
+            jobTable(jobs),
+          ])) : null,
+          changes(id, p.root, false, journalSearch(tr('Find loaded changes', '불러온 변경 검색'), changeQuery, value => { changeQuery = value; save(list.snapshot()); draw(); })),
           list.render(),
           listing(p, listed),
         ];
       })];
+    },
+    depart(link) {
+      const body = link.closest('.journal-body');
+      if (body) save({ ...list.snapshot(), href: link.hash, y: body.scrollTop,
+        journal: body.closest('.journal').dataset.key, row: link.closest('[data-key]')?.dataset.key });
+      else if (link.matches('a.session')) save({ ...list.snapshot(), member: link.dataset.key });
+      else save(list.snapshot());
+    },
+    returnRow(from) {
+      const origin = saved?.href?.replace(/^(#\/run\/[^/]+)\/.*$/, '$1');
+      if (!(saved?.member && from.startsWith('#/session/')) && !(origin && (from === origin || from.startsWith(`${origin}/`)))) return;
+      pending = saved;
+      return restore(document.getElementById('main')) ?? document.querySelector('#main h1');
+    },
+    drawn(main, previous) {
+      // Loading another page can replace the focused recovery button with its original row.
+      if (previous?.closest?.('.journal-return') && !previous.isConnected && document.activeElement === document.body) {
+        const row = [...main.querySelectorAll('.journal a.run')].find(a => a.dataset.key === saved?.row);
+        const next = row ?? main.querySelector('.journal-return');
+        next?.focus({ preventScroll: true });
+        next?.scrollIntoView({ block: 'nearest' });
+      }
+      if (!pending) return;
+      // A second page may still be loading. Never reclaim focus after the user moves on.
+      if (document.activeElement !== main.querySelector('h1')) { pending = null; return; }
+      const row = restore(main);
+      if (row) {
+        row.focus({ preventScroll: true });
+        row.scrollIntoView({ block: 'nearest' });
+      } else if (!main.querySelector('.note[role=status]')) pending = null;
     },
     event: list.event,
     reset: list.reset,
@@ -558,12 +699,15 @@ export function project(id, draw) {
 /// Slurm has names like nvidia_geforce_rtx_4070.
 const free = (gpus) => {
   const some = gpus.filter((g) => g.free).map((g) => `${g.free} \u00d7 ${g.kind.replace(/^nvidia_|geforce_/g, "").replaceAll("_", " ")}`);
-  return some.length ? `GPUs free: ${some.join(", ")}` : "No GPU free";
+  return some.length ? tr(`Free GPUs (max per kind across partitions): ${some.join(", ")}`, `여유 GPU(종류별 파티션 최댓값): ${some.join(", ")}`)
+    : tr("No free GPU reported", "여유 GPU 보고 없음");
 };
 /// How it last stood, what it is good for and what is wrong with it. Its own page has the rest.
 const machineRow = (m) => line("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, {
   lead: h("span.tile.plain", { "aria-hidden": "true" }, icon("machines")), text: h("b", null, m.name),
-  meta: CLOSED.includes(m.state) ? [m.tailscale?.os, m.role] : [stands(m), ill(m), m.gpus?.length > 0 && h("span.free", null, free(m.gpus)), h("span.what", null, m.note || m.hardware || "OMS has not looked at it yet.")],
+  meta: CLOSED.includes(m.state) ? [m.tailscale?.os, m.role] : [stands(m),
+    m.gpus?.length > 0 && h("span.free.stands", null, measured(m), " · ", free(m.gpus)), ill(m, !m.gpus?.length),
+    h("span.what", null, m.note || m.hardware || "OMS has not looked at it yet.")],
   side: m.state === "expired" && omsState(m.state),
 });
 
@@ -587,26 +731,96 @@ export function machines() {
   };
 }
 
-export function jobs(draw) {
-  let monitor = false;
+export function jobs(draw, filters = {}, remember) {
+  let { monitor = false, machine = "", text = "", only = "all" } = filters;
+  const change = () => { remember?.({ monitor, machine, text, only }); draw(); };
+  const normalize = s => s.normalize("NFC").toLowerCase();
+  let focused, pending, loading;
+  const returning = main => [...main.querySelectorAll(pending.details ? '.job-filters a' : 'a.row')].find(a => a.hash === pending.href);
   return {
     title: () => "Jobs",
+    depart(link) {
+      remember?.({ monitor, machine, text, only, href: link.hash, details: !!link.closest('.job-filters') });
+    },
+    returnRow(from) {
+      if (!filters.href || !(from === filters.href || from.startsWith(filters.href + '/'))) return;
+      pending = filters;
+      const row = returning(document.getElementById('main'));
+      if (row || !loading) pending = null;
+      return row ?? document.querySelector('#main h1');
+    },
+    drawn(main) {
+      // Routes can share the same form DOM even when their machines differ.
+      const select = main.querySelector('.job-filters select');
+      if (select && select.value !== machine) select.value = machine;
+      if (pending) {
+        const row = returning(main);
+        if (document.activeElement !== main.querySelector('h1')) pending = null;
+        else if (row) { pending = null; row.focus(); }
+        else if (!loading) pending = null;
+      }
+      const old = focused;
+      focused = null;
+      if (!old || old.isConnected || document.activeElement !== document.body) return;
+      const row = [...main.querySelectorAll('a.job')].find(a => a.dataset.key === old.dataset.key);
+      (row ?? main.querySelector('.job-filters .choice [aria-pressed=true]'))?.focus();
+    },
     render() {
-      return [title("Jobs", button(monitor ? "Hide compute" : "Compute & GPUs", () => { monitor = !monitor; draw(); })),
-        monitor && computers(use("/machines"), draw), part(use("/jobs"), (d) => {
-        const [live, over] = [true, false].map((is) => d.jobs.filter((j) => Boolean(j.live) === is));
-        return [
-          h("p.note.quiet", null, "What OMS started on other machines, as it last heard. This page asks none of them."),
-          live.length > 0 && section("Not ended", null, jobTable(live)),
-          over.length > 0 && section("Ended", null, jobTable(over)),
-          !d.jobs.length && empty("OMS has started nothing on another machine."),
-        ];
-      })];
+      // A finishing job can move between sections or leave the filtered list.
+      focused = document.activeElement?.matches?.('main a.job') && document.activeElement;
+      const hosts = use("/machines"), all = use('/jobs');
+      loading = !all.data && !all.error;
+      return [title("Jobs", button(monitor ? "Hide compute" : "Compute & GPUs", () => { monitor = !monitor; change(); })),
+        monitor && computers(hosts, draw), part(all, global => {
+          if (!global.jobs.length && !machine && !text && only === "all") return empty(tr("No saved remote jobs.", "저장된 원격 작업이 없습니다."));
+          // A busy cluster can fill the entire global page. The machine detail has its own saved page, without SSH.
+          const limited = global.jobs_total > global.jobs.length;
+          const configured = hosts.data?.machines?.map(m => m.name) ?? [];
+          const names = [...new Set(global.jobs.map(j => j.machine).concat(machine, limited ? configured : []).filter(Boolean))].sort();
+          const scope = limited && machine && configured.includes(machine) ? use(`/machines/${encodeURIComponent(machine)}`) : null;
+          const d = scope?.data ?? global;
+          const projectsPage = use('/overview');
+          const pendingPage = page => page && (page.busy || !!page.timer);
+          loading = pendingPage(all) || pendingPage(hosts) || pendingPage(scope) || (text && pendingPage(projectsPage));
+          const projects = new Map((projectsPage.data?.projects ?? []).map(p => [p.id, p.name]));
+          const words = normalize(text.trim()).split(/\s+/).filter(Boolean);
+          const found = d.jobs.filter(j => {
+            if (machine && j.machine !== machine) return false;
+            if (!words.length) return true;
+            const fields = normalize([projects.get(j.project_id), jobName(j), j.task, j.machine, `OMS ${j.id}`,
+              j.job ? `Slurm job 작업 ${j.job}` : '', j.phase, stateLabel(j.phase), j.why].join(' '));
+            return words.every(word => fields.includes(word));
+          });
+          const live = found.filter(j => j.live), over = found.filter(j => !j.live);
+          const groups = [["all", tr("All", "전체"), found], ["live", tr("Not ended", "미종료"), live], ["over", tr("Ended"), over]];
+          const search = tr("Search jobs", "작업 검색");
+          return [
+            h("div.tools.job-filters", { "data-key": "job-filters" },
+              h("input", { type: "search", "aria-label": search, placeholder: tr('Job, project, command or reason…', '작업 번호, 프로젝트, 명령, 사유…'), value: text, maxlength: 256, oninput: e => { text = e.target.value; change(); } }),
+              h("select", { "aria-label": tr("Machine", "머신"), onchange: e => { machine = e.target.value; change(); } },
+                h("option", { value: "", selected: !machine }, tr("All machines", "전체 머신")),
+                names.map(name => h("option", { value: name, selected: name === machine, "data-key": name }, name))),
+              choice(tr("Show", "표시"), groups.map(([key, label, rows]) => [key, `${label} ${rows.length}`]), only, v => { only = v; change(); }),
+              machine && configured.includes(machine) && h("a", { href: to.machine(machine) }, tr("Machine details", "머신 상세"))),
+            scope && part(scope, () => scope.error?.kind === 'network'
+              ? note('warn', tr('Showing older jobs for this machine.', '이 머신의 이전 작업 기록을 표시합니다.'))
+              : pendingPage(scope) && h('p.note.quiet', { role: 'status' }, tr('Refreshing machine history…', '머신 기록 갱신 중…'))),
+            jobLimit(d) ?? empty(tr("Last reported by OMS. Filtering does not contact machines.", "OMS의 마지막 기록입니다. 필터링할 때 머신에 접속하지 않습니다.")),
+            only !== "over" && live.length > 0 && section("Not ended", null, jobTable(live, projects)),
+            only !== "live" && over.length > 0 && section("Ended", null, jobTable(over, projects)),
+            !loading && !groups.some(([key, , rows]) => key === only && rows.length) && empty(tr("No matches in the loaded jobs.", "불러온 작업 중 일치하는 항목이 없습니다."), " ", button(tr("Clear filters", "필터 초기화"), e => {
+              const input = e.currentTarget.closest("main").querySelector('.job-filters input');
+              input.value = text = machine = "";
+              only = "all";
+              input.focus(); change();
+            })),
+          ];
+        })];
     },
   };
 }
 
-const BY = [["provider", "Provider"], ["login", "Login"], ["model", "Model"], ["route", "Login and model"], ["action", "Action"]];
+const BY = [["provider", "Provider", "제공자"], ["login", "Login", "로그인"], ["model", "Model", "모델"], ["route", "Login and model", "로그인과 모델"], ["action", "Action", "작업 종류"]];
 const DAYS = [[1, "1 day"], [7, "7 days"], [30, "30 days"], [90, "90 days"]];
 const share = (s) => (s.of ? `${count(s.yes)} of ${count(s.of)}` : "none");
 
@@ -615,13 +829,14 @@ export function usage(draw) {
   let by = "provider";
   let all = false; // on a phone, which else shows the first few numbers of each
   /// What a run did not report is in no sum.
-  const amount = (g, n, open) => (g.unmeasured && g.unmeasured === g.runs ? "unknown" : [(open || g.unmeasured > 0) && "at least ", short(n)]);
+  const amount = (g, n, open) => tokenAmount(g.unmeasured === g.runs ? null : n, open || g.unmeasured > 0);
   const group = (g) => ({
     key: g.key,
     cells: [known(g.key), count(g.runs), count(g.succeeded),
       [count(g.failed), Object.keys(g.failures).length ? h("div.quiet", null, Object.entries(g.failures).map(([k, n]) => `${k.replaceAll("_", " ")} ${n}`).join(", ")) : null],
       count(g.cancelled), g.median_secs === null ? "unknown" : span(g.median_secs),
-      amount(g, g.input_tokens, g.input_incomplete), amount(g, g.output_tokens, g.output_incomplete), short(g.cached_tokens),
+      amount(g, g.input_tokens, g.input_incomplete), amount(g, g.output_tokens, g.output_incomplete),
+      amount(g, g.cached_tokens, g.input_incomplete || !(g.cache_read_input >= g.input_tokens)),
       count(g.unmeasured), share(g.verified), share(g.adopted)],
   });
   const n = "num";
@@ -629,12 +844,22 @@ export function usage(draw) {
   return {
     title: () => "Usage",
     render() {
+      const plans = use(PLANS);
+      const period = days === 7 && by === "provider" ? plans : use(`/usage?days=${days}&by=${by}`);
       return [title("Usage"),
-        h("div.tools", null, choice("Period", DAYS, days, (v) => { days = v; draw(); }), choice("Grouped by", BY, by, (v) => { by = v; draw(); })),
-        part(use(`/usage?days=${days}&by=${by}`), ({ summary: s }) => [
-          section("Left in your plans", h("span.quiet", null, "as each provider last said it"), s.quota?.length ? logins(s.quota) : empty("No provider reported its plan in this period.")),
-          section("Runs that ended", [h("span.quiet", null, `since ${stamp(s.since).slice(0, 10)}`), s.groups.length > 0 && h("button.narrow", { type: "button", onclick: () => { all = !all; draw(); } }, all ? "Fewer numbers" : "All numbers")],
-            s.groups.length ? table("Runs that ended", [[BY.find(([k]) => k === by)[1]], ["Runs", n], ["Succeeded", more], ["Failed", n], ["Cancelled", more], ["Median time", more],
+        section("Left in your plans", null, part(plans, data => balances(data))),
+        h("div.tools.usage-filters", null,
+          choice(tr("Period", "기간"), DAYS.map(([n, label]) => [n, tr(label, `${n}일`)]), days, v => { days = v; draw(); }),
+          h("label", null, tr("Grouped by ", "그룹 기준 "), h("select", { onchange: e => { by = e.target.value; draw(); } },
+            BY.map(([key, label, ko]) => h("option", { value: key, selected: key === by }, tr(label, ko)))))),
+        !(plans === period && !plans.data) && part(period, ({ summary: s }) => [
+          !!s.quota?.length && fold("plan readings", false, tr("Recorded plan readings", "기간별 한도 기록"),
+            empty(tr("Last recorded usage per window, not current balances. Unchanged readings may be omitted.", "각 한도의 마지막 사용률 기록입니다. 현재 잔여량이 아니며, 같은 값은 기록에서 생략될 수 있습니다.")),
+            table("Recorded plan readings", [["Login"], ["Window"], ["Last recorded"], ["Used", n]], s.quota.map(q => ({
+              key: JSON.stringify([q.login, q.window]), cells: [q.login, q.window, stamp(q.last_at), Number.isFinite(q.last_used) ? tr(`${count(q.last_used)}% used`, `${count(q.last_used)}% 사용`) : tr("unknown", "미확인")],
+            })))),
+          section("Runs that ended", [h("span.quiet", null, `since ${stamp(s.since).slice(0, 10)}`), s.groups.length > 0 && h("button.narrow", { type: "button", onclick: () => { all = !all; draw(); } }, all ? tr("Fewer numbers", "요약 보기") : tr("All numbers", "전체 수치"))],
+            s.groups.length ? table("Runs that ended", [[BY.find(([k]) => k === by)[1]], ["Runs", n], ["Succeeded", n], ["Failed", n], ["Cancelled", n], ["Median time", more],
               ["Input tokens", n], ["Output tokens", n], ["Of input cached", more], ["Runs without a token count", more], ["Checks passed", more], ["Patches taken", more]], s.groups.map(group), all)
               : empty("No run ended in this period.")),
         ])];

@@ -2,7 +2,7 @@
 import { count, h, known, some, when } from "./dom.js";
 import { refresh, use } from "./api.js";
 import { Actions, button } from "./act.js";
-import { empty, facts, ill, jobTable, note, omsState, part, reads, section, stands, tailscale, title, unheard } from "./parts.js";
+import { empty, facts, ill, jobLimit, jobTable, note, omsState, part, reads, section, stands, tailscale, title, unheard } from "./parts.js";
 
 /// Where nothing may be started nothing is looked at either.
 const CLOSED = { disabled: "This machine is registered, but the configuration blocks OMS connections.", expired: "Its use has ended, so OMS does not connect to it." };
@@ -50,7 +50,7 @@ export function machine(name, draw) {
             h("ul.plain.said", null, m.facts.map((line) => h("li", null, line))),
             m.facts.some((line) => / then\b/.test(line)) && empty("\u201cthen\u201d marks what changes fast and is old by now."),
           ] : empty(CLOSED[m.state] ? "No hardware details on file." : "OMS has not looked at it yet.")),
-          section("Started there by OMS", null, m.jobs.length ? jobTable(m.jobs) : empty("Nothing that OMS still keeps.")),
+          section("Started there by OMS", null, jobLimit(m), m.jobs.length ? jobTable(m.jobs) : empty("Nothing that OMS still keeps.")),
         ];
       })];
     },

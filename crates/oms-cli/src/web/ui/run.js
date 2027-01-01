@@ -2,14 +2,15 @@
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
-import { agentModel, command, decision, empty, facts, live, note, opens, outcome, part, project, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
+import { agentModel, command, decision, empty, facts, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, state, tell, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, Opening, button, undecided } from "./act.js";
-import { Box, write } from "./box.js";
+import { Box, draftWarning, handoff, manageDrafts } from "./box.js";
 import { markdown } from "./md.js";
 import { Output } from "./lines.js";
 import { diff } from "./diff.js";
 import { Files } from "./files.js";
 import { named } from "./shown.js";
+import { excerpt, matchRange, searchText, tr } from "./desk.js";
 
 const TABS = [["report", "Report"], ["activity", "Activity"], ["output", "Output"], ["changes", "Changes"], ["files", "Files"]];
 const words = (name) => (name ? String(name).replaceAll("_", " ") : "unknown");
@@ -177,8 +178,8 @@ const DEAF = ["codex", "agy", "kiro"];
 /// How a run ended that can be asked for once more.
 const FAILED = ["failed", "timed_out", "interrupted"];
 
-/// `here` is called where the words went into the box of the conversation that this is read in.
-export function runView(id, asked, draw, here) {
+/// `here` can reveal the destination in an already open chat or split.
+export function runView(id, asked, draw, here, visitSession) {
   const path = `/runs/${encodeURIComponent(id)}`;
   const activity = new Activity(id, draw);
   const actions = new Actions(id, draw);
@@ -193,6 +194,12 @@ export function runView(id, asked, draw, here) {
   let sought = false, position = null;
   let watched = false;
   let scrolling, lastTop;
+  let tabs, tabSize, tabHeight;
+  function measureTabs() {
+    if (!tabs?.isConnected) return;
+    tabHeight = `${tabs.offsetHeight}px`;
+    tabs.parentElement.style.setProperty('--tabs-height', tabHeight);
+  }
   // Activity is newest first; output is oldest first. Fetch only on movement toward
   // the corresponding edge, not simply because a short run fits in the viewport.
   function scrolled() {
@@ -213,19 +220,33 @@ export function runView(id, asked, draw, here) {
   const tab = () => asked || (body.run.action === "remote" ? "files" : command(body.run) ? "output" : live(body.run) ? "activity" : "report");
 
   /// Words about this run go to the conversation that started it, or else to one of its project.
-  const listener = () => open()?.find((s) => s.id === body.run.session)
-    ?? open()?.find((s) => s.project_id && s.project_id === body.project_id && !s.twice);
-  const asks = () => reads() === false && Boolean(listener() || (open() && opens(project(body.project_id))));
+  const listeners = () => open()?.filter(s => !s.twice && s.project_id === body.project_id && (s.project_id || s.id === body.run.session)) ?? [];
+  const asks = () => reads() === false && Boolean(listeners().length || (open() && opens(project(body.project_id))));
   /// Puts them into its box. The user sends them.
   function ask(words) {
     const go = (s) => {
-      write(s.id, words);
-      if (here && location.hash === to.session(s.id)) here();
+      if (!handoff(s.id, words, s.boot, { run: true })) return manageDrafts(draw, draftWarning());
+      if (here?.(s)) return;
+      if (visitSession) visitSession(s.id);
       else location.hash = to.session(s.id);
     };
-    const there = listener();
-    if (there) go(there);
-    else opening.ask(project(body.project_id), go, h("p", null, "These words then stand in its box, for you to send: ", h("code", null, words)));
+    const peers = listeners();
+    const there = peers.find(s => s.id === body.run.session) ?? (peers.length === 1 ? peers[0] : null);
+    const changed = tr('Session changed. Reopen the run.', '세션이 바뀌었습니다. 실행 기록을 다시 여세요.');
+    const valid = s => !gone && reads() === false && !use('/sessions').error && s.project_id === body.project_id && sameSession(s, open());
+    if (there) return valid(there) ? go(there) : tell(changed);
+    if (peers.length) {
+      const choices = peers.map(s => ({ s, key: searchText([s.name, s.id, s.pid, s.model].join(' ')) }));
+      const info = h('small', { role: 'status' }, tr('Choose a conversation · draft only', '대화 선택 · 초안만 추가'));
+      quickList(document.getElementById('quick'), {
+        label: tr('Choose draft destination', '초안을 추가할 대화 선택'), placeholder: tr('Name, model or ID…', '이름, 모델 또는 ID…'), emptyText: tr('No results', '검색 결과 없음'),
+        tools: () => h('div.jump-filters', null, info),
+        search: query => choices.filter(c => c.key.includes(query)).slice(0, 40),
+        render: ({ s }) => h('span', null, h('b', null, s.name || s.id), h('small', null, `PID ${s.pid} · ${s.model || s.id}`)),
+        valid({ s }) { if (valid(s)) return true; info.textContent = changed; return false; },
+        open: ({ s }) => go(s),
+      });
+    } else opening.ask(project(body.project_id), go, h("p", null, "These words then stand in its box, for you to send: ", h("code", null, words)));
   }
 
   /// What Pi can be asked about a run that ended.
@@ -237,7 +258,7 @@ export function runView(id, asked, draw, here) {
     const all = [
       ["ask", "delegate"].includes(run.action) && button("Follow up in Pi", () => ask(`Follow up on run ${id}: `), opening.busy),
       lost && button("Ask Pi what became of it", () => ask(`Run ${id}${on} ended without a known result. Find out what became of it, and do not start it again before that is known.`), opening.busy),
-      FAILED.includes(run.status) && !lost && button("Ask Pi to try again", () => ask(`Run ${id}${on} failed (${words(run.error?.kind ?? run.status)}). Look at why and try it again.`), opening.busy),
+      FAILED.includes(run.status) && !lost && button("Ask Pi to try again", () => ask(`Run ${id}${on} failed (${words(run.error?.kind ?? run.status)}). ${run.patch ? "Inspect the partial patch and the failure first. Check what can be reused before retrying; do not apply or discard the patch without confirmation." : "Look at why and try it again."}`), opening.busy),
     ].filter(Boolean);
     return [all.length > 0 && h("div.tools", null, all), opening.told({}, "open")];
   }
@@ -305,7 +326,7 @@ export function runView(id, asked, draw, here) {
             !command(run) && agentModel(run),
             h("p.task", null, run.task || "no task text"),
             run.error && note("bad", h("b", null, words(run.error.kind)), ": ", run.error.message,
-              run.error.resets_at ? ` Resets ${age(run.error.resets_at)}.` : ""),
+              run.error.resets_at ? tr(` Resets ${age(run.error.resets_at)}.`, ` 초기화 시각: ${age(run.error.resets_at)}.`) : ""),
             run.status === "orphaned" && note("warn", "The process that owned this run is gone. The next OMS that starts settles it; its worker may still run."),
             live(run) && run.activity && h("p.note", null, h("b", null, "Now: "), run.activity),
             reads() === false && actions.head(run, now),
@@ -351,6 +372,19 @@ export function runView(id, asked, draw, here) {
         tools(main.querySelector('[data-slot="tools"]'));
       }
       const slot = main.querySelector('[data-slot="patch"]');
+      const nav = main.querySelector('.one nav.tabs');
+      if (nav !== tabs) {
+        tabSize?.disconnect();
+        tabs = nav;
+        if (tabs) {
+          measureTabs();
+          tabSize = new ResizeObserver(measureTabs);
+          tabSize.observe(tabs);
+        }
+      } else if (tabs && tabHeight) {
+        // morph removes inline properties from the run body on each refresh.
+        tabs.parentElement.style.setProperty('--tabs-height', tabHeight);
+      }
       const got = slot && use(`${path}/patch`).data;
       if (got) {
         // Drawn again only when it is another patch, or folds and place would be lost.
@@ -385,7 +419,7 @@ export function runView(id, asked, draw, here) {
       else output?.poke(name === "output" ? e.end : undefined);
     },
     reset() { output?.again(); },
-    close() { scrolling?.removeEventListener("scroll", scrolled); output?.close(); actions.close(); opening.close(); },
+    close() { gone = true; tabSize?.disconnect(); scrolling?.removeEventListener("scroll", scrolled); output?.close(); actions.close(); opening.close(); },
   };
 
   /// The place of the file and the numbers of its lines, no name: a worker chose that, and it would
@@ -395,10 +429,41 @@ export function runView(id, asked, draw, here) {
     ask(`Revise file ${file} of the patch of run ${id}${tree ? `, tree ${tree}` : ""}, @@ ${span} @@: `);
   }
 
+  function findOutput(o) {
+    const pages = o.snapshot().reverse();
+    for (const page of pages) page.key = searchText(page.rows.join('\n'));
+    const info = h('small', { role: 'status' }, tr('Loaded output only · up to 40 newest matches', '불러온 출력만 · 최근 일치 항목 최대 40개'));
+    quickList(document.getElementById('quick'), {
+      label: tr('Find in output', '출력 검색'), placeholder: tr('Search loaded output…', '불러온 출력 검색…'),
+      emptyText: tr('No matching lines', '일치하는 줄 없음'), tools: () => h('div.jump-filters', null, info),
+      search(query) {
+        const hits = [];
+        if (!query) return hits;
+        for (const { chunk, rows, key } of pages) {
+          if (!key.includes(query)) continue;
+          for (let i = rows.length - 1; i >= 0; i--) {
+            const line = rows[i], at = searchText(line).indexOf(query);
+            if (at < 0) continue;
+            hits.push({ chunk, i, line, at });
+            if (hits.length === 40) return hits;
+          }
+        }
+        return hits;
+      },
+      render: ({ line, at }, query) => h('span.file-hit', null, excerpt(line, at, query.length)),
+      valid({ chunk, i, line }) {
+        if (!gone && o === output && chunk.el.getClientRects().length && getComputedStyle(chunk.el).visibility === 'visible' && chunk.rows[i] === line) return true;
+        info.textContent = tr('Output changed. Reopen search.', '출력이 변경되었습니다. 검색을 다시 여세요.');
+        return false;
+      },
+      open: ({ chunk, i, line, at }, query) => o.reveal(chunk, i, matchRange(line, at, query.length)),
+    });
+  }
+
   function tools(place) {
     const o = output;
     const first = o.pages[0];
-    const button = (text, off, act) => h("button", { type: "button", disabled: off || o.busy, onclick: act }, text);
+    const button = (text, off, act, tag = 'button') => h(tag, { type: 'button', disabled: off || o.busy, onclick: act }, text);
     const end = o.atEnd && !o.told;
     const say = o.error ? note("bad", "Could not load the output: ", o.error.message, ".")
       : !o.loaded ? h("p.note.quiet", null, "Loading\u2026")
@@ -409,6 +474,7 @@ export function runView(id, asked, draw, here) {
     const top = [
       button("Start", !o.pages.length, () => o.start().then(() => place.scrollIntoView({ block: "nearest" }))),
       button("End", !o.pages.length, () => (o.atEnd ? o.poke() : o.end()).then(() => o.bottom())),
+      first && button(tr('Find in output', '출력 검색'), false, () => findOutput(o), 'button.find-output'),
       o.error && button("Try again", false, () => o.again()), say,
       first && o.cut && note("warn", "The middle of this output was not kept. Start shows what came before it."),
       first && !o.cut && !o.atStart && button("Show earlier", false, () => o.earlier()),

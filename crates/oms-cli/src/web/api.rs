@@ -379,7 +379,12 @@ async fn read(
         ["jobs"] => {
             query.only(&[])?;
             let now = server.board.get().await.ok();
-            reading(server, move |server| Ok(jobs(server, now.as_deref(), None))).await
+            reading(server, move |server| {
+                let mut page = json!({});
+                jobs(server, now.as_deref(), None, &mut page);
+                Ok(page)
+            })
+            .await
         }
         ["usage"] => {
             query.only(&["days", "by", "plans"])?;
@@ -692,6 +697,7 @@ pub(super) fn session_goal(
         "state": g.state, "objective": scrub::redact(&g.objective),
         "verified": g.items.iter().filter(|c| c.verified).count(), "total": g.items.len(),
         "turns": g.turns, "max_turns": g.max_turns, "max_workers": g.max_workers,
+        "deadline": g.deadline, "until": g.until,
     }))
 }
 
@@ -769,12 +775,12 @@ fn machine(server: &Server, name: &str, now: Option<&Snapshot>) -> Result<Value,
     said["submit"] = json!(view.submit);
     said["until"] = json!(view.until);
     said["data"] = json!(view.data);
-    said["jobs"] = jobs(server, now, Some(name))["jobs"].take();
+    jobs(server, now, Some(name), &mut said);
     Ok(said)
 }
 
 /// What OMS started on other machines, or on one, as its own records last heard of it.
-fn jobs(server: &Server, now: Option<&Snapshot>, on: Option<&str>) -> Value {
+fn jobs(server: &Server, now: Option<&Snapshot>, on: Option<&str>, page: &mut Value) {
     let store = &server.manager.store;
     let row = |record: &remote::Record| {
         let run = store.load(&record.id).ok();
@@ -791,9 +797,14 @@ fn jobs(server: &Server, now: Option<&Snapshot>, on: Option<&str>) -> Value {
             "live": record.live(),
         })
     };
-    let all = remote::records(store);
-    let all = all.iter().filter(|r| on.is_none_or(|on| r.machine == on));
-    json!({"jobs": all.take(MOST_JOBS).map(row).collect::<Vec<_>>()})
+    let mut all = remote::records(store);
+    all.retain(|r| on.is_none_or(|on| r.machine == on));
+    // Records arrive newest start first. Do not let a burst of short jobs hide
+    // unfinished work, or a long job whose end was only just observed.
+    all.sort_by_key(|r| (!r.live()).then_some(std::cmp::Reverse(r.seen_at)));
+    page["jobs_total"] = json!(all.len());
+    page["jobs_live"] = json!(all.partition_point(remote::Record::live));
+    page["jobs"] = Value::Array(all.iter().take(MOST_JOBS).map(row).collect());
 }
 
 /// What a request brings, which must say that it is JSON.
