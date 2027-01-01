@@ -144,6 +144,26 @@ export class Output {
     this.el = h("div", null, this.box, this.foot);
     this.below = new IntersectionObserver(() => this.fill(), { rootMargin: `${AHEAD}px 0px` });
     this.below.observe(this.foot);
+    // Another width lays the lines out anew, and each browser moves the page then at its own moment.
+    // That is no scroll of the reader: who was at the end still is.
+    this.low = false;
+    this.width = this.settled = 0;
+    this.scrolled = () => { if (this.el.isConnected && this.width === this.box.clientWidth && performance.now() > this.settled) this.low = this.near(); };
+    addEventListener("scroll", this.scrolled, { capture: true, passive: true });
+    this.sized = new ResizeObserver(() => {
+      const was = this.width, width = this.width = this.box.clientWidth;
+      if (!width) this.low = false;
+      if (!was || width === was || !this.low) return;
+      this.settled = performance.now() + 300;
+      this.bottom();
+      setTimeout(() => { if (this.low) this.bottom(); }, 150);
+    });
+    this.sized.observe(this.box);
+  }
+
+  near() {
+    const root = this.root();
+    return root.scrollHeight - root.clientHeight - root.scrollTop < 120;
   }
 
   /// Gets the next page while the end of what is here is near the viewport.
@@ -334,7 +354,7 @@ export class Output {
     if (last() >= end) return;
     const root = this.root();
     let from = root.scrollTop;
-    const follows = this.el.isConnected && root.scrollHeight - root.clientHeight - from < 120;
+    const follows = this.el.isConnected && this.near();
     this.atEnd = false;
     this.error = null;
     this.poking = true;
@@ -397,6 +417,8 @@ export class Output {
 
   close() {
     clearTimeout(this.timer);
+    this.sized.disconnect();
+    removeEventListener("scroll", this.scrolled, { capture: true });
     this.below.disconnect();
     this.clear();
   }

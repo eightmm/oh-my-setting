@@ -2663,6 +2663,16 @@ esac
     });
     for (const { anchor, move, delta, gap } of positions) ok(`log rollover anchoring ${anchor}, user movement ${move}`,
       move ? Math.abs(delta - move) <= 1 : gap <= 1, JSON.stringify({ delta, gap }));
+    // Turned, the page lays the lines out anew: who was at the end still is, and hears of more.
+    await page.evaluate(() => getSelection().removeAllRanges());
+    const below = () => page.evaluate(() => Math.round(document.documentElement.scrollHeight - innerHeight - scrollY)), ends = [];
+    await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight)); await sleep(300);
+    log += `${'of what it writes here '.repeat(12)}\n`.repeat(80); await append('so far\n'); await sleep(300);
+    for (const [width, height] of [[820, 1180], [1180, 820], [390, 780], [780, 390], [390, 780]]) { await page.setViewportSize({ width, height }); await sleep(500); ends.push(await below()); }
+    await append('after that\n'); await sleep(300); ends.push(await below());
+    ok('an output that is turned stays at its end', ends.every(by => by <= 2), ends.join());
+    await page.evaluate(() => scrollBy(0, -400)); await sleep(500); log += 'and more\n'; f.tell('output', { id: ids.live, end: log.length }); await sleep(1500);
+    ok('and leaves who goes up after that', await below() > 300, await below());
     return [home, f];
   },
 
