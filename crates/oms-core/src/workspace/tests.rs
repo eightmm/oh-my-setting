@@ -344,7 +344,7 @@ async fn a_turn_is_compared_with_the_files_before_it() {
     let tmp = std::env::temp_dir().join(format!("oms-turn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-    let (repo, index) = (tmp.join("repo"), tmp.join("index"));
+    let (repo, index) = (tmp.join("repo "), tmp.join("index"));
     std::fs::create_dir(&repo).unwrap();
     // No commit yet, and work in progress from before.
     sh(
@@ -358,6 +358,8 @@ async fn a_turn_is_compared_with_the_files_before_it() {
     let objects = tmp.join("scratch objects");
     std::fs::create_dir(&sub).unwrap();
     std::fs::create_dir(&objects).unwrap();
+    // A trailing space is part of the project identity, not Git framing.
+    assert_eq!(root(&sub).await.as_ref(), Some(&repo));
     let nested = observe(&sub, &index, &objects).await.unwrap();
     assert_eq!(nested.root, repo);
     assert_eq!(nested.tree.as_ref(), Some(&before));
