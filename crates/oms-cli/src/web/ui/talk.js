@@ -26,10 +26,9 @@ const MIRRORED = ["select", "confirm", "input"];
 const SAFE_TERMINAL = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\+[1-9][0-9]?)?$/;
 const AUTH_SUMMARY = { oauth: "OAuth", configured: "configured", missing: "missing" };
 
-const clock = (at) => {
-  const all = stamp(at);
-  return h("time", { title: all }, all.slice(0, 10) === stamp(Date.now() / 1000).slice(0, 10) ? all.slice(11, 16) : all.slice(0, 16));
-};
+const today = () => stamp(Date.now() / 1000).slice(0, 10);
+const brief = (all) => (all.startsWith(today()) ? all.slice(11, 16) : all.slice(0, 16));
+const clock = (at) => h("time", { title: stamp(at) }, brief(stamp(at)));
 const pictures = (e) => e.images > 0 && (e.session ? held(e.session, e) : h("p.quiet", null, desk.tr(`${some(e.images, "picture")}, not shown here.`, `사진 ${count(e.images)}장은 여기에 표시하지 않습니다.`)));
 const left = (n) => desk.tr(`${count(n)} bytes more are not shown here.`, `${count(n)}바이트를 더 표시하지 않았습니다.`);
 const more = (e) => [e.cut > 0 && h("p.quiet", null, left(e.cut)), pictures(e)];
@@ -500,8 +499,12 @@ class Entries {
     const stars = desk.bookmarks(this.id);
     const changed = stars !== this.stars;
     this.stars = stars;
+    // A page that stays open over midnight says which messages are of the day before.
+    const turned = this.day && this.day !== today();
+    this.day = today();
     for (const item of this.items.values()) {
       if (changed) item.paintStar?.();
+      if (turned) for (const { el } of item.parts) for (const time of el.querySelectorAll(".who > time")) time.textContent = brief(time.title);
       const { e, said, reuse, edit } = item;
       if (split && writable && item.changes && reuse) {
         if (!item.share) {

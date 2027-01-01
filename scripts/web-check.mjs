@@ -7452,11 +7452,16 @@ esac
     await page.keyboard.press("Enter");
     await t.until("one long message reaches Pi", async () => pi.got.length > before);
     ok("all 256 KiB arrive intact, once", Buffer.byteLength(long) === 256 * 1024 && pi.got.length === before + 1 && pi.got.at(-1).text === long);
+    await t.until("its receipt is heard first", async () => (await t.text("#said")).startsWith("Pi has it"));
     for (const [error, heard] of [["usage limit reached", "Pi ended with an error: usage limit reached"], ["stopped", "Stopped."], [undefined, "Pi is done."]]) {
       pi.put({ state: "working" }); await t.until("the work is heard", async () => (await t.text("#said")) === "Pi works.");
       pi.say("assistant", error ? "" : "All done.", error && { error }); pi.put({ state: "idle" });
       await t.until(`how it ended is heard: ${heard}`, async () => (await t.text("#said")) === heard, 4000);
     }
+    const times = () => page.locator(".entries .who > time").evaluateAll((all) => all.slice(-3).map((e) => e.textContent));
+    ok("a message of today shows its time", (await times()).every((x) => /^\d\d:\d\d$/.test(x)), await times());
+    await page.clock.setFixedTime(Date.now() + 86_400_000); pi.touch();
+    await t.until("and its date too once the day is over", async () => (await times()).every((x) => /^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(x)), 4000);
     return [home, f];
   },
 
