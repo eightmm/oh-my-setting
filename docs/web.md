@@ -814,7 +814,10 @@ login to resume it. Type `exit` at the shell prompt to remove its tab. Each shel
 separate tmux server, never one of your
 existing sessions. Use `exit` or the CLI's quit command **before logging out**. The host can
 still attach with the command shown in the panel; later logins cannot reclaim it from the web.
-Up to 12 live terminals per web server. Shell history is not written to disk by default; the
+Up to 12 live terminals per web server. A new shell starts interactive Bash with the
+user's login profile, or with `.bashrc` when there is no profile. As in a normal login,
+the profile must source `.bashrc` for its aliases to apply. Reconnecting does not rerun
+startup files. `HISTFILE` starts as `/dev/null`; startup files may override it and
 programs you run may keep history. The web action log records neither input nor screen.
 
 ## Talking to Pi in pi-mobile

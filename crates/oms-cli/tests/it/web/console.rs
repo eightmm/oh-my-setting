@@ -253,7 +253,12 @@ fn a_shell_takes_each_line_once_and_nothing_typed_is_logged() {
     let project = project(&web, rig);
     let grouped = || web.read("/overview")["projects"][0]["idle_temporary"] == true;
     assert!(grouped());
+    rig.put(
+        ".bashrc",
+        "echo \"<rc:${LOGIN_MARK:-interactive}:$HISTFILE>\"\n",
+    );
     let mut at = open(&web, &project);
+    shows(&web, &project, &at.id, "<rc:interactive:/dev/null>");
     assert!(!grouped(), "an open terminal keeps its project visible");
     assert!(!at.id.is_empty());
     let again = open(&web, &project);
@@ -302,8 +307,12 @@ fn a_shell_takes_each_line_once_and_nothing_typed_is_logged() {
     eventually("the old pane is gone", || {
         terminal(&web, &project, &json!({"action":"view", "pane":at.id})).status == 404
     });
+    rig.put(".profile", "LOGIN_MARK=profile; . \"$HOME/.bashrc\"\n");
     let mut new = open(&web, &project);
     assert_ne!(at.id, new.id);
+    let started = shows(&web, &project, &new.id, "<rc:profile:/dev/null>");
+    assert_eq!(started.matches("<rc:").count(), 1);
+    assert!(!rig.home.join(".bash_history").exists());
     typed(
         &web,
         &project,

@@ -116,13 +116,16 @@ pub fn account(id: &str, open: &Open, args: &[OsString]) -> Failure {
             }
             if id == "shell" {
                 let mut shell = Command::new("/bin/bash");
-                shell
-                    .args(["--noprofile", "--norc", "-i"])
-                    .env("HISTFILE", "/dev/null")
-                    .env(
-                        "PS1",
-                        r"\[\e[1;32m\]\u@\h\[\e[0m\]:\[\e[1;34m\]\w\[\e[0m\]\$ ",
-                    );
+                // Let the user's login profile load .bashrc once. Without a
+                // profile, use normal interactive startup rather than skipping it.
+                if let Some(home) = std::env::var_os("HOME")
+                    && [".bash_profile", ".bash_login", ".profile"]
+                        .iter()
+                        .any(|file| Path::new(&home).join(file).is_file())
+                {
+                    shell.arg("--login");
+                }
+                shell.arg("-i").env("HISTFILE", "/dev/null");
                 return launch((shell, cfg.resources));
             }
             oms_core::runs::Manager::open(None)?
