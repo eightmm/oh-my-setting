@@ -4128,6 +4128,7 @@ esac
     ok("nor does a chat that gets shorter twice stop being followed", await page.locator(".newest").count() === 0 && /^true,-?[01]$/.test(await ends()), await ends());
     await page.evaluate(() => { document.documentElement.style.overflowAnchor = ""; });
     await page.setViewportSize({ width: 1440, height: 900 });
+    await sleep(400); // what moves the page at once after that is the browser
     await page.evaluate(() => scrollTo(0, 400));
     await sleep(300);
     const row = () => page.evaluate(() => { const e = [...document.querySelectorAll(".talk [data-entry], .talk article, .talk .said")].find((n) => n.getBoundingClientRect().bottom > 120); return e && Math.round(e.getBoundingClientRect().top); });
@@ -4146,8 +4147,11 @@ esac
     const { page } = t;
     mkdirSync(join(one, "artifacts"), { mode: 0o700 });
     writeFileSync(join(one, "artifacts", "runs.csv"), `step,loss,a,b,c,d\n${Array.from({ length: 5000 }, (_, i) => `${i},${5000 - i},1,2,3,4`).join("\n")}\n`, { mode: 0o600 });
+    pi.say("assistant", "**artifacts/runs.csv**에 저장했습니다. artifacts/runs.csv를 여세요.");
+    await t.until("a file named in Korean words, without a link, is offered once", async () => await page.locator(".entries button.preview").count() === 1, 3000);
     pi.say("assistant", "[Runs](artifacts/runs.csv)");
-    await page.locator(".entries button.preview").click();
+    await t.until("and a link to it", async () => await page.locator(".entries button.preview").count() === 2, 3000);
+    await page.locator(".entries button.preview").last().click();
     const table = page.locator(".report-content.csv"), rows = table.locator("tbody tr"), says = () => table.locator("output").innerText();
     await rows.first().waitFor({ timeout: 5000 });
     ok("a long table opens with its first rows, and says how many there are", await rows.count() === 500 && (await says()).startsWith("5000/5000 rows"), `${await rows.count()} ${await says()}`);
@@ -4684,6 +4688,7 @@ esac
     await t.go('#/machines'); await page.locator('main .free').waitFor(); ok('a number of GPUs is not parted from their kind', (await page.locator('main .free').textContent()).includes('2\u00a0×\u00a0rtx\u00a04070'));
     await t.go(`#/run/${ids.failed}`); await t.until('why a run failed', async () => (await t.main()).includes('제공자 비정상 종료: segfault'), 3000);
     await t.go('#/'); await t.until('the name of a limit', async () => (await page.locator('main .login .window .name').allInnerTexts()).join() === '주간,주간', 3000);
+    ok('the name of every panel', await page.evaluate(async () => { const { tr } = await import('/desk.js'); return ['Agents', 'Project', 'Terminal', 'Project files', 'Review', 'Viewer'].map((name) => tr(name)).join(); }) === '에이전트,프로젝트,터미널,프로젝트 파일,검토,뷰어');
     ok('a longer name keeps its words', (await page.evaluate(async () => { const { limitName } = await import('/parts.js'); return ['5h', 'gemini-weekly', 'weekly (all models)', 'a-weekly-plan'].map(limitName).join(); })) === '5시간,gemini 주간,주간 (all models),a-weekly-plan');
     return [home, f];
   },
@@ -4924,6 +4929,18 @@ esac
     ok("a template that was removed comes back to its place", (await desk.locator(".desk-list p").allInnerTexts()).join() === "first one,second one", await desk.locator(".desk-list").innerText());
     await page.keyboard.press("Escape"); await tool("Saved conversations"); await desk.getByText("Nothing here.").waitFor();
     for (const [name, words] of [["Save loaded text", "Saved in this tab."], ["Move to trash", "Moved to trash."], ["Trash", "Moved to trash."], ["Restore", "Restored."], ["Archive", "Restored."], ["Move to trash", "Moved to trash."], ["Trash", "Moved to trash."], ["Delete permanently", "Deleted."]]) { await press(name); await said(words); }
+    return [home, f];
+  },
+
+  /// Git names a file that is not English as people wrote it, and it can be staged like any other.
+  async namedFiles(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true }), { page } = t, desk = page.locator("#desk"); page.on("dialog", (d) => d.accept());
+    const root = (await t.api("/projects")).projects.find((p) => p.name === "shop").root; writeFileSync(join(root, "새 글.md"), "하나\n"); writeFileSync(join(root, "메모.md"), "둘\n"); mkdirSync(join(root, "새 폴더")); writeFileSync(join(root, "새 폴더/a.md"), "셋\n");
+    await page.keyboard.press("Control+/"); await desk.locator('[data-tool="Git & PRs"]').click(); await desk.getByText("Select file to stage").click();
+    const names = await desk.locator("details[open] .desk-list button").allInnerTexts();
+    ok("every new file can be picked by its name", names.join() === "메모.md,새 글.md", names.join());
+    await desk.getByRole("button", { name: "새 글.md" }).click(); await desk.getByRole("button", { name: "Stage this file" }).click(); await desk.getByText("Staged 새 글.md").waitFor();
+    await desk.getByRole("button", { name: "Refresh Git" }).click(); await t.until("its change is told by its name", async () => (await desk.textContent()).includes("새 글.md : +1"), 3000);
     return [home, f];
   },
 
@@ -5604,6 +5621,7 @@ esac
       }
       const chat = page.locator(split ? '.split-pane .talk' : '.talk');
       const start = chat.locator('.entries .assistant').filter({ hasText: 'unrelated 9' });
+      await sleep(400); // what moves the page at once after a new size is the browser
       await start.evaluate(el => el.scrollIntoView({ block: 'start' }));
       await t.until('reader left the live end', async () => chat.locator('.newest').isVisible());
       const top = () => start.evaluate(el => el.getBoundingClientRect().top);
@@ -6817,6 +6835,14 @@ esac
     write(4); await sleep(250); await touched.mouse.up();
     await phone.until("a press meets its button while a reply grows", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Answer 5"), 2000);
     await phone.until("which goes on after it", async () => await written() > 40, 2000);
+    // Turned, the page lays its text out anew: who was at the end still is.
+    pi.live = null; pi.put({ state: "idle" }); for (let i = 0; i < 30; i++) pi.say(i % 2 ? "assistant" : "user", `Turn ${i} ${"and more of it ".repeat(40)}`);
+    await phone.says("Turn 29"); const below = () => touched.evaluate(() => Math.round(document.documentElement.scrollHeight - innerHeight - scrollY)), ends = [];
+    await touched.evaluate(() => scrollTo(0, document.documentElement.scrollHeight)); await sleep(300);
+    for (const [width, height] of [[780, 390], [390, 780], [820, 1180], [1180, 820], [820, 1180], [390, 780]]) { await touched.setViewportSize({ width, height }); await sleep(400); ends.push(await below()); }
+    ok("a page that is turned stays at its end", ends.every((by) => by <= 2), ends.join());
+    await touched.evaluate(() => scrollBy(0, -300)); await sleep(300); pi.say("assistant", "One more. ".repeat(40)); await phone.says("One more."); await sleep(300);
+    ok("and follows nobody who goes up after that", await below() > 250, await below());
     pi.say("assistant", "Every word up to the end of a line can be read. ".repeat(12)); await t.until("a long reply", async () => (await page.locator(".entries > li").last().innerText()).includes("Every word"));
     const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
     const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);
