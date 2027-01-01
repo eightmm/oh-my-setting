@@ -457,6 +457,13 @@ export function appearance(key) {
 }
 // Translate only interface labels, never text from a session, a model or the disk.
 const korean = {
+  "Use an absolute project directory or ~/folder": "/로 시작하는 전체 경로나 ~/폴더 형식으로 입력하세요",
+  "Project directory not found or inaccessible": "폴더가 없거나 접근할 수 없습니다",
+  "Use the actual project root, not a link, Git subfolder or linked worktree": "링크, Git 하위 폴더, 연결된 worktree가 아닌 실제 프로젝트 루트를 입력하세요",
+  "Project is archived. Restore it under Archived too": "보관된 프로젝트입니다. ‘보관된 프로젝트 포함’을 켜고 복원하세요",
+  "Project identity changed. Check the existing project first": "이 경로의 폴더가 바뀌었습니다. 기존 프로젝트를 먼저 확인하세요",
+  "Project list full or directory already belongs to a project": "프로젝트 목록이 가득 찼거나 이미 다른 프로젝트에 속한 폴더입니다",
+  "another session is being opened; wait for that": "다른 세션을 여는 중입니다. 잠시 기다리세요",
   "review patch": "패치 검토", "inspect partial patch": "남은 부분 패치 확인", "inspect failed verification": "검사 결과 확인", "inspect failure": "실패 원인 확인",
   "answer it in Pi": "Pi에서 답변하세요", "check collected files": "가져온 파일 확인", "open Pi or run `oms agents`, which settles it": "Pi를 열거나 `oms agents`를 실행하면 정리됩니다",
   "check usage reset": "사용량 초기화 확인", "resume or stop the goal": "목표 재개 또는 중단", "its state is as last seen; check the machine": "마지막으로 확인한 상태입니다. 머신을 확인하세요.",

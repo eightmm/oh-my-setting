@@ -67,7 +67,10 @@ function projectList(draw, more, filters) {
   };
 }
 
-const NONE = () => empty(tr("OMS knows no project yet. One appears here after the first run in it.", "아직 프로젝트가 없습니다. 첫 실행 뒤 여기에 표시됩니다."));
+const NONE = (here) => empty(...reads() === false && use("/overview").data?.terminal === true
+  ? here ? [tr("OMS knows no project yet. Add one above, or run OMS in its folder.", "아직 프로젝트가 없습니다. 위에서 추가하거나 그 폴더에서 OMS를 실행하세요.")]
+  : [tr("OMS knows no project yet. ", "아직 프로젝트가 없습니다. "), h("a", { href: "#/projects" }, tr("Add one under Projects", "프로젝트 화면에서 추가")), tr(", or run OMS in its folder.", "하거나 그 폴더에서 OMS를 실행하세요.")]
+  : [tr("OMS knows no project yet. One appears here after the first run in it.", "아직 프로젝트가 없습니다. 첫 실행 뒤 여기에 표시됩니다.")]);
 
 /// What waits is shown first, and only so much of it: the inbox has all.
 const TOP = 4;
@@ -420,7 +423,7 @@ export function projects(draw, filters = {}, remember) {
     close: () => { opening.closed = true; },
     render() {
       const r = use(all ? "/projects?all=1" : "/projects");
-      return [title("Projects", taken(r.data), allowed() && button(`＋ ${label()}`, add, opening.busy)), opening.told({}, "open"), list(r, NONE())];
+      return [title("Projects", taken(r.data), allowed() && button(`＋ ${label()}`, add, opening.busy)), opening.told({}, "open"), list(r, NONE(true))];
     },
   };
 }

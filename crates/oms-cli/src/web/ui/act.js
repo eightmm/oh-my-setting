@@ -81,7 +81,7 @@ export class Actions {
       if (!e.told) say("warn", tr("No answer came. The action may have been carried out: what this page shows now is what OMS has recorded.", "응답이 없습니다. 작업이 실행됐을 수 있습니다. 이 화면은 OMS에 기록된 상태입니다."));
       // Here even the server does not know.
       else if (e.status === 504) say("warn", `${e.message}.`);
-      else say("bad", tr(`${name} did not succeed: ${e.message}.`, `${tr(name)} 실패: ${e.message}.`));
+      else say("bad", tr(`${name} did not succeed: ${e.message}.`, `${tr(name)} 실패: ${tr(e.message)}.`));
       if (!e.told || e.status === 504) this.said.uncertain = true;
     }
     this.busy = null;

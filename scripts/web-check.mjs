@@ -1043,6 +1043,25 @@ esac
     return [home, f];
   },
 
+  /// The first project, by somebody who has none: the way to it, and why a folder is refused.
+  async firstProject(browser) {
+    const home = new Home({ terminal: true }), one = home.repo("shop"), code = await home.up("--terminal");
+    mkdirSync(join(one, "src"));
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    await page.evaluate(() => localStorage.setItem("oms-appearance", JSON.stringify({ lang: "ko" }))); await page.reload();
+    await t.says("아직 프로젝트가 없습니다");
+    ok("the overview leads to adding one", await page.locator('#main .empty a[href="#/projects"], #main a[href="#/projects"]').filter({ hasText: "추가" }).count() === 1);
+    await t.go("#/projects");
+    ok("and there the words name the button above", (await t.main()).includes("위에서 추가") && !await page.locator('#main a[href="#/projects"]').count());
+    t.quiet = true; // refused with 409
+    for (const [folder, why] of [["work/shop", "전체 경로"], ["~/work/none", "폴더가 없거나"], ["~/work/shop/src", "실제 프로젝트 루트"]]) {
+      await page.locator("#main button").filter({ hasText: "프로젝트 추가" }).click();
+      await page.locator("#desk input").fill(folder); await page.locator("#desk input").press("Enter");
+      await t.until(`${folder} is refused in the language of the page`, async () => (await t.main()).includes("프로젝트 추가 실패") && (await t.main()).includes(why), 5000);
+    }
+    return [home, f];
+  },
+
   /// The conversation: how it grows, who reads above, what is typed.
   async agents(browser) {
     const { home, one, ids } = seeded();
