@@ -204,6 +204,7 @@ test("selection, report and escape", async () => {
 	const h = open([base, failed], report);
 	await h.settle();
 	assert.match(h.text(), /› ✓ review {3}codex gpt-9-sol high 12s {2}check this/);
+	assert.match(h.text(44), /› ✓ codex 12s {2}check this/, "a narrow row keeps its task");
 	await h.press(DOWN as string);
 	assert.match(h.text(), /› ✗ .*\[other\] check this[^]*Error: timeout: no result/);
 	await h.press(UP as string, ENTER as string);

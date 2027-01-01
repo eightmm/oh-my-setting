@@ -597,10 +597,16 @@ export class Hub implements Component {
 			const where = run.action === "remote" ? `project ${run.cwd}` : basename(run.cwd);
 			const place = run.cwd === this.host.cwd ? "" : `${theme.fg("dim", `[${format.clean(where)}]`)} `;
 			// who() already shows the command of a job and of a remote run.
-			const task = run.action === "job" || run.action === "remote" ? "" : theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
+			const command = run.action === "job" || run.action === "remote";
+			const task = command ? "" : theme.fg("muted", format.clean(run.task).split("\n", 1)[0] ?? "");
 			const code = run.exit_code ? theme.fg("error", ` exit ${run.exit_code}`) : "";
 			const stopping = this.cancelling.has(run.id) ? theme.fg("dim", " · cancel requested") : "";
-			return ` ${mark} ${theme.fg(color, icon)} ${run.action.padEnd(8)} ${format.who(run)} ${span(format.seconds(run))}${code}${stopping}  ${place}${task}`;
+			// A narrow row keeps the task in view; the details below say the rest.
+			const narrow = width < 70;
+			const kind = narrow ? (command ? `${run.action} ` : "") : `${run.action.padEnd(8)} `;
+			const by = format.who(narrow && !command ? { ...run, model: null, effort: null } : run);
+			const named = !narrow && !command && run.model?.startsWith(`${run.provider}-`) ? by.slice(by.indexOf(" ") + 1) : by;
+			return ` ${mark} ${theme.fg(color, icon)} ${kind}${named} ${span(format.seconds(run))}${code}${stopping}  ${place}${task}`;
 		});
 		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
 		const marked = this.marked ? this.runs.find((r) => r.id === this.marked) : undefined;

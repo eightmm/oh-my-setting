@@ -412,14 +412,15 @@ function agent(run: Run, theme: Paint, now: number, width: number, wide: boolean
 	const parked = run.resume_at && isLive(run) ? `waiting for reset ${clock(run.resume_at, now)}` : "";
 	const kind = parked || (run.action === "delegate" && words ? (wide ? words : truncateToWidth(words, 24, "…"))
 		: wide && task ? `${run.action}${SEP}${task}` : run.action);
-	const by = flat(run.provider ?? "…");
+	// `claude-opus` says its provider itself.
+	const by = !run.served_mismatch && run.provider && model?.startsWith(`${run.provider}-`) ? "" : flat(run.provider ?? "…");
 	// A model of another vendor than asked for shows as such, and is never calm.
 	const short = model ? `${run.served_mismatch ? "≠" : ""}${middle(flat(model), 24)}` : "";
 	// One colour per piece: a colour inside another ends both.
 	const calm = !isLive(run) && (run.status === "succeeded" || run.status === "cancelled") && !run.served_mismatch;
 	const row = calm
 		? theme.fg("dim", head([by, short].filter(Boolean).join(" ") + SEP + kind))
-		: head(`${by}${short ? ` ${theme.fg("dim", short)}` : ""}${SEP}${kind}`);
+		: head([by, short && theme.fg("dim", short)].filter(Boolean).join(" ") + SEP + kind);
 	return `${theme.fg(color, icon)} ${row}${SEP}${done}`;
 }
 
