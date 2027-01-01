@@ -420,6 +420,37 @@ function teamChats(pis, f) {
 }
 
 const PARTS = {
+  async direct(browser) {
+    const home = new Home();
+    const at = home.repo('direct');
+    home.oms(at, 'run', 'seed', '--provider', 'claude');
+    const code = await home.up('--terminal');
+    const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code);
+    const page = t.page;
+    const project = (await t.api('/projects')).projects.find(p => p.root === at).id;
+    const go = name => page.getByRole('button', { name, exact: true }).click({ timeout: 5000 });
+    const runs = () => readdirSync(join(home.state, 'runs')).filter(id => /^r/.test(id));
+    for (const [index, login, task] of [[0, 'claude', 'look'], [1, 'claude', 'correct one thing'], [2, 'agy', 'FAKE=edit']]) {
+      if (index !== 1) await t.go(`#/project/${project}`);
+      const previous = page.url();
+      await go(index === 1 ? 'Continue task…' : 'Direct task…');
+      const dialog = page.locator('#ask');
+      if (index !== 1) await dialog.locator('select').selectOption(login);
+      await dialog.locator('textarea').fill(task);
+      if (index === 2) await dialog.getByRole('checkbox').check();
+      await go('Preview');
+      await t.until('the account is previewed', async () => (await dialog.locator('strong').innerText()).startsWith(login));
+      ok('no model before confirmation', runs().length === 1 + index);
+      await go('Start task');
+      await t.until('the run opens', async () => page.url() !== previous && /#\/run\//.test(page.url()));
+      const id = page.url().split('#/run/')[1].split('/')[0];
+      await t.until('the CLI finishes', async () => home.record(id).status === 'succeeded');
+      const row = home.record(id);
+      ok('only one addressed run', runs().length === 2 + index && row.provider === login && !!row.continues === (index === 1));
+      if (index === 2) ok('the change awaits review', !!row.patch && !existsSync(join(at, 'made-by-agy')));
+    }
+    return [home];
+  },
   /// Every view, and that its words are those of the data.
   async views(browser) {
     const { home, one, two, ids } = seeded();
