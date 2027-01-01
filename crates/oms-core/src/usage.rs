@@ -684,8 +684,10 @@ fn request_only(text: &str) -> bool {
 
 #[derive(Default)]
 struct History {
-    // Keep large records out of the hash buckets while the table grows.
-    runs: HashMap<String, Box<Ran>>,
+    // Keep allocations near each other when scanning; a correction can move a slot.
+    slots: HashMap<String, usize>,
+    #[allow(clippy::vec_box)] // Move pointers, not whole records, on growth and grouping.
+    runs: Vec<Box<Ran>>,
     verdicts: HashMap<String, Verdict>,
     applied: HashSet<String>,
 }
@@ -694,16 +696,22 @@ impl History {
     fn add(&mut self, row: Row, since: i64, keep: impl FnOnce(&Ran) -> bool) {
         match row {
             // A run settled twice, as after a recovery, counts once, as it was last.
-            // Its ID is only the key until every row is read.
-            Row::Run(mut r) => {
+            Row::Run(r) => {
                 // Every scope check, including the time window, applies to the
                 // last observation. A correction may retire an archived row.
                 if r.finished >= since && r.action != Action::Job && !r.login.is_empty() && keep(&r)
                 {
-                    let id = std::mem::take(&mut r.id);
-                    self.runs.insert(id, Box::new(r));
-                } else {
-                    self.runs.remove(&r.id);
+                    let i = *self.slots.entry(r.id.clone()).or_insert(self.runs.len());
+                    if let Some(old) = self.runs.get_mut(i) {
+                        **old = r;
+                    } else {
+                        self.runs.push(Box::new(r));
+                    }
+                } else if let Some(i) = self.slots.remove(&r.id) {
+                    self.runs.swap_remove(i);
+                    if let Some(moved) = self.runs.get(i) {
+                        *self.slots.get_mut(&moved.id).unwrap() = i;
+                    }
                 }
             }
             Row::Turn(_)
@@ -724,10 +732,9 @@ impl History {
     }
 
     fn observations(self) -> impl Iterator<Item = Observation> {
-        self.runs.into_iter().map(move |(id, mut r)| {
-            let judged = self.verdicts.get(&id).copied();
-            let used = self.applied.contains(&id);
-            r.id = id;
+        self.runs.into_iter().map(move |r| {
+            let judged = self.verdicts.get(&r.id).copied();
+            let used = self.applied.contains(&r.id);
             (r, judged, used)
         })
     }
