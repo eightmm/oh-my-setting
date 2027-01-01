@@ -875,7 +875,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         jumpTurn(rows[i]);
       } });
       const show = () => {
-        peek.replaceChildren(h("b", null, `${i + 1} / ${rows.length} · ${desk.tr("loaded")}`), h("span", null, label));
+        peek.replaceChildren(h("b", null, `${i + 1} / ${rows.length} · ${desk.tr("loaded", "불러옴")}`), h("span", null, label));
         peek.style.top = `${dot.offsetTop - marks.scrollTop + dot.offsetHeight / 2}px`;
       };
       dot.addEventListener("keydown", (event) => {
@@ -1054,18 +1054,18 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function start(add) {
     const p = project(row.project_id);
-    if (!canStart(p)) { tell("A new session cannot be opened here now."); return; }
+    if (!canStart(p)) { tell(desk.tr("A new session cannot be opened here now.", "지금은 여기서 새 세션을 열 수 없습니다.")); return; }
     box.closeVoice();
     opening.fresh(p, (s) => { if (typeof add === 'function') add(s); else location.hash = to.session(s.id); });
   }
   async function copyLast() {
     const message = [...list.items.values()].findLast(({ e }) => e.kind === "assistant" && e.text)?.e;
-    if (apart || !message || message.cut) { tell("No complete recent reply to copy. Go to the newest messages."); return; }
+    if (apart || !message || message.cut) { tell(desk.tr("No complete recent reply to copy. Go to the newest messages.", "복사할 완성된 최근 답변이 없습니다. 최신 메시지로 이동하세요.")); return; }
     await copyText(message.text);
   }
   function jumpTo(key, query, control) {
     const item = list.items.get(key);
-    if (closed || !item?.parts.length) { tell("Message no longer loaded. Search again."); return; }
+    if (closed || !item?.parts.length) { tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
     if (!control) rememberJump();
     const el = item.parts[0].el;
     if (item.e.kind === "summary") el.querySelector("details").open = true;
@@ -1100,7 +1100,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           throw Error(desk.tr("Session changed or busy. Review it again."));
         }
         const done = await act(`${path}/rename`, { at: { boot, turn: latest.turn }, from: name ?? null, name: next });
-        if (done.result !== "renamed") throw new Error(done.why || "Rename not confirmed.");
+        if (done.result !== "renamed") throw new Error(done.why || desk.tr("Rename not confirmed.", "이름이 바뀌었는지 확인하지 못했습니다."));
         if (form.isConnected) dialog.close();
         refresh("/sessions"); look();
       } catch (err) { status.textContent = err.message; submit.disabled = input.readOnly = false; }
@@ -1165,13 +1165,13 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function activity() {
     const all = messages().filter((e) => e.kind === "assistant");
-    const bars = h("div.trend", { "aria-label": "Context used, oldest to newest" }, samples.map((s) => {
+    const bars = h("div.trend", { "aria-label": desk.tr("Context used, oldest to newest", "컨텍스트 사용량, 오래된 순") }, samples.map((s) => {
       const bar = h("i", { title: `${s}%` });
       bar.style.height = `${Math.min(100, Math.max(1, s))}%`;
       return bar;
     }));
     const groups = Map.groupBy(all, (e) => e.model);
-    desk.sheet("Session activity", h("p.quiet", null, "Loaded responses only. Times include queueing and tools. Tokens include repeated context; missing counts are not zero."),
+    desk.sheet("Session activity", h("p.quiet", null, desk.tr("Loaded responses only. Times include queueing and tools. Tokens include repeated context; missing counts are not zero.", "불러온 답변만 셉니다. 시간에는 대기와 도구 실행이 들어갑니다. 토큰에는 반복된 컨텍스트가 들어가며, 빠진 값은 0이 아닙니다.")),
       h("div.desk-list", null, [...groups].map(([model, rows]) => {
         const times = timings.filter((t) => t.model === model && t.took != null);
         const known = rows.filter((e) => Number.isSafeInteger(e.tokens));
@@ -1179,11 +1179,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         const cost = priced.reduce((n, e) => n + e.estimated_usd, 0);
         const measured = times.filter((t) => t.took > 0 && Number.isSafeInteger(t.output) && t.output > 0);
         const rate = measured.reduce((n, t) => n + t.output, 0) / measured.reduce((n, t) => n + t.took, 0);
-        return h("div", null, h("b", null, model || "Unknown model"),
-          h("small", null, `Pi estimate (not billed cost): ${priced.length && Number.isFinite(cost) ? `$${cost.toPrecision(4)} (${priced.length}/${rows.length})` : "unknown"} · output tokens/s since prompt: ${measured.length ? rate.toFixed(1) : "unknown"}`), h("small", null,
-          `${rows.length} model responses · ${known.length ? count(known.reduce((n, e) => n + e.tokens, 0)) : "unknown"} tokens (${known.length}/${rows.length} reported) · mean time from prompt ${times.length ? span(times.reduce((n, t) => n + t.took, 0) / times.length) : "unknown"}`));
-      })), h("h3", null, "Context · this visit"), samples.length && bars || null,
-      h("p.quiet", null, samples.length ? `${samples.join(" → ")}%` : "No reported usage yet."));
+        return h("div", null, h("b", null, model || desk.tr("Unknown model", "알 수 없는 모델")),
+          h("small", null, `${desk.tr("Pi estimate (not billed cost)", "Pi 추정치(청구액 아님)")}: ${priced.length && Number.isFinite(cost) ? `$${cost.toPrecision(4)} (${priced.length}/${rows.length})` : desk.tr("unknown", "알 수 없음")} · ${desk.tr("output tokens/s since prompt", "프롬프트 이후 초당 출력 토큰")}: ${measured.length ? rate.toFixed(1) : desk.tr("unknown", "알 수 없음")}`), h("small", null,
+          desk.tr(`${rows.length} model responses · ${known.length ? count(known.reduce((n, e) => n + e.tokens, 0)) : "unknown"} tokens (${known.length}/${rows.length} reported) · mean time from prompt ${times.length ? span(times.reduce((n, t) => n + t.took, 0) / times.length) : "unknown"}`,
+        `모델 답변 ${rows.length}개 · 토큰 ${known.length ? count(known.reduce((n, e) => n + e.tokens, 0)) : "알 수 없음"} (${known.length}/${rows.length} 보고됨) · 프롬프트부터 평균 ${times.length ? span(times.reduce((n, t) => n + t.took, 0) / times.length) : "알 수 없음"}`)));
+      })), h("h3", null, desk.tr("Context · this visit", "컨텍스트 · 이번 방문")), samples.length && bars || null,
+      h("p.quiet", null, samples.length ? `${samples.join(" → ")}%` : desk.tr("No reported usage yet.", "아직 보고된 사용량이 없습니다.")));
   }
   const ref = (name) => `@${/\s/.test(name) ? JSON.stringify(name) : name}`;
   const stats = (r) => `${some(r.total, "file")}${r.added != null && r.deleted != null ? ` · +${count(r.added)} −${count(r.deleted)}` : ""}`;
@@ -1202,7 +1203,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const title = h('p.quiet', null, desk.tr('Paths from loaded tool calls. A preview shows the recorded read, not today’s disk contents.', '불러온 도구 호출의 경로입니다. 미리보기는 현재 파일이 아니라 당시 읽은 기록입니다.'));
     const source = (name, file) => file ? desk.tr('local', '로컬') : paths.get(name) ? desk.tr('recorded', '읽은 기록') : desk.tr('path', '경로');
     const filter = h('input', { type: 'search', placeholder: desk.tr('Filter paths…', '경로 검색…'), 'aria-label': desk.tr('Filter paths', '경로 검색'), oninput: render });
-    const folder = h("input", { type: "file", webkitdirectory: true, multiple: true, "aria-label": "Choose a local folder", onchange: () => {
+    const folder = h("input", { type: "file", webkitdirectory: true, multiple: true, "aria-label": desk.tr("Choose a local folder", "로컬 폴더 선택"), onchange: () => {
       localFiles.clear();
       for (let i = 0; i < Math.min(1000, folder.files.length); i++) {
         const f = folder.files[i];
@@ -1226,10 +1227,10 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         const text = file ? new TextDecoder("utf-8", { fatal: true }).decode(await file.slice(0, 32768).arrayBuffer(), { stream: file.size > 32768 }) : recorded?.text;
         if (request !== n || !body.isConnected) return;
         if (text == null || text.includes("\0")) throw Error();
-        body.append(h("p.quiet", null, file ? `Local preview${file.size > 32768 ? " · first 32 KiB" : ""}` : `Recorded read · ${stamp(recorded.at)}${recorded.cut ? " · partial" : ""}`));
+        body.append(h("p.quiet", null, file ? desk.tr(`Local preview${file.size > 32768 ? " · first 32 KiB" : ""}`, `로컬 미리보기${file.size > 32768 ? " · 앞 32 KiB" : ""}`) : desk.tr(`Recorded read · ${stamp(recorded.at)}${recorded.cut ? " · partial" : ""}`, `읽은 기록 · ${stamp(recorded.at)}${recorded.cut ? " · 일부" : ""}`)));
         if (file && location?.line && (name === location.path || name.endsWith(`/${location.path}`))) {
           const source = text.split("\n")[location.line - 1];
-          body.append(h("p", null, `Line ${location.line}: `, h("code", null, source ?? "outside preview")));
+          body.append(h("p", null, desk.tr(`Line ${location.line}: `, `${location.line}번째 줄: `), h("code", null, source ?? desk.tr("outside preview", "미리보기 밖"))));
         }
         if (file && file.size <= 32768) buttons.append(desk.tool("Edit a copy", () => space.editCopy(name, text)));
         body.append(listing(clean(text), name.split(".").at(-1)));
@@ -1257,12 +1258,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (location?.path) {
       const found = [...new Set([...paths.keys(), ...localFiles.keys()])].filter((name) => name === location.path || name.endsWith(`/${location.path}`));
       filter.value = location.path;
-      title.textContent = `Reported at ${location.path}:${location.line}. Recorded reads may be partial. Choose a matching local folder for source lines.`;
+      title.textContent = desk.tr(`Reported at ${location.path}:${location.line}. Recorded reads may be partial. Choose a matching local folder for source lines.`, `${location.path}:${location.line}에서 보고됐습니다. 읽은 기록은 일부일 수 있습니다. 소스 줄을 보려면 해당하는 로컬 폴더를 선택하세요.`);
       if (found.length === 1 && !(localFiles.has(found[0]) && paths.has(found[0]))) show(found[0], localFiles.get(found[0]));
     }
     render();
     const projectId = row.project_id;
-    if (!projectId) { changes.textContent = "No linked project."; return; }
+    if (!projectId) { changes.textContent = desk.tr("No linked project.", "연결된 프로젝트가 없습니다."); return; }
     changes.textContent = "Loading…";
     get(`/projects/${encodeURIComponent(projectId)}/changes`).then(({ changes: rows }) => {
       if (closed || !dialog.open || !changes.isConnected || row.project_id !== projectId) return;
@@ -1270,10 +1271,10 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       const mine = rows.filter((r) => r.session === id);
       changes.replaceChildren(...mine.map((r) => h(r.gone === false ? "a" : "div", r.gone === false ? { href: to.change(projectId, r.id) } : null,
         h("b", null, r.label || "Change"), h("small", null, stamp(r.at), ` · ${stats(r)} · `, r.files.join(", ")))));
-      if (!mine.length) changes.textContent = "No recent checkpoints recorded for this session.";
+      if (!mine.length) changes.textContent = desk.tr("No recent checkpoints recorded for this session.", "이 세션에 기록된 최근 체크포인트가 없습니다.");
       const touched = new Set(mine.flatMap((r) => r.files));
       const overlaps = rows.filter((r) => r.session && r.session !== id).flatMap((r) => r.files).filter((f) => touched.has(f));
-      if (overlaps.length) changes.prepend(note("warn", "Other sessions recently changed the same paths: ", [...new Set(overlaps)].slice(0, 10).join(", "), ". Check the diff before editing."));
+      if (overlaps.length) changes.prepend(note("warn", desk.tr("Other sessions recently changed the same paths: ", "다른 세션이 최근 같은 경로를 바꿨습니다: "), [...new Set(overlaps)].slice(0, 10).join(", "), desk.tr(". Check the diff before editing.", ". 수정하기 전에 diff를 확인하세요.")));
     }).catch((err) => { changes.textContent = err.message; });
   }
   const failures = () => desk.failures(messages(), files, writable() && ((e) => {
@@ -1335,8 +1336,11 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         },
         finishTool(tab, restore) {
           if (split !== board) return;
+          // Taking the split away moves the draft in the page, and that drops its focus.
+          const typing = document.activeElement === box.el;
           unsplit(); draw(true);
-          if (restore) requestAnimationFrame(() => {
+          if (typing) box.el.focus({ preventScroll: true });
+          else if (restore) requestAnimationFrame(() => {
             if (closed || split || (document.activeElement !== document.body && !document.activeElement.closest('.talk > .top'))) return;
             const target = document.querySelector(`.top [data-tab="${tab}"]`);
             (target?.offsetWidth ? target : document.querySelector('.top [data-tab=agents]'))?.focus({preventScroll:true});
@@ -1475,8 +1479,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   function nativeFork() {
     const safe = (s) => /^[a-zA-Z0-9_-]{1,128}$/.test(s);
     const prompts = messages().filter((e) => e.kind === "user" && safe(e.id) && safe(id)).reverse();
-    const info = h("p.quiet", null, "Choose a question, then run the command in this session’s Pi terminal. Pi will confirm before switching. This preserves prior Pi history, not the files.");
-    desk.sheet(desk.tr("Fork in Pi"), info, !prompts.length && note("quiet", "No prompts available."), h("div.desk-list", null, prompts.map((e) => desk.rawTool(e.text.slice(0, 120) || e.id, () => {
+    const info = h("p.quiet", null, desk.tr("Choose a question, then run the command in this session’s Pi terminal. Pi will confirm before switching. This preserves prior Pi history, not the files.", "질문을 고른 뒤 이 세션의 Pi 터미널에서 명령을 실행하세요. Pi가 전환 전에 확인합니다. 이전 Pi 기록은 남지만 파일은 되돌리지 않습니다."));
+    desk.sheet(desk.tr("Fork in Pi"), info, !prompts.length && note("quiet", desk.tr("No prompts available.", "고를 수 있는 프롬프트가 없습니다.")), h("div.desk-list", null, prompts.map((e) => desk.rawTool(e.text.slice(0, 120) || e.id, () => {
       const cmd = `/oms fork ${id} ${e.id}`;
       info.replaceChildren(h("code", null, cmd), " ", desk.tool("Copy command", () => copyText(cmd)));
       info.scrollIntoView({ block: "nearest" });
@@ -1485,16 +1489,16 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   function branch() {
     const prompts = messages().filter((e) => e.kind === "user" && e.text && !e.cut).reverse();
     const p = project(row.project_id);
-    const dialog = desk.sheet("Branch into new draft", h("p.quiet", null, "Choose a prompt to edit in a new session. Copies loaded conversation text before it, not Pi’s internal history, tools, files or attachments. Nothing is sent."),
+    const dialog = desk.sheet("Branch into new draft", h("p.quiet", null, desk.tr("Choose a prompt to edit in a new session. Copies loaded conversation text before it, not Pi’s internal history, tools, files or attachments. Nothing is sent.", "새 세션에서 고칠 프롬프트를 고르세요. 그 앞의 불러온 대화 글만 복사하며 Pi 내부 기록, 도구, 파일, 첨부는 복사하지 않습니다. 보내는 것은 없습니다.")),
       h("div.desk-list", null, prompts.map((e) => desk.rawTool(e.text.slice(0, 150), () => {
         if (!canStart(p) || !writable() || list.items.get(e.id)?.e !== e) return;
         const all = messages();
         const context = desk.transcript(all.slice(0, all.indexOf(e)));
         const draft = (context ? `Previous conversation for reference only (loaded text):\n\n${context}\n\nNew request:\n` : "") + clean(e.text);
-        if (new TextEncoder().encode(draft).length > box.limit) { tell("Too much text for a draft. Choose an earlier prompt."); return; }
+        if (new TextEncoder().encode(draft).length > box.limit) { tell(desk.tr("Too much text for a draft. Choose an earlier prompt.", "초안으로 쓰기에 너무 깁니다. 더 앞의 프롬프트를 고르세요.")); return; }
         dialog.close();
         opening.fresh(p, (s) => { space.rememberBranch(id, e.id, s.id); if (write(s.id, draft, null, s.boot)) location.hash = to.session(s.id); });
-      }))), !prompts.length && note("quiet", "No complete prompt loaded."));
+      }))), !prompts.length && note("quiet", desk.tr("No complete prompt loaded.", "불러온 완성된 프롬프트가 없습니다.")));
   }
   // Search the loaded page, not the session file. Keep the snapshot stable while Pi streams.
   function findText() {
@@ -1520,12 +1524,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         return hits;
       },
       render({ e, text, lower }, query) {
-        return h("span.hit", null, h("small", null, kinds[e.kind], " · ", clock(e.at), e.cut ? " · preview" : ""),
+        return h("span.hit", null, h("small", null, kinds[e.kind], " · ", clock(e.at), e.cut ? desk.tr(" · preview", " · 미리보기") : ""),
           h("span", null, text ? desk.excerpt(text, lower.indexOf(query), query.length) : questionText(e)));
       },
       open({ e }, query) {
         const item = list.items.get(e.id);
-        if (closed || item?.e !== e) { tell("Message no longer loaded. Search again."); return; }
+        if (closed || item?.e !== e) { tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
         jumpTo(e.id, query);
         // Don't retain trimmed message bodies or take a new reading anchor on each step.
         if (query && hits.length > 1) {
@@ -1545,7 +1549,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         const next = (found.at + by + ids.length) % ids.length;
         if (!original.has(list.items.get(ids[next])?.e)) {
           event.currentTarget.blur();
-          found = null; draw(); tell('Message no longer loaded. Search again.'); return;
+          found = null; draw(); tell(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return;
         }
         found.at = next;
         jumpTo(ids[next], query, event.currentTarget);
@@ -1611,11 +1615,11 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const p = picker = { boot: row.boot, turn: row.turn, from: row.model, previous: row.effort ?? null, model: row.model, effort: row.effort ?? "" };
     menu.showPopover();
     draw();
-    if (switching || !currentModel(p)) { p.error = "Reopen to select a model when Pi is idle."; return; }
+    if (switching || !currentModel(p)) { p.error = desk.tr("Reopen to select a model when Pi is idle.", "Pi가 대기 중일 때 다시 열어 모델을 선택하세요."); return; }
     try {
       const result = await act(`${path}/models`, {});
-      if (result.result !== "models") p.error = result.why || "Pi did not return its models.";
-      else if (result.model !== p.from || result.effort !== p.previous) { p.error = "Session changed. Reopen to choose."; if (!closed) look(); }
+      if (result.result !== "models") p.error = result.why || desk.tr("Pi did not return its models.", "Pi가 모델 목록을 보내지 않았습니다.");
+      else if (result.model !== p.from || result.effort !== p.previous) { p.error = desk.tr("Session changed. Reopen to choose.", "세션이 바뀌었습니다. 다시 열어 고르세요."); if (!closed) look(); }
       else p.models = result.models;
     } catch (e) { p.error = e.message; }
     if (!closed && picker === p) draw();
@@ -1630,8 +1634,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     draw(true);
     try {
       const result = await act(`${path}/choose`, { boot, turn, from, previous, model, ...(effort ? { effort } : {}) });
-      if (result.result !== "changed") switchNote = result.why || "Pi did not confirm the change.";
-    } catch { switchNote = "No confirmation. Check the current model before sending."; }
+      if (result.result !== "changed") switchNote = result.why || desk.tr("Pi did not confirm the change.", "Pi가 변경을 확인해 주지 않았습니다.");
+    } catch { switchNote = desk.tr("No confirmation. Check the current model before sending.", "확인을 받지 못했습니다. 보내기 전에 현재 모델을 확인하세요."); }
     if (closed) return;
     switching = "refreshing";
     modelMenu()?.hidePopover();
@@ -1739,7 +1743,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (chosen && chosen.text !== box.text()) chosen = null;
     if (box.text()) help = false;
     const names = references();
-    if (names.length) return h("div.tools.commands", { "data-key": "references" }, h("span.quiet", null, "Tab inserts a path · Attach uploads a local file"), names.map((name) => {
+    if (names.length) return h("div.tools.commands", { "data-key": "references" }, h("span.quiet", null, desk.tr("Tab inserts a path · Attach uploads a local file", "Tab으로 경로 입력 · 첨부는 로컬 파일 업로드")), names.map((name) => {
       const file = localFiles.get(name);
       return h("div.path-choice", null, button([name], () => complete(name)), file && button("Attach", () => {
         if (!writable() || !references().includes(name) || localFiles.get(name) !== file) return;
@@ -1749,8 +1753,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const list = listed();
     if (!list.length) return null;
     const at = picked(list);
-    return h("div.tools.commands", { "data-key": "commands", role: "group", "aria-label": "Commands" },
-      h("span.quiet", null, "Web only · not sent to Pi", list.length === 1 && list[0] !== box.text() ? " · Tab to complete" : ""),
+    return h("div.tools.commands", { "data-key": "commands", role: "group", "aria-label": desk.tr("Commands") },
+      h("span.quiet", null, desk.tr("Web only · not sent to Pi", "웹 전용 · Pi에 보내지 않음"), list.length === 1 && list[0] !== box.text() ? desk.tr(" · Tab to complete", " · Tab으로 완성") : ""),
       list.map((word) => {
         const b = button(word, () => pick(word));
         if (word === at) b.setAttribute("aria-current", "true");
@@ -1759,11 +1763,11 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
 
   function sessions() {
-    return h("div.login-panel", { "data-key": "resume", role: "region", "aria-label": "Open sessions" },
-      h("div.login-head", null, h("b", null, "Open sessions in this project"), button("Close", () => { resume = false; draw(); })),
+    return h("div.login-panel", { "data-key": "resume", role: "region", "aria-label": desk.tr("Open sessions", "열린 세션") },
+      h("div.login-head", null, h("b", null, desk.tr("Open sessions in this project", "이 프로젝트의 열린 세션")), button("Close", () => { resume = false; draw(); })),
       part(use("/sessions"), ({ sessions }) => {
         const others = sessions.filter((s) => row.project_id && s.project_id === row.project_id && s.id !== id);
-        return others.length ? h("div.rows", null, others.map((s) => sessionRow(s))) : note("quiet", "No other open session in this project.");
+        return others.length ? h("div.rows", null, others.map((s) => sessionRow(s))) : note("quiet", desk.tr("No other open session in this project.", "이 프로젝트에 열린 다른 세션이 없습니다."));
       }), canStart(project(row.project_id)) && button("New session", start));
   }
 
@@ -1773,7 +1777,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     try { await navigator.clipboard.writeText(command); ok = true; } catch { /* Show the command for manual entry. */ }
     if (closed || signIn !== request) return;
     request.copied = ok;
-    tell(ok ? `Copied ${command}.` : `Clipboard unavailable. Type ${command} in Pi’s terminal.`);
+    tell(ok ? desk.tr(`Copied ${command}.`, `${command} 복사됨.`) : desk.tr(`Clipboard unavailable. Type ${command} in Pi’s terminal.`, `클립보드를 쓸 수 없습니다. Pi 터미널에 ${command} 명령을 입력하세요.`));
     draw();
   }
 
@@ -1822,7 +1826,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           if (samples.at(-1) !== percent) samples = [...samples.slice(-29), percent];
         }
         if (checking) switching = null;
-        if (picker && !currentModel(picker)) picker.error = "Session changed. Reopen to choose.";
+        if (picker && !currentModel(picker)) picker.error = desk.tr("Session changed. Reopen to choose.", "세션이 바뀌었습니다. 다시 열어 고르세요.");
         if (answer && answer.id !== row.confirmation?.id) answer = null;
         list.session = typeof row.pictures === "boolean" ? id : null;
         list.boot = row.boot;
@@ -2052,19 +2056,19 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     ask(title, [h("p.session-label", null, row.name || row.directory, h("small.quiet", null, id)), h("p", null, remove
       ? desk.tr("Close Pi and remove this chat and its draft. The session file is kept for recovery. Project files and agent records stay.")
       : desk.tr("Exit this Pi process, including its terminal. Saved history stays available in Pi’s session picker.")),
-      handed ? note("quiet", `Handoff saved in ${handed.name || handed.id}’s draft. Nothing was sent. Going back keeps that draft.`)
+      handed ? note("quiet", desk.tr(`Handoff saved in ${handed.name || handed.id}’s draft. Nothing was sent. Going back keeps that draft.`, `인계 내용을 ${handed.name || handed.id}의 초안에 저장했습니다. 보낸 것은 없습니다. 돌아가도 초안은 남습니다.`))
         : !remove && targets().length && messages().length ? button(desk.tr("Hand off before closing…"), () => {
           document.getElementById("ask").close();
           if (valid()) transfer((target) => finish(false, { boot, turn }, target), valid);
         }) : null].filter(Boolean),
     desk.tr(remove ? "Delete chat" : "Close session"), async () => {
-      if (!valid()) { box.r.said = "Session changed. Review it again."; draw(); return; }
+      if (!valid()) { box.r.said = desk.tr("Session changed. Review it again.", "세션이 바뀌었습니다. 다시 검토하세요."); draw(); return; }
       finishing = true;
       draw();
       try {
         const reply = await act(`${path}/${remove ? "delete" : "close"}`, { boot, turn });
         if (closed) return;
-        if (reply.result !== "closing") throw Error(reply.why || "Pi did not confirm shutdown.");
+        if (reply.result !== "closing") throw Error(reply.why || desk.tr("Pi did not confirm shutdown.", "Pi가 종료를 확인해 주지 않았습니다."));
         if (remove) box.discard();
         refresh("/sessions");
         if (!handed && (pane ?? split)?.remove()) return;
@@ -2073,7 +2077,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       } catch (e) {
         if (closed) return;
         finishing = false;
-        box.r.said = `Shutdown not confirmed. Check Pi. ${e.message}`;
+        box.r.said = desk.tr(`Shutdown not confirmed. Check Pi. ${e.message}`, `종료를 확인하지 못했습니다. Pi를 확인하세요. ${e.message}`);
         look(); draw();
       }
     });
@@ -2121,7 +2125,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   function modelButton() {
     const model = known(row.model), effort = known(row.effort);
     return h("button.model-pick", { type: "button", "data-key": "model-pick", onclick: openModel, "aria-haspopup": "dialog",
-      title: `${model} · effort ${effort}`, "aria-label": `Model ${model}, effort ${effort}` },
+      title: desk.tr(`${model} · effort ${effort}`, `${model} · 추론 수준 ${desk.tr(effort)}`), "aria-label": desk.tr(`Model ${model}, effort ${effort}`, `모델 ${model}, 추론 수준 ${desk.tr(effort)}`) },
       h("span.model-name", null, model.slice(model.indexOf("/") + 1)), effort !== "unknown" && h("span.model-effort", null, effort), icon("down"));
   }
 
@@ -2268,26 +2272,26 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const ids = live && Array.isArray(row.signins) ? row.signins.filter((id) => typeof id === "string" && /^[a-z][a-z0-9-]{0,63}$/.test(id)) : [];
     if (signIn.id && !ids.includes(signIn.id)) signIn = { id: "" };
     const command = signIn.id ? `/login ${signIn.id}` : "/login";
-    return h("div.login-panel", { "data-key": "login-panel", role: "region", "aria-label": "Sign in to Pi" },
+    return h("div.login-panel", { "data-key": "login-panel", role: "region", "aria-label": desk.tr("Sign in to Pi", "Pi에 로그인") },
       h("div.login-head", null,
-        h("b", null, "Sign in to Pi"),
-        h("span.quiet", null, "From Pi · not verified online"),
-        h("button.dismiss", { type: "button", title: "Close", "aria-label": "Close", onclick: () => { closeSignIn(); draw(); } }, icon("close"))),
+        h("b", null, desk.tr("Sign in to Pi", "Pi에 로그인")),
+        h("span.quiet", null, desk.tr("From Pi · not verified online", "Pi 제공 · 온라인 확인 안 함")),
+        h("button.dismiss", { type: "button", title: desk.tr("Close"), "aria-label": desk.tr("Close"), onclick: () => { closeSignIn(); draw(); } }, icon("close"))),
       h("div.login-summary", null,
-        h("span", null, h("span.quiet", null, "Provider: "), h("b", null, provider || "unknown")),
-        h("span", null, h("span.quiet", null, "Auth: "), h("b", null, auth || "unknown"))),
+        h("span", null, h("span.quiet", null, desk.tr("Provider: ", "제공자: ")), h("b", null, provider || desk.tr("unknown", "알 수 없음"))),
+        h("span", null, h("span.quiet", null, desk.tr("Auth: ", "인증: ")), h("b", null, auth || desk.tr("unknown", "알 수 없음")))),
       h("ol.login-steps", null,
-        h("li", null, "Open Pi’s own original host or SSH terminal (not the web Terminal)",
-          terminal ? [", e.g. ", h("code", null, `oms --session ${terminal}`)] : null, "."),
-        h("li", null, "Run ", h("code", null, command), ", choose ", h("b", null, "Sign in with an account"), " if asked, then ", h("code", null, "/model"), ".")),
+        h("li", null, desk.tr("Open Pi’s own original host or SSH terminal (not the web Terminal)", "Pi가 실행 중인 호스트의 터미널이나 SSH를 여세요(웹 터미널 아님)"),
+          terminal ? [desk.tr(", e.g. ", ", 예: "), h("code", null, `oms --session ${terminal}`)] : null, "."),
+        h("li", null, desk.tr("Run ", ""), h("code", null, command), desk.tr(", choose ", " 명령을 실행하고, 물어보면 "), h("b", null, "Sign in with an account"), desk.tr(" if asked, then ", "를 선택한 뒤 "), h("code", null, "/model"), desk.tr(".", "을 실행하세요."))),
       h("div.tools", null,
-        ids.length > 0 && h("select", { "aria-label": "OAuth provider", onchange: (e) => { signIn = { id: e.target.value }; draw(); } },
-          h("option", { value: "", selected: !signIn.id }, "Choose in Pi"),
-          ids.map((id) => h("option", { "data-key": id, value: id, selected: id === signIn.id }, id === "anthropic" ? "Claude · metered" : id))),
-        h("button", { type: "button", onclick: () => copyLogin(command) }, `${signIn.copied ? "Copied" : "Copy"} ${command}`),
-        signIn.copied === false && h("span.quiet", { role: "status" }, `Clipboard unavailable. Type ${command} in Pi’s terminal.`)),
-      (signIn.id === "anthropic" || (!signIn.id && provider === "anthropic" && ids.includes(provider))) && note("warn", "Claude in Pi bills extra usage per token, not your plan. Signing in does not enable paid requests. For plan use, delegate to Claude Code."),
-      h("p.quiet.login-note", null, "Do not paste login codes, tokens, or callback URLs here. Complete the browser or device sign-in directly with Pi."));
+        ids.length > 0 && h("select", { "aria-label": desk.tr("OAuth provider", "OAuth 제공자"), onchange: (e) => { signIn = { id: e.target.value }; draw(); } },
+          h("option", { value: "", selected: !signIn.id }, desk.tr("Choose in Pi", "Pi에서 선택")),
+          ids.map((id) => h("option", { "data-key": id, value: id, selected: id === signIn.id }, id === "anthropic" ? desk.tr("Claude · metered", "Claude · 사용량 과금") : id))),
+        h("button", { type: "button", onclick: () => copyLogin(command) }, desk.tr(`${signIn.copied ? "Copied" : "Copy"} ${command}`, `${command} ${signIn.copied ? "복사됨" : "복사"}`)),
+        signIn.copied === false && h("span.quiet", { role: "status" }, desk.tr(`Clipboard unavailable. Type ${command} in Pi’s terminal.`, `클립보드를 쓸 수 없습니다. Pi 터미널에 ${command} 명령을 입력하세요.`))),
+      (signIn.id === "anthropic" || (!signIn.id && provider === "anthropic" && ids.includes(provider))) && note("warn", desk.tr("Claude in Pi bills extra usage per token, not your plan. Signing in does not enable paid requests. For plan use, delegate to Claude Code.", "Pi의 Claude는 구독이 아니라 토큰당 추가 사용량으로 과금됩니다. 로그인해도 유료 요청은 켜지지 않습니다. 구독으로 쓰려면 Claude Code에 위임하세요.")),
+      h("p.quiet.login-note", null, desk.tr("Do not paste login codes, tokens, or callback URLs here. Complete the browser or device sign-in directly with Pi.", "로그인 코드, 토큰, 콜백 URL을 여기에 붙여 넣지 마세요. 브라우저나 기기 로그인은 Pi에서 직접 마치세요.")));
   }
 
   function goalStrip(g) {
@@ -2345,10 +2349,10 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       error?.kind === "network" && note("warn", desk.tr("Connection lost · check delivery before retrying.", "연결이 끊겼습니다. 다시 보내기 전에 전송 여부를 확인하세요."), button(desk.tr("Connection check"), diagnostics)),
       focus && button(desk.tr("Exit focus"), toggleFocus),
       switchNote && note("warn", switchNote, " ", button("Dismiss", () => { switchNote = null; draw(); })),
-      switching === "refreshing" && error && note("warn", "Checking the active model… ", button("Refresh", () => look())),
+      switching === "refreshing" && error && note("warn", desk.tr("Checking the active model… ", "사용 중인 모델 확인 중… "), button("Refresh", () => look())),
       resume && sessions(),
       (opening.busy || opening.said) && opening.told({}, "open"),
-      side.saving && note("quiet", "Preparing download…"),
+      side.saving && note("quiet", desk.tr("Preparing download…", "다운로드 준비 중…")),
       side.notice && note("warn", side.notice, " ", button("Dismiss", () => { side.notice = null; draw(); })),
       signIn && loginPanel(),
       h("div", { "data-key": "why" },
@@ -2362,7 +2366,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         read && note("quiet", desk.tr("This login only reads. ", "읽기 전용 로그인입니다. "), h("code", null, "oms web link --control"), desk.tr(" prints one that may write.", " 명령으로 쓰기용 링크를 만드세요."))),
       // No height of its own: the list lies over what stands above the field.
       read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && !switching && suggestions()),
-      read === false && box.render({ label: "Message to Pi", hint: desk.tr("Ask"), off: finishing || gone() || row.twice || !!switching || replaced || !!stale, when: () => (row.state === "working" ? when : "now"), actions, name: desk.tr(box.enqueue || (row.state === "working" && when === "after") ? "Queue" : "Send"), sees: row.pictures ?? null }),
+      read === false && box.render({ label: desk.tr("Message to Pi", "Pi에게 보낼 메시지"), hint: desk.tr("Ask"), off: finishing || gone() || row.twice || !!switching || replaced || !!stale, when: () => (row.state === "working" ? when : "now"), actions, name: desk.tr(box.enqueue || (row.state === "working" && when === "after") ? "Queue" : "Send"), sees: row.pictures ?? null }),
       read === false && row.selectable && h("div.model-picker", { id: localId("model-picker"), "data-key": "model-picker", popover: "auto", role: "dialog", "aria-label": desk.tr('Model and effort', '모델 및 추론 수준'),
         onbeforetoggle: (e) => { if (e.newState === "closed") { picker = null; if (!closed) draw(); } } },
         h("b", null, desk.tr("Model & effort")), choices(picker)));
@@ -2390,16 +2394,16 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       type: 'button', 'data-key': glyph, popovertarget: localId('about'), popovertargetaction: 'hide', onclick: menuAction(action), ...attrs,
     }, icon(glyph), desk.tr(label));
     return h("div.top", { "data-key": "top" },
-      h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name || number ? null : "Conversation" }, number && `${number} · `, name),
-        row && h("button.down", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: catchUp ? desk.tr("Since last visit") : "About this conversation", "aria-label": "About this conversation", "aria-description": catchUp ? desk.tr("Since last visit") : null },
+      h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name || number ? null : desk.tr("Conversation", "대화") }, number && `${number} · `, name),
+        row && h("button.down", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: catchUp ? desk.tr("Since last visit") : desk.tr("About this conversation", "대화 메뉴"), "aria-label": desk.tr("About this conversation", "대화 메뉴"), "aria-description": catchUp ? desk.tr("Since last visit") : null },
           catchUp ? h("span.visit-dot", { "aria-hidden": "true" }, icon(name ? "down" : "more")) : icon(name ? "down" : "more")),
         row && standing(), plan && h('small.pane-plan', { title: plan }, plan)),
       row && reads() === false && modelButton(),
-      ctx && h("button.context", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: detail, "aria-label": `Context: ${detail}` },
+      ctx && h("button.context", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: detail, "aria-label": desk.tr(`Context: ${detail}`, `컨텍스트: ${detail}`) },
         percent !== null && h("progress", { max: 100, value: Math.min(100, percent), "aria-hidden": "true" }),
         percent === null ? "CTX ?" : `CTX ${percent}%`),
       row?.boot && !row.twice && !split && !pane && h('button.open-split', { type: 'button', title: desk.tr('Add pane', '창 추가'), 'aria-label': desk.tr('Add pane', '창 추가'), 'aria-haspopup': 'dialog', onclick: addPane }, icon('plus')),
-      row && h("button.find-chat", { type: "button", title: "Find in conversation · Ctrl/⌘ Shift F", "aria-label": "Find in conversation", onclick: findText }, icon("search")),
+      row && h("button.find-chat", { type: "button", title: `${desk.tr("Find in conversation")} · Ctrl/⌘ Shift F`, "aria-label": desk.tr("Find in conversation"), onclick: findText }, icon("search")),
       row && (split || pane ? h('button.agent-shortcut', { type:'button', 'data-tab':'agents', title:desk.tr('Agents'), 'aria-label':desk.tr('Agents'), onclick:() => panel('agents') }, icon('agents')) : !side.open && side.tabs(active(), panel)),
       cell && h("button.split-expand", { type: "button", draggable: 'true', title: desk.tr('Drag to an edge to split, center for tabs · Click to focus', '상하좌우로 끌어 분할 · 가운데로 끌어 탭 · 클릭해 확대'), "aria-label": desk.tr("Focus conversation", "대화에 집중"), "aria-pressed": String(cell.focused()), onclick: cell.expand }, "⛶"),
       cell && !split?.solo() && h("button.split-remove", { type: "button", "aria-label": desk.tr(`Remove ${cell.label} from split`, `분할에서 ${cell.label} 빼기`), onclick: cell.remove }, "×"),
@@ -2539,7 +2543,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         h("div", { "data-key": "early" }, row && earlier && (paged
           ? [note("bad", desk.tr("Could not load what was before: ", "이전 대화를 불러오지 못했습니다: "), paged.message, "."), button("Retry earlier messages", page)]
           : paging && h('span.history-loading', { role: 'status' }, desk.tr('Loading…')))),
-        h("div", { "data-key": "list", "data-slot": "talk", role: "region", "aria-label": "Conversation" }),
+        h("div", { "data-key": "list", "data-slot": "talk", role: "region", "aria-label": desk.tr("Conversation", "대화") }),
         apart && advanceError && h("div.failed", null, note("warn", advanceError), button(desk.tr("Retry"), () => { advanceError = null; newer(); draw(); })),
         h("div.mines", { "data-key": "mine" }, (row || gone()) && box.messages({ idle: row?.state === "idle", off: !writable() || box.off, closed: gone() })),
         h("div", { "data-key": "failed" }, failed || (!row && h("p.note.quiet.skeleton", { role: "status" }, desk.tr("Loading…"))),

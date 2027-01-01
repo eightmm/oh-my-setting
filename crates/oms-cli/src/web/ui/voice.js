@@ -66,7 +66,7 @@ export class Voice {
             next = i + 1;
             if (!text.trim()) continue;
             heard = true;
-            if (!this.append(text.trim())) return this.fail(`Dictation would exceed ${this.limit / 1024} KiB.`);
+            if (!this.append(text.trim())) return this.fail(tr(`Dictation would exceed ${this.limit / 1024} KiB.`, `받아쓴 글을 넣으면 ${this.limit / 1024} KiB를 넘습니다.`));
           } else pending = `${pending} ${text.trim()}`.trim();
         }
         this.interim = pending;

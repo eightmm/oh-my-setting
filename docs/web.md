@@ -151,7 +151,8 @@ A logout also removes from the browser what you wrote and did not send.
 
 A login at `127.0.0.1` also empties the cache of the browser, of every site. A full one can hold the
 login for a while. A login through Tailscale leaves the cache alone, as a phone would hold it too
-long.
+long. The browser keeps the files that make up the page and asks at each visit whether they changed;
+it keeps no answer of the API.
 
 ## Letting it act
 
@@ -1402,9 +1403,9 @@ patch that waits or a login that is needed: for those look into the inbox.
 
 ## Limits
 
-16 logins are kept, here and through Tailscale together: one more ends the oldest. 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
+16 logins are kept, here and through Tailscale together: one more ends the oldest. 128 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
 and 8 agents or conversations that are followed at once; more get "busy". Of connections without a login
-the oldest ends when a 49th comes, here and through Tailscale each. 4 actions are under way at
+the oldest ends when a 193rd comes, here and through Tailscale each. 4 actions are under way at
 once and 30 begin within a minute, and 4 downloads run at once; pictures wait for their turn. A picture that is sent has up to 3 MiB. A worker's text report is cut after 256 KiB, and
 of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 `oms result ID --patch` print all of it.

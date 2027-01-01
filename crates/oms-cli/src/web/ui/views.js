@@ -509,7 +509,7 @@ function runList(id, draw, saved, remember) {
             h('p.quiet', null, runs.has(origin) ? tr('The previous run no longer matches these filters.', '이전 실행이 현재 필터와 일치하지 않습니다.')
               : tr(`Previous run not found in ${count(rows.length)} loaded.`, `불러온 ${count(rows.length)}건에서 이전 실행을 찾지 못했습니다.`)), olderButton),
           visible.length ? h("div.rows", null, visible.map(runRow)) : !origin && empty(runQuery.trim() ? tr('No matching runs loaded.', '불러온 실행 중 일치하는 항목이 없습니다.') : tr("No failures in the loaded runs.", "불러온 기록에 실패한 실행이 없습니다.")),
-          error && note("bad", "Could not load older runs: ", error.message, "."),
+          error && note("bad", tr("Could not load older runs: ", "이전 실행을 불러오지 못했습니다: "), error.message, "."),
           !origin && olderButton);
       });
     },
@@ -535,21 +535,21 @@ function inUse(p, talks) {
 /// Pinning a project, leaving it out of the list, and listing it again.
 function listing(p, actions) {
   if (reads() !== false) return null;
-  const [verb, word, yes, meanwhile] = p.archived ? ["unarchive", "Restore to the list\u2026", "Restore project", "Restoring it\u2026"]
-    : ["archive", "Archive\u2026", "Archive project", "Archiving it\u2026"];
+  const [verb, word, yes, meanwhile] = p.archived ? ["unarchive", tr("Restore to the list\u2026", "목록으로 복원\u2026"), tr("Restore project", "프로젝트 복원"), tr("Restoring it\u2026", "복원 중\u2026")]
+    : ["archive", tr("Archive\u2026", "보관\u2026"), tr("Archive project", "프로젝트 보관"), tr("Archiving it\u2026", "보관 중\u2026")];
   const talks = use("/sessions").data;
   const why = !p.archived && talks ? inUse(p, talks) : null;
   const change = async (op, action, progress) => {
-    const done = { pinned: "Pinned to the top of the project list.", unpinned: "Unpinned.", archived: "Archived. Nothing was deleted or stopped.",
-      restored: "Restored to the list.", already: "It was so already; nothing was changed." };
-    await actions.send("list", action, progress, op, {}, ({ result }) => Object.hasOwn(done, result) ? ["good", done[result]] : ["warn", "Check the project list."]);
+    const done = { pinned: tr("Pinned to the top of the project list.", "프로젝트 목록 맨 위에 고정했습니다."), unpinned: tr("Unpinned.", "고정을 풀었습니다."), archived: tr("Archived. Nothing was deleted or stopped.", "보관했습니다. 삭제하거나 멈춘 것은 없습니다."),
+      restored: tr("Restored to the list.", "목록으로 복원했습니다."), already: tr("It was so already; nothing was changed.", "이미 그 상태라 바뀐 것이 없습니다.") };
+    await actions.send("list", action, progress, op, {}, ({ result }) => Object.hasOwn(done, result) ? ["good", done[result]] : ["warn", tr("Check the project list.", "프로젝트 목록을 확인하세요.")]);
     refresh("/projects");
     refresh("/projects?all=1");
   };
-  const pin = () => p.pinned ? change("unpin", "Unpin", "Unpinning…") : change("pin", "Pin", "Pinning…");
+  const pin = () => p.pinned ? change("unpin", tr("Unpin", "고정 해제"), tr("Unpinning…", "고정 해제 중…")) : change("pin", tr("Pin", "고정"), tr("Pinning…", "고정 중…"));
   const go = () => change(verb, yes, meanwhile);
-  const question = () => ask(p.archived ? `Restore ${known(p.name)} to the list?` : `Archive ${known(p.name)}?`, [
-    h("p", null, p.archived ? "It is listed again." : "It is left out of the project list and the overview. No file or run is deleted and nothing is stopped. You can restore it from this page."),
+  const question = () => ask(tr(p.archived ? `Restore ${known(p.name)} to the list?` : `Archive ${known(p.name)}?`, p.archived ? `${known(p.name)}을(를) 목록으로 복원할까요?` : `${known(p.name)}을(를) 보관할까요?`), [
+    h("p", null, p.archived ? tr("It is listed again.", "목록에 다시 나타납니다.") : tr("It is left out of the project list and the overview. No file or run is deleted and nothing is stopped. You can restore it from this page.", "프로젝트 목록과 개요에서 빠집니다. 파일이나 실행을 지우거나 멈추지 않으며, 이 페이지에서 복원할 수 있습니다.")),
   ], yes, go);
   return section(tr('Project list', '프로젝트 목록'),
     h('div.tools.project-list-actions', null,
@@ -602,7 +602,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
     return [
       mine.length > 0 && projectChats(id, d.sessions, mine),
       old.map(unreached),
-      rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at), ". No Pi answers there."))),
+      rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), tr(` ${some(s.terminals, "terminal")}, used `, ` 터미널 ${count(s.terminals)}개, 마지막 사용 `), when(s.used_at), tr(". No Pi answers there.", ". 응답하는 Pi가 없습니다.")))),
       none && !canOpen && empty(tr('None open.', '열린 세션이 없습니다.')),
       canOpen && h('div.tools', null, none && h('span.quiet', null, tr('None open.', '열린 세션이 없습니다.')), fresh ? button(tr("New session…", "새 세션…"), () => opening.fresh(p, go), opening.busy)
         : button(tr("Open Pi here…", "여기서 Pi 열기…"), () => opening.ask(p, go), opening.busy)),
@@ -615,8 +615,8 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
     up: () => "#/projects",
     render() {
       const r = use(`/projects/${encodeURIComponent(id)}`);
-      if (unheard(r)) return [title("Project ", h("code", null, id)), note("warn", "OMS knows no project with this id."),
-        h("a", { href: "#/projects" }, "Go to the projects")];
+      if (unheard(r)) return [title("Project ", h("code", null, id)), note("warn", tr("OMS knows no project with this id.", "이 ID의 프로젝트가 없습니다.")),
+        h("a", { href: "#/projects" }, tr("Go to the projects", "프로젝트 목록으로"))];
       if (r.data) name = String(known(r.data.project.name));
       return [title(name, r.data && flags(r.data.project), taken(r.data), tile(id, name)), part(r, ({ project: p }) => {
         const waits = use("/inbox");
@@ -647,9 +647,9 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
           ], "wide")),
           p.waiting || mine.length ? section("Needs you", null, part(waits, () => (mine.length ? [
             h("div.rows", null, mine.map((i) => waitingRow({ ...i, task: i.task ?? aim(i) }, false))),
-            reads() && h("p.note.quiet", null, "To decide, open the Agent Hub with /oms in Pi, in this project."),
-            cut && mine.length < p.waiting && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
-          ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
+            reads() && h("p.note.quiet", null, tr("To decide, open the Agent Hub with /oms in Pi, in this project.", "결정하려면 이 프로젝트의 Pi에서 /oms로 Agent Hub를 여세요.")),
+            cut && mine.length < p.waiting && note("warn", tr(`This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`, `받은 편지함에는 전체 ${count(waits.data.total)}건 중 ${count(waits.data.items.length)}건만 표시됩니다. 이 프로젝트에서 결정이 필요한 항목은 모두 ${count(p.waiting)}건입니다.`)),
+          ] : empty(tr(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`, `결정이 필요한 항목이 ${count(p.waiting)}건 있지만 오래되어 받은 편지함에는 표시되지 않습니다. Pi에서 /oms로 확인하세요.`))))) : null,
           talks(p),
           runs.length > 0 && section("At work", null, h("div.rows", null, runs.map((w) => liveRow(w)))),
           goals(id, p.root),

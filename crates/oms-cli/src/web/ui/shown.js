@@ -15,17 +15,17 @@ export const MOST = 6;
 /// Files at the one line of some steps.
 const FEW = 4;
 
-const KINDS = { picture: "Picture", pdf: "PDF" };
+const KINDS = { picture: ["Picture", "그림"], pdf: ["PDF"] };
 export const mediaURL = (f) => `${BASE}/shown/${f.id}?at=${f.at}`;
 const open = (href, ...body) => h("a", { href, target: "_blank", rel: "noopener" }, ...body);
 const bytes = (n) => `${short(n)}B`;
 
 /// A file by its name; one that no browser shows is saved.
 export const chip = (f) => {
-  const label = [h("b", null, f.name), " ", h("span.quiet", null, `${KINDS[f.kind] ?? "File"}, ${bytes(f.size)}`)];
+  const label = [h("b", null, f.name), " ", h("span.quiet", null, `${tr(...(KINDS[f.kind] ?? ["File", "파일"]))}, ${bytes(f.size)}`)];
   return f.kind === "picture" ? pictureLink(mediaURL(f), f.name, label) : open(mediaURL(f), ...label);
 };
-export const chips = (files) => h("div.named", null, files.slice(0, FEW).map(chip), files.length > FEW && h("span.quiet", null, `and ${count(files.length - FEW)} more`));
+export const chips = (files) => h("div.named", null, files.slice(0, FEW).map(chip), files.length > FEW && h("span.quiet", null, tr(`and ${count(files.length - FEW)} more`, `외 ${count(files.length - FEW)}개`)));
 
 // Android can hand a new window to a custom tab, where the API navigation is
 // no longer same-origin. Keep the image inside the authenticated page instead.
@@ -105,7 +105,7 @@ export function pictureLink(src, label, body, always = false) {
 const image = (src, alt, f, always) => pictureLink(src, alt, h("img", { src, alt, loading: "lazy", width: f?.width, height: f?.height }), always);
 
 /// What a text names: pictures to be seen, and the others by their names.
-const save = (f) => h("a.save-file", { href: mediaURL(f), download: f.name, "aria-label": `Download ${f.name}` }, "Download");
+const save = (f) => h("a.save-file", { href: mediaURL(f), download: f.name, "aria-label": tr(`Download ${f.name}`, `${f.name} 다운로드`) }, tr("Download", "다운로드"));
 export function named(files, downloads = true) {
   if (!files?.length) return null;
   const pictures = files.filter((f) => f.kind === "picture");
@@ -132,26 +132,26 @@ export const added = (pictures, away) => pictures?.length > 0 && h("div.added", 
   h("figure", { "data-key": p.id },
     p.name ? h("figcaption.attached", null, h("b", { title: p.name }, p.name), h("span.quiet", null, bytes(p.size)))
       : enlarge(p, n),
-    away && h("button", { type: "button", "aria-label": `Take ${p.name ? "file" : "picture"} ${n + 1} away`, onclick: (e) => away(p, e) }, "\u00d7"))));
+    away && h("button", { type: "button", "aria-label": tr(`Take ${p.name ? "file" : "picture"} ${n + 1} away`, `${p.name ? "파일" : "사진"} ${n + 1} 빼기`), onclick: (e) => away(p, e) }, "\u00d7"))));
 
 /// Gives a picture of the user to OMS, drawn anew: smaller, and without the place where a phone took
 /// it.
 export async function give(file) {
   if (!file.type.startsWith("image/")) {
     const { name, size } = file;
-    if (!size || size > 8 * 1024 * 1024) throw Error("Choose a non-empty file up to 8 MiB");
-    if (!name.trim() || /[\\/\x00-\x1f\x7f]/.test(name) || new TextEncoder().encode(name).length > 255) throw Error("Choose a shorter, plain file name");
+    if (!size || size > 8 * 1024 * 1024) throw Error(tr("Choose a non-empty file up to 8 MiB", "비어 있지 않은 8 MiB 이하 파일을 고르세요"));
+    if (!name.trim() || /[\\/\x00-\x1f\x7f]/.test(name) || new TextEncoder().encode(name).length > 255) throw Error(tr("Choose a shorter, plain file name", "더 짧고 단순한 파일 이름을 쓰세요"));
     const { id } = await send("/attachments", file.slice(0, size, "application/octet-stream"));
-    if (!/^[a-f0-9]{32}\.bin$/.test(id)) throw Error("The file receipt could not be read");
+    if (!/^[a-f0-9]{32}\.bin$/.test(id)) throw Error(tr("The file receipt could not be read", "파일 접수 결과를 읽지 못했습니다"));
     return { id, name, size };
   }
   let from;
-  try { from = await createImageBitmap(file); } catch { throw new Error(`${file.name || "it"} is no picture that this browser can read`); }
+  try { from = await createImageBitmap(file); } catch { throw new Error(tr(`${file.name || "it"} is no picture that this browser can read`, `이 브라우저에서 읽을 수 없는 사진입니다: ${file.name || "이름 없음"}`)); }
   const by = Math.min(1, SIDE / Math.max(from.width, from.height));
   const to = document.createElement("canvas");
   [to.width, to.height] = [from.width, from.height].map((n) => Math.max(1, Math.round(n * by)));
   const pen = to.getContext("2d");
-  const drawn = (type, quality) => new Promise((done, not) => to.toBlob((b) => (b ? done(b) : not(new Error("the browser could not draw it"))), type, quality));
+  const drawn = (type, quality) => new Promise((done, not) => to.toBlob((b) => (b ? done(b) : not(new Error(tr("the browser could not draw it", "브라우저가 그리지 못했습니다")))), type, quality));
   try { pen.drawImage(from, 0, 0, to.width, to.height); }
   finally { from.close(); }
   let out = file.type === "image/jpeg" ? null : await drawn("image/png");

@@ -395,6 +395,7 @@ input[type="search"] { width: 260px; }
 .home section > .title { gap: 8px; margin-bottom: 8px; }
 .home section > .title > a { margin-left: auto; font-size: 13px; text-decoration: none; }
 .home section > .title > a:hover { text-decoration: underline; }
+@media (max-width: 1000px) { .home section > .title > a { padding: 11px 0 11px 14px; margin-block: -11px; } }
 .home .first .title h2 { display: flex; gap: 8px; align-items: center; }
 .home .first .title h2::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
 .home .today .tools { gap: 8px; }
@@ -1877,7 +1878,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
 }
 
 @media (max-width: 700px) {
-  input, select, textarea { font-size: 16px; }
+  input, select, textarea, .find-tools select, .review-nav select, #desk .task-board select { font-size: 16px; }
   input[type="search"] { width: 100%; }
   section { margin-top: 26px; }
   .home > header h1 { font-size: 23px; line-height: 29px; }

@@ -101,6 +101,14 @@ const { diff } = await import(new URL("diff.js", ui));
 const { talk } = await import(new URL("talk.js", ui));
 const { Console, resources, outcomes } = await import(new URL("console.js", ui));
 const { diffPairs, reviewHunks } = await import(new URL("studio.js", ui));
+test("the page asks at once for every module it starts with", () => {
+  const read = (name) => readFileSync(new URL(`../crates/oms-cli/src/web/ui/${name}`, import.meta.url), "utf8");
+  const needed = new Set(["app.js"]);
+  for (const name of needed) for (const [, next] of read(name).matchAll(/^(?:import|export)\b[^;]*?from ["']\.\/([^"']+)["']/gm)) needed.add(next);
+  const asked = [...read("index.html").matchAll(/(?:modulepreload" href|module" src)="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(asked.toSorted(), [...needed].toSorted());
+});
+
 test("Git review keeps file headers and hunk boundaries separate from quoted patch text", () => {
   const hunks = reviewHunks("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-a\n+diff --git a/x b/x\n@@ -8,2 +8,2 @@ name\n keep\n-old\n+new\ndiff --git a/b b/b\n@@ -0,0 +1 @@\n+한글");
   assert.equal(hunks.length, 3);

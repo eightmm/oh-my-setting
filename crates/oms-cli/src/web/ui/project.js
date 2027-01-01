@@ -12,13 +12,13 @@ const at = (id, what) => `/projects/${encodeURIComponent(id)}/${what}`;
 export function checkout(p) {
   if (p.presence !== "here" || p.replaced) return null;
   return part(use(at(p.id, "checkout")), ({ checkout: c, bare }) => {
-    if (!c) return "unknown";
-    if (bare) return "no files of its own: a bare Git repository";
-    if (!c.name) return "no Git repository";
-    const all = [[c.changed, "changed"], [c.staged, "of them staged"], [c.conflicts, "of them in conflict"], [c.untracked, "untracked"]].filter(([n]) => n);
-    return [c.branch ? h("b", null, c.branch) : "no branch", c.commit ? [" at ", h("code", null, c.commit)] : ", no commit yet",
-      c.ahead + c.behind > 0 && `, ${count(c.ahead)} ahead of and ${count(c.behind)} behind its upstream as last fetched`,
-      h("div.quiet", null, all.length ? `${all.map(([n, what]) => `${count(n)} ${what}`).join(", ")}${c.changed && c.added === null ? " (lines not counted)" : c.added + c.deleted ? ` (+${count(c.added)} \u2212${count(c.deleted)})` : ""}` : "nothing changed")];
+    if (!c) return tr("unknown");
+    if (bare) return tr("no files of its own: a bare Git repository", "파일이 없는 bare Git 저장소");
+    if (!c.name) return tr("no Git repository", "Git 저장소 아님");
+    const all = [[c.changed, "changed", "변경"], [c.staged, "of them staged", "그중 스테이징"], [c.conflicts, "of them in conflict", "그중 충돌"], [c.untracked, "untracked", "추적 안 함"]].filter(([n]) => n);
+    return [c.branch ? h("b", null, c.branch) : tr("no branch", "브랜치 없음"), c.commit ? [tr(" at ", " · "), h("code", null, c.commit)] : tr(", no commit yet", " · 커밋 없음"),
+      c.ahead + c.behind > 0 && tr(`, ${count(c.ahead)} ahead of and ${count(c.behind)} behind its upstream as last fetched`, ` · 마지막으로 가져온 업스트림보다 ${count(c.ahead)}개 앞, ${count(c.behind)}개 뒤`),
+      h("div.quiet", null, all.length ? `${all.map(([n, what, ko]) => tr(`${count(n)} ${what}`, `${ko} ${count(n)}개`)).join(", ")}${c.changed && c.added === null ? tr(" (lines not counted)", " (줄 수 미집계)") : c.added + c.deleted ? ` (+${count(c.added)} \u2212${count(c.deleted)})` : ""}` : tr("nothing changed", "변경 없음"))];
   });
 }
 
@@ -84,16 +84,17 @@ export function goals(id, root, compact = false) {
   }));
 }
 
-const DID = { turn: "a turn of Pi", undo: "taken back", apply: "a patch put in" };
-const what = (c) => c.label || "no words with it";
-const named = (c) => [c.files.join(", "), c.total > c.files.length && ` and ${count(c.total - c.files.length)} more`];
+const DID = { turn: ["a turn of Pi", "Pi의 작업"], undo: ["taken back", "되돌림"], apply: ["a patch put in", "패치 적용"] };
+const did = (c) => (DID[c.kind] ? tr(...DID[c.kind]) : known(c.kind));
+const what = (c) => c.label || tr("no words with it", "설명 없음");
+const named = (c) => [c.files.join(", "), c.total > c.files.length && tr(` and ${count(c.total - c.files.length)} more`, ` 외 ${count(c.total - c.files.length)}개`)];
 /// Of a change of its own, or of a run.
 const source = (c) => c.of && (/^r/.test(c.of) ? h("a", { href: to.run(c.of) }, h("code", null, c.of)) : h("code", null, c.of));
 
 const changed = (id, root) => (c) => h("li", { "data-key": c.id },
   c.gone !== false ? what(c) : h("a", { href: to.change(id, c.id) }, what(c)),
-  h("div.quiet", null, DID[c.kind] || known(c.kind), c.of && [" of ", source(c)], ", ", when(c.at), ", ", some(c.total, "file"), c.total > 0 && [": ", named(c)],
-    c.directory !== root && [", in ", h("code", null, known(c.directory))], c.gone ? ". Its text is gone" : c.gone === null && ". It cannot be read while the directory of the project is not there"));
+  h("div.quiet", null, did(c), c.of && [tr(" of ", " · "), source(c)], ", ", when(c.at), ", ", tr(some(c.total, "file"), `파일 ${count(c.total)}개`), c.total > 0 && [": ", named(c)],
+    c.directory !== root && [tr(", in ", " · 폴더 "), h("code", null, known(c.directory))], c.gone ? tr(". Its text is gone", ". 내용이 남아 있지 않습니다") : c.gone === null && tr(". It cannot be read while the directory of the project is not there", ". 프로젝트 폴더가 없어 읽을 수 없습니다")));
 
 // Keep the disclosure open across live updates and a trip to the detail page.
 export function journal(key, glyph, label, amount, recent, hint, tools, ...children) {
@@ -135,7 +136,7 @@ export function changes(id, root, compact = false, search) {
       search && h('div.tools', null, search.field, h('small.quiet', { role: 'status' }, tr(`${count(shown.length)} of ${count(all.length)} loaded`, `불러온 ${count(all.length)}건 중 ${count(shown.length)}건`))),
       shown.length ? list(shown.slice(0, limit)) : empty(tr('No matching changes loaded.', '불러온 변경 사항 중 일치하는 항목이 없습니다.')),
       shown.length > limit && h("details", null, h("summary", null, tr(`${count(shown.length - FEW)} before`, `이전 변경 ${count(shown.length - FEW)}개`)), list(shown.slice(FEW))),
-      total > all.length && empty(`The last ${count(all.length)} of ${count(total)}.`));
+      total > all.length && empty(tr(`The last ${count(all.length)} of ${count(total)}.`, `전체 ${count(total)}개 중 최근 ${count(all.length)}개입니다.`)));
   });
 }
 
@@ -146,7 +147,7 @@ export function change(id, name, draw, visitSession) {
   async function undo(got, dry_run) {
     if (closed || busy || reads() !== false || shown?.got !== got) return;
     busy = true;
-    status = note("quiet", dry_run ? "Checking for conflicts…" : "Undoing…");
+    status = note("quiet", dry_run ? tr("Checking for conflicts…", "충돌 확인 중…") : tr("Undoing…", "되돌리는 중…"));
     draw();
     try {
       const done = await act(at(id, "undo"), { change: name, tree: got.tree, before: got.before, dry_run });
@@ -154,14 +155,14 @@ export function change(id, name, draw, visitSession) {
       if (shown?.got !== got) { busy = false; draw(); return; }
       if (dry_run && done.result === "fits") {
         status = null;
-        ask("Undo this change?", [h("p", null, "Reverse the reviewed diff in ", h("code", null, done.directory), ". No commit will be made. OMS records a new checkpoint."),
-          h("p", null, got.files.map((f) => f.path).join(", "))], "Undo change", () => undo(got, false));
-      } else if (done.result === "already") status = note("quiet", "The change is already absent.");
+        ask(tr("Undo this change?", "이 변경을 되돌릴까요?"), [h("p", null, tr("Reverse the reviewed diff in ", ""), h("code", null, done.directory), tr(". No commit will be made. OMS records a new checkpoint.", " 폴더에서, 검토한 변경을 되돌립니다. 커밋은 만들지 않으며 OMS가 새 체크포인트를 기록합니다.")),
+          h("p", null, got.files.map((f) => f.path).join(", "))], tr("Undo change", "변경 되돌리기"), () => undo(got, false));
+      } else if (done.result === "already") status = note("quiet", tr("The change is already absent.", "이미 되돌려진 변경입니다."));
       else if (done.result === "undone") {
-        status = note("good", "Change undone. See project changes for the reverse checkpoint.");
+        status = note("good", tr("Change undone. See project changes for the reverse checkpoint.", "변경을 되돌렸습니다. 되돌린 내용을 기록한 새 체크포인트는 프로젝트의 변경 사항에서 확인하세요."));
         refresh(at(id, "changes"));
-      } else status = note("warn", "Undo not confirmed. Check the files.");
-    } catch (e) { status = note("warn", e.message, dry_run ? "" : " Check the files before retrying."); }
+      } else status = note("warn", tr("Undo not confirmed. Check the files.", "되돌리기를 확인하지 못했습니다. 파일을 확인하세요."));
+    } catch (e) { status = note("warn", e.message, dry_run ? "" : tr(" Check the files before retrying.", " 다시 시도하기 전에 파일을 확인하세요.")); }
     busy = false;
     if (!closed) draw();
   }
@@ -185,7 +186,7 @@ export function change(id, name, draw, visitSession) {
     up: () => to.project(id),
     render() {
       const r = use(path);
-      if (unheard(r)) return [title("Change"), note("warn", "OMS keeps no such change of this project any more."), h("a", { href: to.project(id) }, "Go to the project")];
+      if (unheard(r)) return [title("Change"), note("warn", tr("OMS keeps no such change of this project any more.", "이 프로젝트의 해당 변경 기록이 더는 없습니다.")), h("a", { href: to.project(id) }, tr("Go to the project", "프로젝트로"))];
       if (r.data && checked !== r.data) {
         if (shown && JSON.stringify(shown.got) !== JSON.stringify(r.data)) {
           shown = null;
@@ -194,17 +195,17 @@ export function change(id, name, draw, visitSession) {
         checked = r.data;
       }
       return [title(r.data ? what(r.data.change) : "Change"), part(r, ({ change: c }) => [
-        note("quiet", "What was changed then; the files can be different now.", !r.data.before && " To take it back, ask Pi."),
+        note("quiet", tr("What was changed then; the files can be different now.", "당시 바뀐 내용입니다. 지금 파일은 다를 수 있습니다."), !r.data.before && tr(" To take it back, ask Pi.", " 되돌리려면 Pi에 요청하세요.")),
         facts([
           [tr('Recording session', '기록한 세션'), recording(c)],
-          ["Came of", [DID[c.kind] || known(c.kind), c.of && [" of ", source(c)]], "출처"],
+          ["Came of", [did(c), c.of && [tr(" of ", " · "), source(c)]], "출처"],
           ["When", when(c.at), "시각"],
           ["Kept until", c.kept_until && stamp(c.kept_until), "보관 기한"],
           ["Not in it", c.left_out.length > 0 && h("ul.plain", null, c.left_out.map((f) => h("li", null, h("code", null, f)))), "제외된 파일"],
         ], "wide"),
-        r.data.redacted && note("quiet", "Keys that OMS recognizes are left out here."),
+        r.data.redacted && note("quiet", tr("Keys that OMS recognizes are left out here.", "OMS가 알아본 키는 여기서 뺐습니다.")),
         h("div", { "data-slot": "patch" }),
-        reads() === false && (r.data.before ? [button("Check undo…", () => undo(shown?.got, true), busy), status] : note("quiet", "Browser undo needs a complete text diff in the main worktree. Review other changes in Pi.")),
+        reads() === false && (r.data.before ? [button("Check undo…", () => undo(shown?.got, true), busy), status] : note("quiet", tr("Browser undo needs a complete text diff in the main worktree. Review other changes in Pi.", "브라우저에서 되돌리려면 기본 작업 폴더의 전체 텍스트 diff가 필요합니다. 다른 변경은 Pi에서 검토하세요."))),
       ])];
     },
     drawn(main) {

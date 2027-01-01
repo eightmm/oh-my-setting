@@ -261,7 +261,7 @@ const join = (a, b) => (a.trim() ? `${a}\n\n${b}` : b);
 
 // ---- What is said of a message
 
-const sentence = (why) => String(why ?? "for no reason that was told").replace(/[.\s]+$/, "");
+const sentence = (why) => String(why ?? tr("for no reason that was told", "이유를 알 수 없음")).replace(/[.\s]+$/, "");
 const AGAIN = "If you send it once more, it may arrive twice.";
 
 /// Its tone and words, and what can be done: `again` sends the same one, `back` makes a new one of it.
@@ -283,11 +283,11 @@ function said(m, idle, closed = false) {
       `전달 여부를 확인할 수 없습니다. ${reason ? `마지막 시도는 전송되지 않았습니다${reason}. ` : ""}‘다시 전송’은 같은 메시지 ID로 재시도합니다.`), "again"]
       : ["quiet", tr("No answer came. Looking whether it arrived…", "응답이 없어 전달 여부를 확인 중입니다…")];
     // Of a worker.
-    case "queued": return ["quiet", "Kept for its prompt, which has not been sent yet."];
-    case "in_prompt": return ["good", "It is in the worker's prompt."];
-    case "sent": return ["quiet", "Given to the worker. It has not shown that it read it."];
-    case "acknowledged": return ["good", "The worker took it in."];
-    default: return ["warn", `Its state is \u201c${m.state}\u201d, which this page does not know.`, "back"];
+    case "queued": return ["quiet", tr("Kept for its prompt, which has not been sent yet.", "아직 보내지 않은 프롬프트에 함께 넣도록 보관했습니다.")];
+    case "in_prompt": return ["good", tr("It is in the worker's prompt.", "워커의 프롬프트에 들어갔습니다.")];
+    case "sent": return ["quiet", tr("Given to the worker. It has not shown that it read it.", "워커에게 전달했습니다. 읽었는지는 아직 확인되지 않았습니다.")];
+    case "acknowledged": return ["good", tr("The worker took it in.", "워커가 읽었습니다.")];
+    default: return ["warn", tr(`Its state is \u201c${m.state}\u201d, which this page does not know.`, `이 페이지가 모르는 상태입니다: ${m.state}`), "back"];
   }
 }
 /// Nothing more comes of these.
@@ -387,15 +387,15 @@ export class Box {
   addPrompt(words, kind = "Prompt") {
     const { r } = this;
     if (r.full) { alert(fullMessage()); return false; }
-    if (!words) r.said = "Could not load the full prompt. Your draft is unchanged.";
-    else if (r.draft.endsWith(words)) { ready = this.key; tell(`${kind} already in draft.`); }
-    else if (bytes(join(r.draft, words)) > this.limit) r.said = `${kind} not added: the draft would exceed ${this.limit / 1024} KiB.`;
+    if (!words) r.said = tr("Could not load the full prompt. Your draft is unchanged.", "전체 프롬프트를 불러오지 못했습니다. 초안은 그대로입니다.");
+    else if (r.draft.endsWith(words)) { ready = this.key; tell(tr(`${kind} already in draft.`, "이미 초안에 있는 내용입니다.")); }
+    else if (bytes(join(r.draft, words)) > this.limit) r.said = tr(`${kind} not added: the draft would exceed ${this.limit / 1024} KiB.`, `초안이 ${this.limit / 1024} KiB를 넘어 추가하지 않았습니다.`);
     else {
       const { draft, put } = r;
       this.past = r.said = null;
       write(this.key, words);
       this.insert = { draft, put, after: r.draft, kind };
-      tell(`${kind} added to draft.`);
+      tell(tr(`${kind} added to draft.`, "초안에 추가했습니다."));
     }
     this.draw();
     return !!words && r.draft.endsWith(words);
@@ -410,7 +410,7 @@ export class Box {
     keep(this.key);
     ready = this.key;
     this.draw();
-    tell("Draft restored.");
+    tell(tr("Draft restored.", "초안을 되살렸습니다."));
   }
 
   /// Browse only prompts already loaded in this conversation. Never keep another copy on disk.
@@ -550,7 +550,7 @@ export class Box {
   }
 
   take(m, state, { why = null, queued = m.queued } = {}) {
-    if (m.target?.working && why?.includes("does not know")) why += " · Run /reload in this Pi terminal when idle.";
+    if (m.target?.working && why?.includes("does not know")) why += tr(" · Run /reload in this Pi terminal when idle.", " · Pi가 대기 중일 때 해당 Pi 터미널에서 /reload를 실행하세요.");
     if (NOT.includes(state)) this.not(m, why, false, state !== "refused");
     else Object.assign(m, { state, why, queued, doubt: false });
   }
@@ -604,7 +604,7 @@ export class Box {
     for (const f of now) {
       try {
         if (f.type.startsWith("image/") && !this.sees) throw Error(this.sees === null
-          ? "This Pi takes no pictures yet: type /reload in its terminal" : "The model of this conversation sees no pictures");
+          ? tr("This Pi takes no pictures yet: type /reload in its terminal", "이 Pi는 아직 사진을 받지 못합니다. 터미널에서 /reload를 입력하세요") : tr("The model of this conversation sees no pictures", "이 대화의 모델은 사진을 볼 수 없습니다"));
         if (kept.get(this.key) === r && !this.off) {
           const item = await give(f);
           r.pictures = [...(r.pictures ?? []), item];
@@ -737,11 +737,11 @@ export class Box {
         if (!e.detail) this.el.focus();
       }))),
       h("div.bar", { "data-key": "bar" },
-        h("div.lead", { "data-key": "lead" }, this.twice && h("label.add", { title: "Add files or pictures · files up to 8 MiB" }, icon('attach'),
-          h("input", { type: "file", multiple: true, "aria-label": "Add files or pictures", disabled: !canAdd,
+        h("div.lead", { "data-key": "lead" }, this.twice && h("label.add", { title: tr("Add files or pictures · files up to 8 MiB", "파일·사진 첨부 · 파일당 최대 8 MiB") }, icon('attach'),
+          h("input", { type: "file", multiple: true, "aria-label": tr("Add files or pictures", "파일·사진 첨부"), disabled: !canAdd,
             onchange: (e) => { this.add(e.target.files); e.target.value = ""; } }))),
         h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way || (this.target && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
-          "aria-description": this.twice ? "Enter sends. Ctrl+Enter or Shift+Enter adds a new line." : null,
+          "aria-description": this.twice ? tr("Enter sends. Ctrl+Enter or Shift+Enter adds a new line.", "Enter로 전송합니다. Ctrl+Enter나 Shift+Enter로 줄을 바꿉니다.") : null,
           oninput: (e) => {
             const { r } = this;
             if (r.full) { this.draw(); return; }
@@ -816,7 +816,7 @@ export class Box {
         if (this.pendingWords) this.afterComposition = setTimeout(() => {
           const words = this.pendingWords;
           this.pendingWords = null;
-          if (words && !this.dictated(words)) this.voice.fail(`Dictation would exceed ${this.limit / 1024} KiB.`);
+          if (words && !this.dictated(words)) this.voice.fail(tr(`Dictation would exceed ${this.limit / 1024} KiB.`, `받아쓴 글을 넣으면 ${this.limit / 1024} KiB를 넘습니다.`));
           this.draw();
         });
       });

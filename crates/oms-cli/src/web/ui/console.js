@@ -248,7 +248,7 @@ function board(runs, pane) {
     const prompt = tr(`Check run ${id} and summarize its current status and next step. Do not retry or apply changes.`, `작업 ${id}의 현재 상태와 다음 단계를 요약해 줘. 재시도하거나 변경 사항을 적용하지 마.`);
     if (!pane.agentDraft(prompt)) tell(tr("Draft unavailable", "초안을 사용할 수 없습니다"));
   });
-  return h("div.swarm", { "data-key": "swarm", role: "group", "aria-label": "Swarm board" }, STAGES.filter(([id]) => stages.has(id)).map(([id, name, shape]) =>
+  return h("div.swarm", { "data-key": "swarm", role: "group", "aria-label": tr("Swarm board", "작업 상황판") }, STAGES.filter(([id]) => stages.has(id)).map(([id, name, shape]) =>
     h("section", { "data-key": `stage ${id}`, "data-stage": id, "aria-label": `${name}, ${some(stages.get(id).length, "agent")}` },
       h("h3", null, mark(shape, tr(name)), h("span.quiet", null, count(stages.get(id).length))),
       h("ul", null, stages.get(id).map((run) => {
@@ -1155,7 +1155,7 @@ export class Console {
     const expand = this.expanded ? tr("Restore", "원래 크기") : tr("Expand", "확대");
     const id = `session-tools-${session}${this.returnOwner ? '-' + this.tab : ''}`;
     return h("div.console", { class: `${terminal ? "shell-panel" : ""}${terminal && this.bottom ? " below" : ""}${this.expanded ? " expanded" : ""}`,
-      id, role: "complementary", "aria-label": this.returnOwner ? this.owner : 'Session tools', "data-key": "console" },
+      id, role: "complementary", "aria-label": this.returnOwner ? this.owner : tr('Session tools', '세션 도구'), "data-key": "console" },
       h("div.console-head", null, terminal ? this.shellBar(id) : this.returnOwner ? this.contextBar() : this.tabs(active),
         h("button.expand", { type: "button", draggable: this.returnOwner ? 'true' : null, title: expand, "aria-label": expand, onclick: () => {
           this.stopDrag(); this.expanded = !this.expanded; this.saveLayout(); this.draw(); this.display?.focus();
@@ -1164,15 +1164,15 @@ export class Console {
       !terminal && !this.returnOwner && this.contextBar(),
       h("div.console-body", { "data-key": `${this.tab} ${this.run?.id ?? ""}` }, inspect ? this.allowed && this.id ? h("div", { "data-slot": "inspection" }) : note("warn", tr("Terminal access required", "터미널 권한 필요")) : this[this.tab](session)),
       h("div.split-resize", { "data-key": "split-resize", role: "separator", tabindex: "0", "aria-orientation": "vertical",
-        "aria-label": "Resize session tools", "aria-controls": id,
-        title: "Drag or use arrow keys to resize, double-click to reset", onkeydown: (e) => this.splitKey(e) }));
+        "aria-label": tr("Resize session tools", "세션 도구 크기 조절"), "aria-controls": id,
+        title: tr("Drag or use arrow keys to resize, double-click to reset", "드래그 또는 방향키로 조절 · 더블클릭으로 초기화"), onkeydown: (e) => this.splitKey(e) }));
   }
 
   /// The ways into the panel: in the head of the conversation, and in its own while it is open.
   tabs(active, show = (tab) => this.show(tab)) {
     const tabs = this.reports.length ? [...TABS, ["viewer", "Viewer", "file"]] : TABS;
     const section = ["files", "review"].includes(this.tab) ? "project" : this.tab;
-    return h("div.choice.ways", { class: this.reports.length ? "with-viewer" : null, role: "group", "aria-label": "Panel", onkeydown: tabKeys }, tabs.map(([tab, label, sign]) => [tab, tr(label), sign]).map(([tab, text, sign]) =>
+    return h("div.choice.ways", { class: this.reports.length ? "with-viewer" : null, role: "group", "aria-label": tr("Panel", "도구 선택"), onkeydown: tabKeys }, tabs.map(([tab, label, sign]) => [tab, tr(label), sign]).map(([tab, text, sign]) =>
       h("button", { type: "button", "data-tab": tab, title: tab === "terminal" ? tr("Open shell · Ctrl + ` · full access as your user on this computer", "셸 열기 · Ctrl + ` · 이 컴퓨터에서 사용자와 같은 권한") : text,
         "aria-keyshortcuts": tab === "terminal" ? "Control+`" : null,
         "aria-description": tab === "terminal" ? terminalNote() : null,
@@ -1194,14 +1194,14 @@ export class Console {
     this.notice = null;
     this.draw();
     try {
-      if (!this.allowed || !this.id) throw Error("Downloads require terminal access for this login.");
+      if (!this.allowed || !this.id) throw Error(tr("Downloads require terminal access for this login.", "이 로그인은 터미널 권한이 있어야 내려받을 수 있습니다."));
       const data = await download(file.id);
       if (!this.allowed || scope !== this.reports) return;
       const url = URL.createObjectURL(data);
       try { h("a", { href: url, download: file.name }).click(); }
       finally { setTimeout(() => URL.revokeObjectURL(url), 1000); }
     } catch (error) {
-      if (scope === this.reports) this.notice = `Download failed: ${error.message}`;
+      if (scope === this.reports) this.notice = tr(`Download failed: ${error.message}`, `다운로드 실패: ${error.message}`);
     } finally { this.saving = false; this.draw(); }
   }
 
@@ -1217,10 +1217,10 @@ export class Console {
   async preview(file) {
     const warn = (message) => { this.notice = message; this.draw(); };
     this.notice = null;
-    if (file.kind !== "picture" && (!this.allowed || !this.id)) return warn("Viewing reports requires terminal access for this login.");
+    if (file.kind !== "picture" && (!this.allowed || !this.id)) return warn(tr("Viewing reports requires terminal access for this login.", "이 로그인은 터미널 권한이 있어야 보고서를 볼 수 있습니다."));
     let doc = this.reports.find((r) => r.id === file.id);
     if (!doc) {
-      if (this.reports.length >= 6 || this.pending >= 6) return warn("Close a report or wait for one to finish loading.");
+      if (this.reports.length >= 6 || this.pending >= 6) return warn(tr("Close a report or wait for one to finish loading.", "보고서를 하나 닫거나 불러오기가 끝날 때까지 기다리세요."));
       doc = { id: file.id, name: file.name, markdown: file.kind === "markdown", top: file.top, page: h("article.document", { tabindex: "0", "aria-label": file.name }) };
       doc.page.onscroll = () => { if (doc.page.isConnected) doc.top = doc.page.scrollTop; };
       doc.pinned = doc.markdown && file.pinned === true;
@@ -1252,7 +1252,7 @@ export class Console {
     try {
       const [{ report }, data] = await Promise.all([import("./report.js"), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
       if (!this.reports.includes(doc)) return;
-      if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error("Unexpected report response.");
+      if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error(tr("Unexpected report response.", "보고서 응답이 올바르지 않습니다."));
       // A .md in artifacts is a text receipt, not a restorable docs tab.
       const asMarkdown = doc.markdown || (data.kind === 'text' && /\.md$/i.test(data.name));
       const page = await report(asMarkdown ? 'markdown' : data.kind, data.text);
@@ -1284,7 +1284,7 @@ export class Console {
       this.jump(doc);
     } catch (error) {
       if (!this.reports.includes(doc)) return;
-      doc.page.replaceChildren(save, note("bad", "Cannot preview this file: ", error.message),
+      doc.page.replaceChildren(save, note("bad", tr("Cannot preview this file: ", "이 파일을 미리 볼 수 없습니다: "), error.message),
         button("Retry", () => { doc.page.replaceChildren(); this.preview(file); }));
     } finally { this.pending--; }
   }
@@ -1315,7 +1315,7 @@ export class Console {
   }
 
   viewer() {
-    return [h("div.documents", { role: "group", "aria-label": "Open reports", onkeydown: tabKeys }, this.reports.map((doc, i) =>
+    return [h("div.documents", { role: "group", "aria-label": tr("Open reports", "열린 문서"), onkeydown: tabKeys }, this.reports.map((doc, i) =>
       h("div", { "data-key": doc.id, draggable: "true",
         ondragstart: (e) => { this.dragDoc = doc; e.dataTransfer.setData("application/x-oms-tab", "move"); },
         ondragend: () => { this.dragDoc = null; },
@@ -1328,14 +1328,14 @@ export class Console {
           e.preventDefault();
           this.moveDoc(doc, this.reports[i + (e.key === "ArrowLeft" ? -1 : 1)]);
         }, onclick: () => { this.selected = doc; this.draw(); } }, doc.name),
-      doc.markdown && h("button.pin-doc", { type: "button", title: doc.pinned ? "Unpin tab" : "Pin tab",
-        "aria-label": `${doc.pinned ? "Unpin" : "Pin"} ${doc.name}`, onclick: () => {
+      doc.markdown && h("button.pin-doc", { type: "button", title: doc.pinned ? tr("Unpin tab", "탭 고정 해제") : tr("Pin tab", "탭 고정"),
+        "aria-label": tr(`${doc.pinned ? "Unpin" : "Pin"} ${doc.name}`, `${doc.name} ${doc.pinned ? "고정 해제" : "고정"}`), onclick: () => {
           doc.pinned = !doc.pinned;
           this.revealDoc = doc;
           this.reports.sort((a, b) => Number(b.pinned) - Number(a.pinned));
           this.draw();
         } }, icon("pin")),
-      !doc.pinned && h("button", { type: "button", "aria-label": `Close ${doc.name}`, onclick: () => this.drop(doc) }, icon("close"))))),
+      !doc.pinned && h("button", { type: "button", "aria-label": tr(`Close ${doc.name}`, `${doc.name} 닫기`), onclick: () => this.drop(doc) }, icon("close"))))),
     h("div.report-slot", { "data-slot": "report" })];
   }
 
@@ -1416,7 +1416,7 @@ export class Console {
             goal.total > 0 && h("progress", { max: goal.total, value: goal.verified, "aria-label": tr("Verified criteria", "검증된 기준") }),
             h("p", null, goal.objective), timing.detail && h("p.goal-time", null, timing.detail), h("small", null, tr(`Turns: ${goal.turns}/${goal.max_turns}`, `턴: ${goal.turns}/${goal.max_turns}`))),
           agents.length > 0 && h("div.agent-views", { "data-key": "views" },
-            choice("Agent view", [["board", tr("Board")], ["timeline", tr("Timeline")], ["insights", tr("Insights")]],
+            choice(tr("Agent view", "보기 방식"), [["board", tr("Board")], ["timeline", tr("Timeline")], ["insights", tr("Insights")]],
               this.agentView, (view) => { this.agentView = view; this.draw(); }),
             rows.length > 0 && tool(tr("Review results", "결과 검토"), () => inspectTeam(rows, this)),
             h("input.agent-search", { "data-key": "search", type: "search", maxlength: 120,
@@ -1430,7 +1430,7 @@ export class Console {
                 this.draw();
               } }),
             teams.length > 0 && h("select.swarm-team", {
-              "data-key": "team", "aria-label": "Team", title: "Team",
+              "data-key": "team", "aria-label": tr("Team", "팀"), title: tr("Team", "팀"),
               onchange: (e) => { this.team = e.target.value; this.draw(); },
             },
               h("option", { "data-key": "all", value: "", selected: !this.team }, `${tr("All teams", "전체 팀")} (${count(agents.length)})`),
@@ -1557,6 +1557,6 @@ export function resources(project) {
       ["Swap / cap", free(r.project.swap_current_mib, r.project.swap_max_mib)],
       ["Tasks / cap", `${known(r.project.tasks_current)} of ${known(r.project.tasks_max)}`],
     ])),
-    project && r && !r.project && h("p.quiet", null, "No project limits reported."),
+    project && r && !r.project && h("p.quiet", null, tr("No project limits reported.", "보고된 프로젝트 한도가 없습니다.")),
   ];
 }

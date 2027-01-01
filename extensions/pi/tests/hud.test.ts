@@ -105,6 +105,8 @@ test("compact keeps to its line budget and minimal to one line", () => {
 		// What must not be missed comes first.
 		assert.match(compact(view, theme, width, now, true)[0] ?? "", /^!/);
 	}
+	const waits = { ...heavy(), attention: ["another project waits for you: /oms projects", "type /reload to use the version of OMS that was installed since this Pi began"] };
+	assert.match(compact(waits, theme, 80, now)[0] ?? "", /another project waits.*\+1/, "a second notice is counted");
 	assert.deepEqual(compact({ ...heavy(), attention: [], runs: [], providers: [], git: undefined, hosted: undefined, elsewhere: undefined }, theme, 80, now, true), []);
 });
 
@@ -379,7 +381,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	const named = { ...view, attention: [], elsewhere: undefined, doing: { text: "thinking", at: now - 2 }, runs };
 	assert.match(
 		column(named, theme, 60, 200, now).join("\n"),
-		/^ now\n main · thinking · 2s\n goal [^\n]*\n agents · 2 running · 1 done\n ● claude claude-opus-5-5 · review · 1m\n ● pi openai-codex\/gpt-6-luna · 조사 그리고 정리 · 1m\n ✓ codex gpt-6 · ask · 1m\n \n/,
+		/^ now\n main · thinking · 2s\n goal [^\n]*\n agents · 2 running · 1 done\n ● claude-opus-5-5 · review · 1m\n ● pi openai-codex\/gpt-6-luna · 조사 그리고 정리 · 1m\n ✓ codex gpt-6 · ask · 1m\n \n/,
 	);
 	// However narrow, a row keeps its time and exit code; a dim row is dim to its end.
 	for (const width of [24, 30, 40]) {

@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
     convert::Infallible,
+    hash::{DefaultHasher, Hash, Hasher},
     io,
     net::SocketAddr,
     pin::Pin,
@@ -40,10 +41,11 @@ const WAITS: Waits = Waits {
     idle: Duration::from_secs(30),
     write: Duration::from_secs(10),
 };
-/// Connections with a login, and at each door those that have shown none. A browser that opens
-/// the page takes 6 at once, and does not ask again for a file that was cut off.
-const KNOWN: usize = 64;
-const STRANGERS: usize = 48;
+/// Connections with a login, and at each door those that have shown none, which every one is
+/// until its first request is read. Tailscale takes one for each of the 30 files of the page at
+/// once, for each tab that a browser brings back, and nobody asks again for a file that was cut off.
+const KNOWN: usize = 128;
+const STRANGERS: usize = 192;
 
 macro_rules! font {
     ($name:literal) => {
@@ -601,6 +603,9 @@ async fn answer(
     };
     let mut reply = reply.await.unwrap_or_else(Reply::from);
     for (name, value) in HEADERS {
+        if *name == "cache-control" && reply.headers().contains_key(*name) {
+            continue;
+        }
         reply.headers_mut().insert(
             HeaderName::from_static(name),
             HeaderValue::from_static(value),
@@ -666,14 +671,35 @@ fn guard(
     Ok(())
 }
 
-/// The page itself, which needs no login.
-pub fn file(method: &Method, path: &str) -> Result<Reply, Refusal> {
+/// The page itself, which needs no login. Its parts are the same for everybody, so a browser
+/// keeps them and asks each time only whether they changed.
+pub fn file(method: &Method, path: &str, headers: &HeaderMap) -> Result<Reply, Refusal> {
     let file = FILES.iter().find(|(at, ..)| *at == path);
     let (_, kind, bytes) = file.ok_or_else(|| Refusal::missing("there is no such page"))?;
     reads(method)?;
     let mut reply = Response::new(Out::Text(Bytes::from_static(bytes)));
     let kind = HeaderValue::from_static(kind);
     reply.headers_mut().insert(header::CONTENT_TYPE, kind);
+    if path != "/" {
+        let mut hash = DefaultHasher::new();
+        bytes.hash(&mut hash);
+        let tag = format!("\"{:016x}\"", hash.finish());
+        let known = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| {
+                v.split(',')
+                    .any(|t| t.trim().trim_start_matches("W/") == tag)
+            });
+        if known {
+            *reply.status_mut() = StatusCode::NOT_MODIFIED;
+            *reply.body_mut() = Out::Text(Bytes::new());
+        }
+        let tag = HeaderValue::from_str(&tag).expect("hex digits");
+        reply.headers_mut().insert(header::ETAG, tag);
+        let ask = HeaderValue::from_static("no-cache");
+        reply.headers_mut().insert(header::CACHE_CONTROL, ask);
+    }
     Ok(reply)
 }
 

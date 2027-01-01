@@ -2095,6 +2095,11 @@ esac
   async usagePlans(browser) {
     const { home } = seeded(), code = await home.up();
     const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    await page.setViewportSize({ width: 390, height: 844 });
+    const links = page.locator('.home .title > a');
+    await links.first().waitFor();
+    ok('links beside the headings of the overview fit a finger', (await links.evaluateAll(all => all.map(a => a.offsetHeight))).every(h => h >= 42) && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.setViewportSize({ width: 1280, height: 720 });
     const at = Math.floor(Date.now() / 1000);
     const plans = [{ login: 'lab', window: 'weekly', last_at: at - 30, last_used: 35, valid_until: at + 3200, kept: true }];
     const quota = [{ login: 'former', window: 'long-weekly-model-window', last_at: at - 7200, last_used: 20, first_at: at - 9000, first_used: 10, readings: 2 }];
@@ -4707,6 +4712,10 @@ esac
       const text = await draftField.inputValue();
       return text.startsWith("Before review") && text.includes("> diff --git a/a.txt b/a.txt") && text.includes("> @@") && text.includes("> +Browser edit") && !pi.got.length;
     });
+    const wide = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    ok('a phone does not zoom when a place of the review is chosen', await dialog.locator('.review-nav select').evaluate((el) => parseFloat(getComputedStyle(el).fontSize)) >= 16);
+    await page.setViewportSize(wide);
     ok('quote keeps the review open', await dialog.isVisible() && await dialog.locator('.review-nav [aria-pressed=true]').count() === 1);
     page.once('dialog', d => d.dismiss()); await choose('Close');
     ok('cancel close retains the Git form', await dialog.isVisible() && await description.inputValue() === 'Keep my description');
@@ -4967,6 +4976,10 @@ esac
     await choose("Import checklist");
     const board = dialog.locator(".task-board");
     ok("import deduplicates the checklist", await board.locator("article").count() === 2);
+    const wide = page.viewportSize(), letters = (at) => at.first().evaluate((el) => parseFloat(getComputedStyle(el).fontSize));
+    await page.setViewportSize({ width: 390, height: 844 });
+    ok("a phone does not zoom when a task is moved", await letters(board.locator("select")) >= 16);
+    await page.setViewportSize(wide);
     await dialog.getByLabel("New task").fill("<b>inspect output</b>");
     await choose("Add");
     await board.locator("article").filter({ hasText: "inspect output" }).locator("select").selectOption({ index: 2 });
@@ -5106,6 +5119,17 @@ esac
     ok("English terms match Korean tools", (await dialog.innerText()).includes("초안 편집"));
     if (opt.out) await page.screenshot({ path: join(opt.out, "session-tools-search.png") });
     await choose("닫기");
+    await open("대화 도구");
+    await choose("저장한 대화");
+    await choose("불러온 대화 저장");
+    ok("the archive says in Korean what it kept", (await dialog.innerText()).includes("이 탭에 저장했습니다."), await dialog.innerText());
+    await choose("휴지통으로 이동");
+    await choose("휴지통");
+    let asked = "";
+    page.once("dialog", (d) => { asked = d.message(); d.accept(); });
+    await choose("영구 삭제");
+    ok("the last question before a copy is gone is in Korean", asked.includes("영구 삭제할까요"), asked);
+    await choose("닫기");
     await box.fill("Review @hello");
     await page.locator('.path-choice button:text-is("첨부")').click();
     await t.until("explicit attach adds just the chosen file", async () => (await page.locator(".write .attached").count()) === 1);
@@ -5187,6 +5211,10 @@ esac
     await page.setViewportSize({ width: 360, height: 800 });
     await page.locator(".talk .down").click();
     await page.locator('#about button:text-is("Find in conversation")').click();
+    const wide = page.viewportSize();
+    await page.setViewportSize({ width: 390, height: 844 });
+    ok('a phone does not zoom when a type of message is chosen', await page.locator('#quick .find-tools select').evaluate((el) => parseFloat(getComputedStyle(el).fontSize)) >= 16);
+    await page.setViewportSize(wide);
     await search.fill("selected text");
     await t.until("mobile search finds a reply", async () => (await page.locator("#quick .hit").count()) === 1);
     await page.locator("#quick .hit").click();
@@ -7316,9 +7344,9 @@ esac
       await page.setViewportSize({ width: 320, height: 440 });
       await page.locator('.documents button:text-is("overview.html")').click();
       await page.locator(".report-content.html").waitFor();
-      ok("viewer fits a phone with all four controls", await page.locator(".console-head").evaluate((el) =>
-        el.scrollWidth <= el.clientWidth && el.querySelectorAll("[data-tab]").length === 4
-        && [...el.querySelectorAll("[data-tab]")].every((b) => b.offsetWidth && b.getBoundingClientRect().right <= el.querySelector(".dismiss").getBoundingClientRect().left)));
+      ok("viewer fits a phone with its name and controls", await page.locator(".console-head").evaluate((el) =>
+        el.scrollWidth <= el.clientWidth && el.querySelector(".panel-owner strong").offsetWidth > 0
+        && [...el.querySelectorAll("button:not(.dismiss)")].every((b) => b.getBoundingClientRect().right <= el.querySelector(".dismiss").getBoundingClientRect().left + 1)));
       await page.getByRole("button", { name: "Close overview.html" }).click();
       await page.locator(".report-content.csv").waitFor();
       await page.getByRole("button", { name: "Close results.csv" }).click();
@@ -7738,6 +7766,8 @@ esac
       ok("terminal help fits the short viewport", help.x >= 0 && help.x + help.width <= 320 && help.y + help.height <= 420, JSON.stringify(help));
       await programs.locator("summary").click();
       await toolbarSize.selectOption({ label: "100%" });
+      await page.keyboard.press("Escape");
+      await sleep(250);
       await focusTerm();
       ok("conversation draft is unaffected", (await draft.inputValue()) === "keep this draft" && !pi.got.length);
       const shared = [];

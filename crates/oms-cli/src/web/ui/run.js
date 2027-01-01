@@ -43,7 +43,7 @@ function used(run) {
   if (!u) return live(run) ? tr("none reported yet", "아직 보고 없음") : tr("unknown, none reported", "알 수 없음, 보고 없음");
   // Older records say 0 where nobody knew.
   const cached = u.cached_tokens_known === true || (u.cached_tokens_known === undefined && u.cached_tokens > 0);
-  return [h("div", { title: `${count(u.input_tokens)} in, ${count(u.output_tokens)} out` }, tokens(u)),
+  return [h("div", { title: tr(`${count(u.input_tokens)} in, ${count(u.output_tokens)} out`, `입력 ${count(u.input_tokens)}, 출력 ${count(u.output_tokens)}`) }, tokens(u)),
     h("div.quiet", null, tr(`cache read ${cached ? short(u.cached_tokens) : "unknown"}, written ${short(u.cache_write_tokens)}`, `캐시 읽기 ${cached ? short(u.cached_tokens) : "알 수 없음"}, 쓰기 ${short(u.cache_write_tokens)}`)),
     typeof u.credits === "number" && h("div.quiet", null, tr(`${count(u.credits)} credits`, `크레딧 ${count(u.credits)}`))];
 }

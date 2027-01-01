@@ -245,7 +245,7 @@ export function searchOpen(sessions, jump) {
           const data = await get(`/sessions/${encodeURIComponent(s.id)}?limit=50`, signal);
           if (signal.aborted || !form.isConnected || !dialog.open) return;
           const { id, boot, project_id, twice } = data.session;
-          if (twice || id !== s.id || boot !== s.boot || project_id !== s.project_id) throw Error("Session changed");
+          if (twice || id !== s.id || boot !== s.boot || project_id !== s.project_id) throw Error(tr("Session changed", "세션이 바뀌었습니다"));
           for (const e of data.entries.reverse()) {
             if (found >= 80 || !Object.hasOwn(roles, e.kind) || !e.text) continue;
             const at = searchText(e.text).indexOf(q);
@@ -340,7 +340,7 @@ export function shelf(box, templates) {
     try {
       if (next.length) sessionStorage.setItem(key, JSON.stringify(next));
       else sessionStorage.removeItem(key);
-    } catch { status.textContent = "Cannot save in this tab. Nothing changed."; return false; }
+    } catch { status.textContent = tr("Cannot save in this tab. Nothing changed.", "이 탭에 저장할 수 없습니다. 바뀐 것은 없습니다."); return false; }
     rows = next;
     editing = -1;
     if (clear) field.value = "";
@@ -350,8 +350,8 @@ export function shelf(box, templates) {
     return true;
   };
   const add = tool("Save", () => {
-    if (!field.value.trim() || field.value.length > 8192) { status.textContent = "Enter 1–8,192 characters."; return; }
-    if (editing < 0 && rows.length >= 20) { status.textContent = "Remove one of the 20 prompts first."; return; }
+    if (!field.value.trim() || field.value.length > 8192) { status.textContent = tr("Enter 1–8,192 characters.", "1~8,192자로 입력하세요."); return; }
+    if (editing < 0 && rows.length >= 20) { status.textContent = tr("Remove one of the 20 prompts first.", "프롬프트가 20개입니다. 먼저 하나를 지우세요."); return; }
     save(editing < 0 ? [...rows, field.value] : rows.with(editing, field.value), true);
   });
   function render() {
@@ -522,6 +522,9 @@ const korean = {
   "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 머신", Ended: "종료됨", Goals: "목표", "Left in your plans": "남은 구독 한도", "Needs you": "결정 필요", "Not ended": "진행 중", "Pi sessions": "Pi 세션", "Project limits": "프로젝트 제한", "Project list": "프로젝트 목록", Runs: "실행 기록", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "This computer": "이 컴퓨터", "What it had done": "이전 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
   Stop: "중지", "Stop current response": "현재 답변 중지", loaded: "개 불러옴",
   'Interface spacing': '화면 간격',
+  "not installed": "설치되지 않음", "auth required": "로그인 필요", "quota exhausted": "한도 소진", "rate limited": "요청 한도 초과", "unsupported model": "지원하지 않는 모델", "unsupported effort": "지원하지 않는 추론 수준",
+  "permission denied": "권한 거부", "billing blocked": "결제 차단", timeout: "시간 초과", "provider crashed": "제공자 비정상 종료", "malformed output": "잘못된 출력 형식", "transport error": "통신 오류", "invalid request": "잘못된 요청",
+  "limit reached": "제한 도달", "model substituted": "다른 모델로 대체됨",
   System: "시스템 기본", Serif: "명조", Monospace: "고정폭", Normal: "기본", Compact: "좁게", Roomy: "여유 있게", Wide: "넓게", Full: "전체",
 };
 export const tr = (label, translation) => options.lang === "ko" && typeof label === "string" ? (translation ?? (Object.hasOwn(korean, label) ? korean[label] : label)) : label;

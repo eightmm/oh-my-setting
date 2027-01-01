@@ -204,6 +204,7 @@ test("selection, report and escape", async () => {
 	const h = open([base, failed], report);
 	await h.settle();
 	assert.match(h.text(), /› ✓ review {3}codex gpt-9-sol high 12s {2}check this/);
+	assert.match(h.text(44), /› ✓ codex 12s {2}check this/, "a narrow row keeps its task");
 	await h.press(DOWN as string);
 	assert.match(h.text(), /› ✗ .*\[other\] check this[^]*Error: timeout: no result/);
 	await h.press(UP as string, ENTER as string);
@@ -1096,6 +1097,34 @@ test("an unreadable transcript preserves captured text and does not stop Hub ref
 	assert.match(h.text(), /available again/);
 });
 
+test("an open report follows its run to the end and keeps the place", async (t) => {
+	const live = { ...written, status: "running", finished_at: null } as Run;
+	const replies: Record<string, unknown> = { "agent.list": { runs: [live] }, "agent.result": { run: live, text: "half" } };
+	const h = open([live], replies);
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	await h.press("\r");
+	assert.match(h.text(), /Output so far[^]*half/);
+	const reads = () => h.calls.filter(([method]) => method === "agent.result").length;
+	const before = reads();
+	await h.hub.load();
+	await h.settle();
+	assert.equal(reads(), before, "a run at work is not read again");
+	replies["agent.list"] = { runs: [written] };
+	replies["agent.result"] = new Error("the core stopped");
+	await h.hub.load();
+	await h.settle();
+	assert.match(h.text(), /half/, "what was read stays when the last read fails");
+	replies["agent.result"] = { run: written, text: "the whole answer" };
+	await h.hub.load();
+	await h.settle();
+	assert.match(h.text(), /the whole answer/);
+	assert.doesNotMatch(h.text(), /Output so far/);
+	await h.hub.load();
+	await h.settle();
+	assert.equal(reads(), before + 2, "and then once only");
+});
+
 test("a file selected in the diff gets a preview and a separate confirmation bound to its tree", async (t) => {
 	const tree = "f".repeat(40);
 	const preview = { files: [{ path: "z.ts" }], total: 1, conflicts: [], entry: { id: "c71" } };
@@ -1111,7 +1140,9 @@ test("a file selected in the diff gets a preview and a separate confirmation bou
 	assert.deepEqual(calls(), [{ ...selection, dry_run: true }]);
 	await h.press("n");
 	assert.equal(calls().length, 1);
-	await h.press("f", "y");
+	await h.press("f");
+	assert.match(h.hub.render(30).join(" ").replace(/[^\w.?]+/g, " "), /Recheck separately\. y apply/, "a narrow pane keeps the caution");
+	await h.press("y");
 	assert.deepEqual(calls().at(-1), selection);
 	assert.match(h.text(), /Applied as c71/);
 });

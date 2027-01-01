@@ -328,7 +328,7 @@ async function login(code) {
 
 async function logout() {
   try { await post("/logout", {}); } catch (e) {
-    if (e.status !== 401) { said.textContent = `Could not log out: ${e.message}.`; return; }
+    if (e.status !== 401) { said.textContent = tr(`Could not log out: ${e.message}.`, `로그아웃하지 못했습니다: ${e.message}`); return; }
   }
   box.drop();
   leave();
@@ -502,7 +502,7 @@ root.addEventListener("dblclick", (e) => {
   side.width = null;
   applySide();
   saveSide();
-  said.textContent = "Navigation width reset.";
+  said.textContent = tr("Navigation width reset.", "메뉴 너비를 초기화했습니다.");
 });
 
 compact.addEventListener("change", () => {
@@ -709,13 +709,13 @@ function frame() {
           hidden: compact.matches,
           "aria-expanded": String(!side.collapsed),
           "aria-controls": "side-nav",
-          "aria-label": side.collapsed ? "Expand navigation" : "Collapse navigation",
-          title: side.collapsed ? "Expand navigation" : "Collapse navigation",
+          "aria-label": side.collapsed ? tr("Expand navigation", "메뉴 펼치기") : tr("Collapse navigation", "메뉴 접기"),
+          title: side.collapsed ? tr("Expand navigation", "메뉴 펼치기") : tr("Collapse navigation", "메뉴 접기"),
           onclick: toggleSide,
         }, icon(side.collapsed ? "panelOpen" : "panelClose")),
         !liveDot && h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, tr("asked for once a minute", "1분마다 확인")))),
       !compact.matches && find,
-      links("nav.links", { "aria-label": "Main" }),
+      links("nav.links", { "aria-label": tr("Main", "주 메뉴") }),
       projects,
       h("details.menu", null, h("summary", { "aria-label": tr("Settings"), title: collapsed ? tr("Settings") : null }, icon("more"), h("span", null, tr("Settings"))),
         h("div.tail", null,
@@ -733,13 +733,13 @@ function frame() {
         "data-key": "side-resize",
         role: "separator",
         "aria-orientation": "vertical",
-        "aria-label": "Resize navigation",
+        "aria-label": tr("Resize navigation", "메뉴 너비 조절"),
         "aria-controls": "side-nav",
         "aria-valuemin": String(minW),
         "aria-valuemax": String(maxW),
         "aria-valuenow": String(currentSideWidth()),
         tabindex: "0",
-        title: "Drag to resize, double-click to reset",
+        title: tr("Drag to resize, double-click to reset", "드래그로 조절 · 더블클릭으로 초기화"),
         hidden: compact.matches || side.collapsed,
         onkeydown: onResizeKey,
       })),
@@ -841,7 +841,7 @@ function draw(at, resize) {
 let spoken = "";
 /// Said aloud only when it changes, without the seconds.
 function say() {
-  const text = net.lost ? "Connection lost. The page keeps what it had." : stream.state === "open" ? "Live updates are on." : stream.state === "closed" ? "No live updates." : "";
+  const text = net.lost ? tr("Connection lost. The page keeps what it had.", "연결이 끊겼습니다. 화면 내용은 그대로 둡니다.") : stream.state === "open" ? tr("Live updates are on.", "실시간 갱신 중입니다.") : stream.state === "closed" ? tr("No live updates.", "실시간 갱신이 꺼졌습니다.") : "";
   if (!text || text === spoken) return;
   if (spoken || net.lost) said.textContent = text;
   spoken = text;
