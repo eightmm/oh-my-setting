@@ -4264,7 +4264,7 @@ esac
     t.quiet = true;
     await page.route('**/projects/*/terminal', async (route) => {
       const body = route.request().postDataJSON();
-      if (held) { waits++; await held.promise; } else await sleep(200);
+      if (held && body.action === 'view') { waits++; await held.promise; } else await sleep(200); // a hint that goes sends a resize
       if (fail && body.action === 'view') { fail--; return route.abort().catch(() => {}); }
       if (body.action === 'shells') return route.fulfill({ json: { result: 'ok', shells: ended ? [] : [{ slot: 1, pane, seq }] } }).catch(() => {});
       if (ended) return route.fulfill({ status: 404, json: { error: { kind: 'not_found', message: 'gone' } } }).catch(() => {});
