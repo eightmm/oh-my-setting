@@ -6649,6 +6649,13 @@ esac
     await phone.until("and the next one the link below it", () => touched.evaluate(() => document.body.dataset.followed === "yes"), 2000);
     await sleep(400); await tap(entry("Answer 1").locator(".message-tools button").nth(1));
     await phone.until("whose tools can be pressed then", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Answer 1"), 2000);
+    const shown = (text) => entry(text).locator(".message-tools").evaluate((e) => { const r = e.getBoundingClientRect(); return e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); });
+    await entry("Question 2").evaluate((e) => e.scrollIntoView({ block: "center" })); await tap(entry("Question 2").locator(".words"));
+    await phone.until("a touched prompt shows its tools", () => shown("Question 2"), 2000);
+    await tap(entry("Question 2").locator(".message-tools button").nth(1));
+    await phone.until("and they can be pressed", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Question 2"), 2000);
+    await touched.evaluate(() => document.activeElement.blur()); await entry("Question 2").evaluate((e) => e.scrollIntoView({ block: "center" })); await tap(entry("Answer 3").locator(".report"));
+    await phone.until("until something else is touched", async () => !await shown("Question 2"), 2000);
     pi.say("assistant", "Every word up to the end of a line can be read. ".repeat(12)); await t.until("a long reply", async () => (await page.locator(".entries > li").last().innerText()).includes("Every word"));
     const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
     const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);

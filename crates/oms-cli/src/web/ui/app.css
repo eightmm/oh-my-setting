@@ -1522,14 +1522,12 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
 }
 @media (hover: none), (pointer: coarse) {
   /* Older messages show their actions when touched: over the text, and a moment later, as the touch is
-     for what stood there. */
+     for what stood there. They also go a moment later: Safari ends the hover at each new touch. */
   .entries > li.user { position: relative; }
-  .entries > li:not(:nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { position: absolute; z-index: 1; right: 0; bottom: 100%; margin: 0; padding: 2px; background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 2px 8px #0001; }
+  .entries > li:not(:nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { position: absolute; z-index: 1; right: 0; bottom: 100%; margin: 0; padding: 2px; background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 2px 8px #0001; clip-path: inset(-12px); transition: clip-path 0s .3s; }
   .entries > li:not(:nth-last-child(-n+2)) .reply-meta .message-tools:not(:has(.star[aria-pressed="true"])) { bottom: auto; top: 0; } /* below its last words */
-  .entries > li:hover:not(:focus-within, :nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { animation: touched .3s; }
-  .entries > li:not(:hover, :focus-within, :nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { left: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .entries > li:not(:hover, :focus-within, :nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { clip-path: inset(50%); }
 }
-@keyframes touched { 0%, 99% { visibility: hidden; } }
 .words { white-space: pre-wrap; font-size: calc(15px * var(--scale, 1)); line-height: 1.6; }
 :is(.user, .mine) > .words:not(.expanded):has(+ .words-toggle) { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
 :is(.user, .mine) > .words.expanded { max-height: min(50dvh, 26em); overflow: auto; overscroll-behavior: contain; border-radius: 6px; }
