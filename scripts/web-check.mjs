@@ -422,6 +422,13 @@ function teamChats(pis, f) {
 const PARTS = {
   async direct(browser) {
     const home = new Home();
+    const sandbox = !!process.env.OMS_REQUIRE_BWRAP;
+    if (sandbox) {
+      // Keep the private PATH. Only this fixture's tools are visible to the sandbox probe.
+      symlinkSync('/usr/bin/bwrap', join(home.env.PATH, 'bwrap'));
+      const config = join(home.env.XDG_CONFIG_HOME, 'oms/config.toml');
+      writeFileSync(config, `sandbox_read = ["~/bin"]\n${readFileSync(config, 'utf8')}`);
+    }
     const at = home.repo('direct');
     home.oms(at, 'run', 'seed', '--provider', 'claude');
     const code = await home.up('--terminal');
@@ -458,7 +465,8 @@ const PARTS = {
       if (index === 2) {
         ok('the change awaits review', !!row.patch && !existsSync(join(at, 'made-by-agy')));
         ok('the approved criteria reached the core', row.acceptance === 'include the new file');
-        await t.until('reviewable is separate from worker exit', () => page.getByText(/Patch ready for review/).isVisible());
+        const state = sandbox ? /Patch ready for review/ : /Not complete: not_checked/;
+        await t.until('reviewable is separate from worker exit', () => page.getByText(state).isVisible());
       }
     }
     return [home];
