@@ -117,7 +117,12 @@ fn an_end_that_a_client_shows_is_not_told_again() {
         save(&store, &job(&format!("m{n}"), Progress::Lost)).unwrap();
         std::fs::write(store.remote().join(format!("m{n}.tell")), "s4").unwrap();
     }
-    assert_eq!(news("s4").len(), 20);
+    let expected: Vec<_> = (10..40).map(|n| format!("m{n}")).collect();
+    assert_eq!(news("s4"), expected[..20]);
+    for id in &expected[..20] {
+        recover::heard(&store, id);
+    }
+    assert_eq!(news("s4"), expected[20..]);
     std::fs::remove_dir_all(store.dir("").parent().unwrap()).unwrap();
 }
 fn moves(store: &Store, id: &str) -> Vec<RunStatus> {
