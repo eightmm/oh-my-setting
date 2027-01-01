@@ -1809,12 +1809,6 @@ test("in the terminal Alt+Up and Esc give queued words back to the user, and the
 		await until(`the socket ${path}`, () => existsSync(path));
 		const became = (n: number, what: string) => until(`${n} ${what}`, async () => (await states(path))[n] === what);
 		const shown = (what: RegExp) => until(`${what}`, () => what.test(tmux("capture-pane", "-p", "-t", "t")));
-		// Pi's own loader must resolve the deferred module and return the keyboard to Pi.
-		tmux("send-keys", "-t", "t", "M-a");
-		await shown(/enter report/);
-		tmux("send-keys", "-t", "t", "Escape");
-		await until("the Hub to close", () => !tmux("capture-pane", "-p", "-t", "t").includes("enter report"));
-		assert.equal(requests.length, 0);
 		await send(path, 1, "first work");
 		await until("the request", () => requests.length === 1);
 		await send(path, 2, "taken back");
@@ -1828,6 +1822,13 @@ test("in the terminal Alt+Up and Esc give queued words back to the user, and the
 		hold.resolve();
 		await became(2, "begun");
 		await until("rest", async () => (await look(path)).state === "idle");
+		// The socket opens during session_start, before Pi binds extension shortcuts.
+		// Exercise the deferred Hub once the editor has actually handled input.
+		tmux("send-keys", "-t", "t", "M-a");
+		await shown(/enter report/);
+		tmux("send-keys", "-t", "t", "Escape");
+		await until("the Hub to close", () => !tmux("capture-pane", "-p", "-t", "t").includes("enter report"));
+		assert.equal(requests.length, 2);
 		hold = Promise.withResolvers();
 		await send(path, 3, "second work");
 		await until("the third request", () => requests.length === 3);
