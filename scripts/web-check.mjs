@@ -4894,6 +4894,7 @@ esac
     await page.keyboard.press('Escape');
     if (opt.out) await page.screenshot({ path: join(opt.out, 'split-six.png') });
     await page.setViewportSize({ width: 1120, height: 660 });
+    await sleep(300); // Pressed while the size still changes, Playwright scrolls the chat itself and it is not followed.
     await grid.locator('.chat-goal summary').click();
     await t.until('goal can be read, folded and opened in Agents without covering the short split composer', () => grid.locator('.chat-goal').evaluate(el => {
       const pane = el.closest('.talk');
