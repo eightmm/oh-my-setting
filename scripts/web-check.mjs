@@ -2095,6 +2095,11 @@ esac
   async usagePlans(browser) {
     const { home } = seeded(), code = await home.up();
     const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    await page.setViewportSize({ width: 390, height: 844 });
+    const links = page.locator('.home .title > a');
+    await links.first().waitFor();
+    ok('links beside the headings of the overview fit a finger', (await links.evaluateAll(all => all.map(a => a.offsetHeight))).every(h => h >= 42) && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await page.setViewportSize({ width: 1280, height: 720 });
     const at = Math.floor(Date.now() / 1000);
     const plans = [{ login: 'lab', window: 'weekly', last_at: at - 30, last_used: 35, valid_until: at + 3200, kept: true }];
     const quota = [{ login: 'former', window: 'long-weekly-model-window', last_at: at - 7200, last_used: 20, first_at: at - 9000, first_used: 10, readings: 2 }];
