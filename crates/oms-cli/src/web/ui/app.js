@@ -879,6 +879,10 @@ function draw(at, resize) {
   const control = row && row.querySelector(focus.matches('.session-more') ? '.session-more' : focus.matches('.session-split') ? '.session-split' : '.proj-session');
   const again = control || (row && row.querySelector('.proj-session')) || listed && detached && [...root.querySelectorAll(".projs div[data-key]")].find((row) => row.dataset.key === listed)?.querySelector(
     focus.matches(".proj-add") ? ".proj-add" : focus.matches(".proj-toggle") ? ".proj-toggle" : "a");
+  // The card of an agent is another node once its run is in another stage.
+  const card = detached && focus.closest('li[data-key^="card "]')?.dataset.key;
+  if (card) [...(chat?.isConnected ? chat : root).querySelectorAll(".swarm li")].find((li) => li.dataset.key === card)
+    ?.querySelector(focus.matches("button") ? "button" : "a")?.focus({ preventScroll: true });
   if (again) {
     for (let fold = again.closest('details'); fold; fold = fold.parentElement.closest('details')) fold.open = true;
     const target = row && !again.offsetWidth ? row.querySelector('.proj-session') : again;
