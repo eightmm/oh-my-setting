@@ -661,15 +661,24 @@ fn history(
     (h.observations(), complete)
 }
 
-// Old spellings and reordered fields still go through the general reader.
+// Skip only an unambiguous top-level tag. A request ID may precede it;
+// quoted, nested and other noncanonical fields still use the general reader.
 fn request_only(text: &str) -> bool {
+    let Some(mut fields) = text.strip_prefix('{') else {
+        return false;
+    };
+    if let Some(rest) = fields.strip_prefix(r#""request_root":""#)
+        && let Some((id, tail)) = rest.split_once(r#"","#)
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        fields = tail;
+    }
+    let tag = fields
+        .strip_prefix(r#""row":""#)
+        .and_then(|s| s.split_once('"'));
     matches!(
-        text.strip_prefix(r#"{"row":""#)
-            .and_then(|s| s.split_once('"')),
-        Some((
-            "turn" | "attempt" | "admission" | "remote" | "collection",
-            _
-        ))
+        tag.map(|(name, _)| name),
+        Some("turn" | "attempt" | "admission" | "remote" | "collection")
     )
 }
 
@@ -1653,6 +1662,14 @@ mod tests {
 
     #[test]
     fn a_run_reads_the_same_wherever_its_tag_is() {
+        assert!(request_only(r#"{"request_root":"ab12","row":"turn"}"#));
+        assert!(!request_only(r#"{"request_root":"abc","row":"run"}"#));
+        assert!(!request_only(
+            r#"{"request_root":"abc\",\"row\":\"turn\"","row":"run"}"#
+        ));
+        assert!(!request_only(
+            r#"{"request_root":"ab","extra":{"row":"turn"},"row":"run"}"#
+        ));
         let tag = r#""row":"run""#;
         let fields = r#""id":"r1","login":"l","provider":"p","model":null,"action":"ask","mode":"read_only","status":"failed","failure":"timeout","created":1,"started":null,"finished":2,"fallbacks":0,"verified":null,"patch":false,"input_tokens":3,"output_tokens":4,"credits":1,"later":{"a":[1]}"#;
         let front = Row::parse(&format!("{{{tag},{fields}}}\r\n"));
