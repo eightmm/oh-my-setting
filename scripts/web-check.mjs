@@ -452,6 +452,20 @@ const PARTS = {
         await t.until('acceptance requires a check', () => dialog.getByText('Enter the offline check for this patch.').isVisible());
         await dialog.getByPlaceholder('optional check in the copy').fill('test -f made-by-agy');
       }
+      if (index === 0) {
+        let asked = 0; const no = d => { asked++; return d.dismiss(); };
+        page.on('dialog', no);
+        const kept = async () => await dialog.isVisible() && await dialog.locator('textarea').inputValue() === task;
+        await page.keyboard.press('Escape'); await sleep(200);
+        ok('Escape asks before the written task is dropped', asked === 1 && await kept(), String(asked));
+        if (await dialog.isVisible()) await go('Go back');
+        await sleep(200);
+        ok('and so does Go back', asked === 2 && await kept(), String(asked));
+        page.off('dialog', no);
+        if (!await dialog.isVisible()) {
+          await go('Direct task…'); await dialog.locator('select').selectOption(login); await dialog.locator('textarea').fill(task);
+        }
+      }
       await go('Preview');
       await t.until('the account is previewed', async () => (await dialog.locator('strong').innerText()).startsWith(login));
       ok('preview wraps inside the dialog', await dialog.evaluate(d => d.scrollWidth <= d.clientWidth + 1));
@@ -1091,6 +1105,25 @@ esac
     }
     await t.go("#/");
     ok("an empty OMS says so", /OMS knows no project yet/.test(await t.main()) && /No Pi session is open/.test(await t.main()), await t.main());
+    return [home, f];
+  },
+
+  /// The first project, by somebody who has none: the way to it, and why a folder is refused.
+  async firstProject(browser) {
+    const home = new Home({ terminal: true }), one = home.repo("shop"), code = await home.up("--terminal");
+    mkdirSync(join(one, "src"));
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    await page.evaluate(() => localStorage.setItem("oms-appearance", JSON.stringify({ lang: "ko" }))); await page.reload();
+    await t.says("아직 프로젝트가 없습니다");
+    ok("the overview leads to adding one", await page.locator('#main .empty a[href="#/projects"], #main a[href="#/projects"]').filter({ hasText: "추가" }).count() === 1);
+    await t.go("#/projects");
+    ok("and there the words name the button above", (await t.main()).includes("위에서 추가") && !await page.locator('#main a[href="#/projects"]').count());
+    t.quiet = true; // refused with 409
+    for (const [folder, why] of [["work/shop", "전체 경로"], ["~/work/none", "폴더가 없거나"], ["~/work/shop/src", "실제 프로젝트 루트"]]) {
+      await page.locator("#main button").filter({ hasText: "프로젝트 추가" }).click();
+      await page.locator("#desk input").fill(folder); await page.locator("#desk input").press("Enter");
+      await t.until(`${folder} is refused in the language of the page`, async () => (await t.main()).includes("프로젝트 추가 실패") && (await t.main()).includes(why), 5000);
+    }
     return [home, f];
   },
 
@@ -2229,6 +2262,30 @@ esac
       if (opt.out && width === 320) await page.locator('#plans').screenshot({ path: join(opt.out, 'plans-ko.png') });
       await page.keyboard.press('Escape');
     }
+    // Another period: the button stays where it was pressed, until and when the numbers come.
+    await page.unroute('**/api/v1/usage?*');
+    await page.route('**/api/v1/usage?*', async r => {
+      const days = new URL(r.request().url()).searchParams.get('days');
+      if (days !== '7') await sleep(500);
+      await r.fulfill({ json: { plans, summary: { quota, since: at, groups: Array.from({ length: days === '1' ? 1 : 12 }, (_, n) => ({ ...group, key: `worker ${days} ${n}` })) } } }).catch(() => {});
+    });
+    await page.setViewportSize({ width: 390, height: 600 });
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'en' })));
+    await page.reload(); await t.go('#/usage');
+    await t.until('the runs of a week', async () => (await t.main()).includes('worker 7 11'));
+    const pick = name => page.locator('.usage-filters .choice').getByRole('button', { name, exact: true });
+    await pick('90 days').evaluate(e => scrollBy(0, e.getBoundingClientRect().top - 120));
+    await sleep(150);
+    const top = () => pick('90 days').evaluate(e => Math.round(e.getBoundingClientRect().top));
+    const stood = await top();
+    await pick('90 days').click();
+    await t.until('other numbers are on their way', async () => (await t.main()).includes('Loading'));
+    ok('the chosen period stays under the finger', Math.abs(await top() - stood) < 3, `${stood} ${await top()}`);
+    await t.until('the runs of 90 days', async () => (await t.main()).includes('worker 90 11'));
+    ok('and when they are here', Math.abs(await top() - stood) < 3, `${stood} ${await top()}`);
+    await pick('1 day').click();
+    await t.until('one run of a day', async () => (await t.main()).includes('worker 1 0'));
+    ok('no empty room is left below', await page.locator('.usage-filters').evaluate(e => !e.closest('section').style.minHeight));
     return [home, f];
   },
 
@@ -2322,6 +2379,18 @@ esac
     await machine.selectOption('');
     await t.until('changing the machine retires the deep link', async () => page.url().endsWith('#/jobs') && await shown.count() === 100);
     ok('browsing saved jobs never initiates a machine check', looks === 0);
+    await t.go('#/jobs');
+    ok('a job tells the whole name of its machine', await page.locator('main a.job .name').evaluateAll((all, long) => all.some(e => e.title === long), LONG));
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
+    Object.assign(jobs[0], { live: true, phase: 'queued' });
+    for (const m of machines) m.off = ['n4 is down'];
+    await page.reload();
+    const word = page.locator('.job-filters .choice button').nth(1);
+    await t.until('a filter and its section have one name in Korean', async () => (await word.innerText()).startsWith('미종료') && await page.getByRole('heading', { name: '미종료' }).count() === 1, 3000);
+    await t.go('#/');
+    const link = page.locator('.outages a');
+    await link.waitFor();
+    ok('the link to stopped machines has room for a finger', (await link.boundingBox()).height >= 24, String((await link.boundingBox()).height));
     return [home, f];
   },
 
@@ -2728,6 +2797,13 @@ esac
     await settings.click();
     await panel.locator('.share-screen').click();
     await page.getByRole('button', { name: 'Freeze and edit' }).click();
+    const excerpt = page.locator('#desk .shell-excerpt'), why = page.getByLabel('Question for Pi');
+    await excerpt.fill('demo $ trimmed'); await why.fill('Why does it wait?');
+    const look = (state) => page.evaluate((to) => { Object.defineProperty(document, 'visibilityState', { value: to, configurable: true }); document.dispatchEvent(new Event('visibilitychange')); }, state);
+    await look('hidden'); await sleep(300); await look('visible'); await sleep(300);
+    ok('a look at another window keeps the edited excerpt and its question', await why.count() === 1 && await why.inputValue() === 'Why does it wait?' && await excerpt.inputValue() === 'demo $ trimmed');
+    page.once('dialog', d => d.dismiss()); await why.press('Escape'); await sleep(100);
+    ok('Escape asks before they are dropped', await why.count() === 1 && await why.inputValue() === 'Why does it wait?');
     await page.locator('#desk').getByRole('button', { name: 'Add to draft', exact: true }).click();
     await t.until('frozen terminal text can be drafted without sending', async () => (await page.locator('.write textarea').inputValue()).includes('demo $') && !pi.got.length);
     await settings.click();
@@ -3628,6 +3704,44 @@ esac
     ok('planning does not send', pis.every(pi => !pi.got.length));
     return [home, f];
   },
+  /// A report that did not change is not built again with each event; one that did is.
+  async sameReport(browser) {
+    const { home, ids } = seeded(), code = await home.up();
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    const real = await t.api(`/runs/${ids.long}`);
+    let asked = 0, text = Array.from({ length: 200 }, (_, n) => `## Part ${n}\n\nSome **words** and \`code\`.\n`).join("\n");
+    await page.route(`**/api/v1/runs/${ids.long}`, (r) => r.fulfill({ json: { ...real, now: real.now + ++asked, report: text, run: { ...real.run, name: text.length > 9000 ? "First" : "Second" } } }));
+    await t.go("#/projects"); await t.go(`#/run/${ids.long}`);
+    const report = page.locator("#main .one .report").first();
+    await t.until("the report is there", async () => (await report.innerText()).includes("Part 199"));
+    const made = async () => {
+      const now = asked;
+      await page.evaluate(async (path) => {
+        const create = document.createElement.bind(document);
+        window.made = 0;
+        document.createElement = (...a) => { if (a[0] === "code") window.made++; return create(...a); };
+        (await import("/api.js")).refresh(path);
+      }, `/runs/${ids.long}`);
+      await t.until("the run was read again", async () => asked > now);
+      await sleep(400);
+      return page.evaluate(() => { delete document.createElement; return window.made; });
+    };
+    const look = () => report.evaluate((e) => [e.className, e.querySelectorAll("h2, h3, h4, h5").length, e.querySelectorAll("code").length].join(" "));
+    const before = await look(), n = await made();
+    ok("a refresh does not build the same report again", n < 100, `${n}`);
+    ok("and leaves it as it was", await look() === before && before.startsWith("report 200"), `${before} / ${await look()}`);
+    await t.go(`#/run/${ids.long}/output`); await t.go(`#/run/${ids.long}`);
+    await t.until("it is back after another tab", async () => (await report.innerText()).includes("Part 199") && await look() === before);
+    text = "## Another\n\nIt was written again.";
+    await made();
+    const other = ids.asked, its = await t.api(`/runs/${other}`);
+    await page.route(`**/api/v1/runs/${other}`, (r) => r.fulfill({ json: { ...its, report: "Of another run." } }));
+    await t.go(`#/run/${other}`);
+    await t.until("another run shows its own", async () => (await report.innerText()).includes("Of another run."));
+    await page.goBack();
+    await t.until("a new report takes its place", async () => (await report.innerText()).includes("written again") && !(await report.innerText()).includes("Part 1") && await page.locator("#main .one .report").count() === 1);
+    return [home, f];
+  },
 
   /// A phone drops a page that is not looked at and loads it again: the reader is where they were.
   async reloadPlace(browser) {
@@ -3688,6 +3802,73 @@ esac
     t.quiet = false;
     return [home, f];
   },
+  /// The login can run out while a file is edited. The text that is not saved stays, to be copied.
+  async endedEdit(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true, together: true });
+    const { page } = t, dialog = page.locator('#desk'), area = dialog.locator('textarea');
+    const choose = (name) => dialog.getByRole('button', { name, exact: true }).first().click();
+    const open = async () => {
+      await page.locator('.talk .down').click();
+      await page.locator('#about').getByRole('button', { name: 'Conversation tools', exact: true }).click();
+      await choose('Project files');
+      await choose('a.txt');
+      await area.waitFor();
+    };
+    for (const edited of [true, false]) {
+      await open();
+      if (edited) await area.fill('my edit');
+      const cookies = await t.context.cookies();
+      t.quiet = true; // the browser writes each 401 down
+      await t.context.clearCookies();
+      pi.touch();
+      await t.until('the login is over', async () => await page.locator('#code').count() === 1);
+      if (edited) {
+        ok('the edit stays when the login ends', await dialog.isVisible() && await area.inputValue() === 'my edit');
+        ok('and it is said why', (await dialog.innerText()).includes('The login ended.'));
+        await page.evaluate((code) => { location.hash = `login=${code}`; }, home.code('--control', '--terminal'));
+        await t.until('a login link in the same tab works', async () => await page.locator('#code').count() === 0 && page.url().endsWith('#/') && (await t.text()).includes('Overview'));
+        ok('and leaves the edit too', await dialog.isVisible() && await area.inputValue() === 'my edit');
+        page.once('dialog', (d) => d.accept());
+        await choose('Close');
+      }
+      ok('the page is free', !await dialog.isVisible() && (edited || await page.locator('#code').isVisible()));
+      if (!edited) await t.context.addCookies(cookies);
+      await t.go('#/session/s-open'); await page.reload();
+      await page.locator('.talk .down').waitFor();
+      t.quiet = false;
+    }
+    return [home, f];
+  },
+
+  /// Somebody reads a long list, and what stands above is dealt with elsewhere: the row in sight stays in its place.
+  async goneAbove(browser) {
+    const { home } = seeded(), code = await home.up();
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    const box = await t.api("/inbox");
+    let gone = 0;
+    await page.route((u) => u.pathname === "/api/v1/inbox", (r) => r.fulfill({ json: { ...box, total: 60, items: Array.from({ length: 60 }, (_, k) =>
+      ({ ...box.items[0], kind: "patch_review", run: `many${k}`, task: `Task ${k}` })).slice(gone) } }));
+    await t.go("#/inbox");
+    await page.reload();
+    const row = page.locator('#main a.row[href*="many30"]');
+    await row.waitFor();
+    await page.evaluate(() => {
+      scrollTo(0, 1200);
+      window.moved = 0;
+      new MutationObserver((all) => { for (const m of all) window.moved += [...m.addedNodes].filter((n) => n.matches?.("a.row")).length; }).observe(document.getElementById("main"), { childList: true, subtree: true });
+    });
+    await sleep(300);
+    const top = () => row.evaluate((e) => Math.round(e.getBoundingClientRect().top)), before = await top();
+    gone = 3;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await t.until("the three are gone", async () => await page.locator("#main a.row").count() === 57);
+    await sleep(200);
+    ok("no row that stays is moved in the page", await page.evaluate(() => window.moved) === 0, await page.evaluate(() => window.moved));
+    // Safari does not hold the place by itself.
+    if (opt.browser !== "webkit") ok("the row in sight is where it was", Math.abs(await top() - before) < 3, `${before} ${await top()}`);
+    return [home, f];
+  },
+
   async wayBox(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
     let refuse = false, wait = 600; const sent = [];
@@ -3748,6 +3929,55 @@ esac
     if (await page.locator('.console').count()) { await box.click(); await page.keyboard.press('Control+Backquote'); await sleep(300); }
     await box.click(); await page.keyboard.press('Control+Backquote');
     await t.until('and takes them when nothing else was chosen', async () => (await at()).includes('xterm'));
+    const copied = () => page.evaluate(() => { const key = new KeyboardEvent('keydown', { key: 'C', code: 'KeyC', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true });
+      let text = null; document.addEventListener('copy', (e) => { text = e.clipboardData.getData('text/plain'); }, { once: true });
+      document.activeElement.dispatchEvent(key); return [key.defaultPrevented, text]; });
+    ok('Ctrl+Shift+C without a selection stays with the browser', !(await copied())[0]);
+    const screen = await page.locator('.xterm-screen').boundingBox();
+    await page.mouse.dblclick(screen.x + 10, screen.y + 8);
+    const [kept, text] = await copied(); ok('and copies what is selected in the terminal', kept && text === 'demo', `${kept} ${text}`);
+    return [home, f];
+  },
+  /// One read that fails while the live updates go on: nobody has to press anything.
+  async oneFailure(browser) {
+    const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
+    let fail = true, asked = 0; t.quiet = true;
+    await page.route('**/api/v1/sessions/s-open?*', (r) => { asked++; return fail ? r.abort() : r.fallback(); });
+    const again = page.getByRole('button', { name: 'Try again' }).first();
+    await page.reload(); await again.waitFor(); await sleep(1500); fail = false;
+    await t.until('a chat whose first read failed comes by itself', async () => (await page.locator('main').innerText()).includes('Which file is it?'));
+    asked = 0; await sleep(6000); ok('a healthy one is not asked again and again', asked <= 1, String(asked));
+    await page.evaluate((panes) => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id }])), pis.map(({ row }) => ({ id: row.id, boot: row.boot, project })));
+    fail = true; await page.reload(); await again.waitFor(); await sleep(1500); fail = false;
+    await t.until('and so does a saved split', async () => await page.locator('.with-splits').count() === 1);
+    return [home, f];
+  },
+  /// An answer or a stop that got lost on its way to Pi can be given again.
+  async lostAnswer(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
+    const given = [], q = { id: 'b'.repeat(32), title: 'Keep this note?', message: 'Read it.', command: false };
+    t.quiet = true;
+    await page.route('**/sessions/*/answer', async (r) => {
+      given.push(r.request().postDataJSON().yes);
+      if (given.length === 1) return r.abort();
+      pi.put({ state: 'idle', asks: undefined, confirmation: undefined });
+      return r.fulfill({ json: { result: 'answered' } });
+    });
+    pi.put({ state: 'asking', asks: { kind: 'confirm', title: q.title }, confirmation: q });
+    const question = page.locator('.question'), yes = question.getByRole('button', { name: 'Yes', exact: true });
+    await yes.click();
+    await t.until('a lost answer is told and can be given again', async () => (await question.innerText()).includes('Answer not confirmed') && await yes.count() === 1);
+    await yes.click();
+    await t.until('the second one closes the question', async () => !await question.count());
+    ok('one answer for each press', given.join() === 'true,true', given.join());
+    let stops = 0;
+    await page.route('**/sessions/*/stop', (r) => ++stops === 1 ? r.abort() : r.fulfill({ json: { result: 'asked' } }));
+    pi.put({ state: 'working' });
+    const stop = page.locator('.write button.main.stop');
+    await stop.click();
+    await t.until('a lost stop is told', async () => (await page.locator('main').innerText()).includes('No answer came.'));
+    await stop.click();
+    await t.until('and can be asked for again, once', async () => stops === 2 && await stop.getAttribute('aria-disabled') === 'true');
     return [home, f];
   },
   /// A login clears the storage of the whole address. What was written in any tab stays.
@@ -4948,6 +5178,12 @@ esac
     page.once("dialog", (d) => d.dismiss());
     await projectText.press("Escape");
     ok("canceling both close paths preserves edits", await projectText.inputValue() === "Browser edit\n" && (await dialog.innerText()).includes("Unsaved"));
+    let leaving = null;
+    page.once("dialog", (d) => { leaving = d.type(); return d.dismiss(); });
+    await projectText.press("End");
+    await page.evaluate(() => { setTimeout(() => location.reload()); });
+    await t.until("a reload asks before it drops an edit", async () => leaving === "beforeunload", 3000);
+    ok("and staying keeps the edit", await projectText.inputValue() === "Browser edit\n");
     page.once("dialog", (d) => d.accept());
     await projectText.press("Control+s");
     await t.until("owner saves an existing file", async () => readFileSync(join(one, "a.txt"), "utf8") === "Browser edit\n");
@@ -5069,6 +5305,10 @@ esac
     pi.put({ state: "idle", model: "first/model" });
     await page.reload();
     await t.says("Which file is it?");
+    await open("Hand off");
+    await dialog.locator("textarea").fill("Only what matters");
+    await keeps("Hand off", "Only what matters");
+    page.once("dialog", (d) => d.accept()); await choose("Close");
     await open("Ask two models");
     await dialog.locator("textarea").fill("Compare this question");
     await keeps("Ask two models", "Compare this question");
@@ -6020,6 +6260,18 @@ esac
     await page.click('button:text-is("Ask Pi what became of it")');
     await t.until("one that was lost elsewhere is asked about", async () => /Run mlost1 on lab ended without a known result\. .*do not start it again before that is known\.$/.test(await box.inputValue()));
     ok("nothing was sent by itself", !pi.got.length);
+    const english = await box.inputValue();
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
+    await page.reload(); await box.waitFor(); await box.fill('');
+    for (const [hash, name, want] of [['rfail1', 'Pi에 재시도 요청', /실패했어\(.+\)\. 이유를 확인하고 다시 시도해 줘\.$/], ['mlost1', 'Pi에 처리 결과 확인', /^lab에서 한 실행 mlost1의 결과를 알 수 없어/]]) {
+      await t.go(`#/run/${hash}`);
+      await page.locator('main button').filter({ hasText: name }).click();
+      await t.until(`a Korean page asks Pi in Korean about ${hash}`, async () => want.test(await box.inputValue()), 3000);
+      await box.fill('');
+    }
+    await box.fill(english);
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'en' })));
+    await page.reload(); await box.waitFor();
     await t.go(`#/project/${project}`);
     ok("the project links it, and opens no second one", (await page.locator(".row.session").count()) === 1 && !(await page.locator('button:text-is("Open Pi here\u2026")').count()), await t.main());
     await t.look("project-open");
@@ -6071,7 +6323,7 @@ esac
     pi.say("user", "Like this one?", { images: 1 });
     await t.says("Like this one?");
     const seen = () => page.evaluate(async () => { const all = [...document.querySelectorAll(".pictures img")]; for (const i of all) i.scrollIntoView(); await Promise.all(all.map((i) => i.decode().catch(() => {}))); return all.map((i) => i.naturalWidth); });
-    ok("a picture that a text names is seen, and one that the conversation holds", (await seen()).join() === "600,600", await seen());
+    await t.until("a picture that a text names is seen, and one that the conversation holds", async () => (await seen()).join() === "600,600");
     const opened = async (what) => {
       const [tab] = await Promise.all([t.context.waitForEvent("page"), page.click(what)]);
       const href = await page.locator(what).evaluate((e) => (e.closest("a") ?? e).href);

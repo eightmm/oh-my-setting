@@ -913,6 +913,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   let closed = false;
   let when = "now";
   let stopping = null; // {turn, tone, text}
+  // A stop that failed or got lost can be asked for again. It is bound to its turn.
+  const stopAsked = () => stopping?.tone === "quiet";
   let finishing = false;
   let held = null;
   const box = new Box(id, `${path}/send`, draw, { twice: true, look: () => look(), goes: () => newest() });
@@ -940,12 +942,17 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       && side.allowed && side.open && side.tab === "terminal" && side.pane === pane && side.frame && !side.past
       && !side.error && !side.busy && document.visibilityState === "visible";
     if (!valid()) return;
+    // The same shell for the same login: what hides it or cuts it off for a while does not take the words of the user.
+    const same = () => row?.boot === boot && row.project_id === project && writable() && side.allowed && side.open && side.pane === pane;
     const selection = side.display?.selection();
+    let frozen;
+    const edited = () => Boolean(question.value.trim()) || (!output.readOnly && output.value !== frozen);
     const output = h("textarea.shell-excerpt", { "aria-label": desk.tr("Terminal excerpt", "터미널 내용"), spellcheck: "false", autocomplete: "off", readonly: !selection });
     const question = h("textarea", { rows: 2, maxlength: 4096, autocomplete: "off", "aria-label": desk.tr("Question for Pi", "Pi에 할 질문"), placeholder: desk.tr("What should Pi check?") });
     const status = h("p.quiet", { role: "status" });
     const freeze = desk.tool("Freeze and edit", () => {
       output.readOnly = false;
+      frozen = output.value;
       freeze.hidden = true;
       if (transfer) transfer.disabled = false;
       check();
@@ -964,14 +971,16 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     }
     output.oninput = question.oninput = check;
     const send = desk.tool("Send snapshot to Pi", () => {
-      if (!valid() || !dialog.open || !output.isConnected) return;
+      if (!dialog.open || !output.isConnected) return;
+      if (!valid()) { status.textContent = desk.tr("The terminal is not connected. Copy the text or try again.", "터미널이 연결되어 있지 않습니다. 내용을 복사하거나 다시 시도하세요."); return; }
       const text = check();
       if (!text) return;
       if (box.shareScreen(text, row.state === "working" ? when : "now")) dialog.close();
       else status.textContent = desk.tr("Not sent. Check chat and browser storage, or shorten the excerpt.", "보내지 않았습니다. 대화와 브라우저 저장 공간을 확인하거나 인용 내용을 줄이세요.");
     }, !selection);
     const draft = desk.tool(desk.tr("Add to draft", "초안에 추가"), () => {
-      if (!valid() || !dialog.open) return;
+      if (!dialog.open) return;
+      if (!valid()) { status.textContent = desk.tr("The terminal is not connected. Copy the text or try again.", "터미널이 연결되어 있지 않습니다. 내용을 복사하거나 다시 시도하세요."); return; }
       const text = check();
       if (text && side.compose(text)) dialog.close();
       else status.textContent = desk.tr("Draft unavailable", "초안에 추가할 수 없습니다");
@@ -984,8 +993,11 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     freeze.hidden = Boolean(selection);
     const dialog = desk.sheet("Share terminal with Pi", h("p.quiet", null, desk.tr("Only the frozen text is sent. Remove secrets first. Pi keeps the message in chat history.")),
       h("b", null, side.owner), output, question, status, h("div.tools", null, freeze, draft, transfer, send));
+    // Not keeps(): nothing of a terminal stays on the page when the login ends.
+    dialog.oncancel = (e) => { if (edited() && !confirm(desk.tr("Discard your edits?"))) e.preventDefault(); };
     let shown;
     const preview = (frame) => {
+      if ((!frame || !valid()) && dialog.open && output.isConnected && edited() && same()) return;
       if (!frame || !valid() || !dialog.open || !output.isConnected) {
         if (side.previewScreen === preview) side.previewScreen = null;
         if (output.isConnected && dialog.open) dialog.close();
@@ -998,6 +1010,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     dialog.addEventListener("close", () => { if (side.previewScreen === preview) side.previewScreen = null; }, { once: true });
     if (selection) {
       output.value = clean(selection);
+      frozen = output.value;
       check();
     } else preview(side.frame);
   };
@@ -1796,7 +1809,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const statusOnly = apart && !newest;
     const wanted = newest && pendingHit;
     const n = box.begin();
-    const checking = switching === "refreshing";
+    const checking = switching === "refreshing", unsure = answer?.uncertain && answer;
     try {
       let got = await get(`${path}?limit=${statusOnly ? 1 : PAGE}${from && !apart ? `&after=${encodeURIComponent(from)}` : ""}`);
       // A restarted Pi can resume the same leaf, but old expansion and picture handles expire.
@@ -1831,6 +1844,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         if (checking) switching = null;
         if (picker && !currentModel(picker)) picker.error = desk.tr("Session changed. Reopen to choose.", "세션이 바뀌었습니다. 다시 열어 고르세요.");
         if (answer && answer.id !== row.confirmation?.id) answer = null;
+        // Still asked after an answer that was not confirmed. Pi takes only the first one.
+        else if (unsure && unsure === answer) answer.open = true;
         list.session = typeof row.pictures === "boolean" ? id : null;
         list.boot = row.boot;
         last = got;
@@ -2087,7 +2102,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
 
   async function stop({ turn, boot }) {
-    if (!writable() || finishing || error || stopping || row.state !== 'working' || row.turn !== turn || row.boot !== boot) return;
+    if (!writable() || finishing || error || stopAsked() || row.state !== 'working' || row.turn !== turn || row.boot !== boot) return;
     const unstopped = (why) => desk.tr(`It was not stopped: ${why}.`, `중지하지 못했습니다: ${why}.`);
     const request = { turn, tone: "quiet", text: desk.tr("Asking Pi to stop\u2026", "Pi에 중지를 요청하는 중\u2026") };
     stopping = request;
@@ -2202,7 +2217,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (!q || reads() !== false || row.twice || error) return [h('p.note.warn', { tabindex: -1 }, desk.tr('Pi waits for an answer in its terminal: ', '터미널에서 답변을 기다립니다: '), h('b', null, asks.title || asks.kind)),
       pi?.answers && pi.url && h('a', { href: pi.url, target: '_blank', rel: 'noopener noreferrer' }, desk.tr('Answer in pi-mobile', 'pi-mobile에서 답하기'))];
     const reply = async (yes) => {
-      if (closed || answer || row.boot !== boot || row.turn !== turn || row.confirmation?.id !== q.id || row.twice || reads() !== false || error) return;
+      if (closed || (answer && !answer.open) || row.boot !== boot || row.turn !== turn || row.confirmation?.id !== q.id || row.twice || reads() !== false || error) return;
       const pending = answer = { id: q.id, text: desk.tr("Answering…", "답변을 보내는 중…") };
       draw();
       try {
@@ -2215,7 +2230,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       if (!closed) { look(); draw(); }
     };
     return h("div.question", { "data-key": `question:${q.id}`, tabindex: -1, role: 'group', 'aria-label': q.title }, h("b", null, q.title), h("p.words", null, q.message),
-      answer ? note(answer.uncertain ? "warn" : "quiet", answer.text, answer.uncertain && button("Check status", () => look())) : h("div.tools", null, button("No", () => reply(false)),
+      answer && note(answer.uncertain ? "warn" : "quiet", answer.text, answer.uncertain && !answer.open && button("Check status", () => look())),
+      (!answer || answer.open) && h("div.tools", null, button("No", () => reply(false)),
         button(q.command ? desk.tr("Review commands…", "명령 검토…") : "Yes", () => q.command ? ask(q.title, [h("p.words", null, q.message)], desk.tr("Approve commands", "명령 승인"), () => reply(true)) : reply(true))));
   }
 
@@ -2240,7 +2256,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const empty = () => !box.text().trim() && !box.r.pictures?.length && !box.way && !box.adding && !box.dictating && !box.composing;
     const primary = empty();
     const end = h(primary ? "button.main.stop" : "button.stop", {
-      type: "button", "data-key": `stop ${row.boot} ${row.turn}`, "aria-disabled": stopping ? "true" : null,
+      type: "button", "data-key": `stop ${row.boot} ${row.turn}`, "aria-disabled": stopAsked() ? "true" : null,
       title: desk.tr('Stop the current response and keep the draft', '초안을 유지하고 현재 응답 중지'), onclick: (event) => {
         // The second click of a double-click on Send must not stop the reply it just requested.
         if (primary && (!empty() || event?.detail > 1 || (event?.detail && performance.now() - box.sendClick < 500))) return;
@@ -2346,7 +2362,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           if (writable() && current.boot === row.boot) { box.bindDraft(current.boot, cell?.label, true); draw(); }
         }, !writable()),
         writable() && !error && !finishing && current.state === 'working' && h('button', {
-          type: 'button', 'data-key': `stop ${current.boot} ${current.turn}`, disabled: !!stopping, onclick: () => stop(current),
+          type: 'button', 'data-key': `stop ${current.boot} ${current.turn}`, disabled: stopAsked(), onclick: () => stop(current),
         }, desk.tr('Stop current response'))),
       row.goal && !error && !replaced && !row.twice && !row.confirmation && goalStrip(row.goal),
       error?.kind === "network" && note("warn", desk.tr("Connection lost · check delivery before retrying.", "연결이 끊겼습니다. 다시 보내기 전에 전송 여부를 확인하세요."), button(desk.tr("Connection check"), diagnostics)),
@@ -2444,7 +2460,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     for (const call of list.calls.values()) if (call.now && call.started != null) call.elapsed.textContent = observed(call.started);
   }, 1000);
   const timer = !pane && setInterval(() => {
-    if (!split && document.visibilityState === "visible" && (stream.state !== "open" || silent())) look();
+    if (!split && document.visibilityState === "visible" && (stream.state !== "open" || (error && !gone()))) look();
   }, EVERY);
   look();
 

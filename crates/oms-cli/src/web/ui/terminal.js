@@ -144,6 +144,12 @@ export function mount(host, send, resize, warn, scroll) {
       }
       return false;
     }
+    // The copy key of a terminal, next to Ctrl+Shift+V. Without a selection the browser keeps it.
+    if (e.type === "keydown" && e.code === "KeyC" && e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && term.hasSelection()) {
+      e.preventDefault();
+      document.execCommand("copy");
+      return false;
+    }
     return e.altKey || !(
       ((e.code === "KeyV" || e.key === "v" || e.key === "V") && (e.ctrlKey || e.metaKey))
       || (e.key === "Insert" && e.shiftKey && !e.ctrlKey && !e.metaKey));

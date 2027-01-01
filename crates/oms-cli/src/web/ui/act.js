@@ -2,7 +2,7 @@
 // and what came of it is said beside the buttons: whether it was done, the run itself shows.
 import { count, h, known, some, stamp } from "./dom.js";
 import { withheld } from "./diff.js";
-import { tr } from "./desk.js";
+import { keeps, tr } from "./desk.js";
 import { act, get, refresh } from "./api.js";
 import { command, live, note, to } from "./parts.js";
 
@@ -39,7 +39,7 @@ export function direct(project, run) {
   const label = (title, input) => h('p', null, h('label', null, title, ' ', input));
   const status = h('div', { role: 'status' });
   const preview = button(tr('Preview', '미리보기'), review);
-  const cancel = button('Go back', () => dialog.close());
+  const cancel = button('Go back', () => { if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close(); });
   const actions = h('div.tools', null, cancel, preview);
   const fields = h('fieldset', { disabled: true }, label(tr('CLI account', 'CLI 계정'), provider), label(tr('Model', '모델'), model),
     label(tr('Task', '작업'), task), label(tr('Isolated patch', '격리 패치'), write), label(tr('Check', '검사'), check),
@@ -53,6 +53,8 @@ export function direct(project, run) {
       : tr('Continue on the original account.', '기존 계정에서 이어갑니다.')) : '', fields, status, actions);
   dialog.showModal();
   const here = () => dialog.open && dialog.contains(fields);
+  let sending = false;
+  keeps(dialog, () => here() && !sending && task.value.trim());
   const failed = e => status.replaceChildren(note('bad', e.message));
   preview.disabled = true;
   act(path, { action: 'logins' }).then(({ logins }) => {
@@ -83,6 +85,7 @@ export function direct(project, run) {
           write.checked && check.value.trim() ? ` · ${check.value.trim()}` : ''), h('pre.lines', null, task.value),
         required ? h('pre.lines', null, `${goal}: ${required}`) : '');
       const start = button(tr('Start task', '작업 시작'), async () => {
+        sending = true;
         actions.replaceChildren();
         status.replaceChildren(tr('Starting…', '시작 중…'));
         const wait = e => { if (here()) e.preventDefault(); };
@@ -95,7 +98,7 @@ export function direct(project, run) {
           failed(e);
           status.append(note('warn', tr('Check runs before submitting again.', '다시 요청하기 전에 실행 목록을 확인하세요.')));
           actions.append(cancel);
-        } finally { dialog.removeEventListener('cancel', wait); }
+        } finally { sending = false; dialog.removeEventListener('cancel', wait); }
       });
       actions.replaceChildren(button(tr('Edit', '수정'), edit), start);
     } catch (e) { edit(); failed(e); }
@@ -161,7 +164,7 @@ export class Actions {
       if (!e.told) say("warn", tr("No answer came. The action may have been carried out: what this page shows now is what OMS has recorded.", "응답이 없습니다. 작업이 실행됐을 수 있습니다. 이 화면은 OMS에 기록된 상태입니다."));
       // Here even the server does not know.
       else if (e.status === 504) say("warn", `${e.message}.`);
-      else say("bad", tr(`${name} did not succeed: ${e.message}.`, `${tr(name)} 실패: ${e.message}.`));
+      else say("bad", tr(`${name} did not succeed: ${e.message}.`, `${tr(name)} 실패: ${tr(e.message)}.`));
       if (!e.told || e.status === 504) this.said.uncertain = true;
     }
     this.busy = null;

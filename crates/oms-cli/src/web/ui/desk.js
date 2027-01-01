@@ -77,9 +77,9 @@ export const tool = (label, onclick, disabled) => rawTool(typeof label === "stri
 export function sheet(title, ...children) {
   const dialog = document.getElementById("desk");
   dialog.removeAttribute("closedby");
-  dialog.oncancel = null;
+  dialog.oncancel = dialog.unsaved = null;
   dialog.onclose = () => {
-    if (!dialog.open) { dialog.oncancel = null; dialog.replaceChildren(); }
+    if (!dialog.open) { dialog.oncancel = dialog.unsaved = null; dialog.replaceChildren(); }
   };
   dialog.replaceChildren(h("div.desk-title", null, h("h2", { id: "desk-title" }, tr(title)),
     h("button", { type: "button", "aria-label": tr("Close"), onclick: () => {
@@ -90,6 +90,14 @@ export function sheet(title, ...children) {
   dialog.scrollTop = 0;
   return dialog;
 }
+/// Text that is not saved is asked about before the window closes, and before the page goes.
+export function keeps(dialog, unsaved, question = tr("Discard your edits?")) {
+  dialog.unsaved = unsaved;
+  dialog.oncancel = (e) => { if (unsaved() && !confirm(question)) e.preventDefault(); };
+}
+globalThis.addEventListener?.("beforeunload", (e) => {
+  if (["desk", "ask"].some((id) => { const dialog = document.getElementById(id); return dialog?.open && dialog.unsaved?.(); })) e.preventDefault();
+});
 // Search only the controls already available to this login and links in the loaded conversation.
 export function toolbox(owner, ...sections) {
   const groups = sections.filter(Boolean);
@@ -307,12 +315,14 @@ export function failures(messages, open, retry) {
 export function transfer(messages, targets, add) {
   const field = h("textarea", { rows: 8, "aria-label": tr("Handoff text", "인계 내용") });
   field.value = transcript(messages.filter((e) => e.text && Object.hasOwn(roles, e.kind)).slice(-4));
+  const before = field.value;
   const status = h("p.quiet", { role: "status" }, targets.length ? "" : tr("Open a second session in this project first.", "먼저 이 프로젝트에서 세션을 하나 더 여세요."));
   const dialog = sheet("Hand off to another session", h("p.quiet", null, tr("Review the last four loaded messages. Choose a session to append text to its draft, not send it. You can change its model there.", "불러온 마지막 메시지 네 개를 확인하세요. 세션을 고르면 그 초안에 추가하며 전송하지 않습니다. 모델은 그 세션에서 바꿀 수 있습니다.")), field, status,
     h("div.desk-list", null, targets.map((s) => tool([s.name || s.id, h("small", null, s.model || tr("Unknown model", "모델 미확인"), " · ", s.id)], () => {
       if (field.value.trim() && add(s, `Handoff for reference:\n\n${field.value}`)) dialog.close();
       else status.textContent = tr("Check the text and destination. Target unavailable, busy or over the draft limit.", "내용과 대상을 확인하세요. 대상을 사용할 수 없거나 사용 중이거나 초안 한도를 넘었습니다.");
     }))));
+  keeps(dialog, () => field.value !== before);
 }
 
 // Local outbox and templates. A saved item can only be copied back to a draft, not sent.
@@ -373,7 +383,7 @@ export function shelf(box, templates) {
     field, h("div.tools", null, add,
       tool("Copy draft here", () => { if (canLeave()) { field.value = box.text(); changed(); field.focus(); } }),
       tool("Clear editor", () => { if (canLeave()) { editing = -1; field.value = ""; changed(); render(); } })), status, list);
-  dialog.oncancel = e => { if (!canLeave()) e.preventDefault(); };
+  keeps(dialog, dirty);
   saveKeys(field, add);
   render();
 }
@@ -411,7 +421,7 @@ export function editor(box) {
     (show ? rendered : field).focus({ preventScroll: true });
   });
   const dialog = sheet("Edit draft", field, rendered, status, h("div.tools", null, preview, save, tool("Cancel", () => { if (canLeave()) dialog.close(); })));
-  dialog.oncancel = (e) => { if (!canLeave()) e.preventDefault(); };
+  keeps(dialog, () => field.value !== before);
   saveKeys(field, save);
   saveKeys(rendered, save);
   field.oninput = () => {
@@ -455,6 +465,13 @@ export function appearance(key) {
 }
 // Translate only interface labels, never text from a session, a model or the disk.
 const korean = {
+  "Use an absolute project directory or ~/folder": "/로 시작하는 전체 경로나 ~/폴더 형식으로 입력하세요",
+  "Project directory not found or inaccessible": "폴더가 없거나 접근할 수 없습니다",
+  "Use the actual project root, not a link, Git subfolder or linked worktree": "링크, Git 하위 폴더, 연결된 worktree가 아닌 실제 프로젝트 루트를 입력하세요",
+  "Project is archived. Restore it under Archived too": "보관된 프로젝트입니다. ‘보관된 프로젝트 포함’을 켜고 복원하세요",
+  "Project identity changed. Check the existing project first": "이 경로의 폴더가 바뀌었습니다. 기존 프로젝트를 먼저 확인하세요",
+  "Project list full or directory already belongs to a project": "프로젝트 목록이 가득 찼거나 이미 다른 프로젝트에 속한 폴더입니다",
+  "another session is being opened; wait for that": "다른 세션을 여는 중입니다. 잠시 기다리세요",
   "review patch": "패치 검토", "inspect partial patch": "남은 부분 패치 확인", "inspect failed verification": "검사 결과 확인", "inspect failure": "실패 원인 확인",
   "answer it in Pi": "Pi에서 답변하세요", "check collected files": "가져온 파일 확인", "open Pi or run `oms agents`, which settles it": "Pi를 열거나 `oms agents`를 실행하면 정리됩니다",
   "check usage reset": "사용량 초기화 확인", "resume or stop the goal": "목표 재개 또는 중단", "its state is as last seen; check the machine": "마지막으로 확인한 상태입니다. 머신을 확인하세요.",
@@ -520,7 +537,7 @@ const korean = {
   Add: "추가", Back: "뒤로", Previous: "이전", Close: "닫기", Cancel: "취소", Copy: "복사", Undo: "실행 취소", Edit: "편집", Remove: "제거", Save: "저장", Reset: "초기화", Export: "내보내기", Download: "다운로드", Attach: "첨부", Search: "검색", Filter: "필터", Rename: "이름 변경", Draft: "초안", Restore: "복원", Trash: "휴지통", Archive: "보관함", Retry: "재시도", Dismiss: "닫기", Earlier: "이전", Latest: "최신", Start: "시작", End: "종료", Yes: "예", No: "아니요",
   "Save loaded text": "불러온 대화 저장", "Move to trash": "휴지통으로 이동", "Delete permanently": "영구 삭제", "Clear editor": "편집기 비우기", "Save draft": "초안 저장", "Copy draft here": "여기로 초안 복사", "Copy command": "명령어 복사", "Add to draft": "초안에 추가", "Copy current draft to the other session": "다른 세션에 현재 초안 복사", "Add path": "경로 추가", "Attach file": "파일 첨부", "Draft a diagnosis": "원인 분석 요청 초안 작성", "Edit a copy": "사본 편집", "Download edited copy": "편집한 사본 다운로드", "Hand off to another session": "다른 세션에 인계", "Actual size": "원본 크기", Fit: "화면에 맞추기",
   "All agents": "모든 에이전트", "Open shell": "셸 열기", "Refresh shells": "셸 새로고침", "Back to live": "실시간으로 돌아가기", "Look now": "지금 확인", "Look at the machines now": "지금 머신 확인", "Reload list": "목록 새로고침", "Try again": "다시 시도", "Send again": "다시 전송", "Show earlier": "이전 내용 보기", "Retry earlier messages": "이전 메시지 다시 불러오기", "Back into the box": "입력창으로 복원", "Ask Pi to try again": "Pi에 재시도 요청", "Ask Pi what became of it": "Pi에 처리 결과 확인", "Follow up in Pi": "Pi에서 계속", "Read the screen again": "화면 다시 읽기", "Check undo…": "되돌리기 검토…", "Open Pi here…": "여기서 Pi 열기…", "New session…": "새 세션…", "Accept…": "승인…", "Reject…": "거절…", "Apply…": "적용…", "Cancel…": "취소…",
-  "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 머신", Ended: "종료됨", Goals: "목표", "Left in your plans": "남은 구독 한도", "Needs you": "결정 필요", "Not ended": "진행 중", "Pi sessions": "Pi 세션", "Project limits": "프로젝트 제한", "Project list": "프로젝트 목록", Runs: "실행 기록", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "This computer": "이 컴퓨터", "What it had done": "이전 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
+  "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 머신", Ended: "종료됨", Goals: "목표", "Left in your plans": "남은 구독 한도", "Needs you": "결정 필요", "Not ended": "미종료", "Pi sessions": "Pi 세션", "Project limits": "프로젝트 제한", "Project list": "프로젝트 목록", Runs: "실행 기록", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "This computer": "이 컴퓨터", "What it had done": "이전 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
   Stop: "중지", "Stop current response": "현재 답변 중지", loaded: "개 불러옴",
   'Interface spacing': '화면 간격',
   "not installed": "설치되지 않음", "auth required": "로그인 필요", "quota exhausted": "한도 소진", "rate limited": "요청 한도 초과", "unsupported model": "지원하지 않는 모델", "unsupported effort": "지원하지 않는 추론 수준",
