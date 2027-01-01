@@ -4646,6 +4646,19 @@ esac
     return [home, f];
   },
 
+  /// A theme chosen here also colours the bar of a phone above the page.
+  async barColour(browser) {
+    const { home, f } = await talking(browser, { terminal: true });
+    for (const device of ['light', 'dark']) {
+      const t = await Tab.open(browser, f.base, home.code('--control'), { viewport: { width: 390, height: 780 }, colorScheme: device }), { page } = t;
+      const bar = () => page.evaluate(() => [...document.querySelectorAll('meta[name=theme-color]')].find((m) => matchMedia(m.media).matches).content), own = { light: '#f4f6f7', dark: '#14181b' };
+      await page.locator('.menu > summary').click();
+      for (const chosen of ['dark', 'light', 'system']) { await page.locator('.menu select').filter({ has: page.locator('option[value=dark]') }).selectOption(chosen); const now = await bar(); ok(`on a ${device} device, ${chosen}`, now === own[chosen === 'system' ? device : chosen], now); }
+      await page.evaluate(() => localStorage.setItem('oms-theme', 'dark')); await page.reload(); await page.locator('main').waitFor(); ok('and after a reload', await bar() === own.dark);
+    }
+    return [home, f];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;

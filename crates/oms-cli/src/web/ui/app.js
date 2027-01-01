@@ -152,7 +152,7 @@ function sessionMenu(s, label, trigger) {
         sidebarRow(member)?.querySelector('.session-more')?.scrollIntoView({ block: 'nearest' });
       }),
       option("Rename session", "rename"), option("Close session", "close"), option("Delete chat", "delete")),
-    !idle ? note("quiet", canName(s) ? tr("Close or delete after the turn ends.", "작업이 끝난 뒤에 닫거나 삭제할 수 있습니다.") : tr("You can edit the name now and save when Pi is ready.", "지금 이름을 입력하고 대기 또는 작업 중에 저장할 수 있습니다.")) : !terminal && note("quiet", tr("Closing or deleting requires terminal access.")));
+    !idle ? note("quiet", canName(s) ? tr("Close or delete after the turn ends.", "작업이 끝난 뒤에 닫거나 삭제할 수 있습니다.") : tr("You can edit the name now and save when Pi is ready.", "이름은 지금 입력할 수 있고, 저장은 Pi가 준비된 뒤에 할 수 있습니다.")) : !terminal && note("quiet", tr("Closing or deleting requires terminal access.")));
   menuFor = s.id;
   trigger.setAttribute("aria-expanded", "true");
   dialog.addEventListener("close", () => {
@@ -430,10 +430,13 @@ function connection() {
   return mark("ring", tr("Connecting", "연결 중"));
 }
 
+const bars = [...document.querySelectorAll("meta[name=theme-color]")].map((bar) => [bar, bar.media.includes("dark") ? "dark" : "light", bar.content]);
 const theme = () => { try { return localStorage.getItem("oms-theme") || "system"; } catch { return "system"; } };
 function setTheme(name) {
   try { localStorage.setItem("oms-theme", name); } catch { /* it then lasts until the page is closed */ }
   document.documentElement.dataset.theme = name;
+  // The bar of the phone above the page follows the device, unless a theme was chosen here.
+  for (const [bar, own] of bars) bar.content = bars.find(([, kind]) => kind === (name === "system" ? own : name))[2];
 }
 
 // Sizes of words, kept in this browser. Who draws the terminal hears the event and fits it anew.
