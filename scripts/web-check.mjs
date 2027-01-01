@@ -1825,6 +1825,10 @@ esac
     ok("Escape first releases the chooser", await login.evaluate((e) => !e.contains(document.activeElement)));
     await page.keyboard.press("Escape");
     await t.until("Escape closes only the sign-in panel", async () => await login.count() === 0 && (await box.inputValue()) === "a draft");
+    const head = page.locator('.talk > .top'), find = head.locator('.find-chat');
+    pi.put({ context: null }); await t.until('a chat whose context is unknown', async () => !await head.locator('.context').count());
+    await find.focus(); pi.put({ context: { used: 34000, window: 100000 } }); await head.locator('.context').waitFor({ timeout: 4500 });
+    ok('the focus stays on the search when the context comes', await find.evaluate((e) => e === document.activeElement), await page.evaluate(() => document.activeElement.getAttribute('aria-label')));
     return [home, f];
   },
 
@@ -1950,6 +1954,13 @@ esac
       await page.keyboard.press('Enter');
       await modal.waitFor({ state: 'hidden', timeout: 4500 });
     }
+    let late; const held = new Promise((r) => { late = r; });
+    await page.route(`**/runs/${ids.unchecked}/patch`, async (r) => { await held; await r.fallback(); });
+    await page.reload();
+    const reject = page.getByRole('button', { name: 'Reject…', exact: true });
+    await reject.focus({ timeout: 4500 }); late();
+    await page.getByRole('button', { name: 'Apply…', exact: true }).waitFor({ timeout: 4500 });
+    ok('the focus stays on Reject when Apply comes', await reject.evaluate((e) => e === document.activeElement), await page.evaluate(() => document.activeElement.textContent));
     return [home, f];
   },
 

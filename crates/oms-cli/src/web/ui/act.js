@@ -229,7 +229,7 @@ export class Actions {
     const apply = (files) => () => this.apply(run, shown, files, project);
     return [
       h("div.tools", null,
-        mine && h("button.main", { type: "button", "aria-disabled": this.busy ? "true" : null, onclick: this.busy ? null : apply(null) }, tr("Apply\u2026", "적용\u2026")),
+        mine && h("button.main", { type: "button", "data-key": "apply", "aria-disabled": this.busy ? "true" : null, onclick: this.busy ? null : apply(null) }, tr("Apply\u2026", "적용\u2026")),
         mine && n > 0 && got.files.length > 1 && button(tr(`Apply ${count(n)} chosen\u2026`, `선택한 ${count(n)}개 적용\u2026`), apply(files), this.busy || files?.length > MOST),
         this.judge("patch", "patch", run, !run.of && (!got || got.tree))),
       mine && files?.length > MOST && note("quiet", tr(`At most ${MOST} files can be chosen, or all of them.`, `최대 ${MOST}개까지 고르거나 전체를 적용할 수 있습니다.`)),
