@@ -237,6 +237,7 @@ export function page(session: Session, { before, after, limit = GIVEN }: { befor
 }
 
 export interface ChatHost {
+	reload?(current: () => boolean): void;
 	working?(session: string): boolean;
 	questions?: Questions;
 	/** The session that is open; none while Pi leaves it. */
@@ -520,6 +521,11 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		look(ctx);
 		if (ask.boot !== self.boot || ask.turn !== self.turn || session !== ctx.sessionManager.getSessionId()) return error("elsewhere", "Pi has changed; look again");
 		if (!idle(ctx) || host.working?.(session)) return error("failed", "Wait for Pi, queued messages, agents and goals to finish first.");
+		if (ask.op === "reload") {
+			if (!host.reload || ctx.mode !== "tui") return error("unsupported", "Reload needs an interactive Pi terminal.");
+			if (ctx.ui.getEditorText() || pending.length || compacting) return error("failed", "Wait for Pi to finish and clear its terminal draft before reloading.");
+			return { v: 1, accepted: "reload" };
+		}
 		if (typeof ctx.shutdown !== "function") return error("unsupported", "This Pi cannot shut down from the web.");
 		if (ask.op === "delete") {
 			// Never accept a path from a client, or move a custom --session file.
@@ -657,7 +663,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 
 	/** Nothing when the asker has left: what nobody waits for is not carried out. */
 	async function answer(ask: Record<string, unknown> | null, gone: () => boolean): Promise<object | undefined> {
-		if (ask?.v !== 1 || !["talk", "send", "push", "queue", "targeted", "during", "stop", "tell", "picture", "answer", "models", "choose", "rename", "close", "delete", "peer", "swarm"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
+		if (ask?.v !== 1 || !["talk", "send", "push", "queue", "targeted", "during", "stop", "tell", "picture", "answer", "models", "choose", "rename", "close", "delete", "reload", "peer", "swarm"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
 		// It can start the core and read a large file, so the rest is looked at after it.
 		let barred: string | undefined;
 		let file: boolean | undefined = false;
@@ -714,7 +720,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			pi.setSessionName(name);
 			return { v: 1, ok: true, name: here.sessionManager.getSessionName() };
 		}
-		if (ask.op === "close" || ask.op === "delete") return finish(here, ask);
+		if (ask.op === "close" || ask.op === "delete" || ask.op === "reload") return finish(here, ask);
 		if (ask.op === "targeted" || ask.op === "during") {
 			const ready = ask.op === "during" ? doing(here).state === "working" : idle(here);
 			if (ask.boot !== self.boot || ask.turn !== self.turn || !here.model || ask.model !== modelName(here.model) || !ready || compacting) {
@@ -766,6 +772,11 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 				const request = JSON.parse(text);
 				if (size > LINE && !isSend(request?.op)) return void socket.destroy();
 				said = await answer(request, () => gone);
+				if (said && "accepted" in said && said.accepted === "reload" && !gone) {
+					// Let the reply leave first. The command checks this same turn again before reloading.
+					const current = () => !!here && host.session() === request.session && self.boot === request.boot && self.turn === request.turn;
+					socket.once("close", (failed) => { if (!failed && current()) host.reload?.(current); });
+				}
 			} catch (e) {
 				said = error("failed", (e as Error).message.slice(0, KIB));
 			}
