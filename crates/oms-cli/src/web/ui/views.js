@@ -641,7 +641,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
             ["Checkout", checkout(p), "체크아웃"],
             ["Linked worktrees", count(p.linked), "연결된 worktree"],
             ["Last used", [p.used_at ? when(p.used_at) : tr("unknown", "미확인"),
-              p.last_possible_use > (p.used_at ?? 0) && h("div.quiet", null, tr(`maybe as late as ${age(p.last_possible_use)}`, `최근 사용 가능 시점: ${age(p.last_possible_use)}`))], "마지막 사용"],
+              p.last_possible_use > (p.used_at ?? 0) && h("div.quiet", null, tr(`maybe as late as ${age(p.last_possible_use)}`, `늦으면 ${age(p.last_possible_use)}에 사용했을 수 있음`))], "마지막 사용"],
             ["First seen", typeof p.first_at === "number" ? stamp(p.first_at) : tr("unknown", "미확인"), "처음 확인"],
             ["Summary", h("div.meta", null, summary(p).map((part) => h("span", null, part))), "요약"],
           ], "wide")),

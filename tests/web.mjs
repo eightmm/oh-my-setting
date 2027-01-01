@@ -1604,6 +1604,26 @@ test("a new attachment between rendering and recovery cannot evict the draft or 
   boxes.drop();
 });
 
+test("files that were chosen are all kept when the box closes while the first is on its way", async () => {
+  boxes.drop();
+  const box = new boxes.Box(ID, "/send", () => {}, { twice: true });
+  const before = globalThis.fetch, held = Promise.withResolvers();
+  let n = 0;
+  globalThis.fetch = async () => {
+    const id = `${String(++n).repeat(32)}.bin`;
+    if (n === 1) await held.promise;
+    return new Response(JSON.stringify({ id }), { headers: { "content-type": "application/json" } });
+  };
+  try {
+    const adding = box.add(["one.txt", "two.txt"].map((name) => new File([name], name, { type: "text/plain" })));
+    box.off = true;
+    held.resolve();
+    await adding;
+    assert.equal(box.r.said, null);
+    assert.deepEqual(box.r.pictures?.map((p) => p.name), ["one.txt", "two.txt"]);
+  } finally { globalThis.fetch = before; boxes.drop(); }
+});
+
 test("failed receipt storage blocks sends, shares and retries without losing the draft or earlier doubt", async () => {
   boxes.drop();
   sent = [];

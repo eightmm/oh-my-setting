@@ -13,7 +13,7 @@ import { named } from "./shown.js";
 import { excerpt, matchRange, searchText, tr } from "./desk.js";
 
 const TABS = [["report", "Report", "보고서"], ["activity", "Activity", "활동"], ["output", "Output", "출력"], ["changes", "Changes", "변경 사항"], ["files", "Files", "파일"]];
-const words = (name) => (name ? String(name).replaceAll("_", " ") : "unknown");
+const words = (name) => (name ? String(name).replaceAll("_", " ") : known(""));
 const list = (items) => items?.length ? h("ul.plain", null, items.map((i) => h("li", null, i))) : null;
 const at = (t) => (typeof t === "number" ? h("time", { title: age(t) }, stamp(t)) : null);
 const runs = (ids) => ids?.length ? ids.map((id) => [h("a", { href: to.run(id) }, h("code", null, id)), " "]) : null;
@@ -40,11 +40,11 @@ function routed(run) {
 
 function used(run) {
   const u = run.usage;
-  if (!u) return live(run) ? tr("none reported yet", "아직 보고 없음") : tr("unknown, none reported", "알 수 없음, 보고 없음");
+  if (!u) return live(run) ? tr("none reported yet", "아직 보고 없음") : tr("unknown, none reported", "미확인, 보고 없음");
   // Older records say 0 where nobody knew.
   const cached = u.cached_tokens_known === true || (u.cached_tokens_known === undefined && u.cached_tokens > 0);
   return [h("div", { title: tr(`${count(u.input_tokens)} in, ${count(u.output_tokens)} out`, `입력 ${count(u.input_tokens)}, 출력 ${count(u.output_tokens)}`) }, tokens(u)),
-    h("div.quiet", null, tr(`cache read ${cached ? short(u.cached_tokens) : "unknown"}, written ${short(u.cache_write_tokens)}`, `캐시 읽기 ${cached ? short(u.cached_tokens) : "알 수 없음"}, 쓰기 ${short(u.cache_write_tokens)}`)),
+    h("div.quiet", null, tr(`cache read ${cached ? short(u.cached_tokens) : "unknown"}, written ${short(u.cache_write_tokens)}`, `캐시 읽기 ${cached ? short(u.cached_tokens) : known("")}, 쓰기 ${short(u.cache_write_tokens)}`)),
     typeof u.credits === "number" && h("div.quiet", null, tr(`${count(u.credits)} credits`, `크레딧 ${count(u.credits)}`))];
 }
 

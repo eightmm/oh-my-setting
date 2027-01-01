@@ -2,6 +2,7 @@
 // height it had, or would have at one row for each line.
 import { clean, h } from "./dom.js";
 import { APART, get } from "./api.js";
+import { tr } from "./desk.js";
 
 const ROW = 18; // the line height of .lines in app.css
 const LINES = 80;
@@ -137,7 +138,7 @@ export class Output {
     this.poked = -APART;
     this.timer = 0;
     this.cut = false; // whether the first page follows a gap
-    this.box = h("div.lines", { tabindex: "0", role: "region", "aria-label": "Output" });
+    this.box = h("div.lines", { tabindex: "0", role: "region", "aria-label": tr("Output", "출력") });
     this.foot = h("div.foot");
     this.el = h("div", null, this.box, this.foot);
     this.below = new IntersectionObserver(() => this.fill(), { rootMargin: `${AHEAD}px 0px` });

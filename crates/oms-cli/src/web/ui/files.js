@@ -13,7 +13,7 @@ const LEVELS = {
 const COLLECTED = { complete: ["disc", "all named results", "지정한 결과 전부"], partial: ["bang", "not all named results", "지정한 결과 중 일부"], none: ["ring", "no named results", "지정한 결과 없음"] };
 
 function size(bytes) {
-  if (typeof bytes !== "number") return tr("unknown", "알 수 없음");
+  if (typeof bytes !== "number") return tr("unknown", "미확인");
   const [unit, by] = [["GB", 1e9], ["MB", 1e6], ["KB", 1e3]].find(([, n]) => bytes >= n) || ["B", 1];
   return h("span.num", { title: tr(`${count(bytes)} bytes`, `${count(bytes)}바이트`) }, `${by === 1 ? bytes : (bytes / by).toFixed(1)} ${unit}`);
 }

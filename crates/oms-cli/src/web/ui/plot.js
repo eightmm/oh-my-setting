@@ -1,5 +1,6 @@
 // Numeric JS expressions only. The file is never a script, even in a worker.
 import { h } from "./dom.js";
+import { tr } from "./desk.js";
 
 const unary = new Set("sin cos tan abs exp log log10 sqrt floor ceil round".split(" "));
 const binary = new Map([["+", (a, b) => a + b], ["-", (a, b) => a - b], ["*", (a, b) => a * b], ["/", (a, b) => a / b]]);
@@ -7,8 +8,8 @@ const example = "export default (x, t) => Math.sin(x * t);";
 
 // Build evaluators from a fixed vocabulary, not property paths or user-supplied functions.
 export function formula(source) {
-  if (source.length > 2048) throw Error("Formula too long.");
-  const invalid = () => { throw Error(`Only a single numeric function is supported. Example: ${example}`); };
+  if (source.length > 2048) throw Error(tr("Formula too long.", "수식이 너무 깁니다."));
+  const invalid = () => { throw Error(tr(`Only a single numeric function is supported. Example: ${example}`, `숫자 함수 하나만 지원합니다. 예: ${example}`)); };
   const tokens = source.match(/(?:0|[1-9]\d*)(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?|[a-zA-Z_]\w*|=>|\+\+|--|\S/g);
   if (!tokens || tokens.length > 160) invalid();
   let i = 0;
@@ -52,11 +53,11 @@ export function plot(text) {
   const render = h("button", { type: "button", onclick: () => {
     try {
       const fn = formula(text);
-      const canvas = h("canvas.plot", { width: 720, height: 400, role: "img", "aria-label": "Graph of y = f(x, t), x from −10 to 10 and y from −5 to 5" });
+      const canvas = h("canvas.plot", { width: 720, height: 400, role: "img", "aria-label": tr("Graph of y = f(x, t), x from −10 to 10 and y from −5 to 5", "y = f(x, t) 그래프, x는 −10부터 10, y는 −5부터 5") });
       const ctx = canvas.getContext("2d");
-      if (!ctx) throw Error("Canvas unavailable.");
+      if (!ctx) throw Error(tr("Canvas unavailable.", "브라우저에서 그래프를 그릴 수 없습니다."));
       const label = h("output");
-      const slider = h("input", { type: "range", min: -5, max: 5, step: 0.05, value: 1, "aria-label": "Parameter t", oninput: draw });
+      const slider = h("input", { type: "range", min: -5, max: 5, step: 0.05, value: 1, "aria-label": tr("Parameter t", "매개변수 t"), oninput: draw });
       function draw() {
         const t = slider.valueAsNumber;
         label.textContent = `t = ${t.toFixed(2)}`;
@@ -74,10 +75,10 @@ export function plot(text) {
         ctx.strokeStyle = "#14a99b"; ctx.lineWidth = 4; ctx.stroke();
       }
       draw();
-      result.replaceChildren(canvas, h("label", null, label, slider), h("small.quiet", null, "Sampled · x: −10 … 10 · y: −5 … 5"));
+      result.replaceChildren(canvas, h("label", null, label, slider), h("small.quiet", null, tr("Sampled · x: −10 … 10 · y: −5 … 5", "표본 그래프 · x: −10 … 10 · y: −5 … 5")));
       render.remove();
     } catch (e) { result.replaceChildren(h("p.note.warn", null, e.message)); }
-  } }, "Plot function");
-  return h("div.report-content.script-source", null, h("p.quiet", null, "JavaScript source · Only numeric (x, t) expressions can be plotted. No scripts run."),
+  } }, tr("Plot function", "함수 그리기"));
+  return h("div.report-content.script-source", null, h("p.quiet", null, tr("JavaScript source · Only numeric (x, t) expressions can be plotted. No scripts run.", "JavaScript 원문 · 숫자로 된 (x, t) 식만 그릴 수 있습니다. 스크립트는 실행하지 않습니다.")),
     render, result, h("pre", { tabindex: "0" }, text));
 }
