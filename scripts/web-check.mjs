@@ -436,6 +436,10 @@ const PARTS = {
       const previous = page.url();
       await go(index === 1 ? 'Continue task…' : 'Direct task…');
       const dialog = page.locator('#ask');
+      const title = await dialog.locator('h2').innerText();
+      ok('the project is called by its name', title === 'Direct task · direct', title);
+      const gaps = await dialog.locator('fieldset > p').evaluateAll(all => all.slice(1).map((p, n) => p.getBoundingClientRect().top - all[n].getBoundingClientRect().bottom));
+      ok('the fields stand apart', gaps.length > 3 && gaps.every(gap => gap >= 8), gaps.join());
       if (index !== 1) await dialog.locator('select').selectOption(login);
       await dialog.locator('textarea').fill(index === 2 ? `Add a regression test for the first eligible day without changing the price rules. ${task}` : task);
       if (index === 2) await dialog.getByRole('checkbox').check();

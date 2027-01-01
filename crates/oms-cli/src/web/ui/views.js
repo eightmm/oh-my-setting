@@ -609,7 +609,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
       none && !canOpen && empty(tr('None open.', '열린 세션이 없습니다.')),
       canOpen && h('div.tools', null, none && h('span.quiet', null, tr('None open.', '열린 세션이 없습니다.')), fresh ? button(tr("New session…", "새 세션…"), () => opening.fresh(p, go), opening.busy)
         : button(tr("Open Pi here…", "여기서 Pi 열기…"), () => opening.ask(p, go), opening.busy)),
-      canOpen && use('/overview').data?.terminal && button(tr('Direct task…', '직접 실행…'), () => direct(id)),
+      canOpen && use('/overview').data?.terminal && button(tr('Direct task…', '직접 실행…'), () => direct(id, null, p.name)),
       opening.told({}, "open"),
       mobile(p),
     ];
