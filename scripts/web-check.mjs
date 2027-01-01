@@ -6882,6 +6882,13 @@ esac
     write(4); await sleep(250); await touched.mouse.up();
     await phone.until("a press meets its button while a reply grows", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Answer 5"), 2000);
     await phone.until("which goes on after it", async () => await written() > 40, 2000);
+    // So it is after typing: the press takes the focus, and the field tells that it changed.
+    const area = touched.locator(".talk .box textarea").first(), mic = touched.locator(".talk .mic").first(), quoted = await area.inputValue();
+    pi.put({ state: "idle" }); await area.fill(""); await area.pressSequentially("words"); await sleep(300); const from = await mic.boundingBox();
+    await touched.mouse.move(from.x + from.width / 2, from.y + from.height / 2); await touched.mouse.down(); pi.put({ state: "working" }); await sleep(300);
+    const held = await mic.boundingBox(); await touched.mouse.move(5, 300); await touched.mouse.up();
+    ok("a button that is pressed after typing stays where it is as Pi begins", held.x === from.x, `${from.x} ${held.x}`);
+    await phone.until("and makes room after it", async () => (await mic.boundingBox()).x < from.x, 2000); await area.fill(quoted);
     // Turned, the page lays its text out anew: who was at the end still is.
     pi.live = null; pi.put({ state: "idle" }); for (let i = 0; i < 30; i++) pi.say(i % 2 ? "assistant" : "user", `Turn ${i} ${"and more of it ".repeat(40)}`);
     await phone.says("Turn 29"); const below = () => touched.evaluate(() => Math.round(document.documentElement.scrollHeight - innerHeight - scrollY)), ends = [];
