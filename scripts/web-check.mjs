@@ -3850,6 +3850,34 @@ esac
     await t.until('and so does a saved split', async () => await page.locator('.with-splits').count() === 1);
     return [home, f];
   },
+  /// An answer or a stop that got lost on its way to Pi can be given again.
+  async lostAnswer(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
+    const given = [], q = { id: 'b'.repeat(32), title: 'Keep this note?', message: 'Read it.', command: false };
+    t.quiet = true;
+    await page.route('**/sessions/*/answer', async (r) => {
+      given.push(r.request().postDataJSON().yes);
+      if (given.length === 1) return r.abort();
+      pi.put({ state: 'idle', asks: undefined, confirmation: undefined });
+      return r.fulfill({ json: { result: 'answered' } });
+    });
+    pi.put({ state: 'asking', asks: { kind: 'confirm', title: q.title }, confirmation: q });
+    const question = page.locator('.question'), yes = question.getByRole('button', { name: 'Yes', exact: true });
+    await yes.click();
+    await t.until('a lost answer is told and can be given again', async () => (await question.innerText()).includes('Answer not confirmed') && await yes.count() === 1);
+    await yes.click();
+    await t.until('the second one closes the question', async () => !await question.count());
+    ok('one answer for each press', given.join() === 'true,true', given.join());
+    let stops = 0;
+    await page.route('**/sessions/*/stop', (r) => ++stops === 1 ? r.abort() : r.fulfill({ json: { result: 'asked' } }));
+    pi.put({ state: 'working' });
+    const stop = page.locator('.write button.main.stop');
+    await stop.click();
+    await t.until('a lost stop is told', async () => (await page.locator('main').innerText()).includes('No answer came.'));
+    await stop.click();
+    await t.until('and can be asked for again, once', async () => stops === 2 && await stop.getAttribute('aria-disabled') === 'true');
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
