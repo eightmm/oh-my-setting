@@ -75,14 +75,19 @@ const NONE = (here) => empty(...reads() === false && use("/overview").data?.term
 /// What waits is shown first, and only so much of it: the inbox has all.
 const TOP = 4;
 
+/// What Pi asks is no item of the inbox: how much it is, and where the first is answered.
+function asked(only) {
+  const all = (use("/sessions").data?.sessions ?? []).filter(s => s.state === "asking" && (!only || s.project_id === only)), first = all.find(s => !s.twice);
+  return [all.length, [tr(`${some(all.length, "question")} for you`, `질문 ${count(all.length)}건`), first && to.session(first.id)]];
+}
+
 /// How it all stands, in words.
 function standing(d) {
   const talks = use("/sessions").data?.sessions ?? [];
-  const [wait, asks, works] = [d.inbox_total, talks.filter(s => s.state === "asking").length, d.counts.running + talks.filter(working).length];
+  const [asks, question] = asked();
+  const [wait, works] = [d.inbox_total, d.counts.running + talks.filter(working).length];
   if (!wait && !asks && !works) return tr("Overview");
-  // What Pi asks is not in the inbox, so it is not in that number.
-  const asker = talks.find(s => s.state === "asking" && !s.twice);
-  const parts = [wait > 0 && [tr(`${some(wait, "decision")}${asks ? " and" : " for you"}`, `결정 필요 ${count(wait)}건`)], asks > 0 && [tr(`${some(asks, "question")} for you`, `질문 ${count(asks)}건`), asker && to.session(asker.id)], works > 0 && [tr(`${count(works)} at work`, `진행 중 ${count(works)}건`)]].filter(Boolean);
+  const parts = [wait > 0 && [tr(`${some(wait, "decision")}${asks ? " and" : " for you"}`, `결정 필요 ${count(wait)}건`)], asks > 0 && question, works > 0 && [tr(`${count(works)} at work`, `진행 중 ${count(works)}건`)]].filter(Boolean);
   // Each part stays on one line.
   return parts.map(([text, href], i) => [i > 0 && " ", h("span", null, href ? h("a", { href }, text) : text, i < parts.length - 1 && !text.endsWith(" and") && ",")]);
 }
@@ -355,7 +360,8 @@ export function inbox(draw, only = "", remember) {
       const tools = (...more) => h("div.tools", { "data-key": "tools" }, more,
         reads() && h("span.quiet", null, tr("This page only reads. To decide, open /oms in Pi.", "읽기 전용 페이지입니다. 결정은 Pi에서 /oms로 하세요.")));
       return [title("Inbox", taken(r.data)), part(r, (d) => {
-        if (!d.total && !only && !d.items.length) return [tools(), empty(tr("Nothing needs you.", "확인할 항목이 없습니다."))];
+        const [asks, [text, href]] = asked(only), question = asks > 0 && h("div.tools", { "data-key": "asks" }, href ? h("a", { href }, text) : text);
+        if (!d.total && !only && !d.items.length) return [tools(), question || empty(tr("Nothing needs you.", "확인할 항목이 없습니다."))];
         const all = owners(d.items, only);
         const here = only ? d.items.filter((i) => whose(i) === only) : d.items;
         const cut = d.total > d.items.length;
@@ -373,6 +379,7 @@ export function inbox(draw, only = "", remember) {
         return [
           tools((all.length > 1 || !!only) && h("label", null, tr("Project ", "프로젝트 "), h("select", { onchange: (e) => choose(e.target.value) },
               h("option", { value: "", selected: !only }, tr("all", "전체")), all.map(([id, name]) => h("option", { "data-key": id, value: id, selected: id === only }, name))))),
+          question,
           section("Needs you", null, wanted.length ? waitingList(wanted) : empty(noneHere),
             only && !here.length && d.items.length > 0 && h("button.inbox-all", { type: "button", onclick: () => choose("") }, tr("Show all projects", "전체 프로젝트 보기"))),
           failed && note('warn', tr('Could not save the read status in this browser.', '이 브라우저에 읽음 상태를 저장할 수 없습니다.')),
@@ -734,7 +741,8 @@ export function machines() {
         return [
           h("p.note.quiet", null, reads() === false ? tr("Visible control pages check enabled machines via SSH every five minutes.", "이 페이지가 보이는 동안 5분마다 사용 중인 머신을 SSH로 점검합니다.") : tr("As OMS last heard of them. This page connects to no machine.", "OMS의 마지막 기록입니다. 이 페이지는 머신에 접속하지 않습니다.")),
           on.length > 0 && h("div.rows", null, on.map(machineRow)),
-          !d.machines.length && empty(tr("No machine is configured. Machines are added in the OMS configuration.", "등록된 머신이 없습니다. OMS 설정에서 추가하세요.")),
+          !d.machines.length && empty(tr("No machine is configured. Add ", "등록된 머신이 없습니다. OMS를 실행하는 컴퓨터의 "), h("code", null, tr("[machines.NAME]", "~/.config/oms/config.toml")), tr(" to ", "에 "),
+            h("code", null, tr("~/.config/oms/config.toml", "[machines.이름]")), tr(" on the computer that runs OMS.", "을 추가하세요.")),
           closed.length > 0 && fold("machines closed", !on.length, tr(`${some(closed.length, "machine")} that OMS does not connect to`, `OMS가 접속하지 않는 머신 ${count(closed.length)}대`), h("div.rows", null, closed.map(machineRow))),
           d.local && h("div.rows", null, here()),
         ];
@@ -875,7 +883,7 @@ export function usage(draw) {
             choice(tr("Period", "기간"), DAYS.map(([n, label]) => [n, tr(label, `${n}일`)]), days, v => choose(() => { days = v; })),
             h("label", null, tr("Grouped by ", "그룹 기준 "), h("select", { onchange: e => choose(() => { by = e.target.value; }) },
               BY.map(([key, label, ko]) => h("option", { value: key, selected: key === by }, tr(label, ko)))))),
-          !(plans === period && !plans.data) && part(period, () => s.groups.length ? table(tr("Runs that ended"), [[tr(...BY.find(([k]) => k === by).slice(1))], [tr("Runs", "실행"), n], [tr("Succeeded"), n], [tr("Failed"), n], [tr("Cancelled", "취소"), n], [tr("Median time", "중간 소요 시간"), more],
+          !(plans === period && !plans.data) && part(period, () => s.groups.length ? table(tr("Runs that ended"), [[tr(...BY.find(([k]) => k === by).slice(1))], [tr("Runs", "실행"), n], [tr("Succeeded"), n], [tr("Failed"), n], [tr("Cancelled", "취소"), n], [tr("Median time", "소요 시간 중앙값"), more],
             [tr("Input tokens", "입력 토큰"), n], [tr("Output tokens", "출력 토큰"), n], [tr("Of input cached", "캐시된 입력 토큰"), more], [tr("Runs without a token count", "토큰 수 미보고 실행"), more], [tr("Checks passed", "통과한 검사"), more], [tr("Patches taken", "반영한 패치"), more]], s.groups.map(group), all)
             : empty(tr("No run ended in this period.", "이 기간에 종료된 실행이 없습니다.")))),
         s?.quota?.length > 0 && fold("plan readings", false, tr("Recorded plan readings", "기간별 한도 기록"),
@@ -883,7 +891,7 @@ export function usage(draw) {
           table(tr("Recorded plan readings", "기간별 한도 기록"), [[tr("Login", "계정")], [tr("Window", "한도 기간")], [tr("Last recorded", "마지막 기록")], [tr("Used", "사용률"), n]], s.quota.map(q => ({
             key: JSON.stringify([q.login, q.window]), cells: [q.login, limitName(q.window), stamp(q.last_at), [Number.isFinite(q.last_used) ? tr(`${count(q.last_used)}% used`, `${count(q.last_used)}% 사용`) : tr("unknown", "미확인"),
               q.pace && h('div.quiet', null, tr(`${q.pace.points_per_day.toFixed(1)} points/day across login`, `계정 전체 하루 ${q.pace.points_per_day.toFixed(1)}%p`)),
-              q.pace?.runs_out_at_this_pace && h('strong.warn', null, tr('At this pace: limit before reset', '이 속도면 갱신 전 소진'))]],
+              q.pace?.runs_out_at_this_pace && h('strong.warn', null, tr('At this pace: limit before reset', '이 속도면 초기화 전에 한도 소진'))]],
           }))))];
     },
   };

@@ -1155,6 +1155,8 @@ esac
     await page.evaluate(() => localStorage.setItem("oms-appearance", JSON.stringify({ lang: "ko" }))); await page.reload();
     await t.says("아직 프로젝트가 없습니다");
     ok("the overview leads to adding one", await page.locator('#main .empty a[href="#/projects"], #main a[href="#/projects"]').filter({ hasText: "추가" }).count() === 1);
+    await t.go("#/machines");
+    ok("a machine is added in a file, and not in the settings of this page", /~\/\.config\/oms\/config\.toml에 \[machines\.이름\]을 추가/.test(await t.main()), await t.main());
     await t.go("#/projects");
     ok("and there the words name the button above", (await t.main()).includes("위에서 추가") && !await page.locator('#main a[href="#/projects"]').count());
     t.quiet = true; // refused with 409
@@ -1429,6 +1431,7 @@ esac
     await page.locator('.stage-picks [data-key="failed"]').click();
     await t.until("one tap isolates failed checks", () => only("rfailed", "rverify"));
     await page.getByText("Clear filters", { exact: true }).click();
+    await t.until("and the search has the focus", () => page.evaluate(() => document.activeElement.matches(".agent-search")), 2000);
     await t.until("clear restores all stages", () => only("rdocs", "rfailed", "rlive1", "rverify"));
     await agent("rverify").waitFor();
     for (const width of [320, 1040, 1440]) {
@@ -1489,6 +1492,7 @@ esac
     await t.until("a follow-up is seen in the box at once", async () => !await page.locator(".console").isVisible() && await draft.isVisible() && /Do not send[^]*Follow up on run rfailed/.test(await draft.inputValue()), 1000);
     await page.locator('.top [data-tab="agents"]').click();
     await t.until('returning to Agents keeps the inspected run mounted', async () => await page.locator('.console button:text-is("All agents")').isVisible());
+    await t.until('the focus goes along, as its button makes room', () => page.evaluate(() => Boolean(document.activeElement.closest('.console-head'))), 2000);
     await page.locator('.console button:text-is("All agents")').click();
     await t.until("the focus goes back to its row", () => page.evaluate(() => document.activeElement.dataset.key === "rfailed"));
     ok("a phone shows how each ended", /check failed/.test(await t.text(".console")));
@@ -3632,7 +3636,7 @@ esac
     await field.focus();
     pis[3].put({ state: 'asking' });
     await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')));
-    await t.until('a hidden question names its pane and leaves the draft focused', async () => (await t.text('#said')).includes('Pane 4 · 모바일 테스트: Pi waits') && (await tabs.nth(3).getAttribute('aria-label')).includes('asks in its terminal') && await field.evaluate(el => el === document.activeElement));
+    await t.until('a hidden question names its pane and leaves the draft focused', async () => (await t.text('#said')).includes('Pane 4 · 모바일 테스트: Pi waits') && (await tabs.nth(3).getAttribute('aria-label')).includes('asks you') && await field.evaluate(el => el === document.activeElement));
     // Keep the request pending through a draw: a disabled button can blur before removal.
     const delaySend = async route => {
       if (route.request().method() !== 'POST') return route.continue();
@@ -4467,7 +4471,13 @@ esac
     await t.until('a second save finds no connection', async () => away === 2 && await field.isEditable());
     away = 0; await field.fill('two'); await press('Save queue');
     await t.until('the next save goes through', async () => saves.join('|') === 'one|two', 3000);
-    await field.fill('three'); lose = true; await press('Save queue'); await t.until('lost again', async () => saves.length === 3);
+    await field.focus(); for (let i = 0; i < 9 && await page.evaluate(() => document.activeElement.textContent !== 'Save queue'); i++) await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+    await t.until('a save by keys', async () => saves.length === 3); await sleep(700);
+    ok('keeps the focus on its button', await page.evaluate(() => document.activeElement.textContent === 'Save queue'), await page.evaluate(() => document.activeElement.outerHTML.slice(0, 80)));
+    const before = saves.length; for (let n = 0; n < 30; n++) { await page.keyboard.down('Enter'); await sleep(n ? 40 : 500); } await page.keyboard.up('Enter'); await sleep(300);
+    ok('a held key saves once', saves.length === before + 1, String(saves.length - before)); saves.length = before;
+    saves.pop(); await field.fill('three'); lose = true; await press('Save queue'); await t.until('lost again', async () => saves.length === 3);
     rows = []; version++; // Pi took it meanwhile
     await sleep(200); await field.fill('four'); await press('Save queue');
     await t.until('a queue that moved on is not replaced', async () => (await status()).includes('Queue changed'));
@@ -4643,6 +4653,78 @@ esac
     await t.until('why a message was not sent', async () => (await t.main()).includes('전송되지 않았습니다: Pi가 종료되는 중입니다.'), 3000);
     await page.unroute('**/send'); await page.route('**/send', (r) => r.fulfill({ json: { result: 'lost', why: 'Pi could not store it' } })); await page.keyboard.press('Enter');
     await t.until('why a message was lost', async () => (await t.main()).includes('전달되지 않았습니다: Pi가 저장하지 못했습니다.'), 3000);
+    return [home, f];
+  },
+
+  /// A theme chosen here also colours the bar of a phone above the page.
+  async barColour(browser) {
+    const { home, f } = await talking(browser, { terminal: true });
+    for (const device of ['light', 'dark']) {
+      const t = await Tab.open(browser, f.base, home.code('--control'), { viewport: { width: 390, height: 780 }, colorScheme: device }), { page } = t;
+      const bar = () => page.evaluate(() => [...document.querySelectorAll('meta[name=theme-color]')].find((m) => matchMedia(m.media).matches).content), own = { light: '#f4f6f7', dark: '#14181b' };
+      await page.locator('.menu > summary').click();
+      for (const chosen of ['dark', 'light', 'system']) { await page.locator('.menu select').filter({ has: page.locator('option[value=dark]') }).selectOption(chosen); const now = await bar(); ok(`on a ${device} device, ${chosen}`, now === own[chosen === 'system' ? device : chosen], now); }
+      await page.evaluate(() => localStorage.setItem('oms-theme', 'dark')); await page.reload(); await page.locator('main').waitFor(); ok('and after a reload', await bar() === own.dark);
+    }
+    return [home, f];
+  },
+
+  /// A browser set to Korean starts in Korean, from the login on, until a language is chosen.
+  async firstLanguage(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true });
+    ok('another browser starts in English', await t.page.evaluate(() => document.documentElement.lang) === 'en');
+    const ko = await browser.newContext({ locale: 'ko-KR' }), page = await ko.newPage(), lang = () => page.evaluate(() => document.documentElement.lang);
+    await page.goto(f.base); await page.locator('#code').waitFor();
+    ok('the login is in Korean', await lang() === 'ko' && (await page.locator('#app').innerText()).includes('로그인 코드'), await page.locator('#app').innerText());
+    await page.goto(`${f.base}/#login=${home.code('--control')}`); await page.locator('.menu > summary').waitFor(); ok('and the page', await lang() === 'ko');
+    await page.locator('.menu > summary').click(); await page.locator('.menu').getByRole('button', { name: '읽기 설정' }).click();
+    ok('the setting shows it', await page.locator('[data-pref=lang]').inputValue() === 'ko');
+    await page.locator('[data-pref=lang]').selectOption('en'); await page.reload(); await page.locator('.menu > summary').waitFor();
+    ok('a choice made here goes first', await lang() === 'en'); await ko.close();
+    return [home, f];
+  },
+
+  /// Korean breaks between words, on a narrow phone too, and nothing gets wider by it.
+  async wholeWords(browser) {
+    const { home, one } = seeded(); home.oms(one, 'run', '인사말과 설정 파일을 고쳐 주고 시험도 함께 추가해 줘', '--provider', 'codex');
+    const id = readdirSync(join(home.state, 'runs')).find((id) => home.record(id).task.startsWith('인사말')), code = await home.up('--terminal');
+    const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code, { viewport: { width: 320, height: 720 } }), { page } = t;
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' }))); await page.reload(); await page.locator('main').waitFor();
+    let breaks = 0;
+    for (const at of ['#/', `#/run/${id}`, '#/machines']) {
+      await t.go(at); await page.evaluate(() => document.fonts.ready); await sleep(400);
+      const seen = await page.evaluate(() => {
+        const main = document.querySelector('main'), walk = document.createTreeWalker(main, NodeFilter.SHOW_TEXT), range = document.createRange(), inside = []; let breaks = 0;
+        for (let n; (n = walk.nextNode());) {
+          if (!/[가-힣]/.test(n.data) || !n.parentElement.checkVisibility()) continue;
+          for (let i = 1, last; i < n.data.length; i++) {
+            range.setStart(n, i); range.setEnd(n, i + 1); const box = range.getClientRects()[0]; if (!box?.width) continue;
+            if (last !== undefined && box.top > last + 6) { breaks++; if (/[가-힣]/.test(n.data[i]) && /\S/.test(n.data[i - 1])) inside.push(`${n.data.slice(0, i)}|${n.data.slice(i)}`); }
+            last = box.top;
+          }
+        }
+        return { inside, breaks, wide: document.documentElement.scrollWidth - innerWidth };
+      });
+      breaks += seen.breaks;
+      ok(`no word is broken at ${at.slice(0, 6)}`, !seen.inside.length && seen.wide <= 0, JSON.stringify(seen));
+    }
+    ok('there were lines to break', breaks > 1, String(breaks));
+    return [home];
+  },
+
+  /// Who opens the inbox while Pi asks is not told that nothing is wanted.
+  async inboxAsks(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }), { page } = t, asks = page.locator('[data-key=asks]');
+    await t.go('#/inbox'); await t.says('Nothing needs you.'); ok('no line without a question', !await asks.count());
+    const q = { id: 'b'.repeat(32), title: 'Keep the note?', message: 'notes.txt', command: false };
+    pi.put({ state: 'asking', asks: { kind: 'confirm', title: q.title }, confirmation: q });
+    await t.until('the question is told', async () => await asks.count() && await asks.innerText() === '1 question for you' && !(await t.main()).includes('Nothing needs you'));
+    ok('a finger can hit it', (await asks.locator('a').boundingBox()).height >= 32, JSON.stringify(await asks.locator('a').boundingBox()));
+    await t.go('#/'); await t.until('every list has the same word for it', async () => { const all = await t.main(); return all.includes('asks you') && !all.includes('terminal'); });
+    await t.go('#/inbox'); await asks.locator('a').click();
+    await t.until('it leads to the question', async () => (await page.locator('.question').innerText()).includes('Keep the note?'));
+    pi.put({ state: 'idle', asks: null, confirmation: undefined });
+    await t.go('#/inbox'); await t.until('and goes with it', async () => !await asks.count() && (await t.main()).includes('Nothing needs you.'));
     return [home, f];
   },
 
@@ -6009,6 +6091,7 @@ esac
     });
     await open("Editable queue");
     await dialog.getByRole("button", { name: "↓", exact: true }).first().click();
+    ok("the moved row keeps the focus", await page.evaluate(() => document.activeElement.textContent === "↑" && document.activeElement.closest(".desk-list > div")?.querySelector("textarea").value === "review"));
     await dialog.locator("textarea").first().fill("edited");
     await keeps("Editable queue", "edited");
     await dialog.getByRole("button", { name: "Remove", exact: true }).last().click();
@@ -6115,6 +6198,7 @@ esac
     ok("compare loaded answers", await dialog.locator(".compare-grid pre").count() === 2);
     await choose("Close");
     await open(); await choose("Favorites");
+    ok("a window in place of another has the focus", await page.evaluate(() => Boolean(document.activeElement.closest("#desk"))));
     await dialog.getByRole("checkbox", { name: "Gallery", exact: true }).check(); await choose("Save");
     ok("a favorite moves to the first group only once", await dialog.locator(".tool-group").first().getByText("Gallery", { exact: true }).isVisible() && await dialog.locator('[data-tool="Gallery"]').count() === 1);
     await choose("Close");
@@ -6312,6 +6396,7 @@ esac
       await choose("Save");
     }
     await choose("↓");
+    ok("and the focus goes with the row", await page.evaluate(() => document.activeElement.textContent === "↑"));
     await choose("Edit");
     ok("outbox can reorder", await dialog.locator("textarea").inputValue() === "Summarize");
     const prompt = dialog.locator("textarea");
@@ -6985,7 +7070,7 @@ esac
     const english = await box.inputValue();
     await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
     await page.reload(); await box.waitFor(); await box.fill('');
-    for (const [hash, name, want] of [['rfail1', 'Pi에 재시도 요청', /실패했어\(.+\)\. 이유를 확인하고 다시 시도해 줘\.$/], ['mlost1', 'Pi에 처리 결과 확인', /^lab에서 한 실행 mlost1의 결과를 알 수 없어/]]) {
+    for (const [hash, name, want] of [['rfail1', 'Pi에 재시도 요청', /실패했어\(.+\)\. 이유를 확인하고 다시 시도해 줘\.$/], ['mlost1', 'Pi에 처리 결과 묻기', /^lab에서 한 실행 mlost1의 결과를 알 수 없어/]]) {
       await t.go(`#/run/${hash}`);
       await page.locator('main button').filter({ hasText: name }).click();
       await t.until(`a Korean page asks Pi in Korean about ${hash}`, async () => want.test(await box.inputValue()), 3000);
@@ -7445,6 +7530,29 @@ esac
       pi.say("assistant", error ? "" : "All done.", error && { error }); pi.put({ state: "idle" });
       await t.until(`how it ended is heard: ${heard}`, async () => (await t.text("#said")) === heard, 4000);
     }
+    const reply = "First words to copy.\n\n- one\n- two to copy\n\nThe end is being", writes = (text) => { pi.live = text && { text, cut: 0 }; pi.touch(); };
+    const chosen = () => page.evaluate(() => String(getSelection()));
+    for (const [words, back] of [["words to", false], ["two to copy", true], ["is being", false]]) {
+      pi.put({ state: "working" }); writes(reply); await t.until("the reply is being written", async () => (await t.text(".now")).includes("is being"));
+      await page.evaluate(([words, back]) => {
+        const walk = document.createTreeWalker(document.querySelector(".now .report"), NodeFilter.SHOW_TEXT);
+        for (let node; (node = walk.nextNode());) { const i = node.data.indexOf(words), ends = [[node, i], [node, i + words.length]]; if (i >= 0) return getSelection().setBaseAndExtent(...ends[+back], ...ends[+!back]); }
+      }, [words, back]);
+      writes(`${reply} written`); await t.until("it grows", async () => (await t.text(".now")).includes("being written"));
+      ok(`what is selected stays so while a reply grows: ${words}`, await chosen() === words, await chosen());
+      writes(null); pi.say("assistant", `${reply} written.`); pi.put({ state: "idle" }); await t.until("it is done", async () => !(await t.text(".now")).includes("being"));
+      ok(`and once it is done: ${words}`, await chosen() === words, await chosen());
+    }
+    pi.put({ state: "working" }); writes("One reply with a word to keep."); await t.until("one is being written", async () => (await t.text(".now")).includes("to keep"));
+    await page.evaluate(() => { const walk = document.createTreeWalker(document.querySelector(".now .report"), NodeFilter.SHOW_TEXT); for (let node; (node = walk.nextNode());) { const i = node.data.indexOf("a word"); if (i >= 0) getSelection().setBaseAndExtent(node, i, node, i + 6); } });
+    pi.say("assistant", "One reply with a word to keep."); writes("The next one has begun."); await t.until("the next begins at once", async () => (await t.text(".now")).includes("has begun"));
+    ok("what is selected in the one before stays so", await chosen() === "a word", await chosen());
+    writes(null); pi.put({ state: "idle" });
+    await page.evaluate(() => getSelection().removeAllRanges());
+    const times = () => page.locator(".entries .who > time").evaluateAll((all) => all.slice(-3).map((e) => e.textContent));
+    ok("a message of today shows its time", (await times()).every((x) => /^\d\d:\d\d$/.test(x)), await times());
+    await page.clock.setFixedTime(Date.now() + 86_400_000); pi.touch();
+    await t.until("and its date too once the day is over", async () => (await times()).every((x) => /^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(x)), 4000);
     return [home, f];
   },
 

@@ -87,6 +87,7 @@ export function sheet(title, ...children) {
     } }, icon("close"))), ...children.flat().filter(Boolean));
   dialog.dataset.holds = children.flat().find((c) => c?.matches?.(".toolbox, .large-draft"))?.classList[0] ?? "";
   if (!dialog.open) dialog.showModal();
+  else if (document.activeElement === document.body) dialog.querySelector("button").focus(); // as in one that opens
   dialog.scrollTop = 0;
   return dialog;
 }
@@ -369,7 +370,7 @@ export function shelf(box, templates) {
   function render() {
     add.textContent = editing < 0 ? tr("Save") : tr("Update", "수정");
     list.replaceChildren(...rows.map((s, i) => {
-      const shift = (by) => save(rows.with(i, rows[i + by]).with(i + by, s));
+      const shift = (by) => save(rows.with(i, rows[i + by]).with(i + by, s)) && keepArrow(list.children[i + by], by);
       return h("div", null, templates && i < 9 && h("kbd", null, `Alt + ${i + 1}`), h("p.words", null, s.slice(0, 240), s.length > 240 && "…"), h("div.tools", null,
         tool("Add to draft", () => {
           if (!box.addPrompt(s)) status.textContent = tr("Cannot add to this draft now.", "현재 초안에 추가할 수 없습니다.");
@@ -388,6 +389,12 @@ export function shelf(box, templates) {
   keeps(dialog, dirty);
   saveKeys(field, add);
   render();
+}
+
+/// A row that was moved keeps the focus, so it can go on: at the same arrow, or at the other one at the end.
+export function keepArrow(row, by) {
+  const arrow = (up) => [...row.querySelectorAll("button:enabled")].find((b) => b.textContent === (up ? "↑" : "↓"));
+  (arrow(by < 0) ?? arrow(by > 0))?.focus({ preventScroll: true });
 }
 
 export function saveKeys(field, save) {
@@ -455,6 +462,8 @@ function savedAppearance() {
     const saved = raw && raw.length < 500 && JSON.parse(raw);
     for (const [key, , values] of choices) if (values.some(([v]) => v === saved?.[key])) options[key] = saved[key];
   } catch { /* use defaults */ }
+  // Until a language is chosen here, it is that of the browser.
+  if (!options.lang && navigator.language?.startsWith("ko")) options.lang = "ko";
   return options;
 }
 const options = savedAppearance();
@@ -489,7 +498,7 @@ const korean = {
   "a goal in it is active or paused, so the project stays in the list": "진행 중이거나 멈춘 목표가 있어 목록에 남겨 두었습니다",
   "a web terminal is open in it, so the project stays in the list": "열린 웹 터미널이 있어 목록에 남겨 두었습니다",
   "Pi is open in it, so the project stays in the list": "Pi가 열려 있어 목록에 남겨 두었습니다",
-  "the run already has a decision": "이미 판정한 실행입니다",
+  "the run already has a decision": "이미 결정한 실행입니다",
   "project is in use; finish work and close sessions before undo": "사용 중인 프로젝트입니다. 작업을 끝내고 세션을 닫은 뒤 되돌리세요",
   "OMS looks at a machine already; wait for that": "이미 다른 머신을 확인하는 중입니다. 잠시 기다리세요",
   "another workspace operation is running": "다른 작업 공간 요청을 처리하는 중입니다",
@@ -546,7 +555,7 @@ const korean = {
   "the open conversation changed": "열린 대화가 바뀌었습니다",
   "this run has no patch": "이 실행에는 패치가 없습니다",
   "project no longer listed": "목록에 더 이상 없는 프로젝트입니다",
-  "Pi could not confirm this model and effort. Check the current session.": "Pi가 모델과 추론 강도 변경을 확인해 주지 않았습니다. 현재 세션을 확인하세요.",
+  "Pi could not confirm this model and effort. Check the current session.": "Pi가 모델과 추론 수준 변경을 확인해 주지 않았습니다. 현재 세션을 확인하세요.",
   "A Pi process did not answer; cannot rule out another open copy.": "응답하지 않는 Pi 프로세스가 있어 같은 대화가 또 열려 있는지 알 수 없습니다.",
   "another conversation is open here": "여기에 다른 대화가 열려 있습니다",
   "Pi has changed; look again": "Pi 상태가 바뀌었습니다. 다시 확인하세요",
@@ -612,7 +621,7 @@ const korean = {
   Project: "프로젝트", Terminal: "터미널", Viewer: "뷰어", Working: "작업 중", Failed: "실패", Attention: "확인 필요", Waiting: "대기 중", Unknown: "미확인", Stopped: "중지됨", Succeeded: "성공",
   queued: "대기열", waiting: "대기 중", starting: "시작 중", running: "실행 중", succeeded: "성공", failed: "실패", "timed out": "시간 초과", cancelled: "취소됨", interrupted: "중단됨", "owner gone": "담당 프로세스 종료", unknown: "미확인",
   available: "사용 가능", "never connected": "연결 기록 없음", offline: "오프라인", unreachable: "연결 불가", "login required": "로그인 필요", disabled: "비활성화", expired: "만료됨", "not configured any more": "설정에서 제거됨",
-  active: "활성", paused: "일시정지", met: "달성", stopped: "중지됨", compacting: "컨텍스트 압축 중", idle: "대기", working: "작업 중", "asks in its terminal": "터미널에서 응답 대기", busy: "사용 중",
+  active: "활성", paused: "일시정지", met: "달성", stopped: "중지됨", compacting: "컨텍스트 압축 중", idle: "대기", working: "작업 중", busy: "사용 중",
   "no matching completed check": "일치하는 검사 완료 기록 없음", "the check did not succeed": "검사 실패",
   "workspace or HEAD differs from the checked revision": "검사 이후 작업 폴더 또는 HEAD가 달라짐",
   "workspace changed during the check or was not fully observed": "검사 도중 작업 폴더가 바뀌었거나 일부를 확인하지 못함",
@@ -668,10 +677,10 @@ const korean = {
   "Editable queue": "편집 가능한 대기열", "Mobile push": "모바일 푸시 알림", "Save queue": "대기열 저장", "Add draft": "초안 추가", "Send to both": "두 모델에 전송", "Compare replies": "답변 비교",
   "Enable push": "푸시 알림 켜기", "Turn off on this device": "이 기기에서 끄기", "Could not turn off browser push. Check site permissions.": "푸시 알림을 끄지 못했습니다. 사이트 권한을 확인하세요.",
   "Use server copy": "서버 목록 가져오기", "Publish this tab": "현재 탭 목록 올리기", "Search next files": "다음 파일 검색", "Save to project": "프로젝트에 저장", "More files": "파일 더 보기", "Commit staged": "스테이징한 변경 커밋", "Create & switch": "브랜치 생성 및 전환", "Refresh Git": "Git 새로고침", "List GitHub PRs": "GitHub PR 목록", "Create draft PR": "초안 PR 생성",
-  Add: "추가", Back: "뒤로", Previous: "이전", Close: "닫기", Cancel: "취소", Copy: "복사", Undo: "실행 취소", Edit: "편집", Remove: "제거", Save: "저장", Reset: "초기화", Export: "내보내기", Attach: "첨부", Search: "검색", Filter: "필터", Rename: "이름 변경", Draft: "초안", Restore: "복원", Trash: "휴지통", Archive: "보관함", Retry: "재시도", Dismiss: "닫기", Earlier: "이전", Latest: "최신", End: "종료", Yes: "예", No: "아니요",
+  Add: "추가", Back: "뒤로", Previous: "이전", Close: "닫기", Cancel: "취소", Copy: "복사", Undo: "되돌리기", Edit: "편집", Remove: "제거", Save: "저장", Reset: "초기화", Export: "내보내기", Attach: "첨부", Search: "검색", Filter: "필터", Rename: "이름 변경", Draft: "초안", Restore: "복원", Trash: "휴지통", Archive: "보관함", Retry: "재시도", Dismiss: "닫기", Earlier: "이전", Latest: "최신", End: "종료", Yes: "예", No: "아니요",
   "Save loaded text": "불러온 대화 저장", "Move to trash": "휴지통으로 이동", "Delete permanently": "영구 삭제", "Clear editor": "편집기 비우기", "Save draft": "초안 저장", "Copy draft here": "여기로 초안 복사", "Copy command": "명령어 복사", "Add to draft": "초안에 추가", "Copy current draft to the other session": "다른 세션에 현재 초안 복사", "Add path": "경로 추가", "Attach file": "파일 첨부", "Draft a diagnosis": "원인 분석 요청 초안 작성", "Edit a copy": "사본 편집", "Download edited copy": "편집한 사본 다운로드", "Hand off to another session": "다른 세션에 인계", "Actual size": "원본 크기", Fit: "화면에 맞추기",
-  "Open shell": "셸 열기", "Refresh shells": "셸 새로고침", "Back to live": "실시간으로 돌아가기", "Look now": "지금 확인", "Look at the machines now": "지금 머신 확인", "Reload list": "목록 새로고침", "Try again": "다시 시도", "Send again": "다시 전송", "Retry earlier messages": "이전 메시지 다시 불러오기", "Back into the box": "입력창으로 복원", "Ask Pi to try again": "Pi에 재시도 요청", "Ask Pi what became of it": "Pi에 처리 결과 확인", "Follow up in Pi": "Pi에서 계속", "Read the screen again": "화면 다시 읽기", "Check undo…": "되돌리기 검토…", "Accept…": "승인…", "Reject…": "거절…", "Cancel…": "취소…",
-  "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 머신", Ended: "종료됨", Goals: "목표", "Needs you": "결정 필요", "Not ended": "미종료", "Project limits": "프로젝트 제한", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "What it had done": "이전 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
+  "Open shell": "셸 열기", "Refresh shells": "셸 새로고침", "Back to live": "실시간으로 돌아가기", "Look now": "지금 확인", "Look at the machines now": "지금 머신 확인", "Reload list": "목록 새로고침", "Try again": "다시 시도", "Send again": "다시 전송", "Retry earlier messages": "이전 메시지 다시 불러오기", "Back into the box": "입력창으로 복원", "Ask Pi to try again": "Pi에 재시도 요청", "Ask Pi what became of it": "Pi에 처리 결과 묻기", "Follow up in Pi": "Pi에서 계속", "Read the screen again": "화면 다시 읽기", "Check undo…": "되돌리기 검토…", "Accept…": "승인…", "Reject…": "거절…", "Cancel…": "취소…",
+  "At work": "작업 중", Changes: "변경 사항", Change: "변경 사항", Commands: "명령", "Computers in use": "사용 중인 머신", Ended: "종료됨", Goals: "목표", "Needs you": "결정 필요", "Not ended": "미종료", "Project limits": "프로젝트 한도", "Runs that ended": "종료된 실행", "Started on other machines": "다른 머신에서 시작한 작업", "Started there by OMS": "OMS가 시작한 작업", "What it had done": "그때까지 한 작업", "What it has": "보유 자원", "Compute & GPUs": "컴퓨팅 및 GPU", "Hide compute": "컴퓨팅 숨기기", "There is no such page": "페이지를 찾을 수 없습니다",
   Stop: "중지", "Stop current response": "현재 답변 중지", loaded: "개 불러옴",
   'Interface spacing': '화면 간격',
   "not installed": "설치되지 않음", "auth required": "로그인 필요", "quota exhausted": "한도 소진", "rate limited": "요청 한도 초과", "unsupported model": "지원하지 않는 모델", "unsupported effort": "지원하지 않는 추론 수준",

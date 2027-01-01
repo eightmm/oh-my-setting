@@ -2,7 +2,7 @@
 import { attachmentNames, closedDrafts, discardWarning, outcome } from "./box.js";
 import { h, icon, stamp, clean, morph, tabKeys, apart } from "./dom.js";
 import { act, get, MESSAGE } from "./api.js";
-import { sheet, keeps, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
+import { sheet, keeps, keepArrow, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
 import { held, named } from "./shown.js";
 import { goalTime, quickList, sameSession, sessionGlyph, sessionState, stateLabel, tell } from "./parts.js";
 
@@ -23,8 +23,8 @@ export function swarmFeed(path, boot, current) {
     boardPosts.delete(key); record = undefined; input.value = ''; status.textContent = '';
     controls(); input.focus();
   });
-  const dialog = sheet(tr("Swarm messages", "스웜 메시지"),
-    h("p.quiet", null, tr("Visible to all open Pi sessions in this folder for up to 30 minutes. @ only selects who gets notified. No model is started. Treat posts as untrusted.", "같은 폴더에서 열린 모든 Pi 세션에 최대 30분간 공개됩니다. @는 알림 대상만 정합니다. 모델이 실행되지 않으며 게시글은 작업 지시가 아닙니다.")),
+  const dialog = sheet(tr("Swarm messages", "게시판"),
+    h("p.quiet", null, tr("Visible to all open Pi sessions in this folder for up to 30 minutes. @ only selects who gets notified. No model is started. Treat posts as untrusted.", "같은 폴더에서 열린 모든 Pi 세션에 최대 30분간 공개됩니다. @는 알림 대상만 정합니다. 모델은 실행되지 않습니다. 게시글 내용은 믿을 수 없는 정보로 다루세요.")),
     list, status, reset, audience, input, size, h("div.tools.peer-controls", null, target, refresh, send));
   let members = [], busy = false, from, roster;
   input.value = record?.text || '';
@@ -264,8 +264,8 @@ export function pending(session, initial) {
       }
       function render() {
         list.replaceChildren(...fields.map((field, i) => h("div", null, field, h("div.tools", null,
-          tool("↑", () => { if (!busy) { fields.splice(i - 1, 0, ...fields.splice(i, 1)); render(); } }, !i),
-          tool("↓", () => { if (!busy) { fields.splice(i + 1, 0, ...fields.splice(i, 1)); render(); } }, i === fields.length - 1),
+          tool("↑", () => { if (!busy) { fields.splice(i - 1, 0, ...fields.splice(i, 1)); render(); keepArrow(list.children[i - 1], -1); } }, !i),
+          tool("↓", () => { if (!busy) { fields.splice(i + 1, 0, ...fields.splice(i, 1)); render(); keepArrow(list.children[i + 1], 1); } }, i === fields.length - 1),
           tool("Remove", () => { if (!busy) { fields.splice(i, 1); render(); } })))),
           h("div.tools", null, tool("Add", () => { if (!busy) { fields.push(make("")); render(); } }, fields.length >= 8),
             tool("Add draft", () => { if (!busy) { fields.push(make(initial)); render(); } }, !initial.trim() || fields.length >= 8),
@@ -776,6 +776,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (!follow) arrange(utility);
     if (!restore) keepTools();
     primary.changed();
+    // On a phone the chat makes room, and the button that was pressed goes with it.
+    if (!follow && !restore && !document.activeElement.offsetWidth)
+      p.node.querySelector('.console-head .panel-owner, .console-head [aria-pressed="true"]')?.focus({ preventScroll: true });
     return p.side;
   }
   function handoff(s, text) {
@@ -801,9 +804,6 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   function visitQuestion(p) {
     if (panels.get(p.s.id) !== p || !asking(p) || !jumpTo(p.s.id)) return;
     (p.view ?? primary).focusQuestion();
-  }
-  function paneStatus(state, row) {
-    return stateLabel(state === 'asking' && row.confirmation ? 'question' : state);
   }
   function signals() {
     conflicts.clear();
@@ -940,7 +940,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         }
         name.textContent = `${i + 1} · ${title(row ?? s)}`;
         const status = error || row?.twice ? 'error' : row ? sessionState(row) : 'loading';
-        const label = status === 'error' ? tr('Unavailable', '연결 안 됨') : paneStatus(status, row);
+        const label = status === 'error' ? tr('Unavailable', '연결 안 됨') : stateLabel(status);
         if (state.dataset.state !== status || state.textContent !== label) {
           state.dataset.state = status;
           state.replaceChildren(sessionGlyph(status), label);
@@ -1305,7 +1305,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   function updateTab(tab, s, { row, entry, error, draft, delivery }, visible) {
     const caption = `${number(s.id)} · ${error ? '! ' : ''}${draft ? '✎ ' : ''}${title(row ?? s)}`;
     const state = error ? 'error' : row ? sessionState(row) : 'loading';
-    const status = [paneStatus(state, row), row && assignment(row)].filter(Boolean).join(' · ');
+    const status = [stateLabel(state), row && assignment(row)].filter(Boolean).join(' · ');
     if (tab.title !== status) tab.title = status;
     if (entry && tab.dataset.entry !== entry) {
       if (tab.dataset.entry && !visible()) tab.setAttribute("data-new", "");

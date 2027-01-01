@@ -4,7 +4,7 @@ import { count, h, known, some, stamp } from "./dom.js";
 import { withheld } from "./diff.js";
 import { keeps, tr } from "./desk.js";
 import { act, get, refresh } from "./api.js";
-import { command, live, note, to } from "./parts.js";
+import { command, limitName, live, note, to } from "./parts.js";
 
 /// The server takes no more names at once.
 const MOST = 200;
@@ -86,7 +86,7 @@ export function direct(project, run, name = project) {
       if (!here()) return;
       const room = plan.room;
       status.replaceChildren(h('strong', null, [plan.provider, plan.model, plan.effort].filter(Boolean).join(' · ')),
-        note('quiet', room ? [room.window, tr(`${room.remaining} left`, `${room.remaining} 남음`), stamp(room.at),
+        note('quiet', room ? [limitName(room.window), tr(`${room.remaining} left`, `${room.remaining} 남음`), stamp(room.at),
           room.kept && tr('last known', '이전 기록')].filter(Boolean).join(' · ') : tr('Remaining quota unknown', '남은 한도 미확인')),
         note('quiet', plan.reasons.join(' · ')), note(write.checked ? 'warn' : 'quiet',
           write.checked ? tr('Isolated patch', '격리 패치') : tr('Read only', '읽기 전용'),
@@ -122,13 +122,13 @@ function names(all) {
 
 /// What a run with criteria still lacks.
 export const lacks = ({ submission }) => ({
-  blocked: tr('its worker met a blocker', '작업자가 막힌 부분이 있습니다'),
+  blocked: tr('its worker met a blocker', '워커가 막힌 부분이 있습니다'),
   check_failed: tr('its check failed', '검사에 실패했습니다'),
   incomplete_patch: tr('the patch leaves out some changes', '패치에 빠진 변경이 있습니다'),
   no_patch: tr('there is no patch', '패치가 없습니다'),
   not_checked: tr('its check did not run', '검사가 실행되지 않았습니다'),
   unchanged: tr('the correction changed nothing', '수정에서 바뀐 것이 없습니다'),
-  worker_failed: tr('its worker failed', '작업자가 실패했습니다'),
+  worker_failed: tr('its worker failed', '워커가 실패했습니다'),
 })[submission] ?? submission;
 
 /// What the user has to know of a patch before it goes into the files.
@@ -214,7 +214,7 @@ export class Actions {
     if (live(run)) all = run.action === "remote" ? this.stop(run) : this.cancel(run);
     else if (!command(run) && !run.patch && !run.verdict) all = this.judge("head", "result");
     // A patch is decided on where it is read.
-    else if (undecided(run) && tab !== "changes") all = h("a", { href: to.run(run.id, "changes") }, tr("See its patch and decide", "패치를 보고 판정하기"));
+    else if (undecided(run) && tab !== "changes") all = h("a", { href: to.run(run.id, "changes") }, tr("See its patch and decide", "패치를 보고 결정하기"));
     return [(all || more?.length > 0) && h("div.tools", null, more, all), this.told(run, "head")];
   }
 
@@ -267,9 +267,9 @@ export class Actions {
 
   judge(at, what, patch, applies) {
     const send = (name, verdict) => () => this.send(at, name, tr("Recording it\u2026", "기록하는 중\u2026"), "verdict", { verdict }, ({ result }) =>
-      ["", result === "already" ? tr(`It was already ${verdict}.`, `이미 기록된 판정입니다: ${name}.`) : tr(`Recorded as ${verdict}. No file was changed.`, `판정 기록: ${name}. 파일은 바꾸지 않았습니다.`)]);
+      ["", result === "already" ? tr(`It was already ${verdict}.`, `이미 기록된 결정입니다: ${name}.`) : tr(`Recorded as ${verdict}. No file was changed.`, `결정 기록: ${name}. 파일은 바꾸지 않았습니다.`)]);
     return [
-      button("Accept\u2026", () => ask(tr("Accept it as it is?", "이대로 승인할까요?"), [h("p", null, tr("This records your decision and applies nothing.", "판정만 기록합니다. 파일에는 적용하지 않습니다."),
+      button("Accept\u2026", () => ask(tr("Accept it as it is?", "이대로 승인할까요?"), [h("p", null, tr("This records your decision and applies nothing.", "결정만 기록합니다. 파일에는 적용하지 않습니다."),
         applies && tr(" After that only Pi can apply it. To put it into your files now, go back and choose Apply.", " 승인한 뒤에는 Pi에서만 적용할 수 있습니다. 지금 파일에 넣으려면 돌아가서 ‘적용’을 누르세요.")), ...(patch ? patchStatus(patch) : [])], tr("Accept", "승인"), send(tr("Accept", "승인"), "accepted")), this.busy),
       button("Reject\u2026", () => ask(tr(`Reject this ${what}?`, patch ? "이 패치를 거절할까요?" : "이 결과를 거절할까요?"), [h("p", null, tr("It stays readable, and nothing here is changed.", "내용은 계속 볼 수 있고 아무것도 바뀌지 않습니다."))], tr("Reject", "거절"), send(tr("Reject", "거절"), "rejected")), this.busy),
     ];

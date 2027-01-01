@@ -123,7 +123,7 @@ function inspectTeam(runs, pane) {
   let busy = false;
   const inspect = tool(tr("Review selected", "선택한 결과 검토"), async () => {
     const selected = rows.filter(({ check }) => check.checked);
-    if (!selected.length || selected.length > 8) { status.textContent = tr("Choose 1–8 runs.", "1~8개 작업을 선택하세요."); return; }
+    if (!selected.length || selected.length > 8) { status.textContent = tr("Choose 1–8 runs.", "실행을 1~8개 선택하세요."); return; }
     if (busy) return;
     busy = true; update(); results.replaceChildren();
     picker.open = false;
@@ -142,7 +142,7 @@ function inspectTeam(runs, pane) {
       try {
         const body = await get(url);
         if (!current()) return;
-        if (body.run.id !== r.id || body.run.session !== r.session) throw Error(tr("Run changed", "작업 변경됨"));
+        if (body.run.id !== r.id || body.run.session !== r.session) throw Error(tr("Run changed", "실행이 바뀌었습니다"));
         const run = body.run, check = run.verified;
         row.r = run;
         row.label.textContent = describe(run);
@@ -220,7 +220,7 @@ function insights(runs) {
   const waiting = runs.filter((r) => ["queued", "waiting"].includes(r.status)).sort((a, b) => a.created_at - b.created_at);
   const models = Map.groupBy(runs, (r) => r.served_model || r.model || "?");
   return h("div.insights", null, h("b", null, tr(`${ended}/${runs.length} ended`, `${runs.length}개 중 ${ended}개 종료`)), h("progress", { max: runs.length, value: ended }),
-    waiting.length > 0 && note("warn", tr(`Waiting: ${waiting.length} · oldest ${waiting[0].id} since `, `대기 ${waiting.length}개 · 가장 오래된 작업 ${waiting[0].id} · `), stamp(waiting[0].created_at)),
+    waiting.length > 0 && note("warn", tr(`Waiting: ${waiting.length} · oldest ${waiting[0].id} since `, `대기 ${waiting.length}개 · 가장 오래된 실행 ${waiting[0].id} · `), stamp(waiting[0].created_at)),
     h("h3", null, tr("Outcomes by model", "모델별 결과")), h("small.quiet", null, tr("This page · successes / known outcomes · mean run time, not token speed", "현재 페이지 · 성공/확인된 결과 · 평균 실행 시간(토큰 속도 아님)")),
     [...models].map(([model, rows]) => {
       const { passed, completed, mean, measured } = outcomes(rows);
@@ -248,7 +248,7 @@ const STAGES = [
 function board(runs, pane) {
   const stages = Map.groupBy(runs, stageOf);
   const draft = pane.compose && reads() === false && ((id) => {
-    const prompt = tr(`Check run ${id} and summarize its current status and next step. Do not retry or apply changes.`, `작업 ${id}의 현재 상태와 다음 단계를 요약해 줘. 재시도하거나 변경 사항을 적용하지 마.`);
+    const prompt = tr(`Check run ${id} and summarize its current status and next step. Do not retry or apply changes.`, `실행 ${id}의 현재 상태와 다음 단계를 요약해 줘. 재시도하거나 변경 사항을 적용하지 마.`);
     if (!pane.agentDraft(prompt)) tell(tr("Draft unavailable", "초안을 사용할 수 없습니다"));
   });
   return h("div.swarm", { "data-key": "swarm", role: "group", "aria-label": tr("Swarm board", "작업 상황판") }, STAGES.filter(([id]) => stages.has(id)).map(([id, name, shape]) =>
@@ -1414,7 +1414,7 @@ export class Console {
             const edge = previous?.findIndex(r => r.id === runs.at(-1)?.id) ?? -1;
             if (page.busy && edge >= 0 && edge + 1 < previous.length) {
               runs = runs.concat(previous.slice(edge + 1));
-              pending = note("quiet", tr("Refreshing older runs…", "이전 작업 갱신 중…"));
+              pending = note("quiet", tr("Refreshing older runs…", "이전 실행 새로고침 중…"));
             } else pending = part(page, () => null);
             break;
           }
@@ -1485,11 +1485,11 @@ export class Console {
               const n = matches.filter((r) => stageOf(r) === id).length;
               return (n || this.stage === id) ? h("button", { type: "button", "data-key": id, "aria-pressed": String(this.stage === id),
                 onclick: () => { this.stage = this.stage === id ? "" : id; this.draw(); } }, `${tr(label)} ${n}`) : null;
-            }), filtered && button(tr("Clear filters", "필터 초기화"), reset))),
+            }), filtered && button(tr("Clear filters", "필터 초기화"), () => { reset(); this.body?.querySelector(".agent-search")?.focus(); }))),
           rows.length ? (this.agentView === "insights" ? insights(rows) : this.agentView === "timeline" ? timeline(rows) : board(rows, this)) : h("div.console-empty", null, icon("agents"),
             note("quiet", agents.length ? tr("No matching agents", "일치하는 작업이 없습니다") : tr("No subagents yet. Delegated tasks will appear here.", "위임한 작업이 여기에 표시됩니다."))),
           commands.length > 0 && section("Commands", null, h("div.rows", null, commands.map(runRow))),
-          pending || (this.moreAgents ? button(tr("Load more agents", "더 불러오기"), this.moreAgents) : next && note("quiet", tr("Showing the latest 500 runs", "최근 작업 500개까지 표시"))));
+          pending || (this.moreAgents ? button(tr("Load more agents", "더 불러오기"), this.moreAgents) : next && note("quiet", tr("Showing the latest 500 runs", "최근 실행 500개까지 표시"))));
       });
   }
 

@@ -29,7 +29,7 @@ const STATES = {
   active: ["active", "half"], paused: ["paused", "diamond"], met: ["met", "disc"], stopped: ["stopped", "dash"],
   // Sessions of Pi.
   compacting: ['compacting', 'compressCtx'],
-  idle: ['idle', 'ring'], working: ['working', 'spinWork'], asking: ['asks in its terminal', 'diamond'], busy: ['busy', 'busyWait'],
+  idle: ['idle', 'ring'], working: ['working', 'spinWork'], asking: ['asks you', 'diamond'], busy: ['busy', 'busyWait'],
   // What waits.
   verification_failed: ["check failed", "cross"], patch_review: ["patch to review", "diamond"],
   agent_failed: ["agent failed", "cross"], command_failed: ["command failed", "cross"],
@@ -625,7 +625,7 @@ export function agentModel(run) {
     served && model && model !== served && h("span.agent-selected.quiet", null, tr(`Selected: ${model}`, `선택한 모델: ${model}`)));
 }
 
-const DECIDED = { accepted: "승인됨", rejected: "거절됨", applied: "적용됨", "partly applied": "일부 적용됨", "patch not decided": "패치 미판정", "partial patch": "부분 패치" };
+const DECIDED = { accepted: "승인됨", rejected: "거절됨", applied: "적용됨", "partly applied": "일부 적용됨", "patch not decided": "패치 미결정", "partial patch": "부분 패치" };
 export const decided = (run) => decision(run)?.split(", ").map((word) => tr(word, DECIDED[word])).join(", ");
 export const patchLabel = run => run.undecided ? tr("patch to review") : decided(run);
 export function runRow(run) {

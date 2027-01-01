@@ -26,10 +26,9 @@ const MIRRORED = ["select", "confirm", "input"];
 const SAFE_TERMINAL = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\+[1-9][0-9]?)?$/;
 const AUTH_SUMMARY = { oauth: "OAuth", configured: "configured", missing: "missing" };
 
-const clock = (at) => {
-  const all = stamp(at);
-  return h("time", { title: all }, all.slice(0, 10) === stamp(Date.now() / 1000).slice(0, 10) ? all.slice(11, 16) : all.slice(0, 16));
-};
+const today = () => stamp(Date.now() / 1000).slice(0, 10);
+const brief = (all) => (all.startsWith(today()) ? all.slice(11, 16) : all.slice(0, 16));
+const clock = (at) => h("time", { title: stamp(at) }, brief(stamp(at)));
 const pictures = (e) => e.images > 0 && (e.session ? held(e.session, e) : h("p.quiet", null, desk.tr(`${some(e.images, "picture")}, not shown here.`, `사진 ${count(e.images)}장은 여기에 표시하지 않습니다.`)));
 const left = (n) => desk.tr(`${count(n)} bytes more are not shown here.`, `${count(n)}바이트를 더 표시하지 않았습니다.`);
 const more = (e) => [e.cut > 0 && h("p.quiet", null, left(e.cut)), pictures(e)];
@@ -73,6 +72,31 @@ function quote(body, text) {
   if (selection && !selection.isCollapsed && body.contains(selection.anchorNode) && body.contains(selection.focusNode))
     text = selection.toString().trim() || text;
   return `${clean(text).trim().replace(/^/gm, "> ")}\n\n`;
+}
+
+/// What is selected in the reply being written, and a function that selects it again in what took its place.
+function carry(now) {
+  const selection = document.getSelection?.(), body = now.querySelector(".report"), text = String(selection ?? "");
+  if (!text || !body?.contains(selection.anchorNode) || !body.contains(selection.focusNode)) return null;
+  const ends = [[selection.anchorNode, selection.anchorOffset], [selection.focusNode, selection.focusOffset]], range = document.createRange();
+  range.selectNodeContents(body);
+  const places = ends.map((end) => (range.setEnd(...end), String(range).length));
+  return (bodies) => {
+    if (String(selection) === text && ends.every(([node]) => node.isConnected)) return;
+    for (const body of bodies) {
+      const [from, to] = places.map((left) => {
+        // Where two texts meet, a selection begins in the second and ends in the first.
+        const begins = left === Math.min(...places), walk = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+        for (let node; (node = walk.nextNode()); left -= node.length) if (left < node.length || (!begins && left === node.length)) return [node, left];
+        return null;
+      });
+      if (!from || !to) continue;
+      selection.setBaseAndExtent(...from, ...to);
+      if (String(selection).trim() === text.trim()) return;
+      // Another text there is not what was chosen.
+      selection.removeAllRanges();
+    }
+  };
 }
 
 /// Highlight a rendered match without changing Markdown nodes, links or the clipboard selection.
@@ -500,8 +524,12 @@ class Entries {
     const stars = desk.bookmarks(this.id);
     const changed = stars !== this.stars;
     this.stars = stars;
+    // A page that stays open over midnight says which messages are of the day before.
+    const turned = this.day && this.day !== today();
+    this.day = today();
     for (const item of this.items.values()) {
       if (changed) item.paintStar?.();
+      if (turned) for (const { el } of item.parts) for (const time of el.querySelectorAll(".who > time")) time.textContent = brief(time.title);
       const { e, said, reuse, edit } = item;
       if (split && writable && item.changes && reuse) {
         if (!item.share) {
@@ -2199,7 +2227,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
 
   function standing() {
-    const item = gone() ? mark("dash", desk.tr("not open", "열려 있지 않음")) : silent() ? mark("bang", desk.tr("no answer", "응답 없음")) : state(row.confirmation ? "question" : sessionState(row));
+    const item = gone() ? mark("dash", desk.tr("not open", "열려 있지 않음")) : silent() ? mark("bang", desk.tr("no answer", "응답 없음")) : state(sessionState(row));
     return h("div.standing", { "data-key": "standing", title: item.textContent }, item);
   }
 
@@ -2400,7 +2428,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function readingJumps() {
     const back = desk.tr('Back to reading', '읽던 위치');
-    const end = fresh ? desk.tr(`Newest (${count(fresh)} more)`, `최신 (${count(fresh)}개 더 보기)`) : desk.tr('Newest', '최신');
+    const end = fresh ? desk.tr(`Newest (${count(fresh)} more)`, `최신 (새 항목 ${count(fresh)}개)`) : desk.tr('Newest', '최신');
     return h('div.reading-jumps', { class: found ? 'stepping' : null, 'data-key': 'reading-jumps' },
       previous?.el.isConnected && h('button', { type: 'button', 'data-key': 'previous', onclick: returnToReading, title: back, 'aria-label': back }, icon('reuse'), !found && back),
       found && matchSteps(),
@@ -2454,7 +2482,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         !gone() && !row.compacting && row.state === "busy" && note("quiet", desk.tr(`Pi takes no message now: ${known(row.why && desk.reason(row.why))}.`, `지금은 Pi에 메시지를 보낼 수 없습니다: ${known(row.why && desk.reason(row.why))}.`)),
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", desk.tr("Open in two Pi processes; close one to write from here.", "두 Pi 프로세스에서 열려 있습니다. 하나를 닫아야 여기서 쓸 수 있습니다.")),
-        read && note("quiet", desk.tr("This login only reads. ", "읽기 전용 로그인입니다. "), h("code", null, "oms web link --control"), desk.tr(" prints one that may write.", " 명령으로 쓰기용 링크를 만드세요."))),
+        read && note("quiet", desk.tr("This login only reads. ", "읽기 전용 로그인입니다. "), h("code", null, "oms web link --control"), desk.tr(" prints one that may write.", " 명령으로 쓰기 권한이 있는 로그인 코드를 받으세요."))),
       // No height of its own: the list lies over what stands above the field.
       read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && !switching && suggestions()),
       read === false && box.render({ label: desk.tr("Message to Pi", "Pi에게 보낼 메시지"), hint: desk.tr("Ask"), off: finishing || gone() || row.twice || !!switching || replaced || !!stale, when: () => (row.state === "working" ? when : "now"), actions, name: desk.tr(box.enqueue || (row.state === "working" && when === "after") ? "Queue" : "Send"), sees: row.pictures ?? null }),
@@ -2589,6 +2617,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       // The place of the reader is taken now and set right once all of it is drawn.
       place.code = dock?.code;
       held = place.hold(apart);
+      const reselect = carry(now);
       const came = coming;
       coming = [];
       came.forEach(take);
@@ -2602,6 +2631,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         if (changed && !snapshot.busy && row.state === "idle") refresh(path);
       }
       if (last) current();
+      // It grew, or it is done and the next may have begun.
+      reselect?.([now.querySelector(".report"), [...list.el.querySelectorAll(".assistant .report")].at(-1)].filter(Boolean));
       const failed = error && h("div.failed", null, gone() ? note("warn", desk.tr("This conversation is not open in any Pi now.", "이 대화가 열려 있는 Pi가 없습니다."), elsewhere())
         : silent() ? note("warn", desk.tr("No answer now: ", "지금은 응답이 없습니다: "), error.message, desk.tr(". It is asked again every few seconds.", ". 몇 초마다 다시 확인합니다."))
         : (error.kind !== "network" || !row) && note("bad", row ? desk.tr("Could not refresh: ", "새로고침하지 못했습니다: ") : desk.tr("Could not load this: ", "불러오지 못했습니다: "), error.message, "."),
