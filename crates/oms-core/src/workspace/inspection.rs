@@ -181,10 +181,17 @@ async fn changes_with(
         "--git-path",
         "objects",
     ];
-    let Ok(paths) = git(cwd, &args, &[]).await else {
-        return Ok(Changes::default());
+    let paths = match git(cwd, &args, &[]).await {
+        Ok(paths) => paths,
+        Err(e)
+            if e.message.contains("not a git repository")
+                || e.message.contains("must be run in a work tree") =>
+        {
+            return Ok(Changes::default());
+        }
+        Err(e) => return Err(e),
     };
-    let mut paths = paths.lines();
+    let mut paths = paths.split_terminator('\n');
     let (Some(root), Some(own), Some(shared), None) =
         (paths.next(), paths.next(), paths.next(), paths.next())
     else {
