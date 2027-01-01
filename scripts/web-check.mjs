@@ -7401,7 +7401,13 @@ esac
       const help = await programs.locator("details > div").boundingBox();
       ok("terminal help fits the short viewport", help.x >= 0 && help.x + help.width <= 320 && help.y + help.height <= 420, JSON.stringify(help));
       await programs.locator("summary").click();
+      const phoneLargeRows = await rows.locator(":scope > div").count();
       await toolbarSize.selectOption({ label: "100%" });
+      await t.until("phone PTY follows the restored terminal before sharing", async () => {
+        const n = await rows.locator(":scope > div").count();
+        return n > phoneLargeRows && procStart(pid) === started
+          && parseInt(execFileSync(stty, ["-F", tty, "size"], { timeout: 1000 }).toString(), 10) === n;
+      });
       await focusTerm();
       ok("conversation draft is unaffected", (await draft.inputValue()) === "keep this draft" && !pi.got.length);
       const shared = [];

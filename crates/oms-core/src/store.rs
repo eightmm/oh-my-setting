@@ -841,11 +841,13 @@ impl Store {
     /// [`Store::lock`], waiting up to two seconds for another process to let go. It
     /// blocks; `busy` says what that other process does.
     pub(crate) fn hold(&self, name: &str, busy: &str) -> Result<fs::File> {
-        for _ in 0..100 {
+        // Short ledger appends often finish within a millisecond. Split only
+        // the first 20 ms; keep the same bound for a slow or stuck holder.
+        for ms in [1, 3, 6, 10].into_iter().chain([20; 99]) {
             if let Some(turn) = self.lock(name)? {
                 return Ok(turn);
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(ms));
         }
         Err(Failure::invalid(format!("another process {busy}")))
     }

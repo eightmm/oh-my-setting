@@ -350,6 +350,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.deepEqual(names(requests[1]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_status", "oms_team"]);
 		// No machine is configured, so its tool cannot be found.
 		assert.ok(!names(requests[2]).includes("oms_machines"));
+		assert.doesNotMatch(requests[0].messages[0].content, /oms_machines/, "do not recommend a hidden tool");
 		// And the next search adds that one alone.
 		assert.deepEqual(names(requests[2]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_changes", "oms_schedule", "oms_status", "oms_team"]);
 		const answers = JSON.stringify(requests[2].messages.filter((m: { role: string }) => m.role === "tool"));

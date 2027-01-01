@@ -273,31 +273,36 @@ export function report(run: Run): string {
 	return cut < 0 ? said : `${said}\nThe report is cut in the middle; the rest: oms_agents result with id ${run.id}, offset ${cut}.`;
 }
 
+/** A passed reset is not a new reading. Refusals last until a fresh probe. */
+export function currentWindows(p: Provider, now: number) {
+	const q = p.quota;
+	// Match Quota::active for display between refreshes. Only core admits runs.
+	return q?.windows.filter(w => refusal(w.id) || (w.resets_at ?? q.observed_at + 3600) > now) ?? [];
+}
+
 export function provider(p: Provider, notes = false): string {
 	if (!p.program) return `${p.id}: not installed`;
 	const login = { ok: "logged in", required: "login required", unknown: "login unknown" }[p.auth];
 	const plan = p.plan ? ` (${p.plan})` : "";
-	const quota = p.quota
-		? `left ${p.quota.windows
+	const now = Date.now() / 1000;
+	const windows = currentWindows(p, now);
+	const quota = windows.length
+		? `left ${windows
 				.map((w) => {
 					const refused = refusal(w.id);
 					if (refused) return `${w.id.endsWith("_unread") ? "unknown" : "none"}: ${refused.why}, ${refused.until}`;
-					return `${w.id} ${left(w.used_percent)}${reset(w.resets_at)}`;
+					const when = until(w.resets_at, now);
+					return `${w.id} ${left(w.used_percent)}${when && ` (resets in${when})`}`;
 				})
 				.join(", ")}`
 		: p.provider === "pi"
 			? "Pi reports no plan limits"
 			: "quota unknown";
 	const credits = p.quota ? { disabled: ", credits off", enabled: ", account has credits", unknown: ", credits unknown" }[p.quota.overage] : "";
-	const refused = p.quota?.windows.some((w) => refusal(w.id));
-	const state = { exhausted: refused ? "" : ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
+	const refused = windows.some((w) => refusal(w.id));
+	const state = { exhausted: refused || !windows.length ? "" : ", plan used up", quota_stale: ", reading is old" }[p.state as string] ?? "";
 	const text = `${p.id}: ${login}, ${p.billing}${plan}, ${quota}${credits}${state}`;
 	return clean(notes ? [text, `  ${p.program} ${p.version ?? ""}${p.account ? ` account #${p.account}` : ""}`, ...p.notes.map((n) => `  ${n}`)].join("\n") : text);
-}
-
-function reset(at: number | null): string {
-	const left = until(at, Date.now() / 1000);
-	return left && ` (resets in${left})`;
 }
 
 interface Refusal {

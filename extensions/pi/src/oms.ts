@@ -1245,8 +1245,7 @@ export default function oms(pi: ExtensionAPI): void {
 		context = ctx;
 		departing = false;
 		branch(ctx);
-		arrange();
-		await gate();
+		await gate(true);
 		scheduling.arrive(ctx);
 		if (!stale && !kept) inbox(ctx);
 		const gone = consent.arrive();
@@ -1305,22 +1304,21 @@ export default function oms(pi: ExtensionAPI): void {
 		const exposure = search ? "deferred" : "direct";
 		for (const tool of deferred) pi.registerTool({ ...tool, exposure: tool === agentsTool && !builtin ? "direct" : exposure });
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
-		pi.registerTool({ ...statusTool, promptGuidelines: [...(statusTool.promptGuidelines ?? []),
-			"Prefer direct for known fixes. For independent work weigh overlap vs setup and review; oms_agents background:true reports back.",
+		pi.registerTool({ ...statusTool, promptGuidelines: [
+			...(machinesHere === false ? [] : ["For live progress or direct checks, read logs via oms_machines or SSH."]),
+			"Prefer direct for known fixes. Weigh overlap vs setup, rereading and review; oms_agents background:true reports back.",
 			...(search ? [later(machinesHere !== false, builtin)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
 		goal.declare();
 	}
 	/** Asks only a core that runs already: nothing starts one for this. */
-	async function gate(): Promise<void> {
-		if (!core.started || stale) return;
-		// A core object kept from an extension before 2026-12-26 cannot say.
-		const some = await within(1500, core.machines?.());
-		if (some === undefined || some === machinesHere) return;
-		machinesHere = some;
+	async function gate(start = false): Promise<void> {
+		const some = core.started && !stale ? await within(1500, core.machines?.()) : undefined;
+		if (!start && (some === undefined || some === machinesHere)) return;
+		machinesHere = some ?? machinesHere;
 		arrange();
 	}
-	pi.on("resources_discover", gate);
+	pi.on("resources_discover", () => gate());
 
 	pi.on("agent_settled", ({ aborted }, ctx) => {
 		working = false;

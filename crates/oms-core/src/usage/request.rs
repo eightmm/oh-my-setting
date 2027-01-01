@@ -500,12 +500,12 @@ fn reported(r: &super::Ran, subtotal: Option<Usage>) -> Usage {
         .reduce(f64::max);
     let input_incomplete = r.input_incomplete || observed.input_incomplete;
     let output_incomplete = r.output_incomplete || observed.output_incomplete;
-    let covering = if observed.input_tokens <= r.input_tokens
+    let (mut covering, part) = if observed.input_tokens <= r.input_tokens
         && observed.output_tokens <= r.output_tokens
     {
-        terminal
+        (terminal, observed)
     } else if observed.input_tokens >= r.input_tokens && observed.output_tokens >= r.output_tokens {
-        observed
+        (observed, terminal)
     } else {
         // Neither covers the other. Retain lower bounds for admission only.
         return Usage {
@@ -517,6 +517,23 @@ fn reported(r: &super::Ran, subtotal: Option<Usage>) -> Usage {
             ..Usage::default()
         };
     };
+    // The additional input can only account for that many additional cache
+    // reads and writes, together. Never choose a rate for contradictory data.
+    let extra = i128::from(covering.input_tokens - part.input_tokens);
+    let delta = |all: Option<u64>, some: Option<u64>| {
+        all.zip(some)
+            .map_or(0, |(a, b)| i128::from(a) - i128::from(b))
+    };
+    let read = delta(covering.cached_read_tokens(), part.cached_read_tokens());
+    let write = delta(covering.valid_write(), part.valid_write());
+    let fits = 0..=extra;
+    let combined = fits.contains(&read) && fits.contains(&write) && read + write > extra;
+    if combined || !fits.contains(&read) {
+        covering.cached_tokens_known = Some(false);
+    }
+    if combined || !fits.contains(&write) {
+        covering.cache_write_tokens = None;
+    }
     Usage {
         credits,
         input_incomplete,

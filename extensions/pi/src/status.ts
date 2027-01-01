@@ -10,7 +10,7 @@ import { type GitState, type Goal, type Hosted, isLive, type Methods, type Readi
 import { imported } from "./compact.ts";
 import { savedCompaction } from "./usage.ts";
 import { abroad } from "./schedule.ts";
-import { OLD } from "./view.ts";
+import { stale } from "./view.ts";
 
 export interface StatusHost {
 	recent?(): string | undefined;
@@ -76,16 +76,19 @@ export function hosted(reading: Reading<Hosted> | null): string[] {
 	return lines;
 }
 
-const howTo = (end: string) =>
-	`Other computers (\`oms on NAME -- COMMAND\` runs current code and survives disconnects; \`oms on NAME --submit -- ARGUMENTS OF SBATCH\` submits to Slurm; both take \`--request-id ID\` for safe retries and \`--data SET@VERSION\` for $OMS_DATASET; without Slurm \`--require gpus=1\` or \`--require vram_mb=N\` keeps other runs off that GPU; runs share a directory, so name results by $OMS_RUN; reuse files in $OMS_SCRATCH if set; \`oms machines\` lists runs and results; \`oms machines NAME\` shows free resources, \`--refresh\` updates; \`oms machines --discover\` finds new devices on user request only; \`oms jobs\` lists Slurm jobs, \`--gpus N\` checks fit; ${end} \`oms attach ID\` also shows the output; --get PATH fetches files, --stop ends it, only when the user wants that; \`deny_machines = ["NAME"]\`, or "*", in .oms.toml keeps a project off them):`;
+const howTo = (end: string, named: boolean) =>
+	`Other computers (\`oms on NAME -- COMMAND\` runs current code across disconnects; Slurm: \`oms on NAME --submit -- SBATCH_ARGS\`. ` +
+	`Retry with the same --request-id ID; --data SET@VERSION sets $OMS_DATASET. Outside Slurm reserve with --require gpus=1 or --require vram_mb=N. ` +
+	`Shared directory: name results by $OMS_RUN; reuse $OMS_SCRATCH if set. ${end} Attach shows output; --get PATH fetches files; --stop only on user request.` +
+	(named ? "" : ` Runs/results: oms machines; free resources: oms machines NAME --refresh; --discover only on request; Slurm fit: oms jobs --gpus N. Project exclusions: deny_machines in .oms.toml.`) + "):";
 
 /** The core's words on the other computers, with how to use them if `mode`, Pi's, is given; nothing while none is registered. */
-export function elsewhere(text: string, mode?: ExtensionContext["mode"]): string[] {
+export function elsewhere(text: string, mode?: ExtensionContext["mode"], named = false): string[] {
 	// Said for this mode alone: left to find out its mode, a model spent four commands on it.
 	const end = mode === "print" || mode === "json"
-		? "wait for the end with `oms attach ID`, as this session ends with its answer;"
-		: "where `oms on` says that this session is told of the end, do not wait or poll; else `oms attach ID` with background: true waits for it;";
-	return text ? [mode ? howTo(end) : "Other computers (oms_machines: how to use them):", text] : [];
+		? "Wait with `oms attach ID` (session ends with its answer)."
+		: "If `oms on` says you'll be told of the end, don't poll or wait; otherwise `oms attach ID` with background: true.";
+	return text ? [mode ? howTo(end, named) : "Other computers (oms_machines: how to use them):", text] : [];
 }
 
 /** What is left of a plan, never rounded up. */
@@ -94,18 +97,17 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 	if (p.billing === "metered") return `${p.id}: paid API, runs only when it is named`;
 	if (!p.quota) return `${p.id}: ${p.provider === "pi" ? "Pi reports no plan limits" : "usage unknown"}${p.auth === "unknown" ? ", login unknown" : ""}`;
 	// Some plans count many model groups; the fullest windows are the ones that matter.
-	const windows = [...p.quota.windows].sort((a, b) => b.used_percent - a.used_percent);
+	const windows = format.currentWindows(p, now).sort((a, b) => b.used_percent - a.used_percent);
+	if (!windows.length) return `${p.id}: usage unknown${p.quota.windows.length ? ", refresh needed" : ""}`;
 	const parts = windows.slice(0, 3).map((w) => {
 		const refused = format.refusal(w.id);
 		if (refused) return `blocked: ${refused.why}, ${refused.until}`;
-		if (w.resets_at && w.resets_at <= now) return `${w.id} was reset`;
-		const rest = Math.min(100, Math.max(0, 100 - w.used_percent));
 		const until = format.until(w.resets_at, now);
-		return `${rest > 0 && rest < 1 ? "<1" : Math.floor(rest)}% of ${w.id} left${until && ` (resets in${until})`}`;
+		return `${format.left(w.used_percent)} of ${w.id} left${until && ` (resets in${until})`}`;
 	});
 	if (windows.length > 3) parts.push(`${windows.length - 3} more windows`);
 	const age = now - p.quota.observed_at;
-	const old = age > OLD ? `, read${format.until(now + age, now)} ago` : "";
+	const old = stale(p, now) ? `, stale (read${format.until(now + age, now)} ago)` : "";
 	const spent = p.state === "exhausted" && !windows.some(w => format.refusal(w.id)) ? ", plan used up" : "";
 	return format.clean(`${p.id}: ${parts.join(", ") || "usage unknown"}${spent}${old}`);
 }
@@ -409,7 +411,7 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 
 async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext, machine?: string) {
 	const { text, machines } = await core.call("machines.status", { cwd: ctx.cwd, refresh: true, machine });
-	return { clusters: [], machines: machines.map(({ name, state, barred, scheduler, role, hardware }) => ({ name, state, barred, scheduler, role, hardware: hardware ?? null })), text: elsewhere(text, ctx.mode).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md)." };
+	return { clusters: [], machines: machines.map(({ name, state, barred, scheduler, role, hardware }) => ({ name, state, barred, scheduler, role, hardware: hardware ?? null })), text: elsewhere(text, ctx.mode, machine !== undefined).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md)." };
 }
 
 /** Only read: OMS never touches a job it did not submit. */
@@ -684,10 +686,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Git/CI/PR/jobs/limits. recap on resume. models: accounts. routes: preview. revoke_paid only on request.",
-		promptGuidelines: [
-			"oms_status once for summaries. For live progress or direct checks, read logs via oms_machines or SSH.",
-		],
+			"One Git/CI/PR/jobs/limits summary. recap on resume. models: accounts. routes: preview. revoke_paid only on request.",
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
 			revoke_paid: Type.Optional(Type.Boolean()),
