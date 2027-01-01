@@ -4099,6 +4099,12 @@ test("a panel asks nothing while hidden or closed, and close forgets the termina
   await new Promise((r) => setTimeout(r, 2100));
   view.close();
   assert.deepEqual([sent.length, view.keys, view.pane, page()], [before, "", null, null]);
+  // Closed while nobody looked, it reads again when it is opened later.
+  await new Promise((r) => setTimeout(r, 1000));
+  document.visibilityState = "visible";
+  await open();
+  const opened = sent.length;
+  await until("it reads the screen again", () => sent.length > opened + 1);
 });
 
 test("Agents uses just the visible session page, including on a read-only login", async (t) => {

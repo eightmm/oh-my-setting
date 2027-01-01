@@ -464,6 +464,7 @@ export class Console {
       keepPanel(this.layout, { open: false, tab: this.savedTab, expanded: false });
     }
     this.open = this.expanded = false;
+    this.leaving = 0;
     if (told) this.rememberWidth?.();
     this.unsplit();
     this.run?.view.close();
