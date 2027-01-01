@@ -4301,9 +4301,11 @@ esac
       if (!lose) return route.fallback();
       lose = false; await route.fetch(); return route.abort();
     });
+    writeFileSync(file, 'line\n'.repeat(400));
     await page.locator('.talk .down').click();
     await page.locator('#about').getByRole('button', { name: 'Conversation tools', exact: true }).click();
     await choose('Project files'); await choose('a.txt'); await area.waitFor();
+    ok('a long file opens at its start', await area.evaluate(async (e) => { await new Promise(requestAnimationFrame); return e === document.activeElement && e.scrollTop === 0 && e.scrollHeight > 2 * e.clientHeight; }));
     await area.fill('one\n'); lose = true; await choose('Save to project');
     await t.until('a lost answer is told', told('cannot be reached'));
     away = 1; await area.fill('not sent\n'); await choose('Save to project');

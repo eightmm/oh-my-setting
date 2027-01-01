@@ -319,6 +319,7 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
       const files = names.map((path) => rawTool(path, () => run({ op: "read", path }, ({ text, stamp }) => {
         const area = h("textarea.large-draft", { "aria-label": path, spellcheck: "false", maxlength: 49152 });
         area.value = text;
+        area.setSelectionRange(0, 0); // or the focus shows the end of the file
         let original = area.value;
         const canLeave = () => !busy && (area.value === original || confirm(tr("Discard your edits?")));
         dialog.oncancel = (e) => { if (!canLeave()) e.preventDefault(); };
