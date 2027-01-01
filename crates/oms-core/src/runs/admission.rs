@@ -585,10 +585,7 @@ impl Manager {
                 )));
             }
             if let Some(criteria) = &old.acceptance {
-                let check = old
-                    .pending_verify
-                    .as_ref()
-                    .or_else(|| old.verified.as_ref().map(|v| &v.command));
+                let check = old.kept_check();
                 if req.acceptance.as_ref().is_some_and(|a| a != criteria)
                     || req.verify.as_ref().is_some_and(|v| Some(v) != check)
                 {

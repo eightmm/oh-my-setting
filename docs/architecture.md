@@ -275,7 +275,8 @@ rather than run it outside), still only once the user approved it. Where that sa
 cannot be made the run returns its patch with the route note `verify did not run: …` and why, and
 `verified` stays empty. A run with a requested check and no result reports
 `verify_pending: true`. The command stays in the private record until the check
-has a result. If it was redacted, a follow-up requires a new command and recovery
+has a result; only the preview of a continued direct task with criteria names it, to the
+user who would start it. If it was redacted, a follow-up requires a new command and recovery
 cannot automatically restart a waiting run with it. A failed or missing check keeps
 the patch available for inspection. The user can still apply it after a warning
 in the Agent Hub. A Claude worker can take

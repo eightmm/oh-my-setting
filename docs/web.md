@@ -53,7 +53,8 @@ From a successful direct run use **Continue task…** for a short correction.
 Use the same access. Reads stay on the same login and require a resumable
 session. For patches you can change accounts explicitly: the next worker may
 receive files, the earlier task and report, **not** the other provider's private
-conversation. Re-enter the check when continuing a checked patch. Neither
+conversation. Re-enter the check when continuing a checked patch; one with acceptance
+criteria keeps its first check, which the preview shows. Neither
 running nor continuing applies the result. A failed run may have a partial
 patch; inspect it rather than silently starting over.
 

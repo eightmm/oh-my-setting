@@ -511,13 +511,11 @@ const PARTS = {
         const state = sandbox ? /Patch ready for review/ : /Not complete: its check did not run/;
         await t.until('reviewable is separate from worker exit', () => page.getByText(state).isVisible());
         ok('long criteria can be read to their end', await page.locator('header > .task').filter({ hasText: 'Acceptance criteria' }).evaluate((e) => e.scrollHeight <= e.clientHeight + 1 || getComputedStyle(e).overflowY === 'auto'));
-        if (sandbox) {
-          // The server takes no other check for these criteria, so the dialog has to know it.
-          await go('Continue task…');
-          await dialog.locator('textarea').fill('FAKE=edit again');
-          await go('Preview');
-          await t.until('a correction keeps its check', async () => (await dialog.locator('strong').count()) === 1 && (await dialog.innerText()).includes('test -f made-by-agy'));
-        }
+        // The server takes no other check for these criteria, so the preview names it, also one that did not run.
+        await go('Continue task…');
+        await dialog.locator('textarea').fill('FAKE=edit again');
+        await go('Preview');
+        await t.until('a correction keeps its check', async () => (await dialog.locator('strong').count()) === 1 && (await dialog.innerText()).includes('test -f made-by-agy'));
       }
     }
     return [home];
