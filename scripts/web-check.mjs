@@ -3620,7 +3620,7 @@ esac
     const old = reader.locator('.entries > li').filter({ hasText: 'Check 12' }).first();
     const under = () => old.evaluate(el => Math.round(el.getBoundingClientRect().top - el.closest('.talk').getBoundingClientRect().top));
     const away = async () => { await tabs.first().tap(); await t.until('the other chat is away', async () => !await reader.isVisible()); await tabs.nth(2).tap(); await sleep(300); };
-    await tabs.nth(2).tap();
+    await tabs.nth(2).tap(); await sleep(300); // The place it was read at comes back first.
     await reader.evaluate(el => { el.scrollTop = el.scrollHeight; }); await sleep(300);
     await away();
     ok('a chat that was followed is at its end after another tab', await reader.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop) <= 1);
@@ -9322,8 +9322,18 @@ esac
       await close(2).click();
       await t.until("closing the selected shell reconnects its neighbour", async () =>
         !(await close(2).count()) && await first.getAttribute("aria-pressed") === "true" && await termInput.count() === 1);
+      // The answer to a key comes only after another shell is chosen: the first can still be closed.
+      let late = 0;
+      const slow = async (route) => {
+        if (late || route.request().postDataJSON().action !== "type") return route.fallback();
+        late = 1; const response = await route.fetch(); await sleep(500); await route.fulfill({ response }); late = 2;
+      };
+      await page.route("**/projects/*/terminal", slow);
+      await termInput.focus(); await page.keyboard.type("x");
+      await t.until("a key is on its way", async () => late === 1);
       await newShell.click();
       await t.until("replacement selected", async () => await shell(2).getAttribute("aria-pressed") === "true");
+      ok("its answer came late", late === 2); await page.unroute("**/projects/*/terminal", slow);
       trackSockets(home, tracked);
       await shell(1).focus();
       ok("keyboard focus reveals ×", await showing(1));

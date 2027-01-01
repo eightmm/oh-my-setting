@@ -995,7 +995,8 @@ export class Console {
       this.sized = value.action === "resize";
     }
     const retry = this.error;
-    return this.request(() => this.say(value), (reply) => {
+    // The number of a write is kept also when another shell was chosen before its answer: this one is closed by it.
+    return this.request(() => this.say(value).then((reply) => { if (writing && reply.seq === seq + 1) current.seq = reply.seq; return reply; }), (reply) => {
       if (!validFrame(reply) || reply.program !== "shell") return this.warn(tr("Invalid terminal frame.", "터미널 화면 데이터가 올바르지 않습니다."));
       this.missed = 0;
       if ((!retry || this.passing) && reply.seq !== seq + Number(writing)) return this.warn(tr("The terminal changed elsewhere. Check it before typing.", "다른 곳에서 터미널이 바뀌었습니다. 입력하기 전에 확인하세요."));
