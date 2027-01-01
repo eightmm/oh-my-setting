@@ -27,6 +27,19 @@ export const chip = (f) => {
 };
 export const chips = (files) => h("div.named", null, files.slice(0, FEW).map(chip), files.length > FEW && h("span.quiet", null, tr(`and ${count(files.length - FEW)} more`, `외 ${count(files.length - FEW)}개`)));
 
+/// A picture that could not be loaded says so in words.
+export function orWhy(img) {
+  const why = h("p.note.bad", { role: "status", hidden: true }, tr("Could not load this picture.", "그림을 불러오지 못했습니다."));
+  const loaded = (well) => { img.hidden = !well; why.hidden = well; };
+  img.onload = () => loaded(true);
+  img.onerror = () => loaded(false);
+  return why;
+}
+// The browser asks for a picture once. What failed without a connection is asked for again with one.
+for (const back of ["online", "oms-back"]) globalThis.addEventListener?.(back, () => {
+  for (const img of document.images ?? []) if (img.complete && !img.naturalWidth && img.getAttribute("src")) img.src = img.src;
+});
+
 // Android can hand a new window to a custom tab, where the API navigation is
 // no longer same-origin. Keep the image inside the authenticated page instead.
 export function pictureLink(src, label, body, always = false) {
@@ -45,7 +58,7 @@ export function pictureLink(src, label, body, always = false) {
     const previous = host && [...host.children];
     const top = host?.scrollTop;
     const img = h("img", { alt: label, draggable: "false" });
-    const frame = h("div.zoom.viewer", { tabindex: 0 }, img);
+    const frame = h("div.zoom.viewer", { tabindex: 0 }, img, orWhy(img));
     const position = h("span.quiet", { role: "status" });
     const prev = tool("Previous", () => show(index - 1));
     const next = tool(tr("Next", "다음"), () => show(index + 1));

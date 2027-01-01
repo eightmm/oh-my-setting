@@ -3,7 +3,7 @@
 import { count, h, icon, known, some, stamp, tabKeys, textSize } from "./dom.js";
 import { searchText, sheet, tool, tr } from "./desk.js";
 import { MESSAGE, download, get, post, use } from "./api.js";
-import { mediaURL, pictureLink } from "./shown.js";
+import { mediaURL, orWhy, pictureLink } from "./shown.js";
 import { button } from "./act.js";
 import { here } from "./computers.js";
 import { agentModel, choice, command, doing, facts, flags, goalTime, live, mark, note, outcome, part, patchLabel, project as projectOf, reads, runRow, runStatus, section, stateLabel, tell, to } from "./parts.js";
@@ -1265,8 +1265,9 @@ export class Console {
       if (doc.url === url) return;
       doc.url = url;
       doc.top = doc.page.scrollTop = 0;
+      const img = h("img.artifact-image", { src: url, alt: file.name });
       doc.page.replaceChildren(h("a.save-file", { href: url, download: file.name }, tr("Download", "다운로드")),
-        pictureLink(url, file.name, h("img.artifact-image", { src: url, alt: file.name })));
+        pictureLink(url, file.name, img), orWhy(img));
       return;
     }
     if (doc.page.firstChild) {

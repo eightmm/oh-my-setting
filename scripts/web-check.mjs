@@ -4043,6 +4043,31 @@ esac
     return [home, f];
   },
 
+  /// A picture that could not be loaded says so, and comes when the connection is back.
+  async pictureBack(browser) {
+    opt.socket = true; // the server looks for the file
+    const { home, f, one, t, pi } = await talking(browser);
+    const { page } = t;
+    writeFileSync(join(one, "one.png"), Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64"));
+    await page.setViewportSize({ width: 390, height: 780 });
+    t.quiet = true; // the browser writes each failed request down
+    const cut = { pictures: true, all: false };
+    await page.route("**/api/v1/**", (r) => cut.all || (cut.pictures && r.request().url().includes("/shown/")) ? r.abort() : r.fallback());
+    pi.say("assistant", "Here is `one.png`.");
+    const small = page.locator(".entries a[data-picture] img"), big = page.locator("#desk .viewer");
+    const seen = (img) => img.evaluate((i) => i.complete && i.naturalWidth > 0);
+    await t.until("the picture failed", async () => await small.count() === 1 && await small.evaluate((i) => i.complete && !i.naturalWidth));
+    await page.locator(".entries a[data-picture]").click();
+    await t.until("the viewer says why there is no picture", async () => (await big.innerText()).includes("Could not load this picture."), 4000);
+    cut.all = true;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await t.until("the page knows that it has no connection", async () => (await page.locator("#app").innerText()).includes("No connection"), 8000);
+    cut.all = cut.pictures = false;
+    await t.until("the picture comes when the connection is back", async () => await seen(big.locator("img")) && await seen(small), 12000);
+    ok("and the words go", !(await big.innerText()).includes("Could not load") && await big.locator("img").isVisible());
+    return [home, f];
+  },
+
   async wayBox(browser) {
     const { home, f, t } = await talking(browser); const { page } = t;
     let refuse = false, wait = 600; const sent = [];
