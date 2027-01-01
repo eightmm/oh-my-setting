@@ -1680,6 +1680,19 @@ esac
     ok("and in which terminal it is, once pressed", /Model[^]*In a terminal/.test(await t.page.locator("#about:popover-open").innerText()));
     await t.page.keyboard.press("Escape");
     ok("Escape closes that, and the conversation stays", (await t.page.locator("#about:popover-open").count()) === 0 && /#\/session\//.test(t.page.url()), t.page.url());
+    for (const [menu, opener] of [["#about", ".talk .down"], ["#computer", "[popovertarget=computer]"]]) {
+      const open = t.page.locator(`${menu}:popover-open`), by = t.page.locator(opener).first();
+      await by.press("Enter"); await open.waitFor();
+      await t.until(`${menu} has something to press`, async () => await open.locator("button:enabled, a[href], summary, select:enabled").count() > 0);
+      await by.focus();
+      const inside = () => open.evaluate((e) => e.contains(document.activeElement));
+      let steps = 0; await t.page.keyboard.press("Tab");
+      while (steps++ < 40 && await open.count() && await inside()) await t.page.keyboard.press("Tab");
+      await t.until(`${menu} does not stay over the page when Tab has left it`, async () => !await open.count(), 2000);
+      await t.page.evaluate((m) => document.querySelector(m).matches(":popover-open") && document.querySelector(m).hidePopover(), menu);
+      await by.click(); await open.waitFor(); await by.click();
+      await t.until(`${menu} closes by its button`, async () => !await open.count(), 2000);
+    }
     const y = () => t.page.evaluate(() => scrollY);
     const { page } = t;
     await page.locator(".talk .context").click();
@@ -6774,8 +6787,9 @@ esac
     const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
     const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);
     ok("and its tools leave the last line to be read", bottom - above < 11, `${bottom} ${above}`);
-    for (const [key, from] of [["Tab", ".talk > .top button"], ["Shift+Tab", ".write textarea"]]) {
+    for (const [key, from, draft] of [["Tab", ".talk > .top .down", ""], ["Shift+Tab", ".write textarea", ""], ["Tab", ".talk > .top .down", "a long draft\n".repeat(14)]]) {
       const stops = [];
+      await page.locator(".write textarea").fill(draft);
       await page.locator(from).last().focus();
       for (let n = 0; n < 60; n++) {
         await page.keyboard.press(key); await sleep(20);
@@ -6786,7 +6800,7 @@ esac
         if (at) stops.push(at);
       }
       const hidden = stops.filter((s) => !s.seen).map((s) => s.name);
-      ok(`${key} brings what it reaches in a chat into view`, stops.length > 20 && !hidden.length, `${hidden.length} of ${stops.length}: ${hidden.slice(0, 4)}`);
+      ok(`${key} brings what it reaches in a chat into view${draft && " beside a long draft"}`, stops.length > 20 && !hidden.length, `${hidden.length} of ${stops.length}: ${hidden.slice(0, 4)}`);
     }
     return [home, f];
   },
