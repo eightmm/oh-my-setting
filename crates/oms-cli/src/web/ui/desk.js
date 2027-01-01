@@ -552,7 +552,7 @@ const korean = {
   "too many downloads": "다운로드가 너무 많습니다. 잠시 기다리세요",
   "file not listed by Git": "Git 목록에 없는 파일입니다",
   "expected a single owned regular file": "내 소유의 일반 파일만 열 수 있습니다",
-  "check the branch, revision and input; create and commit only on oms/ branches": "브랜치와 입력을 확인하세요. 브랜치 생성과 커밋은 oms/ 브랜치에서만 됩니다",
+  "check the branch, revision and input; create and commit only on oms/ branches, named in a-z, 0-9 and . _ / -": "브랜치와 입력을 확인하세요. 브랜치 생성과 커밋은 oms/ 브랜치에서만 되며, 이름에는 영문, 숫자와 . _ / - 만 쓸 수 있습니다",
   "commands cannot be queued": "명령은 대기열에 넣을 수 없습니다",
   "Pi runs no commands from here; begin with a word": "여기서는 Pi 명령을 실행하지 않습니다. 일반 글로 시작하세요",
   "the open conversation changed": "열린 대화가 바뀌었습니다",

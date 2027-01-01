@@ -1346,8 +1346,11 @@ fn studio_requires_terminal_and_checks_history_marks_and_replacements() {
         fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
         "edited\n"
     );
+    fs::write(rig.repo.join("새 글.txt"), "하나\n").unwrap();
     let review = get(json!({"op":"review"}));
     assert!(review["work"].as_str().unwrap().contains("+edited"));
+    let status = review["status"].as_str().unwrap();
+    assert!(status.contains("?? \"새 글.txt\""), "{status}");
     assert_ne!(
         ask(json!({"op":"branch","head":"stale","name":"oms/test"})).status,
         200
@@ -1355,8 +1358,11 @@ fn studio_requires_terminal_and_checks_history_marks_and_replacements() {
     get(json!({"op":"branch","head":review["head"],"name":"oms/test"}));
     let changed = get(json!({"op":"read","path":"a.txt"}));
     get(json!({"op":"stage","path":"a.txt","stamp":changed["stamp"]}));
+    let named = get(json!({"op":"read","path":"새 글.txt"}));
+    get(json!({"op":"stage","path":"새 글.txt","stamp":named["stamp"]}));
     let review = get(json!({"op":"review"}));
     assert!(review["tree"].is_string());
+    assert!(review["diff"].as_str().unwrap().contains("b/새 글.txt"));
     let commit = json!({"op":"commit","branch":review["branch"],"head":review["head"],"tree":review["tree"],"subject":"test: saved"});
     get(commit.clone());
     assert_ne!(ask(commit).status, 200);

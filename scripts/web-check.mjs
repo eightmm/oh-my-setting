@@ -4927,6 +4927,18 @@ esac
     return [home, f];
   },
 
+  /// Git names a file that is not English as people wrote it, and it can be staged like any other.
+  async namedFiles(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true }), { page } = t, desk = page.locator("#desk"); page.on("dialog", (d) => d.accept());
+    const root = (await t.api("/projects")).projects.find((p) => p.name === "shop").root; writeFileSync(join(root, "새 글.md"), "하나\n"); writeFileSync(join(root, "메모.md"), "둘\n"); mkdirSync(join(root, "새 폴더")); writeFileSync(join(root, "새 폴더/a.md"), "셋\n");
+    await page.keyboard.press("Control+/"); await desk.locator('[data-tool="Git & PRs"]').click(); await desk.getByText("Select file to stage").click();
+    const names = await desk.locator("details[open] .desk-list button").allInnerTexts();
+    ok("every new file can be picked by its name", names.join() === "메모.md,새 글.md", names.join());
+    await desk.getByRole("button", { name: "새 글.md" }).click(); await desk.getByRole("button", { name: "Stage this file" }).click(); await desk.getByText("Staged 새 글.md").waitFor();
+    await desk.getByRole("button", { name: "Refresh Git" }).click(); await t.until("its change is told by its name", async () => (await desk.textContent()).includes("새 글.md : +1"), 3000);
+    return [home, f];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;

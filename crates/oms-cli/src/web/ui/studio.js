@@ -496,7 +496,7 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
       });
     };
     // A short-status line is only a suggestion; read the named file again, show its full contents and stage that stamp only.
-    const paths = changes.split("\n").filter((s) => /^(?:[ AM]M|\?\?) [\w./-]+$/.test(s)).slice(0, 100).map((s) => s.slice(3));
+    const paths = changes.split("\n").map((s) => /^(?:[ AM]M|\?\?) ("?)([^"\\]*[^"\\/])\1$/.exec(s)?.[2]).filter(Boolean).slice(0, 100);
     selected = h("div");
     const pick = (path) => run({ op: "read", path }, ({ text, stamp }) => {
       selected.replaceChildren(h("b", null, path), pre(text), tool("Stage this file", () => {

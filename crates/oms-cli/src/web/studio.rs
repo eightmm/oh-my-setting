@@ -383,6 +383,8 @@ fn source(root: &Path, path: &str, save: Option<(&str, &str)>) -> Result<Value, 
     }
     Ok(json!({"text":text,"stamp":stamp}))
 }
+/// People read these: a name that is not English would come as `"\354\203\210"`.
+const PLAIN_NAMES: [&str; 2] = ["-c", "core.quotePath=false"];
 async fn git(root: &Path, args: &[&str]) -> Result<String, Refusal> {
     workspace::git(root, args, &[("GIT_NO_LAZY_FETCH", Path::new("1"))])
         .await
@@ -410,7 +412,8 @@ async fn cli(root: &Path, program: &str, args: &[&str]) -> Result<Value, Refusal
     Ok(json!({"result":"done","output":scrub::head(&message,32768)}))
 }
 async fn preview(root: &Path, staged: bool) -> Result<(String, bool), Refusal> {
-    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--no-renames"];
+    let mut args = PLAIN_NAMES.to_vec();
+    args.extend(["diff", "--no-ext-diff", "--no-textconv", "--no-renames"]);
     if staged {
         args.push("--cached");
     }
@@ -456,7 +459,8 @@ async fn git_action(root: &Path, req: &Request) -> Result<Value, Refusal> {
         Request::Review {} => {
             let tree = git(root, &["write-tree"]).await?;
             let (diff, complete) = preview(root, true).await?;
-            let status = git(root, &["status", "--short", "--branch"]).await?;
+            let args = [&PLAIN_NAMES[..], &["status", "--short", "--branch"]].concat();
+            let status = git(root, &args).await?;
             let (work, _) = preview(root, false).await?;
             let safe = complete && git(root, &["write-tree"]).await? == tree;
             Ok(
@@ -507,7 +511,7 @@ async fn git_action(root: &Path, req: &Request) -> Result<Value, Refusal> {
             .await
         }
         _ => Err(Refusal::bad(
-            "check the branch, revision and input; create and commit only on oms/ branches",
+            "check the branch, revision and input; create and commit only on oms/ branches, named in a-z, 0-9 and . _ / -",
         )),
     }
 }
