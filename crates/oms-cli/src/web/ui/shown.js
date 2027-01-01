@@ -38,7 +38,12 @@ export function orWhy(img) {
 // The browser asks for a picture once. One that failed is asked for a few times more, and again when a
 // lost connection is back.
 const tries = new WeakMap();
-const again = (img) => { if (img.isConnected && img.complete && !img.naturalWidth && img.getAttribute("src")) img.src = img.src; };
+const again = (img) => {
+  const src = img.getAttribute("src");
+  if (!img.isConnected || !img.complete || img.naturalWidth || !src) return;
+  img.removeAttribute("src"); // Safari asks for the same address only when it was gone
+  img.src = src;
+};
 globalThis.document?.addEventListener?.("error", ({ target: img }) => {
   const n = tries.get(img) ?? 0;
   if (img.nodeName !== "IMG" || n > 2) return;

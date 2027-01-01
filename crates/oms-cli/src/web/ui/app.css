@@ -82,8 +82,9 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .projs .shape.drawn > .icon { width: 13px; height: 13px; }
 :is(.split-tabs, .split-roster) .shape { margin-inline: 2px 7px; vertical-align: middle; --tone: currentColor; }
 .split-tabs [aria-pressed=true] .shape { color: inherit; }
-@keyframes working-turn { to { rotate: 1turn; } }
-@keyframes context-fold { 50% { scale: 1 .68; } }
+/* By transform: an icon that turns by `rotate` is drawn anew by the page, 60 times a second. */
+@keyframes working-turn { to { transform: rotate(1turn); } }
+@keyframes context-fold { 50% { transform: scale(1, .68); } }
 @media (prefers-reduced-motion: no-preference) {
   .spinWork > .icon { animation: working-turn 1.15s linear infinite; }
   .compressCtx > .icon { animation: context-fold 1.6s ease-in-out infinite; }
@@ -396,7 +397,7 @@ input[type="search"] { width: 260px; }
 .home section > .title { gap: 8px; margin-bottom: 8px; }
 .home section > .title > a { margin-left: auto; font-size: 13px; text-decoration: none; }
 .home section > .title > a:hover { text-decoration: underline; }
-@media (max-width: 1000px) { .home section > .title > a { padding: 11px 0 11px 14px; margin-block: -11px; } }
+@media (max-width: 1000px), (pointer: coarse) { .home section > .title > a { padding: 11px 0 11px 14px; margin-block: -11px; } }
 .home .first .title h2 { display: flex; gap: 8px; align-items: center; }
 .home .first .title h2::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: var(--warn); }
 .home .today .tools { gap: 8px; }
@@ -1495,17 +1496,21 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
   .talk > .top:has(.open-split) > .model-pick { max-width: 28%; }
 }
 .message-action:hover, .message-action:focus-visible { color: var(--accent); }
-@media (min-width: 1001px) and (hover: hover) and (pointer: fine) {
+/* They stand over the text, for a mouse in a narrow window as well: room that comes and goes under it
+   moves the page, and a press just then can miss. */
+@media (hover: hover) and (pointer: fine) {
   .entries > li:not(:hover, :focus-within) .call-text > .message-action { opacity: 0; }
   .entries > li.user { position: relative; }
   .message-tools { position: absolute; z-index: 1; padding: 2px; background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 2px 8px #0001; }
-  .message-tools > button { width: 30px; min-height: 30px; }
+  .entries .message-tools > button { width: 30px; min-width: 0; min-height: 30px; } /* larger, they hide the last words of a reply */
   .message-tools > button:hover { color: var(--accent); background: var(--press); }
   .reply-meta .message-tools { right: 0; top: 50%; transform: translateY(-50%); }
   .entries > li:not(:hover, :focus-within) .message-tools { opacity: 0; pointer-events: none; }
   .entries > li:not(:hover, :focus-within) .message-tools:has(.star[aria-pressed="true"]) { opacity: 1; background: none; border-color: transparent; box-shadow: none; }
   .entries > li:not(:hover, :focus-within) .message-tools .message-action { opacity: 0; }
   .who .message-tools { right: 0; bottom: 100%; margin: 0; }
+}
+@media (min-width: 1001px) and (hover: hover) and (pointer: fine) {
   @container messages (min-width: 480px) {
     .entries > li.user { max-width: min(86%, 64ch, 100% - 112px); }
     .who .message-tools { right: 100%; top: 50%; bottom: auto; transform: translate(-6px, -50%); margin: 0; }
@@ -1514,8 +1519,14 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
 }
 @media (max-width: 1000px), (pointer: coarse) {
   .message-action { min-height: 40px; width: 40px; }
-  /* Older messages show their actions when touched. */
-  .entries > li:not(:hover, :focus-within, :nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { position: absolute; left: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+@media (hover: none), (pointer: coarse) {
+  /* Older messages show their actions when touched: over the text, and a moment later, as the touch is
+     for what stood there. They also go a moment later: Safari ends the hover at each new touch. */
+  .entries > li.user { position: relative; }
+  .entries > li:not(:nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { position: absolute; z-index: 1; right: 0; bottom: 100%; margin: 0; padding: 2px; background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 2px 8px #0001; clip-path: inset(-12px); transition: clip-path 0s .3s; }
+  .entries > li:not(:nth-last-child(-n+2)) .reply-meta .message-tools:not(:has(.star[aria-pressed="true"])) { bottom: auto; top: 0; } /* below its last words */
+  .entries > li:not(:hover, :focus-within, :nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { clip-path: inset(50%); }
 }
 .words { white-space: pre-wrap; font-size: calc(15px * var(--scale, 1)); line-height: 1.6; }
 :is(.user, .mine) > .words:not(.expanded):has(+ .words-toggle) { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
@@ -2407,9 +2418,10 @@ body:has(main > .with-console > .console.expanded, .split-tool.chosen .console.e
 
 /* What is chosen is told by colour alone: with the colours of the system it needs them by name. */
 @media (forced-colors: active) {
-  .split-tabs button[aria-pressed=true] { forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight; }
+  :is(.split-tabs, .choice) button[aria-pressed=true], .links a[aria-current] { --accent: HighlightText; forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight; }
   .tabs a[aria-current] { box-shadow: none; border-bottom: 3px solid Highlight; padding-bottom: 6px; }
   .split-pane.chosen .talk, .split-pane.split-tool.chosen .console:not(.expanded), .with-splits:has(.split-grid.primary) > .talk { border-color: Highlight; }
   .turn-mark::before { forced-color-adjust: none; background: CanvasText; }
+  progress { forced-color-adjust: none; --tone: Highlight !important; --press: Canvas; border: 1px solid CanvasText; }
   .turn-mark[aria-current]::before { background: Highlight; }
 }

@@ -995,7 +995,8 @@ export class Console {
       this.sized = value.action === "resize";
     }
     const retry = this.error;
-    return this.request(() => this.say(value), (reply) => {
+    // The number of a write is kept also when another shell was chosen before its answer: this one is closed by it.
+    return this.request(() => this.say(value).then((reply) => { if (writing && reply.seq === seq + 1) current.seq = reply.seq; return reply; }), (reply) => {
       if (!validFrame(reply) || reply.program !== "shell") return this.warn(tr("Invalid terminal frame.", "터미널 화면 데이터가 올바르지 않습니다."));
       this.missed = 0;
       if ((!retry || this.passing) && reply.seq !== seq + Number(writing)) return this.warn(tr("The terminal changed elsewhere. Check it before typing.", "다른 곳에서 터미널이 바뀌었습니다. 입력하기 전에 확인하세요."));
@@ -1485,7 +1486,7 @@ export class Console {
               const n = matches.filter((r) => stageOf(r) === id).length;
               return (n || this.stage === id) ? h("button", { type: "button", "data-key": id, "aria-pressed": String(this.stage === id),
                 onclick: () => { this.stage = this.stage === id ? "" : id; this.draw(); } }, `${tr(label)} ${n}`) : null;
-            }), filtered && button(tr("Clear filters", "필터 초기화"), () => { reset(); this.body?.querySelector(".agent-search")?.focus(); }))),
+            }), filtered && button(tr("Clear filters", "필터 초기화"), (e) => { reset(); if (!e.detail) this.body?.querySelector(".agent-search")?.focus(); }))),
           rows.length ? (this.agentView === "insights" ? insights(rows) : this.agentView === "timeline" ? timeline(rows) : board(rows, this)) : h("div.console-empty", null, icon("agents"),
             note("quiet", agents.length ? tr("No matching agents", "일치하는 작업이 없습니다") : tr("No subagents yet. Delegated tasks will appear here.", "위임한 작업이 여기에 표시됩니다."))),
           commands.length > 0 && section("Commands", null, h("div.rows", null, commands.map(runRow))),

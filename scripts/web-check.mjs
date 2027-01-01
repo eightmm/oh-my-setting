@@ -377,7 +377,7 @@ class Tab {
             "goes over the edge": told(all("button, a, select, input, textarea, h1, h2, h3, p, dd, td, summary, .state").filter((e) => (at(e).right > wide + 1 || at(e).left < -1) && !scrolled(e))),
             "is cut": told(all("button:not(.row, .fold), nav.links a, .state, .tag, h1, h2").filter((e) => e.scrollWidth > e.clientWidth + 1 && getComputedStyle(e).display !== "contents" && getComputedStyle(e).display !== "inline")),
             "is squeezed out": told([...document.querySelectorAll(".row .state, .row b")].filter((e) => e.offsetParent && e.textContent.trim() && at(e.parentElement).width * at(e).width < 400)),
-            "is too small to touch": wide < 1000 ? told(all("button, select, textarea, input:not([type=checkbox]), nav a, a.row, summary, .head a").filter((e) => at(e).height < 40 && !e.closest(".chunk"))) : "",
+            "is too small to touch": wide < 1000 ? told(all("button, select, textarea, input:not([type=checkbox]), nav a, a.row, summary, .head a").filter((e) => at(e).height < 40 && !e.closest(".chunk") && !(e.closest(".message-tools") && matchMedia("(hover: hover) and (pointer: fine)").matches))) : "",
             "holds a word of the program": (document.body.innerText.match(/\b(undefined|NaN|null|\[object [A-Z]\w+\])/g) || []).join(),
           };
         });
@@ -1430,8 +1430,8 @@ esac
     await page.locator(".agent-search").fill("");
     await page.locator('.stage-picks [data-key="failed"]').click();
     await t.until("one tap isolates failed checks", () => only("rfailed", "rverify"));
-    await page.getByText("Clear filters", { exact: true }).click();
-    await t.until("and the search has the focus", () => page.evaluate(() => document.activeElement.matches(".agent-search")), 2000);
+    await page.getByText("Clear filters", { exact: true }).focus(); await page.keyboard.press("Enter");
+    await t.until("and the search has the focus, by keys", () => page.evaluate(() => document.activeElement.matches(".agent-search")), 2000);
     await t.until("clear restores all stages", () => only("rdocs", "rfailed", "rlive1", "rverify"));
     await agent("rverify").waitFor();
     for (const width of [320, 1040, 1440]) {
@@ -3620,7 +3620,7 @@ esac
     const old = reader.locator('.entries > li').filter({ hasText: 'Check 12' }).first();
     const under = () => old.evaluate(el => Math.round(el.getBoundingClientRect().top - el.closest('.talk').getBoundingClientRect().top));
     const away = async () => { await tabs.first().tap(); await t.until('the other chat is away', async () => !await reader.isVisible()); await tabs.nth(2).tap(); await sleep(300); };
-    await tabs.nth(2).tap();
+    await tabs.nth(2).tap(); await sleep(300); // The place it was read at comes back first.
     await reader.evaluate(el => { el.scrollTop = el.scrollHeight; }); await sleep(300);
     await away();
     ok('a chat that was followed is at its end after another tab', await reader.evaluate(el => el.scrollHeight - el.clientHeight - el.scrollTop) <= 1);
@@ -4728,6 +4728,57 @@ esac
     return [home, f];
   },
 
+  /// A row that goes down a long list by its arrow stays in sight.
+  async movedRow(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true }), { page } = t; await page.setViewportSize({ width: 1280, height: 760 });
+    await page.evaluate(() => sessionStorage.setItem('oms-templates', JSON.stringify(Array.from({ length: 20 }, (_, i) => `Prompt ${i} ${'with some words in it '.repeat(8)}`)))); await page.reload();
+    await page.locator('.write textarea').first().waitFor(); await page.keyboard.press('Control+/'); await page.locator('#desk button').filter({ hasText: /^Templates/ }).first().click();
+    await page.locator('#desk .desk-list > div').first().getByRole('button', { name: '\u2193', exact: true }).focus();
+    for (let k = 0; k < 12; k++) { await page.keyboard.press('Enter'); await sleep(40); }
+    const at = await page.evaluate(() => { const e = document.activeElement, r = e.getBoundingClientRect(), d = e.closest('dialog')?.getBoundingClientRect(); return { on: e.textContent, row: e.closest('.desk-list > div')?.querySelector('p').textContent.slice(0, 9), seen: Boolean(d && r.top >= d.top && r.bottom <= d.bottom) }; });
+    ok('the row and its arrow are in sight after twelve steps', at.on === '\u2193' && at.row === 'Prompt 0 ' && at.seen, JSON.stringify(at));
+    return [home, f];
+  },
+
+  /// A key held down presses a button once, and a finger on a wide screen hits what it aims at.
+  async oncePressed(browser) {
+    const { home, one } = seeded(), code = await home.up('--terminal');
+    const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code, { viewport: { width: 1180, height: 820 }, hasTouch: true }), { page } = t;
+    const project = (await t.api('/projects')).projects.find((p) => p.root === one).id; let pins = 0;
+    await page.route(/\/(un)?pin$/, (r) => { pins++; return r.continue(); });
+    await t.go(`#/project/${project}`); await page.getByRole('button', { name: 'Pin project' }).focus();
+    for (let n = 0; n < 12; n++) { await page.keyboard.down('Enter'); await sleep(n ? 60 : 500); } await page.keyboard.up('Enter');
+    await t.until('the project is pinned', async () => await page.getByRole('button', { name: 'Unpin project' }).count() === 1); ok('by one request', pins === 1, String(pins));
+    await page.keyboard.press('Enter'); await t.until('the next press is one again', async () => pins === 2);
+    await t.go('#/'); const links = page.locator('.home section > .title > a, .home .title > .resource-page'); await links.first().waitFor();
+    const low = await links.evaluateAll((all) => all.map((a) => [a.textContent, a.getBoundingClientRect().height]).filter(([, h]) => h < 40));
+    ok('links beside the headings are high enough', await links.count() > 0 && !low.length, JSON.stringify(low));
+    return [home];
+  },
+
+  /// With the colours of the system a bar is still a bar, and what is chosen still stands out.
+  async systemColours(browser) {
+    const { home } = seeded(), code = await home.up();
+    const t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t; await page.emulateMedia({ forcedColors: 'active' });
+    // The colours along the middle of something, from left to right.
+    const along = async (what) => {
+      return page.evaluate(async (bytes) => {
+        const image = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: 'image/png' }));
+        const canvas = Object.assign(document.createElement('canvas'), { width: image.width, height: image.height }), c = canvas.getContext('2d'); c.drawImage(image, 0, 0);
+        return [.1, .97].map((x) => [...c.getImageData(Math.floor(image.width * x), Math.floor(image.height / 2), 1, 1).data].join());
+      }, [...await what.screenshot()]);
+    };
+    const bar = page.locator('progress').first(); await bar.waitFor(); await bar.evaluate((e) => { e.value = 50; });
+    const [full, rest] = await along(bar); ok('a bar shows how much', full !== rest, `${full} ${rest}`);
+    await bar.evaluate((e) => { e.className = 'bad'; }); const [short] = await along(bar); ok('and little of it is no colour of our own', short === full, `${short} ${full}`);
+    const back = (what) => page.locator(what).first().evaluate((e) => getComputedStyle(e).backgroundColor);
+    ok('the page one is on stands out', await back('.links a[aria-current]') !== await back('.links a:not([aria-current])'));
+    const icon = await page.locator('.links a[aria-current] > .icon').evaluate((e) => [getComputedStyle(e).color, getComputedStyle(e.parentElement).color]); ok('with its sign', icon[0] === icon[1], icon.join(' '));
+    await t.go('#/projects'); await page.locator('.choice button').first().waitFor();
+    ok('so does the chosen filter', await back('.choice [aria-pressed=true]') !== await back('.choice [aria-pressed=false]'));
+    return [home];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;
@@ -5051,6 +5102,7 @@ esac
     ok('phone has the same add pane launcher', await page.locator('.top .open-split').isVisible());
     for (const width of [360, 390, 430]) {
       await page.setViewportSize({ width, height: 400 });
+      await page.locator('.head .link').waitFor({ state: 'attached' });
       ok(`the live dot covers no button beside the title at ${width}`, await page.evaluate(() => {
         const dot = document.querySelector('.head .link').getBoundingClientRect();
         return dot.width > 0 && [...document.querySelectorAll('.talk .top :is(h1, button)')].every(e => { const r = e.getBoundingClientRect(); return !r.width || r.left >= dot.right || r.right <= dot.left || r.top >= dot.bottom || r.bottom <= dot.top; });
@@ -5643,6 +5695,12 @@ esac
     await t.go('#/session/s-open'); await t.says('Entry 89:'); await sleep(600);
     page.off('request', note);
     ok('opening a chat reads its page once, and then only what follows', asked.filter(q => !q.includes('after=')).length === 1, asked.join(' '));
+    await cdp.send('Performance.enable'); await page.emulateMedia({ reducedMotion: 'no-preference' });
+    const styled = async () => (await cdp.send('Performance.getMetrics')).metrics.find((m) => m.name === 'RecalcStyleCount').value;
+    await t.go('#/projects'); await page.locator('.spinWork').first().waitFor(); await sleep(1500);
+    const from = await styled(); await sleep(1000); const turns = await styled() - from;
+    ok(`an icon that turns does not draw the page again and again (${turns} times in a second)`, turns < 20 && await page.evaluate(() => document.getAnimations().some((a) => a.animationName === 'working-turn')));
+    await page.emulateMedia({ reducedMotion: 'reduce' }); await t.go('#/session/s-open');
     await page.setViewportSize({ width: 1700, height: 950 });
     const panes = pis.slice(0, 4).map(({ row }) => ({ id: row.id, boot: row.boot, project }));
     await page.evaluate(panes => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: panes[0].id, tools: [{ id: panes[0].id, tab: 'agents' }] }])), panes);
@@ -6570,6 +6628,38 @@ esac
       const rect = el.getBoundingClientRect();
       return rect.top >= 40 && rect.bottom < innerHeight && !!el.querySelector('.words-toggle[aria-expanded=false]');
     }));
+    // The tools of a message stand over the text: room that came and went would move the page under the mouse.
+    await page.setViewportSize({ width: 820, height: 700 });
+    for (let i = 0; i < 12; i++) pi.say(i % 2 ? "assistant" : "user", `Under the mouse ${i}`);
+    await t.says("Under the mouse 11"); await page.evaluate(() => scrollTo(0, 1e6));
+    const heights = new Set();
+    for (let y = 80; y < 600; y += 20) { await page.mouse.move(400, y); await sleep(30); heights.add(await page.evaluate(() => document.documentElement.scrollHeight)); }
+    ok("the mouse does not move the page of a narrow window", heights.size === 1, [...heights].join());
+    // Nor does a finger: what it met stays under it while the tools of an older message come and go.
+    for (let i = 0; i < 6; i++) pi.say(i % 2 ? "assistant" : "user", i % 2 ? `Answer ${i} with a [link](https://docs.example.invalid/${i})` : `Question ${i} ${"and more of it ".repeat(30)}`);
+    const phone = await Tab.open(browser, f.base, home.code("--control"), { viewport: { width: 390, height: 780 }, hasTouch: true }), touched = phone.page;
+    await phone.go("#/session/s-open"); await phone.says("Answer 5");
+    const entry = (text) => touched.locator(".entries > li", { hasText: text }), tap = async (on) => { const r = await on.evaluate((e) => { const r = e.getClientRects()[0]; return [r.x + r.width / 2, r.y + r.height / 2]; }); await touched.touchscreen.tap(...r); };
+    await entry("Question 0").locator(".words-toggle").evaluate((e) => e.scrollIntoView({ block: "center" })); await sleep(200);
+    await tap(entry("Question 0").locator(".words-toggle"));
+    await phone.until("a tap opens an older prompt", async () => await entry("Question 0").locator(".words.expanded").count() === 1, 2000);
+    await touched.evaluate(() => addEventListener("click", (e) => { if (e.target.closest(".report a")) { e.preventDefault(); document.body.dataset.followed = "yes"; } }, true));
+    await entry("Answer 1").locator("a").evaluate((e) => e.scrollIntoView({ block: "center" })); await sleep(200);
+    await tap(entry("Answer 1").locator("a"));
+    await phone.until("and the next one the link below it", () => touched.evaluate(() => document.body.dataset.followed === "yes"), 2000);
+    await sleep(400); await tap(entry("Answer 1").locator(".message-tools button").nth(1));
+    await phone.until("whose tools can be pressed then", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Answer 1"), 2000);
+    const shown = (text) => entry(text).locator(".message-tools").evaluate((e) => { const r = e.getBoundingClientRect(); return e.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2)); });
+    await entry("Question 2").evaluate((e) => e.scrollIntoView({ block: "center" })); await tap(entry("Question 2").locator(".words"));
+    await phone.until("a touched prompt shows its tools", () => shown("Question 2"), 2000);
+    await tap(entry("Question 2").locator(".message-tools button").nth(1));
+    await phone.until("and they can be pressed", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Question 2"), 2000);
+    await touched.evaluate(() => document.activeElement.blur()); await entry("Question 2").evaluate((e) => e.scrollIntoView({ block: "center" })); await tap(entry("Answer 3").locator(".report"));
+    await phone.until("until something else is touched", async () => !await shown("Question 2"), 2000);
+    pi.say("assistant", "Every word up to the end of a line can be read. ".repeat(12)); await t.until("a long reply", async () => (await page.locator(".entries > li").last().innerText()).includes("Every word"));
+    const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
+    const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);
+    ok("and its tools leave the last line to be read", bottom - above < 11, `${bottom} ${above}`);
     return [home, f];
   },
 
@@ -7511,6 +7601,10 @@ esac
     await phone.says("Pi has it.");
     const seen = await phone.page.evaluate(() => { const [b, n] = [".write", ".top .ways"].map((s) => document.querySelector(s).getBoundingClientRect()); return [n.bottom, b.top, b.bottom, innerHeight, parseFloat(getComputedStyle(document.querySelector("textarea")).fontSize)]; });
     ok("the box is whole at the end of the window, in letters that do not zoom", seen[0] < seen[1] && seen[2] <= seen[3] && seen[4] >= 16, seen);
+    if (opt.browser === "chromium") {
+      const small = await phone.page.evaluate(() => [...document.querySelectorAll(".message-tools > button")].filter((e) => getComputedStyle(e.parentElement).clipPath === "none").map((e) => e.getBoundingClientRect()).map((r) => Math.round(Math.min(r.width, r.height))));
+      ok("the tools of a message are large enough for a finger", small.length > 0 && small.every((n) => n >= 40), small.join());
+    }
     if (opt.out) await phone.page.screenshot({ path: join(opt.out, "phone.png") });
     await phone.go("#/projects");
     if (opt.browser === "chromium") ok("a phone is not told of a key", !(await phone.page.getAttribute("input[type=search]", "placeholder")).includes("(/)"));
@@ -7521,6 +7615,7 @@ esac
     await page.keyboard.press("Enter");
     ok("one byte over stays in the draft", await box.inputValue() === long + "x" && pi.got.length === before);
     await box.fill(long);
+    await page.evaluate(() => { document.getElementById("said").textContent = ""; }); // the receipt of the message before says the same
     await page.keyboard.press("Enter");
     await t.until("one long message reaches Pi", async () => pi.got.length > before);
     ok("all 256 KiB arrive intact, once", Buffer.byteLength(long) === 256 * 1024 && pi.got.length === before + 1 && pi.got.at(-1).text === long);
@@ -7532,6 +7627,7 @@ esac
     }
     const reply = "First words to copy.\n\n- one\n- two to copy\n\nThe end is being", writes = (text) => { pi.live = text && { text, cut: 0 }; pi.touch(); };
     const chosen = () => page.evaluate(() => String(getSelection()));
+    await page.evaluate(() => document.activeElement.blur()); // as a mouse does that selects
     for (const [words, back] of [["words to", false], ["two to copy", true], ["is being", false]]) {
       pi.put({ state: "working" }); writes(reply); await t.until("the reply is being written", async () => (await t.text(".now")).includes("is being"));
       await page.evaluate(([words, back]) => {
@@ -9257,8 +9353,18 @@ esac
       await close(2).click();
       await t.until("closing the selected shell reconnects its neighbour", async () =>
         !(await close(2).count()) && await first.getAttribute("aria-pressed") === "true" && await termInput.count() === 1);
+      // The answer to a key comes only after another shell is chosen: the first can still be closed.
+      let late = 0;
+      const slow = async (route) => {
+        if (late || route.request().postDataJSON().action !== "type") return route.fallback();
+        late = 1; const response = await route.fetch(); await sleep(500); await route.fulfill({ response }); late = 2;
+      };
+      await page.route("**/projects/*/terminal", slow);
+      await termInput.focus(); await page.keyboard.type("x");
+      await t.until("a key is on its way", async () => late === 1);
       await newShell.click();
       await t.until("replacement selected", async () => await shell(2).getAttribute("aria-pressed") === "true");
+      ok("its answer came late", late === 2); await page.unroute("**/projects/*/terminal", slow);
       trackSockets(home, tracked);
       await shell(1).focus();
       ok("keyboard focus reveals ×", await showing(1));

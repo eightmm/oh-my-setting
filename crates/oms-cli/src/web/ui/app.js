@@ -1001,7 +1001,7 @@ document.addEventListener("click", ({ target }) => {
   refind.observe(dialog, { subtree: true, childList: true, attributeFilter: ["disabled"] });
 }, true);
 // Held down, the key would press it again each time.
-document.addEventListener("keydown", (e) => { if (e.repeat && e.key === "Enter" && e.target.closest?.("dialog button")) e.preventDefault(); });
+document.addEventListener("keydown", (e) => { if (e.repeat && e.key === "Enter" && e.target.closest?.("button")) e.preventDefault(); });
 // Split links may change the hash in their own handler. Remember the departing visit first.
 document.addEventListener("click", e => {
   if (!view?.depart || e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
