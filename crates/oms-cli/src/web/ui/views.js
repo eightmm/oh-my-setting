@@ -834,6 +834,9 @@ const share = (s) => (s.of ? tr(`${count(s.yes)} of ${count(s.of)}`, `${count(s.
 export function usage(draw) {
   let days = 7;
   let by = "provider";
+  let page, tall = 0, waits = false; // how high they stood before others were asked for
+  const runs = () => page?.querySelector(".usage-filters")?.closest("section");
+  const choose = (change) => { tall = runs()?.offsetHeight ?? 0; change(); draw(); };
   let all = false; // on a phone, which else shows the first few numbers of each
   /// What a run did not report is in no sum.
   const amount = (g, n, open) => tokenAmount(g.unmeasured === g.runs ? null : n, open || g.unmeasured > 0);
@@ -850,16 +853,23 @@ export function usage(draw) {
   const more = "num more";
   return {
     title: () => tr("Usage"),
+    /// What was pressed stays under the finger until the other numbers are here.
+    drawn(main) {
+      page = main;
+      if (!waits) tall = 0;
+      if (tall) runs().style.minHeight = `${tall}px`;
+    },
     render() {
       const plans = use(PLANS);
       const period = days === 7 && by === "provider" ? plans : use(`/usage?days=${days}&by=${by}`);
       const s = period.data?.summary;
+      waits = !period.data && !period.error;
       return [title("Usage"),
         section(tr("Left in your plans", "남은 구독 한도"), null, part(plans, data => balances(data))),
-        section("Runs that ended", s && [h("span.quiet", null, tr("since ", ""), stamp(s.since).slice(0, 10), tr("", "부터")), s.groups.length > 0 && h("button.narrow", { type: "button", onclick: () => { all = !all; draw(); } }, all ? tr("Fewer numbers", "요약 보기") : tr("All numbers", "전체 수치"))],
+        section("Runs that ended", [s && h("span.quiet", null, tr("since ", ""), stamp(s.since).slice(0, 10), tr("", "부터")), (s ? s.groups.length > 0 : waits && tall > 0) && h("button.narrow", { type: "button", onclick: () => { all = !all; draw(); } }, all ? tr("Fewer numbers", "요약 보기") : tr("All numbers", "전체 수치"))],
           h("div.tools.usage-filters", null,
-            choice(tr("Period", "기간"), DAYS.map(([n, label]) => [n, tr(label, `${n}일`)]), days, v => { days = v; draw(); }),
-            h("label", null, tr("Grouped by ", "그룹 기준 "), h("select", { onchange: e => { by = e.target.value; draw(); } },
+            choice(tr("Period", "기간"), DAYS.map(([n, label]) => [n, tr(label, `${n}일`)]), days, v => choose(() => { days = v; })),
+            h("label", null, tr("Grouped by ", "그룹 기준 "), h("select", { onchange: e => choose(() => { by = e.target.value; }) },
               BY.map(([key, label, ko]) => h("option", { value: key, selected: key === by }, tr(label, ko)))))),
           !(plans === period && !plans.data) && part(period, () => s.groups.length ? table(tr("Runs that ended"), [[tr(...BY.find(([k]) => k === by).slice(1))], [tr("Runs", "실행"), n], [tr("Succeeded"), n], [tr("Failed"), n], [tr("Cancelled", "취소"), n], [tr("Median time", "중간 소요 시간"), more],
             [tr("Input tokens", "입력 토큰"), n], [tr("Output tokens", "출력 토큰"), n], [tr("Of input cached", "캐시된 입력 토큰"), more], [tr("Runs without a token count", "토큰 수 미보고 실행"), more], [tr("Checks passed", "통과한 검사"), more], [tr("Patches taken", "반영한 패치"), more]], s.groups.map(group), all)

@@ -2230,6 +2230,30 @@ esac
       if (opt.out && width === 320) await page.locator('#plans').screenshot({ path: join(opt.out, 'plans-ko.png') });
       await page.keyboard.press('Escape');
     }
+    // Another period: the button stays where it was pressed, until and when the numbers come.
+    await page.unroute('**/api/v1/usage?*');
+    await page.route('**/api/v1/usage?*', async r => {
+      const days = new URL(r.request().url()).searchParams.get('days');
+      if (days !== '7') await sleep(500);
+      await r.fulfill({ json: { plans, summary: { quota, since: at, groups: Array.from({ length: days === '1' ? 1 : 12 }, (_, n) => ({ ...group, key: `worker ${days} ${n}` })) } } }).catch(() => {});
+    });
+    await page.setViewportSize({ width: 390, height: 600 });
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'en' })));
+    await page.reload(); await t.go('#/usage');
+    await t.until('the runs of a week', async () => (await t.main()).includes('worker 7 11'));
+    const pick = name => page.locator('.usage-filters .choice').getByRole('button', { name, exact: true });
+    await pick('90 days').evaluate(e => scrollBy(0, e.getBoundingClientRect().top - 120));
+    await sleep(150);
+    const top = () => pick('90 days').evaluate(e => Math.round(e.getBoundingClientRect().top));
+    const stood = await top();
+    await pick('90 days').click();
+    await t.until('other numbers are on their way', async () => (await t.main()).includes('Loading'));
+    ok('the chosen period stays under the finger', Math.abs(await top() - stood) < 3, `${stood} ${await top()}`);
+    await t.until('the runs of 90 days', async () => (await t.main()).includes('worker 90 11'));
+    ok('and when they are here', Math.abs(await top() - stood) < 3, `${stood} ${await top()}`);
+    await pick('1 day').click();
+    await t.until('one run of a day', async () => (await t.main()).includes('worker 1 0'));
+    ok('no empty room is left below', await page.locator('.usage-filters').evaluate(e => !e.closest('section').style.minHeight));
     return [home, f];
   },
 
