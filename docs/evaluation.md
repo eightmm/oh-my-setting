@@ -4783,3 +4783,35 @@ Native / merged / candidate passed 2/3/3 of six on local Qwen4 and 6/5/6 on
 Luna. None used workers. Luna's main-only catalogue equivalent for all six
 was $0.002503 / $0.003149 / $0.003499, not a bill or a quota reading.
 These small samples do not show a general improvement.
+
+### Lightweight execution: #1284 baseline vs `352a0cfb72b8`
+
+Fixed `62e579ee840f` (the tree of `9d7a964769fa`), the same grader, and
+rotated Native / baseline / candidate on `t08,t11,t14,t38,t48,v01` once
+per main. These are known tasks, not a new holdout. Counts include failures.
+Times are medians from Pi launch to settlement; fresh, cache reads and output
+are sums over six tasks. All 121 OMS replies matched main receipts. No workers
+started. Catalogue equivalents are not bills, quota readings or savings.
+
+| Main | Passed | Fresh | Cache reads | Output | Settled ms | Main USD equivalent |
+|---|---|---|---|---|---|---|
+| Local Qwen4 | 4/4/4 | 53065/102253/73623 | 0/0/0 | 2861/7073/4060 | 2391/3899/3534 | unknown |
+| Luna | 6/6/6 | 11929/14578/17249 | 30205/50429/48215 | 2007/2019/1821 | 13920/14633/14168 | .00249845/.00297159/.00311755 |
+
+Qwen4 failed `t48` throughout. The candidate also went out of scope on
+`v01` despite passing hidden checks. Earlier screening at `cef5bb1bb749`
+(`t06,t13,t35`, five rounds on Qwen4) passed 15/15/13, including a candidate
+process failure without usage and one failed hidden check. Do not pool these
+blocks. In the synthetic read/status exchange, deferring status added 35
+Qwen4 template tokens and another turn vs direct exposure; it was not kept.
+
+For the non-model comparison use `scripts/route-bench.py --ledger-only
+--baseline OLD --candidate NEW --ledger plain --repeats 10` and repeat with
+`mixed`. At 100k plain rows the first median was 145.2→149.2 ms and the
+repeat 139.2→0.6 ms; only six repeats avoided a ledger-sized read. The
+corresponding mixed repeat was 37.4→0.5 ms (eight hits by that proxy).
+These are same-second previews in one core, not launch benchmarks. Across
+all six cases at 100k rows, read characters fell by 34%/40% (plain/mixed),
+not necessarily disk traffic. Empty logs were slower. With `scripts/git-bench.py
+--baseline OLD --candidate NEW --repeats 5`, Git calls stayed at 1,026 per
+side with no SSH. Neither experiment demonstrates a general speedup.
