@@ -11,7 +11,7 @@ use crate::{
 use rustix::fs::{Mode as FileMode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::fs::FileExt,
@@ -745,8 +745,7 @@ struct History {
     slots: HashMap<String, usize>,
     #[allow(clippy::vec_box)] // Move pointers, not whole records, on growth and grouping.
     runs: Vec<Box<Ran>>,
-    verdicts: HashMap<String, Verdict>,
-    applied: HashSet<String>,
+    labels: HashMap<String, (Option<Verdict>, bool)>,
 }
 
 impl History {
@@ -777,22 +776,21 @@ impl History {
             | Row::Admission { .. }
             | Row::Attempt { .. } => {}
             Row::Verdict { id, verdict, .. } => {
-                self.verdicts.insert(id, verdict);
+                self.labels.entry(id).or_default().0 = Some(verdict)
             }
-            Row::Applied { id, .. } => {
-                self.applied.insert(id);
-            }
+            Row::Applied { id, .. } => self.labels.entry(id).or_default().1 = true,
             Row::Undone { id, .. } => {
-                self.applied.remove(&id);
+                if let Some((_, applied)) = self.labels.get_mut(&id) {
+                    *applied = false;
+                }
             }
         }
     }
 
     fn observations(self) -> impl Iterator<Item = Observation> {
         self.runs.into_iter().map(move |r| {
-            let judged = self.verdicts.get(&r.id).copied();
-            let used = self.applied.contains(&r.id);
-            (r, judged, used)
+            let (verdict, applied) = self.labels.get(&r.id).copied().unwrap_or_default();
+            (r, verdict, applied)
         })
     }
 }
@@ -1789,13 +1787,20 @@ mod tests {
             let text = format!("{{{tag},{fields}}}").replace("r1", &format!("r{id}"));
             history.add(Row::parse(&text).unwrap(), 0, |_| keep);
         }
+        // Undo changes application, not the user's independent judgment.
+        for text in [
+            r#"{"row":"applied","id":"r2","at":1}"#,
+            r#"{"row":"verdict","id":"r2","at":2,"verdict":"accepted"}"#,
+            r#"{"row":"undone","id":"r2","at":3}"#,
+        ] {
+            history.add(Row::parse(text).unwrap(), 0, |_| true);
+        }
         let mut kept = history.observations();
-        assert_eq!(kept.next().unwrap().0.id, "r2");
+        let (run, verdict, applied) = kept.next().unwrap();
+        assert_eq!(run.id, "r2");
+        assert_eq!(verdict, Some(Verdict::Accepted));
+        assert!(!applied);
         assert!(kept.next().is_none());
-        assert!(matches!(
-            Row::parse(r#"{"row":"verdict","id":"r1","at":1,"verdict":"accepted"}"#),
-            Some(Row::Verdict { .. })
-        ));
     }
 
     #[test]
