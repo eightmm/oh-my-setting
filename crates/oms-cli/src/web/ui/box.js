@@ -750,6 +750,8 @@ export class Box {
           oninput: (e) => {
             const { r } = this;
             if (r.full) { this.draw(); return; }
+            // A key before the next draw finds the sent words still here. They are no draft.
+            if (this.way) { e.target.value = this.text(); return; }
             // Editing a visible partial phrase takes ownership of it; ignore late revisions.
             if (this.previewing) { this.voice.close(); this.previewing = false; }
             this.insert = this.past = null;

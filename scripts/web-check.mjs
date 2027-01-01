@@ -3571,6 +3571,28 @@ esac
     return [home, f];
   },
 
+  async wayBox(browser) {
+    const { home, f, t } = await talking(browser); const { page } = t;
+    let refuse = false; const sent = [];
+    await page.route('**/sessions/*/send', async (route) => { sent.push(route.request().postDataJSON().text); await sleep(600); await route.fulfill({ json: refuse ? { result: 'refused', why: 'busy now' } : { result: 'handed' } }); });
+    const box = page.locator('.write textarea').first(), value = () => box.inputValue();
+    // All in one task: no draw can come between Enter and the next key.
+    const gap = (key) => box.evaluate((el, key) => { el.focus(); el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })); document.execCommand('insertText', false, key); }, key);
+    for (const [key, name] of [['t', 'a letter'], ['ㅎ', 'a Korean letter']]) {
+      sent.length = 0; await box.fill('one'); await gap(key); await sleep(150);
+      ok(`${name} right after Enter does not join the message on its way`, await value() === 'one' && sent.join() === 'one', `${await value()} ${sent}`);
+      await t.until(`and the box is empty once it arrived (${name})`, async () => await value() === '', 2500);
+      await page.keyboard.press('Enter'); await sleep(200);
+      ok(`nothing is sent twice after ${name}`, sent.join() === 'one', sent.join());
+      await box.fill('');
+    }
+    refuse = true; sent.length = 0; await box.fill('two'); await gap('x'); await sleep(900);
+    await t.until('a refused message is back once', async () => await value() === 'two' && !await box.evaluate((el) => el.readOnly));
+    refuse = false; sent.length = 0;
+    await page.locator('.write button.main').first().dblclick(); await sleep(900);
+    ok('a double click sends once', sent.join() === 'two' && await value() === '', `${sent} ${await value()}`);
+    return [home, f];
+  },
   async lateShell(browser) {
     const { home, f, t, pi } = await talking(browser, { terminal: true });
     const { page } = t;
@@ -6451,6 +6473,14 @@ esac
     ok("the focus stays then too", await row.evaluate((e) => e === document.activeElement));
     await t.go("#/session/s-open");
     await t.until("the text is there", async () => (await box.inputValue()) === "half a thought");
+    // Tailscale answers 502 for a server that is away, and that is a lost connection as well.
+    const proxy = (r) => r.fulfill({ status: 502, contentType: "text/plain", body: "" });
+    await page.route("**/api/v1/**", proxy);
+    f.cut(true); f.cut(false);
+    await t.until("a 502 from a proxy is a lost connection", lost, 20_000);
+    ok("told once", !(await t.main()).includes("502"));
+    await page.unroute("**/api/v1/**", proxy);
+    await t.until("and it comes back by itself", async () => !(await lost()), 40_000);
     await box.click();
     const el = await box.elementHandle();
     await home.down();
@@ -6817,6 +6847,8 @@ esac
     await list.getByText("Topic 12:", { exact: false }).tap();
     await t.until("touch chooses by question text", async () => !await list.count() && (await active.getAttribute("aria-label")).includes("Topic 12:"));
     await page.setViewportSize({ width: 800, height: 740 });
+    const off = await page.locator(".model-pick").evaluate((el) => { const mid = (e) => { const r = e.getBoundingClientRect(); return (r.top + r.bottom) / 2; }; return el.querySelector(".model-effort") ? "has an effort" : Math.abs(mid(el) - mid(el.querySelector(".model-name"))); });
+    ok("a model without an effort stands in the middle of its button", off < 1, off);
     ok("the keyboard reaches the actions of an older message", await page.locator(".entries > li .message-action").first().evaluate((el) => { el.focus(); return document.activeElement === el && el.closest("li").matches(":not(:nth-last-child(-n+2))") && el.getBoundingClientRect().width > 20; }));
     await page.setViewportSize({ width: 1080, height: 740 });
     await page.locator('.talk .top button[data-tab="agents"]').click();
