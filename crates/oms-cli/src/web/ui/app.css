@@ -566,7 +566,6 @@ button.omitted { margin-left: auto; min-height: 44px; white-space: nowrap; color
 .week { display: flex; align-items: baseline; flex-wrap: wrap; justify-content: space-between; gap: 2px 24px; margin-top: 10px; color: var(--dim); font-size: 13px; }
 .week b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
 .login .age { font-weight: 400; font-size: 12px; }
-@media (min-width: 701px) { .home .login { gap: 8px; } }
 .home .login progress { height: 8px; }
 @media (min-width: 701px) {
   .home .logins { display: flex; flex-wrap: wrap; gap: 10px; }
