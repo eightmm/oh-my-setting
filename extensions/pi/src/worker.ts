@@ -126,6 +126,9 @@ const strings = (text: string | undefined): string[] | undefined => {
 const NAMES: Record<string, string> = { read: "read_file", ls: "list_dir", grep: "grep_files", find: "find_files", edit: "edit_file", write: "write_file", bash: "shell" };
 
 export default function worker(pi: ExtensionAPI): void {
+	// A --no-session worker has no next session turn. Background refreshes
+	// are not assistant receipts; normal requests still use the provider cache.
+	pi.on("cache_warming_decision", () => ({ action: "stop" }));
 	// Tells OMS's probe that this file loads, without a model.
 	pi.registerCommand("oms-worker", { description: "OMS's worker tools are loaded", handler: async () => {} });
 	const { OMS_READ, OMS_HIDE, OMS_COPY: copy, OMS_SANDBOX, OMS_RG } = process.env;
@@ -179,7 +182,7 @@ export default function worker(pi: ExtensionAPI): void {
 	const readRange = readFileTool.execute;
 	readFileTool.description = `Read text (${page} lines by default) or an image.`;
 	readFileTool.promptGuidelines = [...(readFileTool.promptGuidelines ?? []),
-		"Use supplied paths directly. For large files, grep_files first, then read_file with offset and limit around matches."];
+		"Reuse current evidence. Read known paths directly; for large files grep_files then read_file with offset and limit."];
 	readFileTool.execute = (id, params, ...rest) => readRange(id, { ...params, limit: params.limit ?? page }, ...rest);
 	const tools: ToolDefinition<any, any, any>[] = [
 		readFileTool,

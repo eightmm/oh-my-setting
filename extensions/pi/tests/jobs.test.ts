@@ -431,7 +431,9 @@ run("a session start that fails still tells what ended meanwhile, in one message
 	await assert.rejects(r.replace("reload", "session-1", () => {
 		const { missed, background } = (globalThis as Record<symbol, any>)[Symbol.for("oms.kept")];
 		for (let i = 0; i < 200; i++) {
-			const one = { ...run, id: `r${i}x`, summary: `${"long ".repeat(200)}\nend of ${i}`, ...(i < 199 ? { status: "succeeded", exit_code: 0, error: null } : {}) };
+			// A result that cannot fit must not crowd out the small ones behind it.
+			const summary = `${"long ".repeat(i === 1 ? 8100 : 200)}\nend of ${i}`;
+			const one = { ...run, id: `r${i}x`, summary, ...(i < 199 ? { status: "succeeded", exit_code: 0, error: null } : {}) };
 			background.add(one.id);
 			missed.push((next: any) => next.onNotice({ method: "agent.finished", params: { run: one } }));
 		}
@@ -443,7 +445,9 @@ run("a session start that fails still tells what ended meanwhile, in one message
 	assert.match(content, /^1\d\d of these 200 only by their first line; oms_agents result with the id reads one\.\n/);
 	for (let i = 0; i < 200; i++) assert.ok(content.includes(`[r${i}x · job`), `r${i}x is named`);
 	assert.match(content, /end of 0\b[^]*end of 199\b/);
-	assert.doesNotMatch(content, /end of 198\b/);
+	assert.doesNotMatch(content, /end of (1|198)\b/);
+	assert.match(content, /end of 2\b/);
+	assert.equal(details.runs[1].summary.length, 40509);
 	writeFileSync(join(r.home, "shut"), "");
 	await until("the last", () => r.messages.length === 3);
 	assert.equal(r.messages[2]?.message.details.runs[0].id, hold);

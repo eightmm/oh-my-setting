@@ -46,7 +46,12 @@ fn a_status_line_says_what_is_known_and_drops_the_last_first() {
                \x1b[31m5h 6% left, low (2h)\x1b[0m · week 80% left (3d) · topic +2 -1 · repo";
     assert_eq!(shown(&rig, &state, ""), all);
     assert_eq!(shown(&rig, &state, "200"), all);
+    rig.program(
+        "bin/git",
+        "#!/bin/sh\necho git >>\"$HOME/looked\"\nexec /usr/bin/git \"$@\"\n",
+    );
     let narrow = shown(&rig, &state, "50");
+    assert!(!rig.home.join("looked").exists());
     assert_eq!(
         narrow,
         "Some[31m Model high · \x1b[33mcontext 82% used\x1b[0m"
@@ -56,6 +61,7 @@ fn a_status_line_says_what_is_known_and_drops_the_last_first() {
     state["context_window"]["used_percentage"] = Value::Null;
     state["rate_limits"] = json!({"seven_day": {"used_percentage": 100}});
     let early = shown(&rig, &state, "200");
+    assert!(rig.home.join("looked").exists());
     let early = early.strip_prefix("Some[31m Model high · ").unwrap();
     assert_eq!(early, "\x1b[31mweek used up\x1b[0m · topic +2 -1 · repo");
 
@@ -82,6 +88,41 @@ fn a_status_line_says_what_is_known_and_drops_the_last_first() {
     agy["model"]["quota_bucket"] = "two-5h".into();
     let said = format!("context 0% used · 5h 50% left · {name}");
     assert_eq!(shown(&rig, &agy, ""), said);
+}
+
+#[test]
+fn suggestion_requests_are_independent_of_status_line_ownership() {
+    let rig = Rig::new();
+    let file = ".claude/settings.json";
+    let install = ["statusline", "--set", "--no-suggestions"];
+    let remove = ["statusline", "--unset"];
+    let mine = r#"{"statusLine":{"type":"command","command":"mine"},"other":42}"#;
+    assert!(rig.cli(&install).status.success());
+    assert!(!rig.home.join(file).exists());
+    rig.put(file, mine);
+    for _ in 0..2 {
+        assert!(rig.cli(&install).status.success());
+        let settings: Value = serde_json::from_str(&rig.read(file)).unwrap();
+        assert_eq!(settings["promptSuggestionEnabled"], false);
+        assert_eq!(settings["statusLine"]["command"], "mine");
+    }
+    rig.put(file, mine);
+    assert!(rig.cli(&install).status.success());
+    assert_eq!(rig.read(file), mine, "manual removal survives an upgrade");
+    assert!(rig.cli(&remove).status.success());
+    for value in ["true", "false", "null"] {
+        let own = format!(r#"{{"promptSuggestionEnabled":{value}}}"#);
+        rig.put(file, &own);
+        assert!(rig.cli(&install).status.success());
+        assert!(rig.cli(&remove).status.success());
+        assert_eq!(rig.read(file), own);
+    }
+    rig.put(file, mine);
+    assert!(rig.cli(&install).status.success());
+    let changed = rig.read(file).replace(": false", ": true");
+    rig.put(file, &changed);
+    assert!(rig.cli(&remove).status.success());
+    assert_eq!(rig.read(file), changed);
 }
 
 #[test]

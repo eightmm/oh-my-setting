@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { Core } from "../src/core.ts";
-import { sandboxed } from "../src/worker.ts";
+import worker, { sandboxed } from "../src/worker.ts";
 import { address, peers } from "../src/sessions.ts";
 import { pilotCommand } from "./pilot-files.ts";
 import { ask, binary, type Call, dial, finish, launch, look, model, onCluster, type Request, rig, shortState, start, until } from "./rig.ts";
@@ -2341,6 +2341,18 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 	}
 });
 
+test("a sessionless worker declines background refreshes, not normal cache reads", async () => {
+	const r = rig();
+	try {
+		let decision: (() => unknown) | undefined;
+		worker({ registerCommand() {}, on(name: string, handler: () => unknown) {
+			if (name === "cache_warming_decision") decision = handler;
+		} } as unknown as Parameters<typeof worker>[0]);
+		assert.deepEqual(decision?.(), { action: "stop" });
+		assert.equal(await r.emit("cache_warming_decision", { action: "warm" }), undefined, "main still follows Pi");
+	} finally { await r.close(); }
+});
+
 test("a controlled Pi RPC worker takes steering during the same run, with only read tools", async () => {
 	const r = rig();
 	const ready = Promise.withResolvers<void>();
@@ -2372,6 +2384,8 @@ test("a controlled Pi RPC worker takes steering during the same run, with only r
 		assert.equal(result.instructions[0].delivery, "acknowledged");
 		assert.equal(requests.length, 2);
 		assert.match(JSON.stringify(requests[1].messages), /only the greeting/);
+		assert.deepEqual(requests[1].tools, requests[0].tools);
+		assert.deepEqual(requests[1].messages.slice(0, requests[0].messages.length), requests[0].messages, "steering preserves the exact request prefix");
 		// Pi has no persistent provider session. After review, the run id and the
 		// correction suffice; the tool history must not be sent a second time.
 		const revision = await r.tool("oms_agents", {action: "ask", id, task: "check punctuation"});

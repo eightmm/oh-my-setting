@@ -26,7 +26,23 @@ Codex shows items of its own for this. Claude Code and agy run `oms statusline`,
 what they hand it and local Git, no network and no login. agy keeps its own line above it, which has the
 model. A status line of your own stays as it is. To go without, delete `statusLine` from the
 settings (`status_line` in Codex's `config.toml`); an update does not bring it back.
-`scripts/install.sh --uninstall` removes only what OMS put in.
+`scripts/install.sh --uninstall` removes only what OMS put in. When the session details
+already fill the line, OMS skips the Git scan entirely.
+
+### Background requests
+
+In an existing Claude Code settings directory, installation also sets
+`"promptSuggestionEnabled": false` **only if absent**. This skips the [extra request for a
+suggested next prompt](https://code.claude.com/docs/en/costs#background-token-usage).
+Set it to `true` to keep suggestions. Changing or removing this field survives upgrades;
+uninstall removes only an unchanged OMS default, independently of the status line.
+Use `scripts/install.sh --dry-run` to preview. No model, cache lifetime, login or billing
+settings are changed. There is no equivalent change to Codex, agy or Kiro.
+
+Pi keeps its own cache policy for the main session. Sessionless Pi workers decline
+background cache refresh requests; normal model calls can still reuse cached input.
+For corrections, send the latest worker ID and just the change, not the previous report.
+A fresh check of current files still needs current evidence.
 
 ## From your other devices
 
