@@ -336,7 +336,7 @@ export class Flow {
         this.pin(this.pinned === p.key ? null : p.key);
       } } : { href: p.href };
       return h("div", { "data-key": p.key }, h("div", null,
-      h(source ? "button.place" : "a.place", { title: (p.n ? `${p.name} · ${entries}` : p.name) + hint, class: p.down || p.partly ? "ill" : "", ...action, "data-lit": p.key },
+      h(source ? "button.place" : "a.place", { title: (p.n ? `${p.name} · ${entries}` : p.name) + hint, class: [(p.down || p.partly) && "ill", (p.down || p.partly || p.scheduler) && "noted"].filter(Boolean).join(" ") || null, ...action, "data-lit": p.key },
         h("b", null, p.name), (p.n > 1 || total > p.n) && h("span.num.quiet", { "aria-label": entries }, count),
         p.down ? said(p.down) : p.partly ? mark("bang", tr("partly down", "일부 중단")) : p.scheduler && h("small.quiet", null, p.scheduler))));
     };

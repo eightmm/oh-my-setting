@@ -149,7 +149,6 @@ export function mount(host, send, resize, warn, scroll) {
       || (e.key === "Insert" && e.shiftKey && !e.ctrlKey && !e.metaKey));
   });
   term.onData(send);
-  term.focus();
   return {
     paste,
     selection: () => term.getSelection(),

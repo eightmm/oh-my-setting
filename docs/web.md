@@ -504,8 +504,10 @@ or working session with control access.
   show the destination address while you finish editing. Close the editor to finish navigating.
   The outbox belongs to one session. It cannot recall or change a message already queued in Pi.
 - **Editable queue** sends a separate list of up to eight 4 KiB prompts to the OMS extension in
-  that Pi. Edit, remove or reorder them and save during a working turn. Each successful, normally
-  completed reply releases one prompt after the subscription and session checks. A stopped turn,
+  that Pi. During context compaction, press Enter or **Queue** to append text directly. **Edit queue**
+  lets you remove or reorder prompts. A successful manual compaction releases the first prompt once
+  Pi is idle. Automatic compaction waits for the current reply to finish. Each successful reply releases
+  one prompt after subscription and session checks. A failed compaction, stopped turn,
   changed model or refusal pauses delivery. Reopen to see current state. Another edit or turn
   invalidates a stale save. Closing or reloading Pi discards the list. Pi’s native steering and
   follow-up queues are separate and cannot be edited through the extension API.
@@ -595,7 +597,7 @@ or working session with control access.
   A single eligible replacement opens directly. Neither route sends the draft.
   A Pi restart before the first view still requires you to accept the draft before using it.
   Toggling a terminal off with Ctrl + backtick leaves other tools open.
-  Shells belong to the project, not the chat. Restoring the terminal pane lists shells without attaching.
+  Shells belong to the project, not the chat. The current page remembers which shell you left open in each chat.
   Active and paused goals appear above the composer. Expand to see turn and worker limits;
   the fraction counts verified criteria, not elapsed time. The deadline is shown in the browser’s
   local time and keeps running during a pause. A plan reset is not proof the goal has resumed.
@@ -844,13 +846,12 @@ Use **＋** to add a tool. Phones show one pane at a time; switch between them i
 On desktop, the browser remembers the open tool panes and their layout **for each session**. A second conversation in the
 same project has its own layout. The browser tab remembers Markdown document IDs and offsets,
 not contents. Restoring them needs terminal access and a matching link in the loaded messages.
-Restoring the Terminal tab does not launch
-a program. On a phone, open the panel when you need it. Escape goes one step back.
+Restoring a terminal never launches a program. Escape goes one step back.
 
 **Layouts** (conversation tools, split options or Ctrl/⌘ K) switches between development,
 review, multiple sessions, monitoring and focus. Development opens Files and puts the terminal
 below the chat when you next select Terminal on a large screen. Use **Dock right** or **Dock below**
-in the terminal toolbar. Drag the left or top edge, or focus the separator and use the corresponding
+in **Terminal settings** on the shell tab row. Drag the left or top edge, or focus the separator and use the corresponding
 arrow keys. The panel remembers width and height separately. Double-click the edge to reset that size. Arrow keys on the pane tabs move focus without opening a shell. **Resume panel** brings back the open tool or a recent view.
 The quick switch also offers **Next question** when Pi asks and **Next failure** for inbox items.
 The latter skips failures marked as seen in this browser. It can find failures even when there
@@ -1038,10 +1039,17 @@ Click **Terminal**, enter `/terminal` or press <kbd>Ctrl</kbd> + <kbd>`</kbd> in
 The same shortcut hides a connected terminal without ending the shell and returns focus to your draft. Switching back from another
 tab keeps your selected shell. Reopening the panel connects to the first live shell for this
 project and login, or starts one if there is none. Click **+** for another independent shell
-and switch with the numbered tabs. Restoring the panel automatically after reload or navigation
-only lists shells: it neither starts one nor reads a screen. Click **Terminal** to connect.
+and switch with the numbered tabs. Leave the terminal open when switching conversations in the same browser tab.
+Returning to the same Pi session checks the live shell list and reconnects to the exact shell you left,
+without replaying input or taking keyboard focus. It never substitutes a new shell in the same slot.
+The shell identifier stays in page memory only. Reloading, logging out or opening another browser tab
+clears that association. A restored terminal then only lists shells; select a shell to connect.
 
-**Share terminal with Pi** (the quote icon) follows the visible shell in a local preview.
+The single header row keeps the shell tabs, **+**, **Terminal settings** (sliders), expand and close together.
+Open settings to see the project and conversation, jump back to the conversation, change the text size,
+choose a docking position on wide screens, paste text or see attachment instructions under **About this terminal**.
+
+**Terminal settings → Share terminal with Pi** follows the visible shell in a local preview.
 Use **Freeze and edit** to stop it, remove sensitive lines and optionally ask a question. Selecting
 text in the terminal before opening the preview starts with just that selection, already frozen.
 An empty excerpt or a message over the limit disables sending. The count includes your question,

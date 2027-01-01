@@ -1347,6 +1347,9 @@ fn pick_effort(
     }
     // A profile chooses the family. Reasoning can change without moving
     // the request to a different model or parsing the user's prose.
+    let fresh_read = want.mode == Mode::ReadOnly
+        && matches!(want.action, Action::Ask | Action::Delegate)
+        && !want.resume;
     let (wanted, why) = if want.author.is_some_and(|a| a.failed_check) {
         ("high", "prior check failed")
     } else if preference == Preference::QualityFirst {
@@ -1355,11 +1358,7 @@ fn pick_effort(
         ("high", "deep request")
     } else if want.profile == Profile::Fast {
         ("low", "fast request")
-    } else if want.mode == Mode::ReadOnly
-        && matches!(want.action, Action::Ask | Action::Delegate)
-        && !want.resume
-        && model.default_effort.as_deref() == Some("low")
-    {
+    } else if fresh_read && model.default_effort.as_deref() == Some("low") {
         ("low", "model default for a fresh read")
     } else {
         ("medium", "no stronger signal")
@@ -1369,6 +1368,18 @@ fn pick_effort(
             reasons.push(format!("{wanted} effort: {why}"));
         }
         return Ok(Some(wanted.into()));
+    }
+    // A local server may default to deep reasoning even on a fresh lookup.
+    // Only bridge a missing middle when both neighbouring levels are known.
+    if wanted == "medium"
+        && model.on_this_host()
+        && model.default_effort.is_none()
+        && supported("low")
+        && supported("high")
+    {
+        let effort = if fresh_read { "low" } else { "high" };
+        reasons.push(format!("local model lacks medium; using {effort}"));
+        return Ok(Some(effort.into()));
     }
     if let Some(default) = &model.default_effort {
         reasons.push(format!("effort {wanted} is unavailable; using {default}"));
@@ -2304,6 +2315,30 @@ mod tests {
         let mut s = all();
         s.push(pi);
         s
+    }
+
+    #[test]
+    fn a_local_model_without_medium_uses_low_only_for_fresh_lookups() {
+        let mut m = with_local().pop().unwrap().models.remove(1);
+        m.efforts = vec!["low".into(), "high".into()];
+        m.default_effort = None;
+        let pick = |w: &Want<'_>, m: &ModelInfo| {
+            pick_effort(w, m, Preference::PreferLocal, &mut Vec::new())
+        };
+        let mut w = want(Action::Ask);
+        w.mode = Mode::ReadOnly;
+        w.profile = Profile::Balanced;
+        assert_eq!(pick(&w, &m).unwrap().as_deref(), Some("low"));
+        w.resume = true;
+        assert_eq!(pick(&w, &m).unwrap().as_deref(), Some("high"));
+        w.resume = false;
+        w.action = Action::Review;
+        assert_eq!(pick(&w, &m).unwrap().as_deref(), Some("high"));
+        w.effort = Some("medium");
+        assert!(pick(&w, &m).is_err());
+        w.effort = None;
+        m.efforts.push("medium".into());
+        assert_eq!(pick(&w, &m).unwrap().as_deref(), Some("medium"));
     }
 
     #[test]

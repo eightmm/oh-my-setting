@@ -33,7 +33,7 @@ function verification(run) {
 
 function routed(run) {
   if (!run.route?.length && !run.candidates?.length) return null;
-  return [list(run.route), run.candidates?.length ? h("details", null, h("summary", null, tr(`${some(run.candidates.length, "login")} looked at`, `로그인 ${count(run.candidates.length)}개 검토`)),
+  return [list(run.route), run.candidates?.length ? h("details", null, h("summary", null, tr(`${some(run.candidates.length, "login")} looked at`, `계정 ${count(run.candidates.length)}개 검토`)),
     h("ul.plain", null, run.candidates.map((c) => h("li", null, h("b", null, c.provider), ` ${c.outcome}`, c.model && ` ${c.model}`,
       c.effort && ` ${c.effort}`, c.kind && ` (${words(c.kind)})`, ": ", c.reasons.join("; "))))) : null];
 }
@@ -61,7 +61,7 @@ function about(run, project, name) {
   return facts([
     ["Project", project ? h("a", { href: to.project(project) }, name || project) : tr("unknown"), "프로젝트"],
     ["Action", words(run.action), "작업 종류"],
-    ["Decision", run.verdict || run.applied_at || run.partially_applied ? decided(run) : run.patch && tr("none recorded", "기록 없음"), "판정"],
+    ["Decision", (run.verdict || run.applied_at || run.partially_applied) && decided(run), "판정"],
     ["Model", agent && model, "모델"],
     ["Effort", agent && known(run.effort), "추론 수준"],
     ["Local address", run.endpoint, "로컬 주소"],

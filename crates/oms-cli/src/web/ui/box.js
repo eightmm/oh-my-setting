@@ -452,8 +452,20 @@ export class Box {
     }
     const { r } = this;
     if (this.dictating || this.way || this.adding || !r.draft.trim() || bytes(r.draft) > this.limit) return;
-    if (this.off) return;
+    if (this.off || this.enqueuing) return;
     if (this.command && /^[!/]/.test(r.draft.trim())) return this.shortcut(r.draft.trim());
+    if (this.enqueue) {
+      const text = r.draft;
+      this.enqueuing = true;
+      try {
+        if (r.pictures?.length || bytes(text) > 4096) throw Error(tr('Queue accepts text up to 4 KiB. Your draft is unchanged.', '대기열에는 4 KiB 이하의 글만 담을 수 있습니다. 초안은 유지됩니다.'));
+        const result = await this.enqueue(text);
+        if (r.draft === text) Object.assign(r, { draft: '', id: null });
+        r.said = result;
+      } catch (e) { r.said = e.message; }
+      finally { this.enqueuing = false; if (kept.get(this.key) === r) keep(this.key); this.draw(); }
+      return;
+    }
     const target = this.target?.();
     if (this.target && !target) return;
     const sent = r.sent.filter((m) => !TOLD.includes(m.state));
@@ -579,7 +591,7 @@ export class Box {
 
   /// Files share the picture queue and limit; the draft holds only references.
   async add(files) {
-    if (!this.twice || this.off || this.way || !files.length) return;
+    if (!this.twice || this.off || this.way || this.enqueue || !files.length) return;
     const { r } = this;
     if (r.full) return;
     const room = Math.max(0, PICTURES - (r.pictures?.length ?? 0) - this.adding);
@@ -697,7 +709,7 @@ export class Box {
     const voice = !off && this.voice;
     const waits = Boolean(way || this.pendingWords);
     this.off = off;
-    const canAdd = this.twice && !off && !way;
+    const canAdd = this.twice && !off && !way && !this.enqueue;
     const drop = (e) => {
       if (!e.dataTransfer?.types.includes("Files")) return;
       e.preventDefault();
