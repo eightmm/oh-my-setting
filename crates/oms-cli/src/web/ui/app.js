@@ -769,7 +769,7 @@ function frame() {
       })),
     // Its place stays, or what follows would be drawn anew and a field in it lose the focus.
     // Its seconds go on, so it is no alert: `say` tells it aloud, once.
-    h("main", { id: "main" }, h("div", { "data-key": "lost" }, net.lost && h("p.note.bad", null,
+    h("main", { id: "main" }, h("div", { "data-key": "lost", class: net.lost && here[0] === "session" && !selected ? "told" : null }, net.lost && h("p.note.bad", null,
       h("span", null, tr(`No connection for ${span(Date.now() / 1000 - net.lost)}. Showing saved data.`, `연결 끊김 ${span(Date.now() / 1000 - net.lost)} · 이전 정보입니다.`)),
       tool(tr("Refresh status", "상태 확인"), () => refresh("/overview")))),
       h("div.side-open", { "data-key": "side-open" }, (creation.busy || creation.said) && [creation.told({}, "open"),
