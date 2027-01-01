@@ -725,13 +725,20 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status], main: Option<&str>
             login(c).is_some_and(|s| s.provider != service && s.provider != "pi")
                 && room(c).is_some_and(|(used, _)| used < 70.0)
         };
-        if login(&peers[0]).is_some_and(|s| s.provider == service) && peers.iter().any(other) {
+        if peers
+            .iter()
+            .any(|c| login(c).is_some_and(|s| s.provider == service))
+            && peers.iter().any(other)
+        {
             peers.sort_by_key(|c| !other(c));
-            peers[0].reasons.push(format!(
-                "spare the main model's {service} service among equal plans"
-            ));
             let n = peers.partition_point(other);
             peers = &mut peers[..n];
+            // The reset/headroom tie-break below can still change the leader.
+            for c in peers.iter_mut() {
+                c.reasons.push(format!(
+                    "spare the main model's {service} service among equal plans"
+                ));
+            }
         }
     }
     let used = |c: &Choice| room(c).map(|r| r.0);
@@ -1708,6 +1715,11 @@ mod tests {
         }
         let pick = |s: &[Status]| go(&want(Action::Delegate), s).unwrap().choices.remove(0);
         assert_eq!(pick(&s).provider, "claude");
+        let mut w = want(Action::Delegate);
+        w.main_provider = Some("anthropic/any");
+        assert_eq!(ids(&go(&w, &s).unwrap())[0], "codex");
+        w.requirements.preference = Some(Preference::QualityFirst);
+        assert_eq!(ids(&go(&w, &s).unwrap())[0], "claude");
         let long = s[0].quota.as_ref().unwrap().windows[0].clone();
         s[1].quota.as_mut().unwrap().windows.push(long);
         assert_eq!(pick(&s).provider, "codex");

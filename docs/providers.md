@@ -861,7 +861,7 @@ be observed:
    different sizes, so a smaller gap is ignored. On the same 20 questions about this repository
    Gemini Neon took 55 s, Sonnet 26 s and Sol 31 s, and all were right in at least 39 of
    40 (2026-12-30). `history = false` turns this off.
-7. Among equally quick subscriptions for an unnamed delegation, if the first
+7. Among equally quick subscriptions for an unnamed delegation, if one
    would use Pi's own service, prefer other subscription CLIs with fresh readings
    below 70% used. Compare service names, **not** presumed shared accounts or
    model vendors: Claude on AGY is still AGY. Unknown Pi services do not trigger
