@@ -6239,6 +6239,9 @@ esac
     ok("numbering preserves the exact source", await reply.locator("pre.numbered").textContent() === "const say = 'Hi';\nconsole.log(say);");
     await reply.locator('[title="Collapse or expand code"]').click();
     ok("a folded block hides the source", !await reply.locator("pre").isVisible());
+    await box.fill(""); await box.focus(); await page.keyboard.type("Look at @hel"); await page.locator(".commands").first().waitFor(); await page.keyboard.press("Tab");
+    const picked = await box.inputValue(), back = []; for (let n = 0; n < 4; n++) { await page.keyboard.press("ControlOrMeta+z"); back.push(await box.inputValue()); }
+    ok("what was written before a picked file can be undone", picked.startsWith("Look at @") && picked.endsWith(" ") && back.includes(""), JSON.stringify([picked, ...back]));
     await box.fill("Review @hel");
     await t.until("a path choice comes from a read", async () => (await page.locator(".commands").innerText()).includes("src/hello.ts"));
     await box.press("Tab");
@@ -7649,6 +7652,9 @@ esac
     ok("a message of today shows its time", (await times()).every((x) => /^\d\d:\d\d$/.test(x)), await times());
     await page.clock.setFixedTime(Date.now() + 86_400_000); pi.touch();
     await t.until("and its date too once the day is over", async () => (await times()).every((x) => /^\d{4}-\d\d-\d\d \d\d:\d\d$/.test(x)), 4000);
+    await box.fill(""); await box.focus(); await page.keyboard.type("before it"); await page.keyboard.press("Control+Enter"); await page.keyboard.type("after it");
+    const undone = [await box.inputValue()]; for (let n = 0; n < 4; n++) { await page.keyboard.press("ControlOrMeta+z"); undone.push(await box.inputValue()); }
+    ok("what was written before a new line can be undone", undone[0] === "before it\nafter it" && undone.includes(""), JSON.stringify(undone));
     return [home, f];
   },
 

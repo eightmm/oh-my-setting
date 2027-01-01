@@ -1798,9 +1798,13 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function complete(name) {
     if (!references().includes(name)) return;
-    const el = box.el;
-    el.setRangeText(`${ref(name)} `, el.value.lastIndexOf("@"), el.value.length, "end");
-    el.dispatchEvent(new Event("input")); el.focus();
+    const el = box.el, text = `${ref(name)} `, from = el.value.lastIndexOf("@");
+    el.focus();
+    el.setSelectionRange(from, el.value.length);
+    // As if typed, so that the browser can still undo what was written before it.
+    if (document.execCommand?.("insertText", false, text)) return;
+    el.setRangeText(text, from, el.value.length, "end");
+    el.dispatchEvent(new Event("input"));
   }
   box.shortcutKey = (e) => {
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.isComposing && !box.composing && !box.dictating && !box.way && /^Digit[1-9]$/.test(e.code)) {
