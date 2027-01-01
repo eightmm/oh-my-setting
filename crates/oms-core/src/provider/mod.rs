@@ -340,6 +340,8 @@ pub enum Event {
         detail: String,
         failed: bool,
     },
+    /// A terminal model step in a CLI whose final counters span the conversation.
+    StepUsage(Option<u64>, Usage),
     Usage(Usage),
     /// The account is now paying beyond its plan.
     Overage,

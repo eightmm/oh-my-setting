@@ -52,6 +52,16 @@ pub fn command(job: &Job<'_>) -> Command {
     }
 }
 
+fn tokens(row: &Value) -> Usage {
+    let usage = &row["usage"];
+    separate_cache(
+        maybe_count(usage, "input_tokens"),
+        maybe_count(usage, "output_tokens"),
+        usage.get("cache_read_tokens"),
+        None,
+    )
+}
+
 pub fn events(row: &Value) -> Vec<Event> {
     let mut out = Vec::new();
     match text(row, "event") {
@@ -74,26 +84,25 @@ pub fn events(row: &Value) -> Vec<Event> {
                     ),
                     failed: state == "ERROR",
                 }),
-                ("agent_response", _) if !text(step, "text_delta").is_empty() => {
-                    out.push(Event::Delta(text(step, "text_delta").into()));
+                ("agent_response", state) => {
+                    if !text(step, "text_delta").is_empty() {
+                        out.push(Event::Delta(text(step, "text_delta").into()));
+                    }
+                    if matches!(state, "DONE" | "ERROR") {
+                        out.push(Event::StepUsage(maybe_count(step, "step_index"), tokens(step)));
+                    }
                 }
                 _ => {}
             }
         }
         "result" => {
-            let result = row.get("result").cloned().unwrap_or_default();
-            let usage = result.get("usage").cloned().unwrap_or_default();
-            out.push(Event::Usage(separate_cache(
-                maybe_count(&usage, "input_tokens"),
-                maybe_count(&usage, "output_tokens"),
-                usage.get("cache_read_tokens"),
-                None,
-            )));
-            out.push(if text(&result, "status") == "SUCCESS" {
-                Event::Done(Some(text(&result, "response").into()))
+            let result = &row["result"];
+            out.push(Event::Usage(tokens(result)));
+            out.push(if text(result, "status") == "SUCCESS" {
+                Event::Done(Some(text(result, "response").into()))
             } else {
-                let message = match text(&result, "error") {
-                    "" => text(&result, "status"),
+                let message = match text(result, "error") {
+                    "" => text(result, "status"),
                     error => error,
                 };
                 Event::Error(classify(message, 1))

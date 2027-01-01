@@ -18,7 +18,7 @@ export interface StatusHost {
 	/** Throws where the core kept over /reload speaks an older protocol. */
 	fresh(): void;
 	/** What every run request of this session carries. */
-	base(ctx: ExtensionContext): Pick<RunRequest, "cwd" | "accounts" | "main_provider">;
+	base(ctx: ExtensionContext, action: RunRequest["action"]): Pick<RunRequest, "cwd" | "accounts" | "main_provider">;
 	/** The session that gets a run's result; a handoff passes runs on. */
 	owner(run: Run): string | null;
 	/** The user's yes to pay for every run on an account. */
@@ -580,9 +580,9 @@ export const later = (machines: boolean, agents: boolean): string =>
 
 /** Providers and their models, then who a read-only ask and a write delegate would go to now, and why; no model is asked. */
 async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Promise<string> {
-	const route = (mode: "read_only" | "write") =>
+	const route = (mode: "read_only" | "write", action: "delegate" | "ask" = mode === "write" ? "delegate" : "ask") =>
 		host.core
-			.call("route.resolve", { ...host.base(ctx), action: mode === "write" ? "delegate" : "ask", task: "", mode })
+			.call("route.resolve", { ...host.base(ctx, action), action, task: "", mode })
 			.then(({ candidates }) => candidates, (e: Error) => e.message);
 	// Both routes should use the login and quota readings shown in this view.
 	const { providers, models: shelves } = await host.core.call("providers.list", { refresh: true });
@@ -721,7 +721,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 				if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Use a nonnegative route offset.");
 				const paged = host.core.routePages;
 				const plan = await host.core.call("route.resolve", {
-					...host.base(ctx), action, task, provider, model, profile, effort, base, requirements, details: true,
+					...host.base(ctx, action), action, task, provider, model, profile, effort, base, requirements, details: true,
 					...(paged ? { offset } : {}),
 					mode: write === undefined ? mode : write ? "write" : "read_only",
 					of: of ?? (action === "verify" ? id : undefined),

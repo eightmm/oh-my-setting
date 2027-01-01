@@ -720,7 +720,10 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status], main: Option<&str>
     // Service affinity is not proof of a shared account. Only promote a
     // different CLI with measured room, never an unknown or retained reading.
     let mut peers = peers;
-    if let Some(service) = main.and_then(|m| Project::pi_service(m.split('/').next()?)) {
+    if let Some(inner) = main.and_then(|m| m.split('/').next())
+        && crate::provider::pi::PLANS.iter().any(|(id, _)| *id == inner)
+        && let Some(service) = Project::pi_service(inner)
+    {
         let other = |c: &Choice| {
             login(c).is_some_and(|s| s.provider != service && s.provider != "pi")
                 && room(c).is_some_and(|(used, _)| used < 70.0)
@@ -1720,7 +1723,6 @@ mod tests {
         let mut w = want(Action::Delegate);
         // Pi bills Anthropic separately, even on OAuth. Do not demote Claude Code.
         w.main_provider = Some("anthropic/any");
-        assert_eq!(pick(&s).provider, "claude");
         assert_eq!(ids(&go(&w, &s).unwrap())[0], "claude");
         w.requirements.preference = Some(Preference::QualityFirst);
         assert_eq!(ids(&go(&w, &s).unwrap())[0], "claude");

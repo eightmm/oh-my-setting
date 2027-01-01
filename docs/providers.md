@@ -541,6 +541,11 @@ anyway; workers stay on subscriptions.
 
 ## Usage of one request
 
+On AGY, final token counters cover the **conversation**, including earlier
+turns. A resumed worker counts its newly completed model steps, not the
+conversation again. Thinking is part of output. No separate step report means
+unknown usage on resume. Older receipts are not rewritten.
+
 Ask Pi for usage. The summary includes the previous request in this session,
 or the current request when there was no earlier one. Its opaque ID also works
 with `oms status --usage --request ID --json`. The same rotating ledger now
@@ -862,10 +867,10 @@ be observed:
    Gemini Neon took 55 s, Sonnet 26 s and Sol 31 s, and all were right in at least 39 of
    40 (2026-12-30). `history = false` turns this off.
 7. Among equally quick subscriptions for an unnamed delegation, if one
-   would use Pi's own service, prefer other subscription CLIs with fresh readings
-   below 70% used. Compare service names, **not** presumed shared accounts or
-   model vendors: Claude on AGY is still AGY. Unknown Pi services do not trigger
-   this preference. Never override `quality-first`, select an older model for
+   would use the service of Pi's verified plan, prefer other subscription CLIs
+   with fresh readings below 70% used. This is a tie-break, **not** proof of
+   shared billing, login or quota. Pi does not apply it for API keys, metered
+   Anthropic OAuth, local endpoints or unknown billing. Claude on AGY is still AGY. Never override `quality-first`, select an older model for
    its allowance or change a continuation this way. Within the preferred set
    (otherwise all quick peers), move those with at least **20 percentage points more left**
    than the leader to the front, keeping their relative order. Compare the most

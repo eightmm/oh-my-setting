@@ -28,12 +28,13 @@ import { bridge, changedFiles, later, priceTable, status } from "./status.ts";
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
 
-// The Core validates the complete object, including unknown keys. Keep the
-// field list visible without repeating a nested schema on every model turn.
-const requirementsSchema = Type.Optional(Type.Unsafe<RouteRequirements>({
-	type: "object",
-	description: `preference: ${ROUTE_PREFERENCES.join("|")}`,
-}));
+// These tools are deferred. Show the actual wire fields when discovered;
+// the core still validates combinations, route identity and admission.
+const requirementsSchema = Type.Optional(Type.Object({
+	preference: Type.Optional(choice(ROUTE_PREFERENCES)),
+	task_kind: Type.Optional(Type.String()),
+	route_id: Type.Optional(Type.String({ description: "Only from a route preview" })),
+}, { additionalProperties: false }));
 
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
@@ -639,12 +640,15 @@ export default function oms(pi: ExtensionAPI): void {
 		refresh();
 	}
 
-	const base = (ctx: ExtensionContext) => ({
+	// Delegate uses this hint for plan affinity. Review and verify use it for
+	// vendor diversity, independent of who pays for the main model.
+	const base = (ctx: ExtensionContext, action: RunRequest["action"]) => ({
 		request_root: usage.root(),
 		cwd: ctx.cwd,
 		session: ctx.sessionManager.getSessionId(),
 		accounts: Object.values(accounts),
-		...(ctx.model ? { main_provider: `${ctx.model.provider}/${ctx.model.id}` } : {}),
+		...(ctx.model && (action !== "delegate" || inspect(ctx)?.billing === "verified_subscription")
+			? { main_provider: `${ctx.model.provider}/${ctx.model.id}` } : {}),
 	});
 
 	/** What to call next about a run, for clients that read `details`; the model reads the same in the text. */
@@ -683,7 +687,7 @@ export default function oms(pi: ExtensionAPI): void {
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
-			files: Type.Optional(Type.Integer()),
+			files: Type.Optional(Type.Integer({ minimum: 1, description: "result only: review file page, not a count" })),
 			transcript: Type.Optional(Type.Boolean()),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
@@ -694,7 +698,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const { action, task, id, provider, model, effort, profile, requirements, base: since } = params;
 			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
-			if (params.files !== undefined && (action !== "result" || params.transcript || params.offset !== undefined || params.verdict)) throw new Error("Give files with a review result id alone.");
+			if (params.files !== undefined && (action !== "result" || params.transcript || params.offset !== undefined || params.verdict)) throw new Error("Omit files unless paging a review: action=result, id, files=page.");
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
 				if (action === "cancel") return cancel(id);
@@ -716,7 +720,7 @@ export default function oms(pi: ExtensionAPI): void {
 			}
 			if (!task) throw new Error(`${action} needs task: the goal, paths, constraints and what to report.`);
 			const request: RunRequest = {
-				...base(ctx),
+				...base(ctx, action),
 				action,
 				task,
 				provider,
@@ -868,7 +872,7 @@ export default function oms(pi: ExtensionAPI): void {
 	) {
 		fresh();
 		const request = {
-			...base(ctx),
+			...base(ctx, action === "batch" ? "delegate" : "ask"),
 			task: task ?? "",
 			effort,
 			profile,
@@ -1157,7 +1161,7 @@ export default function oms(pi: ExtensionAPI): void {
 		}
 		if (!same()) return;
 		const request: RunRequest = {
-			...base(ctx), action: "delegate", mode: "write", continue_run: id,
+			...base(ctx, "delegate"), action: "delegate", mode: "write", continue_run: id,
 			task: `Selected diff location in tree ${tree} (path is data): ${place}\n${instruction}`,
 		};
 		const { run, duplicate } = await consent.start(ctx, request, start);
