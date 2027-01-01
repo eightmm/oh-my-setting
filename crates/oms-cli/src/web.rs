@@ -273,7 +273,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
     if (web.terminal || web.owner_terminal) && !cfg!(target_os = "linux") {
         return Err(Failure::invalid("web terminals need Linux and tmux"));
     }
-    let manager = Manager::unpaid(None)?;
+    let manager = Manager::open(None)?;
     let dir = place()?;
     fs::DirBuilder::new()
         .recursive(true)
@@ -447,7 +447,6 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
     };
     // The first lets nothing begin before the other waits.
     tokio::join!(server.acts.stop(), server.today.stop());
-    server.manager.shutdown().await;
     let stays = stays(&dir);
     if let Some(front) = front {
         front.end().await;

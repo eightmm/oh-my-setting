@@ -11,6 +11,7 @@ use super::{
 use hyper::StatusCode;
 use oms_core::{
     provider::Kind,
+    runs::Manager,
     types::{Action, Mode, Preference, RunRequest, RunStatus},
 };
 use serde::Deserialize;
@@ -54,8 +55,18 @@ struct Preview {
     request: RunRequest,
 }
 #[derive(Default)]
-pub(super) struct Previews(Mutex<Vec<Preview>>);
+pub(super) struct Previews {
+    pending: Mutex<Vec<Preview>>,
+    // Never change the billing scope of the normal web reader's saved limits.
+    workers: tokio::sync::OnceCell<Arc<Manager>>,
+}
 impl Previews {
+    pub(super) async fn stop(&self) {
+        if let Some(manager) = self.workers.get() {
+            manager.shutdown().await;
+        }
+    }
+
     pub(super) async fn run(
         &self,
         server: &Server,
@@ -64,12 +75,25 @@ impl Previews {
         what: &Request,
     ) -> Done {
         console::authorised(server, login)?;
-        let manager = &server.manager;
         let cwd = act::root(server, id)?;
         let directory = console::directory(&cwd)?;
+        let manager = self
+            .workers
+            .get_or_try_init(|| async { Manager::unpaid(None).map_err(refused) })
+            .await?;
+        let mut current = act::settings()?;
+        current.never_paying();
+        let same = serde_json::to_value(&current)
+            .ok()
+            .zip(serde_json::to_value(&manager.cfg).ok());
+        if !same.is_some_and(|(now, was)| now == was) {
+            return Err(Refusal::bad(
+                "settings changed; restart the web server before starting direct tasks",
+            ));
+        }
         let session = format!("web-direct-{id}");
         let previews = || {
-            let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut all = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             all.retain(|p| p.at.elapsed() < Duration::from_secs(120));
             all
         };
@@ -174,6 +198,11 @@ impl Previews {
         req.model = Some(choice.model.id.clone());
         req.effort = choice.effort.clone();
         req.requirements.route_id = Some(choice.identity(status));
+        let room = status.quota.as_ref().and_then(|q| {
+            let group = choice.model.quota_group.as_deref();
+            let w = q.fullest(group, oms_core::now())?;
+            Some(json!({"window": w.id, "remaining": oms_core::billing::left(w.used_percent), "kept": q.kept,"at":q.observed_at}))
+        });
         let ticket = hex(&random::<16>().map_err(refused)?);
         console::authorised(server, login)?;
         let mut all = previews();
@@ -189,7 +218,7 @@ impl Previews {
         });
         Ok((
             StatusCode::OK,
-            json!({"ticket":ticket,"provider":provider,"model":choice.model.id,"effort":choice.effort,"reasons":choice.reasons}),
+            json!({"ticket":ticket,"provider":provider,"model":choice.model.id,"effort":choice.effort,"reasons":choice.reasons,"room":room}),
         ))
     }
 }

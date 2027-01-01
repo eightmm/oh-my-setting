@@ -68,10 +68,18 @@ export function direct(project, run) {
       const plan = await act(path, { action: 'preview', provider: provider.value, model: model.value.trim() || undefined,
         task: task.value, write: write.checked, verify: write.checked && check.value.trim() || undefined, previous: run?.id });
       if (!here()) return;
-      status.replaceChildren(h('strong', null, [plan.provider, plan.model, plan.effort].filter(Boolean).join(' · ')), note('quiet', plan.reasons.join(' · ')));
+      const room = plan.room;
+      status.replaceChildren(h('strong', null, [plan.provider, plan.model, plan.effort].filter(Boolean).join(' · ')),
+        note('quiet', room ? [room.window, tr(`${room.remaining} left`, `${room.remaining} 남음`), new Date(room.at * 1000).toLocaleString(),
+          room.kept && tr('last known', '이전 기록')].filter(Boolean).join(' · ') : tr('Remaining quota unknown', '남은 한도 미확인')),
+        note('quiet', plan.reasons.join(' · ')), note(write.checked ? 'warn' : 'quiet',
+          write.checked ? tr('Isolated patch', '격리 패치') : tr('Read only', '읽기 전용'),
+          write.checked && check.value.trim() ? ` · ${check.value.trim()}` : ''), h('pre', null, task.value));
       const start = button(tr('Start task', '작업 시작'), async () => {
         actions.replaceChildren();
         status.replaceChildren(tr('Starting…', '시작 중…'));
+        const wait = e => { if (here()) e.preventDefault(); };
+        dialog.addEventListener('cancel', wait);
         try {
           const result = await act(path, { action: 'start', ticket: plan.ticket });
           refresh('/overview');
@@ -80,7 +88,7 @@ export function direct(project, run) {
           failed(e);
           status.append(note('warn', tr('Check runs before submitting again.', '다시 요청하기 전에 실행 목록을 확인하세요.')));
           actions.append(cancel);
-        }
+        } finally { dialog.removeEventListener('cancel', wait); }
       });
       actions.replaceChildren(button(tr('Edit', '수정'), edit), start);
     } catch (e) { edit(); failed(e); }

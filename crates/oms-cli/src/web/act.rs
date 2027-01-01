@@ -666,6 +666,7 @@ impl Acts {
             Ok(Ok(all)) => all.forget(),
             _ => eprintln!("oms web: an action was still under way; look at its run"),
         }
+        self.direct.stop().await;
     }
 
     /// Once the server is to end.
