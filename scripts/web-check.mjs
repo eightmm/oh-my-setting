@@ -6622,6 +6622,13 @@ esac
       const rect = el.getBoundingClientRect();
       return rect.top >= 40 && rect.bottom < innerHeight && !!el.querySelector('.words-toggle[aria-expanded=false]');
     }));
+    // The tools of a message stand over the text: room that came and went would move the page under the mouse.
+    await page.setViewportSize({ width: 820, height: 700 });
+    for (let i = 0; i < 12; i++) pi.say(i % 2 ? "assistant" : "user", `Under the mouse ${i}`);
+    await t.says("Under the mouse 11"); await page.evaluate(() => scrollTo(0, 1e6));
+    const heights = new Set();
+    for (let y = 80; y < 600; y += 20) { await page.mouse.move(400, y); await sleep(30); heights.add(await page.evaluate(() => document.documentElement.scrollHeight)); }
+    ok("the mouse does not move the page of a narrow window", heights.size === 1, [...heights].join());
     return [home, f];
   },
 

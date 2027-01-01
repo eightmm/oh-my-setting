@@ -1495,17 +1495,21 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
   .talk > .top:has(.open-split) > .model-pick { max-width: 28%; }
 }
 .message-action:hover, .message-action:focus-visible { color: var(--accent); }
-@media (min-width: 1001px) and (hover: hover) and (pointer: fine) {
+/* They stand over the text, for a mouse in a narrow window as well: room that comes and goes under it
+   moves the page, and a press just then can miss. */
+@media (hover: hover) and (pointer: fine) {
   .entries > li:not(:hover, :focus-within) .call-text > .message-action { opacity: 0; }
   .entries > li.user { position: relative; }
   .message-tools { position: absolute; z-index: 1; padding: 2px; background: var(--sheet); border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 2px 8px #0001; }
-  .message-tools > button { width: 30px; min-height: 30px; }
   .message-tools > button:hover { color: var(--accent); background: var(--press); }
   .reply-meta .message-tools { right: 0; top: 50%; transform: translateY(-50%); }
   .entries > li:not(:hover, :focus-within) .message-tools { opacity: 0; pointer-events: none; }
   .entries > li:not(:hover, :focus-within) .message-tools:has(.star[aria-pressed="true"]) { opacity: 1; background: none; border-color: transparent; box-shadow: none; }
   .entries > li:not(:hover, :focus-within) .message-tools .message-action { opacity: 0; }
   .who .message-tools { right: 0; bottom: 100%; margin: 0; }
+}
+@media (min-width: 1001px) and (hover: hover) and (pointer: fine) {
+  .message-tools > button { width: 30px; min-height: 30px; }
   @container messages (min-width: 480px) {
     .entries > li.user { max-width: min(86%, 64ch, 100% - 112px); }
     .who .message-tools { right: 100%; top: 50%; bottom: auto; transform: translate(-6px, -50%); margin: 0; }
@@ -1514,6 +1518,8 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
 }
 @media (max-width: 1000px), (pointer: coarse) {
   .message-action { min-height: 40px; width: 40px; }
+}
+@media (hover: none), (pointer: coarse) {
   /* Older messages show their actions when touched. */
   .entries > li:not(:hover, :focus-within, :nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { position: absolute; left: 0; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 }
