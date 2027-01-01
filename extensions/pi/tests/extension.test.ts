@@ -1135,7 +1135,10 @@ run("route preview is read-only and a worker must match the requested route", as
 	const compact = body(await r.tool("oms_status", { about: "routes", route: { action: "ask", task: "again", provider: request.provider } }));
 	assert.match(compact, /gpt-9-sol .*task-tested .*28d action_mode: 1\/1 ran/);
 	assert.match(compact, /1 without confirmed model/);
-	assert.doesNotMatch(compact, /\d+\/\d+ adopted/);
+	assert.doesNotMatch(compact, /\d+\/\d+ adopted|worker_cost_28d/);
+	const detail = body(await r.tool("oms_status", { about: "routes", route: request }));
+	assert.match(detail, /"worker_cost_28d":"28d: n=1 \(small sample\)[^"]*median input 10 tokens/);
+	assert.doesNotMatch(preview, /worker_cost_28d/);
 	assert.equal(r.calls().length, 1);
 });
 

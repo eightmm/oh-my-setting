@@ -626,12 +626,15 @@ impl Manager {
                 .map(|url| async move { (url, crate::provider::pi::gauges(url).await) }),
         );
         let recent = self.recent(&req);
+        // Only an explicit model detail gets the same cost evidence as a dry run.
+        let detail = req.model.is_some();
         let history = crate::blocking(move || {
             recent.evidence();
-            Ok(recent)
+            let costs = detail.then(|| crate::usage::costs(&recent));
+            Ok((recent, costs))
         });
-        let (loads, recent) = tokio::join!(loads, history);
-        let recent = recent?;
+        let (loads, history) = tokio::join!(loads, history);
+        let (recent, costs) = history?;
         let context = self.route_context(&req)?;
         let plan = self.plan(
             &req, ids, &wanted, &statuses, local, size, &recent, &context,
@@ -690,8 +693,12 @@ impl Manager {
             }
             match choice {
                 Ok(c) => {
-                    let sample = evidence.get(&c.route_key());
+                    let key = c.route_key();
+                    let sample = evidence.get(&key);
                     row["evidence_28d"] = json!(sample);
+                    if let Some(cost) = costs.as_ref().and_then(|m| m.get(&key)) {
+                        row["worker_cost_28d"] = json!(cost);
+                    }
                     row["state"] = json!(if m.health.as_ref().is_some_and(|h| !h.up) {
                         "unavailable"
                     } else if sample.is_some_and(|e| e.adopted.of > 0) {
@@ -798,16 +805,21 @@ impl Manager {
     ) -> Result<(Plan, Vec<Status>, Recent)> {
         let (ids, wanted) = self.wanted(req)?;
         let mut recent = self.recent(req);
-        if load {
-            recent = recent.load().await?;
-        }
         // A model that never ran can only be named by a refusal, so it is asked about then.
         let mut local = self.local(req, |id| self.kept_status(id), false);
         let mut unused = false;
         loop {
             let extra = local.filter(|id| !wanted.contains(id));
             let asked: Vec<&str> = wanted.iter().copied().chain(extra).collect();
-            let statuses = self.routing_statuses(&asked, local, req, unused).await?;
+            let readings = self.routing_statuses(&asked, local, req, unused);
+            let statuses = if load && !unused {
+                // Independent of catalog I/O. A second look reuses this snapshot.
+                let (statuses, loaded) = tokio::try_join!(readings, recent.load())?;
+                recent = loaded;
+                statuses
+            } else {
+                readings.await?
+            };
             let context = self.route_context(req)?;
             let plan = self.plan(req, ids, &wanted, &statuses, local, diff, &recent, &context);
             if !unused

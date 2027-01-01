@@ -19,24 +19,24 @@ pub(crate) fn normalize(id: &str) -> String {
     let id = id.to_ascii_lowercase();
     let id = id.rsplit('/').next().unwrap_or(&id);
     let id = id.split('[').next().unwrap_or(id).trim();
-    let mut parts: Vec<&str> = id.split('-').collect();
-    if parts.len() > 1 && EFFORTS.contains(&parts[parts.len() - 1]) {
-        parts.pop();
-    }
-    if parts.len() > 1
-        && parts
-            .last()
-            .is_some_and(|p| p.len() == 8 && p.bytes().all(|b| b.is_ascii_digit()))
+    let mut name = id;
+    if let Some((base, effort)) = name.rsplit_once('-')
+        && EFFORTS.contains(&effort)
     {
-        parts.pop();
+        name = base;
     }
-    let name = parts.join("-");
+    if let Some((base, date)) = name.rsplit_once('-')
+        && date.len() == 8
+        && date.bytes().all(|b| b.is_ascii_digit())
+    {
+        name = base;
+    }
     // Kiro uses a dotted Claude version where agy uses a dash. Do not
     // collapse unrelated catalogs, custom model names or arbitrary suffixes.
-    if name.contains('.') && claude_series(&name).is_some() {
+    if name.contains('.') && claude_series(name).is_some() {
         name.replace('.', "-")
     } else {
-        name
+        name.to_owned()
     }
 }
 

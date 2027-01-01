@@ -906,14 +906,6 @@ impl Ran {
     }
 }
 
-fn route_key(r: &Ran) -> Option<RouteKey> {
-    Some((
-        r.login.clone(),
-        crate::served::outcome_key(r.route_model()?),
-        r.local_config.clone(),
-    ))
-}
-
 /// The ended runs of one action and mode in the last four weeks, for one request.
 /// The ledger is read on first use and only then: a later request makes its own.
 pub(crate) struct Recent {
@@ -958,14 +950,18 @@ impl Recent {
         self.runs.get_or_init(|| {
             let now = crate::now();
             let mut routes = HashMap::new();
-            for observation in history(&self.store, now - 4 * WEEK, |r| {
+            for mut observation in history(&self.store, now - 4 * WEEK, |r| {
                 r.action == self.action
                     && r.mode == self.mode
                     && ended(r, now)
                     && r.created >= 0
                     && r.created <= r.finished
             }) {
-                if let Some(key) = route_key(&observation.0) {
+                // The route owns these strings from here on; judgments still
+                // need the run's model confirmation, not its login or config.
+                let r = &mut observation.0;
+                if let Some(model) = r.route_model().map(crate::served::outcome_key) {
+                    let key = (std::mem::take(&mut r.login), model, r.local_config.take());
                     routes.entry(key).or_insert_with(Vec::new).push(observation);
                 }
             }
