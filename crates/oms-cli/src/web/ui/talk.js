@@ -55,7 +55,13 @@ async function copyText(text, button, say = tell) {
       button.replaceChildren(icon("check"));
       setTimeout(() => button.replaceChildren(icon("copy")), 1500);
     }
-  } catch { say(desk.tr("Clipboard unavailable. Select the text to copy it.", "클립보드를 사용할 수 없습니다. 글을 선택해 복사하세요.")); }
+  } catch {
+    say(desk.tr("Clipboard unavailable. Select the text to copy it.", "클립보드를 사용할 수 없습니다. 글을 선택해 복사하세요."));
+    if (button) {
+      button.replaceChildren(icon("alert"));
+      setTimeout(() => button.replaceChildren(icon("copy")), 1500);
+    }
+  }
 }
 
 const action = (name, image, click) => h("button.message-action", { type: "button", title: desk.tr(name), "aria-label": desk.tr(name),
@@ -1686,7 +1692,10 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     try {
       const result = await act(`${path}/choose`, { boot, turn, from, previous, model, ...(effort ? { effort } : {}) });
       if (result.result !== "changed") switchNote = result.why || desk.tr("Pi did not confirm the change.", "Pi가 변경을 확인해 주지 않았습니다.");
-    } catch { switchNote = desk.tr("No confirmation. Check the current model before sending.", "확인을 받지 못했습니다. 보내기 전에 현재 모델을 확인하세요."); }
+    } catch (e) {
+      // A refusal is sure; only what got lost is not.
+      switchNote = e.told && e.status !== 504 ? e.message : desk.tr("No confirmation. Check the current model before sending.", "확인을 받지 못했습니다. 보내기 전에 현재 모델을 확인하세요.");
+    }
     if (closed) return;
     switching = "refreshing";
     modelMenu()?.hidePopover();

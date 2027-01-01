@@ -4521,6 +4521,25 @@ esac
     ok('nothing was sent to Pi', !pi.got.length);
     return [home, f];
   },
+  /// A refusal that gives its reason is not told as an unknown end; a copy that failed is seen on its button.
+  async reasonKept(browser) {
+    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t, why = 'this conversation is open in two Pi processes'; t.quiet = true;
+    pi.control = () => ({ result: 'models', ok: true, model: 'local/first', effort: 'low', models: [{ model: 'local/first', levels: ['low', 'high'] }] });
+    pi.put({ model: 'local/first', effort: 'low', selectable: true }); pi.say('assistant', 'A reply to copy.'); await t.says('A reply to copy.');
+    let refuse = true; for (const path of ['choose', 'swarm']) await page.route(`**/${path}`, (r) => refuse ? r.fulfill({ status: 409, json: { error: { kind: 'refused', message: why } } }) : r.abort());
+    const choose = async () => { await page.locator('.talk > .top .model-pick').click(); const picker = page.locator('#model-picker:popover-open'); await picker.locator('[data-field="effort"]').selectOption('high'); await picker.getByText('Apply', { exact: true }).click(); };
+    await choose(); await t.until('a refused model says why', async () => { const text = await t.main(); return text.includes(why) && !text.includes('No confirmation'); }, 3000);
+    await page.getByRole('button', { name: 'Dismiss' }).click(); refuse = false; await sleep(300);
+    await choose(); await t.until('a lost one is still not called sure', async () => (await t.main()).includes('No confirmation'), 3000);
+    refuse = true; await page.locator('.write textarea').first().fill('/swarm messages'); await page.keyboard.press('Enter');
+    await t.until('the board says why it cannot be loaded', async () => { const text = await page.locator('#desk').innerText(); return text.includes(why) && text.includes('Cannot load the board'); }, 3000);
+    await page.locator('#desk').getByRole('button', { name: 'Close' }).first().click();
+    await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', { value: { writeText: async () => { throw Error('denied'); } }, configurable: true }));
+    const copy = page.getByRole('button', { name: 'Copy reply as Markdown' }).last(), drawn = () => copy.locator('svg').innerHTML(), before = await drawn();
+    await copy.evaluate((e) => e.click()); await sleep(200); const failed = await drawn(); await sleep(1700);
+    ok('a failed copy is seen on its button, for a moment', failed !== before && await drawn() === before);
+    return [home, f];
+  },
   /// A login clears the storage of the whole address. What was written in any tab stays.
   async twoTabs(browser) {
     const { home, f, t, pis, project } = await talking(browser, { together: true }); const { page } = t;
@@ -5828,6 +5847,9 @@ esac
     await t.until('a new diff resets marks but not the same-branch form', async () => (await dialog.textContent()).includes('+Different preview') && !await dialog.locator('.review-nav [aria-pressed=true]').count() && await subject.inputValue() === 'Keep this title');
     // Simulate the write and a new checkout without changing a branch or calling GitHub.
     const branchName = dialog.getByPlaceholder('oms/new-branch');
+    let asked = 0; const count = (d) => { asked++; d.dismiss(); };
+    page.on('dialog', count); await choose('Create & switch'); page.off('dialog', count);
+    ok('a branch without a name is not asked about: its field waits for one', !asked && await branchName.evaluate((e) => e === document.activeElement) && (await dialog.innerText()).includes('Fill in this field first.'), asked);
     await branchName.fill('oms/test-form');
     await page.route('**/studio', r => r.fulfill({ json: { output: 'Simulated branch switch' } }), { times: 1 });
     page.once('dialog', d => d.accept()); await choose('Create & switch');

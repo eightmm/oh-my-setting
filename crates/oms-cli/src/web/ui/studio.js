@@ -484,8 +484,11 @@ export function studio(project, page, draw, pin, compose, initialPath, transfer)
     }
     previous = data;
     const change = (question, data) => {
-      if (busy || !confirm(question)) return;
+      if (busy) return;
       const submitted = data.op === "branch" ? [name] : data.op === "commit" ? [subject] : [base, title, description];
+      const empty = submitted.find((input) => input !== description && !input.value.trim());
+      if (empty) { status.textContent = tr("Fill in this field first.", "이 칸을 먼저 입력하세요."); return empty.focus(); }
+      if (!confirm(question)) return;
       const values = submitted.map(input => input.value);
       run({ ...data, head }, ({ output }) => {
         submitted.forEach((input, i) => { if (input.value === values[i]) input.value = ""; });
