@@ -13,6 +13,9 @@ pub struct Jobs {
     /// Only this machine.
     #[arg(long, value_name = "NAME")]
     machine: Option<String>,
+    /// Read both live log tails once. Use an exact job/task ID, or running for a sole running job.
+    #[arg(long, value_name = "JOB", requires = "machine", conflicts_with_all = ["failed", "since", "gpus", "cpus", "memory_gb", "hours", "data", "build_cache", "command"])]
+    log: Option<String>,
     /// Only jobs that failed, timed out or broke.
     #[arg(long)]
     failed: bool,
@@ -83,6 +86,14 @@ pub async fn run(args: Jobs, json: bool) -> Result<ExitCode> {
         wait: Duration::from_secs(args.wait.max(1)),
         now: true,
     };
+    if let (Some(machine), Some(job)) = (ask.machine, args.log.as_deref()) {
+        let text = cluster::logs(&store, &cfg, machine, job, ask.wait).await?;
+        match json {
+            true => say!("{}", serde_json::json!({"text": text})),
+            false => say!("{text}"),
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let amounts = [args.gpus, args.cpus, args.memory_gb, args.hours];
     if args.data.is_some()
         || args.build_cache.is_some()

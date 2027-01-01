@@ -620,6 +620,8 @@ required step failed. It never excuses a failed batch script.
 ```bash
 oms jobs                            # every Slurm machine: what runs, waits, and ended in 24 h
 oms jobs --machine lab --failed --since 7d
+oms jobs --machine lab --log running  # once, if exactly one job is running
+oms jobs --machine lab --log 302_7    # or an exact live job, array task or part
 oms jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
 oms jobs --cpus 4 --build-cache build/CMakeCache.txt   # check the next remote copy
 oms jobs --gpus 2 --gpu-type "RTX 2080 Ti,A100"   # in order of preference
@@ -636,6 +638,17 @@ took the cancel stays in the record as `stopping`, as the job can go on for a wh
 [`oms web --control`](web.md#letting-it-act) stops one in the same way. Only the queue names a
 job's log file, and only for a few minutes after its end; a cluster without accounting shows no
 ended jobs and says so.
+
+For a training step or other live evidence, use `--log` (Pi: `oms_machines` with
+`machine` and `log` as strings). This asks the queue afresh, then reads stdout and
+separate stderr together over SSH, without waiting for exit or fetching results.
+It reports elapsed time, file sizes and modification times; a quiet, buffered or
+reused log is not proof of current progress. Each stream is bounded to the last
+32 KiB remotely and a redacted 4 KiB excerpt here. Only visible regular files of
+the login under the job directory, not links, are read. Missing or refused files
+are identified separately. If the program writes elsewhere, check its own log
+on the requested host with an authorized read-only command. Don't infer a step
+from a queue state or connection record.
 
 All machines are asked at once, each for at most 20 seconds (15 for the agent): the rest is shown
 while one is slow, with what it said last. An unreachable machine says nothing about its jobs.

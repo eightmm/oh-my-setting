@@ -956,8 +956,10 @@ mine)
 	# only for the last SINCE seconds.
 	queue
 	code=$?
-	if [ $code = 0 ]; then
-		if rows=$(quiet sacct -X -n -P --delimiter=$'\x1f' -u "$(id -un)" --starttime "now-$SINCE" --endtime now \
+	if [ $code = 0 ] && [ -n "$SINCE" ]; then
+		# Slurm 19 rejects now-N. Use the cluster's clock, not the controller's.
+		since=$(date -d "$SINCE seconds ago" +%FT%T) || since=now-$SINCE
+		if rows=$(quiet sacct -X -n -P --delimiter=$'\x1f' -u "$(id -un)" --starttime "$since" --endtime now \
 			-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName); then
 			say history
 			printf '%s\n' "$rows" | tail -n 3000
@@ -966,6 +968,34 @@ mine)
 		fi
 		[ -z "$NODES" ] || nodes
 	fi
+	say end $code
+	;;
+logs)
+	# Only files named by the live queue, below this job's working directory.
+	# One bad stream must not hide the other one.
+	code=1
+	for stream in stdout stderr; do
+		file=$OUT
+		[ "$stream" = stdout ] || file=$ERR
+		[ -n "$file" ] || continue
+		say "$stream"
+		if [[ $DIR != /* || $DIR == / || $file != "$DIR"/* || ${file#"$DIR"} == *'/.'* ]]; then
+			echo 'refused: not a visible file under the job directory'
+		elif [ ! -e "$file" ]; then
+			echo 'missing or inaccessible on this host'
+		elif [ ! -f "$file" ] || [ -L "$file" ]; then
+			echo 'refused: not a regular file or a link'
+		elif (
+			# Check and read the same open file, even if the job rotates it.
+			fd=/proc/self/fd/3
+			[[ -f $fd && -O $fd && $(realpath -e "$fd") == "$file" && $(stat -Lc %h "$fd") == 1 ]] || exit 1
+			stat -Lc '%s bytes, modified %y' "$fd" && tail -c 32768 <&3
+		) 3<"$file" 2>&1; then
+			code=0
+		else
+			echo 'refused or unreadable: check ownership, links and read permission'
+		fi
+	done
 	say end $code
 	;;
 tail)

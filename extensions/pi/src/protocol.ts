@@ -797,7 +797,7 @@ export interface Methods {
 	"machines.status": [{ cwd: string; refresh?: boolean; machine?: string }, { machines: Machine[]; work: Work[]; text: string; again_secs: number | null }];
 	/** The user's own Slurm jobs on every cluster, also those OMS did not submit; only read. */
 	"machines.jobs": [
-		{ machine?: string; failed?: boolean; since_secs?: number; refresh?: boolean },
+		{ machine?: string; log?: string; failed?: boolean; since_secs?: number; refresh?: boolean },
 		{ clusters: { name: string; status: string; detail: string | null }[]; jobs: unknown[]; text: string },
 	];
 	/** Where a job of `cwd` with these needs could go, as observations; `data` is SET@VERSION. */

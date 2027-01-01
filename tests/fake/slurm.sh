@@ -78,7 +78,7 @@ squeue)
 		printf '%s\037' "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "$(cat "$id.errors" 2>/dev/null || echo "$dir/slurm-%j.out")" "a job"
 		echo
 	done
-	printf 'broken\nname\n'
+	[ -e clean.queue ] || printf 'broken\nname\n'
 	;;
 sacct)
 	case " $* " in *" -o JobID,Start,Submit,State "*)
