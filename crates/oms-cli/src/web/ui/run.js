@@ -315,7 +315,7 @@ export function runView(id, asked, draw, here, visitSession) {
       if (here) return;
       const mine = position = { y };
       // Who moves while the data is on its way is not pulled back.
-      if (y != null) for (const kind of MOVES) addEventListener(kind, () => { if (position === mine) position = null; }, { once: true, capture: true, passive: true });
+      if (y != null) for (const kind of MOVES) addEventListener(kind, () => { mine.moved = true; }, { once: true, capture: true, passive: true });
     },
     placed() { if (output?.loaded && output.atEnd && tab() === "output") output.bottom(); },
     title: () => (body ? `${words(body.run.action)} ${id}` : id),
@@ -416,7 +416,7 @@ export function runView(id, asked, draw, here, visitSession) {
           if (place && !output.loaded && !output.error) return;
           const coming = tab() === "changes" && body.run.patch && use(`${path}/patch`);
           if (coming && !coming.data && !coming.error) return;
-          scrollTo(0, position.y);
+          if (!position.moved) scrollTo(0, position.y);
         } else {
           const content = main.querySelector(".one .main");
           if (!asked) scrollTo(0, 0);

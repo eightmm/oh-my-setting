@@ -3604,6 +3604,15 @@ esac
       ok(`${name}: who moves is not pulled back`, Math.abs(await y() - want) > 3, `${want} ${await y()}`);
       await page.unroute("**/api/v1/**");
     }
+    // The output of a run opens at its end, but not for somebody who came back to a place in it.
+    const long = Array.from({ length: 400 }, (_, i) => `line ${i}`).join("\n");
+    await page.route("**/runs/*/output*", async (r) => { await sleep(700); await r.fulfill({ json: { next: long.length, text: long } }).catch(() => {}); });
+    await t.go(`#/run/${ids.patch}/output`);
+    await t.until("the output is long", async () => await most() > 800);
+    await page.evaluate(() => scrollTo(0, 300)); await t.until("its place is noted", async () => page.evaluate(() => history.state?.y === 300));
+    await page.reload(); await page.waitForSelector("#main h1"); await page.keyboard.press("Shift");
+    await t.until("the output is there again", async () => await most() > 800); await sleep(300);
+    ok("who moves while it loads is not taken to its end", await y() < 400, `${await y()} of ${await most()}`);
     return [home, f];
   },
 
