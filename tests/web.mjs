@@ -4092,12 +4092,19 @@ test("changing panels drops unsent keys and stale views cannot revive a revoked 
 test("a panel asks nothing while hidden or closed, and close forgets the terminal", async (t) => {
   const { view, page, open, type, hide } = panel(t);
   await open();
-  type("secret");
+  type("make test\r");
   hide();
+  await until("what was typed before is still sent", () => sent.at(-1).data === "make test\r");
   const before = sent.length;
   await new Promise((r) => setTimeout(r, 2100));
   view.close();
   assert.deepEqual([sent.length, view.keys, view.pane, page()], [before, "", null, null]);
+  // Closed while nobody looked, it reads again when it is opened later.
+  await new Promise((r) => setTimeout(r, 1000));
+  document.visibilityState = "visible";
+  await open();
+  const opened = sent.length;
+  await until("it reads the screen again", () => sent.length > opened + 1);
 });
 
 test("Agents uses just the visible session page, including on a read-only login", async (t) => {

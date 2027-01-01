@@ -655,8 +655,11 @@ class Place {
     this.look();
     if (detached) this.follow = false;
     if (this.follow || this.hidden) return () => {};
-    const anchor = this.anchor();
-    if (anchor) this.track(anchor);
+    // On a narrow page the pinned code stands below the messages. Who reads it holds on to it.
+    const code = !this.pane && this.code?.closest(".code-dock"), top = code && code.getBoundingClientRect().top;
+    const reads = code && top < this.size / 2 && top >= this.list.getBoundingClientRect().bottom;
+    const anchor = reads ? { el: code, top } : this.anchor();
+    if (anchor && !reads) this.track(anchor);
     // Within the live reply no row holds the place. Its entry ends where it ended, whatever was cut above.
     const live = !anchor && this.now.querySelector(".report");
     const end = live && live.getBoundingClientRect().bottom, tail = live && this.list.lastElementChild;
@@ -1429,7 +1432,9 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const group = pane ?? split;
     studio(project, label, draw, group ? null : (path, text) => {
       if (!valid()) return;
-      dock = { path, code: codePreview(path, text), project }; draw();
+      dock = { path, code: codePreview(path, text), project };
+      draw(true);
+      document.querySelector(".code-dock")?.scrollIntoView({ block: "nearest" });
     }, (text) => valid() && writable() && !box.way && !box.composing && !box.dictating && box.addPrompt(text, "Diff"), initialPath, group && (text => { if (valid() && writable()) group.handoff(text); }));
   }
   const canResumeDocs = () => !closed && !pane && (!split || split.solo()) && row && !error && !row.twice && side.pendingDocs;
@@ -1708,8 +1713,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (box.way || box.dictating || hidden === text || !text.includes("@")) return [];
     const match = /(?:^|\s)@([^\s@]{0,160})$/.exec(text);
     if (!match || (box.el && box.el.selectionEnd !== text.length)) return [];
-    const query = match[1].toLowerCase();
-    return [...new Set([...paths.keys(), ...localFiles.keys()])].filter((s) => s.toLowerCase().includes(query)).slice(0, 8);
+    const query = desk.searchText(match[1]);
+    return [...new Set([...paths.keys(), ...localFiles.keys()])].filter((s) => desk.searchText(s).includes(query)).slice(0, 8);
   }
   function complete(name) {
     if (!references().includes(name)) return;
@@ -2518,6 +2523,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     watches: () => `session=${encodeURIComponent(split?.selected()?.id ?? id)}`,
     render() {
       // The place of the reader is taken now and set right once all of it is drawn.
+      place.code = dock?.code;
       held = place.hold(apart);
       const came = coming;
       coming = [];

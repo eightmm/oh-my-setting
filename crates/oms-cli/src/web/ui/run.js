@@ -131,6 +131,8 @@ function happened(e) {
 /// The event log, newest first. It is asked for what comes after the last one known.
 class Activity {
   constructor(id, changed) {
+    this.id = id;
+    this.standing = null; // the rows that the page has: what happened does not change
     this.path = (after) => `/runs/${encodeURIComponent(id)}/events?after=${after}&limit=${EVENTS}`;
     this.changed = changed;
     this.items = null;
@@ -166,14 +168,21 @@ class Activity {
       this.items = [...events.filter((e) => e.seq < first), ...this.items];
     });
   }
+  drawn(main) {
+    const of = main.querySelector("ol.log")?.dataset.key;
+    this.standing = of === this.key() ? { of, first: this.items[0].seq, last: this.items.at(-1).seq } : null;
+  }
+  key() { return `log ${this.id} ${document.documentElement.lang}`; }
   render(seq) {
     this.sync(seq);
     const again = h("button", { type: "button", onclick: () => { this.error = null; this.changed(); } }, tr("Try again", "다시 시도"));
     const failed = this.error && h("div.failed", null, note("bad", tr("Could not load the activity: ", "활동을 불러오지 못했습니다: "), this.error.message, "."), again);
     if (!this.items) return failed || h("p.note.quiet", { role: "status" }, tr("Loading\u2026", "불러오는 중\u2026"));
     if (!this.items.length) return failed || empty(tr("Nothing has been recorded yet.", "아직 기록이 없습니다."));
-    return [failed, h("ol.log", null, this.items.toReversed().map((e) => h("li", { "data-key": e.seq },
-      h("time", { title: stamp(e.at) }, stamp(e.at).slice(11)), h("div", null, happened(e))))),
+    const key = this.key(), { of, first, last } = this.standing ?? {};
+    const there = (e) => of === key && e.seq >= first && e.seq <= last;
+    return [failed, h("ol.log", { "data-key": key }, this.items.toReversed().map((e) => h("li", { "data-key": e.seq, "data-slot": "event" },
+      there(e) ? null : [h("time", { title: stamp(e.at) }, stamp(e.at).slice(11)), h("div", null, happened(e))]))),
     this.items[0].seq > 1 && h("button", { type: "button", onclick: () => this.earlier() }, tr("Show earlier", "이전 내용 보기"))];
   }
 }
@@ -373,6 +382,7 @@ export function runView(id, asked, draw, here, visitSession) {
     /// What keeps its own nodes is put in after the draw.
     drawn(main) {
       standing = main.querySelector('[data-slot="report"]')?.dataset.key;
+      activity.drawn(main);
       files.drawn(main);
       worker.drawn(main);
       const root = body && ["activity", "output"].includes(tab())

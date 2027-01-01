@@ -464,6 +464,7 @@ export class Console {
       keepPanel(this.layout, { open: false, tab: this.savedTab, expanded: false });
     }
     this.open = this.expanded = false;
+    this.leaving = 0;
     if (told) this.rememberWidth?.();
     this.unsplit();
     this.run?.view.close();
@@ -703,19 +704,34 @@ export class Console {
     if (!visible()) {
       this.previewScreen?.(null);
       clearTimeout(this.timer);
-      this.keys = "";
       this.idle = 0;
-      this.insert = this.clip = this.wheel = null;
+      this.clip = this.wheel = null;
+      // What was typed before leaving, such as the Enter of a command, is still sent. A paste that
+      // waits is not, nor what was typed after it.
+      this.unsent = Boolean(this.insert);
+      if (this.insert) { this.keys = this.keys.slice(0, this.insert.at); this.insert = null; }
+      if (!this.pane || this.error || this.past) this.keys = "";
+      if (this.keys) { this.leaving = performance.now() + 3000; this.schedule(); }
       this.chooseFirst = false;
       if (this.past) { this.past = null; this.draw(); }
     }
-    else if (this.tab !== "terminal" || !this.error || this.passing) this.read();
+    else {
+      if (this.unsent || (!this.awake && this.keys)) {
+        this.keys = ""; this.unsent = false;
+        this.pasteHint(tr("Your last input was not sent before you left.", "나가기 전 마지막 입력은 전송되지 않았습니다."));
+      }
+      this.leaving = 0;
+      if (this.tab !== "terminal" || !this.error || this.passing) this.read();
+    }
   }
+
+  /// Seen, or left so lately that typed keys may still go.
+  get awake() { return this.leaving ? performance.now() < this.leaving : visible(); }
 
   /// The next look, if there is something to look at. A failure ends it until the user asks.
   schedule(answered = false) {
     clearTimeout(this.timer);
-    if (!this.open || !visible() || this.flight) return;
+    if (!this.open || !this.awake || this.flight || (this.leaving && !this.keys)) return;
     if (this.tab !== "terminal") {
       if (this.run) this.timer = setTimeout(() => this.read(), EVERY);
     } else if (this.error && this.passing) {
@@ -733,7 +749,7 @@ export class Console {
   async request(send, took, failed) {
     const { epoch, tab } = this;
     if (this.flight) await this.flight;
-    if (epoch !== this.epoch || this.flight || tab !== this.tab || !visible()) return;
+    if (epoch !== this.epoch || this.flight || tab !== this.tab || !this.awake) return;
     clearTimeout(this.timer);
     this.flight = send().then((value) => [value], (error) => [null, error]);
     const [value, error] = await this.flight;
@@ -847,7 +863,7 @@ export class Console {
       }, (message) => this.pasteHint(message), (lines, x, y) => this.scroll(lines, x, y));
       if (this.frame) this.display.paint(this.frame);
       if (!this.passive && !elsewhere) this.display.focus();
-    }).catch(() => { if (slot === this.slot) this.warn(tr("Could not load the terminal. Close and reopen the panel.", "터미널을 불러오지 못했습니다. 패널을 닫고 다시 여세요.")); });
+    }).catch(() => { if (slot === this.slot) this.warn(tr("Could not load the terminal. Reload the page.", "터미널을 불러오지 못했습니다. 페이지를 새로고침하세요.")); });
   }
 
   // The live screen is a snapshot, not an append-only stream. Read tmux history only on demand.
@@ -938,7 +954,7 @@ export class Console {
   }
 
   read(acknowledged = false) {
-    if (!this.open || this.flight || this.busy || !visible()) return;
+    if (!this.open || this.flight || this.busy || !this.awake) return;
     if (this.tab !== "terminal") {
       if (this.run && live(use(`/runs/${encodeURIComponent(this.run.id)}`).data?.run ?? {})) this.run.view.event("output", { id: this.run.id });
       return this.schedule();
@@ -989,6 +1005,7 @@ export class Console {
     }, (e) => {
       if (e.status === 404) {
         this.forget(); // Refresh the live shell list, never replace an exited process automatically.
+        this.hint = tr("That shell has ended.", "그 셸은 끝났습니다.");
         this.draw();
       } else if (e.status === 403) {
         this.forget();
@@ -1094,7 +1111,9 @@ export class Console {
     if (pane && pane === this.pane && !this.error) return this.display?.focus();
     const reconnect = this.reconnect;
     this.reconnect = null;
+    const hint = slot ? null : this.hint; // a new list does not take away why it is asked for
     this.forget(this.shells);
+    this.hint = hint;
     this.passive = passive;
     if (discover) {
       this.chooseFirst = true;
@@ -1262,7 +1281,7 @@ export class Console {
     doc.page.append(note("quiet", tr("Loading…")));
     this.pending++;
     try {
-      const [{ report }, data] = await Promise.all([import("./report.js"), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
+      const [{ report }, data] = await Promise.all([import("./report.js").catch(() => { throw Error(tr("The viewer could not be loaded. Reload the page.", "보기 도구를 불러오지 못했습니다. 페이지를 새로고침하세요.")); }), post("/report", { id: file.id }, { "X-OMS-Act": "1" })]);
       if (!this.reports.includes(doc)) return;
       if (data.name !== file.name || data.kind !== file.kind || typeof data.text !== "string") throw Error(tr("Unexpected report response.", "보고서 응답이 올바르지 않습니다."));
       // A .md in artifacts is a text receipt, not a restorable docs tab.
