@@ -10,6 +10,7 @@ export const stream = { state: "off" };
 let source = null;
 let timer = 0;
 let silence = 0;
+let beats = false; // an older server does not say so
 let wanted = null; // what is watched, `run=ID` or `session=ID`, "" for nothing; null while no stream may be open
 let opened = null;
 let told = () => {};
@@ -37,11 +38,11 @@ function open() {
   set("connecting");
   const mine = new EventSource(`/api/v1/stream${wanted ? `?${wanted}` : ""}`);
   source = mine;
-  let beats = false; // an older server does not say so
   const heard = () => {
     clearTimeout(silence);
     if (beats) silence = setTimeout(open, SILENT);
   };
+  heard(); // also one that is never opened
   mine.addEventListener("beat", () => {
     if (source !== mine) return;
     beats = true;
@@ -50,12 +51,13 @@ function open() {
   mine.onopen = () => {
     if (source !== mine) return;
     set("open");
+    heard();
     // Something may have changed while there was no stream.
     told("reset", {});
   };
   mine.onerror = () => {
     if (source !== mine) return;
-    clearTimeout(silence); // the browser knows
+    heard();
     set("connecting");
     told("broken", {});
     // The browser itself tries again unless it closed the stream, as after an error status.
