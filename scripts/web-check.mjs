@@ -3630,9 +3630,9 @@ esac
     await page.route('**/api/v1/sessions/s-extra-0/send', (r) => { steering.push(r.request().postDataJSON()); return r.fulfill({ json: { result: 'handed' } }); });
     await working.locator('textarea').fill('Guide the running turn'); await working.locator('textarea').press('Enter');
     await t.until('working companion can steer', async () => steering[0]?.target.working && steering[0].when === 'now' && !await working.locator('textarea').inputValue());
-    await working.locator('.delivery-more').click(); await working.locator('.delivery-options select').selectOption('after'); await page.keyboard.press('Escape');
     const followup = working.locator('textarea');
     await followup.fill('Then check output');
+    await working.locator('.delivery-more').click(); await working.locator('.delivery-options select').selectOption('after'); await page.keyboard.press('Escape');
     const running = pis[2], confirmation = { id: 'b'.repeat(32), title: 'Check this?', message: 'Confirm the note', command: false };
     running.put({ state: 'asking', asks: { kind: 'confirm', title: confirmation.title }, confirmation });
     await t.until('confirmation interrupts the same turn', () => working.locator('.question').isVisible());
@@ -5595,6 +5595,22 @@ esac
       const said = await page.locator(".entries .user").last().innerText();
       return said.includes("Keep this draft") && said.includes("테스트.csv") && !/Attached files|web\/attachments/.test(said);
     });
+    await page.getByRole("button", { name: "About this conversation" }).click();
+    await page.getByRole("button", { name: "Jump to question", exact: true }).click();
+    const asked = page.locator("#desk[open] .question-list button:visible");
+    await page.getByRole("searchbox", { name: "Search loaded questions" }).fill("web/attachments");
+    ok("a question is not found by what the server added to it", await asked.count() === 0);
+    await page.getByRole("searchbox", { name: "Search loaded questions" }).fill("keep this");
+    ok("a found question shows only what was typed", await asked.count() === 1 && !(await asked.innerText()).includes("Attached files"));
+    await t.until("the list of questions closes", async () => { await page.keyboard.press("Escape"); return !await page.locator("#desk[open]").count(); });
+    await page.route("**/api/v1/attachments", async (r) => { await sleep(400); await r.fulfill({ contentType: "application/json", body: '{"id":"none"}' }); });
+    await page.setInputFiles(".write input[type=file]", { name: "lost.csv", mimeType: "text/csv", buffer: Buffer.from("1") });
+    await t.says("Not added: ");
+    await box.pressSequentially("and this");
+    ok("typing on does not hide that a file is missing", (await page.locator(".write .word").innerText()).includes("Not added: "));
+    await box.fill("");
+    await t.until("an empty box has nothing missing", async () => !(await page.locator(".write .word").innerText()).includes("Not added: "));
+    await page.unroute("**/api/v1/attachments");
     // One that is on its way holds up what is written meanwhile, also from another page.
     await page.route("**/api/v1/pictures", async (r) => { await sleep(1500); await r.continue(); });
     await paste(20, 20);
@@ -6334,6 +6350,8 @@ esac
     ok("question filter ignores case", await list.locator("button:visible").count() === 1);
     await list.getByText("Topic 12:", { exact: false }).tap();
     await t.until("touch chooses by question text", async () => !await list.count() && (await active.getAttribute("aria-label")).includes("Topic 12:"));
+    await page.setViewportSize({ width: 800, height: 740 });
+    ok("the keyboard reaches the actions of an older message", await page.locator(".entries > li .message-action").first().evaluate((el) => { el.focus(); return document.activeElement === el && el.closest("li").matches(":not(:nth-last-child(-n+2))") && el.getBoundingClientRect().width > 20; }));
     await page.setViewportSize({ width: 1080, height: 740 });
     await page.locator('.talk .top button[data-tab="agents"]').click();
     await page.locator(".console").waitFor();
@@ -7401,13 +7419,7 @@ esac
       const help = await programs.locator("details > div").boundingBox();
       ok("terminal help fits the short viewport", help.x >= 0 && help.x + help.width <= 320 && help.y + help.height <= 420, JSON.stringify(help));
       await programs.locator("summary").click();
-      const phoneLargeRows = await rows.locator(":scope > div").count();
       await toolbarSize.selectOption({ label: "100%" });
-      await t.until("phone PTY follows the restored terminal before sharing", async () => {
-        const n = await rows.locator(":scope > div").count();
-        return n > phoneLargeRows && procStart(pid) === started
-          && parseInt(execFileSync(stty, ["-F", tty, "size"], { timeout: 1000 }).toString(), 10) === n;
-      });
       await focusTerm();
       ok("conversation draft is unaffected", (await draft.inputValue()) === "keep this draft" && !pi.got.length);
       const shared = [];

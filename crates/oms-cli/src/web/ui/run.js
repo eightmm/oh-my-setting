@@ -2,7 +2,7 @@
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
-import { agentModel, command, decision, empty, facts, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, state, tell, title, to, took, tokens, unheard } from "./parts.js";
+import { agentModel, command, decided, decision, empty, facts, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, state, tell, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, Opening, button, undecided } from "./act.js";
 import { Box, draftWarning, handoff, manageDrafts } from "./box.js";
 import { markdown } from "./md.js";
@@ -18,8 +18,6 @@ const list = (items) => items?.length ? h("ul.plain", null, items.map((i) => h("
 const at = (t) => (typeof t === "number" ? h("time", { title: age(t) }, stamp(t)) : null);
 const runs = (ids) => ids?.length ? ids.map((id) => [h("a", { href: to.run(id) }, h("code", null, id)), " "]) : null;
 
-const DECIDED = { accepted: "승인됨", rejected: "거절됨", applied: "적용됨", "partly applied": "일부 적용됨", "patch not decided": "패치 미판정", "partial patch": "부분 패치" };
-const decided = (run) => decision(run)?.split(", ").map((word) => tr(word, DECIDED[word])).join(", ");
 const checkFailed = (run) => run.verified && !run.verified.passed && !run.verify_pending;
 const exit = (code) => tr(` exit ${known(code)} `, ` 종료 코드 ${known(code)} `);
 const printed = (v) => [v.hint && h("p", null, v.hint),

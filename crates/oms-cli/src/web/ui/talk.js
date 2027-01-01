@@ -789,7 +789,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function questionsAt(index) {
     const questions = [...list.items.values()].filter(({ e }) => e.kind === "user");
-    const texts = questions.map(({ e }) => desk.searchText(e.text));
+    const texts = questions.map(({ e }) => desk.searchText(typed(e.text).text));
     let query = "";
     const buttons = questions.map(({ e, parts }, i) => {
       const item = desk.rawTool([h("span", null, String(i + 1)), h("span", null, questionText(e))], () => {
@@ -812,7 +812,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         if (b.hidden) return;
         found++;
         const { e } = questions[i];
-        b.lastChild.replaceWith(h("span", null, query ? desk.excerpt(e.text, at, query.length) : questionText(e)));
+        b.lastChild.replaceWith(h("span", null, query ? desk.excerpt(typed(e.text).text, at, query.length) : questionText(e)));
       });
       empty.hidden = found !== 0;
       total.textContent = query ? `${found} / ${buttons.length}` : `${buttons.length} ${desk.tr("loaded")}`;
@@ -1475,7 +1475,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (dialog.open || !row || side.covers) return;
     const kinds = { user: desk.tr("You"), assistant: "Pi", summary: desk.tr("Summary") };
     const messages = [...list.items.values()].reverse().filter(({ e }) => Object.hasOwn(kinds, e.kind) && e.text.trim())
-      .map(({ e }) => ({ e, lower: desk.searchText(e.text) }));
+      .map(({ e }) => { const text = e.kind === "user" ? typed(e.text).text : e.text; return { e, text, lower: desk.searchText(text) }; });
     let hits;
     const owner = paneLabel();
     const total = h("small", { role: "status" });
@@ -1492,9 +1492,9 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         total.textContent = desk.tr(`${count(hits.length)} of ${count(messages.length)} loaded`, `불러온 ${count(messages.length)}건 중 ${count(hits.length)}건`);
         return hits;
       },
-      render({ e, lower }, query) {
+      render({ e, text, lower }, query) {
         return h("span.hit", null, h("small", null, kinds[e.kind], " · ", clock(e.at), e.cut ? " · preview" : ""),
-          h("span", null, desk.excerpt(e.text, lower.indexOf(query), query.length)));
+          h("span", null, text ? desk.excerpt(text, lower.indexOf(query), query.length) : questionText(e)));
       },
       open({ e }, query) {
         const item = list.items.get(e.id);

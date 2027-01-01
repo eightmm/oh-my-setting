@@ -619,7 +619,9 @@ export function agentModel(run) {
     served && model && model !== served && h("span.agent-selected.quiet", null, tr(`Selected: ${model}`, `선택한 모델: ${model}`)));
 }
 
-export const patchLabel = run => run.undecided ? tr("patch to review") : decision(run);
+const DECIDED = { accepted: "승인됨", rejected: "거절됨", applied: "적용됨", "partly applied": "일부 적용됨", "patch not decided": "패치 미판정", "partial patch": "부분 패치" };
+export const decided = (run) => decision(run)?.split(", ").map((word) => tr(word, DECIDED[word])).join(", ");
+export const patchLabel = run => run.undecided ? tr("patch to review") : decided(run);
 export function runRow(run) {
   const isCommand = command(run);
   const said = patchLabel(run);
@@ -631,7 +633,7 @@ export function runRow(run) {
   ];
   return line("a.row.run", { href: to.run(run.id), "data-key": run.id }, {
     text: [run.name ? h("b", null, `${first(run.name)}: `) : "", first(run.task) || tr("no task text", "작업 설명 없음")],
-    meta: [who, known(run.action), took(run) ?? tr("not started", "시작 전"), said && h("span.did", null, tr(said)),
+    meta: [who, known(run.action), took(run) ?? tr("not started", "시작 전"), said && h("span.did", null, said),
       !isCommand && run.activity && runStatus(run) !== "succeeded" && h("span.last", null, live(run) ? "" : tr("Last: ", "마지막: "), first(run.activity))],
     side: [outcome(run), h("span.age", null, when(run.finished_at ?? run.created_at))],
   });

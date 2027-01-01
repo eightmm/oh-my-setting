@@ -585,6 +585,7 @@ export class Box {
     const room = Math.max(0, PICTURES - (r.pictures?.length ?? 0) - this.adding);
     const now = Array.from({ length: Math.min(room, files.length) }, (_, i) => files[i]);
     r.said = now.length < files.length ? tr(`At most ${PICTURES} attachments go with one message.`, `메시지 하나에 첨부는 ${PICTURES}개까지입니다.`) : null;
+    this.missed = r.said;
     if (now.length) adding.set(this.key, this.adding + now.length);
     this.draw();
     // One after the other: a phone has little memory.
@@ -597,7 +598,7 @@ export class Box {
           r.pictures = [...(r.pictures ?? []), item];
           r.put = r.id = null;
         }
-      } catch (e) { r.said = tr(`Not added: ${sentence(e.message)}.`, `첨부하지 못했습니다: ${sentence(e.message)}.`); }
+      } catch (e) { r.said = tr(`Not added: ${sentence(e.message)}.`, `첨부하지 못했습니다: ${sentence(e.message)}.`); this.missed = r.said; }
       if (this.adding <= 1) adding.delete(this.key);
       else adding.set(this.key, this.adding - 1);
       if (kept.get(this.key) === r) keep(this.key);
@@ -738,7 +739,8 @@ export class Box {
             r.draft = e.target.value;
             // Other words are another message.
             r.id = null;
-            r.said = null;
+            // A file that is missing stays told while there is a draft to send without it.
+            if (!r.draft || r.said !== this.missed) r.said = null;
             keep(this.key);
             this.draw();
           },
