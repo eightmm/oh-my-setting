@@ -742,6 +742,14 @@ start, excluding queue time. A correction to a completed run supersedes the
 previous row even if the corrected completion time falls outside the window.
 A successful exit is not a review verdict or an adopted patch.
 
+For repeated route previews a core keeps at most one aggregate of up to 256
+routes, not the rows or a choice. Action, access mode, task kind, clock second
+and the identity, timestamps and lengths of both log generations must match.
+A failed read or change during collection prevents saving the aggregate. This
+never supplies a provider status, a launch decision or a request balance.
+A named model preview can include `worker_cost_28d`, historical worker usage,
+not a quote for a new task or the cost of the main model's review.
+
 [Request usage](providers.md#usage-of-one-request) is a separate reading of the
 same files. Pi assigns a `request_root` at the user or scheduled prompt. The
 first turn also gives a cold core up to 750 ms to advertise `usage.turn`, so

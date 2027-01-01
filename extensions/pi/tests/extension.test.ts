@@ -1135,7 +1135,10 @@ run("route preview is read-only and a worker must match the requested route", as
 	const compact = body(await r.tool("oms_status", { about: "routes", route: { action: "ask", task: "again", provider: request.provider } }));
 	assert.match(compact, /gpt-9-sol .*task-tested .*28d action_mode: 1\/1 ran/);
 	assert.match(compact, /1 without confirmed model/);
-	assert.doesNotMatch(compact, /\d+\/\d+ adopted/);
+	assert.doesNotMatch(compact, /\d+\/\d+ adopted|worker_cost_28d/);
+	const detail = body(await r.tool("oms_status", { about: "routes", route: request }));
+	assert.match(detail, /"worker_cost_28d":"28d: n=1 \(small sample\)[^"]*median input 10 tokens/);
+	assert.doesNotMatch(preview, /worker_cost_28d/);
 	assert.equal(r.calls().length, 1);
 });
 
@@ -1916,6 +1919,8 @@ test("the status asks for this session's runs by session, so other sessions cann
 	let tool: { execute(...args: unknown[]): Promise<{ content: { text: string }[] }> } | undefined;
 	const pi = { on() {}, registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;
 	const lists: (string | undefined)[] = [];
+	const windows = [{ id: "weekly", used_percent: 98.5, resets_at: null as number | null }];
+	let observed_at = Date.now() / 1000;
 	let unread = false;
 	let unreachable = false;
 	let registered: boolean | undefined = true;
@@ -1927,7 +1932,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 				lists.push(p.session);
 				return { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) };
 			}
-			if (method === "providers.list") return { providers: [{ id: "codex", provider: "codex", program: "codex", auth: "ok", billing: "subscription", state: "exhausted", quota: { observed_at: Date.now() / 1000, windows: [{ id: "weekly", used_percent: 98.5, resets_at: null }] } }] };
+			if (method === "providers.list") return { providers: [{ id: "codex", provider: "codex", program: "codex", auth: "ok", billing: "subscription", state: "exhausted", quota: { observed_at, windows } }] };
 			if (method === "machines.status" && unreachable) throw new Error("/secret/config: invalid");
 			if (method === "machines.status") return { machines: [], work: [] };
 			if (method === "goal.get" && unread) throw new Error("its file cannot be read");
@@ -1949,6 +1954,17 @@ test("the status asks for this session's runs by session, so other sessions cann
 	const short = (await tool?.execute("c", {}, undefined, undefined, ctx))?.content[0]?.text ?? "";
 	assert.equal(short, text);
 	assert.deepEqual(lists, [undefined]);
+	// Three exhausted but reset windows may not hide the remaining constraint.
+	windows.push(...[0, 1, 2].map(resets_at => ({ id: "old", used_percent: 100, resets_at })));
+	const now = async () => (await tool?.execute("c", {}, undefined, undefined, ctx))!.content[0]!.text;
+	assert.equal(await now(), text);
+	windows[0]!.resets_at = 1;
+	assert.match(await now(), /codex: usage unknown, refresh needed$/);
+	windows[0]!.resets_at = null;
+	observed_at -= 3600;
+	assert.match(await now(), /codex: usage unknown, refresh needed$/);
+	windows[0]!.id = "reached:daily";
+	assert.match(await now(), /blocked: Codex reports daily, reset unknown/);
 	// The goal as the core keeps it, in one line.
 	const projection = { buildSessionProjection: () => ({ messages: [] }) };
 	const recapped = async () => (await tool?.execute("c", { about: "recap" }, undefined, undefined, { ...ctx, sessionManager: { ...ctx.sessionManager, ...projection } }))?.content[0]?.text ?? "";

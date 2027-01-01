@@ -274,14 +274,17 @@ pub(crate) fn pass_on(store: &Store, id: &str, session: &str) -> Result<()> {
     Ok(file.set_len(line.len() as u64)?)
 }
 
-/// Runs that have ended and whose end this session is still to be told, the first ones first.
-pub(crate) fn news(store: &Store, session: &str) -> Vec<Record> {
-    let mut all = Vec::new();
-    for entry in std::fs::read_dir(store.remote())
+fn marks(store: &Store) -> impl Iterator<Item = std::fs::DirEntry> {
+    std::fs::read_dir(store.remote())
         .into_iter()
         .flatten()
         .flatten()
-    {
+}
+
+/// Runs that have ended and whose end this session is still to be told, the first ones first.
+pub(crate) fn news(store: &Store, session: &str) -> Vec<Record> {
+    let mut all = Vec::new();
+    for entry in marks(store) {
         let name = entry.file_name();
         let id = name.to_str().and_then(|n| n.strip_suffix(".tell"));
         let Some(id) = id.filter(|id| plain_id(id)) else {
@@ -290,11 +293,16 @@ pub(crate) fn news(store: &Store, session: &str) -> Vec<Record> {
         let Ok(file) = File::open(entry.path()) else {
             continue;
         };
-        all.extend(untold(store, id, &file, session));
+        if let Some(r) = untold(store, id, &file, session) {
+            // Keep only this page in memory. The other marks stay for the next pass.
+            let at =
+                all.partition_point(|a: &Record| (a.started_at, &a.id) < (r.started_at, &r.id));
+            if at < MOST_NEWS {
+                all.insert(at, r);
+                all.truncate(MOST_NEWS);
+            }
+        }
     }
-    all.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
-    // The rest once these were told.
-    all.truncate(MOST_NEWS);
     all
 }
 
@@ -302,13 +310,15 @@ pub(crate) fn news(store: &Store, session: &str) -> Vec<Record> {
 /// lock: a client that just showed the end removes the mark before it lets go.
 pub(super) fn untold(store: &Store, id: &str, file: &File, session: &str) -> Option<Record> {
     file.try_lock().ok()?;
-    if whose(file)? != session {
-        return None;
-    }
-    let record = load(store, id).ok().filter(|r| !r.live())?;
-    // Its named results come right after, unless its machine went away: that is told too.
-    let soon = collected(store, &record) == Some(Collected::None);
-    (!soon || record.seen_at < crate::now() - RESULTS).then_some(record)
+    let record = whose(file).filter(|s| s == session).and_then(|_| {
+        let record = load(store, id).ok().filter(|r| !r.live())?;
+        // Its named results come right after, unless its machine went away: that is told too.
+        let soon = collected(store, &record) == Some(Collected::None);
+        (!soon || record.seen_at < crate::now() - RESULTS).then_some(record)
+    });
+    // A child forked during the scan can hold the descriptor until exec.
+    let _ = file.unlock();
+    record
 }
 
 /// How a run ended, for its session, and what more is known of that. One that somebody else
@@ -347,35 +357,32 @@ pub struct Followed {
 /// Every run that was started or attached and is not settled. Drops the marks of those that
 /// are. It connects to nothing.
 pub fn followed(store: &Store) -> Vec<Followed> {
+    let mut all: Vec<_> = scan(store).collect();
+    all.sort_by(|a, b| a.id.cmp(&b.id));
+    all
+}
+
+fn scan(store: &Store) -> impl Iterator<Item = Followed> {
     let cfg = std::cell::LazyCell::new(|| {
         Paths::from_env().and_then(|paths| Config::for_machines(&paths))
     });
-    let mut all = Vec::new();
-    for entry in std::fs::read_dir(store.remote())
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
+    marks(store).filter_map(move |entry| {
         let name = entry.file_name();
-        let Some(id) = name.to_str().and_then(|n| n.strip_suffix(".follow")) else {
-            continue;
-        };
+        let id = name.to_str()?.strip_suffix(".follow")?;
         if !plain_id(id) || matches!(store.known(id), Ok(None)) {
             // A start writes its mark first and its record right after.
             if store::age(&entry).is_none_or(|age| age > STARTS) {
                 revoke(store, id);
                 heard(store, id);
             }
-            continue;
+            return None;
         }
         // One that cannot be read now may be read later.
-        let Ok(record) = load(store, id) else {
-            continue;
-        };
+        let record = load(store, id).ok()?;
         let (live, owed) = (record.live(), retry_in(store, &record));
         if !live && owed.is_none() {
             revoke(store, id);
-            continue;
+            return None;
         }
         let held = || {
             let file = File::options().write(true).open(file(store, id));
@@ -395,16 +402,14 @@ pub fn followed(store: &Store) -> Vec<Followed> {
                 }
             }
         };
-        all.push(Followed {
+        Some(Followed {
             id: record.id,
             machine: record.machine,
             next_secs,
             why,
             live,
-        });
-    }
-    all.sort_by(|a, b| a.id.cmp(&b.id));
-    all
+        })
+    })
 }
 
 /// In how many seconds a run is asked for, and what is wrong with its machine meanwhile; or
@@ -500,7 +505,15 @@ fn unheard(name: &str, again: &str) -> String {
 
 /// Seconds to the soonest look at any of them; none when nothing waits.
 pub fn next(store: &Store) -> Option<i64> {
-    followed(store).iter().filter_map(|f| f.next_secs).min()
+    // The first due run wakes the timer. Recovery still rechecks every grant.
+    let mut next = None;
+    for secs in scan(store).filter_map(|run| run.next_secs) {
+        if secs == 0 {
+            return Some(0);
+        }
+        next = Some(next.map_or(secs, |n: i64| n.min(secs)));
+    }
+    next
 }
 
 /// One round for all that is due, one machine beside the other. It asks no model, submits,

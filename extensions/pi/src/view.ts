@@ -2,7 +2,7 @@
 // the same state gives the lines above the editor and the side pane.
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { clean, clock, flat, left, middle, refusal, seconds, until, who } from "./format.ts";
+import { clean, clock, currentWindows, flat, left, middle, refusal, seconds, until, who } from "./format.ts";
 import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
@@ -131,7 +131,7 @@ export function balance(p: Provider, group: string, theme: Paint, room: number, 
 	if (p.billing === "metered") return theme.fg("warning", "paid API");
 	if (p.billing === "unknown") return theme.fg("dim", "billing unknown");
 	const q = p.quota;
-	const open = (q?.windows ?? []).filter((w) => !w.resets_at || w.resets_at > now);
+	const open = currentWindows(p, now);
 	const windows = open.filter((w) => (w.group ?? "") === group);
 	const refused = open.filter((w) => !w.group || w.group === group).map((w) => refusal(w.id)).find(Boolean);
 	const w = fullest(windows.filter((w) => !refusal(w.id)));
@@ -140,7 +140,7 @@ export function balance(p: Provider, group: string, theme: Paint, room: number, 
 	if (stale(p, now)) return theme.fg("warning", `stale${block ? ` · ${block}` : ""}`);
 	if (spend) return theme.fg("error", room >= 19 ? block : "admin cap");
 	if (block && (!w || w.used_percent < 100)) return theme.fg("error", block);
-	if (!w) return theme.fg("dim", q?.windows.length ? "reset · refresh" : p.provider === "pi" ? "no limits reported" : "limits unknown");
+	if (!w) return theme.fg("dim", q?.windows.length ? "unknown · refresh" : p.provider === "pi" ? "no limits reported" : "limits unknown");
 	const dim = p.state === "unknown" || p.state === "quota_unknown";
 	// AGY's weekly and short windows are separate constraints on the same pool.
 	// Align the remaining percentage first. Narrow panes show the binding limit.
@@ -177,14 +177,13 @@ function limit(p: Provider, theme: Paint, now: number, detailed: boolean, used: 
 	const age = now - p.quota.observed_at;
 	// Also a recent reading that stands in for one that failed says how old it is.
 	const old = age > OLD || p.quota.kept ? theme.fg("muted", ` · read ${age < 5400 ? `${Math.max(1, Math.round(age / 60))}m` : `${Math.round(age / 3600)}h`} ago`) : "";
-	// After its reset a window says nothing until the next reading.
-	const open = p.quota.windows.filter((w) => !(w.resets_at && w.resets_at <= now));
+	const open = currentWindows(p, now);
 	const refused = open.map((r) => refusal(r.id)).find(Boolean);
 	if (refused) {
 		return { name, text: theme.fg("error", refused.short) + theme.fg("muted", `${SEP}${refused.note}${SEP}${refused.until}`) + old + mark };
 	}
 	const w = fullest(open);
-	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark };
+	if (!w) return { name, text: theme.fg("muted", p.quota.windows.every(w => w.resets_at != null) ? `${label(p.quota.windows[0] as Window)} was reset` : "limits unknown · refresh") + old + mark };
 	// The core decides when a plan is used up, which may be before 100% of it is.
 	if (p.state === "exhausted") return { name, text: theme.fg("error", "used up") + theme.fg("muted", `${SEP}${[label(w), until(w.resets_at, now).trim()].filter(Boolean).join(SEP)}`) + old + mark };
 	// Limits that each cover a group of models, as agy's: one part a group, the tightest first.
@@ -269,7 +268,7 @@ function limitRows(view: View, theme: Paint, inner: number, now: number, room: n
 			let quiet: string | undefined;
 			if (!used && connected(p) && p.billing === "subscription" && !stale(reading, now)) {
 				if (!windows.length && p.provider === "pi") quiet = "no limits reported";
-				else if (p.provider !== "agy" && windows.length && p.state === "available" && windows.every((w) => w.used_percent === 0 && !refusal(w.id) && (!w.resets_at || w.resets_at > now))) quiet = "100% left";
+				else if (p.provider !== "agy" && windows.length && p.state === "available" && currentWindows(p, now).length === windows.length && windows.every((w) => w.used_percent === 0 && !refusal(w.id))) quiet = "100% left";
 			}
 			all.push({ name, text, quiet });
 		}
@@ -572,7 +571,7 @@ function runRows(view: View, theme: Paint, inner: number, now: number, room: num
 }
 
 /** The share left of an account's tightest window; unknown sorts last. */
-const tightest = (p: Provider) => 100 - Math.max(-1, ...(p.quota?.windows ?? []).map((w) => w.used_percent));
+const tightest = (p: Provider, now: number) => fullest(currentWindows(p, now))?.used_percent ?? -1;
 
 /**
  * Lines above the editor. Pi's footer below it already has path, branch, model
@@ -595,7 +594,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	];
 	// Without limits or a problem there is nothing to say here.
 	const telling = (view.providers ?? []).filter((p) => p.program && (p.provider !== "pi" || p.auth === "required"));
-	const sorted = narrow ? [...telling].sort((a, b) => tightest(a) - tightest(b)) : telling;
+	const sorted = narrow ? [...telling].sort((a, b) => tightest(b, now) - tightest(a, now)) : telling;
 	let shares = sorted.map((p) => quota(p, theme, now, !narrow, view.using.includes(p.id)));
 	if (!view.providers || view.problem) shares = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];
 	else if (shares.length) shares[0] = `${theme.fg("dim", "limits")} ${shares[0]}`;

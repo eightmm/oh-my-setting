@@ -625,13 +625,9 @@ impl Manager {
                 .take(8)
                 .map(|url| async move { (url, crate::provider::pi::gauges(url).await) }),
         );
-        let recent = self.recent(&req);
-        let history = crate::blocking(move || {
-            recent.evidence();
-            Ok(recent)
-        });
-        let (loads, recent) = tokio::join!(loads, history);
-        let recent = recent?;
+        let history = self.recent(&req).preview(self.previews.clone());
+        let (loads, history) = tokio::join!(loads, history);
+        let (recent, costs) = history?;
         let context = self.route_context(&req)?;
         let plan = self.plan(
             &req, ids, &wanted, &statuses, local, size, &recent, &context,
@@ -690,8 +686,14 @@ impl Manager {
             }
             match choice {
                 Ok(c) => {
-                    let sample = evidence.get(&c.route_key());
+                    let key = c.route_key();
+                    let sample = evidence.get(&key);
                     row["evidence_28d"] = json!(sample);
+                    if req.model.is_some()
+                        && let Some(cost) = costs.get(&key)
+                    {
+                        row["worker_cost_28d"] = json!(cost);
+                    }
                     row["state"] = json!(if m.health.as_ref().is_some_and(|h| !h.up) {
                         "unavailable"
                     } else if sample.is_some_and(|e| e.adopted.of > 0) {
@@ -738,22 +740,17 @@ impl Manager {
 
     pub async fn route(&self, req: &RunRequest) -> Result<(Plan, Vec<Status>)> {
         let (req, size) = self.preview(req).await?;
-        // The dry run explains observed costs, so it needs the ledger anyway: read it
-        // once, for the ranking too. Actual starts read it only if the ranking does.
-        let (mut plan, statuses, recent) = self.route_over(&req, size, true).await?;
-        let pressure = async {
+        let (recent, costs) = self.recent(&req).preview(self.previews.clone()).await?;
+        let (mut plan, statuses, _) = self.rank(&req, size, recent, false).await?;
+        let busy = async {
             match plan.local_option.as_ref()?.model.endpoint.as_deref() {
                 Some(url) => {
                     crate::provider::pi::pressure(url, self.cfg.local.workers, false).await
                 }
                 None => Some("server unknown"),
             }
-        };
-        let (busy, costs) = tokio::join!(
-            pressure,
-            crate::blocking(move || Ok(crate::usage::costs(&recent)))
-        );
-        let costs = costs?;
+        }
+        .await;
         for choice in plan.choices.iter_mut().chain(plan.local_option.iter_mut()) {
             let sample = costs.get(&choice.route_key());
             choice
@@ -796,18 +793,32 @@ impl Manager {
         diff: Option<usize>,
         load: bool,
     ) -> Result<(Plan, Vec<Status>, Recent)> {
+        self.rank(req, diff, self.recent(req), load).await
+    }
+
+    async fn rank(
+        &self,
+        req: &RunRequest,
+        diff: Option<usize>,
+        mut recent: Recent,
+        load: bool,
+    ) -> Result<(Plan, Vec<Status>, Recent)> {
         let (ids, wanted) = self.wanted(req)?;
-        let mut recent = self.recent(req);
-        if load {
-            recent = recent.load().await?;
-        }
         // A model that never ran can only be named by a refusal, so it is asked about then.
         let mut local = self.local(req, |id| self.kept_status(id), false);
         let mut unused = false;
         loop {
             let extra = local.filter(|id| !wanted.contains(id));
             let asked: Vec<&str> = wanted.iter().copied().chain(extra).collect();
-            let statuses = self.routing_statuses(&asked, local, req, unused).await?;
+            let readings = self.routing_statuses(&asked, local, req, unused);
+            let statuses = if load && !unused {
+                // Independent of catalog I/O. A second look reuses this snapshot.
+                let (statuses, loaded) = tokio::try_join!(readings, recent.load())?;
+                recent = loaded;
+                statuses
+            } else {
+                readings.await?
+            };
             let context = self.route_context(req)?;
             let plan = self.plan(req, ids, &wanted, &statuses, local, diff, &recent, &context);
             if !unused
