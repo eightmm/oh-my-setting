@@ -843,7 +843,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       if (turns[mid].getBoundingClientRect().top <= edge) lo = mid + 1;
       else hi = mid;
     }
-    const nearEnd = !apart && place.height - place.top - place.size < 80;
+    // An explicit jump can put the penultimate question less than 80px from the bottom.
+    const nearEnd = !apart && place.height - place.top - place.size < 2;
     const index = place.follow || nearEnd ? turns.length - 1 : Math.max(0, lo - 1);
     const next = marks.children[index];
     if (next === selected) return;
