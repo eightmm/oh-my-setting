@@ -1834,19 +1834,19 @@ export function archive(session, entries) {
   const list = h("div.desk-list");
   const filter = h("input", { type: "search", placeholder: tr("Search saved conversations", "저장된 대화 검색"), oninput: render });
   const toggle = tool("Trash", () => { trash = !trash; toggle.textContent = tr(trash ? "Archive" : "Trash"); render(); });
-  function save(next) {
+  function save(next, done = tr("Saved in this tab.", "이 탭에 저장했습니다.")) {
     const json = JSON.stringify(next);
     if (next.length > 30 || json.length > 1500000) { status.textContent = tr("Archive full. Export Markdown or remove items from Trash.", "보관함이 가득 찼습니다. Markdown으로 내보내거나 휴지통에서 항목을 영구 삭제하세요."); return; }
-    try { sessionStorage.setItem(archiveKey, json); rows = next; render(); status.textContent = tr("Saved in this tab.", "이 탭에 저장했습니다."); }
+    try { sessionStorage.setItem(archiveKey, json); rows = next; render(); status.textContent = done; }
     catch { status.textContent = tr("Cannot save in this tab. Nothing changed.", "이 탭에 저장할 수 없습니다. 바뀐 것은 없습니다."); }
   }
   function render() {
     const q = searchText(filter.value.trim());
     list.replaceChildren(...rows.filter((r) => !!r.trash === trash && searchText(`${r.name}\n${r.text}`).includes(q)).map((r) => h("div", null,
       h("details", null, h("summary", null, r.name, " · ", stamp(r.at)), h("pre.words", null, clean(r.text))),
-      h("div.tools", null, tool("Export", () => downloadText("conversation.md", r.text)), tool(trash ? "Restore" : "Move to trash", () => save(rows.map((v) => v === r ? { ...r, trash: !trash } : v))),
-        trash && tool("Delete permanently", () => { if (confirm(tr("Permanently delete this saved copy?", "이 사본을 영구 삭제할까요? 되돌릴 수 없습니다."))) save(rows.filter((v) => v !== r)); })))));
-    if (!list.childElementCount) list.textContent = tr("No matching snapshots.", "일치하는 사본이 없습니다.");
+      h("div.tools", null, tool("Export", () => downloadText("conversation.md", r.text)), tool(trash ? "Restore" : "Move to trash", () => save(rows.map((v) => v === r ? { ...r, trash: !trash } : v), trash ? tr("Restored.", "복원했습니다.") : tr("Moved to trash.", "휴지통으로 옮겼습니다."))),
+        trash && tool("Delete permanently", () => { if (confirm(tr("Permanently delete this saved copy?", "이 사본을 영구 삭제할까요? 되돌릴 수 없습니다."))) save(rows.filter((v) => v !== r), tr("Deleted.", "삭제했습니다.")); })))));
+    if (!list.childElementCount) list.textContent = q ? tr("No matching snapshots.", "일치하는 사본이 없습니다.") : tr("Nothing here.", "비어 있습니다.");
   }
   sheet(tr("Saved conversations"), h("p.quiet", null, tr("Up to 30 text snapshots in this tab, including previews. Logout clears them. No Pi session is deleted.", "미리보기를 포함해 이 탭에 텍스트 사본을 최대 30개 저장합니다. 로그아웃하면 사라집니다. Pi 세션은 삭제하지 않습니다.")),
     h("div.tools", null, filter, toggle, session && tool("Save loaded text", () => {

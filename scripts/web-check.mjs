@@ -4914,6 +4914,19 @@ esac
     return [home, f];
   },
 
+  /// What is taken out of the templates can be put back, and the saved conversations say what was done to them.
+  async takenOut(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t, desk = page.locator("#desk"); page.on("dialog", (d) => d.accept());
+    const tool = async (name) => { await page.keyboard.press("Control+/"); await desk.locator(`[data-tool="${name}"]`).click(); }, press = (name) => desk.getByRole("button", { name, exact: true }).first().click();
+    const said = (words) => t.until(words, async () => (await desk.getByRole("status").innerText()).startsWith(words), 2000);
+    await tool("Templates"); for (const words of ["first one", "second one"]) { await desk.locator("textarea").fill(words); await press("Save"); }
+    await press("Remove"); await said("Removed."); await press("Undo");
+    ok("a template that was removed comes back to its place", (await desk.locator(".desk-list p").allInnerTexts()).join() === "first one,second one", await desk.locator(".desk-list").innerText());
+    await page.keyboard.press("Escape"); await tool("Saved conversations"); await desk.getByText("Nothing here.").waitFor();
+    for (const [name, words] of [["Save loaded text", "Saved in this tab."], ["Move to trash", "Moved to trash."], ["Trash", "Moved to trash."], ["Restore", "Restored."], ["Archive", "Restored."], ["Move to trash", "Moved to trash."], ["Trash", "Moved to trash."], ["Delete permanently", "Deleted."]]) { await press(name); await said(words); }
+    return [home, f];
+  },
+
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
     const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t;

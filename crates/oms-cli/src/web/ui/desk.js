@@ -379,7 +379,10 @@ export function shelf(box, templates) {
         }),
         tool("Edit", () => { if (canLeave()) { editing = i; field.value = s; changed(); render(); field.focus(); } }),
         tool("↑", () => shift(-1), i === 0 || editing >= 0), tool("↓", () => shift(1), i === rows.length - 1 || editing >= 0),
-        tool("Remove", () => save(rows.filter((_, n) => n !== i)), editing >= 0)));
+        tool("Remove", () => {
+          const before = rows;
+          if (save(rows.filter((_, n) => n !== i))) status.replaceChildren(tr("Removed.", "지웠습니다."), " ", tool("Undo", () => save(before)));
+        }, editing >= 0)));
     }));
   }
   const dialog = sheet(templates ? "Prompt templates" : "Outbox", h("p.quiet", null, templates ? tr("Reusable text in this tab. No attachments.", "이 탭에서만 재사용하는 텍스트입니다. 첨부는 제외됩니다.") : tr("Unsent text for this session. Nothing goes to Pi automatically. Messages already handed to Pi stay in Pi’s queue.", "이 세션의 미전송 텍스트입니다. 자동 전송하지 않으며 이미 전달한 메시지는 Pi 대기열에 남습니다.")),
