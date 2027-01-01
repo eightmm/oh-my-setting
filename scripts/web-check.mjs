@@ -7013,7 +7013,7 @@ esac
     const english = await box.inputValue();
     await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
     await page.reload(); await box.waitFor(); await box.fill('');
-    for (const [hash, name, want] of [['rfail1', 'Pi에 재시도 요청', /실패했어\(.+\)\. 이유를 확인하고 다시 시도해 줘\.$/], ['mlost1', 'Pi에 처리 결과 확인', /^lab에서 한 실행 mlost1의 결과를 알 수 없어/]]) {
+    for (const [hash, name, want] of [['rfail1', 'Pi에 재시도 요청', /실패했어\(.+\)\. 이유를 확인하고 다시 시도해 줘\.$/], ['mlost1', 'Pi에 처리 결과 묻기', /^lab에서 한 실행 mlost1의 결과를 알 수 없어/]]) {
       await t.go(`#/run/${hash}`);
       await page.locator('main button').filter({ hasText: name }).click();
       await t.until(`a Korean page asks Pi in Korean about ${hash}`, async () => want.test(await box.inputValue()), 3000);
