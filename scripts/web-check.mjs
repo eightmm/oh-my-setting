@@ -1155,6 +1155,8 @@ esac
     await page.evaluate(() => localStorage.setItem("oms-appearance", JSON.stringify({ lang: "ko" }))); await page.reload();
     await t.says("아직 프로젝트가 없습니다");
     ok("the overview leads to adding one", await page.locator('#main .empty a[href="#/projects"], #main a[href="#/projects"]').filter({ hasText: "추가" }).count() === 1);
+    await t.go("#/machines");
+    ok("a machine is added in a file, and not in the settings of this page", /~\/\.config\/oms\/config\.toml에 \[machines\.이름\]을 추가/.test(await t.main()), await t.main());
     await t.go("#/projects");
     ok("and there the words name the button above", (await t.main()).includes("위에서 추가") && !await page.locator('#main a[href="#/projects"]').count());
     t.quiet = true; // refused with 409

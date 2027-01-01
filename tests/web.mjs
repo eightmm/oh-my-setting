@@ -1171,7 +1171,7 @@ test("notices are off until they are asked for, and a phone is sent elsewhere", 
   await noticing("decisions");
   assert.deepEqual([notices.on(), notified], [true, ["Notices are on."]]);
   fingers = true;
-  assert.match(notices.none(), /come from pi-mobile/);
+  assert.match(notices.none(), /Mobile push.*or in pi-mobile/);
   fingers = false;
   assert.equal(notices.none(), false);
   await noticing("off");

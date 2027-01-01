@@ -100,7 +100,7 @@ async function choose(field, draw) {
 }
 
 /// Why there is no setting. A phone stops a hidden page soon and shows no notices of one.
-export const none = () => (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches ? tr("Notices on this phone come from pi-mobile.", "이 휴대폰의 알림은 pi-mobile에서 보냅니다.")
+export const none = () => (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches ? tr("Notices for a phone are turned on in a conversation, under Conversation tools, Mobile push (needs terminal access), or in pi-mobile.", "휴대폰 알림은 대화 안의 대화 도구 → 모바일 푸시 알림(터미널 권한 필요)이나 pi-mobile에서 켭니다.")
   : !globalThis.Notification && tr("This browser shows no notices of a page.", "이 브라우저는 페이지 알림을 지원하지 않습니다."));
 export function setting(draw) {
   const now = on() ? level() : "off";
