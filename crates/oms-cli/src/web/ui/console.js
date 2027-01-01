@@ -50,7 +50,11 @@ function takePanels() {
     const was = raw && raw.length <= 100000 ? JSON.parse(raw) : [];
     if (Array.isArray(was)) kept = new Map(was.slice(-MOST)
       .filter((e) => Array.isArray(e) && validId(e[0]) && TABS.some(([tab]) => tab === e[2]))
-      .map(([id, open, tab, width, expanded]) => [id, { open: open === true, tab, expanded: expanded === true, width: Number.isSafeInteger(width) && width > 0 ? width : undefined }]));
+      .map(([id, open, tab, width, expanded, bottom, height, axis, first, ratio, workspace]) => [id, { open: open === true, tab, expanded: expanded === true,
+        workspace: Array.isArray(workspace?.tools) && workspace.tools.length <= 6 && JSON.stringify(workspace).length <= 4096 ? workspace : undefined,
+        axis: ['x','y'].includes(axis) ? axis : undefined, first: first === true, ratio: Number.isFinite(ratio) ? ratio : undefined,
+        bottom: bottom === true, height: Number.isSafeInteger(height) && height > 0 ? height : undefined,
+        width: Number.isSafeInteger(width) && width > 0 ? width : undefined }]));
   } catch { /* not stored */ }
 }
 takePanels();
@@ -76,7 +80,7 @@ export function keepPanel(project, panel) {
     if (kept.size > MOST) kept.delete(kept.keys().next().value);
   }
   try {
-    localStorage.setItem(KEY, JSON.stringify([...kept].map(([id, { open, tab, width, expanded }]) => [id, open, tab, width, expanded])));
+    localStorage.setItem(KEY, JSON.stringify([...kept].map(([id, { open, tab, width, expanded, bottom, height, axis, first, ratio, workspace }]) => [id, open, tab, width, expanded, bottom, height, axis, first, ratio, workspace])));
     unsaved = false;
   } catch { unsaved = true; }
 }
@@ -308,7 +312,6 @@ export class Console {
 
   show(tab, restore = false, checkpoint = null) {
     this.autoDocs = false;
-    if (tab !== 'terminal') this.returnPin = null;
     if (!this.open) document.addEventListener("visibilitychange", this.heard);
     if (this.open && tab !== this.tab && this.tab === "agents") this.savedRun = this.run?.id;
     if (tab !== this.tab || tab === "review" && checkpoint !== this.checkpoint) {
@@ -346,7 +349,8 @@ export class Console {
   }
 
   saveLayout() {
-    keepPanel(this.layout, { open: true, tab: this.savedTab, expanded: !!this.expanded });
+    keepPanel(this.layout, { open: true, tab: this.savedTab, expanded: !!this.expanded, bottom: !!this.bottom, height: this.trayHeight });
+    this.rememberWidth?.();
   }
 
   /// Remember only receipts. A fresh, authorised conversation must name the same documents again.
@@ -422,6 +426,8 @@ export class Console {
     } else {
       takePanels();
       const was = kept.get(this.layout);
+      this.bottom = was?.bottom ?? false;
+      this.trayHeight = was?.height;
       this.tab = was?.tab ?? "agents";
       if (restore && was?.open && wide.matches) {
         this.expanded = was.expanded;
@@ -449,6 +455,7 @@ export class Console {
       keepPanel(this.layout, { open: false, tab: this.savedTab, expanded: false });
     }
     this.open = this.expanded = false;
+    if (told) this.rememberWidth?.();
     this.unsplit();
     this.run?.view.close();
     this.returnPoint = null;
@@ -456,18 +463,29 @@ export class Console {
     this.forget();
   }
 
+  get pair() { return kept.get(this.layout); }
+  saveTools(tools, tiles, order, cuts) {
+    const first = tools[0];
+    if (!first) { keepPanel(this.layout, { open:false, expanded:false, workspace:undefined }); return; }
+    keepPanel(this.layout, { open:true, tab:first.tab, bottom:first.bottom, height:first.height,
+      workspace:{ tools, tiles, order, cuts } });
+  }
+  savePair(axis, first, ratio) { keepPanel(this.layout, { axis, first, ratio }); }
+
   get splitWidth() { return validId(this.layout) ? kept.get(this.layout)?.width : this.loose; }
 
   choose(width) {
+    if (this.horizontal) { this.trayHeight = width; this.saveLayout(); return; }
     if (!validId(this.layout)) { this.loose = width; this.rememberWidth?.(); }
     else keepPanel(this.layout, { open: true, tab: this.savedTab, width });
   }
 
   /// The least and the most that the panel may take of the workspace. Where that is tight, both sides give.
   bounds() {
+    if (this.horizontal) return [240, Math.floor(innerHeight * .62)];
     const room = this.space - this.gap;
     const min = Math.min(LEAST_PANEL, Math.floor(room / 2));
-    return [min, Math.max(min, Math.floor(this.docked ? room * .48 : room - Math.min(LEAST_CHAT, room / 2)))];
+    return [min, Math.max(min, Math.floor(room - Math.min(LEAST_CHAT, room / 2)))];
   }
 
   clamp(width) {
@@ -481,12 +499,16 @@ export class Console {
   /// Puts the split in place from what was last measured. It draws nothing and reads no layout.
   fit() {
     if (!this.desk || !wide.matches || !(this.space > 0)) return this.stopDrag();
-    this.width = this.clamp(this.drag?.width ?? this.splitWidth ?? (this.docked ? Math.min(470, this.space * .34) : Math.max(340, this.space * .46)));
-    if (this.docked) this.desk.style.setProperty("--dock-w", `${this.width}px`);
+    if (this.returnOwner && !this.horizontal) return; // the workspace owns the grid dividers
+    const preferred = this.horizontal ? this.trayHeight ?? Math.min(520, innerHeight * .4)
+      : this.splitWidth ?? Math.max(340, this.space * .46);
+    this.width = this.clamp(this.drag?.width ?? preferred);
+    if (this.horizontal) this.desk.style.setProperty('--tray', `${this.width}px`);
     else document.documentElement.style.setProperty("--panel-w", `${this.width}px`);
-    const handle = this.desk.querySelector(".split-resize");
+    const handle = this.resizeHandle;
     if (!handle) return;
     const [min, max] = this.bounds();
+    handle.setAttribute('aria-orientation', this.horizontal ? 'horizontal' : 'vertical');
     handle.setAttribute("aria-valuemin", String(min));
     handle.setAttribute("aria-valuemax", String(max));
     handle.setAttribute("aria-valuenow", String(this.width));
@@ -501,17 +523,32 @@ export class Console {
       this.desk = desk;
       // The workspace changes with the window and with the navigation at the left.
       this.watch = new ResizeObserver(([entry]) => {
-        this.space = this.docked ? desk.clientWidth : entry.contentRect.width;
+        this.space = this.returnOwner ? desk.clientWidth : entry.contentRect.width;
         this.gap = parseFloat(getComputedStyle(desk).columnGap) || 0;
-        this.fit();
+        this.orient();
       });
       this.watch.observe(desk);
+      this.onViewport = () => this.orient();
+      addEventListener('resize', this.onViewport);
     }
-    const handle = this.desk?.querySelector(".split-resize");
+    const handle = this.resizeHandle;
     if (!handle) return;
     // Set here: a redraw leaves them on the node, which its key keeps.
     handle.onpointerdown = (e) => this.startDrag(e);
     handle.ondblclick = () => this.setSplit(undefined);
+    this.orient();
+  }
+
+  orient() {
+    const handle = this.resizeHandle;
+    if (!handle) return;
+    // CSS also determines when a short or narrow viewport falls back to a side panel.
+    const horizontal = this.tab === 'terminal' && this.bottom && getComputedStyle(handle).cursor === 'row-resize';
+    if (!!this.horizontal !== !!horizontal) {
+      this.stopDrag(true);
+      this.horizontal = horizontal;
+      this.desk.style.removeProperty('--tray');
+    }
     this.fit();
   }
 
@@ -519,7 +556,8 @@ export class Console {
     this.stopDrag();
     if (!this.desk) return;
     this.watch.disconnect();
-    this.desk.style?.removeProperty("--dock-w");
+    removeEventListener('resize', this.onViewport);
+    if (this.horizontal) this.desk.style?.removeProperty('--tray');
     this.desk = this.watch = null;
     this.space = 0;
     document.documentElement.style.removeProperty("--panel-w");
@@ -531,15 +569,16 @@ export class Console {
     e.preventDefault(); // the focus and the selection stay where they are
     const handle = e.currentTarget;
     const id = e.pointerId;
-    const from = e.clientX + this.width;
+    const axis = this.horizontal ? 'clientY' : 'clientX';
+    const from = e[axis] + this.width;
     const controller = new AbortController();
     const { signal } = controller;
     handle.setPointerCapture(id);
     this.drag = { id, handle, controller, width: this.width, moved: false };
-    document.documentElement.dataset.panelResizing = "true";
+    document.documentElement.dataset.panelResizing = this.horizontal ? 'row' : 'column';
     handle.addEventListener("pointermove", (ev) => {
       if (ev.pointerId !== id || !this.drag) return;
-      const width = this.clamp(from - ev.clientX);
+      const width = this.clamp(from - ev[axis]);
       if (width === this.drag.width) return;
       this.drag.width = width;
       this.drag.moved = true;
@@ -578,8 +617,9 @@ export class Console {
     if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || !this.splits) return;
     const [min, max] = this.bounds();
     const by = e.shiftKey ? 48 : 16;
-    // The separator goes the way of the arrow: to the left the panel grows.
-    const next = { ArrowLeft: this.width + by, ArrowRight: this.width - by, Home: min, End: max }[e.key];
+    const grow = this.horizontal ? 'ArrowUp' : 'ArrowLeft';
+    const shrink = this.horizontal ? 'ArrowDown' : 'ArrowRight';
+    const next = { [grow]: this.width + by, [shrink]: this.width - by, Home: min, End: max }[e.key];
     if (next === undefined) return;
     e.preventDefault();
     this.setSplit(this.clamp(next));
@@ -641,7 +681,7 @@ export class Console {
   event(name, e) { this.run?.view.event(name, e); }
 
   /// Whether it is over the conversation and not beside it.
-  get covers() { return this.open && !wide.matches; }
+  get covers() { return this.open && (this.returnOwner ? this.body?.closest('.split-tool')?.offsetWidth > 0 && !this.desk?.querySelector('.talk')?.offsetWidth : !wide.matches); }
 
   seen() {
     if (!visible()) {
@@ -689,9 +729,9 @@ export class Console {
 
   /// The terminal owns its DOM, including the IME textarea. Morph leaves this slot alone.
   drawn(main) {
-    const bottom = this.tab === "terminal" && this.bottom;
     const host = this.open && main.querySelector(".with-console");
-    this.split(!host || bottom ? null : this.docked ? host.closest(".with-splits") : host);
+    this.resizeHandle = host && host.querySelector('.split-resize');
+    this.split(host && (host.closest('.with-splits') ?? host));
     const panel = this.open && main.querySelector(".console-body");
     this.body = panel;
     const inspectionSlot = panel && panel.querySelector('[data-slot="inspection"]');
@@ -1051,15 +1091,21 @@ export class Console {
     const actions = [
       this.returnOwner && ["agents", "project"].includes(this.tab) && !this.run && action("pin", this.pinned ? tr("Follow selection", "선택 따라가기") : tr("Pin session", "세션 고정"), "pin", () => {
         this.pinned = !this.pinned;
+        this.rememberWidth?.();
         if (!this.pinned) this.followSelection();
         this.draw();
       }, !!this.pinned),
-      this.allowed && this.id && this.edit && [action("files", tr("Project files"), "file", () => this.show("files"), this.tab === "files"),
-        action("review", tr("Review project changes", "프로젝트 변경 검토"), "branch", () => this.show("review"), this.tab === "review" && !this.checkpoint)],
-      terminal && action("bottom", this.bottom ? tr("Dock right", "오른쪽 배치") : tr("Dock below", "하단 배치"), "down", () => { this.bottom = !this.bottom; this.draw(); }, !!this.bottom),
-      this.layouts && action("layouts", tr("Layouts", "레이아웃"), "sessions", this.layouts)].flat().filter(Boolean);
+      this.allowed && this.id && this.edit && (!this.returnOwner || this.tab === 'project') && [action("files", tr("Project files"), "file", () => this.openTool ? this.openTool('files') : this.show('files')),
+        action("review", tr("Review project changes", "프로젝트 변경 검토"), "branch", () => this.openTool ? this.openTool('review') : this.show('review'))],
+      terminal && !this.expanded && [false, true].map(bottom => action(bottom ? 'bottom' : 'right',
+        bottom ? tr('Dock below', '하단 배치') : tr('Dock right', '오른쪽 배치'), bottom ? 'dockBottom' : 'dockRight', () => {
+          this.stopDrag(); this.bottom = bottom; this.placeTool?.(); this.saveLayout(); this.draw();
+        }, !!this.bottom === bottom)),
+      !this.returnOwner && this.layouts && action("layouts", tr("Layouts", "레이아웃"), "sessions", this.layouts)].flat().filter(Boolean);
     return (this.returnOwner || actions.length > 0) && h("div.panel-context", null,
-      this.returnOwner && h("button.panel-owner", { title: this.owner, onclick: this.returnOwner }, this.owner), actions);
+      this.returnOwner && h('button.panel-owner', { title:this.owner, onclick:this.returnOwner },
+        h('strong', null, tr(({ agents:'Agents', project:'Project', terminal:'Terminal', files:'Project files', review:'Review', viewer:'Viewer' })[this.tab])),
+        h('span', null, this.owner)), actions);
   }
 
   render(allowed, session, active) {
@@ -1078,17 +1124,18 @@ export class Console {
     const terminal = this.tab === "terminal";
     const inspect = this.tab === "files" || this.tab === "review";
     const expand = this.expanded ? tr("Restore", "원래 크기") : tr("Expand", "확대");
+    const id = `session-tools-${session}${this.returnOwner ? '-' + this.tab : ''}`;
     return h("div.console", { class: `${terminal ? "shell-panel" : ""}${terminal && this.bottom ? " below" : ""}${this.expanded ? " expanded" : ""}`,
-      id: `session-tools-${session}`, role: "complementary", "aria-label": "Session tools", "data-key": "console" },
-      h("div.console-head", null, this.tabs(active),
-        h("button.expand", { type: "button", title: expand, "aria-label": expand, onclick: () => {
+      id, role: "complementary", "aria-label": this.returnOwner ? this.owner : 'Session tools', "data-key": "console" },
+      h("div.console-head", null, this.returnOwner ? this.contextBar(terminal) : this.tabs(active),
+        h("button.expand", { type: "button", draggable: this.returnOwner ? 'true' : null, title: expand, "aria-label": expand, onclick: () => {
           this.stopDrag(); this.expanded = !this.expanded; this.saveLayout(); this.draw(); this.display?.focus();
         } }, icon(this.expanded ? "restore" : "expand")),
         h("button.dismiss", { type: "button", title: tr("Close"), "aria-label": tr("Close"), onclick: () => { this.close(true); this.draw(); } }, icon("close"))),
-      this.contextBar(terminal),
+      !this.returnOwner && this.contextBar(terminal),
       h("div.console-body", { "data-key": `${this.tab} ${this.run?.id ?? ""}` }, inspect ? this.allowed && this.id ? h("div", { "data-slot": "inspection" }) : note("warn", tr("Terminal access required", "터미널 권한 필요")) : this[this.tab](session)),
       h("div.split-resize", { "data-key": "split-resize", role: "separator", tabindex: "0", "aria-orientation": "vertical",
-        "aria-label": "Resize session tools", "aria-controls": `session-tools-${session}`,
+        "aria-label": "Resize session tools", "aria-controls": id,
         title: "Drag or use arrow keys to resize, double-click to reset", onkeydown: (e) => this.splitKey(e) }));
   }
 

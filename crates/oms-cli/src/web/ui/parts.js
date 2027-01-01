@@ -215,6 +215,7 @@ export function sessionItem(s, p, current, duplicate, draft, sessionMenu, pane =
   const aria = [pane?.number, label, extra, word, draft && tr("Draft"), pin && tr("Pinned", "고정"), fresh && tr("Unread", "읽지 않음")].filter(Boolean).join(", ");
   return h("li", { "data-key": `session:${s.id}:${s.pid}` },
     h("a.proj-session", { href: to.session(s.id), "data-state": known(status), title: aria,
+      ...(!duplicate && !s.twice && s.boot && sessionMenu?.drag && sessionMenu.drag(s)),
       onclick: pane ? (e) => {
         if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button) return;
         e.preventDefault(); pane.select();

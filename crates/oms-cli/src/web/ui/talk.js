@@ -1023,7 +1023,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       focus = false; action(); draw();
     }, disabled);
     const restricted = !row.project_id || !side.allowed;
-    const dialog = desk.sheet(name, h("div.desk-list.layout-presets", null,
+    const dialog = desk.sheet(name, group?.arrangements(() => dialog.close()), h("div.desk-list.layout-presets", null,
       pick(desk.tr("Development · files, terminal below", "개발 · 파일 탐색, 터미널은 하단에"), () => { const p = panel("files"); if (p) p.bottom = true; }, restricted),
       pick(desk.tr("Review · project changes", "검토 · 프로젝트 변경"), () => panel("review"), restricted),
       pick(desk.tr("Multiple sessions", "멀티 세션"), () => group ? group.focusOnly(false) : splitChat()),
@@ -1040,11 +1040,23 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     space.swarmFeed(path, boot, () => row?.boot === boot && writable());
   };
   const canStart = (p) => canOpenPi(p) && !opening.busy && !row?.twice && !error;
-  function start() {
+  function paneActions(add) {
+    return { gallery, layouts, start: row && canStart(project(row.project_id)) ? () => start(add) : null };
+  }
+  function addPane() {
+    if (closed || !row?.boot || row.twice) return;
+    const boot = row.boot;
+    const valid = () => !closed && !split && row?.boot === boot && !row.twice;
+    const add = peer => { if (valid()) splitChat(peer); };
+    const name = key => project(key)?.name;
+    space.addPane(row, { valid, panel, actions: paneActions(add), project: name(row.project_id), allowed: side.allowed && !!row.project_id,
+      conversations: space.conversationPicker(row, { valid, add, project: name, sessions: () => use('/sessions').data?.sessions ?? [] }) });
+  }
+  function start(add) {
     const p = project(row.project_id);
     if (!canStart(p)) { tell("A new session cannot be opened here now."); return; }
     box.closeVoice();
-    opening.fresh(p, (s) => { location.hash = to.session(s.id); });
+    opening.fresh(p, (s) => { if (typeof add === 'function') add(s); else location.hash = to.session(s.id); });
   }
   async function copyLast() {
     const message = [...list.items.values()].findLast(({ e }) => e.kind === "assistant" && e.text)?.e;
@@ -1302,20 +1314,35 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (replaced && !pane && !closed) { replaced = false; look(true); }
   }
   const paneSummary = () => ({ row, entry: list.last, error, replaced, edits, stale: row && box.staleDraft(row.boot), draft: box.r.draft || box.r.pictures?.length, delivery: box.deliveryIssue });
-  function splitChat(peer, restore) {
+  let localAllowed = false;
+  function splitChat(peer, restore, initialTool = null) {
     if (pane) return pane.select(peer?.boot ? peer : null);
     if (!row || row.twice || !row.boot || closed) return;
     restoreLayout = false;
     const other = peer?.boot ? peer : null;
     if (split) return split.select(other);
-    const panel = side.open && { id, tab: side.savedTab, docked: true };
-    if (side.open) side.close();
+    const original = initialTool && { compose: side.compose, edit: side.edit, shareScreen: side.shareScreen };
+    if (side.open && !initialTool) side.close();
     focus = false;
     const board = space.splitChat(row, use("/sessions").data?.sessions ?? [], () => !closed && split === board,
       () => !closed && reads() === false, other, {
         chat: (key, child) => talk(key, draw, null, visitSession, { ...child, select: board.select, selected: board.selected, panel: board.panel, hideTerminal: board.hideTerminal }),
-        openHit, focusQuestion, read: () => look(), route: (key) => { location.hash = to.session(key); },
-        restore, panel: panel || null, sessions: () => cached('/sessions')?.sessions ?? [], changed: () => draw(), project: (key) => key && project(key)?.name,
+        paneActions, openHit, focusQuestion, read: () => look(), route: (key) => { location.hash = to.session(key); },
+        restore, initialTool, localAllowed: () => localAllowed,
+        releaseTool() {
+          Object.assign(side, original);
+          for (const key of ['returnOwner','showChat','rememberWidth','openTool','followSelection','handoff','placeTool']) delete side[key];
+        },
+        finishTool(tab, restore) {
+          if (split !== board) return;
+          unsplit(); draw(true);
+          if (restore) requestAnimationFrame(() => {
+            if (closed || split || (document.activeElement !== document.body && !document.activeElement.closest('.talk > .top'))) return;
+            const target = document.querySelector(`.top [data-tab="${tab}"]`);
+            (target?.offsetWidth ? target : document.querySelector('.top [data-tab=agents]'))?.focus({preventScroll:true});
+          });
+        },
+        sessions: () => cached('/sessions')?.sessions ?? [], changed: () => draw(), project: (key) => key && project(key)?.name,
         console: () => new Console(draw, null),
         summary: paneSummary, feed, shareScreen, compose: side.compose, layouts, edit: side.edit,
         root: (key) => project(key)?.root,
@@ -1327,7 +1354,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         close: () => { unsplit(true); draw(true); box.el?.focus({ preventScroll: true }); },
       });
     split = board;
-    if (!restore) draw(true);
+    if (!restore && !initialTool) draw(true);
   }
   function compare() {
     const peers = () => use("/sessions").data?.sessions ?? [];
@@ -1384,7 +1411,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       dock = { path, code: codePreview(path, text), project }; draw();
     }, (text) => valid() && writable() && !box.way && !box.composing && !box.dictating && box.addPrompt(text, "Diff"), initialPath, group && (text => { if (valid() && writable()) group.handoff(text); }));
   }
-  const canResumeDocs = () => !closed && !pane && !split && row && !error && !row.twice && side.pendingDocs;
+  const canResumeDocs = () => !closed && !pane && (!split || split.solo()) && row && !error && !row.twice && side.pendingDocs;
   function resumeDocs() {
     if (!canResumeDocs() || side.resumeDocs(list.items, true)) return;
     desk.sheet('Resume viewer', h('p', null, desk.tr('Some saved document links are missing from the loaded conversation. Scroll up to load earlier messages, then try again. Opening a new document replaces this saved set.', '저장한 문서 링크 일부가 현재 대화에 없습니다. 위로 스크롤해 이전 메시지를 불러온 뒤 다시 시도하세요. 새 문서를 열면 저장한 목록이 바뀝니다.')));
@@ -1803,7 +1830,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         if (box.boot !== row.boot || row.twice) { box.closeVoice(); unsplit(); }
         box.boot = row.boot;
         // A saved split can mount before the session list arrives. Its panes
-        // share one panel; leave their standalone preferences untouched.
+        // restore their own tool panes; leave standalone preferences untouched.
         const standalone = !pane && !split && !(restoreLayout && space.savedSplit(row));
         if (side.of(row.project_id ?? null, standalone)) inPanel = side.open;
         box.of(row.project_id);
@@ -2203,9 +2230,9 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       desk.tr(primary ? "Stop" : "Stop current response"));
     const after = when === "after";
     const options = desk.tr('Message options', '전송 옵션');
-    return h('div.delivery', { 'data-key': `delivery ${row.boot} ${row.turn}`, class: after ? 'later' : null }, primary ? end : [send,
+    return h('div.delivery', { 'data-key': `delivery ${row.boot} ${row.turn}`, class: after ? 'later' : null }, primary ? end : [
       h('button.delivery-more', { type: 'button', 'data-key': 'delivery-more', popovertarget: localId('delivery-options'), 'aria-label': options,
-        title: after ? desk.tr('Send after this response', '현재 응답 후 전송') : options }, icon('down')),
+        title: after ? desk.tr('Send after this response', '현재 응답 후 전송') : options }, icon('down')), send,
       h('div.delivery-options', { id: localId('delivery-options'), popover: 'auto', role: 'dialog', 'aria-label': desk.tr('Message timing', '전송 시점') },
         h('label', null, desk.tr('When to send', '전송 시점'), h('select', { 'aria-label': desk.tr('When Pi reads it', 'Pi가 메시지를 읽을 시점'), onchange: (e) => {
           if (current.boot !== row.boot || current.turn !== row.turn || row.state !== 'working') return;
@@ -2284,7 +2311,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function writing() {
     const read = reads();
-    const cell = pane ?? split;
+    const cell = pane ?? (split?.solo() ? null : split);
     const stale = !box.bindDraft(row.boot, cell?.label);
     const current = row;
     box.target = cell ? target : null;
@@ -2355,11 +2382,11 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       ctx && h("button.context", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: detail, "aria-label": `Context: ${detail}` },
         percent !== null && h("progress", { max: 100, value: Math.min(100, percent), "aria-hidden": "true" }),
         percent === null ? "CTX ?" : `CTX ${percent}%`),
-      row?.boot && !row.twice && !split && !pane && h("button.open-split", { type: "button", title: `${desk.tr("Split chat")} · /split`, "aria-label": desk.tr("Split chat"), onclick: () => splitChat() }, icon("sessions")),
+      row?.boot && !row.twice && !split && !pane && h('button.open-split', { type: 'button', title: desk.tr('Add pane', '창 추가'), 'aria-label': desk.tr('Add pane', '창 추가'), 'aria-haspopup': 'dialog', onclick: addPane }, icon('plus')),
       row && h("button.find-chat", { type: "button", title: "Find in conversation · Ctrl/⌘ Shift F", "aria-label": "Find in conversation", onclick: findText }, icon("search")),
-      row && !side.open && side.tabs(active(), panel),
-      cell && h("button.split-expand", { type: "button", "aria-label": desk.tr("Focus conversation", "대화에 집중"), "aria-pressed": String(cell.focused()), onclick: cell.expand }, "⛶"),
-      cell && h("button.split-remove", { type: "button", "aria-label": desk.tr(`Remove ${cell.label} from split`, `분할에서 ${cell.label} 빼기`), onclick: cell.remove }, "×"),
+      row && (split || pane ? h('button.agent-shortcut', { type:'button', 'data-tab':'agents', title:desk.tr('Agents'), 'aria-label':desk.tr('Agents'), onclick:() => panel('agents') }, icon('agents')) : !side.open && side.tabs(active(), panel)),
+      cell && h("button.split-expand", { type: "button", draggable: 'true', title: desk.tr('Drag to an edge to split, center for tabs · Click to focus', '상하좌우로 끌어 분할 · 가운데로 끌어 탭 · 클릭해 확대'), "aria-label": desk.tr("Focus conversation", "대화에 집중"), "aria-pressed": String(cell.focused()), onclick: cell.expand }, "⛶"),
+      cell && !split?.solo() && h("button.split-remove", { type: "button", "aria-label": desk.tr(`Remove ${cell.label} from split`, `분할에서 ${cell.label} 빼기`), onclick: cell.remove }, "×"),
       row && h('div.about', { id: localId('about'), popover: 'auto', role: 'dialog', onbeforetoggle: aboutToggle, onkeydown: aboutKey, 'aria-label': desk.tr('About this conversation', '대화 메뉴') },
         h('div.about-project', null, icon('projects'), row.project_id ? h('a', { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h('code', null, row.directory)),
         plan && h('small.about-plan', null, desk.tr('Local plan', '담당 메모'), ': ', plan),
@@ -2399,7 +2426,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
 
   return {
     summary: paneSummary, jumpToPane: n => split?.jumpToPane(n),
-    layouts, openHit, focusQuestion, edit: side.edit, jumpToPeer: key => split?.jumpTo(key),
+    detachChat: s => split?.detach(s), paneActions, layouts, openHit, focusQuestion, edit: side.edit, jumpToPeer: key => split?.jumpTo(key),
     addQuote: (text, label = desk.tr("Quote")) => writable() && !error && !box.way && !box.off && !box.dictating && !box.composing && !box.adding && box.addPrompt(text, label),
     activeChat: () => split?.active(), feed, shareScreen, compose: side.compose,
     findText, workspace, splitChat, splitGroup: (projects, item) => split?.group(projects, item), companion: (id) => split?.companion(id), splitSelection: () => split?.selected(),
@@ -2427,7 +2454,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     toggleTerminal() {
       if (!row || closed) return;
       if ((pane ?? split)?.hideTerminal(id)) { box.el?.focus({ preventScroll: true }); return; }
-      if (side.open && side.tab === "terminal" && side.pane) {
+      if (!pane && !split && side.open && side.tab === "terminal" && side.pane) {
         side.close(true);
         draw();
         box.el?.focus({ preventScroll: true });
@@ -2474,11 +2501,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       if (side.covers) box.closeVoice();
       side.feed = row && writable() ? feed : null;
       side.owner = row && `${project(row.project_id)?.name || row.directory || "Pi"} / ${row.name || id.slice(-6)}`;
-      const aside = side.render(allowed, id, active());
+      localAllowed = allowed;
+      const aside = split?.owns(side) ? null : side.render(allowed, id, active());
       if (side.previewScreen) side.previewScreen(allowed ? side.frame : null);
       if (last && canResumeDocs()) side.resumeDocs(list.items);
       if (!allowed || dock?.project !== row?.project_id) dock = null;
-      if (side.open && split) { unsplit(); restoreLayout = true; }
+      if (side.open && row?.boot && !row.twice && !pane && !split) splitChat(null, null, side);
       if (restoreLayout && row && !error && !side.open && !split) {
         const activePane = space.restoreSplit(row, cached("/sessions")?.sessions ?? []);
         if (activePane) splitChat(null, activePane);
@@ -2486,7 +2514,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       split?.render();
       // The composer binds the draft to this boot and sets the same lock for receipts.
       const composer = row && writing();
-      return h("div", { class: [side.open && "with-console", split && "with-splits", focus && "focused-chat", dock && !split && "with-code"].filter(Boolean).join(" ") || null, "data-key": `desk ${id}` },
+      const codeVisible = dock && (!split || split.solo());
+      return h("div", { class: [side.open && !split && "with-console", split && "with-splits", split?.solo() && 'tool-pair', focus && "focused-chat", codeVisible && "with-code"].filter(Boolean).join(" ") || null, "data-key": `desk ${id}` },
         split && h("div", { "data-key": "split-controls", "data-slot": "split-controls" }),
         h("div.talk", { "data-key": `talk ${id}`, "aria-label": (pane ?? split)?.label, role: pane || split ? "region" : null },
         head(),
@@ -2503,7 +2532,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
             left && button(retained ? desk.tr("Copy text only to project", "프로젝트에 글만 복사") : desk.tr("Take your words to the project", "프로젝트로 초안 이동"), () => bring(id, left, draw), !!box.adding || !!box.way),
             retained && button(desk.tr("Manage drafts", "초안 관리"), () => manageDrafts(draw, desk.tr("Review your drafts.", "보관 중인 초안을 확인하세요.")), !!box.adding || !!box.way)),
           row && !list.size && !error && h("div.empty-chat", null, icon("scout"), h("h2", null, desk.tr("Nothing has been said yet.", "새 대화를 시작하세요")), h("div.tools", null, writable() && button(desk.tr("Templates"), () => desk.shelf(box, true)), button(desk.tr("Conversation tools"), workspace)))),
-        composer), split && h("div", { "data-key": "split", "data-slot": "split" }), dock && !split && h("section.code-dock", { "data-key": "code-dock" }, h("div.tools", null, h("b", null, dock.path), button(desk.tr("Close"), () => { dock = null; draw(); })), h("div", { "data-slot": "code" })), aside);
+        composer), split && h("div", { "data-key": "split", "data-slot": "split" }), codeVisible && h("section.code-dock", { "data-key": "code-dock" }, h("div.tools", null, h("b", null, dock.path), button(desk.tr("Close"), () => { dock = null; draw(); })), h("div", { "data-slot": "code" })), !split && aside);
     },
     /// At the end, where that is followed.
     eye: () => (place.follow && !split ? document.documentElement.scrollHeight : undefined),
@@ -2543,13 +2572,13 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         const list = on?.parentNode;
         if (list) list.scrollTop = Math.min(on.offsetTop, Math.max(list.scrollTop, on.offsetTop + on.offsetHeight - list.clientHeight));
       }
-      side.drawn(main);
+      if (!split?.owns(side)) side.drawn(main);
       if (inPanel !== side.open) {
         inPanel = side.open;
         // Words that were put into the box have the focus there.
         if (inPanel || document.activeElement !== box.el) {
           const tab = matchMedia("(max-width: 1000px)").matches ? "agents" : side.tab;
-          main.querySelector(inPanel ? '.console-head [aria-pressed="true"]' : `.top [data-tab="${tab}"]`)?.focus?.({ preventScroll: true });
+          main.querySelector(inPanel ? '.console-head .panel-owner, .console-head [aria-pressed="true"]' : `.top [data-tab="${tab}"]`)?.focus?.({ preventScroll: true });
         }
       }
       let landed = false;
@@ -2596,6 +2625,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     close() {
       rememberPlace();
       closed = true;
+      side.leave();
       unsplit();
       globalThis.CSS?.highlights?.delete("oms-match");
       clearInterval(timer);
@@ -2605,7 +2635,6 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       opening.close();
       closeSignIn();
       box.closeVoice();
-      side.leave();
       sight.disconnect();
       place.close();
     },

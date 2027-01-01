@@ -330,6 +330,9 @@ function overlaps(a, b, directory) {
   return below(x, y) || below(y, x);
 }
 const layoutKey = "oms-split-layout", MAX_PANES = 6;
+const toolKinds = ['agents', 'project', 'terminal', 'files', 'review', 'viewer'];
+const toolKey = kind => `tool:${kind}`;
+const maxCells = MAX_PANES + toolKinds.length;
 const groups = new Map(); // Keyed by the current route, not the owning project.
 let lastClosed = [];
 // Moving even the first pane preserves the other chats and their recency.
@@ -372,6 +375,11 @@ function remember(panes, active) {
   const panel = previous?.panel;
   const owner = previous?.panes.find(p => p.id === panel?.id);
   const group = { panes, active };
+  if (Number.isFinite(previous?.ratio)) group.ratio = previous.ratio;
+  if (Array.isArray(previous?.tiles)) group.tiles = previous.tiles;
+  if (previous?.cuts && typeof previous.cuts === 'object') group.cuts = previous.cuts;
+  if (Array.isArray(previous?.order)) group.order = previous.order.slice(0, maxCells).filter(id => panes.some(p => p.id === id) || id === null || toolKinds.some(k => toolKey(k) === id));
+  if (Array.isArray(previous?.tools)) group.tools = previous.tools.filter(t => panes.some(p => p.id === t?.id && previous.panes.some(old => old.id === p.id && old.boot === p.boot && old.project === p.project)));
   if (owner && panes.some(p => p.id === owner.id && p.boot === owner.boot && p.project === owner.project)) group.panel = panel;
   insertGroup(group);
   saveGroups();
@@ -405,6 +413,59 @@ function groupBox(rows, projects = [], button, dismiss, unavailable = false, own
     unavailable ? items : h("ul.proj-sessions", null, items));
 }
 // Active panes take precedence over recent saved groups, including mixed-project groups.
+// A temporary target, separate from the project rows so dropping on a name
+// never detaches a chat. The existing × action remains the keyboard alternative.
+export function detachTarget(s, kind, detach) {
+  const group = membership(s.id);
+  if (!group?.panes.some(p => samePane(p, s))) return;
+  const zone = h('div.detach-chat', null, icon('sessions'), tr('Detach chat', '단독 대화로 분리'));
+  const rect = document.getElementById('switcher')?.getBoundingClientRect();
+  if (rect?.width) { zone.style.left = `${rect.left + 10}px`; zone.style.width = `${Math.max(145, rect.width - 20)}px`; }
+  const clear = () => { zone.remove(); document.removeEventListener('dragend', clear, true); };
+  zone.ondragover = e => {
+    if (!e.dataTransfer.types.includes(kind)) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = 'move'; zone.classList.add('over');
+  };
+  zone.ondragleave = () => zone.classList.remove('over');
+  zone.ondrop = e => {
+    if (!e.dataTransfer.types.includes(kind)) return;
+    e.preventDefault(); e.stopPropagation(); clear();
+    if (membership(s.id) === group) detach();
+  };
+  document.addEventListener('dragend', clear, true);
+  document.body.append(zone);
+  return clear;
+}
+export function detachSaved(s) {
+  const group = membership(s.id);
+  if (!group?.panes.some(p => samePane(p, s))) return;
+  const panes = group.panes.filter(p => p.id !== s.id);
+  if (panes.length < 2) { groups.delete(group.panes[0].id); saveGroups(); }
+  else remember(panes, group.active === s.id ? panes[0].id : group.active);
+}
+
+// A drop extends one group. Moving a member out of another group requires
+// the explicit picker, which explains the effect on the original group.
+export function joinSessions(from, to, sessions, current, extend) {
+  if (!from || !to || from.id === to.id) return;
+  const a = membership(from.id), b = membership(to.id);
+  if (a && b) {
+    if (a !== b) alert(tr('Use + to move a conversation between groups.', '그룹 간 이동은 ＋에서 대화를 선택하세요.'));
+    return;
+  }
+  const group = a ?? b;
+  const host = a || (!b && current === from.id) ? from : to;
+  const peer = host === from ? to : from;
+  const panes = group?.panes ?? [{ id: host.id, boot: host.boot, project: host.project_id ?? null }];
+  if (panes.some(p => !samePane(p, sessions.find(s => s.id === p.id)) || sessions.filter(s => s.id === p.id).length !== 1)) {
+    alert(tr('Check unavailable conversations before adding a pane.', '연결되지 않은 분할 대화를 먼저 확인하세요.'));
+    return;
+  }
+  if (panes.some(p => p.id === current) && extend) { extend(peer); return; }
+  if (panes.length >= MAX_PANES) { alert(tr('Remove a pane first (6 maximum).', '먼저 분할 창 하나를 닫아 주세요(최대 6개).')); return; }
+  remember([...panes, { id: peer.id, boot: peer.boot, project: peer.project_id ?? null }], peer.id);
+  return panes[0].id;
+}
 export function* splitLayouts(sessions, taken = new Set()) {
   if (!groups.size) return;
   const byId = new Map(sessions.map((s) => [s.id, s]));
@@ -419,7 +480,7 @@ export function* splitLayouts(sessions, taken = new Set()) {
       select(s) {
         if (!available || groups.get(route) !== group || !s || !rows.includes(s)) return null;
         // Any surviving peer can host the group; never substitute a restarted session.
-        groups.delete(route);
+        // remember replaces the old group, carrying its panel along with the owner.
         // A partial session list can change the route, not the saved membership.
         remember([live[0], ...panes.filter(p => p !== live[0])], s.id);
         return rows.find(Boolean);
@@ -452,9 +513,68 @@ export function* savedGroups(sessions, projects, taken, resume, redraw, item) {
   }
 }
 
+export function conversationPicker(source, { sessions, project, valid, add, full, exclude }) {
+  const same = s => !!source.project_id && s.project_id === source.project_id;
+  const candidates = full ? [] : sessions().filter(s => s.id !== source.id && s.boot && !s.twice && !exclude?.(s)).sort((a,b) => same(b) - same(a));
+  const caption = full ? tr('6 of 6', '6개 중 6개') : !candidates.length ? tr('No other open sessions', '다른 열린 세션이 없습니다')
+    : tr(`Search conversations · ${candidates.length}`, `대화 검색 · ${candidates.length}`);
+  return h('button.search-chats', { type: 'button', disabled: !candidates.length, onclick: e => {
+    const dialog = e.currentTarget.closest('dialog');
+    const rows = candidates.map(s => {
+      const n = membership(s.id)?.panes.length;
+      const move = !n ? '' : n === 2 ? tr('Move from split · ungroups pair', '다른 분할에서 이동 · 기존 두 창 분리') : tr(`Move from split · ${n} → ${n - 1}`, `다른 분할에서 이동 · ${n} → ${n - 1}`);
+      const scope = same(s) ? tr('Same project', '같은 프로젝트') : project(s.project_id) || s.project_id || tr('Unassigned', '소속 미확인');
+      const details = [s.pid ? `PID ${s.pid}` : s.id, scope, s.model, s.directory].filter(Boolean).join(' · ');
+      return { s, move, details, key: searchText([details, project(s.project_id), title(s), s.id, s.terminal].join(' ')) };
+    });
+    const status = h('small', { role: 'status' });
+    quickList(document.getElementById('quick'), {
+      label: tr('Add conversation', '대화 추가'), placeholder: tr('Chat, project, model or ID…', '대화, 프로젝트, 모델 또는 ID…'), emptyText: tr('No results', '검색 결과 없음'),
+      tools: () => h('div.jump-filters', null, status),
+      search(query) {
+        const words = query.split(/\s+/);
+        const hits = rows.filter(r => words.every(word => r.key.includes(word)));
+        const exact = r => searchText(r.s.id) === query || String(r.s.pid) === query;
+        status.textContent = hits.length > 40 ? tr(`First 40 of ${hits.length} · Refine search`, `${hits.length}건 중 첫 40건 · 검색어를 더 입력하세요`) : '';
+        return hits.sort((a, b) => exact(b) - exact(a)).slice(0, 40);
+      },
+      render: ({ s, move, details }) => h('span', null, h('b', null, title(s)), move && h('small', null, move), h('small', null, details)),
+      valid({ s }) {
+        if (valid() && !exclude?.(s) && sameSession(s, sessions())) return true;
+        status.textContent = tr('Session changed. Choose again.', '세션이 바뀌었습니다. 다시 선택하세요.');
+        return false;
+      },
+      open: ({ s }) => { dialog.close(); add(s); },
+    });
+  } }, icon('search'), caption);
+}
+
+export function addPane(s, { project, allowed, valid, panel, conversations, actions, board, partial, full }) {
+  const action = (tab, glyph, name, run, disabled = false) => h('button', { type: 'button', 'data-pane': tab, disabled, onclick: () => {
+    chooser.close();
+    if (valid()) { if (run) run(); else panel(tab); }
+  } }, icon(glyph), name);
+  const chooser = sheet(tr('Add pane', '창 추가'), h('div.split-choices', null,
+    partial && h('p.note.warn', null, tr('Some saved chats are unavailable. Reopen the split to check again. Adding or removing a chat saves only the open chats.', '저장된 일부 대화에 연결할 수 없습니다. 분할을 다시 열면 재확인합니다. 대화를 추가하거나 빼면 열린 대화만 저장됩니다.')),
+    h('small.quiet', null, project || s.directory || s.id, ' / ', title(s)), conversations,
+    h('div.pane-actions', null,
+      action('terminal', 'terminal', tr('Terminal', '터미널'), null, !allowed),
+      action('agents', 'agents', tr('Agents', '에이전트')),
+      action('project', 'projects', tr('Project', '프로젝트'), null, !s.project_id),
+      allowed && [action('files', 'file', tr('Project files')), action('review', 'branch', tr('Review project changes', '프로젝트 변경 검토'))],
+      action('gallery', 'clusters', tr('Gallery'), actions.gallery),
+      action('goals', 'check', tr('Goals', '목표'), () => { const side = panel('agents'); if (side) side.agentView = 'board'; }),
+      board && action('board', 'agents', tr('Team board', '상황판'), board),
+      actions.start && action('new', 'plus', tr('New session'), actions.start, full),
+      action('layouts', 'sessions', tr('Layouts', '레이아웃'), actions.layouts)),
+    allowed && h('small.quiet', null, tr('Terminal opens a host shell.', '터미널은 호스트 셸을 엽니다.'))));
+  return chooser;
+}
+
 export function splitChat(current, sessions, alive, writable, peer, primary) {
-  const saved = membership(current.id);
-  const prior = saved?.panes ?? lastClosed;
+  const saved = primary.initialTool ? null : membership(current.id);
+  const pair = primary.initialTool?.pair;
+  const prior = saved?.panes ?? (primary.initialTool ? [] : lastClosed);
   const others = sessions.filter(s => s.boot && !s.twice && s.id !== current.id);
   const panels = new Map(), grid = h("div.split-grid"), tabs = h("div.split-tabs", { role: "group", "aria-label": tr("Switch pane", "분할 창 전환") });
   // Blurring the editor on press would restore the split bar before the click lands.
@@ -468,10 +588,15 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   const replaced = new Map();
   const recoverable = d => !panels.has(d.id) && (replaced.get(d.id) === d.boot || !primary.sessions().some(s => s.id === d.id && s.boot === d.boot && !s.twice));
   const info = h("small.quiet", { role: "status" });
-  const utility = Symbol("utility"), chats = () => [...panels.values()].filter((p) => p.s);
+  const chats = () => [...panels.values()].filter(p => p.s);
+  const toolPanes = () => [...panels.values()].filter(p => p.side);
+  const selectedChat = () => panels.get(focus)?.source ?? panels.get(focus);
+  const currentTool = () => panels.get(focus)?.side ? panels.get(focus) : toolPanes().at(-1);
   const number = id => chats().findIndex(p => p.s.id === id) + 1;
   const problem = p => { const { error, delivery } = (p.view ?? primary).summary(); return error || delivery; };
-  const count = () => panels.size - Number(!!panels.get(utility)?.docked);
+  const count = () => chats().length;
+  const cells = () => panels.size - Number(!!panels.get(toolKey('terminal'))?.node.querySelector('.console.below:not(.expanded)') && trayAvailable());
+  const trayAvailable = () => main?.parentNode?.clientWidth >= 740 && matchMedia('(min-width: 1001px) and (min-height: 660px)').matches;
   let focus, timer, chooser, paused = false;
   const optionsLabel = tr("Split options", "분할 설정");
   const pauseLabel = tr("Pause periodic checks", "주기 갱신 중지");
@@ -484,7 +609,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     more.setAttribute("aria-label", more.title);
     if (!paused) refresh();
   });
-  const close = rawTool(icon("panelClose"), primary.close);
+  const close = rawTool([icon('panelClose'), tr('Close split chat','분할 닫기')], primary.close);
   close.title = tr("Close split chat", "분할 닫기");
   close.setAttribute("aria-label", close.title);
   const addLabel = tr("Add pane", "창 추가");
@@ -492,97 +617,89 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   const boardLabel = tr("Team board", "상황판");
   const board = h("button.split-board", { type: "button", title: boardLabel, "aria-label": boardLabel, onclick: showBoard }, icon("agents"), h("span", null, boardLabel));
   const more = h("button", { type: "button", title: optionsLabel, "aria-label": optionsLabel, "aria-haspopup": "dialog", onclick: () => {
-    const dialog = sheet(optionsLabel, h("p.quiet", null, tr("Check all chats every 3 seconds. Pausing these checks does not stop Pi or live events in the selected chat.", "3초마다 모든 대화를 갱신합니다. 주기 갱신을 멈춰도 Pi 작업과 선택한 대화의 실시간 알림은 계속됩니다.")),
-      h("div.tools", null, pause, tool("Refresh", () => { dialog.close(); refresh(); })));
-  } }, icon("adjust"));
+    const actions = h('div.tools.split-options', null, board, layouts, close);
+    actions.addEventListener('click', e => { if (e.target.closest('button')) dialog.close(); }, true);
+    const dialog = sheet(optionsLabel, actions, arrangements(() => dialog.close()),
+      h('details', {open:true}, h('summary', null, tr('Periodic checks', '주기 갱신')),
+        h("p.quiet", null, tr("Check all chats every 3 seconds. Pausing these checks does not stop Pi or live events in the selected chat.", "3초마다 모든 대화를 갱신합니다. 주기 갱신을 멈춰도 Pi 작업과 선택한 대화의 실시간 알림은 계속됩니다.")),
+        h("div.tools", null, pause, tool("Refresh", () => { dialog.close(); refresh(); }))));
+  } }, icon("sessions"));
   const attention = h("button.split-attention", { type: "button", hidden: true, onclick: () => {
     const waiting = chats().filter(asking);
     if (waiting.length === 1 && !conflicts.size && !chats().some(problem)) visitQuestion(waiting[0]);
     else showBoard();
   } });
   const layouts = h("button.split-layouts", { type: "button", title: tr("Layouts", "레이아웃"), "aria-label": tr("Layouts", "레이아웃"), onclick: () => (panels.get(focus)?.view ?? panels.get(focus)?.source?.view ?? primary).layouts() }, icon("sessions"));
-  const dockLabel = h("span");
-  const restoreDock = h("button.restore-dock", { type: "button", onclick: () => {
-    const p = panels.get(utility);
-    if (!p) return;
-    arrange(utility);
-    p.node.querySelector(".panel-owner")?.focus({ preventScroll: true });
-  } }, icon("restore"), dockLabel);
-  const tools = [plus, board, attention, restoreDock, info, layouts, more, close];
+  layouts.append(tr('Layouts','레이아웃'));
+  const tools = [plus, more, attention, info];
   const bar = h("div.split-bar", { role: "group", "aria-label": tr("Split controls", "분할 화면 조작") }, tools);
   function menu() {
-    const source = focus === utility ? panels.get(utility).source : panels.get(focus);
+    const source = selectedChat();
     const s = source.s;
-    const action = (tab, glyph, name, disabled = false) => rawTool([icon(glyph), name], () => {
-      chooser.close();
-      if (open() && panels.get(s.id) === source) showTool(source, tab);
-    }, disabled);
-    const conversations = choices(s);
-    chooser = sheet(addLabel, h("div.split-choices", null,
-      partial && h("p.note.warn", null, tr("Some saved chats are unavailable. Reopen the split to check again. Adding or removing a chat saves only the open chats.", "저장된 일부 대화에 연결할 수 없습니다. 분할을 다시 열면 재확인합니다. 대화를 추가하거나 빼면 열린 대화만 저장됩니다.")),
-      conversations,
-      h("small.quiet", null, primary.project(s.project_id) || s.project_id || title(s), " · ", title(s)),
-      action("terminal", "terminal", tr("Terminal", "터미널"), !primary.allowed(s)),
-      action("agents", "agents", tr("Agents", "에이전트")), action("project", "projects", tr("Project", "프로젝트"), !s.project_id),
-      primary.allowed(s) && [action("files", "file", tr("Project files")), action("review", "branch", tr("Review project changes", "프로젝트 변경 검토"))],
-      h("small.quiet", null, tr("Tools share one pane. Terminal opens a host shell.", "도구는 한 칸에서 전환합니다. 터미널은 호스트 셸을 엽니다."))));
+    const owner = source.view ?? primary;
+    const valid = () => open() && panels.get(s.id) === source && !owner.summary().replaced;
+    chooser = addPane(s, { project: primary.project(s.project_id), valid, partial, full: count() >= MAX_PANES,
+      panel: tab => showTool(source, tab), board: showBoard, allowed: primary.allowed(s), conversations: choices(s),
+      actions: owner.paneActions(r => { if (valid()) add(r); }) });
   }
   // Store presentation only, never a shell handle, a file, a run or a query.
-  function keepTool(p) {
-    const group = savedSplit(current);
-    if (!group) return;
-    if (!p) {
-      if (!group.panel) return;
-      delete group.panel;
-    } else {
-      const { side, source, docked } = p;
-      if (!group.panes.some(member => samePane(member, source.s))) return;
-      const panel = { id: source.s.id, tab: side.savedTab, docked, active: focus === utility, pinned: !!side.pinned, width: side.splitWidth, bottom: !!side.bottom };
-      if (JSON.stringify(group.panel) === JSON.stringify(panel)) return;
-      group.panel = panel;
+  function keepTools() {
+    if (mounting || !open()) return;
+    // Never restore an inspection, document or live shell from layout metadata.
+    const entries = toolPanes().filter(p => p.side.open).map(({ side, source, key }) => ({
+      id:source.s.id, tab:side.savedTab, viewer:side.tab === 'viewer', active:focus === key, pinned:!!side.pinned,
+      bottom:side.tab === 'terminal' && !!side.bottom, height:side.trayHeight
+    }));
+    if (count() === 1) {
+      primary.initialTool?.saveTools(entries, tiles, order, cuts);
+      return;
     }
+    const group = savedSplit(current);
+    if (!group || partial || JSON.stringify(group.tools) === JSON.stringify(entries)) return;
+    delete group.panel;
+    group.tools = entries;
     saveGroups();
   }
-  function dropTool() {
-    const p = panels.get(utility);
+  function dropTool(key, replacing = false) {
+    const p = panels.get(key);
     if (!p) return false;
-    const restore = p.node.contains(document.activeElement) || document.activeElement === p.tab || focus === utility;
+    const restore = p.node.contains(document.activeElement) || document.activeElement === p.tab || focus === key;
     const tab = p.side.tab;
-    keepTool(null);
-    panels.delete(utility); p.close(); p.node.remove(); p.tab.remove();
+    panels.delete(key); p.close(); p.node.remove(); p.tab.remove();
+    if (replacing) return true;
+    keepTools();
+    if (primary.initialTool && count() === 1) {
+      queueMicrotask(() => { if (open() && panels.size === 1) primary.finishTool(tab, restore); });
+    }
     arrange(panels.has(focus) ? focus : p.source.s.id); primary.changed();
-    if (restore && focus === p.source.s.id) {
+    if (restore && focus === p.source.s.id && panels.size > 1) {
       const host = p.source.node ?? main;
       const target = [host.querySelector(`.top [data-tab="${tab}"]`), host.querySelector("h1"), plus].find(el => el?.offsetWidth);
       target?.focus({ preventScroll: true });
     }
     return true;
   }
-  function showTool(source, tab, docked = false, file, follow = false, restore = false) {
+  function showTool(source, tab, file, follow = false, restore = false, adopt) {
     if (!open() || !source || !panels.has(source.s.id)) return;
-    if (["terminal", "review", "files"].includes(tab) && !primary.allowed(source.s)) return;
-    docked ||= chats().length >= MAX_PANES;
-    const old = panels.get(utility);
-    let pin = null;
-    if (tab === 'terminal' && old) {
-      if (old.side.tab === 'terminal') pin = old.side.returnPin;
-      else if (old.side.pinned && !old.side.run && ['project', 'agents'].includes(old.side.tab))
-        pin = { source: old.source, tab: old.side.tab, docked: old.docked };
-    }
-    if (old && source !== old.source) dropTool();
-    grid.classList.remove("focused");
+    if (!adopt && ["terminal", "review", "files"].includes(tab) && !primary.allowed(source.s)) return;
+    if (!toolKinds.includes(tab)) return;
+    const utility = toolKey(tab), old = panels.get(utility);
+    if (old && source !== old.source) dropTool(utility, true);
+    if (!follow) grid.classList.remove("focused");
     if (!panels.has(utility)) {
-      const side = primary.console(), s = source.s;
-      const node = h("section.split-pane.split-tool"), host = h("div.with-console");
+      const side = adopt ?? primary.console(), s = source.s;
+      const node = h("section.split-pane.split-tool", { 'data-tool':tab }), host = h("div.with-console");
       const button = rawTool("", () => arrange(utility));
       const enter = () => { if (open() && focus !== utility && panels.get(utility)?.node === node) choose(utility); };
       node.addEventListener("focusin", enter); node.addEventListener("click", enter, true);
       node.append(host); tabs.append(button); grid.append(node);
-      side.of(s.project_id ?? null); side.render(primary.allowed(s), s.id, false);
+      if (!adopt) { side.of(s.project_id ?? null); side.render(primary.allowed(s), s.id, false); }
       const owner = source.view ?? primary;
       const valid = () => open() && panels.get(utility)?.side === side && !owner.summary().error && owner.summary().row?.boot === s.boot;
       side.layouts = owner.layouts;
-      side.rememberWidth = () => { if (open() && panels.get(utility)?.side === side) keepTool(panels.get(utility)); };
+      side.rememberWidth = keepTools;
+      side.openTool = kind => { if (valid()) showTool(source, kind); };
+      side.placeTool = () => { if (panels.get(utility)?.side === side) arrange(utility); };
       side.followSelection = () => {
         // Focusing the pin button selected the tool, not a different conversation.
         const target = panels.get(savedSplit(current)?.active);
@@ -602,18 +719,25 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       };
       side.feed = () => owner.feed();
       side.compose = (text) => valid() && owner.compose(text);
-      if (source.preferences) Object.assign(side, source.preferences);
+      if (source.preferences?.[tab]) Object.assign(side, source.preferences[tab]);
       side.shareScreen = () => owner.shareScreen(side);
-      panels.set(utility, { source, side, node, tab: button, read() {}, close() {
+      panels.set(utility, { key:utility, source, side, node, tab: button, read() {}, close() {
         source.lastTab = side.tab;
         side.close();
-        const { positions, agentView, query, stage, team, bottom } = side;
-        source.preferences = { positions, agentView, query, stage, team, bottom };
+        if (adopt) primary.releaseTool();
+        const { positions, agentView, query, stage, team, bottom, trayHeight, loose } = side;
+        (source.preferences ??= {})[tab] = { positions, agentView, query, stage, team, bottom, trayHeight, loose };
       }, render() {
-        if (!side.open || owner.summary().replaced || owner.summary().row?.boot && owner.summary().row.boot !== s.boot) return dropTool();
-        keepTool(panels.get(utility));
+        if (!side.open || owner.summary().replaced || owner.summary().row?.boot && owner.summary().row.boot !== s.boot) return dropTool(utility);
+        // A restored document list can resolve after its fallback pane has mounted.
+        if (adopt && side.tab === 'viewer' && tab !== side.tab) {
+          panels.delete(utility); node.remove(); button.remove();
+          showTool(source, side.tab, null, false, true, side);
+          keepTools();
+          return;
+        }
         side.owner = `${primary.project(s.project_id) || s.directory || "Pi"} / ${title(owner.summary().row ?? s)}`;
-        const next = side.render(primary.allowed(s), s.id, false);
+        const next = side.render(adopt ? primary.localAllowed() : primary.allowed(s), s.id, false);
         if (side.previewScreen) side.previewScreen(side.allowed ? side.frame : null);
         if (host.firstChild) morph(host.firstChild, next); else host.append(next);
         const name = tr(({ agents: "Agents", terminal: "Terminal", project: "Project", viewer: "Viewer", files: "Project files", review: "Review" })[side.tab]);
@@ -621,20 +745,15 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         button.textContent = `${name} · ${shell ? primary.project(s.project_id) || s.project_id : title(owner.summary().row ?? s)}`;
         button.title = shell ? primary.root(s.project_id) || button.textContent : button.textContent;
         node.setAttribute("aria-label", button.textContent);
-        if (dockLabel.textContent !== button.textContent) {
-          dockLabel.textContent = button.textContent;
-          restoreDock.title = tr(`Resume panel: ${button.textContent}`, `패널 복귀: ${button.textContent}`);
-          restoreDock.setAttribute("aria-label", restoreDock.title);
-        }
       } });
     }
     const p = panels.get(utility);
-    p.side.returnPin = pin;
-    p.docked = p.side.docked = docked;
-    p.node.classList.toggle("docked", docked);
-    if (tab === "viewer" && file) p.side.preview(file);
-    else p.side.show(tab, restore, file);
+    if (!adopt) {
+      if (tab === "viewer" && file) p.side.preview(file);
+      else if (!old || old !== p || file || tab === 'terminal') p.side.show(tab, restore, file);
+    }
     if (!follow) arrange(utility);
+    if (!restore) keepTools();
     primary.changed();
     return p.side;
   }
@@ -702,7 +821,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   function showBoard() {
     const roster = h("div.split-roster"), questions = h('div.board-questions');
     const room = sheet(boardLabel, questions, h("p.quiet", null, tr("Local plans until reload. Check the folder board before editing. Drafts are not sent.", "담당 메모는 이 탭에서 새로고침 전까지 유지됩니다. 편집 전 폴더 게시판을 확인하세요. 초안은 자동 전송되지 않습니다.")), roster);
-    const active = focus === utility ? panels.get(utility)?.source : panels.get(focus);
+    const active = selectedChat();
     const projects = new Map();
     for (const { s } of chats()) if (s.project_id && !projects.has(s.project_id)) {
       projects.set(s.project_id, { name: primary.project(s.project_id), root: primary.root(s.project_id) || s.directory });
@@ -757,7 +876,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       const overlap = h('div.board-edits'), notice = h('small.board-notice');
       let lastPaths = '';
       const feed = tool(tr("Messages", "게시판"), () => { if (valid()) { room.close(); source.feed(); } });
-      const agents = tool(tr("Workers", "워커"), () => { if (valid()) { room.close(); showTool(p, "agents", true); } });
+      const agents = tool(tr("Workers", "워커"), () => { if (valid()) { room.close(); showTool(p, "agents"); } });
       const heading = rawTool([name, state], select);
       if (active === p) {
         heading.setAttribute('aria-current', 'true');
@@ -780,7 +899,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         workers.textContent = tr(`Recent runs · ${live.length} active / ${recent.length}`, `최근 실행 · 진행 ${live.length} / ${recent.length}`);
         if (failures.length) workers.append(rawTool(tr(`Failed ${failures.length} →`, `실패 ${failures.length} →`), () => {
           if (!valid()) return;
-          room.close(); showTool(p, "agents", true)?.look(failures[0].id);
+          room.close(); showTool(p, "agents")?.look(failures[0].id);
         }));
       }).catch(() => { if (valid()) workers.textContent = tr("Runs unavailable", "실행 정보 없음"); });
       return { check, update() {
@@ -853,10 +972,271 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (!paused && !document.hidden) refresh();
     timer = setTimeout(tick, 3000);
   }
+  // CSS order keeps the live editors, selection and shell attached. The route
+  // still identifies the same session even when it is no longer leftmost.
+  const stored = saved ?? pair?.workspace;
+  let order = Array.isArray(stored?.order) ? stored.order.slice(0, maxCells) : [];
+  let moving, removeTarget, tiles = stored?.tiles ?? (pair?.axis ? [pair.axis, ...(pair.first ? [null,current.id] : [current.id,null])] : undefined);
+  if (pair?.first) order = [null,current.id];
+  const preview = h('div.tile-preview', { 'aria-hidden': 'true' });
+  const paneId = p => p.s?.id ?? p.key;
+  function displayOrder() {
+    const current = [...panels.values()];
+    return [...new Set([...order, ...current.map(paneId)])].map(id => panels.get(id ?? toolPanes()[0]?.key)).filter(Boolean);
+  }
+  // A tree describes geometry, never DOM ownership. null is the tool, undefined
+  // is an empty branch. Collapse gaps after a close; ignore malformed saved data.
+  const branch = (axis, kids) => kids.length < 2 ? kids[0] : [axis, ...kids];
+  function prune(tree, remaining, depth = 0) {
+    if (depth > maxCells) return;
+    if (tree === null) tree = toolPanes()[0]?.key;
+    if (!Array.isArray(tree)) return remaining.delete(tree) ? tree : undefined;
+    if (!['x','y'].includes(tree[0]) || tree.length > maxCells + 1) return;
+    return branch(tree[0], tree.slice(1).map(k => prune(k, remaining, depth + 1)).filter(k => k !== undefined));
+  }
+  function arrangeTree(ids, sizes, axis) {
+    let at = 0;
+    return branch(axis, sizes.map(n => branch(axis === 'x' ? 'y' : 'x', ids.slice(at, at += n))));
+  }
+  function balanced(ids) {
+    const n = ids.length, cols = main.parentNode.clientWidth >= (n >= 5 ? 1080 : 960) && n >= 3 && n !== 4 ? 3 : 2;
+    if (n === 7) return arrangeTree(ids, cols === 3 ? [3,2,2] : [2,2,2,1], 'y');
+    const rows = Math.ceil(n / cols);
+    return arrangeTree(ids, Array.from({length: rows}, (_, i) => Math.min(cols, n - i * cols)), 'y');
+  }
+  function fitTree(ids) {
+    const left = new Set(ids), kept = prune(tiles, left);
+    if (kept === undefined || left.size === ids.length - 1) return balanced(ids);
+    return left.size ? branch('y', [kept, balanced([...left])]) : kept;
+  }
+  // A cut belongs to its branch. Two columns with stacked chats can have
+  // different heights without moving DOM nodes or resizing the other column.
+  let cuts = stored?.cuts ?? (pair?.axis === 'y' ? { y21: pair.ratio } : {});
+  const handles = new Map();
+  function walk(tree, visit, layout, box = [0,0,1,1], path = '') {
+    if (!Array.isArray(tree)) return visit(tree, box);
+    const axis = tree[0] === 'x' ? 0 : 1, n = tree.length - 1;
+    const span = box[axis + 2] - box[axis], prefix = path + tree[0] + n;
+    const pixels = span * (layout?.room[axis] ?? 1);
+    const min = Math.min(.94 / n, (axis ? 164 : 268) / Math.max(1, pixels));
+    const stops = [0];
+    for (let i = 1; i < n; i++) {
+      const value = layout && cuts[prefix + i];
+      stops.push(Math.max(stops[i-1] + min, Math.min(1 - (n-i)*min, Number.isFinite(value) ? value : i/n)));
+    }
+    stops.push(1);
+    for (let i = 0; i < n; i++) {
+      const child = box.slice();
+      child[axis] += stops[i] * span; child[axis + 2] = box[axis] + stops[i+1] * span;
+      if (i && layout) layout.edges.push({ key:prefix+i, axis, box, at:child[axis], value:stops[i], pixels,
+        lo:stops[i-1]+min, hi:stops[i+1]-min, middle:(stops[i-1]+stops[i+1])/2 });
+      walk(tree[i + 1], visit, layout, child, prefix + i);
+    }
+  }
+  function divider(key, axis) {
+    const el = h('div.tile-handle', { role:'separator', tabindex:'0', 'data-cut':key,
+      'aria-orientation':axis ? 'horizontal' : 'vertical',
+      title:tr('Drag or use arrow keys · Double-click to reset', '드래그 또는 방향키 · 더블클릭으로 초기화') });
+    const change = (value, save) => {
+      const {lo,hi} = el.edge;
+      cuts = Object.fromEntries([...handles.keys()].filter(k => Number.isFinite(cuts[k])).map(k => [k,cuts[k]]));
+      cuts[key] = Math.round(10000 * Math.max(lo, Math.min(hi,value))) / 10000;
+      if (save) {
+        const group = savedSplit(current);
+        if (count() === 1) keepTools();
+        else if (group) { group.cuts = cuts; saveGroups(); }
+      }
+      positionPanes();
+    };
+    el.onpointerdown = e => {
+      if (e.button || !e.isPrimary || el.onpointermove) return;
+      const {value,pixels} = el.edge, coord = axis ? 'clientY' : 'clientX';
+      e.preventDefault(); el.focus({ preventScroll:true });
+      const next = event => value + (event[coord]-e[coord])/Math.max(1,pixels);
+      el.setPointerCapture(e.pointerId);
+      let frame;
+      el.onpointermove = event => {
+        if (event.pointerId !== e.pointerId) return;
+        cancelAnimationFrame(frame);
+        frame = requestAnimationFrame(() => { if (el.isConnected) change(next(event),false); });
+      };
+      el.onpointerup = event => { if (event.pointerId === e.pointerId) { cancelAnimationFrame(frame); change(next(event),true); } };
+      el.onlostpointercapture = () => { cancelAnimationFrame(frame); el.onpointermove = el.onpointerup = null; };
+    };
+    el.ondblclick = () => change(el.edge.middle,true);
+    el.onkeydown = e => {
+      const {lo,hi,value,pixels,middle} = el.edge, step = (e.shiftKey ? 48 : 16)/Math.max(1,pixels);
+      const target = { Home:lo, End:hi, Enter:middle, [axis?'ArrowUp':'ArrowLeft']:value-step, [axis?'ArrowDown':'ArrowRight']:value+step }[e.key];
+      if (typeof target === 'number') { e.preventDefault(); change(target,true); }
+    };
+    handles.set(key,el); grip.parentNode.append(el); return el;
+  }
+  function setTiles(tree) {
+    tiles = tree; order = []; cuts = {}; ratio = .5;
+    if (tree !== undefined) walk(tree, id => order.push(id));
+    const tool = panels.get(toolKey('terminal'));
+    if (tool && tree) { tool.side.bottom = false; tool.side.saveLayout(); }
+    if (count() === 1) { primary.initialTool?.savePair(undefined, false, ratio); keepTools(); }
+    else {
+      const group = savedSplit(current);
+      if (group) { group.tiles = tree; group.order = order; delete group.cuts; delete group.ratio; saveGroups(); }
+    }
+    grid.classList.remove('focused'); positionPanes(); primary.changed();
+  }
+  function arrangements(close) {
+    const ids = displayOrder().map(paneId), n = ids.length;
+    const sizes = { 2: [[1,1]], 3: [[1,2],[2,1],[1,1,1]], 4: [[3,1],[1,3],[2,2]], 5: [[1,2,2],[2,2,1],[3,2],[2,3]], 6: [[3,3],[2,2,2]], 7: [[3,2,2],[2,2,3]] };
+    return h('div.tile-picker', null, rawTool(tr('Automatic layout','자동 배치'), () => { close(); setTiles(undefined); }),
+      (sizes[n] ?? []).flatMap(size => ['x','y'].map(axis => {
+        const tree = arrangeTree(ids, size, axis), map = h('span.tile-map', { 'aria-hidden': 'true' });
+        walk(tree, (_, [x,y,r,b]) => {
+          const cell = h('i'); Object.assign(cell.style, { left: `${100*x}%`, top: `${100*y}%`, width: `${100*(r-x)}%`, height: `${100*(b-y)}%` }); map.append(cell);
+        });
+        const button = rawTool(map, () => { close(); setTiles(tree); });
+        button.title = `${axis === 'x' ? tr('Columns','열') : tr('Rows','행')} · ${size.join(' / ')}`;
+        button.setAttribute('aria-label', button.title); return button;
+      })));
+  }
+  function positionPanes() {
+    if (!main) return;
+    const desk = main.parentNode, list = displayOrder(), n = cells();
+    if (Number(grid.dataset.count) !== n) grid.dataset.count = n;
+    const custom = n === panels.size && (n > 2 || n === 2 && tiles?.[0] === 'y');
+    desk.toggleAttribute('data-tiles', custom);
+    const lines = [new Set(),new Set()], rects = new Map();
+    // Morph clears the track styles before this call. Measure the outer box,
+    // not the transient implicit tracks that the browser makes for the bar.
+    const layout = { room:[desk.clientWidth - 8, desk.clientHeight - bar.offsetHeight - 8], edges:[] };
+    if (custom) {
+      walk(fitTree(list.map(paneId)), (id, box) => {
+        const points = box.map(v => Math.round(v * 10000)); rects.set(id, points);
+        points.forEach((v,i) => lines[i%2].add(v));
+      }, layout);
+      lines.forEach((set, axis) => {
+        const sorted = lines[axis] = [...set].sort((a,b) => a-b);
+        const tracks = sorted.slice(1).map((v,i) => `minmax(0,${v - sorted[i]}fr)`).join(' ');
+        desk.style.setProperty(axis ? '--tile-rows' : '--tile-cols', tracks);
+      });
+    }
+    for (const [key,el] of handles) if (!layout.edges.some(e => e.key === key)) { el.remove(); handles.delete(key); }
+    layout.edges.forEach((edge,i) => {
+      const {key,axis,box,at,value,lo,hi} = edge;
+      const el = handles.get(key) ?? divider(key,axis);
+      el.edge = edge;
+      const line = (a,v) => lines[a].indexOf(Math.round(10000*v)) + 1 + a;
+      const start = line(1-axis,box[1-axis]), end = line(1-axis,box[3-axis]), cut = line(axis,at);
+      el.style.gridArea = axis ? `${cut} / ${start} / ${cut+1} / ${end}` : `${start} / ${cut} / ${end} / ${cut+1}`;
+      el.setAttribute('aria-label',`${axis ? tr('Resize rows','행 높이 조절') : tr('Resize columns','열 너비 조절')} ${i+1}`);
+      for (const [name,v] of [['now',value],['min',lo],['max',hi]]) el.setAttribute('aria-value'+name,String(Math.round(v*100)));
+    });
+    list.forEach((p, i) => {
+      const el = p.node ?? main, box = rects.get(paneId(p));
+      el.toggleAttribute('data-corner', box ? box[0] === 0 && box[1] === 0 : i === 0);
+      if (box) {
+        const [l,t,r,b] = box.map((v,j) => lines[j%2].indexOf(v) + 1 + j%2);
+        el.style.setProperty('--tile-area', `${t} / ${l} / ${b} / ${r}`);
+      }
+      if (el.style.order !== String(i + 1)) el.style.order = String(i + 1);
+      if (p.tab.style.order !== String(i + 1)) p.tab.style.order = String(i + 1);
+    });
+  }
+  function endMove() {
+    removeTarget?.(); removeTarget = null;
+    preview.remove(); moving = null;
+  }
+  function movePane(e) {
+    const p = [...panels.values()].find(p => (p.node ?? main).contains(e.target));
+    if (e.type === 'dragstart') {
+      if (!p || !e.target.closest('.split-expand,.console-head .expand')) return;
+      moving = p;
+      if (p.s) removeTarget = detachTarget(p.s, 'application/x-oms-pane', () => {
+        endMove();
+        if (open() && panels.get(p.s.id) === p && sameSession(p.s, primary.sessions())) p.remove();
+      });
+      e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('application/x-oms-pane', 'move');
+      return;
+    }
+    if (!moving || !e.dataTransfer.types.includes('application/x-oms-pane')) return;
+    if (panels.get(paneId(moving)) !== moving) return endMove();
+    const desk = main.parentNode.getBoundingClientRect(), top = bar.getBoundingClientRect().bottom + 8;
+    const bounds = { left: desk.left + 8, right: desk.right - 8, top, bottom: desk.bottom - 8 };
+    const distances = box => [e.clientX - box.left, e.clientY - box.top, box.right - e.clientX, box.bottom - e.clientY];
+    const outer = Math.min(...distances(bounds)) < 24;
+    if (!outer && (!p || p === moving)) return preview.remove();
+    e.preventDefault(); e.stopPropagation();
+    const rect = outer ? bounds : (p.node ?? main).getBoundingClientRect();
+    const d = distances(rect), proximity = outer ? d : d.map((v,i) => v / (i%2 ? rect.height : rect.width));
+    const edge = proximity.indexOf(Math.min(...proximity)), axis = edge % 2 ? 'y' : 'x';
+    const center = !outer && d.every((v,i) => v > (i%2 ? rect.height : rect.width)*.28);
+    const ids = displayOrder().map(paneId), from = paneId(moving), to = p && paneId(p);
+    const rest = prune(fitTree(ids), new Set(ids.filter(id => id !== from)));
+    const pair = node => [axis, ...(edge < 2 ? [from,node] : [node,from])];
+    const insert = node => Array.isArray(node) ? [node[0], ...node.slice(1).map(insert)] : node === to ? pair(node) : node;
+    const tree = outer ? pair(rest) : insert(rest);
+    if (e.type === 'dragover') {
+      const box = [rect.left,rect.top,rect.right,rect.bottom];
+      if (!center) walk(tree, (id, [x,y,r,b]) => {
+        if (id !== from) return;
+        const w = bounds.right-bounds.left, h = bounds.bottom-bounds.top;
+        box.splice(0,4,bounds.left+x*w,bounds.top+y*h,bounds.left+r*w,bounds.top+b*h);
+      });
+      Object.assign(preview.style, { left: `${box[0]}px`, top: `${box[1]}px`, width: `${box[2]-box[0]}px`, height: `${box[3]-box[1]}px` });
+      preview.textContent = center ? tr('Tabs','탭으로 보기') : outer ? tr('Full span','전체 길이') : tr('Split','분할');
+      if (!preview.isConnected) document.body.append(preview);
+      return;
+    }
+    if (center) grid.classList.add('focused');
+    else setTiles(tree);
+    arrange(paneId(moving)); endMove(); primary.changed();
+  }
+  // Keep both conversations mounted while resizing; only the grid tracks move.
+  const grip = h('div.grid-grip', { role: 'separator', tabindex: '0', 'aria-orientation': 'vertical',
+    'aria-label': tr('Resize panes', '분할 너비 조절'), title: tr('Drag or use arrow keys · Double-click to reset', '드래그 또는 방향키 · 더블클릭으로 초기화') });
+  const preferredRatio = pair?.ratio ?? saved?.ratio;
+  let ratio = Number.isFinite(preferredRatio) ? Math.min(.72, Math.max(.28, preferredRatio)) : .5;
+  function tracks(value = ratio, save = false) {
+    const desk = bar.closest('.with-splits');
+    if (!desk) return;
+    const room = bar.clientWidth - 8;
+    const min = Math.max(.28, Math.min(.5, 295 / Math.max(1, room)));
+    const actual = Math.max(min, Math.min(1 - min, value));
+    if (save) {
+      ratio = actual;
+      if (count() === 1) primary.initialTool?.savePair(tiles?.[0], order[0] === null, ratio);
+      else {
+        const group = savedSplit(current);
+        if (group) { group.ratio = ratio; saveGroups(); }
+      }
+    }
+    const width = `${actual / (1 - actual)}fr`;
+    if (desk.style.getPropertyValue('--first-pane') !== width) desk.style.setProperty('--first-pane', width);
+    for (const [name, fraction] of [['min', min], ['max', 1 - min], ['now', actual]]) {
+      const key = `aria-value${name}`, text = String(Math.round(fraction * 100));
+      if (grip.getAttribute(key) !== text) grip.setAttribute(key, text);
+    }
+  }
+  grip.onpointerdown = e => {
+    if (e.button || !e.isPrimary || grip.onpointermove) return;
+    const box = bar.getBoundingClientRect();
+    grip.setPointerCapture(e.pointerId);
+    grip.onpointermove = move => {
+      if (e.pointerId === move.pointerId) tracks((move.clientX - box.left - 4) / (box.width - 8));
+    };
+    grip.onpointerup = up => { if (e.pointerId === up.pointerId) tracks((up.clientX - box.left - 4) / (box.width - 8), true); };
+    grip.onlostpointercapture = () => { grip.onpointermove = grip.onpointerup = null; tracks(); };
+  };
+  grip.ondblclick = () => tracks(.5, true);
+  grip.onkeydown = e => {
+    const delta = (e.shiftKey ? 48 : 16) / Math.max(1, bar.clientWidth - 8);
+    const at = Number(grip.getAttribute('aria-valuenow')) / 100;
+    const value = { ArrowLeft: at - delta, ArrowRight: at + delta, Home: 0, End: 1, Enter: .5 }[e.key];
+    if (typeof value === 'number') { e.preventDefault(); tracks(value, true); }
+  };
   const resize = new ResizeObserver(() => {
     if (!open()) return;
     const target = tabs.contains(document.activeElement) ? document.activeElement : panels.get(focus)?.tab;
     if (tabs.clientWidth) target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    tracks(); positionPanes();
     // A phone tab can become a visible side panel without a new focus event.
     followChat(focus);
   });
@@ -915,25 +1295,30 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   // Removing a neighbour must not first move the following panel to that neighbour.
   function enterMain(e) { if (!e.target.closest('.split-remove') && focus !== current.id && open()) choose(current.id); }
   function followChat(id, explicit = false) {
-    const tool = panels.get(utility), target = panels.get(id);
-    if (!target || id === utility || !tool?.side.follows || tool.source === target || tool.side.expanded || grid.classList.contains('focused')) return;
-    if (explicit || tool.node.offsetWidth) showTool(target, tool.side.tab, tool.docked, null, true);
+    const target = panels.get(id);
+    if (!target?.s || grid.classList.contains('focused')) return;
+    for (const tool of toolPanes()) {
+      if (!tool.side.follows || tool.source === target || tool.side.expanded) continue;
+      if (explicit || tool.node.offsetWidth) showTool(target, tool.side.tab, null, true);
+    }
   }
   function choose(id, explicit = false) {
     if (focus !== id) primary.changed();
-    if (!mounting && id !== utility && chats().length > 1 && (focus !== id || Number(grid.dataset.count) !== count())) {
+    if (!mounting && panels.get(id)?.s && chats().length > 1 && (focus !== id || Number(grid.dataset.count) !== cells())) {
       const members = chats();
       // Focus and tools only change selection. An explicit chat edit replaces the layout.
       if (partial && (members.length !== previous.length || !previous.every(s => panels.get(s.id)?.s === s))) partial = false;
       const panes = members.map(({ s }) => ({ id: s.id, boot: s.boot, project: s.project_id ?? null }));
       remember(partial ? [panes[0], ...prior.filter(p => p.id !== current.id)] : panes, id);
     }
-    const tool = panels.get(utility);
-    if (id !== utility && tool?.side.expanded) tool.side.expanded = false;
+    for (const tool of toolPanes()) if (id !== tool.key && tool.side.expanded) {
+      tool.side.expanded = false;
+      tool.side.saveLayout();
+    }
     const changed = focus !== id;
     focus = id;
     // The tab is visible immediately; reload can beat the next scheduled render.
-    if (tool && changed && !mounting) keepTool(tool);
+    if (changed && toolPanes().length) keepTools();
     for (const [key, pane] of panels) {
       pane.node?.classList.toggle("chosen", key === focus);
       pane.tab.setAttribute("aria-pressed", String(key === focus));
@@ -958,47 +1343,16 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   }
   function arrange(id) {
     choose(id);
-    if (Number(grid.dataset.count) !== count()) primary.changed();
-    grid.dataset.count = count();
+    if (Number(grid.dataset.count) !== cells()) primary.changed();
+    grid.dataset.count = cells();
     if (plus.parentNode !== bar) bar.replaceChildren(...tools);
     const summary = `${count()}/${MAX_PANES}` + (partial ? tr(` · ${prior.length - previous.length} unavailable`, ` · 연결 안 됨 ${prior.length - previous.length}개`) : "");
-    if (info.textContent !== summary) info.textContent = summary;
+    if (info.textContent !== summary) { info.textContent = summary; more.title = `${optionsLabel} · ${summary}`; }
   }
   function choices(source) {
-    const same = s => !!source.project_id && s.project_id === source.project_id;
-    const scope = s => same(s) ? tr('Same project', '같은 프로젝트') : primary.project(s.project_id) || s.project_id || tr('Unassigned', '소속 미확인');
-    const full = count() >= MAX_PANES;
-    const candidates = full ? [] : primary.sessions().filter(s => s.boot && !s.twice && !panels.has(s.id) && replaced.get(s.id) !== s.boot).sort((a, b) => same(b) - same(a));
+    const search = conversationPicker(source, { sessions: primary.sessions, project: primary.project, valid: open, add,
+      full: count() >= MAX_PANES, exclude: s => panels.has(s.id) || replaced.get(s.id) === s.boot });
     const drafts = closedDrafts().filter(recoverable);
-    const move = s => {
-      const n = membership(s.id)?.panes.length;
-      return !n ? '' : n === 2 ? tr('Move from split · ungroups pair', '다른 분할에서 이동 · 기존 두 창 분리') : tr(`Move from split · ${n} → ${n - 1}`, `다른 분할에서 이동 · ${n} → ${n - 1}`);
-    };
-    const pid = s => s.pid ? `PID ${s.pid}` : s.id;
-    const caption = full ? tr('6 of 6', '6개 중 6개') : !candidates.length ? tr('No other open sessions', '다른 열린 세션이 없습니다')
-      : tr(`Search conversations · ${candidates.length}`, `대화 검색 · ${candidates.length}`);
-    const search = h('button.search-chats', { type: 'button', disabled: !candidates.length, onclick: () => {
-      const rows = candidates.map(s => ({ s, move: move(s), key: searchText([scope(s), primary.project(s.project_id), label(s), pid(s), s.id, s.terminal].join(' ')) }));
-      const status = h('small', { role: 'status' });
-      quickList(document.getElementById('quick'), {
-        label: tr('Add conversation', '대화 추가'), placeholder: tr('Chat, project, model or ID…', '대화, 프로젝트, 모델 또는 ID…'), emptyText: tr('No results', '검색 결과 없음'),
-        tools: () => h('div.jump-filters', null, status),
-        search(query) {
-          const words = query.split(/\s+/);
-          const hits = rows.filter(r => words.every(word => r.key.includes(word)));
-          const exact = r => searchText(r.s.id) === query || String(r.s.pid) === query;
-          status.textContent = hits.length > 40 ? tr(`First 40 of ${hits.length} · Refine search`, `${hits.length}건 중 첫 40건 · 검색어를 더 입력하세요`) : '';
-          return hits.sort((a, b) => exact(b) - exact(a)).slice(0, 40);
-        },
-        render: ({ s, move }) => h('span', null, h('b', null, title(s)), move && h('small', null, move), h('small', null, [pid(s), scope(s), s.model, s.directory].filter(Boolean).join(' · '))),
-        valid({ s }) {
-          if (open() && !panels.has(s.id) && sameSession(s, primary.sessions())) return true;
-          status.textContent = tr('Session changed. Choose again.', '세션이 바뀌었습니다. 다시 선택하세요.');
-          return false;
-        },
-        open: ({ s }) => { chooser.close(); add(s); },
-      });
-    } }, icon('search'), caption);
     if (!drafts.length) return search;
     const pick = h('select', { onchange: () => {
       if (!open() || !pick.value) return;
@@ -1023,7 +1377,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     }, close: () => view.close() };
     const remove = () => {
       if (!here()) return;
-      if (panels.get(utility)?.source === pane) dropTool();
+      for (const tool of toolPanes()) if (tool.source === pane) dropTool(tool.key);
       if (view.summary().replaced) {
         replaced.set(s.id, s.boot);
         if (replaced.size > 100) replaced.delete(replaced.keys().next().value);
@@ -1032,7 +1386,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       restoreQuote?.(); pane.close(); panels.delete(s.id); node.remove(); tab.remove();
       if (chats().length === 1) dismiss(false);
       if (panels.size === 1) { primary.close(); return true; }
-      const selected = focus === utility ? panels.get(utility)?.source.s.id : focus;
+      const selected = selectedChat()?.s.id;
       arrange(panels.has(selected) ? selected : (order[index + 1] ?? order[index - 1]).s.id);
       ((panels.get(focus).node ?? main).querySelector("h1") ?? plus).focus({ preventScroll: true });
       return true;
@@ -1041,6 +1395,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       ...controls(s), remove,
       quote: (button, text) => destinations(button, text, s, here),
     });
+    pane.remove = remove;
     pane.view = view;
     pane.render = () => {
       const next = view.render();
@@ -1065,19 +1420,19 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     }, 120);
   }
   function controls(s) {
-    return { s, label: label(s), jumpTo, announce, number: () => number(s.id) || null, assignment,
+    return { s, label: label(s), jumpTo, announce, number: () => count() > 1 ? number(s.id) : null, assignment, arrangements,
       cycle() {
         const peers = chats(), index = peers.findIndex(p => p.s.id === s.id);
         if (index >= 0 && peers.length > 1) jumpTo(peers[(index + 1) % peers.length].s.id, null, true);
       },
       handoff: text => handoff(s, text),
       board: showBoard,
-      focusOnly(value) { if (panels.has(utility)) dropTool(); grid.classList.toggle("focused", value); arrange(s.id); primary.changed(); },
+      focusOnly(value) { grid.classList.toggle("focused", value); arrange(s.id); primary.changed(); },
       resumeTool() {
-        if (panels.has(utility)) return arrange(utility);
+        if (currentTool()) return arrange(currentTool().key);
         const source = panels.get(s.id);
         const tab = source?.lastTab;
-        showTool(source, !tab || tab === "viewer" || tab === "terminal" ? "agents" : tab, true);
+        showTool(source, !tab || tab === "viewer" || tab === "terminal" ? "agents" : tab);
       },
       expand() { grid.classList.toggle("focused"); arrange(s.id); primary.changed(); },
       focused: () => grid.classList.contains("focused"),
@@ -1093,54 +1448,53 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   }
   const previous = prior.map(p => samePane(p, current) ? current : others.find(s => samePane(p, s))).filter(Boolean);
   let partial = !!saved && previous.includes(current) && previous.length < prior.length;
+  panels.get(current.id).remove = removeHome;
+  function removeHome() {
+    if (!open()) return false;
+    const rest = chats().filter(p => p.s.id !== current.id);
+    if (!rest.length) { primary.close(); return false; }
+    // Preserve a surviving owner's tool and column sizes when the URL changes.
+    const layout = rest.map(({ s }) => ({ id: s.id, boot: s.boot, project: s.project_id ?? null }));
+    const selected = selectedChat()?.s.id;
+    if (layout.length === 1 || partial) dismiss(false);
+    if (layout.length > 1) remember(layout, layout.some(p => p.id === selected) ? selected : layout[0].id);
+    primary.route(layout[0].id);
+    return true;
+  }
   return {
-    ...controls(current), refresh, dismiss,
-    remove() {
-      if (!open()) return false;
-      const rest = chats().filter(p => p.s.id !== current.id);
-      if (!rest.length) { primary.close(); return false; }
-      // A route is just an address: keep the remaining peers in order.
-      dismiss(false);
-      const layout = rest.map(({ s }) => ({ id: s.id, boot: s.boot, project: s.project_id ?? null }));
-      const selected = focus === utility ? panels.get(utility)?.source.s.id : focus;
-      if (layout.length > 1) remember(layout, layout.some(p => p.id === selected) ? selected : layout[0].id);
-      primary.route(layout[0].id);
+    ...controls(current), refresh, dismiss, remove: removeHome,
+    solo: () => !!primary.initialTool && count() === 1,
+    owns: side => toolPanes().some(p => p.side === side),
+    detach(s) {
+      const p = panels.get(s.id);
+      if (!p) return false;
+      if (open() && p.s.boot === s.boot && chats().length > 1) p.remove();
       return true;
     },
-    selected: () => panels.get(focus)?.s ?? panels.get(utility)?.source.s,
-    panel: (id, tab, file) => showTool(panels.get(id), tab, true, file),
+    selected: () => selectedChat()?.s,
+    panel: (id, tab, file) => showTool(panels.get(id), tab, file),
     hideTerminal(id) {
-      const p = panels.get(utility);
-      if (focus !== utility || p?.source.s.id !== id || p.side.tab !== 'terminal') return false;
-      const pin = p.side.returnPin;
-      dropTool();
-      if (pin && panels.get(pin.source.s.id) === pin.source) {
-        const state = (pin.source.view ?? primary).summary();
-        if (!state.error && !state.replaced && state.row?.boot === pin.source.s.boot) {
-          const side = showTool(pin.source, pin.tab, pin.docked, null, true);
-          if (side) side.pinned = true;
-        }
-      }
-      return true;
+      const p = panels.get(toolKey('terminal'));
+      return !!p && focus === p.key && p.source.s.id === id && dropTool(p.key);
     },
     dismissLayer() {
       if (grid.classList.contains("focused")) return jumpTo(focus);
-      const p = panels.get(utility);
+      const p = currentTool();
       if (!p) return false;
       // Escape must not silently discard an inspection behind a different chat.
-      if (focus !== utility && !p.node.offsetWidth) {
-        (restoreDock.offsetWidth ? restoreDock : p.tab).focus();
+      if (focus !== p.key && !p.node.offsetWidth) {
+        p.tab.focus();
         return true;
       }
-      if (p.side.run || p.side.expanded) { p.side.back(); return true; }
-      return dropTool();
+      if (p.side.run || p.side.expanded || p.side === primary.initialTool) { p.side.back(); return true; }
+      return dropTool(p.key);
     },
     companion: (id) => panels.get(id)?.view,
     group(projects, item) {
       if (chats().length < 2) return null;
       return groupBox(chats().map((p) => p.s), projects, (s, i, project) => {
         const { tab, view } = panels.get(s.id);
-        return item(s, focus === s.id || (focus === utility && panels.get(utility)?.source.s === s), {
+        return item(s, selectedChat()?.s === s, {
           project, number: i + 1, draft: !!(view ?? primary).summary().draft,
           select: () => {
             if (!open() || panels.get(s.id)?.tab !== tab) return;
@@ -1150,7 +1504,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         });
       });
     },
-    active: () => focus === utility ? panels.get(utility)?.source.view : panels.get(focus)?.view,
+    active: () => selectedChat()?.view,
     render() { for (const pane of panels.values()) pane.render?.(); signals(); boardUpdate?.(); },
     drawn() {
       for (const pane of panels.values()) if (pane.node?.firstChild) (pane.view ?? pane.side).drawn(pane.node);
@@ -1164,39 +1518,56 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     },
     quote(button, text) { destinations(button, text, current, open); },
     mount(slot, talk, controls) {
-      if (grid.parentNode === slot) return;
+      if (grid.parentNode === slot) { if (!grip.onpointermove) tracks(); positionPanes(); return; }
       main = talk;
+      resize.observe(main.parentNode);
+      for (const event of ['dragstart', 'dragover', 'drop']) main.parentNode.addEventListener(event, movePane, true);
+      main.parentNode.addEventListener('dragend', endMove, true);
       main.addEventListener("focusin", enterMain);
       main.addEventListener("click", enterMain, true);
-      controls.replaceChildren(bar, tabs);
+      controls.replaceChildren(bar, tabs, grip);
       slot.replaceChildren(grid);
       // Back can land on a non-leading member. Extend its group, not a new pair.
       if ((saved || !peer) && previous.includes(current) && previous.length > 1) previous.forEach(add);
       if (peer) add(peer);
-      else if (!saved && panels.size === 1) {
+      else if (!primary.initialTool && !saved && panels.size === 1) {
         const other = current.project_id && others.find(s => s.project_id === current.project_id && !membership(s.id));
         if (other) add(other);
       }
-      mounting = false;
       focus = undefined;
       arrange(peer && panels.has(peer.id) ? peer.id : (panels.has(primary.restore) ? primary.restore : current.id));
       if (focus !== current.id && (peer || primary.restore)) land = focus;
-      const panel = primary.panel ?? saved?.panel;
-      const owner = panels.get(panel?.id);
-      if (owner && (primary.panel || prior.some(p => samePane(p, owner.s)))) {
+      if (primary.initialTool) {
+        const tool = primary.initialTool;
+        showTool(panels.get(current.id), tool.tab, null, false, true, tool);
+        panels.get(toolKey(tool.tab))?.render();
+      }
+      const reopen = Array.isArray(stored?.tools) ? stored.tools : [saved?.panel];
+      for (const panel of reopen.slice(0, toolKinds.length)) {
+        const owner = panels.get(panel?.id);
+        if (!owner?.s || !(primary.initialTool || prior.some(p => samePane(p, owner.s)))) continue;
+        if (panel.viewer && primary.initialTool?.tab === 'viewer') continue;
         const tab = panel.tab === 'terminal' && primary.allowed(owner.s) ? 'terminal'
           : panel.tab === 'agents' || !owner.s.project_id ? 'agents' : 'project';
-        const side = showTool(owner, tab, panel.docked !== false, null, true, true);
+        if (panels.has(toolKey(tab))) continue;
+        const side = showTool(owner, tab, null, true, true);
         if (side) {
           side.pinned = panel.pinned === true;
           side.bottom = panel.bottom === true;
+          if (Number.isSafeInteger(panel.height) && panel.height > 0) side.trayHeight = panel.height;
           if (Number.isFinite(panel.width) && panel.width > 0 && panel.width <= 4096) side.loose = panel.width;
-          arrange(panel.active === true && !peer ? utility : focus);
+          if (panel.active === true && !peer) arrange(toolKey(tab));
         }
+      }
+      mounting = false;
+      if (count() > 1 && (!saved || peer)) {
+        const active = selectedChat()?.s.id ?? current.id;
+        focus = undefined; arrange(active);
       }
       if (panels.size === 1 && !partial && !others.length) {
         info.textContent = tr("Open another Pi session first.", "Pi 세션을 하나 더 열어 주세요.");
       }
+      positionPanes();
       timer = setTimeout(tick, 3000);
     },
     select(other) {
@@ -1211,6 +1582,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     close() {
       clearTimeout(timer); clearTimeout(speech); resize.disconnect(); restoreQuote?.();
       for (const pane of panels.values()) pane.close?.();
+      for (const event of ['dragstart', 'dragover', 'drop']) main?.parentNode?.removeEventListener(event, movePane, true);
+      main?.parentNode?.removeEventListener('dragend', endMove, true);
+      endMove();
       main?.removeEventListener("focusin", enterMain);
       main?.removeEventListener("click", enterMain, true);
     },
