@@ -35,6 +35,39 @@ test("the real Pi loads the extension, runs its command and needs no core to sta
 	}
 });
 
+test("Pi lists projects outside the TUI without a model call", async () => {
+	const r = rig();
+	const session = start(r.repo);
+	try {
+		session.send({ id: "1", type: "prompt", message: "/oms projects" });
+		await session.until(/Nothing went on in any project this week\./);
+		assert.deepEqual(r.calls(), []);
+	} finally {
+		await session.stop();
+		await r.close();
+	}
+});
+
+test("a Hub that is still loading cannot open on a replacement session", async () => {
+	const r = rig();
+	try {
+		await r.emit("session_start");
+		r.ctx.mode = "tui";
+		let opened = 0;
+		r.ctx.ui.custom = async () => { opened++; };
+		const pending = r.command("agents");
+		r.ctx.sessionManager.getSessionId = () => "new-session";
+		await pending;
+		assert.equal(opened, 0);
+		assert.match(r.notes.at(-1) ?? "", /Session changed/);
+		await r.command("agents");
+		assert.equal(opened, 1);
+	} finally {
+		r.ctx.mode = "print";
+		await r.close();
+	}
+});
+
 test("Pi's own agent loop delegates, reads the report and is woken by a background result", async () => {
 	const r = rig();
 	const call = (args: object) => ["oms_agents", args] as const;
@@ -1789,6 +1822,13 @@ test("in the terminal Alt+Up and Esc give queued words back to the user, and the
 		hold.resolve();
 		await became(2, "begun");
 		await until("rest", async () => (await look(path)).state === "idle");
+		// The socket opens during session_start, before Pi binds extension shortcuts.
+		// Exercise the deferred Hub once the editor has actually handled input.
+		tmux("send-keys", "-t", "t", "M-a");
+		await shown(/enter report/);
+		tmux("send-keys", "-t", "t", "Escape");
+		await until("the Hub to close", () => !tmux("capture-pane", "-p", "-t", "t").includes("enter report"));
+		assert.equal(requests.length, 2);
 		hold = Promise.withResolvers();
 		await send(path, 3, "second work");
 		await until("the third request", () => requests.length === 3);

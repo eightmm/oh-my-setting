@@ -1401,7 +1401,19 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
             "initialize",
             json!({"protocol_version": oms_core::PROTOCOL_VERSION}),
         );
-        hello.unwrap()["goal_check_sandbox"].as_bool().unwrap()
+        let expected = hello.unwrap()["goal_check_sandbox"].as_bool().unwrap();
+        let lazy = c
+            .call(
+                "initialize",
+                json!({"protocol_version":oms_core::PROTOCOL_VERSION,"defer_goal_probe": true}),
+            )
+            .unwrap();
+        assert_eq!(lazy.get("goal_check_sandbox"), Some(&Value::Null));
+        assert_eq!(
+            c.call("goal.sandbox", json!({})).unwrap()["sandbox"],
+            expected
+        );
+        expected
     };
     if boundary() {
         assert!(there(&mut c));

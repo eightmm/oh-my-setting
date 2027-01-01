@@ -10,6 +10,9 @@ fake provider's one-second delay. Synthetic ledgers bypass normal rotation.
 Use --ledger many-kinds for 1 ask : 4 reviews, or mixed for one each of
 ask, review, admission, remote and collection per five rows. Reordered has
 those same rows with request_root before the tag on request-only rows.
+With --ledger-only, each size gets a new server. After provider discovery,
+measure the first, repeated, scoped, detailed, paired and summary requests.
+Linux rchar counts all reads including pipes; read_bytes is storage I/O.
 Cold CPU is the waited process tree. Live RPC CPU covers the server's threads
 only. Its resolution is cpu_tick_ms: zero means no observed tick, not no work.
 """
@@ -263,6 +266,50 @@ def route_ok(result, details=False):
         require(result.get("routes"), "missing detailed routes")
 
 
+def check_summary(result, count, kind):
+    expected = count * 2 // 5 if kind in ("mixed", "reordered") else count
+    for field, factor in (("runs", 1), ("input_tokens", 10), ("output_tokens", 5)):
+        require(sum(g[field] for g in result["summary"]["groups"]) == expected * factor,
+                f"synthetic ledger {field} mismatch")
+
+
+def ledger_only(binaries, order, repeat, kind):
+    for size in (0, 1000, 10000, 100000):
+        with tempfile.TemporaryDirectory(prefix="oms-ledger-") as tmp:
+            now = int(time.time())
+            for side in order:
+                home = Path(tmp) / side
+                cwd, env = fixture(home)
+                length = seed(home, size, now, kind)
+                with process(binaries[side], ["serve"], cwd, env) as proc:
+                    def counters():
+                        lines = (proc.proc / "io").read_text().splitlines()
+                        return {k: int(n) for k, n in (line.split(":") for line in lines)
+                                if k in ("read_bytes", "write_bytes", "rchar", "syscr")}
+
+                    require(proc.call("initialize", {"protocol_version": 6})["protocol_version"] == 6, "protocol")
+                    require(proc.call("providers.list", {"refresh": True, "local_health": False})["providers"], "no providers")
+                    for case in ("first", "repeat", "category", "detail", "concurrent", "summary"):
+                        request = dict(action="ask", task="Check", cwd=str(cwd), requirements={"preference": "subscription-only"})
+                        if case == "category":
+                            request["requirements"]["task_kind"] = "bugfix"
+                        if case == "detail":
+                            request["details"] = True
+                        before = counters()
+                        proc.reset()
+                        if case == "summary":
+                            check_summary(proc.call("usage.summary", {"by": "provider"}), size, kind)
+                        else:
+                            ids = [proc.send("route.resolve", request) for _ in range(2 if case == "concurrent" else 1)]
+                            for result in proc.receive(ids):
+                                route_ok(result, case == "detail")
+                        print(json.dumps(dict(repeat=repeat, side=side, case=case, ledger_rows=size,
+                                              ledger=kind, ledger_bytes=length, **proc.metrics(),
+                                              **{k: n - before[k] for k, n in counters().items()})), flush=True)
+                    proc.call("shutdown", {})
+                    proc.finish()
+
+
 def run(args):
     require(FAKE.is_file() and os.access(FAKE, os.X_OK), "fake provider must be executable")
     binaries = {side: Path(getattr(args, side)).resolve(strict=True)
@@ -271,6 +318,9 @@ def run(args):
         require(binary.is_file() and os.access(binary, os.X_OK), f"not executable: {binary}")
     for repeat in range(1, args.repeats + 1):
         order = list(binaries) if repeat % 2 else list(reversed(binaries))
+        if args.ledger_only:
+            ledger_only(binaries, order, repeat, args.ledger)
+            continue
         with tempfile.TemporaryDirectory(prefix="oms-route-bench-") as tmp:
             homes = {side: Path(tmp) / side for side in order}
             fixtures = {side: fixture(homes[side]) for side in order}
@@ -347,17 +397,12 @@ def run(args):
                 now = int(time.time())
                 for count in (1000, 10000, 100000):
                     sizes = {side: seed(homes[side], count, now, args.ledger) for side in order}
-                    expected = count * 2 // 5 if args.ledger in ("mixed", "reordered") else count
                     for case in ("route.resolve", "route.details", "usage.summary"):
                         for side in order:
                             proc = servers[side]
                             proc.reset()
                             if case == "usage.summary":
-                                result = proc.call(case, {"by": "provider"})
-                                groups = result["summary"]["groups"]
-                                for field, factor in (("runs", 1), ("input_tokens", 10), ("output_tokens", 5)):
-                                    require(sum(g[field] for g in groups) == expected * factor,
-                                            f"synthetic ledger {field} mismatch")
+                                check_summary(proc.call(case, {"by": "provider"}), count, args.ledger)
                             else:
                                 details = case == "route.details"
                                 route_ok(proc.call("route.resolve", dict(request(side, "Ledger route"), details=details)), details)
@@ -375,6 +420,7 @@ def main():
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--repeats", type=int, default=10)
+    parser.add_argument("--ledger-only", action="store_true")
     parser.add_argument("--ledger", choices=("plain", "many-kinds", "mixed", "reordered"), default="plain")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 100:

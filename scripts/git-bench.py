@@ -21,12 +21,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--baseline', required=True, type=Path)
     parser.add_argument('--candidate', required=True, type=Path)
-    parser.add_argument('--fixture', required=True, help='commit to archive as the final repository')
+    parser.add_argument('--fixture', help='also exercise a linked worktree and archive this commit as the final repository')
     parser.add_argument('--repeats', type=int, default=8, choices=range(1, 13))
     args = parser.parse_args()
     if not __debug__:
         parser.error('assertions must be enabled')
-    if not (12 <= len(args.fixture) <= 64 and all(c in '0123456789abcdef' for c in args.fixture)):
+    if args.fixture is not None and not (12 <= len(args.fixture) <= 64 and all(c in '0123456789abcdef' for c in args.fixture)):
         parser.error('expected a hexadecimal commit ID')
     arms = [('baseline', args.baseline.resolve(strict=True)), ('candidate', args.candidate.resolve(strict=True))]
     with tempfile.TemporaryDirectory(prefix='oms-git-bench-') as tmp:
@@ -95,7 +95,7 @@ def measure(home, arms, fixture, repeats):
 
     git('init', '-q', '-b', 'oms/fixture')
     last = 0
-    for files in [300, 2000, 20000, 100000, 'OMS']:
+    for files in [300, 2000, 20000, 100000] + (['OMS'] if fixture else []):
         if files == 'OMS':
             shutil.rmtree(repo / 'src')
             archive = home / 'oms.tar'
@@ -128,13 +128,21 @@ def measure(home, arms, fixture, repeats):
             extra.write_text('x')
             sample('untracked', False)
             extra.unlink()
-        if files == 20000:
+        if files in (300, 20000, 100000):
             path = repo / 'src/0/0'
             path.write_text('changed')
             sample('unstaged', False)
             git('add', path)
             sample('staged', False)
+            # Same working files as HEAD despite a different staged tree.
+            staged = git('write-tree')
+            path.write_text('0\n')
+            sample('stage-undone', True)
+            path.write_text('third')
+            sample('mixed', False)
+            assert staged == git('write-tree') and path.read_text() == 'third'
             git('reset', '--hard', 'HEAD')
+        if files == 20000:
             git('rm', '--cached', path)
             path.write_text('different')
             sample('delete-recreate', False)
@@ -151,9 +159,10 @@ def measure(home, arms, fixture, repeats):
             git('switch', '--detach')
             sample('detached', True)
             git('switch', 'oms/fixture')
-            git('worktree', 'add', '--detach', home / 'linked', 'HEAD')
-            sample('linked', True, home / 'linked')
-            git('worktree', 'remove', home / 'linked')
+            if fixture:
+                git('worktree', 'add', '--detach', home / 'linked', 'HEAD')
+                sample('linked', True, home / 'linked')
+                git('worktree', 'remove', home / 'linked')
         assert not git('status', '--porcelain')
         shutil.rmtree(state)
 

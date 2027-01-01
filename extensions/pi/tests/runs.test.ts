@@ -1173,6 +1173,29 @@ run("a stalled repository cannot erase the goal and stop rule at compaction", as
 	} finally { slow.mock.restore(); }
 });
 
+run("limited requests record every turn but only read balances for progress", async (r) => {
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "[limits.request]\ntokens = 500\n");
+	const call = Core.prototype.call;
+	const deferred: boolean[] = [];
+	const writes = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "usage.turn") deferred.push((args[1] as Methods["usage.turn"][0]).defer_budget === true);
+		return call.apply(this, args);
+	});
+	try {
+		await r.emit("before_agent_start", { prompt: "check", messageType: "user" });
+		const usage = { input: 12, output: 5, cacheRead: 3, cacheWrite: 0 };
+		for (const [i, toolName] of ["read", "bash", "bash", "oms_agents", "oms_team", ""].entries()) {
+			await r.emit("turn_start", { timestamp: Date.now() });
+			const result = await r.emit("turn_end", { messageEntryId: `entry${i}`, outcome: "completed", entries: [],
+				message: { role: "assistant", provider: "test", model: "small", usage, stopReason: toolName ? "toolUse" : "stop" },
+				toolResults: toolName ? [{ toolName, isError: i === 2 }] : [] });
+			if (i >= 2 && i <= 4) assert.match(JSON.stringify(result), new RegExp(`${500 - 20 * (i + 1)} tokens`));
+		}
+		assert.deepEqual(deferred, [true, true, false, false, false, true]);
+	} finally { writes.mock.restore(); }
+});
+
 run("a failed turn write cannot show the previous turn's remaining budget", async (r) => {
 	const call = Core.prototype.call;
 	let n = 0;
@@ -1190,6 +1213,37 @@ run("a failed turn write cannot show the previous turn's remaining budget", asyn
 		}
 		assert.equal(n, 2);
 	} finally { writes.mock.restore(); }
+});
+
+run("one request keeps the original turn, five cuts and the actual model of each reply", async (r) => {
+	await r.emit("before_agent_start", { prompt: "check", messageType: "user" });
+	await r.emit("agent_start");
+	const usage = { input: 12, output: 5, cacheRead: 3, cacheWrite: 1 };
+	for (let i = 0; i < 11; i++) {
+		const model = i < 5 ? "small" : "large";
+		if (i === 5) await r.emit("model_select", { source: "set", model: { provider: "test", id: model } });
+		await r.emit("turn_start", { timestamp: Date.now() });
+		await r.emit("turn_end", { messageEntryId: `reply${i}`, outcome: "completed", entries: [],
+			message: { role: "assistant", provider: "test", model, usage, stopReason: i < 10 ? "toolUse" : "stop" },
+			toolResults: i < 10 ? [{ toolName: "read", isError: false }] : [] });
+		if (i % 2 === 0) continue;
+		await r.emit("session_before_compact", { reason: "threshold", branchEntries: [],
+			preparation: { fileOps: { read: new Set(), written: new Set(), edited: new Set() } } });
+		const compactionEntry = { id: `cut${i}`, summary: "same", timestamp: new Date().toISOString(), usage };
+		await r.emit("session_compact", { compactionEntry });
+		await r.emit("session_compact", { compactionEntry });
+	}
+	await r.emit("agent_settled", { aborted: false });
+	const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
+	const turns = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.row === "turn");
+	assert.equal(turns.length, 16);
+	assert.equal(new Set(turns.map(t => t.id)).size, 16);
+	assert.equal(new Set(turns.map(t => t.request_root)).size, 1);
+	assert.equal(turns.filter(t => t.initial === true).length, 1);
+	assert.equal(turns[0].initial, true);
+	assert.deepEqual(turns.filter(t => !t.compaction).map(t => t.model), [...Array(5).fill("test/small"), ...Array(6).fill("test/large")]);
+	assert.equal(turns.filter(t => t.compaction && t.model == null).length, 5);
+	for (const { usage: u } of turns) assert.deepEqual([u.input_tokens, u.output_tokens, u.cached_tokens, u.cache_write_tokens], [16, 5, 3, 1]);
 });
 
 run("only a saved manual compaction can start accounting without a prompt", async (r) => {

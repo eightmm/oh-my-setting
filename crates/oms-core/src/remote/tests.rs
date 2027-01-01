@@ -363,6 +363,31 @@ fn a_look_under_way_does_not_bring_back_a_forgotten_job() {
 }
 
 #[test]
+fn only_stale_parts_and_week_old_tombstones_are_pruned() {
+    let store = store("parts");
+    std::fs::create_dir_all(store.remote()).unwrap();
+    let cases = [
+        ("m1.gone", 2, true),
+        ("m2.gone", 8, false),
+        ("m1.read", 10, true),
+        ("m1.index.lock", 2, false),
+        ("m1.tmp-1", 2, false),
+        ("m2.tar", 0, true),
+        ("m1.tar", 2, false),
+    ];
+    for (name, days, _) in cases {
+        let file = std::fs::File::create(store.remote().join(name)).unwrap();
+        let age = std::time::Duration::from_secs(days * 86_400);
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+    records::prune(&store);
+    for (name, _, keep) in cases {
+        assert_eq!(store.remote().join(name).exists(), keep, "{name}");
+    }
+}
+
+#[test]
 fn a_pinned_run_is_not_held_when_tailscale_is_removed() {
     let store = store("holds");
     let unpinned_run = job("m1", Progress::Running);

@@ -769,10 +769,12 @@ Pi persists the tool-requesting assistant message before executing tools, but
 the core advertises `meter_before_workers`. With a linked request, Pi records
 the requesting reply before it submits an agent or group. Parallel calls share
 one write. If the entry can't be identified or the write isn't confirmed, the
-extension doesn't start those workers. It reads the remaining budget after the
-tools instead of appending the same turn again. Other replies still use
-`turn_end`. No additional model request is involved. Older cores keep the
-previous order and can miss the requesting reply at admission.
+extension doesn't start those workers. For a progress update it reads the
+remaining budget after the tools instead of appending the same turn again.
+With `meter_before_workers`, ordinary reads, final replies and compactions
+record usage without rescanning the ledger for a balance Pi won't display.
+Admission still checks the ledger. No extra model request is involved.
+Older cores keep the previous order and can miss the requesting reply at admission.
 
 Within a request, the normalized turn (including times and origin) is
 immutable by turn ID. Attempt usage and endpoint class are immutable by
@@ -1046,7 +1048,8 @@ own nor in the turn it set that goal. Only where the goal says when to stop
 and the user ends or resumes it. A goal
 has a check command or CI, not both. A check command runs after every turn outside the guards of a tool
 call, in the OMS sandbox around its repository when `[goal] check_sandbox` (on by
-default) asks for it and it can be made, which `initialize` says (`goal_check_sandbox`),
+default) asks for it and it can be made, which `initialize` says (`goal_check_sandbox`)
+or, with `defer_goal_probe: true`, leaves null for `goal.sandbox` at first use,
 and else with the session's shell and environment, so once the core would take the
 goal `set` shows the command, and the command of each criterion, exactly as they run,
 to the user in one question, which says when the check runs in the sandbox (with
@@ -1986,6 +1989,7 @@ type `/reload` once they have finished.
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session`, optional `expected_tree` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
 | `session.mail` | `session`, `op`: `prepare`, `sent`, `receive`, `inbox`, `post`, `feed`, `cancel`, `claims`, `claim`, `release` or `leave` | process-local notes and advisory file claims, bounded and expiring; no agent turn |
+| `goal.sandbox` | `{}` | `sandbox`: the same setting and live boundary probe as eager initialization. Pi retains the first answer per connection. Actual sandboxed jobs still test the boundary before execution. |
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
 | `usage.turn` | `request_root` and turn `id` (32 hex digits each), `started_ms`, `finished_ms`, `model`, optional `compaction` and Pi `usage` counts. For normal replies, `from_result` with `turn_origin`, `initial` with `turn_position`, `defer_budget` with `meter_before_workers`. | `recorded`, optional `budget` for new starts unless deferred. Repeated IDs in one request count once. |
 | `usage.budget` | `id` (request root) | Remaining admission `budget` or null without limits; read only. |

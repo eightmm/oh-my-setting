@@ -12,6 +12,7 @@ import { pilot } from "./paired.ts";
 const fake = `#!${process.execPath}
 const out = (event) => process.stdout.write(JSON.stringify(event) + "\\n");
 const reply = (text, n) => out({ type: "message_end", message: { role: "assistant",
+	stopReason: process.env.FAKE_LATE === "missing" ? undefined : "stop",
 	content: [{ type: "text", text }], usage: { input: n, output: n, cacheRead: 0, cacheWrite: 0 } } });
 let buffer = "";
 process.stdin.setEncoding("utf8").on("data", (data) => {
@@ -54,7 +55,7 @@ describe("the pilot's quiet stop", () => {
 		rmSync(bin, { recursive: true, force: true });
 	});
 	for (const [late, error] of [
-		["none", undefined], ["cleanup", undefined],
+		["none", undefined], ["cleanup", undefined], ["missing", "no completed final reply"],
 		["turn", "activity after stop"], ["start", "activity after stop"], ["write", "activity after stop"],
 		["garbage", "invalid or excessive events"], ["cut", "incomplete event after stop"],
 	] as const) {

@@ -5520,9 +5520,25 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
     assert!(current());
     let calls = rig.read("history-git");
     assert!(calls.lines().count() <= 3, "{calls}");
+    let path = rig.repo.join("a.txt");
+    let original = fs::read(&path).unwrap();
+    fs::write(&path, "staged").unwrap();
+    rig.git(&["add", "a.txt"]);
+    let index = rig.git(&["write-tree"]);
+    fs::write(&path, "another edit").unwrap();
+    assert!(!current());
+    fs::write(&path, &original).unwrap();
+    rig.put("history-git", "");
+    assert!(current(), "unstaged edit undid the staged edit");
+    let calls = rig.read("history-git");
+    assert!(calls.lines().count() <= 4, "{calls}");
+    assert_eq!(rig.git(&["write-tree"]), index);
     rig.put("move-head", "yes");
+    assert!(!current(), "HEAD moved after mixed status");
+    rig.git(&["update-ref", "HEAD", "HEAD^"]);
+    rig.git(&["add", "a.txt"]);
     assert!(!current(), "HEAD moved after status");
-    assert_eq!(rig.read("moved-to").lines().count(), 1);
+    assert_eq!(rig.read("moved-to").lines().count(), 2);
     // Same tree, changed commit. The dirty path used to forget which HEAD
     // it saw before building the filtered snapshot and silently accept it.
     rig.put("repo/.env", "not shared\n");
@@ -5533,8 +5549,19 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
         "{moved:?}"
     );
     assert!(!current(), "same problem in the history");
-    assert_eq!(rig.read("moved-to").lines().count(), 3);
+    assert_eq!(rig.read("moved-to").lines().count(), 4);
+    // Another commit has the same tree. Do not let a late HEAD change
+    // during the object lookup confirm either the projected or clean view.
+    rig.program(
+        "bin/git",
+        "#!/bin/sh\nPATH=${PATH#*:}\ncase \" $* \" in *' cat-file '*)\n\
+           git \"$@\" && git -c user.name=test -c user.email=test@example.invalid commit --allow-empty -qm later && git rev-parse HEAD >> ~/moved-to; exit $?;;\n\
+         esac\nexec git \"$@\"\n",
+    );
+    assert!(!current(), "HEAD moved during dirty history lookup");
     fs::remove_file(rig.repo.join(".env")).unwrap();
+    assert!(!current(), "HEAD moved during clean history lookup");
+    assert_eq!(rig.read("moved-to").lines().count(), 6);
     fs::remove_file(rig.home.join("bin/git")).unwrap();
     assert!(current(), "a different commit but the same tree");
 }

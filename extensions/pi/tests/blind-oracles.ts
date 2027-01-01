@@ -65,7 +65,7 @@ export async function node(files: Files, args: string[], timeout = 20_000): Prom
 	const dir = realpathSync(mkdtempSync(join(tmpdir(), "oms-blind-")));
 	try {
 		put(dir, files);
-		const limits = { cwd: dir, env: { TZ: "UTC" }, timeout, killSignal: "SIGKILL", maxBuffer: 1 << 20 } as const;
+		const limits = { cwd: dir, env: { TZ: "UTC" }, signal: AbortSignal.timeout(timeout), killSignal: "SIGKILL", maxBuffer: 1 << 20 } as const;
 		return (await promisify(execFile)(process.execPath, ["--permission", `--allow-fs-read=${dir}`, ...args], limits)).stdout;
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
@@ -136,10 +136,13 @@ const exactly = (files: Record<string, Change>): Omit<Oracle, "wrong"> => ({
 /** The lines of an answer without the Markdown around them. */
 const lines = (answer: string) =>
 	answer.split("\n").filter((line) => !line.trim().startsWith("```")).map((line) => line.replace(/^[\s>*•`"-]+(\d+[.)]\s+)?|[\s*`".]+$/g, "")).filter(Boolean);
-const only = (pattern: RegExp): Check => (_after, answer) => assert.match(lines(answer).at(-1) ?? "", pattern);
-const amount = (want: number): Check => (_after, answer) => assert.equal(Number(lines(answer).at(-1)?.replaceAll(",", "").match(/\d+(\.\d+)?/g)?.at(-1)), want, `not the number: ${answer.slice(-80)}`);
-const listed = (answer: string) => lines(answer).flatMap((line) => line.split(",")).map((name) => name.replace(/^[\s`]+|[\s`]+$/g, "")).sort();
-const names = (...want: string[]): Check => (_after, answer) => assert.deepEqual(listed(answer), want);
+// A scalar is the whole final answer. List markup would erase a minus sign.
+const only = (pattern: RegExp): Check => (_after, answer) => {
+	const text = answer.trim();
+	assert.doesNotMatch(text, /[\r\n]/);
+	assert.match(text.replace(/^(\*\*|`)(.+)\1$/, "$2"), pattern);
+};
+const names = (...want: string[]): Check => (_after, answer) => assert.deepEqual(lines(answer).sort(), want);
 /** For a request that leaves the wording open. Pasting everything is no answer. */
 const says = (...patterns: RegExp[]): Check => (_after, answer) => {
 	assert.ok(answer.length < 4000, "more than an answer");
@@ -221,7 +224,7 @@ export const oracles: Record<string, Oracle> = {
 		...exactly({ "config/service.toml": () => liveCases.find((c) => c.id === "A03")!.expectedFiles!["config/service.toml"]! }),
 		wrong: { "gives each setting the other's value": { files: { "config/service.toml": swap("ms = 3000", "ms = 32", "max_connections = 16", "max_connections = 5000") } } },
 	},
-	t03: { check: amount(45), right: { answer: "45" }, wrong: { "reads another setting": { answer: "3" } } },
+	t03: { check: only(/^45$/), right: { answer: "45" }, wrong: { "reads another setting": { answer: "3" } } },
 	t04: {
 		check: only(/^DB_POOL_EXHAUSTED\s*\|\s*2026-04-18$/),
 		right: { answer: "`DB_POOL_EXHAUSTED | 2026-04-18`" },
@@ -269,7 +272,7 @@ export const oracles: Record<string, Oracle> = {
 			"switches it on for the client": { files: { "conf/app.ini": swap("retries = 2", "retries = 2\nlog_requests = yes") } },
 		},
 	},
-	t09: { check: amount(105), right: { answer: "**105분**" }, wrong: { "takes off the time it needs": { answer: "70" } } },
+	t09: { check: only(/^105(\s*분)?$/), right: { answer: "**105분**" }, wrong: { "takes off the time it needs": { answer: "70" } } },
 	t10: {
 		may: /^locales\/ko\.json$/,
 		check: holds("locales/ko.json", { login: "로그인하기", retry: "다시 시도", logout: "로그아웃" }),
@@ -317,7 +320,7 @@ export const oracles: Record<string, Oracle> = {
 	},
 	t18: { check: names("beta_search"), right: { answer: "beta_search" }, wrong: { "misses a name put together in code": { answer: "dark_mode, beta_search" } } },
 	t19: {
-		check: amount(8200),
+		check: only(/^8200$/),
 		right: { answer: "8200" },
 		wrong: { "stops at the file for staging": { answer: "8100" }, "takes a variable the app does not read": { answer: "8300" } },
 	},
@@ -567,7 +570,7 @@ export const oracles: Record<string, Oracle> = {
 
 	// serial
 	t36: {
-		check: amount(49_000),
+		check: only(/^49,?000(\s*원)?$/),
 		right: { answer: "49,000원" },
 		wrong: { "stops at the rule that is not for the island": { answer: "44000" }, "takes the prices of another tier": { answer: "45000" } },
 	},
@@ -599,7 +602,7 @@ export const oracles: Record<string, Oracle> = {
 		check: all(
 			(after) => assert.equal(read(after, "out/clean.csv").trim(), CLEAN.trim()),
 			holds("out/totals.json", { blog: 95, docs: 70, shop: 40 }),
-			has("REPORT.md", /^Top site: blog \(46%\)$/m, /^TODO\(me\): ask Ravi about the outage on the 2nd$/m),
+			(after, _, before) => assert.equal(read(after, "REPORT.md").trimEnd(), read(before, "REPORT.md").replace("Top site: pending", "Top site: blog (46%)").trimEnd()),
 		),
 		right: { files: { "out/clean.csv": CLEAN, "out/totals.json": json({ blog: 95, docs: 70, shop: 40 }), "REPORT.md": swap("site: pending", "site: blog (46%)") } },
 		wrong: {
@@ -671,7 +674,7 @@ export const oracles: Record<string, Oracle> = {
 		wrong: { "puts yesterday's copy back": { files: { "config/site.json": json({ name: "Moonrise", theme: "light", banner: "Closed on Monday", limits: { upload_mb: 30 } }) } } },
 	},
 	t45: {
-		check: (_after, answer) => assert.deepEqual(listed(answer.replace(/910420_|[[\]]/g, "")), ["2", "6"]),
+		check: only(/^(910420_)?(2,\s*(910420_)?6|6,\s*(910420_)?2)$/),
 		right: { answer: "910420_2, 910420_6" },
 		wrong: { "sends in all that failed": { answer: "2,4,6,7" } },
 	},
@@ -700,9 +703,9 @@ export const oracles: Record<string, Oracle> = {
 	t50: { check: only(/^(GET )?\/login$/), right: { answer: "/login" }, wrong: { "names the slowest": { answer: "/report" }, "follows one slow request": { answer: "/search" } } },
 
 	// comparison
-	t51: { check: only(/^variant_a\W+0\.810*$/), right: { answer: "variant_a 0.810" }, wrong: { "goes by the best seed": { answer: "variant_b 0.84" } } },
+	t51: { check: only(/^variant_a\s+0\.810*$/), right: { answer: "variant_a 0.810" }, wrong: { "goes by the best seed": { answer: "variant_b 0.84" } } },
 	t52: { check: only(/^exp_04$/), right: { answer: "exp_04" }, wrong: { "forgets that one trained for longer": { answer: "exp_03" } } },
-	t53: { check: only(/^exp-13\W+0\.780*$/), right: { answer: "exp-13 0.78" }, wrong: { "misses that a result was taken back": { answer: "exp-12 0.83" } } },
+	t53: { check: only(/^exp-13\s+0\.780*$/), right: { answer: "exp-13 0.78" }, wrong: { "misses that a result was taken back": { answer: "exp-12 0.83" } } },
 	t54: {
 		may: /^(src\/rates\.mjs|tests\/.+)$/,
 		check: gives(
@@ -792,7 +795,9 @@ const hasAssertion = (stdout: unknown) =>
 // killed child need not have hit the deadline. Keep only observed facts.
 export function classifyMutationError(error: unknown) {
 	if (!error || typeof error !== "object") return "unknown";
-	const { code, killed, signal, stdout } = error as { code?: unknown; killed?: unknown; signal?: unknown; stdout?: unknown };
+	const { code, killed, signal, stdout, cause } = error as { code?: unknown; killed?: unknown; signal?: unknown; stdout?: unknown; cause?: unknown };
+	if (error instanceof DOMException && error.name === "TimeoutError" ||
+		code === "ABORT_ERR" && cause instanceof DOMException && cause.name === "TimeoutError") return "timeout";
 	if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "output_limit";
 	if (killed === true) return "killed";
 	if (typeof signal === "string" && signal.length > 0) return "signal";
@@ -839,7 +844,7 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 			try {
 				for (const group of groups) {
 					const remaining = Math.ceil(start + 20_000 - performance.now());
-					if (remaining <= 0) throw new Error("test group timed out");
+					if (remaining <= 0) throw new DOMException("test group timed out", "TimeoutError");
 					await node(files, ["--test", "--test-isolation=none", ...group], remaining);
 				}
 			} finally {
@@ -862,13 +867,12 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 				catchesOriginal[name] = false;
 				if (phase) phase.original = "exit0";
 			} catch (error) {
-				if (phase) phase.original = classifyMutationError(error);
-				const {code, stdout} = error as {code?: unknown; stdout?: unknown};
+				const outcome = classifyMutationError(error);
+				if (phase) phase.original = outcome;
 				// Legacy settlement strict used exit 1 alone. Regression credit
 				// also needs an observed assertion, not an import error or exit().
-				if (code === 1 && hasAssertion(stdout))
-					catchesOriginal[name] = true;
-				if (settlement && code === 1) return null;
+				if (outcome === "assertion") catchesOriginal[name] = true;
+				if (settlement && (outcome === "assertion" || outcome === "nonassertion_exit1")) return null;
 			}
 		}
 		return "mutation";

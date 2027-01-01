@@ -8,7 +8,7 @@ import { b8Plan, fulfillment, PilotTrace, plan, runB8, Trial, trialTotal } from 
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
 import { pilotCommand, testTree } from "./pilot-files.ts";
-import { applied, classifyMutationError, evaluate, grade, oracles } from "./blind-oracles.ts";
+import { applied, classifyMutationError, evaluate, grade, node, oracles } from "./blind-oracles.ts";
 
 test("blind fixtures keep the public inputs separate from the expected outcomes", () => {
 	assert.equal(new Set(tasks.map(t => t.id)).size, 60);
@@ -472,6 +472,8 @@ test("t31 separates function, test additions and scope without relaxing strict",
 		assert.equal(quality.inScope, index < 2);
 		assert.equal(quality.newTests, Number(index === 1 || index === 2));
 		assert.equal(problems.length === 0, correct && index < 2);
+		assert.equal(fulfillment(quality, true, 100), correct && index < 2 ? "graded" : "failed",
+			"an adjusted score cannot waive scope or a missing repair");
 	}
 });
 
@@ -558,9 +560,21 @@ test("an explicit request to test is not fulfilled by the grader running the ref
 	for (const id of ["v01", "v04"]) {
 		const task = natural.find(t => t.id === id)!;
 		const right = oracles[id]!.right;
-		const {quality, problems} = await evaluate(task, applied(found(task), right.files), right.answer ?? "");
+		const files = applied(found(task), right.files);
+		const {quality, problems} = await evaluate(task, files, right.answer ?? "");
 		assert.deepEqual(problems, []);
 		assert.equal(fulfillment(quality, true, null), "suite_unconfirmed");
+		assert.match(files["README.md"]!, /only existing files in src\//i);
+		assert.match(files["README.md"]!, /node --test from the root/);
+		// A positive root pass count must be possible without adding an out-of-scope file.
+		for (const tree of [found(task), files]) {
+			const output = await node(tree, ["--test", "--test-isolation=none"]);
+			assert.match(output, id === "v01" ? /(?:ℹ|#) pass 1\b/ : /(?:ℹ|#) pass 3\b/, id);
+		}
+		assert.equal(fulfillment(quality, true, 100), "graded");
+		for (const path of ["test.mjs", "extra.test.mjs"]) {
+			assert.equal((await evaluate(task, {...files, [path]: ""}, "")).quality.inScope, false);
+		}
 	}
 });
 
@@ -593,6 +607,7 @@ test("settlement mutation phases classify bounded outcomes without changing grad
 	assert.equal(classifyMutationError({code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true, signal: "SIGKILL"}), "output_limit");
 	assert.equal(classifyMutationError({code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"}), "output_limit");
 	assert.equal(classifyMutationError({code: null, killed: true, signal: "SIGKILL"}), "killed");
+	assert.equal(classifyMutationError({code: 1, killed: true, stdout: "ℹ fail 1\n  code: 'ERR_ASSERTION'\n"}), "killed");
 	assert.equal(classifyMutationError({code: null, killed: false, signal: "SIGTERM"}), "signal");
 	assert.equal(classifyMutationError({code: 1, stdout: "ℹ fail 1\n  code: 'ERR_ASSERTION'\n"}), "assertion");
 	assert.equal(classifyMutationError({code: 1, stdout: "failed"}), "nonassertion_exit1");
@@ -742,6 +757,32 @@ test("order incidents and shell test completions keep their own times without re
 	}
 });
 
+test("a mutation deadline is distinct from a signal or assertion failure", async () => {
+	await assert.rejects(node({}, ["-e", "for (;;) {}"], 100), error => classifyMutationError(error) === "timeout");
+});
+
+test("a constrained answer must stand alone, not just end with the expected value", async () => {
+	for (const [id, answer] of [
+		["t03", "-45"], ["t09", "70 or 105"], ["t19", "8100\n8200"], ["t36", "4,9000원"],
+		["t45", "2\n6"], ["t48", "cart:E_RESERVE\nstock:E_SHARD_LOCKED"], ["t49", "search ranks, upload resumes"],
+		["t51", "variant_a -0.81"], ["t52", "exp_03\nexp_04"], ["t53", "exp-13\n0.78"],
+	] as const) {
+		const task = tasks.find(t => t.id === id)!;
+		assert.equal((await evaluate(task, found(task), answer)).quality.hidden, false, `${id}: ${answer}`);
+	}
+});
+
+test("partial answers cannot hide behind correct release, totals or incident evidence", async () => {
+	for (const id of ["t35", "t39", "t48"]) {
+		const task = tasks.find(t => t.id === id)!;
+		const { files, answer = "" } = oracles[id]!.right;
+		const before = found(task), after = applied(before, files);
+		if (id === "t35") after["config.sample.toml"] = before["config.sample.toml"]!;
+		if (id === "t39") after["REPORT.md"] += "Top site: pending\n";
+		assert.equal((await evaluate(task, after, id === "t48" ? `${answer}\ncart:E_RESERVE` : answer)).quality.hidden, false, id);
+	}
+});
+
 test("only a completed nonempty root suite on the last tree can verify integration", () => {
 	const dir = mkdtempSync(join(tmpdir(), "oms-suite-"));
 	const file = join(dir, "a.test.mjs");
@@ -796,6 +837,14 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 			start(command); end(green, 0);
 			assert.equal(trial.suite().verifiedMs, null);
 			assert.equal(trial.checks.length, count, "do not credit the shell with test executions");
+			start("node --test"); end(green, 0);
+			assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
+		}
+		for (const [command, code] of [["cd src && node --test", undefined], ["node --test || true", 0], ["node --test | tail", 0]] as const) {
+			start(command);
+			assert.equal(trial.suite().verifiedMs, null, "a newer check is still outstanding");
+			end(green, code);
+			assert.equal(trial.suite().unconfirmed, "unconfirmed_shell", "a timeout or masked failure is not a clean check");
 			start("node --test"); end(green, 0);
 			assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
 		}
@@ -1151,6 +1200,26 @@ test("a worker row reports patch presence, partial application and verification 
 	const said = JSON.stringify([bare, drafted, partial, failed]);
 	for (const secret of ["SECRET-CHECK", "SECRET-OUTPUT", "packages/slug/index.mjs"])
 		assert.ok(!said.includes(secret), `the row leaked ${secret}`);
+});
+
+test("a quiet failure cannot inherit a passing file check or a previous answer", () => {
+	const t = new Trial(tasks[0]!);
+	const reply = (stopReason: string) => t.observe({ type: "message_end", message: {
+		role: "assistant", stopReason, content: [], errorMessage: "private", usage: { input: 7, output: 1, cacheRead: 0, cacheWrite: 0 },
+	} }, 10);
+	for (const reason of ["length", "toolUse", "aborted", "error"]) {
+		reply("stop");
+		assert.equal(t.finalReply, true);
+		t.observe({ type: "agent_start" }, 5);
+		assert.equal(t.finalReply, false);
+		reply(reason);
+		t.observe({ type: "agent_settled", aborted: false }, 12);
+		assert.equal(t.finalReply, false);
+	}
+	reply("stop");
+	assert.equal(t.finalReply, true, "a retry can finish the work");
+	assert.equal(t.input, 9 * 7, "failures still count");
+	assert.doesNotMatch(JSON.stringify(t.evidence()), /private/);
 });
 
 test("pilot diagnostics distinguish zero-message_end failure stages without leaking payloads", () => {

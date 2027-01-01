@@ -356,12 +356,17 @@ pub(super) fn prune(store: &Store) {
     let day = Duration::from_secs(86_400);
     for file in std::fs::read_dir(store.remote()).into_iter().flatten() {
         let Ok(file) = file else { continue };
-        let name = file.file_name().to_string_lossy().into_owned();
-        let old = crate::store::age(&file).is_some_and(|age| age > day);
-        let marks =
-            name.ends_with(".gone") && crate::store::age(&file).is_some_and(|a| a > day * 7);
-        let part = [".index", ".tmp-"].iter().any(|p| name.contains(p)) || name.ends_with(".tar");
-        if marks || (old && part) {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        // Most entries are not temporary. Only stat a deletion candidate, once.
+        let keep = if name.contains(".index") || name.contains(".tmp-") || name.ends_with(".tar") {
+            day
+        } else if name.ends_with(".gone") {
+            day * 7
+        } else {
+            continue;
+        };
+        if crate::store::age(&file).is_some_and(|age| age > keep) {
             let _ = std::fs::remove_file(file.path());
         }
     }
@@ -434,30 +439,22 @@ pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTr
     let head = head.as_str();
     let changed = || status.lines().filter(|s| !s.starts_with("# "));
     let only_head = commits.iter().all(|c| *c == head);
-    if changed().next().is_none() {
-        if only_head {
-            // Resolve the tree and recheck HEAD together. There is no other
-            // revision to compare, even when several jobs used this commit.
-            if workspace::history_tree(cwd, head).await.is_ok() {
-                matches.insert(commits[0]);
-            }
-            return matches;
-        }
-        let mut revisions = Vec::with_capacity(commits.len() + 1);
-        revisions.push(head);
-        revisions.extend_from_slice(commits);
-        let trees = trees(cwd, &revisions).await;
-        if let Some(now) = trees[0].as_ref() {
-            // Check HEAD again after looking up objects, including in linked worktrees.
-            if workspace::ensure_head(cwd, head).await.is_ok() {
-                matches.extend(
-                    commits
-                        .iter()
-                        .copied()
-                        .zip(&trees[1..])
-                        .filter_map(|(c, t)| (t.as_ref() == Some(now)).then_some(c)),
-                );
-            }
+    let clean = changed().next().is_none();
+    // An edit can undo a staged edit. With only such paths, compare the
+    // working files directly: no new, deleted or private paths to filter.
+    if only_head && changed().all(|s| s.starts_with("1 MM N... ")) {
+        let args = [
+            "diff",
+            "--quiet",
+            "--no-ext-diff",
+            "--ignore-submodules=none",
+            head,
+            "--",
+        ];
+        if (clean || workspace::git(cwd, &args, &[]).await.is_ok())
+            && workspace::history_tree(cwd, head).await.is_ok()
+        {
+            matches.insert(commits[0]);
         }
         return matches;
     }
@@ -486,14 +483,21 @@ pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTr
     {
         return matches;
     }
-    if let Ok(now) = super::projected(store, cwd, head).await {
-        matches.extend(
-            commits
-                .iter()
-                .copied()
-                .zip(trees(cwd, commits).await)
-                .filter_map(|(c, t)| (t.as_ref() == Some(&now.here)).then_some(c)),
-        );
+    // Resolve recorded trees first. Both paths recheck HEAD after the lookup.
+    let past = trees(cwd, commits).await;
+    let here = if clean {
+        workspace::history_tree(cwd, head)
+            .await
+            .map(|(tree, _)| tree)
+    } else {
+        super::projected(store, cwd, head).await.map(|p| p.here)
+    };
+    if let Ok(here) = here {
+        for (&commit, tree) in commits.iter().zip(past) {
+            if tree.as_ref() == Some(&here) {
+                matches.insert(commit);
+            }
+        }
     }
     matches
 }

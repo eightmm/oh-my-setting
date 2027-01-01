@@ -1,7 +1,7 @@
 // Pi owns the boundaries of a request, the core owns the ledger. Never send
 // messages or a price inferred from Pi's catalog to the accounting method.
 import { createHash, randomUUID } from "node:crypto";
-import type { CompactionEntry, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CompactionEntry, ExtensionAPI, ExtensionContext, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import type { Core } from "./core.ts";
 import type { Group, Run } from "./protocol.ts";
 import { within } from "./jobs.ts";
@@ -25,6 +25,10 @@ function latestEntry({ sessionManager: session }: ExtensionContext, tools: boole
 	}
 	return entry;
 }
+
+// Only an already necessary next turn can use a balance. Admission always checks its own.
+export const showsProgress = ({ outcome, message, toolResults }: TurnEndEvent) => outcome === "completed" && message.role === "assistant" &&
+	toolResults?.some(r => r.toolName === "oms_agents" || r.toolName === "oms_team" || (r.toolName === "bash" && r.isError));
 
 export function meter(pi: ExtensionAPI, core: Core) {
 	let current: string | undefined;
@@ -103,12 +107,12 @@ export function meter(pi: ExtensionAPI, core: Core) {
 			}
 		}
 		if (cut && cut.session === ctx.sessionManager.getSessionId()) {
-			if ("entry" in cut && cut.entry === latestEntry(ctx, false)?.id) await send(ctx, cut.entry, cut.start, true, "", cut.usage, false, cut.end);
+			if ("entry" in cut && cut.entry === latestEntry(ctx, false)?.id) await send(ctx, cut.entry, cut.start, true, "", cut.usage, true, cut.end);
 			else if (current) gap(current);
 		}
 	});
 	async function send(ctx: ExtensionContext, entry: string, from: number | undefined, compaction: boolean,
-		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number }, deferBudget?: boolean, finished_ms = Date.now()) {
+		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number }, deferBudget = true, finished_ms = Date.now()) {
 		// Capture ownership, position and timing before waiting for initialize.
 		// A later prompt, tree switch or model change cannot own this receipt.
 		const request_root = current;
@@ -122,14 +126,14 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		}
 		const id = createHash("sha256").update(ctx.sessionManager.getSessionId()).update(":").update(entry).digest("hex").slice(0, 32);
 		latest = id;
-		const receipt = { request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms, defer_budget: deferBudget,
+		const receipt = { request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms,
 			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens } };
 		const record = async () => {
 			if (!core.started && core.protocol === undefined) return false;
 			if (!core.started || core.protocol === undefined) await core.policy();
 			if (!core.started || !core.requestUsage) return false;
 			const saved = await core.call("usage.turn", {
-				...receipt,
+				...receipt, defer_budget: core.meterBeforeWorkers && deferBudget || undefined,
 				from_result: core.turnOrigin && !compaction ? result : undefined,
 				initial: core.turnPosition && !compaction ? position : undefined,
 			});
@@ -175,7 +179,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 			// Nested calls use their parent's id followed by / and a number.
 			if (!entry || m?.role !== "assistant" || !m.content.some(p => p.type === "toolCall" && (p.id === call || call.startsWith(`${p.id}/`))))
 				throw new Error("No worker started: cannot identify the requesting reply for its budget.");
-			early = { root: owner, entry: entry.id, recorded: send(ctx, entry.id, started, false, `${m.provider}/${m.model}`, m.usage, true) };
+			early = { root: owner, entry: entry.id, recorded: send(ctx, entry.id, started, false, `${m.provider}/${m.model}`, m.usage) };
 		}
 		if (early.root !== owner || !await early.recorded || root() !== owner)
 			throw new Error("No worker started: could not confirm usage for this request.");
@@ -191,15 +195,16 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		// yet. Do it before even the first tool can spend this request's budget.
 		if (current) await negotiate();
 	});
-	pi.on("turn_end", async ({ messageEntryId, message, outcome, toolResults }, ctx) => {
-		answered = outcome === "completed" && !toolResults.length && message.role === "assistant" && message.stopReason === "stop";
+	pi.on("turn_end", async (event, ctx) => {
+		const { messageEntryId, message } = event;
+		answered = event.outcome === "completed" && !event.toolResults.length && message.role === "assistant" && message.stopReason === "stop";
 		const sent = early;
 		early = undefined;
 		if (sent && sent.entry === messageEntryId) {
-			if (sent.root !== root() || !await sent.recorded) return;
+			if (!showsProgress(event) || sent.root !== root() || !await sent.recorded) return;
 			const left = await within(750, core.call("usage.budget", { id: sent.root }));
 			if (sent.root === root()) budget = left?.budget ?? undefined;
-		} else if (message.role === "assistant") await send(ctx, messageEntryId, started, false, `${message.provider}/${message.model}`, message.usage);
+		} else if (message.role === "assistant") await send(ctx, messageEntryId, started, false, `${message.provider}/${message.model}`, message.usage, !showsProgress(event));
 	});
 	pi.on("session_before_compact", async ({ reason }, ctx) => {
 		setup = undefined;

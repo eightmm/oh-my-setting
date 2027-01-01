@@ -85,6 +85,7 @@ const plain = ({ tools, ...counts }: Gap) => ({ tools: Object.fromEntries(tools)
  * to credit a useful delegation. No free-form model output goes in a row. */
 export class Trial {
 	answer = "";
+	finalReply = false;
 	requests = 0;
 	reported = 0;
 	input = 0;
@@ -133,6 +134,7 @@ export class Trial {
 	}>();
 	otherTestMentions = 0;
 	private failedShellMs: number | null = null;
+	private uncertainShellMs: number | null = null;
 	readonly testForms = { background: 0, pipe: 0, compound: 0, redirect: 0, other: 0 };
 	// Diagnostic only, never grading input: no command or call id in a row.
 	private readonly mentionRows: {form: "pipe" | "compound" | "redirect" | "other"; reply: number; startedMs: number; endedMs: number | null; exit: number | null}[] = [];
@@ -212,7 +214,11 @@ export class Trial {
 		if (type === "message_end" && message?.role === "custom" && message.customType === "oms-result" && Array.isArray(message.details?.runs)) {
 			for (const run of message.details.runs.slice(0, 512)) this.delivered(run, ms, "notice");
 		}
+		if (type === "agent_start") this.finalReply = false;
 		if (type === "message_end" && message?.role === "assistant") {
+			// A successful retry may replace an error. A quiet Pi after an
+			// exhausted retry, truncated reply or last tool call is not success.
+			this.finalReply = message.stopReason === "stop";
 			this.requests++;
 			const field = (s: unknown) => typeof s === "string" && /^[\w.-][\w./:-]{0,127}$/.test(s) && !s.includes("://");
 			if (field(message.provider) && field(message.model) && this.mainModels.size < 64) {
@@ -326,6 +332,7 @@ export class Trial {
 						else this.omittedMentions++;
 						const id = event.toolCallId;
 						if (typeof id === "string") this.shellMentions.set(id, !id || this.shellMentions.has(id) ? null : row);
+						else this.uncertainShellMs = ms;
 					}
 				}
 			}
@@ -399,9 +406,10 @@ export class Trial {
 				row.endedMs = ms;
 				row.exit = confirmed ? code : null;
 			}
-			// A failed shell can leave a check in doubt. Neither exit proves
-			// that the mentioned test command actually ran.
+			// Even exit zero can mask a failure (pipeline, `|| true`). A fresh
+			// stamped root run, not the wrapper's exit, resolves that uncertainty.
 			if ((mention || job?.kind === "shell") && confirmed && code !== 0) this.failedShellMs = ms;
+			else if (mention) this.uncertainShellMs = ms;
 			if (check && toolName === "bash") {
 				const {full, ...timing} = check;
 				this.checks.push({...timing, ms, failed: confirmed ? code !== 0 : null});
@@ -497,14 +505,16 @@ export class Trial {
 		});
 		// A red or indeterminate subset on this tree is conflicting evidence,
 		// even if another subset later passes. Only a fresh full run clears it.
-		const unconfirmed = this.testing.size ? "unfinished" : !clear ? "background" : !last ? "no_full_run"
+		const unfinished = this.testing.size + this.shellMentions.size;
+		const unconfirmed = unfinished ? "unfinished" : !clear ? "background" : !last ? "no_full_run"
 			: last.exit === null ? "unknown_exit" : last.exit !== 0 ? "nonzero_exit" : !last.passed ? "missing_pass_count"
 			: last.sameTree === null ? "unknown_tree" : !last.sameTree ? "changed_tree"
 			: this.failedShellMs !== null && this.failedShellMs >= last.startedMs ? "failed_shell"
+			: this.uncertainShellMs !== null && this.uncertainShellMs >= last.startedMs ? "unconfirmed_shell"
 			: this.checks.some(c => c.ms >= last.startedMs && c.failed !== false) ? "conflicting_check" : null;
 		return {
 			full, backgroundRequests: background.length, background, ...(backgroundShells.length ? { backgroundShells } : {}),
-			unfinished: this.testing.size, failedShellMs: this.failedShellMs,
+			unfinished, failedShellMs: this.failedShellMs,
 			unconfirmed, verifiedMs: !unconfirmed && last ? last.endedMs : null,
 		};
 	}
@@ -603,7 +613,7 @@ export function trialTotal(main: {input: number; output: number; cached: number;
 // Keep strict and the old path-adjusted score separate from fulfillment.
 // An independent reader, not a word count, must verify settlement prose.
 export function fulfillment(quality: Awaited<ReturnType<typeof evaluate>>["quality"], eligible: boolean, verifiedMs: number | null) {
-	if (!eligible) return "failed";
+	if (!eligible || !quality.inScope || !quality.hidden) return "failed";
 	if (quality.suiteRequired && verifiedMs === null) return "suite_unconfirmed";
 	if (quality.catchesOriginal && !Object.values(quality.catchesOriginal).every(caught => caught === true)) return "regression_unconfirmed";
 	return quality.explanation ?? "graded";
@@ -812,6 +822,7 @@ export async function pilot(task: Task, arm: typeof arms[number], root: string, 
 			clearInterval(idle);
 		}
 		const wallMs = Date.now() - start;
+		if (!t.finalReply) error ??= "no completed final reply";
 		if (task.id === "v07" && (sentMs === undefined || ackMs === undefined || visibleMs === undefined))
 			error ??= "scope correction not observed";
 		const all = records(runs);

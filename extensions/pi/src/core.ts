@@ -1,13 +1,14 @@
 // One lazily started `oms serve` child. If it is missing or dies, calls fail
 // with a message and the next call starts a new one; Pi itself is unaffected.
-import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
+import { type ChildProcessWithoutNullStreams, execFile, spawn } from "node:child_process";
 import type { Socket } from "node:net";
 import { existsSync, lstatSync, readFileSync, statSync, watch } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
+import { promisify } from "node:util";
 import type { HudSettings } from "./hud.ts";
-import { type MainPolicy, type Methods, type Notice, type Paid, PROTOCOL_VERSION } from "./protocol.ts";
+import { type MainPolicy, type Methods, type Notice, type Paid, PROTOCOL_VERSION, type TerminalSession } from "./protocol.ts";
 
 const MAX_BUFFER = 32 * 1024 * 1024;
 const HELLO_TIMEOUT = 15_000;
@@ -99,7 +100,7 @@ interface Connection {
 	/** Whether other computers are registered; undefined while that is unknown. */
 	machines: boolean | undefined;
 	/** A goal's check runs in the OMS sandbox. */
-	sandbox: boolean;
+	sandbox: boolean | Promise<boolean> | null;
 }
 
 /** What applies while no core has answered. */
@@ -137,6 +138,14 @@ export function findCore(): string {
 	if (process.env.OMS_BIN) return process.env.OMS_BIN;
 	const installed = join(homedir(), ".local", "bin", "oms");
 	return existsSync(installed) ? installed : "oms";
+}
+
+/** The CLI lists local terminal sessions; the RPC core does not know about tmux. */
+export async function terminals(): Promise<TerminalSession[]> {
+	try {
+		const { stdout } = await promisify(execFile)(findCore(), ["sessions", "--json"], { timeout: 3000 });
+		return (JSON.parse(stdout) as TerminalSession[]).map(({ name, directory, terminals, used_at }) => ({ name, directory, terminals, used_at }));
+	} catch { return []; }
 }
 
 /** The core's state folder. */
@@ -206,9 +215,15 @@ export class Core {
 	bash = (): Promise<boolean> => this.setting("bash", false);
 	machines = (): Promise<boolean | undefined> => this.setting("machines", undefined);
 	approval = (): Promise<number> => this.setting("approval", 0);
-	sandbox = (): Promise<boolean> => this.setting("sandbox", true);
+	async sandbox(): Promise<boolean> {
+		if (this.closed) return true;
+		const connection = await (this.connecting ??= this.connect());
+		// Pin the first answer to this connection as before. Never downgrade
+		// an advertised sandbox if a later check or RPC fails.
+		return connection.sandbox ??= this.send(connection, "goal.sandbox", {}).then(reply => (reply as { sandbox: boolean }).sandbox !== false);
+	}
 
-	private async setting<K extends "policy" | "hud" | "bash" | "machines" | "approval" | "sandbox">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
+	private async setting<K extends "policy" | "hud" | "bash" | "machines" | "approval">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
 		// A setting is no reason to start a core again once the session closed it.
 		if (this.closed) return unknown;
 		try {
@@ -283,9 +298,11 @@ export class Core {
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
 		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, bash: false, machines: undefined, approval: 0, sandbox: true };
-		const hello = this.send(connection, "initialize", {
-			protocol_version: PROTOCOL_VERSION,
-			client: "oms-pi",
+		const client = { protocol_version: PROTOCOL_VERSION, client: "oms-pi" };
+		const hello = this.send(connection, "initialize", { ...client, defer_goal_probe: true }).catch(error => {
+			// Older protocol 6 rejects the new field before starting recovery.
+			if (!(error instanceof CoreError && error.message.startsWith("unknown field `defer_goal_probe`"))) throw error;
+			return this.send(connection, "initialize", client);
 		});
 		let timer: NodeJS.Timeout | undefined;
 		try {
@@ -298,7 +315,7 @@ export class Core {
 			const { main_policy, methods, machines, recovered, hud, hud_height, hud_mouse, bash, goal_check_sandbox, protocol_version, paid_approval_minutes, revision } = reply as {
 				methods?: string[];
 				main_policy?: MainPolicy;
-				goal_check_sandbox?: boolean;
+				goal_check_sandbox?: boolean | null;
 				machines?: boolean;
 				paid_approval_minutes?: number;
 				recovered?: number;
@@ -326,7 +343,7 @@ export class Core {
 			connection.hud = { mode: hud ?? HUD.mode, height: hud_height ?? HUD.height, mouse: hud_mouse ?? HUD.mouse };
 			connection.bash = bash ?? false;
 			connection.approval = paid_approval_minutes ?? 0;
-			connection.sandbox = goal_check_sandbox ?? true;
+			connection.sandbox = methods?.includes("goal.sandbox") && goal_check_sandbox === null ? null : goal_check_sandbox ?? true;
 			connection.machines = machines;
 			this.problem = undefined;
 			if (recovered) this.options.onRecovered(recovered);

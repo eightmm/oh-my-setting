@@ -252,6 +252,7 @@ fn every_method_and_notification_keeps_its_contract() {
         ("history.show", change.clone()),
         ("history.undo", change),
         ("session.mail", json!({"session": "s1", "op":"inbox"})),
+        ("goal.sandbox", json!({})),
         ("goal.get", json!({"session": "s1"})),
         ("goal.update", json!({"session": "s1", "op": "clear"})),
         ("memory.recall", json!({"cwd": cwd})),
@@ -3438,7 +3439,11 @@ fn a_follow_up_continues_the_provider_session() {
         task.contains("Answer independently with evidence and limits"),
         "{task}"
     );
-    // Independent asks, like reviews, compare findings by location.
+    // An exact reply is not a defect report. Keep the default for findings.
+    assert!(
+        task.contains("Use the requested output format exactly, with no extra text. Otherwise:")
+    );
+    assert!(task.contains("For defect reports only:"));
     assert!(task.contains("[high|medium|low] path:line"), "{task}");
     let run = c.finish("and why?", json!({"continue_run": first["id"]}));
     assert_eq!(run["provider"], "claude");

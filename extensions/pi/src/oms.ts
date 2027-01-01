@@ -9,9 +9,9 @@ import { chat, chatBoot } from "./chat.ts";
 import { sessions } from "./sessions.ts";
 import { update } from "./compact.ts";
 import { type Approval, Consent, denied, Questions, type SessionGuard } from "./consent.ts";
-import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, onUpgrade, replaced } from "./core.ts";
+import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, onUpgrade, replaced, terminals } from "./core.ts";
 import * as format from "./format.ts";
-import { Hub, TABS, type Revision, type Tab, terminals } from "./hub.ts";
+import type { Hub, Revision, Tab } from "./hub.ts";
 import { goals } from "./goal.ts";
 import { command, jobs, within } from "./jobs.ts";
 import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, ROUTE_PREFERENCES, type RouteRequirements, type Run, type RunRequest, undecided, VERDICTS, type Verdict } from "./protocol.ts";
@@ -19,7 +19,7 @@ import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { installFooter } from "./footer.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
-import { meter } from "./usage.ts";
+import { meter, showsProgress } from "./usage.ts";
 import { memory } from "./memory.ts";
 import { type Deferred, deliveries, nextPrompt, ticket, waits } from "./notify.ts";
 import { schedules, TOGETHER_MS } from "./schedule.ts";
@@ -985,11 +985,8 @@ export default function oms(pi: ExtensionAPI): void {
 	pi.on("before_agent_start", ({ messageType }) => {
 		if (messageType === "user") reset();
 	});
-	pi.on("turn_end", ({ message, toolResults, entries, outcome }, ctx) => {
-		if (outcome !== "completed" || !toolResults?.length || message.role !== "assistant" || ctx.signal?.aborted) return;
-		// The result itself carries the evidence. Add only state Pi did not
-		// already see, not an interpretation of paths, source or diagnostics.
-		if (!toolResults.some(r => r.toolName === "oms_agents" || r.toolName === "oms_team" || (r.toolName === "bash" && r.isError))) return;
+	pi.on("turn_end", (event, ctx) => {
+		if (!showsProgress(event) || ctx.signal?.aborted) return;
 		if (progressRoot !== usage.root()) reset(); // queued follow-up
 		if (updates >= 6) return;
 		const running = onBranch(ctx.sessionManager.getSessionId());
@@ -1002,7 +999,7 @@ export default function oms(pi: ExtensionAPI): void {
 		lastUpdate = content;
 		updates++;
 		return {
-			entries: [...entries, {
+			entries: [...event.entries, {
 				type: "custom_message", customType: "oms-progress", display: false,
 				content,
 			}],
@@ -1061,27 +1058,30 @@ export default function oms(pi: ExtensionAPI): void {
 	async function open(ctx: ExtensionContext, tab: Tab, all = false): Promise<void> {
 		context = ctx;
 		if (ctx.mode !== "tui") {
-			const listed = async () => {
+			let body: string[];
+			if (tab === "projects") {
+				const { projects } = await core.call("projects.overview", { cwd: ctx.cwd, sessions: await terminals() });
+				body = projects.map((p) => `${p.current ? "*" : " "} ${format.clean(p.name)}  ${p.summary}`);
+			} else if (tab === "agents") body = (await core.call("agent.list", { limit: 30 })).runs.map(format.line);
+			else {
 				const { providers, models } = await core.call("providers.list", {});
-				if (tab !== "models") return providers.map((p) => format.provider(p, true));
-				const shown = providers.filter((p) => p.program).map((p) => format.models(p, models, all));
-				return [...shown, ...(all ? [] : format.hidden(models, "/oms models all"))];
-			};
-			const body =
-				tab === "agents"
-					? (await core.call("agent.list", { limit: 30 })).runs.map(format.line)
-					: tab === "projects"
-						? (await core.call("projects.overview", { cwd: ctx.cwd, sessions: await terminals() })).projects.map(
-								(p) => `${p.current ? "*" : " "} ${format.clean(p.name)}  ${p.summary}`,
-							)
-						: tab === "memory"
-						? [(await core.call("memory.recall", { cwd: ctx.cwd, obsolete: true })).text || "No notes."]
-						: await listed();
-			const main = tab === "providers" ? await mainLine(ctx) : undefined;
-			if (main) body.unshift(main.text);
-			ctx.ui.notify(body.join("\n") || (tab === "projects" ? "Nothing went on in any project this week." : "No agents yet."), "info");
-			return;
+				if (tab === "models") {
+					body = providers.filter((p) => p.program).map((p) => format.models(p, models, all));
+					if (!all) body.push(...format.hidden(models, "/oms models all"));
+				} else {
+					body = providers.map((p) => format.provider(p, true));
+					const main = await mainLine(ctx);
+					if (main) body.unshift(main.text);
+				}
+			}
+			return ctx.ui.notify(body.join("\n") || (tab === "projects" ? "Nothing went on in any project this week." : "No agents yet."), "info");
 		}
+		// Don't load the Hub, catalogue or diff renderer until the overlay opens.
+		const session = ctx.sessionManager.getSessionId();
+		const current = sessionGuard(session);
+		const { Hub } = await import("./hub.ts");
+		current();
+		if (pendingUpgrade || replaced()) throw new Error("OMS was updated. Type /reload before opening the Hub.");
 		// Escape closes the overlay immediately, not the goal mutation it just
 		// sent. Do not let the next command overtake it on the multiplexed RPC.
 		let pending: Promise<void> | undefined;
@@ -1089,7 +1089,6 @@ export default function oms(pi: ExtensionAPI): void {
 			pending = pending ? pending.then(op, op) : op();
 			return pending;
 		};
-		const session = ctx.sessionManager.getSessionId();
 		const leaf = ctx.sessionManager.getLeafId?.() ?? null;
 		const revision = await ctx.ui.custom<Revision | undefined>(
 			(tui, theme, _keys, done) => {
@@ -1206,9 +1205,9 @@ export default function oms(pi: ExtensionAPI): void {
 					await passing.go(ctx);
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
-					// The memory and schedules tabs are reached inside the Hub; they are no commands of their own.
-					if (TABS.includes(tab as Tab) && tab !== "memory" && tab !== "schedules") {
-						await open(ctx, tab as Tab, tab === "models" && value === "all");
+					// The memory and schedules tabs are reached inside the Hub only.
+					if (tab === "agents" || tab === "projects" || tab === "providers" || tab === "models") {
+						await open(ctx, tab, tab === "models" && value === "all");
 						if (verb === "doctor") foreignTools(ctx);
 					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models [all], prices, doctor, cancel <id>, use <account>, paid [off], footer oms|pi, hud ${HUDS.join("|")}, hud height auto|N`, "warning");
 				}

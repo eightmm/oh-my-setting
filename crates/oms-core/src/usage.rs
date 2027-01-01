@@ -229,7 +229,7 @@ impl Row {
 
 /// The rows of both files, the older first; a line that does not parse is skipped.
 fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
-    let _ = lines(file, |text| {
+    lines(file, |text| {
         if let Ok(row) = serde_json::from_str(text) {
             accept(row);
         }
@@ -238,10 +238,18 @@ fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
 
 /// The lines of both files, the older first, read one at a time. A line that is too
 /// long or not UTF-8 is skipped.
-fn lines(file: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
-    // Best-effort history can still use the other file. A request budget
-    // needs both reads to succeed before it can admit another worker.
-    scan(&file.with_extension("jsonl.1"), &mut accept).and(scan(file, accept))
+fn lines(file: &Path, mut accept: impl FnMut(&str)) {
+    // Best-effort history can still use the other file. Request budgets
+    // use pin_locked instead and require both reads to succeed.
+    for path in [&file.with_extension("jsonl.1"), file] {
+        if let Ok(Some(input)) = snapshot(path) {
+            let _ = scan_open(input, |line| {
+                if let Ok(text) = line {
+                    accept(text);
+                }
+            });
+        }
+    }
 }
 
 // Rotation renames files and appends to a new one. Pin both the inode and
@@ -254,17 +262,6 @@ fn snapshot(path: &Path) -> io::Result<Option<io::Take<fs::File>>> {
     }
 }
 
-fn scan(path: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
-    if let Some(input) = snapshot(path)? {
-        scan_open(input, |line| {
-            if let Ok(text) = line {
-                accept(text);
-            }
-        })?;
-    }
-    Ok(())
-}
-
 // Errors carry only the bounded prefix. Never count it as a receipt;
 // it may still identify a request whose budget cannot be recovered.
 fn scan_open(
@@ -272,7 +269,8 @@ fn scan_open(
     mut accept: impl FnMut(Result<&str, &[u8]>),
 ) -> io::Result<()> {
     let mut line = Vec::new();
-    let mut input = BufReader::new(open);
+    // Batch large ledger reads without reserving a full buffer for small files.
+    let mut input = BufReader::with_capacity(open.limit().min(64 << 10) as usize, open);
     loop {
         line.clear();
         let mut bounded = (&mut input).take(MOST_ROW as u64 + 1);
@@ -648,7 +646,7 @@ fn history(
     keep: impl Fn(&Ran) -> bool,
 ) -> impl Iterator<Item = Observation> {
     let mut h = History::default();
-    let _ = lines(&place(store, "runs.jsonl"), |text| {
+    lines(&place(store, "runs.jsonl"), |text| {
         if !request_only(text)
             && let Some(row) = Row::parse(text)
         {
@@ -680,11 +678,6 @@ struct History {
 
 impl History {
     fn add(&mut self, row: Row, since: i64, keep: impl Fn(&Ran) -> bool) {
-        let Self {
-            runs,
-            verdicts,
-            applied,
-        } = self;
         match row {
             // A run settled twice, as after a recovery, counts once, as it was last.
             // Its ID is only the key until every row is read.
@@ -693,9 +686,10 @@ impl History {
                 // last observation. A correction may retire an archived row.
                 if r.finished >= since && r.action != Action::Job && !r.login.is_empty() && keep(&r)
                 {
-                    runs.insert(std::mem::take(&mut r.id), Box::new(r));
+                    let id = std::mem::take(&mut r.id);
+                    self.runs.insert(id, Box::new(r));
                 } else {
-                    runs.remove(&r.id);
+                    self.runs.remove(&r.id);
                 }
             }
             Row::Turn(_)
@@ -704,26 +698,21 @@ impl History {
             | Row::Admission { .. }
             | Row::Attempt { .. } => {}
             Row::Verdict { id, verdict, .. } => {
-                verdicts.insert(id, verdict);
+                self.verdicts.insert(id, verdict);
             }
             Row::Applied { id, .. } => {
-                applied.insert(id);
+                self.applied.insert(id);
             }
             Row::Undone { id, .. } => {
-                applied.remove(&id);
+                self.applied.remove(&id);
             }
         }
     }
 
     fn observations(self) -> impl Iterator<Item = Observation> {
-        let Self {
-            runs,
-            verdicts,
-            applied,
-        } = self;
-        runs.into_iter().map(move |(id, mut r)| {
-            let judged = verdicts.get(&id).copied();
-            let used = applied.contains(&id);
+        self.runs.into_iter().map(move |(id, mut r)| {
+            let judged = self.verdicts.get(&id).copied();
+            let used = self.applied.contains(&id);
             r.id = id;
             (r, judged, used)
         })
@@ -804,15 +793,35 @@ fn adoption(r: &Ran, verdict: Option<Verdict>) -> Option<bool> {
     }
 }
 
+// Only the middle pair matters. For even sizes the left partition is
+// unordered, so take its maximum, not its last element.
 fn median(v: &mut [u64]) -> u64 {
-    v.sort_unstable();
-    v[(v.len() - 1) / 2].midpoint(v[v.len() / 2])
+    let n = v.len();
+    let (left, middle, _) = v.select_nth_unstable(n / 2);
+    if n.is_multiple_of(2) {
+        middle.midpoint(*left.iter().max().unwrap())
+    } else {
+        *middle
+    }
+}
+
+/// Nonnegative intervals from `phases` or a checked timestamp difference.
+fn seconds(v: &mut [u64]) -> (Option<i64>, Option<i64>) {
+    if v.is_empty() {
+        return (None, None);
+    }
+    let mean = v.iter().map(|&s| u128::from(s)).sum::<u128>() / v.len() as u128;
+    (Some(median(v) as i64), Some(mean as i64))
 }
 
 impl Cost {
     fn describe(mut self) -> String {
         let n = self.elapsed.len();
-        let caution = if n < 8 { " (small sample)" } else { "" };
+        let caution = if n < ENOUGH as usize {
+            " (small sample)"
+        } else {
+            ""
+        };
         let seconds = median(&mut self.elapsed);
         let input = match self.input.len() {
             0 => "input unknown".into(),
@@ -911,7 +920,7 @@ pub(crate) struct Recent {
     store: Store,
     action: Action,
     mode: Mode,
-    runs: std::sync::OnceLock<Vec<Observation>>,
+    runs: std::sync::OnceLock<HashMap<RouteKey, Vec<Observation>>>,
     kind: Option<String>,
     scores: std::sync::OnceLock<HashMap<RouteKey, Evidence>>,
 }
@@ -937,112 +946,112 @@ impl Recent {
     /// Reads the ledger now, away from the async threads.
     pub(crate) async fn load(self) -> crate::types::Result<Self> {
         crate::blocking(move || {
-            self.runs();
+            self.routes();
             Ok(self)
         })
         .await
     }
 
-    fn runs(&self) -> &[Observation] {
+    // Group only after corrections and retirements. Ranking, admission and
+    // dry-run costs share the route normalization, not just the file read.
+    fn routes(&self) -> &HashMap<RouteKey, Vec<Observation>> {
         self.runs.get_or_init(|| {
             let now = crate::now();
-            history(&self.store, now - 4 * WEEK, |r| {
+            let mut routes = HashMap::new();
+            for observation in history(&self.store, now - 4 * WEEK, |r| {
                 r.action == self.action
                     && r.mode == self.mode
-                    && !r.status.is_live()
+                    && ended(r, now)
                     && r.created >= 0
                     && r.created <= r.finished
-                    && r.finished <= now
-                    && r.task_kind.as_deref() != Some(TRIAL)
-            })
-            .collect()
+            }) {
+                if let Some(key) = route_key(&observation.0) {
+                    routes.entry(key).or_insert_with(Vec::new).push(observation);
+                }
+            }
+            routes
         })
     }
 
     /// Admission hint only. Use whole-run reports from the same route, action
     /// and mode; never invent a tokenizer or a price for an unseen model.
     pub(crate) fn estimated_tokens(&self) -> HashMap<RouteKey, u64> {
-        let mut samples = HashMap::new();
-        for (key, r, _, _) in self.routes() {
-            if r.input_tokens > 0
-                && !r.input_incomplete
-                && !r.output_incomplete
-                && let Some(n) = r.input_tokens.checked_add(r.output_tokens)
-            {
-                let (all, fresh) = samples
-                    .entry(key)
-                    .or_insert_with(|| (Vec::new(), Vec::new()));
-                all.push(n);
-                if r.status == RunStatus::Succeeded
-                    && r.continues.is_none()
-                    && r.fallbacks == 0
-                    && self
-                        .kind
-                        .as_deref()
-                        .is_none_or(|kind| r.task_kind.as_deref() == Some(kind))
+        let mut estimates = HashMap::new();
+        for (key, runs) in self.routes() {
+            let (mut all, mut fresh) = (Vec::new(), Vec::new());
+            for (r, ..) in runs {
+                if r.input_tokens > 0
+                    && !r.input_incomplete
+                    && !r.output_incomplete
+                    && let Some(n) = r.input_tokens.checked_add(r.output_tokens)
                 {
-                    fresh.push(n);
+                    all.push(n);
+                    if r.status == RunStatus::Succeeded
+                        && r.continues.is_none()
+                        && r.fallbacks == 0
+                        && self
+                            .kind
+                            .as_deref()
+                            .is_none_or(|kind| r.task_kind.as_deref() == Some(kind))
+                    {
+                        fresh.push(n);
+                    }
                 }
             }
-        }
-        samples
-            .into_iter()
-            .filter(|(_, (all, _))| all.len() >= ENOUGH as usize)
-            .map(|(key, (mut all, mut fresh))| {
+            if all.len() >= ENOUGH as usize {
                 // Cheap failures must not drown out the cost of doing the work.
                 // Never lower an existing reservation or add the two samples.
                 let mut estimate = median(&mut all);
                 if fresh.len() >= ENOUGH as usize && fresh.len() < all.len() {
                     estimate = estimate.max(median(&mut fresh));
                 }
-                (key, estimate)
-            })
-            .collect()
-    }
-
-    /// Those with a model and times that make sense.
-    fn routes(&self) -> impl Iterator<Item = (RouteKey, &Ran, Option<Verdict>, bool)> {
-        self.runs().iter().filter_map(|(r, verdict, applied)| {
-            Some((route_key(r)?, r.as_ref(), *verdict, *applied))
-        })
+                estimates.insert(key.clone(), estimate);
+            }
+        }
+        estimates
     }
 }
 
 pub(crate) fn costs(recent: &Recent) -> RouteCosts {
     let mut costs = HashMap::new();
-    for (key, r, verdict, _) in recent.routes() {
-        if recent.kind.is_some() && r.task_kind.as_deref() != recent.kind.as_deref() {
-            continue;
-        }
-        let cost = costs.entry(key).or_insert_with(Cost::default);
-        // Only compare fresh, single-route work of the requested kind.
-        if recent.kind.is_some()
-            && r.continues.is_none()
-            && r.fallbacks == 0
-            && let Some(accepted) = adoption(r, verdict)
-        {
-            if let Some(level) = &r.selected_effort
-                && level.len() <= 24
-                && identifier(level)
+    for (key, runs) in recent.routes() {
+        let mut cost = Cost::default();
+        for (r, verdict, _) in runs {
+            if recent.kind.is_some() && r.task_kind.as_deref() != recent.kind.as_deref() {
+                continue;
+            }
+            // Only compare fresh, single-route work of the requested kind.
+            if recent.kind.is_some()
+                && r.continues.is_none()
+                && r.fallbacks == 0
+                && let Some(accepted) = adoption(r, *verdict)
             {
-                cost.efforts
-                    .entry(level.clone())
-                    .or_default()
-                    .count(accepted);
+                if let Some(level) = &r.selected_effort
+                    && level.len() <= 24
+                    && identifier(level)
+                {
+                    cost.efforts
+                        .entry(level.clone())
+                        .or_default()
+                        .count(accepted);
+                }
+                if r.input_tokens > 0 {
+                    cost.judged.count(accepted);
+                    Usage::record(&mut cost.tokens, r.usage());
+                }
             }
-            if r.input_tokens > 0 {
-                cost.judged.count(accepted);
-                Usage::record(&mut cost.tokens, r.usage());
+            cost.elapsed.push((r.finished - r.created) as u64);
+            cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
+            // Older rows used zero for an absent provider report.
+            if r.input_tokens != 0 && !r.input_incomplete {
+                cost.input.push(r.input_tokens);
             }
         }
-        cost.elapsed.push((r.finished - r.created) as u64);
-        cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
-        // Older rows used zero for an absent provider report.
-        if r.input_tokens != 0 && !r.input_incomplete {
-            cost.input.push(r.input_tokens);
+        if !cost.elapsed.is_empty() {
+            costs.insert(key.clone(), cost.describe());
         }
     }
-    costs.into_iter().map(|(k, c)| (k, c.describe())).collect()
+    costs
 }
 
 /// Which runs of a route its evidence counts. Each includes the ones before it.
@@ -1103,8 +1112,8 @@ pub(crate) struct Evidence {
 #[derive(Default)]
 struct Observations {
     evidence: Evidence,
-    elapsed: Vec<i64>,
-    worked: Vec<i64>,
+    elapsed: Vec<u64>,
+    worked: Vec<u64>,
     failure_at: Option<(i64, String)>,
 }
 
@@ -1126,7 +1135,7 @@ impl Observations {
             && r.fallbacks == 0
             && let Some((_, worked)) = r.phases()
         {
-            self.worked.push(worked);
+            self.worked.push(worked as u64);
         }
         if r.unconfirmed_selection.is_some() {
             e.unconfirmed_selections += 1;
@@ -1139,9 +1148,8 @@ impl Observations {
         }
         if r.status == RunStatus::Succeeded {
             // Fast failures and cancellations aren't evidence of fast delivery.
-            if let Some(elapsed) = r.finished.checked_sub(r.created).filter(|t| *t >= 0) {
-                self.elapsed.push(elapsed);
-            }
+            // Recent excludes negative or reversed timestamps.
+            self.elapsed.push((r.finished - r.created) as u64);
             e.partial += u32::from(verdict == Some(Verdict::PartiallyAccepted));
             if verdict.is_some() {
                 e.partial_or_replaced.count(matches!(
@@ -1168,21 +1176,11 @@ impl Observations {
     }
 
     fn finish(mut self, scope: Scope) -> Evidence {
-        let middle = |all: &mut Vec<i64>| {
-            all.sort_unstable();
-            let n = all.len();
-            (n > 0).then(|| all[(n - 1) / 2].midpoint(all[n / 2]))
-        };
-        let n = self.elapsed.len();
         let e = &mut self.evidence;
         if self.worked.len() >= ENOUGH as usize {
-            e.usual_secs = middle(&mut self.worked);
+            e.usual_secs = Some(median(&mut self.worked) as i64);
         }
-        e.median_secs = middle(&mut self.elapsed);
-        if n > 0 {
-            let sum: i128 = self.elapsed.iter().map(|&s| i128::from(s)).sum();
-            e.mean_secs = Some((sum / n as i128) as i64);
-        }
+        (e.median_secs, e.mean_secs) = seconds(&mut self.elapsed);
         e.posterior_percent = e.adopted.posterior_percent();
         e.confidence_percent = e.adopted.confidence_percent();
         e.scope = scope;
@@ -1199,31 +1197,31 @@ const ENOUGH: u32 = 8;
 fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<RouteKey, Evidence> {
     let wanted = task_kind.filter(|s| category(s)).map(|s| (s, family(s)));
     // Exact, related, all: a run counts in its own scope and the wider ones.
-    let mut routes: HashMap<RouteKey, [Observations; 3]> = HashMap::new();
-    for (key, r, verdict, applied) in recent.routes() {
-        let narrowest = match (&wanted, r.task_kind.as_deref()) {
-            (Some((name, _)), Some(kind)) if kind == *name => 0,
-            (Some((_, like)), Some(kind)) if family(kind) == *like => 1,
-            _ => 2,
-        };
-        for scope in &mut routes.entry(key).or_default()[narrowest..] {
-            scope.count(r, verdict, applied);
-        }
-    }
-    let enough = |o: &Observations| o.evidence.adopted.of >= ENOUGH;
-    routes
-        .into_iter()
-        .map(|(key, [exact, related, all])| {
-            let e = if enough(&exact) {
-                exact.finish(Scope::Exact)
-            } else if enough(&related) {
-                related.finish(Scope::Related)
-            } else {
-                all.finish(Scope::ActionMode)
+    let mut scores = HashMap::new();
+    for (key, runs) in recent.routes() {
+        let mut scopes: [Observations; 3] = Default::default();
+        for (r, verdict, applied) in runs {
+            let narrowest = match (&wanted, r.task_kind.as_deref()) {
+                (Some((name, _)), Some(kind)) if kind == *name => 0,
+                (Some((_, like)), Some(kind)) if family(kind) == *like => 1,
+                _ => 2,
             };
-            (key, e)
-        })
-        .collect()
+            for scope in &mut scopes[narrowest..] {
+                scope.count(r, *verdict, *applied);
+            }
+        }
+        let enough = |o: &Observations| o.evidence.adopted.of >= ENOUGH;
+        let [exact, related, all] = scopes;
+        let e = if enough(&exact) {
+            exact.finish(Scope::Exact)
+        } else if enough(&related) {
+            related.finish(Scope::Related)
+        } else {
+            all.finish(Scope::ActionMode)
+        };
+        scores.insert(key.clone(), e);
+    }
+    scores
 }
 
 fn ended(r: &Ran, now: i64) -> bool {
@@ -1271,9 +1269,10 @@ fn grouped(
     by: By,
     runs: impl Iterator<Item = Observation>,
 ) -> Summary {
-    let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
+    let mut groups: BTreeMap<String, (Group, Vec<u64>, u128)> = BTreeMap::new();
     for (r, verdict, applied) in runs {
         let phases = r.phases();
+        let usage = r.usage();
         let key = match by {
             By::Provider => r.provider.into(),
             By::Login => r.login,
@@ -1303,12 +1302,11 @@ fn grouped(
         }
         g.fell_back += u32::from(r.fallbacks > 0);
         if let Some((queue, execution)) = phases {
-            took.push(execution);
-            *waited += queue;
+            took.push(execution as u64);
+            *waited += queue as u128;
         }
         if let Some(passed) = r.verified {
-            g.verified.of += 1;
-            g.verified.yes += u32::from(passed);
+            g.verified.count(passed);
         }
         if r.patch {
             g.patches += 1;
@@ -1317,8 +1315,7 @@ fn grouped(
                 Some(Verdict::Accepted | Verdict::PartiallyAccepted)
             );
             if applied || verdict.is_some() {
-                g.adopted.of += 1;
-                g.adopted.yes += u32::from(taken || applied);
+                g.adopted.count(taken || applied);
             }
         }
         let empty = r.input_tokens == 0 && r.output_tokens == 0;
@@ -1329,15 +1326,11 @@ fn grouped(
             && (r.output_incomplete || g.output_tokens.checked_add(r.output_tokens).is_none());
         g.input_tokens = g.input_tokens.saturating_add(r.input_tokens);
         g.output_tokens = g.output_tokens.saturating_add(r.output_tokens);
-        let read = r.cached_tokens.filter(|n| *n <= r.input_tokens);
-        if let Some(read) = read {
+        if let Some(read) = usage.cached_read_tokens() {
             g.cached_tokens = Some(g.cached_tokens.unwrap_or_default().saturating_add(read));
             g.cache_read_input = g.cache_read_input.saturating_add(r.input_tokens);
         }
-        if let Some(write) = r
-            .cache_write_tokens
-            .filter(|n| *n <= r.input_tokens - read.unwrap_or_default())
-        {
+        if let Some(write) = usage.valid_write() {
             g.cache_write_tokens = Some(
                 g.cache_write_tokens
                     .unwrap_or_default()
@@ -1349,16 +1342,13 @@ fn grouped(
             g.credits = Usage::add_credits(g.credits, c);
         }
     }
-    let mean = |v: &[i64]| (!v.is_empty()).then(|| v.iter().sum::<i64>() / v.len() as i64);
     let groups = groups
         .into_iter()
         .map(|(key, (mut g, mut took, waited))| {
             g.key = key;
             if !took.is_empty() {
-                took.sort_unstable();
-                g.median_secs = mean(&took[(took.len() - 1) / 2..=took.len() / 2]);
-                g.mean_secs = mean(&took);
-                g.mean_wait_secs = Some(waited / took.len() as i64);
+                (g.median_secs, g.mean_secs) = seconds(&mut took);
+                g.mean_wait_secs = Some((waited / took.len() as u128) as i64);
             }
             g
         })
@@ -1543,7 +1533,7 @@ mod tests {
             line(1, MOST_ROW),
             line(90, MOST_ROW + 1),
             line(2, 1),
-            line(91, 5 * MOST_ROW),
+            line(91, 15 * MOST_ROW), // starts after two full rows, crosses the read buffer
             b"\"\xff\"\n{broken\n\n".to_vec(),
             b"3\r\n".to_vec(),
             line(92, 3 * MOST_ROW),
@@ -1917,6 +1907,18 @@ mod tests {
     }
 
     #[test]
+    fn middle_pair_matches_a_sorted_copy_without_overflow() {
+        assert_eq!(seconds(&mut []), (None, None));
+        for n in 1..=100 {
+            let mut values: Vec<u64> = (0..n).map(|i| u64::MAX - (i * 17 % 73) as u64).collect();
+            let mut sorted = values.clone();
+            sorted.sort_unstable();
+            let expected = sorted[(n - 1) / 2].midpoint(sorted[n / 2]);
+            assert_eq!(median(&mut values), expected, "size {n}");
+        }
+    }
+
+    #[test]
     fn a_small_sample_is_drawn_to_the_middle() {
         for (of, yes, posterior, confidence) in [
             (0, 0, None, 0),
@@ -2242,6 +2244,17 @@ mod tests {
             let line = format!("; {written} input tokens reported written to cache ({label})");
             assert!(said.contains(&line), "{name}: {said}");
         }
+        // Historical rows can predate normalization. Discard an impossible pair
+        // together, just as in request totals; do not give its write full room.
+        let store = Store::open(&top.join("total")).unwrap();
+        let ledger = place(&store, "runs.jsonl");
+        let raw = fs::read_to_string(&ledger).unwrap();
+        let invalid = raw.replace(r#""cached_tokens":10,"#, r#""cached_tokens":101,"#);
+        assert_ne!(raw, invalid);
+        fs::write(&ledger, invalid).unwrap();
+        let g = &summary(&store, WEEK, By::Login).groups[0];
+        assert_eq!((g.cache_read_input, g.cache_write_input), (900, 900));
+        assert_eq!(g.cache_write_tokens, Some(0));
         let (none, said) = group("none", [(100, Some(0), None), rest(None)]);
         assert!(none["cache_write_tokens"].is_null(), "unknown is not zero");
         assert_eq!(none["cache_write_input"], 0);

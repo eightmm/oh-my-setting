@@ -651,62 +651,46 @@ pub(super) fn collect(
             }
         })?;
     }
-    let (remote_gpu_seconds, remote_missing_gpu_seconds) =
-        measured(remote.values().map(|r| r.gpu_seconds));
-    let (remote_queue_seconds, remote_missing_queue_seconds) =
-        measured(remote.values().map(|r| r.queue_seconds));
-    let (remote_execution_seconds, remote_missing_execution_seconds) =
-        measured(remote.values().map(|r| r.execution_seconds));
-    let (remote_preparation_ms, remote_missing_preparation_ms) =
-        measured(remote.values().map(|r| r.preparation_ms));
-    let (remote_transfer_ms, remote_missing_transfer_ms) =
-        measured(remote.values().map(|r| r.transfer_ms));
-    let (remote_collection_ms, remote_missing_collection_ms) = measured(
-        remote
-            .iter()
-            .map(|(id, r)| collections.get(&(id.clone(), r.attempt)).copied()),
-    );
-    let (remote_observed_gpu_seconds, remote_observed_tasks_missing_gpu_seconds) =
-        measured(observed.values().copied());
-    let local = runs.values().map(|(r, _)| r);
-    let (queue_sum_secs, local_missing_phases) =
-        measured(local.clone().map(|r| Some(r.phases()?.0 as u64)));
-    let execution = |r: &super::Ran| Some(r.phases()?.1 as u64);
-    let (execution_sum_secs, _) = measured(local.clone().map(execution));
-    let (job_execution_seconds, jobs_missing_execution_seconds) =
-        measured(local.filter(|r| r.action == Action::Job).map(execution));
-    let (pi_total_tokens, pi_missing_totals) = measured(turns.values().map(|t| t.pi_total));
     let mut summary = Summary {
         request_root: root.into(),
         rotated: lost,
         conflicting_receipts,
         damaged_receipts,
-        pi_total_tokens,
-        pi_missing_totals,
         remote_runs: remote.len(),
-        remote_preparation_ms,
-        remote_missing_preparation_ms,
-        remote_transfer_ms,
-        remote_missing_transfer_ms,
-        remote_collection_ms,
-        remote_missing_collection_ms,
-        remote_observed_gpu_seconds,
         remote_observed_tasks: observed.len(),
-        remote_observed_tasks_missing_gpu_seconds,
-        remote_missing_gpu_seconds,
-        remote_gpu_seconds,
-        remote_queue_seconds,
-        remote_missing_queue_seconds,
-        remote_execution_seconds,
-        remote_missing_execution_seconds,
-        job_execution_seconds,
-        jobs_missing_execution_seconds,
-        queue_sum_secs,
-        execution_sum_secs,
-        local_missing_phases,
         attempts: attempts.len(),
         ..Summary::default()
     };
+    let s = &mut summary;
+    (s.remote_gpu_seconds, s.remote_missing_gpu_seconds) =
+        measured(remote.values().map(|r| r.gpu_seconds));
+    (s.remote_queue_seconds, s.remote_missing_queue_seconds) =
+        measured(remote.values().map(|r| r.queue_seconds));
+    (
+        s.remote_execution_seconds,
+        s.remote_missing_execution_seconds,
+    ) = measured(remote.values().map(|r| r.execution_seconds));
+    (s.remote_preparation_ms, s.remote_missing_preparation_ms) =
+        measured(remote.values().map(|r| r.preparation_ms));
+    (s.remote_transfer_ms, s.remote_missing_transfer_ms) =
+        measured(remote.values().map(|r| r.transfer_ms));
+    (s.remote_collection_ms, s.remote_missing_collection_ms) = measured(
+        remote
+            .into_iter()
+            .map(|(id, r)| collections.remove(&(id, r.attempt))),
+    );
+    (
+        s.remote_observed_gpu_seconds,
+        s.remote_observed_tasks_missing_gpu_seconds,
+    ) = measured(observed.into_values());
+    let local = runs.values().map(|(r, _)| r);
+    (s.queue_sum_secs, s.local_missing_phases) =
+        measured(local.clone().map(|r| Some(r.phases()?.0 as u64)));
+    let execution = |r: &super::Ran| Some(r.phases()?.1 as u64);
+    (s.execution_sum_secs, _) = measured(local.clone().map(execution));
+    (s.job_execution_seconds, s.jobs_missing_execution_seconds) =
+        measured(local.filter(|r| r.action == Action::Job).map(execution));
+    (s.pi_total_tokens, s.pi_missing_totals) = measured(turns.values().map(|t| t.pi_total));
     // An admission at epoch zero does not prove a finish at epoch zero.
     let mut end = i64::MIN;
     let unique_first = turns
