@@ -625,7 +625,7 @@ export function agentModel(run) {
     served && model && model !== served && h("span.agent-selected.quiet", null, tr(`Selected: ${model}`, `선택한 모델: ${model}`)));
 }
 
-const DECIDED = { accepted: "승인됨", rejected: "거절됨", applied: "적용됨", "partly applied": "일부 적용됨", "patch not decided": "패치 미판정", "partial patch": "부분 패치" };
+const DECIDED = { accepted: "승인됨", rejected: "거절됨", applied: "적용됨", "partly applied": "일부 적용됨", "patch not decided": "패치 미결정", "partial patch": "부분 패치" };
 export const decided = (run) => decision(run)?.split(", ").map((word) => tr(word, DECIDED[word])).join(", ");
 export const patchLabel = run => run.undecided ? tr("patch to review") : decided(run);
 export function runRow(run) {

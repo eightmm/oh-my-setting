@@ -2400,7 +2400,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function readingJumps() {
     const back = desk.tr('Back to reading', '읽던 위치');
-    const end = fresh ? desk.tr(`Newest (${count(fresh)} more)`, `최신 (${count(fresh)}개 더 보기)`) : desk.tr('Newest', '최신');
+    const end = fresh ? desk.tr(`Newest (${count(fresh)} more)`, `최신 (새 항목 ${count(fresh)}개)`) : desk.tr('Newest', '최신');
     return h('div.reading-jumps', { class: found ? 'stepping' : null, 'data-key': 'reading-jumps' },
       previous?.el.isConnected && h('button', { type: 'button', 'data-key': 'previous', onclick: returnToReading, title: back, 'aria-label': back }, icon('reuse'), !found && back),
       found && matchSteps(),
@@ -2454,7 +2454,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         !gone() && !row.compacting && row.state === "busy" && note("quiet", desk.tr(`Pi takes no message now: ${known(row.why && desk.reason(row.why))}.`, `지금은 Pi에 메시지를 보낼 수 없습니다: ${known(row.why && desk.reason(row.why))}.`)),
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", desk.tr("Open in two Pi processes; close one to write from here.", "두 Pi 프로세스에서 열려 있습니다. 하나를 닫아야 여기서 쓸 수 있습니다.")),
-        read && note("quiet", desk.tr("This login only reads. ", "읽기 전용 로그인입니다. "), h("code", null, "oms web link --control"), desk.tr(" prints one that may write.", " 명령으로 쓰기용 링크를 만드세요."))),
+        read && note("quiet", desk.tr("This login only reads. ", "읽기 전용 로그인입니다. "), h("code", null, "oms web link --control"), desk.tr(" prints one that may write.", " 명령으로 쓰기 권한이 있는 로그인 코드를 받으세요."))),
       // No height of its own: the list lies over what stands above the field.
       read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && !switching && suggestions()),
       read === false && box.render({ label: desk.tr("Message to Pi", "Pi에게 보낼 메시지"), hint: desk.tr("Ask"), off: finishing || gone() || row.twice || !!switching || replaced || !!stale, when: () => (row.state === "working" ? when : "now"), actions, name: desk.tr(box.enqueue || (row.state === "working" && when === "after") ? "Queue" : "Send"), sees: row.pictures ?? null }),

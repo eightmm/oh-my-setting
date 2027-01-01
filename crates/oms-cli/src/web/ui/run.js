@@ -62,7 +62,7 @@ function about(run, project, name) {
   return facts([
     ["Project", project ? h("a", { href: to.project(project) }, name || project) : tr("unknown"), "프로젝트"],
     ["Action", words(run.action), "작업 종류"],
-    ["Decision", (run.verdict || run.applied_at || run.partially_applied) && decided(run), "판정"],
+    ["Decision", (run.verdict || run.applied_at || run.partially_applied) && decided(run), "결정"],
     ["Model", agent && model, "모델"],
     ["Effort", agent && known(run.effort), "추론 수준"],
     ["Local address", run.endpoint, "로컬 주소"],
@@ -315,11 +315,11 @@ export function runView(id, asked, draw, here, visitSession) {
     if (!run.patch) return empty(live(run) && run.mode === "write" ? tr("No changes yet: they are collected when the run ends.", "아직 변경이 없습니다. 실행이 끝나면 모읍니다.")
       : run.mode === "write" && !command(run) ? tr("This run changed nothing that a patch could hold.", "패치로 담을 변경이 없습니다.")
       : command(run) ? tr("A command works in place: its changes are not recorded with it.", "명령은 작업 폴더에서 바로 실행되어 변경을 따로 기록하지 않습니다.") : tr("This run was read-only: it has no changes.", "읽기 전용 실행이라 변경이 없습니다."));
-    const waits = { "patch not decided": tr("This patch waits for your decision.", "이 패치는 판정을 기다립니다."), "partly applied": tr("Part of this patch is in your files. The rest waits for your decision.", "패치 일부가 적용되었습니다. 나머지는 판정을 기다립니다.") }[decision(run)];
+    const waits = { "patch not decided": tr("This patch waits for your decision.", "이 패치는 결정을 기다립니다."), "partly applied": tr("Part of this patch is in your files. The rest waits for your decision.", "패치 일부가 적용되었습니다. 나머지는 결정을 기다립니다.") }[decision(run)];
     const got = use(`${path}/patch`);
     const mine = undecided(run) && !run.of && reads() === false;
     return [
-      waits && note("warn", waits, reads() && [tr(" Decide in Pi with /oms, or log in with a code from ", " Pi에서 /oms로 판정하거나 다음 명령의 코드로 로그인하세요: "), h("code", null, "oms web link --control"), "."]),
+      waits && note("warn", waits, reads() && [tr(" Decide in Pi with /oms, or log in with a code from ", " Pi에서 /oms로 결정하거나 다음 명령의 코드로 로그인하세요: "), h("code", null, "oms web link --control"), "."]),
       reads() === false && actions.patch(run, patch, body.project_id),
       undecided(run) && !run.of && !asks() && empty(tr("To have it changed, tell Pi: ", "수정하려면 Pi에 입력하세요: "), h("code", null, `revise ${id}: \u2026`)),
       part(got, () => h("div", { "data-slot": "patch", class: mine ? `choosing ${asks() ? "revising" : ""}` : "" })),

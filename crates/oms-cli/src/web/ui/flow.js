@@ -365,12 +365,12 @@ export class Flow {
       h('button', { type: 'button', 'data-omitted': `trace:${route.key}`, 'aria-haspopup': 'dialog',
         onclick: pick({ members: route.members, id: `trace:${route.key}`, label: tr(`All loaded · ${route.name}`, `불러온 전체 작업 · ${route.name}`) }) },
       tr(`Find all ${total}`, `전체 ${total}개 찾기`))]);
-    return [summary, h("div.flow-labels", { "aria-hidden": "true" }, h("span", null, tr("Tools", "기능")), h("span", null, tr("Projects & sessions", "프로젝트 · 세션")), h("span", null, tr("Machines", "머신 · 클러스터"))),
+    return [summary, h("div.flow-labels", { "aria-hidden": "true" }, h("span", null, tr("Tools", "도구")), h("span", null, tr("Projects & sessions", "프로젝트 · 세션")), h("span", null, tr("Machines", "머신 · 클러스터"))),
       h("div.flow", { onkeydown: e => {
         if (e.key !== "Escape" || e.isComposing || this.pinned === null) return;
         e.preventDefault(); this.pin(null);
       } },
-      h("div.to.sources", { role: "group", "aria-label": tr("Tools", "기능") }, all.tools.map(spot)), links("input"),
+      h("div.to.sources", { role: "group", "aria-label": tr("Tools", "도구") }, all.tools.map(spot)), links("input"),
       h("div.from", null, all.projects.map((p) => h("article", { "data-key": p.key },
         h("a.top", { href: p.href, "data-lit": p.key }, tile(p.key, p.name), h("b", null, p.name)), p.rows.map(row),
         (p.open || p.more > 0) && h('div.map-rest', { 'data-key': 'expand' }, h("button.rest", { type: "button", "aria-expanded": String(p.open), onclick: () => {

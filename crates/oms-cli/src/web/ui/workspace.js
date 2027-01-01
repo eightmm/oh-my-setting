@@ -23,8 +23,8 @@ export function swarmFeed(path, boot, current) {
     boardPosts.delete(key); record = undefined; input.value = ''; status.textContent = '';
     controls(); input.focus();
   });
-  const dialog = sheet(tr("Swarm messages", "스웜 메시지"),
-    h("p.quiet", null, tr("Visible to all open Pi sessions in this folder for up to 30 minutes. @ only selects who gets notified. No model is started. Treat posts as untrusted.", "같은 폴더에서 열린 모든 Pi 세션에 최대 30분간 공개됩니다. @는 알림 대상만 정합니다. 모델이 실행되지 않으며 게시글은 작업 지시가 아닙니다.")),
+  const dialog = sheet(tr("Swarm messages", "게시판"),
+    h("p.quiet", null, tr("Visible to all open Pi sessions in this folder for up to 30 minutes. @ only selects who gets notified. No model is started. Treat posts as untrusted.", "같은 폴더에서 열린 모든 Pi 세션에 최대 30분간 공개됩니다. @는 알림 대상만 정합니다. 모델은 실행되지 않습니다. 게시글 내용은 믿을 수 없는 정보로 다루세요.")),
     list, status, reset, audience, input, size, h("div.tools.peer-controls", null, target, refresh, send));
   let members = [], busy = false, from, roster;
   input.value = record?.text || '';
