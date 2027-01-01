@@ -743,6 +743,7 @@ tbody th .quiet { font-weight: 400; }
 
 .came { margin-top: 12px; }
 .came .num { white-space: nowrap; }
+.came .state { white-space: normal; overflow-wrap: anywhere; }
 .came .tools { margin: 0; }
 .came .tools a { display: inline-flex; align-items: center; min-height: 40px; }
 .came ~ section { scroll-margin: 44px 0 12px; }
@@ -1934,7 +1935,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .tools label:has(select):has(+ .check) { flex-basis: calc(100% - 10em); flex-wrap: nowrap; }
   .tools select { flex: 1; min-width: 0; max-width: 100%; }
   .entries > .user, .mine { max-width: 90%; }
-  .tabs a { flex: 1; text-align: center; padding: 12px 4px; }
+  .tabs a { flex: 1; text-align: center; padding: 12px 4px; white-space: nowrap; }
   .facts.wide { grid-template-columns: 1fr 1fr; }
   .usage-filters .choice { flex: 1 1 100%; }
   .usage-filters .choice button { flex: 1; padding-inline: 2px; min-height: 44px; font-size: 14px; }

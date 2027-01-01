@@ -3686,6 +3686,28 @@ esac
     ok('planning does not send', pis.every(pi => !pi.got.length));
     return [home, f];
   },
+
+  /// What is known of a fetched file goes on in the next line, in both languages and for a long machine name.
+  async cameNarrow(browser) {
+    const { home, ids } = seeded(), code = await home.up();
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    const real = await t.api(`/runs/${ids.long}`);
+    let machine = "gpu-cluster-1";
+    await page.route(`**/api/v1/runs/${ids.long}`, (r) => r.fulfill({ json: { ...real, run: { ...real.run, action: "remote", remote: { machine } } } }));
+    await page.route(`**/api/v1/runs/${ids.long}/files`, (r) => r.fulfill({ json: { machine, collected: "partial", directory: "/kept", later_runs: [],
+      files: ["checksum", "size", "remote_only", "failed"].map((level, n) => ({ from: `out_${n}.csv`, size: 1000, level, collected_at: null, provisional: n > 1 })) } }));
+    for (const lang of ["en", "ko"]) for (const name of ["gpu-cluster-1", LONG]) {
+      machine = name;
+      await page.evaluate((to) => localStorage.setItem("oms-appearance", JSON.stringify({ lang: to })), lang);
+      await page.reload(); await t.go(`#/run/${ids.long}/files`);
+      for (const width of [320, 390, 768]) {
+        await page.setViewportSize({ width, height: 700 });
+        await t.until(`the files fit ${width} in ${lang}, ${name.slice(0, 9)}`, async () => await page.locator(".came tbody tr").count() === 4 && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth && [...document.querySelectorAll(".came .state")].every((e) => e.getBoundingClientRect().right <= innerWidth)), 2500);
+        ok(`five tabs stand in one line at ${width} in ${lang}`, await page.locator(".tabs a").evaluateAll((all) => all.length === 5 && new Set(all.map((e) => e.offsetTop)).size === 1 && all.every((e) => e.offsetHeight < 50)));
+      }
+    }
+    return [home, f];
+  },
   /// A report that did not change is not built again with each event; one that did is.
   async sameReport(browser) {
     const { home, ids } = seeded(), code = await home.up();
