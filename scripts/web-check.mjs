@@ -6635,6 +6635,20 @@ esac
     const heights = new Set();
     for (let y = 80; y < 600; y += 20) { await page.mouse.move(400, y); await sleep(30); heights.add(await page.evaluate(() => document.documentElement.scrollHeight)); }
     ok("the mouse does not move the page of a narrow window", heights.size === 1, [...heights].join());
+    // Nor does a finger: what it met stays under it while the tools of an older message come and go.
+    for (let i = 0; i < 6; i++) pi.say(i % 2 ? "assistant" : "user", i % 2 ? `Answer ${i} with a [link](https://docs.example.invalid/${i})` : `Question ${i} ${"and more of it ".repeat(30)}`);
+    const phone = await Tab.open(browser, f.base, home.code("--control"), { viewport: { width: 390, height: 780 }, hasTouch: true }), touched = phone.page;
+    await phone.go("#/session/s-open"); await phone.says("Answer 5");
+    const entry = (text) => touched.locator(".entries > li", { hasText: text }), tap = async (on) => { const r = await on.evaluate((e) => { const r = e.getClientRects()[0]; return [r.x + r.width / 2, r.y + r.height / 2]; }); await touched.touchscreen.tap(...r); };
+    await entry("Question 0").locator(".words-toggle").evaluate((e) => e.scrollIntoView({ block: "center" })); await sleep(200);
+    await tap(entry("Question 0").locator(".words-toggle"));
+    await phone.until("a tap opens an older prompt", async () => await entry("Question 0").locator(".words.expanded").count() === 1, 2000);
+    await touched.evaluate(() => addEventListener("click", (e) => { if (e.target.closest(".report a")) { e.preventDefault(); document.body.dataset.followed = "yes"; } }, true));
+    await entry("Answer 1").locator("a").evaluate((e) => e.scrollIntoView({ block: "center" })); await sleep(200);
+    await tap(entry("Answer 1").locator("a"));
+    await phone.until("and the next one the link below it", () => touched.evaluate(() => document.body.dataset.followed === "yes"), 2000);
+    await sleep(400); await tap(entry("Answer 1").locator(".message-tools button").nth(1));
+    await phone.until("whose tools can be pressed then", async () => (await touched.locator(".talk .box textarea").first().inputValue()).includes("Answer 1"), 2000);
     pi.say("assistant", "Every word up to the end of a line can be read. ".repeat(12)); await t.until("a long reply", async () => (await page.locator(".entries > li").last().innerText()).includes("Every word"));
     const full = page.locator(".entries > li").last(); await full.locator(".report").hover({ position: { x: 20, y: 10 } });
     const [bottom, above] = await full.evaluate((li) => [li.querySelector(".report p").getBoundingClientRect().bottom, li.querySelector(".message-tools").getBoundingClientRect().top]);
