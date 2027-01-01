@@ -1842,6 +1842,8 @@ esac
     const input = (n) => chats.nth(n).locator('.write textarea');
     await t.until('three peers', async () => await chats.count() === 3 && await chats.locator('.write textarea').count() === 3);
     ok('any session can expand or leave', await chats.locator('.split-remove:visible').count() === 3 && await chats.locator('.split-expand:visible').count() === 3);
+    const heads = await chats.locator('h1').allTextContents();
+    ok('a chat without a name is headed by its number alone', heads[1] === '2' && heads[2] === '3 · Third', heads.join(' | '));
     const line = chats.last().locator('.entries > li').filter({ hasText: 'Older 21' }).first();
     await input(2).focus(); await input(2).blur();
     await line.evaluate(el => {

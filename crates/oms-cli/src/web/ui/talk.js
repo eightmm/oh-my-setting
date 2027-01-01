@@ -2517,7 +2517,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       type: 'button', 'data-key': glyph, popovertarget: localId('about'), popovertargetaction: 'hide', onclick: menuAction(action), ...attrs,
     }, icon(glyph), desk.tr(label));
     return h("div.top", { "data-key": "top" },
-      h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name || number ? null : desk.tr("Conversation", "대화") }, number && `${number} · `, name),
+      h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name ? null : [number, desk.tr("Conversation", "대화")].filter(Boolean).join(" · ") }, [number, name].filter(Boolean).join(" · ")),
         row && h("button.down", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: catchUp ? desk.tr("Since last visit") : desk.tr("About this conversation", "대화 메뉴"), "aria-label": desk.tr("About this conversation", "대화 메뉴"), "aria-description": catchUp ? desk.tr("Since last visit") : null },
           catchUp ? h("span.visit-dot", { "aria-hidden": "true" }, icon(name ? "down" : "more")) : icon(name ? "down" : "more")),
         row && standing(), plan && h('small.pane-plan', { title: plan }, plan)),
