@@ -8009,6 +8009,16 @@ esac
         name: 'Design review', state: i === 0 ? 'asking' : i === 5 && raised ? 'working' : 'idle', last: null }));
       await route.fulfill({ response, json });
     });
+    await page.evaluate(() => localStorage.setItem('oms-side', JSON.stringify({ width: 232 })));
+    await page.reload();
+    const filterAt = () => page.locator('#switcher .projs-filter').evaluate((e) => e.getBoundingClientRect().left), alone = page.locator('#switcher').getByRole('button', { name: 'Current only' });
+    await t.until('the active projects can be shown alone', () => page.locator('#switcher .projs-filter').isVisible());
+    const filterWas = await filterAt();
+    await t.go(`#/project/${project}`);
+    await t.until('and the current one', () => alone.isVisible());
+    ok('whose button does not move the one beside it', await filterAt() === filterWas, `${filterWas} ${await filterAt()}`);
+    await page.evaluate(() => localStorage.setItem('oms-side', JSON.stringify({ width: 200 })));
+    await t.go('#/');
     const panes = pis.map(({ row }, i) => ({ id: row.id, boot: row.boot, project: i ? 'release' : project }));
     await page.evaluate(panes => sessionStorage.setItem('oms-split-layout', JSON.stringify([{ panes, active: 's-other' }])), panes);
     await page.reload();
