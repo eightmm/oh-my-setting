@@ -82,7 +82,7 @@ export function sheet(title, ...children) {
     if (!dialog.open) { dialog.oncancel = dialog.unsaved = null; dialog.replaceChildren(); }
   };
   dialog.replaceChildren(h("div.desk-title", null, h("h2", { id: "desk-title" }, tr(title)),
-    h("button", { type: "button", "aria-label": tr("Close"), onclick: () => {
+    h("button.sheet-close", { type: "button", "aria-label": tr("Close"), onclick: () => {
       if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
     } }, icon("close"))), ...children.flat().filter(Boolean));
   dialog.dataset.holds = children.flat().find((c) => c?.matches?.(".toolbox, .large-draft"))?.classList[0] ?? "";

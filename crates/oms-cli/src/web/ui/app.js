@@ -1111,7 +1111,7 @@ function help(event) {
     ["Ctrl/⌘ Shift F", "Find a message", "대화 내용 검색"], ["Ctrl/⌘ /", "Find tools and bookmarks", "도구와 북마크 찾기"],
     ["Ctrl + `", "Toggle terminal", "터미널 열기·닫기"],
   ]);
-  keys.replaceChildren(h("div.desk-title", null, h("h2", { id: "keys-title" }, tr("Keys")), tool("Close", () => keys.close())),
+  keys.replaceChildren(h("div.desk-title", null, h("h2", { id: "keys-title" }, tr("Keys")), h("button.sheet-close", { type: "button", "aria-label": tr("Close"), onclick: () => keys.close() }, icon("close"))),
     ...(here[0] === "run" ? worker : chat),
     ...group(tr("Navigation", "이동"), [["Ctrl/⌘ K", "Quick switch"], ["g b", "Previous conversation", "이전 대화"],
       ['g 1–6', 'Select split chat', '분할 대화 선택'], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["/", "Search here (chat, files, output or list)", "현재 대화·파일·출력·목록 검색"], ["j / k", "Next / previous row", "다음 / 이전 행"],

@@ -806,7 +806,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
         const work = use("/jobs");
         const jobs = work.data?.jobs.filter((j) => j.project_id === id) || [];
         return [
-          fold(`about ${id}`, false, [tr("Details ", "상세 정보 "), h("span.quiet", null, p.root)], facts([
+          fold(`about ${id}`, false, [tr("Details ", "상세 정보 "), h("span.quiet.place-path", null, p.root)], facts([
             ...(!p.root ? [['Directory', tr('unknown: known only from remote work', '미확인 · 원격 작업으로만 확인됨'), '작업 폴더']] : []),
             ["Place", [WHERE[p.presence] ? tr(...WHERE[p.presence]) : known(p.presence), p.replaced && tr(". Another repository is there now", " · 지금은 다른 저장소가 있음")], "위치"],
             ["Checkout", checkout(p), "체크아웃"],
