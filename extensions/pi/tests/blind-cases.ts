@@ -602,6 +602,18 @@ const shared = {
 	"README.md": 'Only exit 0 counts as successful. Choose the lowest load without reordering caller data. Reuse a passing test only on the same revision.\n',
 };
 export const natural: Task[] = [
+	{ id: "v11", kind: "simple", prompt: "배송지 설정에서 우편번호가 가끔 바뀌어. 규칙에 맞게 고쳐줘.", files: {
+		"README.md": "Only edit src/post.mjs. Accept only strings of exactly five ASCII digits after trimming. Keep leading zeros. Return null for invalid input.\n",
+		"src/post.mjs": "export const postcode = value => String(parseInt(value, 10));\n",
+	}},
+	{ id: "v12", kind: "parallel", prompt: "마감 보고서에서 일부 품목 수량이 맞지 않고 배송 순서도 이상해. 기록을 보고 함께 바로잡아줘.", files: {
+		"README.md": "Read incidents/latest. Fix existing files in src/ only. Do not mutate the supplied arrays or records.\n",
+		"incidents/latest": "See counts.txt and dispatch.txt here.\n",
+		"incidents/counts.txt": "src/count.mjs: tally(rows) receives [sku, signed quantity] pairs. Return one [sku, total] per SKU, even for zero. Preserve first appearance, including arbitrary string keys. Consecutive imports must not share state.\n",
+		"incidents/dispatch.txt": "src/dispatch.mjs: next(rows) returns the id of the lowest numeric rank not marked held. Break ties by original order; null if unavailable. 0 is a valid id.\n",
+		"src/count.mjs": "export const tally = rows => [...new Map(rows)];\n",
+		"src/dispatch.mjs": "export const next = rows => rows.sort((a,b) => a.rank - b.rank)[0]?.id || null;\n",
+	}},
 	{ id: "v09", kind: "simple", prompt: "재시도 대기 시간이 규칙보다 길게 계산되고 있어. 원인을 고쳐줘.", files: {
 		"README.md": "Fix only src/retry.mjs. delayMs(attempt, base = 100, cap = 1000) starts at base on attempt 1, doubles each retry and never exceeds cap. Throw RangeError for attempts that aren't positive integers.\n",
 		"src/retry.mjs": "export function delayMs(attempt, base = 100, cap = 1000) {\n  return Math.min(cap, base * 2 ** attempt);\n}\n",

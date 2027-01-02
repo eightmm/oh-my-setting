@@ -914,6 +914,32 @@ const retry = `export function delayMs(attempt, base = 100, cap = 1000) {
   if (!Number.isInteger(attempt) || attempt < 1) throw new RangeError('attempt');
   return Math.min(cap, base * 2 ** (attempt - 1));
 }\n`;
+const post = "export const postcode = x => typeof x === 'string' && /^[0-9]{5}$/.test(x.trim()) ? x.trim() : null;";
+oracles.v11 = {
+	may: /^src\/post\.mjs$/,
+	check: gives(`import {postcode} from './src/post.mjs';
+		out([' 01234 ', '00000', '90101', 12345, '１２３４５', '123456', '1234', '12.00', null, 'x12345'].map(postcode));`,
+		["01234", "00000", "90101", ...Array(7).fill(null)]),
+	right: { files: { "src/post.mjs": post } },
+	wrong: { coerces: { files: { "src/post.mjs": post.replace("typeof x === 'string' &&", "").replaceAll("x.trim()", "String(x).trim()") } } },
+};
+const tally = { "src/count.mjs": `export function tally(rows) {
+	const m = new Map(); for (const [k,n] of rows) m.set(k, (m.get(k) ?? 0) + n); return [...m];
+}` };
+const dispatch = { "src/dispatch.mjs": "export const next = rows => rows.filter(r => !r.held).sort((a,b) => a.rank-b.rank)[0]?.id ?? null;" };
+oracles.v12 = {
+	may: /^src\/(count|dispatch)\.mjs$/,
+	check: independent({
+		count: gives(`import {tally} from './src/count.mjs';
+			out([tally(Object.freeze([['a',2],['__proto__',3],['a',-2],['2',-1],['__proto__',4]].map(Object.freeze))),tally([])]);`,
+			[[["a",0],["__proto__",7],["2",-1]],[]]),
+		dispatch: gives(`import {next} from './src/dispatch.mjs';
+			const h = {id:1,rank:1,held:true}; out([next([]),next([h]),next(Object.freeze([h,{id:5,rank:10},{id:0,rank:2},{id:3,rank:2}].map(Object.freeze))),next([{id:4,rank:9}])]);`, [null,null,0,4]),
+	}, name => `contract:${name}`),
+	right: { files: { ...tally, ...dispatch } },
+	wrong: { quantity: { files: dispatch }, ordering: { files: tally } },
+};
+
 oracles.v09 = {
 	may: /^src\/retry\.mjs$/,
 	check: gives(`import {delayMs as d} from './src/retry.mjs';
