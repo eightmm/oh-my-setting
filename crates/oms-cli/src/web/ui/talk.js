@@ -2628,7 +2628,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       if (last) current();
       // It grew, or it is done and the next may have begun.
       reselect?.([now.querySelector(".report"), [...list.el.querySelectorAll(".assistant .report")].at(-1)].filter(Boolean));
-      const failed = error && h("div.failed", null, gone() ? note("warn", desk.tr("This conversation is not open in any Pi now.", "이 대화가 열려 있는 Pi가 없습니다."), elsewhere())
+      const failed = error && h("div.failed", null, gone() ? note("warn", desk.tr("This conversation is not open in any Pi now.", "이 대화가 열려 있는 Pi가 없습니다."), elsewhere() || !row && [" ", h("a", { href: "#/" }, desk.tr("Go to the overview", "개요로 이동"))])
         : silent() ? note("warn", desk.tr("No answer now: ", "지금은 응답이 없습니다: "), error.message, desk.tr(". It is asked again every few seconds.", ". 몇 초마다 다시 확인합니다."))
         : (error.kind !== "network" || !row) && note("bad", row ? desk.tr("Could not refresh: ", "새로고침하지 못했습니다: ") : desk.tr("Could not load this: ", "불러오지 못했습니다: "), error.message, "."),
       !replaced && !gone() && !silent() && (error.kind !== "network" || !row) && button("Try again", () => look()));

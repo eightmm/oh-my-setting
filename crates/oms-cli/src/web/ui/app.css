@@ -929,6 +929,7 @@ aside .facts dt { line-height: calc(18rem / 14); }
 .report blockquote strong { color: var(--ink); }
 .report hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0; }
 .report del { color: var(--dim); }
+aside .facts code { word-break: break-all; }
 .host { color: var(--dim); font-size: .85em; }
 .host::before { content: "("; }
 .host::after { content: ")"; }
@@ -1000,12 +1001,12 @@ aside .facts dt { line-height: calc(18rem / 14); }
 .lines:empty { display: none; }
 .foot { min-height: 18px; color: var(--dim); }
 .files { list-style: none; background: var(--sheet); border-radius: var(--r-l); margin-bottom: 16px; max-height: 260px; overflow-y: auto; }
-.jump { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr) auto; width: 100%; border-width: 0 0 1px; border-radius: 0; text-align: left; font-family: var(--mono); font-size: var(--note); min-height: 30px; padding: 4px 12px; background: none; }
+.jump { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr) auto; width: 100%; border: 0; border-radius: 0; text-align: left; font-family: var(--mono); font-size: var(--note); min-height: 30px; padding: 4px 12px; background: none; }
 .jump > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files li { display: flex; }
 .files .jump { flex: 1; min-width: 0; grid-template-columns: minmax(0, 1fr) fit-content(45%); }
 .files .jump > :is(.name, .num) { white-space: pre-wrap; overflow-wrap: anywhere; }
-.pick { display: none; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--line); }
+.pick { display: none; align-items: center; padding: 0 8px; }
 .choosing .pick { display: flex; min-width: 44px; min-height: 44px; justify-content: center; cursor: pointer; }
 .revise { display: none; min-height: 0; padding: 0 9px; font: var(--note)/calc(18rem / 14) var(--sans); border-width: 0 0 0 1px; border-radius: 0; color: var(--dim); }
 .revising .hunk { grid-template-columns: 88px minmax(0, 1fr) auto; }
@@ -1013,7 +1014,8 @@ aside .facts dt { line-height: calc(18rem / 14); }
 [data-slot="patch"] { margin-top: 8px; }
 .added { color: var(--good); }
 .deleted { color: var(--bad); }
-.file { margin-top: 12px; }
+/* Cut off, not scrolled, so that its name can stay at the top of the page. */
+.file { margin-top: 12px; border-radius: var(--r-l); background: var(--sheet); overflow: clip; }
 .one .file { scroll-margin-top: var(--tabs-height, 40px); }
 .console-body .one { --bar: calc(-1 * var(--panel-inset)); }
 .one .tab :is(a, button, input, select, textarea, summary):not(.files *) { scroll-margin-top: calc(var(--tabs-height, 48px) + 8px); }
@@ -1023,8 +1025,10 @@ aside .facts dt { line-height: calc(18rem / 14); }
 .fold { flex: 1; min-width: 0; position: relative; padding-left: 26px; text-align: left; border-radius: 0; font-family: var(--mono); font-size: var(--note); overflow-wrap: anywhere; }
 .file-back { flex: none; min-width: 44px; padding-inline: 8px; border-radius: 0; border-left: 0; color: var(--accent); font-size: var(--note); }
 .fold::before { content: ""; position: absolute; left: 10px; top: calc(50% - 4px); width: 8px; height: 8px; background: var(--dim); clip-path: polygon(0 20%, 100% 20%, 50% 90%); }
+.files li + li { border-top: 1px solid var(--line); }
 .fold[aria-expanded="false"]::before { clip-path: polygon(20% 0, 90% 50%, 20% 100%); }
-.code { border-top: 0; padding: 0; }
+.code { border-top: 1px solid var(--line); border-radius: 0; padding: 0; }
+.file :is(.fold, .file-back, .code):focus-visible { outline-offset: -3px; }
 .line { display: grid; grid-template-columns: 88px minmax(0, 1fr); }
 .line.add { background: var(--added); }
 .line.del { background: var(--deleted); }
@@ -1354,6 +1358,12 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 .split-pane .talk { height: 100%; }
 .split-pane > .with-console { display: block; margin: 0; }
 .split-pane .with-console > .talk { min-height: 0; padding-block: 0; visibility: hidden; }
+/* Beside each other the heads of all kinds of panes are as high, and the buttons of the split stand in the middle of the first. */
+:root:not([data-split-tabs]) .with-splits {
+  :is(.talk, .cli-chat) > .top, .split-tool .console-head { min-height: 44px; padding-block: 0; box-sizing: border-box; }
+  .split-bar:not(.recovering) { top: 31px; align-items: center; > button { margin-top: 0; } }
+  &[data-tiles]:not(:has(.split-grid.focused)) .split-bar:not(.recovering) { top: 27px; }
+}
 .split-pane .with-console .console:not(.expanded) { position: absolute; inset: 0; height: 100%; z-index: 4; border: 1px solid var(--line); border-radius: var(--r-xl); }
 /* Size long drafts against their grid cell, not the whole viewport. */
 .with-splits .talk { container: chat-size / size; }
@@ -2596,6 +2606,7 @@ main:has(.console) { max-width: none; }
 @media (max-width: 1000px), (max-height: 659px) { .shell-docks { display: none; } }
 @container conversations (width < 740px) { .shell-docks { display: none; } }
 @media (pointer: coarse), (max-width: 1000px) {
+.shell-title { padding-left: 10px; font-size: var(--sub); font-weight: 600; }
   .shell-panel .console-head :is(button, summary) { min-height: 44px; min-width: 44px; }
 }
 @container (width < 148px) {
