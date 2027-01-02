@@ -163,7 +163,7 @@ pub struct Manager {
     unread: Mutex<HashMap<String, u32>>,
     /// Shared by all probes; other Cores may finish runs between readings.
     verified: Mutex<Option<Observations>>,
-    previews: Arc<Mutex<Option<crate::usage::Preview>>>,
+    previews: Arc<Mutex<Vec<crate::usage::Preview>>>,
     locations: Mutex<VecDeque<locations::Survey>>,
     /// How often an identical request already failed in this process.
     repeats: Mutex<HashMap<String, u32>>,

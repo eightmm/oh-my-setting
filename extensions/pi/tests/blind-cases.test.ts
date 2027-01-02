@@ -159,6 +159,21 @@ test("B8 does not replace a dangling link, accept a public checkpoint or overwri
 	assert.equal(started, 2);
 });
 
+test("report faults emerge in the trace and repairs earn independent credit outside B8", async () => {
+	const task = natural.find(t => t.id === "v10")!;
+	assert.ok(!b8Plan().some(c => c.task === "v09" || c.task === "v10"));
+	const trial = new Trial(task);
+	const read = (path: string, ms: number) => trial.observe({ type: "tool_execution_end", toolName: "read", result: { content: [{ type: "text", text: task.files[path] }] } }, ms);
+	read("logs/latest", 10);
+	assert.deepEqual([...trial.incidents()], []);
+	read("logs/run-41.log", 20);
+	assert.deepEqual([...trial.incidents()].map(([p]) => p).sort(), ["src/labels.mjs", "src/quota.mjs", "src/window.mjs"]);
+	const partial = await evaluate(task, applied(found(task), oracles.v10!.wrong["misses labels"]!.files), "");
+	assert.deepEqual(partial.problems, ["contract:labels"]);
+	assert.deepEqual(partial.quality.repairs, { quota: true, window: true, labels: false });
+	assert.equal(partial.quality.functional, false);
+});
+
 // Only trusted, checked-in controls. Never run a live worker's patch in this test process.
 test("each grader accepts its reference, rejects no work, unrelated changes and plausible mistakes", async () => {
 	for (const task of [...tasks, ...natural]) {

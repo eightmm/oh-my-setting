@@ -27,7 +27,7 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">, sessionGuard:
 		name: "oms_memory",
 		label: "OMS memory",
 		description:
-			"Notes kept across sessions for the user, this computer or project (default). remember what the user asked to keep or agreed to " +
+			"Notes kept across sessions for the user, this computer or project (default).\nRemember what the user asked to keep or agreed to " +
 			"(an instruction for this task alone is no note); the user corrected you the same way twice: propose keeping it. OMS asks the user " +
 			"before a correction, a preference, constraint or decision, or a note beyond this project. recall (text: words) before asking again. " +
 			"update id with text corrects it; update id alone marks it obsolete, when code or user now say otherwise (they win). forget deletes, once the user agrees. " +

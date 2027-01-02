@@ -656,7 +656,7 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Delegate a whole change: task = goal, paths and limits; write + acceptance + verify. Inspect handoff and diff; reuse id + only the correction. Action verify is independent. fast: lookup; deep: risky work. Review: uncommitted. Remote result: timeout_minutes waits for change.",
+			"Delegate a whole change.\nTask = goal, paths and limits; write + acceptance + verify. Inspect handoff and diff; reuse id + only the correction. Action verify is independent. fast: lookup; deep: risky work. Review: uncommitted. Remote result: timeout_minutes waits for change.",
 		promptGuidelines: ["Check results. Omit provider unless named."],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
@@ -814,7 +814,7 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_team",
 		label: "OMS team",
 		description:
-			"Several agents at once, for the occasional hard case; one oms_agents run is the default. " +
+			"Several agents for independent review or parallel work.\nPrefer one oms_agents run. " +
 			"independent: the same question to each alone; omit accounts to auto-select two distinct providers, or name 2-5 (review: their review of the diff). " +
 			"The result labels each answer by account and model, says which answers share a model, and lists where their findings differ by place; it never votes. " +
 			"batch: a large change split into parts that write in parallel, each in its own copy; how many run at once follows free places and limits. " +
@@ -1331,12 +1331,21 @@ export default function oms(pi: ExtensionAPI): void {
 	 * they are not in every request. Without that tool they are declared as usual.
 	 */
 	function arrange(): void {
-		const search = pi.getAllTools().find((tool) => tool.name === "tool_search");
+		const tools = pi.getAllTools();
+		const search = tools.find((tool) => tool.name === "tool_search");
 		const builtin = search?.sourceInfo?.path === "builtin:tool-search";
-		const exposure = search ? "deferred" : "direct";
-		for (const tool of deferred) pi.registerTool({ ...tool, exposure: tool === agentsTool && !builtin ? "direct" : exposure });
-		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
-		pi.registerTool({ ...statusTool, promptGuidelines: [
+		// Most already registered as deferred. Re-registering rebuilds Pi's loadout.
+		for (const tool of [...deferred, machinesTool]) {
+			const exposure = tool === machinesTool && machinesHere === false ? "hidden" :
+				!search || (tool === agentsTool && !builtin) ? "direct" : "deferred";
+			if (!tools.some(t => t.name === tool.name && t.parameters === tool.parameters && t.exposure === exposure))
+				pi.registerTool({ ...tool, exposure });
+		}
+		pi.registerTool({ ...statusTool,
+			// Keep Pi's search, schema and MCP discovery. Only shorten its generic introduction.
+			prepareLoadout: builtin ? ({ declared }) => declared.some(t => t.name === "tool_search" && t.parameters === search.parameters)
+				? { descriptions: { tool_search: "Load matching deferred tools for the next call. Always use tool_search for MCP discovery." } } : undefined : undefined,
+			promptGuidelines: [
 			...(machinesHere === false ? [] : ["For live progress or direct checks, read logs via oms_machines or SSH."]),
 			"Prefer direct for known fixes. For independent work weigh oms_agents background:true overlap against setup and review.",
 			...(search ? [later(machinesHere !== false, builtin)] : [])] });

@@ -72,7 +72,7 @@ pub fn millis() -> i64 {
 }
 
 /// Work that waits on files or locks, off the async workers.
-pub(crate) async fn blocking<T: Send + 'static>(
+pub async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> types::Result<T> + Send + 'static,
 ) -> types::Result<T> {
     tokio::task::spawn_blocking(work)

@@ -743,8 +743,9 @@ start, excluding queue time. A correction to a completed run supersedes the
 previous row even if the corrected completion time falls outside the window.
 A successful exit is not a review verdict or an adopted patch.
 
-For repeated route previews a core keeps at most one aggregate of up to 256
-routes, not the rows or a choice. Action, access mode, task kind and the
+For repeated route previews a core keeps at most two aggregate scopes sharing
+a total limit of 256 routes, not the rows or a choice. This lets a scoped
+question sit beside a general one. Action, access mode, task kind and the
 identity, change times and lengths of both log generations must match.
 The aggregate expires when a finish moves out of the four-week window or a
 future finish enters it. A clock earlier than the scan cannot reuse it.

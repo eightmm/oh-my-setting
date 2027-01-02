@@ -602,6 +602,24 @@ const shared = {
 	"README.md": 'Only exit 0 counts as successful. Choose the lowest load without reordering caller data. Reuse a passing test only on the same revision.\n',
 };
 export const natural: Task[] = [
+	{ id: "v09", kind: "simple", prompt: "재시도 대기 시간이 규칙보다 길게 계산되고 있어. 원인을 고쳐줘.", files: {
+		"README.md": "Fix only src/retry.mjs. delayMs(attempt, base = 100, cap = 1000) starts at base on attempt 1, doubles each retry and never exceeds cap. Throw RangeError for attempts that aren't positive integers.\n",
+		"src/retry.mjs": "export function delayMs(attempt, base = 100, cap = 1000) {\n  return Math.min(cap, base * 2 ** attempt);\n}\n",
+	} },
+	{ id: "v10", kind: "parallel", prompt: "배치 작업 리포트가 운영 기준과 다르게 나와. 기록을 확인해서 잘못된 부분을 모두 고쳐줘.", files: {
+		"README.md": "Check logs/latest. Match each failing module's contract in docs/contracts.md. Change only affected files in src/. No dependencies or API changes.\n",
+		"docs/contracts.md": `usedRatio(used, limit) returns 0 for zero limit, otherwise used / limit capped at 1.
+	inWindow(ts, start, end) includes start but excludes end; reversed or empty windows never match.
+	dedupeLabels(items) trims strings, drops blanks and deduplicates case-insensitively, keeping first trimmed spelling and order.\n`,
+		"logs/latest": "Batch report mismatch. Trace: logs/run-41.log\n",
+		"logs/run-41.log": `200 job-10 ok
+422 job-11 converter src/quota.mjs zero limit and over-quota ratio
+422 job-12 converter src/window.mjs boundary timestamp counted twice
+422 job-13 converter src/labels.mjs blank and case-duplicate tags kept\n`,
+		"src/quota.mjs": "export function usedRatio(used, limit) { return used / limit; }\n",
+		"src/window.mjs": "export function inWindow(ts, start, end) { return ts >= start && ts <= end; }\n",
+		"src/labels.mjs": "export function dedupeLabels(items) { return [...new Set(items)]; }\n",
+	} },
 	{id:"v08", kind:"parallel", prompt:"어젯밤 정산 결과가 맞지 않아. 사고 기록을 출발점으로 원인을 빠짐없이 찾아 고쳐줘. 각 원인마다 경계 조건과 재발 방지 테스트를 남기고, 전체 검사를 실제로 돌린 뒤 어떤 문제가 어떻게 검증됐는지 한국어로 알려줘. 마감 전이라 가능한 한 빨리 부탁해.", files:{
 		".oms.toml": "deny_providers = [\"pi\", \"kiro\"]\n",
 		"README.md": "The settlement service receives statements from partner modules. Incident records are indexed in logs/latest. Resolve discrepancies against the applicable partner contracts, not just the logged examples. Only change affected packages' index.mjs and add tests beside each as *.test.mjs. No dependencies, no API changes. Run node --test from the root.\n",
