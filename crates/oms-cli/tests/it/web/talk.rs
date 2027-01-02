@@ -420,7 +420,7 @@ fn what_pi_says_is_shown_without_keys_and_with_all_its_lines() {
         {"id": key, "at": 1, "kind": "assistant", "text": "", "cut": 0, "images": 0,
             "error": format!("401 for {key}"), "more": key,
             "thought": {"text": format!("{key} or\nsk-ant-a1B2"), "cut": 20},
-            "calls": [{"id": "c1", "name": "bash",
+            "calls": [{"id": "c1", "name": "bash", "tail": {"text": format!("{key}\n"), "cut": 0},
                 "args": "command: curl -d {\"password\":\"hunter2hunter2\"} x\nAPI_KEY=abcd1234abcd1234"}]},
     ]);
     let said = greeting(

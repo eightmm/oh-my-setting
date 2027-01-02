@@ -905,7 +905,9 @@ impl Page {
             cleaned(&mut call.name, NAME);
             cleaned(&mut call.args, ARGS);
         }
-        let tails = page.tools.iter_mut().filter_map(|t| t.tail.as_mut());
+        let calls = page.entries.iter_mut().filter_map(|e| e.calls.as_mut());
+        let calls = calls.flatten().chain(&mut page.tools);
+        let tails = calls.filter_map(|c| c.tail.as_mut());
         for live in page.live.iter_mut().chain(&mut page.thought).chain(tails) {
             // Half a key is not known as one, and the other half may be on its way.
             let word = live
