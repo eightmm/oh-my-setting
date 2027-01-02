@@ -18,7 +18,8 @@ use hyper::{
 };
 use oms_core::{
     config::{Config, Paths},
-    history, machines,
+    history::{self, Kind},
+    machines,
     projects::registry::{self, Change, Presence, Row},
     provider::pi,
     remote, scrub,
@@ -1226,10 +1227,16 @@ async fn undo(server: &Server, id: &str, what: &Undo) -> Done {
         )
     };
     let (key, change) = what.change.split_once('-').ok_or_else(stale)?;
-    let entry = oms_core::past::all(store)
+    let past = || {
+        oms_core::past::all(store)
+            .into_iter()
+            .find(|p| p.root == root && p.key == key)
+            .map(|p| p.entries)
+            .unwrap_or_default()
+    };
+    let entry = past()
         .into_iter()
-        .find(|p| p.root == root && p.key == key)
-        .and_then(|p| p.entries.into_iter().find(|e| e.id == change))
+        .find(|e| e.id == change)
         .filter(|e| {
             e.before == what.before
                 && e.after == what.tree
@@ -1244,9 +1251,14 @@ async fn undo(server: &Server, id: &str, what: &Undo) -> Done {
     }
     let rows = registry::board(store, &known, "", session::sessions(), oms_core::now());
     let row = rows.iter().find(|r| r.id == id).ok_or_else(stale)?;
-    if busy_project(row).is_some()
-        || server.consoles.active(id)
-        || server.talk.in_project(&known, id).await?
+    // What was applied last goes out as it came in, also while others work in the project.
+    let last = past()
+        .first()
+        .is_some_and(|e| e.id == change && e.kind == Kind::Apply);
+    if !last
+        && (busy_project(row).is_some()
+            || server.consoles.active(id)
+            || server.talk.in_project(&known, id).await?)
     {
         return Err(Refusal::new(
             StatusCode::CONFLICT,
@@ -1268,6 +1280,10 @@ async fn undo(server: &Server, id: &str, what: &Undo) -> Done {
     };
     // The core rechecks conflicts under its write lock and records a reverse checkpoint.
     let done = server.manager.revert(&request).await.map_err(refused)?;
+    if let Some(entry) = &done.entry {
+        // Another run with the same patch waits again.
+        server.manager.note_moved(&request.cwd, entry).await;
+    }
     if !done.conflicts.is_empty() {
         return Err(Refusal::new(
             StatusCode::CONFLICT,
@@ -1335,8 +1351,19 @@ async fn apply(server: &Server, id: &str, what: &Apply) -> Done {
         "left_out": done.left_out,
         "conflicts": done.conflicts,
         "directory": ask.cwd,
+        "change": done.entry.as_ref().and_then(|e| listed(&manager.store, &ask.cwd, e)),
     });
     Ok((status, body))
+}
+
+/// The name of a change in the lists of the projects, where it can be looked at and undone.
+fn listed(store: &Store, cwd: &str, entry: &history::Entry) -> Option<String> {
+    let same = |e: &history::Entry| {
+        (&e.id, e.at, &e.before, &e.after) == (&entry.id, entry.at, &entry.before, &entry.after)
+    };
+    let mut all = oms_core::past::all(store).into_iter();
+    let past = all.find(|p| Path::new(cwd).starts_with(&p.root) && p.entries.iter().any(same))?;
+    Some(format!("{}-{}", past.key, entry.id))
 }
 
 /// Refuses unless the repository that the run worked in is known to be at `root` now. The core

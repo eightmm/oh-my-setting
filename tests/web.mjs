@@ -859,9 +859,9 @@ test("a run offers what can be done with it, and only to who may", async () => {
 
 test("a patch is applied after a look at it, as it was shown", async () => {
   const run = made(1, { mode: "write", patch: "/p", verified: { passed: false, command: "make" } });
-  const { text, press, confirm } = acting(run, ({ dry_run }) => {
+  const { draw, text, press, confirm } = acting(run, ({ dry_run }) => {
     if (!dry_run) run.applied_at = 5;
-    return { result: dry_run ? "fits" : "applied", files: [{ path: "a.txt", added: 1, deleted: 1 }], total: 1, conflicts: [], left_out: [], directory: "/repo" };
+    return { result: dry_run ? "fits" : "applied", ...(!dry_run && { change: "c1" }), files: [{ path: "a.txt", added: 1, deleted: 1 }], total: 1, conflicts: [], left_out: [], directory: "/repo" };
   });
   await press("Apply\u2026");
   await until("the question", () => dialog.open);
@@ -871,6 +871,8 @@ test("a patch is applied after a look at it, as it was shown", async () => {
   await until("it is told", () => text().includes("Applied 1 file in /repo. Nothing was committed."));
   await until("and shown", () => text().includes("Decisionapplied"));
   assert.ok(!dialog.open);
+  const links = (node) => [...(node.href ? [node.href] : []), ...node.childNodes.flatMap(links)];
+  assert.ok(links(draw()).includes("#/change/p1/c1"), "beside it is the way to undo it");
   const what = { path: "/runs/r1/apply", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, project: "p1", tree: "4b82" };
   assert.deepEqual(sent, [{ ...what, dry_run: true }, what]);
 });
@@ -1185,7 +1187,12 @@ test("notices are off until they are asked for, and a phone is sent elsewhere", 
   await noticing("decisions");
   assert.deepEqual([notices.on(), notified], [true, ["Notices are on."]]);
   fingers = true;
+  assert.match(notices.none(), /Home Screen/, "a page that gets no push says what is needed");
+  const { serviceWorker } = navigator;
+  Object.assign(globalThis, { PushManager: class {}, isSecureContext: true });
+  Object.defineProperty(navigator, "serviceWorker", { value: {}, configurable: true });
   assert.match(notices.none(), /Mobile push.*or in pi-mobile/);
+  Object.defineProperty(navigator, "serviceWorker", { value: serviceWorker, configurable: true });
   fingers = false;
   assert.equal(notices.none(), false);
   await noticing("off");
@@ -4900,14 +4907,20 @@ test("pending .mine bubbles collapse long outgoing text, survive redraws without
   view.close();
 });
 
-test("a push is told in the language of the browser", async () => {
+test("a push is told in the language of the browser, and a press on it opens its conversation", async () => {
   const source = readFileSync(new URL("../crates/oms-cli/src/web/ui/push-worker.js", import.meta.url), "utf8");
   for (const [language, begins] of [["ko-KR", "Pi에 새 소식"], ["en-US", "Pi has an update"]]) {
-    const heard = {}, shown = [];
-    const self = { addEventListener: (name, f) => { heard[name] = f; }, registration: { showNotification: async (title, { body }) => shown.push(title, body) } };
+    const heard = {}, shown = [], did = [];
+    let tabs = [];
+    const self = { addEventListener: (name, f) => { heard[name] = f; }, clients: { matchAll: async () => tabs, openWindow: async (at) => did.push(at) }, registration: { showNotification: async (title, { body }) => shown.push(title, body) } };
     new Function("self", "navigator", source)(self, { language });
     await new Promise((done) => heard.push({ waitUntil: (all) => all.then(done) }));
     assert.equal(shown[0], "OMS");
     assert.ok(shown[1].startsWith(begins), shown[1]);
+    const press = () => new Promise((done) => heard.notificationclick({ notification: { close() {} }, waitUntil: (all) => all.then(done) }));
+    await press();
+    tabs = [{ url: "https://oms.example/#/inbox", postMessage: (said) => did.push(said), focus: async () => did.push("focus") }];
+    await press();
+    assert.deepEqual(did, ["/#/pushed", "pushed", "focus"]);
   }
 });
