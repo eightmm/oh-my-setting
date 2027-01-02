@@ -6,9 +6,9 @@ import { machine } from "./machine.js";
 import { formulas } from "./math.js";
 import { change } from "./project.js";
 import { Opening } from "./act.js";
-import { broke, canName, cliNames, keepCollapsedProjects, mark, note, quickSwitch, sameSession, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
+import { broke, canName, choice, cliNames, keepCollapsedProjects, mark, note, quickSwitch, sameSession, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
-import { appearance, clearIndex, forgetShelf, keepShelf, pinned, preferences, readingLimit, remember, saveIndex, sheet, tool, tr } from "./desk.js";
+import { appearance, clearIndex, forgetShelf, keepShelf, pinned, preferences, readingLimit, remember, saveIndex, settingsFrom, sheet, tool, tr } from "./desk.js";
 import { archive, clearBoardPosts, nativeMenu, clearSplits, detachSaved, detachTarget, joinSessions, savedGroups, splitLayouts } from "./workspace.js";
 import { appPage, apps, chatDetails, clearReading, editChat, endApp, isReference, keepPanel, nativeSession, resources, savedChatTools } from "./console.js";
 import * as notices from "./notices.js";
@@ -329,6 +329,10 @@ window.navigation?.addEventListener("navigate", e => {
   if (hold(hash)) { requested = null; e.preventDefault(); }
   else desk.close();
 });
+// What was opened from the drawer of a phone goes back to the button of the drawer, which has closed.
+for (const dialog of [desk, document.getElementById("keys")]) dialog.addEventListener("close", () => {
+  if (compact.matches && (document.activeElement === document.body || dialog.contains(document.activeElement)) && !document.querySelector("dialog[open], :popover-open")) document.querySelector(".switcher")?.focus({ preventScroll: true });
+});
 // Older browsers have already moved. Keep the editor and render the latest hash on close.
 desk.addEventListener("close", () => {
   if (!delayed || desk.open) return;
@@ -475,6 +479,18 @@ function setTheme(name) {
 const talks = () => here[0] === "session" || (here[0] === "chat" && cliNames.has(here[2]));
 const SIZES = [["chat", "Chat text"], ["panel", "Panel text"], ["terminal", "Terminal text"]];
 for (const [key] of SIZES) restoreSize(key);
+// What stands in the settings beside the choices for reading.
+settingsFrom((again) => {
+  const away = (label, glyph, run) => h("button", { type: "button", onclick: () => { document.getElementById("desk").close(); run(); } }, icon(glyph), h("span", null, label));
+  const quiet = notices.none();
+  return {
+    look: h("div", { "data-pref": "theme" }, h("span", null, tr("Theme")), choice(tr("Theme"), [["system", tr("Auto")], ["light", tr("Light")], ["dark", tr("Dark")]], theme(), (t) => { setTheme(t); again('[data-pref=theme] [aria-pressed=true]'); })),
+    sizes: SIZES.map(([key, text]) => h("label", null, h("span", null, tr(text)), textSize(key, tr(text), draw))),
+    notices: quiet ? h("p.quiet", null, quiet) : notices.setting(() => { draw(); again('.notice-level'); }),
+    more: [away(tr("Saved conversations"), "file", archive), away(tr("Keys"), "terminal", help)],
+    leave: away(tr("Log out"), "power", logout),
+  };
+});
 
 /// The project that the page is about, also where it shows a conversation of it.
 const inside = () => (["project", "change"].includes(here[0]) ? here[1] : view.project?.());
@@ -600,8 +616,9 @@ addEventListener("resize", () => {
 
 /// A button and its popover, which is filled, and asks for anything, only while it is open.
 const panel = (id, name, about, drawing, content, current = false) => [
-  h("button.side-computer", { type: "button", popovertarget: id, "aria-current": current ? "page" : null, "aria-label": tr(name), title: tr(name) }, icon(drawing)),
-  h("div.computer", { id, popover: "auto", role: "dialog", "aria-label": tr(about), "data-key": id }, document.querySelector(`#${id}:popover-open`) && content()),
+  h("button.side-computer", { type: "button", popovertarget: id, "aria-current": current ? "page" : null, title: tr(about) }, icon(drawing), h("span", null, tr(name))),
+  h("div.computer", { id, popover: "auto", role: "dialog", "aria-label": tr(about), "data-key": id },
+    h("button.sheet-close", { type: "button", "aria-label": tr("Close"), onclick: (e) => e.currentTarget.parentElement.hidePopover() }, icon("close")), document.querySelector(`#${id}:popover-open`) && content()),
 ];
 
 const hasDraft = (id) => last("/overview")?.read_only === false && box.hasDraft(id);
@@ -821,6 +838,16 @@ function frame() {
       "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${tr(text)}, ${over.inbox_total}` : tr(text)) : null,
     }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, tr(text)),
       text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": tr(`${over.inbox_total} waiting`, `결정 필요 ${over.inbox_total}건`) }, over.inbox_total) : null)));
+  // How full this computer, the clusters and the plans are: each by its name, as a symbol alone says none of it.
+  // Their popovers stand outside the drawer of a phone, which hides all that is in it once it closes.
+  const status = [
+    panel("computer", "Computer", "Computer resources", "machines", () => resources(inside())),
+    panel("clusters", "Clusters", "Clusters", "clusters", () => clusters(draw), ["machine", "machines"].includes(here[0])),
+    panel("plans", "Plans", "Plans", "plans", remaining, here[0] === "usage")];
+  const gauges = h("div.gauges", { "data-key": "gauges", role: "group", "aria-label": tr("Status", "상태") }, status.map(([button]) => button));
+  const settings = h("button.settings", { type: "button", "data-key": "settings", "aria-haspopup": "dialog", "aria-keyshortcuts": "Control+, Meta+,", title: `${tr("Settings")} · Ctrl/⌘ ,`,
+    "aria-label": tr("Settings"), onclick: () => preferences(draw) }, icon("adjust"), h("span", null, tr("Settings")));
+  if (compact.matches) { projects.prepend(gauges); projects.append(settings); }
   if (whole) projects.prepend(links("div.pages"));
   const find = h("button.quick-open", { type: "button", onclick: jump, title: `${tr("Quick switch")} · Ctrl/⌘ K`, "aria-label": tr("Quick switch"), "aria-keyshortcuts": "Control+k Meta+k" },
     icon("search"), !collapsed && h("span", null, tr("Quick switch")), !collapsed && !compact.matches && h("kbd", null, /^Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"));
@@ -830,10 +857,7 @@ function frame() {
       h("div.head", null,
         h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": tr("Projects and sessions", "프로젝트와 세션") }, icon("sessions")),
         h("a.brand", { href: "#/" }, "OMS", liveDot && h("i.shape.disc.good", { title: tr("Live", "실시간"), "aria-hidden": "true" })),
-        compact.matches && !whole && h("button.mobile-switch", { type: "button", onclick: jump, "aria-label": tr("Quick switch") }, icon("search")),
-        panel("computer", "Computer", "Computer resources", "machines", () => resources(inside())),
-        panel("clusters", "Clusters", "Clusters", "clusters", () => clusters(draw), ["machine", "machines"].includes(here[0])),
-        panel("plans", "Plans", "Plans", "plans", remaining, here[0] === "usage"),
+        compact.matches && !whole && h("button.mobile-switch", { type: "button", onclick: jump, title: tr("Quick switch"), "aria-label": tr("Quick switch") }, icon("search")),
         h("button.side-toggle", {
           type: "button",
           "data-key": "side-toggle",
@@ -847,19 +871,9 @@ function frame() {
         !liveDot && h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, tr("asked for once a minute", "1분마다 확인")))),
       !compact.matches && find,
       links("nav.links", { "aria-label": tr("Main", "주 메뉴") }),
-      projects,
-      h("details.menu", null, h("summary", { "aria-label": tr("Settings"), title: collapsed ? tr("Settings") : null }, icon("adjust"), h("span", null, tr("Settings"))),
-        h("div.tail", null,
-          h("label", null, h("span", null, tr("Theme")), h("select", { "aria-label": tr("Theme"), onchange: (e) => setTheme(e.target.value) },
-            [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, tr(word))))),
-          SIZES.map(([key, text]) => h("label", null, h("span", null, tr(text)), textSize(key, tr(text), draw))),
-          h('button', { type: 'button', onclick: e => {
-            e.currentTarget.closest('details').querySelector('summary').focus({ preventScroll: true });
-            preferences(draw);
-          } }, tr('Reading preferences')),
-          h("button", { type: "button", onclick: () => archive() }, tr("Saved conversations")),
-          h("button.help", { type: "button", onclick: help }, tr("Keys")),
-          h("button", { type: "button", onclick: logout }, tr("Log out")))),
+      !compact.matches && [gauges, projects, settings],
+      compact.matches && projects,
+      status.map(([, popover]) => popover),
       h("div.side-resize", {
         "data-key": "side-resize",
         role: "separator",
@@ -1083,11 +1097,8 @@ document.addEventListener("copy", () => {
 }, true);
 let tabbed = false;
 for (const kind of ["keydown", "pointerdown"]) addEventListener(kind, (e) => { tabbed = e.key === "Tab"; }, true);
-// Tab can leave the settings menu without a click. Do not keep blocking page shortcuts.
 document.addEventListener("focusin", (e) => {
-  const menu = document.querySelector(".menu[open]");
-  if (menu && !menu.contains(e.target)) menu.open = false;
-  // Nor may one that lies over the page hide what Tab went on to. A press beside it closes it anyway.
+  // None that lies over the page hide what Tab went on to. A press beside it closes it anyway.
   const from = e.relatedTarget, left = from?.closest?.("[popover]:popover-open") ?? from?.popoverTargetElement;
   if (left?.matches(":popover-open") && !left.contains(e.target) && e.target.matches(":focus-visible")) left.hidePopover();
   // A long draft makes its box taller than the room that the style leaves for it.
@@ -1120,10 +1131,7 @@ document.addEventListener("click", e => {
   const link = e.target.closest("#main a[href]");
   if (link) view.depart(link);
 }, true);
-/// The menu closes when something else is touched, or something in it was done.
 document.addEventListener("click", (e) => {
-  const menu = document.querySelector(".menu[open]");
-  if (menu && (!menu.contains(e.target) || e.target.closest("button"))) menu.open = false;
   const link = e.target.closest("a[href]");
   if (link && link.hash === location.hash && !e.defaultPrevented && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey)
     link.closest("#switcher:popover-open, .computer:popover-open")?.hidePopover();
@@ -1161,9 +1169,8 @@ setInterval(() => {
 
 // ---- Keys
 
-function help(event) {
+function help() {
   if (keys.open) return;
-  const trigger = event?.currentTarget?.closest('.menu')?.querySelector('summary');
   const group = (title, rows) => [h("h3", null, title), h("dl.keys", null, rows.map(([key, label, ko]) =>
     h("div", null, h("dt", null, h("kbd", null, key)), h("dd", null, tr(label, ko)))))];
   const worker = group(tr("Message a worker", "워커에게 메시지"), [
@@ -1181,10 +1188,8 @@ function help(event) {
     ...(here[0] === "run" ? worker : chat),
     ...group(tr("Navigation", "이동"), [["Ctrl/⌘ K", "Quick switch"], ["g b", "Previous conversation", "이전 대화"],
       ['g 1–6', 'Select split chat', '분할 대화 선택'], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["/", "Search here (chat, files, output or list)", "현재 대화·파일·출력·목록 검색"], ["j / k", "Next / previous row", "다음 / 이전 행"],
-      ["Enter", "Open selected row", "선택한 행 열기"], ["Esc", "Dismiss or go back", "닫기 또는 돌아가기"], ["?", "Keys"]]),
+      ["Enter", "Open selected row", "선택한 행 열기"], ["Esc", "Dismiss or go back", "닫기 또는 돌아가기"], ["Ctrl/⌘ ,", "Settings"], ["?", "Keys"]]),
     ...(here[0] === "run" ? chat : worker));
-  // The menu item disappears on click. Return to its visible trigger on native close.
-  trigger?.focus({ preventScroll: true });
   keys.showModal();
   keys.scrollTop = 0;
 }
@@ -1229,7 +1234,7 @@ function step(by) {
 addEventListener("keydown", (e) => {
   if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey || (e.code !== "Backquote" && e.key !== "`")) return;
   if (!view?.toggleTerminal || session !== "in" || e.defaultPrevented || e.isComposing || e.keyCode === 229
-      || document.querySelector("dialog[open], :popover-open, .menu[open]")) return;
+      || document.querySelector("dialog[open], :popover-open")) return;
   e.preventDefault();
   e.stopPropagation();
   if (!e.repeat) (view.activeChat?.() ?? view).toggleTerminal();
@@ -1257,15 +1262,6 @@ addEventListener("keydown", (e) => {
     return;
   }
   if (document.querySelector("dialog[open], :popover-open")) return;
-  const menu = document.querySelector(".menu[open]");
-  if (menu) {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      menu.open = false;
-      menu.querySelector("summary").focus();
-    }
-    return;
-  }
   // In a narrow tool only the split navigation chord can leave the panel.
   const overlay = e.key !== 'Escape' && document.querySelector(compact.matches ? 'main > .with-console .console, .split-tool.chosen .console' : '.console.expanded');
   const field = e.target.closest?.('input, select, textarea');
@@ -1288,7 +1284,10 @@ addEventListener("keydown", (e) => {
   if (overlay && (!overlay.closest('.split-tool') || e.ctrlKey || e.metaKey || e.shiftKey || !/^(KeyG|Digit[1-6])$/.test(e.code))) return;
   if (e.ctrlKey || e.metaKey) {
     if (e.target.closest?.(".shell-panel, .xterm")) return;
-    if (!e.shiftKey && view.workspace && (e.key === "/" || e.code === "Slash")) {
+    if (!e.shiftKey && e.key === ",") {
+      e.preventDefault();
+      if (!e.repeat) preferences(draw);
+    } else if (!e.shiftKey && view.workspace && (e.key === "/" || e.code === "Slash")) {
       e.preventDefault();
       if (!e.repeat) (view.activeChat?.() ?? view).workspace();
     } else if (e.shiftKey && view.findText && (e.key === "F" || e.code === "KeyF")) {

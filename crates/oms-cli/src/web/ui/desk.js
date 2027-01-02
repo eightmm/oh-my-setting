@@ -85,7 +85,7 @@ export function sheet(title, ...children) {
     h("button.sheet-close", { type: "button", "aria-label": tr("Close"), onclick: () => {
       if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
     } }, icon("close"))), ...children.flat().filter(Boolean));
-  dialog.dataset.holds = children.flat().find((c) => c?.matches?.(".toolbox, .large-draft, .plan-sheet"))?.classList[0] ?? "";
+  dialog.dataset.holds = children.flat().find((c) => c?.matches?.(".toolbox, .large-draft, .plan-sheet, .settings-sheet"))?.classList[0] ?? "";
   if (!dialog.open) dialog.showModal();
   else if (document.activeElement === document.body) dialog.querySelector("button").focus(); // as in one that opens
   dialog.scrollTop = 0;
@@ -676,7 +676,7 @@ const korean = {
   "Checking…": "점검 중…", "Refreshing…": "불러오는 중…", "Retry loading": "다시 불러오기",
   "Showing older readings. Refresh failed: ": "이전 상태를 표시합니다. 새로고침 실패: ", "Could not load machines: ": "머신 목록을 불러오지 못했습니다: ",
   "Chat text": "대화 글자 크기", "Panel text": "패널 글자 크기", "Terminal text": "터미널 글자 크기",
-  "As the device": "기기 설정 사용", Light: "밝게", Dark: "어둡게", "Go back": "돌아가기",
+  Auto: "자동", Light: "밝게", Dark: "어둡게", "Go back": "돌아가기",
   Settings: "설정", Theme: "테마", Keys: "단축키", "Log out": "로그아웃", "Quick switch": "빠른 전환",
   "Conversation tools": "대화 도구", "Find in conversation": "대화 검색", "New session": "새 세션",
   "Microphone access denied. Check the browser's permissions.": "마이크 접근이 거부됐습니다. 브라우저 권한을 확인하세요.",
@@ -702,7 +702,7 @@ const korean = {
   "Exit this Pi process, including its terminal. Saved history stays available in Pi’s session picker.": "터미널을 포함해 이 Pi 세션을 종료합니다. 저장된 대화는 Pi 세션 목록에 남습니다.",
   "Delete chat": "대화 삭제", "Delete chat…": "대화 삭제…", "Delete this chat?": "이 대화를 삭제할까요?",
   "Close Pi and remove this chat and its draft. The session file is kept for recovery. Project files and agent records stay.": "Pi를 종료하고 대화와 초안을 목록에서 삭제합니다. 세션 파일은 복구할 수 있도록 보관하며 프로젝트 파일과 에이전트 기록은 유지합니다.",
-  "Reading preferences": "읽기 설정", Language: "언어", "Chat font": "대화 글꼴", "Line spacing": "줄 간격",
+  Language: "언어", "Chat font": "대화 글꼴", "Line spacing": "줄 간격",
   "Conversation width": "대화 너비", "Voice language": "음성 인식 언어", Send: "전송", Queue: "대기열에 추가", Ask: "질문 입력", Expand: "확대",
   "Pin session": "세션 고정", "Unpin session": "고정 해제", "Rename session": "세션 이름 변경", "Search open sessions": "열린 세션 검색",
   "Resume viewer": "문서 뷰어 복원", "Export loaded Markdown": "불러온 대화 내보내기 (.md)", "Files & changes": "파일 및 변경 사항", Failures: "실패 목록",
@@ -734,14 +734,31 @@ export function reason(text) {
   const [part] = Object.hasOwn(korean, text) ? [] : /\d+/.exec(text) ?? [];
   return tr(text, part && korean[text.replace(part, "#")]?.replace("#", part));
 }
-export function preferences(draw) {
-  return sheet(tr("Reading preferences"), ...choices.map(([key, title, values]) => h("label.tools", null, tr(title),
-    h("select", { "data-pref": key, onchange: (e) => {
+let frame = () => ({});
+export const settingsFrom = (rows) => { frame = rows; };
+/// All settings in one place. Each holds at once; what is behind the sheet shows it.
+export function preferences(draw, at) {
+  const again = (place) => preferences(draw, place);
+  const own = frame(again);
+  const row = (key) => {
+    const [, title, values] = choices.find(([k]) => k === key);
+    return h("label", null, h("span", null, tr(title)), h("select", { "data-pref": key, onchange: (e) => {
       options[key] = e.target.value;
       draw(true, () => appearance(key));
-      if (key === "lang") preferences(draw).querySelector('[data-pref="lang"]').focus();
-    } },
-      values.map(([v, label]) => h("option", { value: v, selected: options[key] === v }, tr(label)))))));
+      if (key === "lang") again('[data-pref="lang"]');
+    } }, values.map(([v, label]) => h("option", { value: v, selected: options[key] === v }, tr(label)))));
+  };
+  const group = (name, ...rows) => h("section", null, name && h("h3", null, name), h("div.settings-list", null, rows));
+  const dialog = sheet(tr("Settings"), h("div.settings-sheet", null,
+    group(tr("Appearance", "화면"), own.look, row("lang"), row("density")),
+    group(tr("Text", "글자"), own.sizes, row("font"), row("leading"), row("width")),
+    group(tr("Notices", "알림"), own.notices),
+    group(tr("Voice", "음성"), row("voice")),
+    own.more && group(null, own.more),
+    own.leave && group(null, own.leave)));
+  dialog.setAttribute("closedby", "any");
+  if (at) { const place = dialog.querySelector(at); place?.scrollIntoView({ block: "nearest" }); place?.focus(); }
+  return dialog;
 }
 
 let projectPrefs;

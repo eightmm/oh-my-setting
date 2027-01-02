@@ -1976,7 +1976,7 @@ esac
     await t.until("and a reload after it", async () => (await box.inputValue()) === "look at a.txt\nand b.txt!!!");
     await page.evaluate(() => sessionStorage.setItem("oms-box broken", "{"));
     t.quiet = true;
-    await page.click(".menu > summary");
+    await openSettings(page);
     await page.click("text=Log out");
     await t.until("logged out", async () => (await t.text()).includes("Login code"));
     ok("a logout leaves no text", await page.evaluate(() => sessionStorage.length === 0));
@@ -2254,8 +2254,8 @@ esac
     try {
       await t.until('offline overview keeps the status notice', () => notice.isVisible());
       ok('connection text cannot cover settings', await page.locator('.head .link').evaluate(el => el.scrollWidth <= el.clientWidth && document.querySelector('.head .switcher').clientWidth >= 40));
-      await page.locator('.side .menu summary').click();
-      ok('settings can still be opened', await page.locator('.side .menu[open]').count() === 1);
+      await openSettings(page);
+      ok('settings can still be opened', await page.locator('#desk[open] .settings-sheet').count() === 1);
     } finally { await page.context().setOffline(false); }
     return [home, f];
   },
@@ -5312,8 +5312,8 @@ esac
     for (const device of ['light', 'dark']) {
       const t = await Tab.open(browser, f.base, home.code('--control'), { viewport: { width: 390, height: 780 }, colorScheme: device }), { page } = t;
       const bar = () => page.evaluate(() => [...document.querySelectorAll('meta[name=theme-color]')].find((m) => matchMedia(m.media).matches).content), own = { light: '#f5f5f7', dark: '#121214' };
-      await page.locator('.menu > summary').click();
-      for (const chosen of ['dark', 'light', 'system']) { await page.locator('.menu select').filter({ has: page.locator('option[value=dark]') }).selectOption(chosen); const now = await bar(); ok(`on a ${device} device, ${chosen}`, now === own[chosen === 'system' ? device : chosen], now); }
+      await openSettings(page);
+      for (const [chosen, name] of [['dark', 'Dark'], ['light', 'Light'], ['system', 'Auto']]) { await page.locator('#desk [data-pref=theme]').getByRole('button', { name, exact: true }).click(); const now = await bar(); ok(`on a ${device} device, ${chosen}`, now === own[chosen === 'system' ? device : chosen], now); }
       await page.evaluate(() => localStorage.setItem('oms-theme', 'dark')); await page.reload(); await page.locator('main').waitFor(); ok('and after a reload', await bar() === own.dark);
     }
     return [home, f];
@@ -5326,10 +5326,10 @@ esac
     const ko = await browser.newContext({ locale: 'ko-KR' }), page = await ko.newPage(), lang = () => page.evaluate(() => document.documentElement.lang);
     await page.goto(f.base); await page.locator('#code').waitFor();
     ok('the login is in Korean', await lang() === 'ko' && (await page.locator('#app').innerText()).includes('로그인 코드'), await page.locator('#app').innerText());
-    await page.goto(`${f.base}/#login=${home.code('--control')}`); await page.locator('.menu > summary').waitFor(); ok('and the page', await lang() === 'ko');
-    await page.locator('.menu > summary').click(); await page.locator('.menu').getByRole('button', { name: '읽기 설정' }).click();
+    await page.goto(`${f.base}/#login=${home.code('--control')}`); await page.locator('.settings').waitFor(); ok('and the page', await lang() === 'ko');
+    await openSettings(page);
     ok('the setting shows it', await page.locator('[data-pref=lang]').inputValue() === 'ko');
-    await page.locator('[data-pref=lang]').selectOption('en'); await page.reload(); await page.locator('.menu > summary').waitFor();
+    await page.locator('[data-pref=lang]').selectOption('en'); await page.reload(); await page.locator('.settings').waitFor();
     ok('a choice made here goes first', await lang() === 'en'); await ko.close();
     return [home, f];
   },
@@ -7473,8 +7473,8 @@ esac
     ok("only explicit copies are stored", await page.evaluate(() => !sessionStorage.getItem("oms-templates") && !sessionStorage.getItem("oms-reading-list").includes("shorter example")));
     await choose("Close");
     await open();
-    await choose("Reading preferences");
-    await dialog.locator("select").first().selectOption("ko");
+    await choose("Settings");
+    await dialog.locator("[data-pref=lang]").selectOption("ko");
     ok("language switch retains focus", await page.evaluate(() => document.documentElement.lang === "ko" && document.activeElement.dataset.pref === "lang"));
     await choose("닫기");
     await open("대화 도구");
@@ -7762,10 +7762,8 @@ esac
     ok("there is no button for what was before", (await page.locator('button:text-is("Show earlier")').count()) === 0);
     const reading = page.locator('.entries > li').filter({ hasText: 'Entry 746' }).first();
     await reading.evaluate(el => el.scrollIntoView({ block: 'center' }));
-    const menu = page.locator('.menu > summary');
-    const bounds = await menu.boundingBox();
-    await page.mouse.click(bounds.x + 15, bounds.y + 15);
-    const size = page.locator('.tail [data-size=chat]');
+    await openSettings(page);
+    const size = page.locator('#desk [data-size=chat]');
     const anchor = await page.evaluate(() => {
       const el = [...document.querySelectorAll('.entries > li')].find(li => li.getBoundingClientRect().bottom > 60 && !li.matches('.tool,.step,.steps'));
       return [el.dataset.key, el.getBoundingClientRect().top];
@@ -7773,7 +7771,6 @@ esac
     await size.selectOption('1.4');
     ok('larger chat text keeps the same leading message', Math.abs(await top(anchor[0]) - anchor[1]) < 2);
     await size.selectOption('1');
-    await page.locator('.tail').getByRole('button', { name: 'Reading preferences' }).click();
     const spacing = page.locator('#desk [data-pref=leading]');
     await spacing.selectOption('roomy');
     ok('roomier lines keep the same leading message', Math.abs(await top(anchor[0]) - anchor[1]) < 2);
@@ -8943,8 +8940,8 @@ esac
     await key('ㅎ', 'KeyG', true); await key('ㅔ', 'KeyP', true);
     ok('composition cannot switch pages', page.url().endsWith('/s-open'));
     await page.setViewportSize({ width: 320, height: 720 });
-    await page.locator('.menu > summary').click();
-    const entry = page.locator('.menu .help');
+    await openSettings(page);
+    const entry = page.locator('#desk').getByRole('button', { name: 'Keys', exact: true });
     ok('external keyboard help can be reached on a phone', await entry.isVisible());
     await entry.click({ timeout: 3000 });
     const keys = page.locator('#keys');
@@ -8952,12 +8949,10 @@ esac
     ok('key guide fits 320px and opens at the beginning', await keys.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollTop === 0));
     if (opt.out) await page.screenshot({ path: join(opt.out, 'keys-phone.png') });
     await page.keyboard.press('Escape');
-    ok('closing help restores visible settings trigger', await page.locator('.menu > summary').evaluate(el => el === document.activeElement));
-    const aligned = el => new Set([...el.querySelectorAll('select')].map(s => s.offsetWidth)).size === 1 && el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight;
-    await page.locator('.menu > summary').click();
-    ok('phone settings align the theme and text size fields', await page.locator('.tail').evaluate(aligned));
-    await page.locator('.tail').getByRole('button', { name: 'Reading preferences' }).click();
-    ok('reading settings fit with matching field widths', await page.locator('#desk').evaluate(aligned));
+    ok('closing help returns to the button of the drawer that led there', await page.locator('.switcher').evaluate(el => el === document.activeElement));
+    await openSettings(page);
+    ok('all settings fit a phone, each choice at one right edge and large enough to touch', await page.locator('#desk').evaluate(el => new Set([...el.querySelectorAll('select')].map(s => Math.round(s.getBoundingClientRect().right))).size === 1
+      && [...el.querySelectorAll('.settings-list > :is(label, button, div)')].every(row => row.offsetHeight >= 44) && el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight + 1));
     const density = page.locator('#desk [data-pref=density]');
     await density.selectOption('compact');
     ok('interface spacing is saved independently', await page.evaluate(() => document.documentElement.dataset.density === 'compact' && JSON.parse(localStorage.getItem('oms-appearance')).density === 'compact'));
@@ -8972,7 +8967,7 @@ esac
     await page.locator('#desk [data-pref=font]').selectOption('default');
     await page.evaluate(() => localStorage.removeItem('oms-appearance'));
     await page.keyboard.press('Escape');
-    ok('closing preferences restores the settings trigger', await page.locator('.menu > summary').evaluate(el => el === document.activeElement));
+    ok('closing the settings returns to the button of the drawer that led there', await page.locator('.switcher').evaluate(el => el === document.activeElement));
     await key('ㅎ', 'KeyG'); await key('ㅔ', 'KeyP');
     ok('Korean g p opens projects', page.url().endsWith('#/projects'));
     const id = (await t.api(`/projects/${project}/runs`)).runs[0].id;
@@ -8990,10 +8985,10 @@ esac
     const split = page.locator(".side-resize");
     const width = () => page.locator("#side-nav").evaluate((e) => e.offsetWidth);
     const draft = page.locator(".write textarea");
-    await page.locator(".menu > summary").click();
-    await page.locator(".menu[open]").waitFor();
-    await draft.focus();
-    ok("focus leaving settings releases shortcuts", !await page.locator(".menu[open]").count());
+    await draft.press("Control+,");
+    await page.locator("#desk .settings-sheet").waitFor();
+    await page.keyboard.press("Escape");
+    ok("the settings open by key and give the focus back", !await page.locator("#desk[open]").count() && await draft.evaluate((el) => el === document.activeElement));
     await draft.fill("내용을 유지합니다");
     const start = await width();
     await split.press("Home");
@@ -9540,10 +9535,10 @@ esac
     };
     await visit(0, null);
     await checkTitle("alpha");
-    await page.locator(".menu > summary").click();
+    await openSettings(page);
     await page.keyboard.press("Escape");
-    ok("Escape closes Settings without leaving the session", !await page.locator(".menu[open]").count()
-      && await page.locator(".menu > summary").evaluate((el) => el === document.activeElement) && page.url().endsWith("/s-a1"));
+    ok("Escape closes Settings without leaving the session", !await page.locator("#desk[open]").count()
+      && await page.locator(".settings").evaluate((el) => el === document.activeElement) && page.url().endsWith("/s-a1"));
     if (terminalOn) {
       await page.locator('.projs a[href="#/session/s-a2"]').waitFor({ state: "attached" });
       const selected = page.locator('.projs .proj-session[aria-current="page"]');
@@ -9608,9 +9603,10 @@ esac
     await checkTitle("beta");
     ok("beside a conversation on a phone the title has its room", !await computer.count());
     await page.setViewportSize({ width: 480, height: 740 });
+    await page.locator(".switcher").click();
     await computer.click();
     await t.until("phone popover fits and the draft remains accessible", async () => popup.evaluate((e) => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth));
-    await page.locator(".write textarea").click();
+    await page.mouse.click(470, 60);
     await t.until("outside click dismisses computer", async () => !await popup.count() && !await page.locator(".console").count());
     await page.setViewportSize({ width: 1440, height: 900 });
     const draft = page.locator(".write textarea");
@@ -9695,8 +9691,9 @@ esac
       return page.evaluate(() => [".entries .words", ".console-body .facts dd"].map((q) => parseFloat(getComputedStyle(document.querySelector(q)).fontSize)));
     };
     const size = async (area, label) => {
-      if (!await page.locator(".menu[open]").count()) await page.locator(".menu > summary").click();
+      await openSettings(page);
       await page.getByLabel(`${area} text`, { exact: true }).selectOption({ label });
+      await page.keyboard.press("Escape");
       return fonts();
     };
     const [chatDefault, panelDefault] = await fonts();
@@ -9710,7 +9707,6 @@ esac
       && !pis.some((pi) => pi.got.length) && await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     for (const area of ["Chat", "Panel", "Terminal"]) await size(area, "100%");
     ok("100% restores both defaults", (await fonts()).join() === [chatDefault, panelDefault].join());
-    if (await page.locator(".menu[open]").count()) await page.locator(".menu > summary").click();
     await draft.fill("");
     await page.locator(".console .dismiss").click();
     // Lazy sidebar popovers beside Computer: Clusters (#clusters) and Plans (#plans).
@@ -10321,9 +10317,11 @@ esac
       const toolbarSize = programs.getByLabel("Terminal text size");
       const settingsSize = page.getByLabel("Terminal text", { exact: true });
       const terminalSize = async (label, tag, toolbar = false) => {
-        await (toolbar ? shellSettings : page.locator('.menu > summary')).click();
-        await (toolbar ? toolbarSize : settingsSize).selectOption({ label });
+        if (toolbar) { await shellSettings.click(); await toolbarSize.selectOption({ label }); await page.keyboard.press("Escape"); }
+        await openSettings(page);
+        if (!toolbar) await settingsSize.selectOption({ label });
         ok(`both controls show ${label}`, await settingsSize.inputValue() === await toolbarSize.inputValue());
+        await page.keyboard.press("Escape");
         await focusTerm();
         await t.until(`the PTY refits at ${label}`, async () => {
           const n = await rows.locator(":scope > div").count();
@@ -10536,6 +10534,13 @@ async function splitAction(page, selector = '.split-board') {
   await page.locator('.split-bar [aria-haspopup=dialog]').click({timeout:4000});
   await page.locator('#desk .split-options').locator(selector).click({timeout:4000});
 }
+
+/// Opens the settings. On a phone they stand at the end of the drawer.
+const openSettings = async (page) => {
+  if (!await page.locator(".settings").isVisible()) await page.locator(".switcher").click();
+  await page.locator(".settings").click();
+  await page.locator("#desk .settings-sheet").waitFor();
+};
 
 async function talking(browser, { terminal = false, together = false, touch = false } = {}) {
   const home = new Home({ terminal });

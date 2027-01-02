@@ -3,10 +3,10 @@ import { age, apart, count, h, icon, known, morph, now, short, some, span, stamp
 import { act, get, net, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button, direct } from "./act.js";
 import { computers, here, measured } from "./computers.js";
-import { searchText, sheet, tr } from "./desk.js";
+import { preferences, searchText, sheet, tr } from "./desk.js";
 import { Flow } from "./flow.js";
 import { changes, checkout, goals, journal, journalSearch } from "./project.js";
-import { aside, none, putAside, seen, setting } from "./notices.js";
+import { aside, putAside, seen } from "./notices.js";
 import { CLOSED, broke, canOpenPi, choice, decides, empty, facts, flags, fold, ill, jobLimit, jobName, jobTable, lastly, line, liveRow, logins, mark, matchingTitles, mobile, model, note, omsState, openIn, part, planDetail, projectRow, reads, runRow, runStatus, section, sessionRow, sessionState, stands, state, stateLabel, summary, table, taken, tile, title, to, tokenAmount, troubles, unfold, unheard, unreached, waitingRow, jobWhy, limitName } from "./parts.js";
 import { Today, offer } from "./today.js";
 import { nativeMenu, projectBoard, conversationLayouts, splitMembers } from "./workspace.js";
@@ -538,7 +538,7 @@ export function inbox(draw, only = "", remember) {
       const r = use("/inbox");
       const tools = (...more) => h("div.tools", { "data-key": "tools" }, more,
         reads() && h("span.quiet", null, tr("This page only reads. To decide, open /oms in Pi.", "읽기 전용 페이지입니다. 결정은 Pi에서 /oms로 하세요.")));
-      return [title("Inbox", taken(r.data)), part(r, (d) => {
+      return [title("Inbox", taken(r.data), h("button.bell", { type: "button", "aria-haspopup": "dialog", title: tr("Notices", "알림"), "aria-label": tr("Notices", "알림"), onclick: () => preferences(draw, ".notice-level") }, icon("bell"))), part(r, (d) => {
         const [asks, [text, href]] = asked(only), question = asks > 0 && h("div.tools", { "data-key": "asks" }, href ? h("a", { href }, text) : text);
         if (!d.total && !only && !d.items.length) return [tools(), question || empty(tr("Nothing needs you.", "확인할 항목이 없습니다."))];
         const all = owners(d.items, only);
@@ -568,7 +568,7 @@ export function inbox(draw, only = "", remember) {
             h("div.tools", null, h("button", { type: "button", onclick: () => put(new Set([...seen()].filter((k) => !old.some((i) => aside(i) === k))), 'news') }, tr('Show as new', '읽지 않음으로 표시'))), waitingList(old)),
           cut && empty(tr(`The first ${count(d.items.length)} of ${count(d.total)}.`, `전체 ${count(d.total)}건 중 처음 ${count(d.items.length)}건`)),
         ];
-      }), none() ? empty(none()) : setting(draw)];
+      })];
     },
   };
 }

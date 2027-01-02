@@ -1522,7 +1522,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           draw();
         }),
         row.renameable && writable() && open("rename", "Rename session", rename),
-        open("sessions", desk.tr("Layouts", "레이아웃"), layouts), open("contrast", "Reading preferences", () => desk.preferences(draw)), open("contrast", focus ? "Exit focus" : "Focus mode", toggleFocus),
+        open("sessions", desk.tr("Layouts", "레이아웃"), layouts), open("adjust", "Settings", () => desk.preferences(draw)), open("contrast", focus ? "Exit focus" : "Focus mode", toggleFocus),
         row.project_id && open("projects", "Project style", projectStyle), open("reset", "Since last visit", recap), open("usage", "Connection check", diagnostics)),
       group(desk.tr("Review work", "작업 검토"),
         canResumeDocs() && open("file", "Resume viewer", resumeDocs),
