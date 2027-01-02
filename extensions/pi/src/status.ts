@@ -569,7 +569,7 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
  * another word may find a tool of the user's own first.
  */
 export const later = (machines: boolean, agents: boolean): string =>
-	`tool_search exact name${agents ? ": oms_agents (delegate/review; reuse id), " : ", limit 1: "}oms_changes (edits not in Git), ` +
+	`tool_search exact name${agents ? ": oms_agents (delegate, review, follow up by id), " : ", limit 1: "}oms_changes (edits not in Git), ` +
 	`oms_sessions (other Pi), oms_goal (until checked), oms_handoff (suggest when context is nearly full), ` +
 	`oms_memory (recall before asking again), oms_team (parallel), oms_schedule (later, repeat, on an event)` +
 	(machines ? ", oms_machines (hosts/Slurm; for live progress or direct checks, read logs here or via SSH)." : ".");
@@ -768,7 +768,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		label: "OMS machines",
 		description:
 			"Read only. machines: hosts/runs. clusters: Slurm jobs/fit.\nmachine+log: job ID or 'running' for live stdout/stderr. " +
-			"GPU kinds comma ordered; data SET@VERSION. command: exact history line, no secrets.",
+			"GPU kinds comma ordered; data SET@VERSION. command: exact history line, no secrets. Compare local time with queue + transfer + compute + fetch; reuse verified results.",
 		outputSchema: Type.Object({
 			text: Type.String(),
 			machines: Type.Array(Type.Unknown()),
