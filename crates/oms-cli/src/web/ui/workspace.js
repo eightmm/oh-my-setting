@@ -959,8 +959,11 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         if (host.firstChild) morph(host.firstChild, next); else host.append(next);
         const name = cliNames.get(side.tab) ?? tr(({ agents: "Agents", terminal: "Terminal", project: "Project", viewer: "Viewer", files: "Project files", review: "Review" })[side.tab]);
         const shell = side.tab === "terminal";
-        button.textContent = cliNames.has(side.tab) ? `${number(utility)} · ${side.cli?.title() || name}`
-          : `${name}${detached ? ` ${detached}` : ''} · ${shell ? primary.project(s.project_id) || s.project_id : title(owner.summary().row ?? s)}`;
+        // Whose it is stands in a part of its own: with one chat in the split a phone leaves it out.
+        const label = cliNames.has(side.tab) ? [`${number(utility)} · ${side.cli?.title() || name}`]
+          : [`${name}${detached ? ` ${detached}` : ''}`, ` · ${shell ? primary.project(s.project_id) || s.project_id : title(owner.summary().row ?? s)}`];
+        if (button.textContent !== label.join('')) button.replaceChildren(label[0], ...label.slice(1).map(of => h('span.whose', null, of)));
+        tabs.toggleAttribute('data-alone', chats().length === 1);
         button.title = shell ? primary.root(s.project_id) || button.textContent : button.textContent;
         node.setAttribute("aria-label", button.textContent);
       } });
@@ -1519,7 +1522,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (tab.getAttribute("aria-label") !== label) tab.setAttribute("aria-label", label);
   }
   function updateTab(tab, s, { row, entry, error, draft, delivery }, visible) {
-    const caption = `${number(s.id)} · ${error ? '! ' : ''}${draft ? '✎ ' : ''}${title(row ?? s)}`;
+    const which = `${number(s.id)} · `, caption = `${error ? '! ' : ''}${draft ? '✎ ' : ''}${title(row ?? s)}`;
     const state = error ? 'error' : row ? sessionState(row) : 'loading';
     const status = [stateLabel(state), row && assignment(row)].filter(Boolean).join(' · ');
     if (tab.title !== status) tab.title = status;
@@ -1527,9 +1530,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       if (tab.dataset.entry && !visible()) tab.setAttribute("data-new", "");
       tab.dataset.entry = entry;
     }
-    if (tab.textContent !== caption || tab.dataset.state !== state) {
+    if (tab.textContent !== which + caption || tab.dataset.state !== state) {
       tab.dataset.state = state;
-      tab.replaceChildren(sessionGlyph(state), caption);
+      tab.replaceChildren(sessionGlyph(state), h('span.whose', null, which), caption);
       primary.changed();
     }
     tab.toggleAttribute("data-delivery", !!delivery);

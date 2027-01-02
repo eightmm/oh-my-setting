@@ -6060,14 +6060,20 @@ esac
     await t.until('closing split restores both individual sessions', async () => !await group.count() && await page.locator(`#switcher a[href="${peerHref}"], #switcher a[href="#/session/s-open"]`).count() === 2);
     await page.setViewportSize({ width: 390, height: 400 });
     ok('phone has the same add pane launcher', await page.locator('.top .open-split').isVisible());
+    ok('a connection that stands needs no mark beside a conversation', !await page.locator('.head .link, .head .disc').count());
+    t.offline = true;
+    await page.context().setOffline(true);
     for (const width of [360, 390, 430]) {
       await page.setViewportSize({ width, height: 400 });
       await page.locator('.head .link').waitFor({ state: 'attached' });
-      ok(`the live dot covers no button beside the title at ${width}`, await page.evaluate(() => {
+      ok(`the mark of a lost connection covers no button beside the title at ${width}`, await page.evaluate(() => {
         const dot = document.querySelector('.head .link').getBoundingClientRect();
         return dot.width > 0 && [...document.querySelectorAll('.talk .top :is(h1, button)')].every(e => { const r = e.getBoundingClientRect(); return !r.width || r.left >= dot.right || r.right <= dot.left || r.top >= dot.bottom || r.bottom <= dot.top; });
       }));
     }
+    await page.context().setOffline(false);
+    t.offline = false;
+    await t.until('the mark goes with the connection back', async () => !await page.locator('.head .link').count());
     await page.setViewportSize({ width: 390, height: 400 });
     await open();
     await t.until('split with phone keyboard shows the main chat', async () => await dialog.locator(':scope > .talk').evaluate((el) => el.clientHeight > 110 && el.getBoundingClientRect().bottom <= innerHeight + 1));
@@ -8960,8 +8966,14 @@ esac
     ok('key guide explains prompt shortcuts', /Alt.*1.*9/.test(await keys.innerText()));
     ok('key guide fits 320px and opens at the beginning', await keys.evaluate(el => el.scrollWidth <= el.clientWidth && el.scrollTop === 0));
     if (opt.out) await page.screenshot({ path: join(opt.out, 'keys-phone.png') });
-    await page.keyboard.press('Escape');
-    ok('closing help returns to the button of the drawer that led there', await page.locator('.switcher').evaluate(el => el === document.activeElement));
+    const draw = async (sheet, by) => {
+      const { x, y } = await sheet.locator('.desk-title h2').boundingBox();
+      await page.mouse.move(x + 20, y + 10); await page.mouse.down(); await page.mouse.move(x + 20, y + 10 + by / 2); await page.mouse.move(x + 20, y + 10 + by); await page.mouse.up();
+    };
+    await draw(keys, 20);
+    await t.until('a sheet that is hardly drawn goes back to its place', () => keys.evaluate(el => el.open && Math.abs(el.getBoundingClientRect().bottom - innerHeight) < 1));
+    await draw(keys, 200);
+    await t.until('help drawn down closes and returns to the button of the drawer that led there', async () => !await keys.isVisible() && await page.locator('.switcher').evaluate(el => el === document.activeElement));
     await openSettings(page);
     ok('all settings fit a phone, each choice at one right edge and large enough to touch', await page.locator('#desk').evaluate(el => new Set([...el.querySelectorAll('select')].map(s => Math.round(s.getBoundingClientRect().right))).size === 1
       && [...el.querySelectorAll('.settings-list > :is(label, button, div)')].every(row => row.offsetHeight >= 44) && el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight + 1));
@@ -8980,6 +8992,16 @@ esac
     await page.evaluate(() => localStorage.removeItem('oms-appearance'));
     await page.keyboard.press('Escape');
     await t.until('closing the settings returns to the button of the drawer that led there', () => page.locator('.switcher').evaluate(el => el === document.activeElement));
+    const sheet = page.locator('#desk'), notes = sheet.getByRole('textbox', { name: 'Project notes' });
+    await page.keyboard.press('Control+/'); await sheet.locator('[data-tool="Project notes"]').click(); await notes.fill('Not saved');
+    page.once('dialog', d => d.dismiss()); await draw(sheet, 200);
+    ok('a sheet with words that are not saved asks before it goes', await notes.inputValue() === 'Not saved');
+    page.once('dialog', d => d.accept()); await draw(sheet, 200);
+    await t.until('and goes once it may', async () => !await sheet.isVisible());
+    await page.keyboard.press('Control+k');
+    const quick = page.locator('#quick[open]'), cancel = quick.getByRole('button', { name: 'Cancel' });
+    ok('search takes the whole phone and its way out is a word', (await cancel.boundingBox()).width > 50 && await quick.evaluate(el => { const r = el.getBoundingClientRect(); return r.top === 0 && r.left === 0 && r.right === innerWidth && r.bottom === innerHeight; }));
+    await cancel.click(); await t.until('Cancel closes the search', async () => !await quick.count());
     await key('ㅎ', 'KeyG'); await key('ㅔ', 'KeyP');
     ok('Korean g p opens projects', page.url().endsWith('#/projects'));
     const id = (await t.api(`/projects/${project}/runs`)).runs[0].id;
@@ -8987,6 +9009,13 @@ esac
     ok('worker key guide distinguishes sending from a line break', /worker/i.test(await keys.locator('h3').first().innerText()) && (await keys.locator('kbd').first().innerText()).includes('Ctrl/⌘ Enter'));
     await page.goBack();
     await t.until('back closes the guide for the previous page', async () => !await keys.isVisible());
+    await t.go(`#/run/${id}`);
+    const up = page.locator('.head .back');
+    for (const [name, end] of [['shop', `#/project/${project}`], ['Projects', '#/projects']]) {
+      await t.until(`a phone names the page above this one: ${name}`, async () => await up.innerText() === name);
+      await up.click(); await t.until(`and leads to ${end}`, async () => page.url().endsWith(end));
+    }
+    await t.until('the pages of the tab bar have none above them', async () => !await up.count() && await page.locator('.head .brand').isVisible());
     return [home, f];
   },
 
@@ -9208,7 +9237,7 @@ esac
       await current.waitFor();
       await t.until(`current session is visible with a long list at ${width}`, visible);
       const links = page.locator(phone ? '#switcher .pages a' : '#side-nav .links a');
-      ok(`all destinations fit at ${width}`, await links.evaluateAll((rows, n) => rows.length === n && rows.every(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().top >= 0), phone ? 6 : 4));
+      ok(`all destinations fit at ${width}`, await links.evaluateAll((rows, n) => rows.length === n && rows.every(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().top >= 0), 4));
       if (opt.out) await page.screenshot({ path: join(opt.out, `sidebar-${width}.png`) });
       await nav.evaluate(el => { el.scrollTop = 0; });
       if (phone) {
@@ -9286,7 +9315,7 @@ esac
     await page.keyboard.press("ArrowUp");
     await page.keyboard.press("Enter");
     await t.until("Enter jumps to previewed question", async () => (await active.getAttribute("aria-label")).includes("Topic 20:"));
-    await page.setViewportSize({ width: 390, height: 704 });
+    await page.setViewportSize({ width: 820, height: 704 });
     // WebKit says "mouse" in the click that follows a finger.
     const finger = (click) => active.evaluate((el, click) => { el.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", bubbles: true })); el.dispatchEvent(new PointerEvent("click", { pointerType: click, bubbles: true })); }, click);
     const list = page.locator("#desk[open] .question-list");
@@ -9295,6 +9324,11 @@ esac
     await page.keyboard.press("Escape"); await t.until("closed again", async () => !await list.count());
     await active.tap();
     await list.waitFor({ timeout: 3000 });
+    await page.keyboard.press("Escape"); await t.until("closed after a tap", async () => !await list.count());
+    await page.setViewportSize({ width: 390, height: 704 });
+    ok("a phone has its words where the marks would be", !await page.locator(".turn-rail").isVisible() && await page.evaluate(() => getComputedStyle(document.querySelector(".talk [data-slot=talk]")).paddingLeft === "0px"));
+    const fromTitle = async () => { await page.locator(".talk .title .down").tap(); await page.locator(".about [data-key=jobs]").tap(); await list.waitFor({ timeout: 3000 }); };
+    await fromTitle();
     if (opt.out) await page.screenshot({ path: join(opt.out, "questions-touch.png") });
     const filter = page.getByRole("searchbox", { name: "Search loaded questions" });
     await filter.fill("missing-question");
@@ -9335,7 +9369,8 @@ esac
     await page.emulateMedia({ colorScheme: "dark" });
     await page.setViewportSize({ width: 360, height: 720 });
     await page.reload();
-    await active.tap();
+    await active.waitFor({ state: "attached" });
+    await fromTitle();
     const korean = page.getByRole("searchbox", { name: "불러온 질문 검색" });
     await korean.waitFor({ timeout: 3000 });
     ok("Korean search and list fit on a narrow screen", await page.locator("#desk").evaluate((el) => el.scrollWidth <= el.clientWidth && el.querySelector(".desk-title").getBoundingClientRect().top > 0));
@@ -9366,7 +9401,7 @@ esac
     pi.say("assistant", "[Guide](docs/guide.md) [FAQ](docs/faq.md) [Notes](docs/notes.md) [Architecture](docs/architecture.md) · [Pi socket](docs/web.md#the-socket-of-a-pi-session)");
     const link = page.locator(".entries button.preview").filter({ hasText: "Pi socket" });
     await link.waitFor();
-    for (const width of [390, 1440]) {
+    for (const width of [768, 1440]) {
       await page.setViewportSize({ width, height: 844 });
       const mark = page.locator('.turn-mark[aria-label*="Jump here 2"]');
       await mark.hover();

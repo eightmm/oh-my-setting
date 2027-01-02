@@ -2522,6 +2522,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       cell && h("button.split-expand", { type: "button", draggable: 'true', title: desk.tr('Drag to an edge to split, center for tabs · Click to focus', '상하좌우로 끌어 분할 · 가운데로 끌어 탭 · 클릭해 확대'), "aria-label": desk.tr("Focus conversation", "대화에 집중"), "aria-pressed": String(cell.focused()), onclick: cell.expand }, icon(cell.focused() ? "restore" : "expand")),
       cell && !split?.solo() && h("button.split-remove", { type: "button", "aria-label": desk.tr(`Remove ${cell.label} from split`, `분할에서 ${cell.label} 빼기`), onclick: cell.remove }, icon("close")),
       row && h('div.about', { id: localId('about'), popover: 'auto', role: 'dialog', onbeforetoggle: aboutToggle, onkeydown: aboutKey, 'aria-label': desk.tr('About this conversation', '대화 메뉴') },
+        name && h('strong.about-name', null, name),
         h('div.about-project', null, icon('projects'), row.project_id ? h('a', { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h('code', null, row.directory)),
         plan && h('small.about-plan', null, desk.tr('Local plan', '담당 메모'), ': ', plan),
         catchUp && h('div.about-recap', null, item('restore', 'Since last visit', recap),

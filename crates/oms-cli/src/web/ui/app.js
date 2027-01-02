@@ -90,11 +90,14 @@ function placeMenu({ menu, trigger, side, drawerRect }) {
   const set = (key, value) => style.setProperty(`--menu-${key}`, `${Math.round(value)}px`);
   set('width', right - x);
   const beside = side && rect.right + 6 + menu.offsetWidth <= right;
-  const above = rect.top - y - 6, below = bottom - rect.bottom - 6;
-  const up = menu.matches('.about') ? above > below : !beside && (trigger.closest('.write') ? above >= menu.scrollHeight || above > below : below < menu.scrollHeight + 2 && above > below);
+  // Over a narrow box for writing a menu would lie on the words it is about.
+  const field = menu.matches('.delivery-options') && compact.matches && trigger.closest('.write')?.getBoundingClientRect().top;
+  const writes = field - y - 6 >= menu.scrollHeight, top0 = writes ? field : rect.top;
+  const above = top0 - y - 6, below = bottom - rect.bottom - 6;
+  const up = menu.matches('.about') ? above > below : writes ? true : !beside && (trigger.closest('.write') ? above >= menu.scrollHeight || above > below : below < menu.scrollHeight + 2 && above > below);
   set('height', beside ? bottom - y : Math.max(64, up ? above : below));
   const left = beside ? rect.right + 6 : side || trigger.closest('.write, .programs') ? rect.right - menu.offsetWidth : rect.left;
-  const top = beside ? rect.top - 8 : up ? rect.top - menu.offsetHeight - 6 : rect.bottom + 6;
+  const top = beside ? rect.top - 8 : up ? top0 - menu.offsetHeight - 6 : rect.bottom + 6;
   set('x', Math.max(x, Math.min(left, right - menu.offsetWidth)));
   set('y', Math.max(y, Math.min(top, bottom - menu.offsetHeight)));
 }
@@ -571,6 +574,28 @@ function onResizeKey(e) {
   saveSide();
 }
 
+/// A sheet on a phone goes with the finger that draws its head down. What it holds unsaved is asked about, as at its button.
+const rises = matchMedia("(max-width: 700px) and (min-height: 481px)");
+addEventListener("pointerdown", (e) => {
+  const sheet = rises.matches && e.isPrimary && e.button === 0 && !e.target.closest?.("button, input, select, a") && e.target.closest?.(":is(#desk, #keys) > .desk-title")?.parentElement;
+  if (!sheet || sheet.querySelector(":scope > .session-options")) return;
+  const over = new AbortController(), { clientY: from, timeStamp: since, pointerId } = e;
+  let by = 0;
+  const on = (kind, act) => addEventListener(kind, (e) => { if (e.pointerId === pointerId) act(e); }, { signal: over.signal });
+  on("pointermove", (e) => {
+    by = Math.max(0, e.clientY - from);
+    sheet.style.transition = "none";
+    sheet.style.translate = `0 ${by}px`;
+  });
+  const end = (e) => {
+    over.abort();
+    sheet.style.transition = sheet.style.translate = "";
+    if (e.type === "pointerup" && (by > 120 || (by > 30 && by / (e.timeStamp - since) > .5))
+      && sheet.dispatchEvent(new Event("cancel", { cancelable: true }))) sheet.close();
+  };
+  on("pointerup", end);
+  on("pointercancel", end);
+});
 root.addEventListener("pointerdown", (e) => {
   const handle = e.target.closest?.(".side-resize");
   if (!handle || session === "out" || session === "asking" || compact.matches || side.collapsed) return;
@@ -828,9 +853,9 @@ function frame() {
   const liveDot = !net.lost && stream.state === "open" && !(compact.matches && talks());
   const [minW, maxW] = sideBounds();
   // Machines and Usage live in the resource popovers, but remain jump and key targets. Beside a
-  // conversation on a phone there is no room for these, so the drawer has all pages.
+  // conversation a phone has no room for these, so the drawer has them.
   const whole = compact.matches && talks();
-  const links = (what, attrs) => h(what, attrs, LINKS.filter(([href]) => whole || (href !== "#/machines" && href !== "#/usage")).map(([href, text]) =>
+  const links = (what, attrs) => h(what, attrs, LINKS.filter(([href]) => href !== "#/machines" && href !== "#/usage").map(([href, text]) =>
     h("a", {
       href,
       "aria-current": href === on ? 'page' : href === `${on}s` ? 'location' : null,
@@ -849,6 +874,10 @@ function frame() {
     "aria-label": tr("Settings"), onclick: () => preferences(draw) }, icon("adjust"), h("span", null, tr("Settings")));
   if (compact.matches) { projects.prepend(gauges); projects.append(settings); }
   if (whole) projects.prepend(links("div.pages"));
+  // A phone has no list of projects beside the page, and its browser may have no buttons either.
+  const up = compact.matches && !whole && session === "in" && (view.up?.() ?? (["machines", "usage"].includes(here[0]) ? "#/" : null));
+  const upper = up && (up.startsWith("#/project/") ? over?.projects?.find((p) => to.project(p.id) === up)?.name ?? tr("Project", "프로젝트")
+    : tr(LINKS.find(([href]) => href === up)?.[1] ?? "Overview"));
   const find = h("button.quick-open", { type: "button", onclick: jump, title: `${tr("Quick switch")} · Ctrl/⌘ K`, "aria-label": tr("Quick switch"), "aria-keyshortcuts": "Control+k Meta+k" },
     icon("search"), !collapsed && h("span", null, tr("Quick switch")), !collapsed && !compact.matches && h("kbd", null, /^Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"));
   if (compact.matches) projects.prepend(find);
@@ -856,7 +885,7 @@ function frame() {
     h("div.side", { id: "side-nav" },
       h("div.head", null,
         h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": tr("Projects and sessions", "프로젝트와 세션") }, icon("sessions")),
-        h("a.brand", { href: "#/" }, "OMS", liveDot && h("i.shape.disc.good", { title: tr("Live", "실시간"), "aria-hidden": "true" })),
+        up ? h("a.back", { href: up, "data-key": "up" }, icon("down"), h("span", null, upper)) : h("a.brand", { href: "#/", "data-key": "brand" }, "OMS", liveDot && h("i.shape.disc.good", { title: tr("Live", "실시간"), "aria-hidden": "true" })),
         compact.matches && !whole && h("button.mobile-switch", { type: "button", onclick: jump, title: tr("Quick switch"), "aria-label": tr("Quick switch") }, icon("search")),
         h("button.side-toggle", {
           type: "button",
@@ -868,7 +897,7 @@ function frame() {
           title: side.collapsed ? tr("Expand navigation", "메뉴 펼치기") : tr("Collapse navigation", "메뉴 접기"),
           onclick: toggleSide,
         }, icon(side.collapsed ? "panelOpen" : "panelClose")),
-        !liveDot && h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, tr("asked for once a minute", "1분마다 확인")))),
+        (net.lost || stream.state !== "open") && h("div.link", null, connection(), !net.lost && stream.state === "closed" && h("span.quiet", null, tr("asked for once a minute", "1분마다 확인")))),
       !compact.matches && find,
       links("nav.links", { "aria-label": tr("Main", "주 메뉴") }),
       !compact.matches && [gauges, projects, settings],

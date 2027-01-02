@@ -642,7 +642,7 @@ export function quickList(dialog, { label, placeholder, emptyText, search, rende
       e.preventDefault();
     } });
   dialog.replaceChildren(h("div.quick-head", null, icon("search"), input,
-    h("button", { type: "button", "aria-label": tr("Close"), onclick: close }, icon("close"))),
+    h("button", { type: "button", onclick: close }, icon("close"), h("span", null, tr("Cancel", "취소")))),
     tools?.(() => { filter(); input.focus(); }), list, empty,
     h("div.quick-hint", null, tr("↑ ↓ Navigate · Enter Open · Esc Close", "↑ ↓ 이동 · Enter 열기 · Esc 닫기")));
   filter();

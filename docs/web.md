@@ -422,6 +422,8 @@ Inside the project list, **↑/↓** or **k/j** moves between visible links and 
 In the top icons, open
 **Clusters → Machines** or **Plans → Usage** for the full pages. On a phone in a conversation,
 open **Computer** first. Quick switch and the **g m** and **g u** shortcuts still work.
+On a phone, the name at the top left of a run, project or machine leads to the page above it.
+Draw a sheet down by its head to close it. One with text that is not saved asks first.
 On a desktop, use the button next to **OMS** to collapse the sidebar to icons or reopen it.
 Drag its edge to resize it or double-click to reset. With the divider focused, the arrow keys,
 Home and End change its width. Escape cancels a drag. This browser remembers the width and fold.
@@ -901,8 +903,9 @@ With two or more loaded questions, the left rail has a mark for each prompt and 
 The longest mark shows the current question. Marks taper away from it along the sidebar edge.
 Hover a mark for a preview or click to jump. Tab enters the rail once. Up and Down preview
 adjacent questions, Home and End preview the first and last loaded question, and Enter jumps.
-On touch screens, tap the rail to choose by text instead of guessing which mark to hit.
-**About this conversation → Jump to question** opens the same searchable list. Type to see
+On a tablet, tap the rail to choose by text instead of guessing which mark to hit. A phone has
+no rail.
+**About this conversation → Jump to question** opens the same searchable list everywhere. Type to see
 the matching passage, even late in a long question. Enter opens the first match; use Up and Down
 to choose a different one. The positions are relative to the loaded messages. Scroll up in the
 chat to load older questions. If you jump while reading earlier messages, **Back to reading**
