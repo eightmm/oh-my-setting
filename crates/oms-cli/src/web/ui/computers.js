@@ -67,7 +67,8 @@ export function machine(m, told) {
   return row("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, m.name,
     [(m.looked_at || room) && h("span.stands", null, measured(m), room && m.scheduler && tr(" · Allocated or unavailable", " · 할당 또는 사용 불가")),
       room || h("span.what", null, said(m))],
-    [told, ill(m, false), (m.last?.state !== "available" || ["offline", "replaced"].includes(m.tailscale?.state)) && stands(m)]);
+    // That it answers is told only when what it has was read long before.
+    [told, ill(m, false), (m.last?.state !== "available" || m.last.at > m.looked_at + 600 || ["offline", "replaced"].includes(m.tailscale?.state)) && stands(m)]);
 }
 
 /// The last saved readings, not a request to connect. A cluster's login node is not its capacity.

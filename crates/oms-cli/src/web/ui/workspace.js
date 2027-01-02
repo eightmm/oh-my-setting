@@ -1368,6 +1368,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       el.setAttribute('aria-label',`${axis ? tr('Resize rows','행 높이 조절') : tr('Resize columns','열 너비 조절')} ${i+1}`);
       for (const [name,v] of [['now',value],['min',lo],['max',hi]]) el.setAttribute('aria-value'+name,String(Math.round(v*100)));
     });
+    let moved = false;
     list.forEach((p, i) => {
       const el = p.node ?? main, box = rects.get(paneId(p));
       el.toggleAttribute('data-corner', box ? box[0] === 0 && box[1] === 0 : i === 0);
@@ -1376,8 +1377,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         place(el, '--tile-area', `${t} / ${l} / ${b} / ${r}`);
       }
       if (el.style.order !== String(i + 1)) el.style.order = String(i + 1);
-      if (p.tab.style.order !== String(i + 1)) p.tab.style.order = String(i + 1);
+      if (p.tab.style.order !== String(i + 1)) { p.tab.style.order = String(i + 1); moved = true; }
     });
+    if (moved && tabs.clientWidth && panels.has(focus)) reveal(panels.get(focus).tab);
   }
   let byTitle = false;
   function endMove() {
@@ -1482,7 +1484,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   const resize = new ResizeObserver(() => {
     if (!open()) return;
     const target = tabs.contains(document.activeElement) ? document.activeElement : panels.get(focus)?.tab;
-    if (tabs.clientWidth) target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (tabs.clientWidth && target) reveal(target);
     tracks(grip.onpointermove ? shown : ratio); positionPanes();
     // A phone tab can become a visible side panel without a new focus event.
     followChat(focus);
@@ -1521,6 +1523,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     const label = `${tab.textContent} · ${tab.title}` + issue + draft + (tab.hasAttribute("data-new") ? tr(" · New activity", " · 새 활동") : "");
     if (tab.getAttribute("aria-label") !== label) tab.setAttribute("aria-label", label);
   }
+  const reveal = (tab) => tab.scrollIntoView({ block: "nearest", inline: "nearest" });
   function updateTab(tab, s, { row, entry, error, draft, delivery }, visible) {
     const which = `${number(s.id)} · `, caption = `${error ? '! ' : ''}${draft ? '✎ ' : ''}${title(row ?? s)}`;
     const state = error ? 'error' : row ? sessionState(row) : 'loading';
@@ -1533,6 +1536,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (tab.textContent !== which + caption || tab.dataset.state !== state) {
       tab.dataset.state = state;
       tab.replaceChildren(sessionGlyph(state), h('span.whose', null, which), caption);
+      if (tab.getAttribute('aria-pressed') === 'true') reveal(tab); // its name came after it was chosen
       primary.changed();
     }
     tab.toggleAttribute("data-delivery", !!delivery);
@@ -1577,7 +1581,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     }
     // Only follow when the panel stays beside the selection, not behind a phone tab.
     if (changed || explicit) followChat(id, explicit);
-    panels.get(id).tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+    reveal(panels.get(id).tab);
   }
   function jumpTo(key, hit, keepFocusMode = false) {
     const target = panels.get(key);

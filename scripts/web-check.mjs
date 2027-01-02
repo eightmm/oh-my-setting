@@ -2441,7 +2441,7 @@ esac
     const card = page.locator('main .machine[data-key="gpu-cluster"]');
     ok('cluster capacity includes unavailable resources at the observation time', /Measured 3d ago · Allocated or unavailable.*75%.*6 of 8/s.test(await card.innerText()));
     await t.go('#/machines');
-    await t.until('the free count is dated independently of the connection', async () => /answered 1m ago.*Measured 3d ago · Free GPUs.*2\s×\sa100/s.test(await card.innerText()));
+    await t.until('the free count is dated independently of the connection', async () => /Measured 3d ago.*Free GPUs.*2\s×\sa100.*answered 1m ago/s.test(await card.innerText()));
     ok('the whole capacity label fits at 320px', await card.locator('.free').evaluate(n => n.scrollWidth <= n.clientWidth + 1 && n.scrollHeight <= n.clientHeight + 1));
     if (opt.out) await card.screenshot({ path: join(opt.out, 'measured.png') });
     return [home, f];

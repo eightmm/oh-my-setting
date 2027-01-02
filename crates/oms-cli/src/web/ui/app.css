@@ -440,6 +440,7 @@ main > .title > h1 ~ button { margin-left: auto; }
   .session-actions button:last-child { width: 38px; padding: 0; gap: 0; font-size: 0; }
 }
 @media (max-width: 999px), (pointer: coarse) { .session-actions button { min-width: 44px; min-height: 44px; } }
+@container session-bar (max-width: 300px) { .session-actions button { min-width: 38px; } }
 [data-density=compact] { --list-pad: 5px; --section-space: 16px; --fact-space: 4px; }
 [data-density=roomy] { --list-pad: 14px; --section-space: 36px; --fact-space: 12px; }
 :is([data-density=compact],[data-density=roomy]) main:not(:has(> .with-splits, > .talk, > .with-console)) {
@@ -1370,14 +1371,14 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 .split-options button { display: inline-flex; align-items: center; gap: 7px; }
 /* Beside each other the heads of all kinds of panes are as high, and the buttons of the split stand in the middle of the first. */
 :root:not([data-split-tabs]) .with-splits {
-  :is(.talk, .cli-chat) > .top, .split-tool .console-head { min-height: 44px; padding-block: 0; box-sizing: border-box; }
-  .split-bar:not(.recovering) { top: 31px; align-items: center; > button { margin-top: 0; } }
-  &[data-tiles]:not(:has(.split-grid.focused)) .split-bar:not(.recovering) { top: 27px; }
+  :is(.talk, .cli-chat) > .top, .split-tool .console-head { min-height: 42px; padding-block: 0; box-sizing: border-box; }
+  .split-bar:not(.recovering) { top: 30px; align-items: center; > button { margin-top: 0; } }
+  &[data-tiles]:not(:has(.split-grid.focused)) .split-bar:not(.recovering) { top: 26px; }
 }
 .with-splits { --controls-w: 68px; }
 .with-splits:has(.split-attention:not([hidden])) { --controls-w: 99px; }
 .with-splits:has(.console.expanded) .split-bar { visibility: hidden; }
-.with-splits .agent-shortcut { background: transparent; color: var(--dim); border: none; padding: 4px; }
+.with-splits .agent-shortcut { display: grid; place-items: center; background: transparent; color: var(--dim); border: none; padding: 4px; }
 .with-splits .agent-shortcut:hover { background: var(--press); }
 @container conversations (width >= 740px) {
   :root:not([data-split-tabs]) .with-splits:not(:has(.split-grid.focused)):has(.split-add) :is(.talk[data-corner], .split-pane[data-corner] .talk) > .top { padding-left: calc(var(--controls-w) - 8px); }
@@ -1464,7 +1465,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
   grid-template-rows: auto;
   > [data-slot=split-controls] { display: flex; min-width: 0; gap: 4px; grid-column: 1 / -1; }
   .split-bar { flex: none; }
-  .split-bar > :is(.split-add, .split-more, .split-count) { display: none; }
+  @media (max-width: 599px), (min-width: 1001px) { .split-bar > :is(.split-add, .split-more, .split-count) { display: none; } }
 }
 /* Keep the selected tab, not a second sticky heading over the composer. */
 [data-tiny-view] .with-splits .talk:has(.write textarea:focus) > .top { display: none; }
@@ -1989,7 +1990,7 @@ dialog::backdrop { background: rgb(0 0 0 / .32); }
 .jump-filters small { font: var(--cap) var(--mono); color: var(--dim); }
 .jump-filters button[aria-pressed=true] { background: var(--mine); border-color: var(--accent); color: var(--accent); }
 .jump-notice { display: block; padding: 6px 14px; color: var(--warn); }
-.jump-filters select, .jump-notice:empty { display: none; }
+.jump-filters select, .jump-notice:empty, .jump-filters:not(:has(> :not(:empty))) { display: none; }
 :root:not([data-short-view]) .jump-total.brief { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
 .jump-total { align-self: center; margin-left: auto; color: var(--dim); font-size: var(--note); }
 #quick[open] { display: flex; flex-direction: column; top: var(--view-top, 0px); max-height: min(80dvh, calc(var(--view-height, 100dvh) - 12dvh)); }
@@ -2100,7 +2101,7 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
     .projs .pages { position: sticky; top: 50px; z-index: 2; background: var(--sheet); }
     .projs:popover-open:has(.pages) { scroll-padding-block-start: 132px; }
   }
-  .projs :is(summary, a) { min-height: 40px; }
+  .projs :is(summary, a) { min-height: 44px; }
   .projs > .settings { margin-top: 12px; }
   .back { display: flex; align-items: center; gap: 2px; min-width: 0; min-height: 44px; padding-right: 8px; color: var(--accent); text-decoration: none; }
   .back > .icon { flex: none; rotate: 90deg; margin-left: -4px; }
@@ -2112,14 +2113,14 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   .links .badge { position: absolute; top: 5px; left: calc(50% + 7px); margin: 0; min-width: 18px; padding: 0 5px; border-radius: var(--r-m); font-size: var(--cap); line-height: calc(17rem / 14); text-align: center; background: var(--warn); color: var(--sheet); }
   main { padding: 12px calc(16px + var(--safe-r)) calc(28px + var(--foot)) calc(16px + var(--safe-l)); }
   main:has(> .with-splits) { padding-inline: var(--safe-l) var(--safe-r); }
-  button, select, input, textarea { min-height: 40px; }
+  button, select, input, textarea { min-height: 44px; }
   .choice button { min-height: 40px; }
   .group > summary { padding: 9px 0; }
-  .check { min-height: 40px; }
+  .check { min-height: 44px; }
   .check input { width: 20px; height: 20px; }
-  .home > header p a, .home .outages a { padding-block: 9px; }
-  .card .tally a { min-height: 40px; }
-  .title:has(> h1) { min-height: 40px; }
+  .home > header p a, .home .outages a { padding-block: 11px; }
+  .card .tally a { min-height: 44px; }
+  .title:has(> h1) { min-height: 44px; }
   .tabs a { padding-block: 9px; }
   /* The name of the conversation takes the place of the page's own. */
   [data-page^="session "] .brand { display: none; }
@@ -2135,7 +2136,7 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   .talk { min-height: calc(100dvh - var(--bar) - var(--foot) - 40px); }
   .box { margin-bottom: -28px; padding-bottom: 10px; }
   .login-head > .dismiss { width: 40px; min-height: 40px; }
-  .revise, .jump { min-height: 40px; }
+  .revise, .jump { min-height: 44px; }
   .call summary { padding: 7px 0; min-height: 40px; }
   .steps button { min-height: 40px; }
   .does > summary, p.does { margin: 0; padding: 3px 0; }
@@ -2258,6 +2259,9 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   [data-split-tabs] .with-splits .split-tabs { margin-left: calc(var(--controls-w) + var(--drawer, 0px)); }
   [data-split-tabs][data-short-view] main:has(> .with-splits):not(:has(> [data-key=lost] > *)) { height: var(--view-height, 100dvh); }
   [data-split-tabs][data-short-view] .with-splits .split-tabs { min-height: var(--bar); button { min-height: 40px; } }
+  [data-split-tabs][data-short-view] .with-splits .split-bar:not(.recovering) > button { min-height: 40px; margin: 0; }
+  [data-split-tabs] .with-splits .talk .top h1:not(:empty) { -webkit-line-clamp: 1; word-break: break-all; font-size: var(--body); line-height: calc(19rem / 14); }
+  [data-split-tabs] .with-splits :is(.talk, .cli-chat) > .top > .model-pick { max-width: 26%; }
   /* Here both stand in one row. */
   [data-split-tabs][data-short-view] .with-splits:has(.split-tool.chosen, .talk textarea:focus) .split-tabs { flex: 1; margin-left: 0; }
   [data-split-tabs][data-short-view] .with-splits:has(.talk textarea:focus):has(.split-attention[hidden]) .split-tabs { margin-left: var(--drawer, 0px); }
