@@ -839,8 +839,10 @@ be observed:
    applies, see [below](#routing-preferences-and-requirements)),
    compare outcomes for that exact login, model,
    action and read/write mode over the last 28 days. Only candidates with eight
-   distinct judged runs exchange positions: successes explicitly accepted or rejected, and
-   runs out of time that were rejected.
+   distinct judged starts exchange positions: successes explicitly accepted or rejected, and
+   runs out of time that were rejected. Follow-ups count toward usage, total elapsed
+   work and the verdict summary, not as new deliveries for ranking. Route previews
+   show how much of that work was follow-ups (not necessarily corrections).
    An applied patch without a verdict is neither a success nor a failure for
    ranking, even if its worker check passed. Unscored entries keep their places.
    For this comparison, an effort suffix on a Gemini or versioned Claude slug
@@ -859,8 +861,8 @@ be observed:
 6. For non-`deep` work, among otherwise tied subscription accounts before
    truncating fallbacks, put one behind the rest whose worker usually takes at least **twice as
    long** as the fastest one's: the median of its successes of this action and mode in 28
-   days, without the wait for a place and without runs that another plan was tried for
-   first. It takes eight of them to be called slow or fast. With `task_kind`, both medians
+   days, excluding queue time, follow-ups, fallbacks, failed checks and work judged
+   partial, rejected or superseded. It takes eight of them to be called slow or fast. With `task_kind`, both medians
    must also be for that exact category, with at least eight judgments each. A related
    category or an action-wide average cannot stand in. Even one category mixes tasks of
    different sizes, so a smaller gap is ignored. On the same 20 questions about this repository

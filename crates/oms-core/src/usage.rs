@@ -805,6 +805,8 @@ struct Cost {
     elapsed: Vec<u64>,
     input: Vec<u64>,
     unsuccessful: usize,
+    follow_ups: usize,
+    follow_secs: u128,
     judged: Share,
     tokens: Option<Usage>,
     efforts: std::collections::BTreeMap<Box<str>, Share>,
@@ -912,6 +914,12 @@ impl Cost {
             "28d: n={n}{caution}, {} unsuccessful, median wall {seconds}s, {input}",
             self.unsuccessful
         );
+        if self.follow_ups > 0 {
+            text.push_str(&format!(
+                ", including {} follow-ups ({}s total)",
+                self.follow_ups, self.follow_secs
+            ));
+        }
         // Include the cost of rejections. Never present a partial subtotal
         // alongside a denominator that describes a different population.
         if self.judged.of >= ENOUGH
@@ -1199,7 +1207,12 @@ pub(crate) fn costs(recent: &Recent) -> RouteCosts {
                     Usage::record(&mut cost.tokens, r.usage());
                 }
             }
-            cost.elapsed.push((r.finished - r.created) as u64);
+            let elapsed = (r.finished - r.created) as u64;
+            cost.elapsed.push(elapsed);
+            if r.continues.is_some() {
+                cost.follow_ups += 1;
+                cost.follow_secs += u128::from(elapsed);
+            }
             cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
             // Older rows used zero for an absent provider report.
             if r.input_tokens != 0 && !r.input_incomplete {
@@ -1292,6 +1305,8 @@ impl Observations {
         // How fast it was does not depend on what the provider reports of the model.
         if r.status == RunStatus::Succeeded
             && r.fallbacks == 0
+            && r.verified != Some(false)
+            && matches!(verdict, None | Some(Verdict::Accepted))
             && let Some((_, worked)) = r.phases()
         {
             self.worked.push(worked as u64);
@@ -1360,6 +1375,11 @@ fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<RouteKey, Evide
     for (key, runs) in recent.routes() {
         let mut scopes: [Observations; 3] = Default::default();
         for (r, verdict, applied) in runs {
+            // A quick correction is not a fast first delivery. Keep its actual
+            // cost and verdict in the ledger, not in the fresh-route sample.
+            if r.continues.is_some() {
+                continue;
+            }
             let narrowest = match (&wanted, r.task_kind.as_deref()) {
                 (Some((name, _)), Some(kind)) if kind == *name => 0,
                 (Some((_, like)), Some(kind)) if family(kind) == *like => 1,
@@ -1371,6 +1391,9 @@ fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<RouteKey, Evide
         }
         let enough = |o: &Observations| o.evidence.adopted.of >= ENOUGH;
         let [exact, related, all] = scopes;
+        if all.evidence.runs == 0 {
+            continue;
+        }
         let e = if enough(&exact) {
             exact.finish(Scope::Exact)
         } else if enough(&related) {
@@ -1480,9 +1503,9 @@ fn grouped(
         let empty = r.input_tokens == 0 && r.output_tokens == 0;
         g.unmeasured += u32::from(empty);
         g.input_incomplete |=
-            !empty && (r.input_incomplete || g.input_tokens.checked_add(r.input_tokens).is_none());
-        g.output_incomplete |= !empty
-            && (r.output_incomplete || g.output_tokens.checked_add(r.output_tokens).is_none());
+            empty || r.input_incomplete || g.input_tokens.checked_add(r.input_tokens).is_none();
+        g.output_incomplete |=
+            empty || r.output_incomplete || g.output_tokens.checked_add(r.output_tokens).is_none();
         g.input_tokens = g.input_tokens.saturating_add(r.input_tokens);
         g.output_tokens = g.output_tokens.saturating_add(r.output_tokens);
         if let Some(read) = usage.cached_read_tokens() {
@@ -1628,6 +1651,8 @@ pub fn text(s: &Summary) -> String {
             let covered = |n: u64| {
                 if n < g.input_tokens {
                     format!("partial: {n} of {} input covered", g.input_tokens)
+                } else if g.input_incomplete {
+                    format!("partial: {n} observed input covered")
                 } else {
                     format!("{n} input covered")
                 }
@@ -2060,6 +2085,7 @@ mod tests {
         run.served_model = run.model.clone();
         run.status = RunStatus::Succeeded;
         run.created_at = now - 10;
+        run.started_at = Some(now - 9);
         run.finished_at = Some(now);
         run.patch = Some("patch".into());
         let mut next = 0;
@@ -2083,6 +2109,14 @@ mod tests {
         for _ in 0..8 {
             add(&run, "exact", "bugfix", yes);
         }
+        let mut correction = run.clone();
+        correction.started_at = Some(now - 2);
+        correction.continues = Some("earlier".into());
+        for _ in 0..8 {
+            add(&correction, "revised", "bugfix", yes);
+        }
+        add(&run, "revised", "bugfix", no);
+        add(&correction, "follow-only", "bugfix", yes);
         for kind in ["bug-fix", "review", "docs"] {
             add(&run, "exact", kind, no);
         }
@@ -2128,6 +2162,9 @@ mod tests {
         // Work without a quality label: unjudged, partial, superseded, trouble.
         add(&run, "unlabelled", "bugfix", None);
         let partial = Some(Verdict::PartiallyAccepted);
+        for _ in 0..8 {
+            add(&run, "unfinished", "bugfix", partial);
+        }
         let id = add(&run, "unlabelled", "bugfix", partial);
         applied(&store, &id);
         applied(&store, &id);
@@ -2150,8 +2187,18 @@ mod tests {
 
         let all = evidence(&store, Action::Delegate, Mode::Write, Some("bugfix"));
         let of = |login: &str| &all[&(login.into(), "model".into(), None)];
+        assert!(!all.contains_key(&("follow-only".into(), "model".into(), None)));
+        let e = of("unfinished");
+        assert_eq!((e.partial, e.usual_secs), (8, None));
+        let e = of("revised");
+        assert_eq!((e.scope, e.usual_secs), (Scope::ActionMode, None));
+        assert_eq!(e.adopted, Share { of: 1, yes: 0 });
+        let costs = costs(&store, Action::Delegate, Mode::Write);
+        let cost = &costs[&("revised".into(), "model".into(), None)];
+        assert!(cost.contains("n=9") && cost.contains("8 follow-ups (80s total)"));
         let e = of("exact");
         assert_eq!((e.scope, e.exact, e.runs), (Scope::Exact, true, 8));
+        assert_eq!(e.usual_secs, Some(9));
         assert_eq!(e.adopted, Share { of: 8, yes: 8 });
         assert_eq!((e.posterior_percent, e.confidence_percent), (Some(83), 67));
         let e = of("related");
@@ -2316,6 +2363,10 @@ mod tests {
         ran(&store, &silent, "pi");
         let pi = &summary(&store, WEEK, By::Login).groups[1];
         assert_eq!((pi.runs, pi.unmeasured, pi.input_tokens), (2, 1, 7));
+        assert!(pi.input_incomplete && pi.output_incomplete);
+        let text = super::text(&summary(&store, WEEK, By::Login));
+        assert!(text.contains("unknown (7 observed) tokens in, unknown (0 observed) out"));
+        assert!(text.contains("partial: 7 observed input covered"));
         // Quota rows only on change.
         let mut q = crate::quota::Quota {
             windows: vec![crate::quota::Window {

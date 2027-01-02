@@ -428,6 +428,7 @@ async fn trees(cwd: &Path, commits: &[&str]) -> Vec<Option<String>> {
 
 /// Which commits have the files that are here now, for display. A clean tree needs no private index, LFS
 /// search or snapshot commit. This is never used to admit work or apply a patch.
+/// `cwd` is the working tree root returned by `workspace::project_roots` in this query.
 pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTreeSet<&'a str> {
     let mut matches = BTreeSet::new();
     if commits.is_empty() {
@@ -474,10 +475,9 @@ pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTr
     // repository root and leave private files and large skipped inputs to `projected`.
     if only_head
         && changed().all(|s| s.starts_with("? "))
-        && let Some(root) = workspace::root(cwd).await
         && changed().filter_map(|s| s.strip_prefix("? ")).any(|name| {
             !workspace::private(name)
-                && workspace::found(&root, &workspace::unquote(name))
+                && workspace::found(cwd, &workspace::unquote(name))
                     .is_some_and(|m| m.is_file() && m.len() <= workspace::MAX_FILE)
         })
     {
@@ -495,7 +495,9 @@ pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTr
             .await
             .map(|(tree, _)| tree)
     } else {
-        super::projected(store, cwd, head).await.map(|p| p.here)
+        workspace::projected(cwd, cwd, &super::index(store).0, head)
+            .await
+            .map(|p| p.here)
     };
     if let Ok(here) = here {
         for (&commit, tree) in commits.iter().zip(past) {

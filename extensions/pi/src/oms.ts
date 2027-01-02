@@ -1014,8 +1014,9 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!showsProgress(event) || ctx.signal?.aborted) return;
 		if (progressRoot !== usage.root()) reset(); // queued follow-up
 		if (updates >= 6) return;
-		const running = onBranch(ctx.sessionManager.getSessionId());
 		const budget = usage.budget();
+		if (!budget && !live.size) return;
+		const running = onBranch(ctx.sessionManager.getSessionId());
 		if (!budget && !running.length) return;
 		const names = running.slice(0, 6).map((r) => `${r.id} ${r.action} ${r.status}`);
 		const active = names.length ? ` Running here: ${names.join(", ")}${running.length > names.length ? "…" : ""}.` : "";
@@ -1344,12 +1345,16 @@ export default function oms(pi: ExtensionAPI): void {
 		pi.registerTool({ ...statusTool,
 			// Keep Pi's search, schema and MCP discovery. Only shorten its generic introduction.
 			prepareLoadout: builtin ? ({ declared }) => declared.some(t => t.name === "tool_search" && t.parameters === search.parameters)
-				? { descriptions: { tool_search: "Load matching deferred tools for the next call. Always use tool_search for MCP discovery." } } : undefined : undefined,
+				? { descriptions: { tool_search: "Load tools for next call. Required for MCP discovery." } } : undefined : undefined,
 			promptGuidelines: [
-			...(machinesHere === false ? [] : ["For live progress or direct checks, read logs via oms_machines or SSH."]),
-			"Prefer direct for known fixes. For independent work weigh oms_agents background:true overlap against setup and review.",
-			...(search ? [later(machinesHere !== false, builtin)] : [])] });
-		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
+				"Prefer direct with warm context. Weigh oms_agents background:true overlap against setup and review.",
+				...(search ? [later(machinesHere !== false, builtin)] : machinesHere === false ? [] :
+					["For live progress or direct checks, read logs via oms_machines or SSH."]),
+			] });
+		if (search) {
+			const active = pi.getActiveTools();
+			if (!active.includes("tool_search")) pi.setActiveTools([...active, "tool_search"]);
+		}
 		goal.declare();
 	}
 	/** Asks only a core that runs already: nothing starts one for this. */

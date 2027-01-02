@@ -569,10 +569,10 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
  * another word may find a tool of the user's own first.
  */
 export const later = (machines: boolean, agents: boolean): string =>
-	`tool_search with an exact name and limit 1 loads: ${agents ? "oms_agents (delegate, review, follow up by id), " : ""}oms_changes (edits not in Git), ` +
+	`tool_search exact name${agents ? ": oms_agents (delegate, review, follow up by id), " : ", limit 1: "}oms_changes (edits not in Git), ` +
 	`oms_sessions (other Pi), oms_goal (until checked), oms_handoff (suggest when context is nearly full), ` +
-	`oms_memory (recall before asking again), oms_team (parallel agents), oms_schedule (later, repeat, on an event)` +
-	(machines ? ", oms_machines (hosts, Slurm jobs/logs)." : ".");
+	`oms_memory (recall before asking again), oms_team (parallel), oms_schedule (later, repeat, on an event)` +
+	(machines ? ", oms_machines (hosts/Slurm; for live progress or direct checks, read logs here or via SSH)." : ".");
 
 /** Providers and their models, then who a read-only ask and a write delegate would go to now, and why; no model is asked. */
 async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Promise<string> {
@@ -698,7 +698,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Git/CI/PR/jobs/limits. recap on resume. models: accounts. routes: preview. revoke_paid only on request.",
+			"OMS session, CI/PR, quota. routes: preview. revoke_paid only on request.",
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
 			revoke_paid: Type.Optional(Type.Boolean()),
@@ -768,7 +768,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		label: "OMS machines",
 		description:
 			"Read only. machines: hosts/runs. clusters: Slurm jobs/fit.\nmachine+log: job ID or 'running' for live stdout/stderr. " +
-			"GPU kinds comma ordered; data SET@VERSION. command: exact history line, no secrets.",
+			"GPU kinds comma ordered; data SET@VERSION. command: exact history line, no secrets. Local vs queue + transfer + compute + fetch; reuse verified results.",
 		outputSchema: Type.Object({
 			text: Type.String(),
 			machines: Type.Array(Type.Unknown()),

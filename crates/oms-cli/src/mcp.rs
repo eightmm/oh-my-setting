@@ -574,8 +574,7 @@ impl Server {
             "machines" => {
                 let cwd = default_cwd(args)?;
                 let machine = opt_str(args, "machine");
-                let refresh = opt_bool(args, "refresh").unwrap_or(false);
-                ai::machines_status(manager, &cwd, machine.as_deref(), refresh).await
+                rpc::machines_status(manager, &cwd, machine.as_deref(), None).await
             }
             "jobs" => {
                 let machine = opt_str(args, "machine");
@@ -583,7 +582,7 @@ impl Server {
                 let failed = opt_bool(args, "failed").unwrap_or(false);
                 let since_secs = opt_u64(args, "since_secs").map(|n| n as i64);
                 let refresh = opt_bool(args, "refresh").unwrap_or(false);
-                ai::machines_jobs(
+                rpc::machines_jobs(
                     manager,
                     machine.as_deref(),
                     log.as_deref(),
@@ -608,7 +607,7 @@ impl Server {
                     build_cache: opt_str(args, "build_cache"),
                     command: opt_str(args, "command"),
                 };
-                ai::machines_fit(manager, &cwd, machine.as_deref(), want, refresh).await
+                rpc::machines_fit(manager, &cwd, machine.as_deref(), want, refresh).await
             }
             other => Err(Failure::invalid(format!(
                 "unknown oms_status about `{other}`"

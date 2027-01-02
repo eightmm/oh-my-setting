@@ -709,14 +709,14 @@ impl Overview {
             .iter()
             .map(|c| c.line(&self.jobs, self.since))
             .collect();
-        let shown = self
+        let mut shown = self
             .jobs
             .iter()
             .filter(|r| !failed || matches!(r.phase, "failed" | "broken"));
-        let shown: Vec<_> = shown.collect();
-        out.extend(shown.iter().take(most).map(|r| format!("  {}", r.line())));
-        if shown.len() > most {
-            out.push(format!("  and {} more", shown.len() - most));
+        out.extend(shown.by_ref().take(most).map(|r| format!("  {}", r.line())));
+        let more = shown.count();
+        if more > 0 {
+            out.push(format!("  and {more} more"));
         }
         out
     }

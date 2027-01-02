@@ -410,14 +410,14 @@ async fn inventory(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> 
 const EARLIER: usize = 10;
 
 async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
-    let here = workspace::project(cwd).await;
+    let here = workspace::project_roots(cwd).await;
     let place = here
         .as_ref()
-        .map(|(name, objects)| remote::place(name, objects));
-    let project = here.map(|(name, _)| name);
+        .map(|(name, objects, _)| remote::place(name, objects));
+    let project = here.as_ref().map(|(name, _, _)| name.as_str());
     let records = remote::records(store);
     let started: BTreeSet<_> = records.iter().map(|r| r.machine.clone()).collect();
-    let all = machines::list(store, cfg, project.as_deref(), &started, cwd).await;
+    let all = machines::list(store, cfg, project, &started, cwd).await;
     let own = |r: &Record| Some(&r.place) == place.as_ref();
     let (live, ended): (Vec<_>, Vec<_>) = records.iter().partition(|r| r.live());
     let ended: Vec<_> = ended.into_iter().filter(|r| own(r)).collect();
@@ -428,7 +428,10 @@ async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
     let clean = |r: &&Record| own(r) && r.changed_there == 0;
     let commits = rows.iter().map(|r| r.record).filter(clean);
     let commits: Vec<_> = commits.filter_map(|r| r.commit.as_deref()).collect();
-    let same = remote::matching(cwd, store, &commits).await;
+    let same = match &here {
+        Some((_, _, Some(root))) => remote::matching(root, store, &commits).await,
+        _ => BTreeSet::new(),
+    };
     for row in rows.iter_mut().filter(|r| clean(&r.record)) {
         if row
             .record
@@ -454,7 +457,7 @@ async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
     for m in &all {
         say!("{:<wide$}  {}", m.name, m.line);
     }
-    if let Some(here) = project.and_then(|p| machines::here(cfg, &p)) {
+    if let Some(here) = project.and_then(|p| machines::here(cfg, p)) {
         say!("{here}");
     }
     for r in live {

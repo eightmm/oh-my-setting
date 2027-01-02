@@ -486,16 +486,19 @@ pub struct Tmux {
 }
 
 impl Tmux {
-    pub fn run(&self, args: &[&str]) -> String {
-        let out = Command::new("tmux")
-            .args(["-u", "-L", self.server])
-            .args(args)
+    // Starting and inspecting a server must use the same tmux protocol.
+    fn command(&self) -> Command {
+        let mut cmd = Command::new("tmux");
+        cmd.args(["-u", "-L", self.server])
             .env("TMUX_TMPDIR", &self.tmp)
             // A new window takes this from here, and must not find the real programs.
             .env("PATH", format!("{}/bin:/usr/bin:/bin", self.tmp))
-            .env_remove("TMUX")
-            .output()
-            .unwrap();
+            .env_remove("TMUX");
+        cmd
+    }
+
+    pub fn run(&self, args: &[&str]) -> String {
+        let out = self.command().args(args).output().unwrap();
         String::from_utf8(out.stdout).unwrap()
     }
 }
@@ -533,13 +536,12 @@ fn the_pane_reports_its_size_shows_what_it_gets_and_ends_with_the_socket() {
         socket.display(),
         status.display()
     );
-    let made = Command::new("tmux")
-        .args(["-L", "oms-pane-test", "new-session", "-d", "-s", "pane"])
+    let made = tmux
+        .command()
+        .args(["new-session", "-d", "-s", "pane"])
         .args(["-x", "80", "-y", "24", &command])
-        .env("TMUX_TMPDIR", &tmux.tmp)
         .env("SHELL", "/bin/sh")
         .env("TERM", "xterm")
-        .env_remove("TMUX")
         .output()
         .unwrap();
     assert!(made.status.success(), "{made:?}");

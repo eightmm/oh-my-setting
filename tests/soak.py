@@ -88,7 +88,39 @@ def read_late(core):
 
 
 @unittest.skipUnless(sys.platform == "linux" and sys.version_info >= (3, 11), "the soak needs Linux and Python 3.11")
+class PreflightTest(unittest.TestCase):
+    def test_unobservable_is_neither_a_leak_nor_a_pass(self):
+        # A synthetic child and fd: never probe or signal a real process here.
+        with (mock.patch.object(soak.ctypes, "CDLL") as libc,
+              mock.patch.object(soak.os, "readlink") as link,
+              mock.patch.object(soak.subprocess, "Popen") as child,
+              mock.patch.object(soak, "identity", return_value=(42, "S")),
+              mock.patch.object(soak.Rig, "owned") as owned,
+              mock.patch.object(soak.os, "pidfd_open", return_value=456, create=True) as pidfd,
+              mock.patch.object(signal, "pidfd_send_signal", side_effect=PermissionError, create=True) as send,
+              mock.patch.object(soak.os, "close") as close,
+              mock.patch.object(soak, "arguments"), mock.patch.object(soak.Rig, "__init__") as setup):
+            child.return_value.__enter__.return_value.pid = 123
+            for name in ("subreaper", "proc_namespace", "child_visibility", "pidfd"):
+                libc.return_value.prctl.return_value = int(name == "subreaper")
+                link.return_value = "other" if name == "proc_namespace" else str(soak.os.getpid())
+                owned.return_value = {123: 42} if name == "pidfd" else {}
+                with self.subTest(name), contextlib.redirect_stdout(io.StringIO()) as rows:
+                    self.assertEqual(soak.main(), 3)
+                    setup.assert_not_called()
+                    self.assertEqual(json.loads(rows.getvalue()), dict(type="summary", status="unsupported", code=name, cycles=0))
+            pidfd.assert_called_once_with(123)
+            send.assert_called_once_with(456, 0)
+            close.assert_called_once_with(456)
+
+
+@unittest.skipUnless(sys.platform == "linux" and sys.version_info >= (3, 11), "the soak needs Linux and Python 3.11")
 class VerdictTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if reason := soak.unsupported():
+            raise unittest.SkipTest(f"soak process ownership unsupported: {reason}")
+
     def verdict(self, fault):
         for each in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             self.addCleanup(signal.signal, each, signal.getsignal(each))
@@ -105,15 +137,6 @@ class VerdictTest(unittest.TestCase):
         summary = json.loads(rows.getvalue().splitlines()[-1])
         self.assertEqual(summary["cycles"], 1, fault)
         return code, summary["status"], {row["code"] for row in summary["failures"]}
-
-    def test_unobservable_is_neither_a_leak_nor_a_pass(self):
-        for name, fault in [("child_visibility", mock.patch.object(soak.Rig, "owned", return_value={})),
-                            ("pidfd", mock.patch.object(signal, "pidfd_send_signal", side_effect=PermissionError, create=True))]:
-            with self.subTest(name), fault, mock.patch.object(soak, "arguments"), contextlib.redirect_stdout(io.StringIO()) as rows:
-                with mock.patch.object(soak.Rig, "__init__") as setup:
-                    self.assertEqual(soak.main(), 3)
-                    setup.assert_not_called()
-                self.assertEqual(json.loads(rows.getvalue()), dict(type="summary", status="unsupported", code=name, cycles=0))
 
     def test_a_core_without_fault_passes(self):
         self.assertEqual(self.verdict("none"), (0, "passed", set()))
