@@ -1127,6 +1127,20 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     side.show(tab, false, checkpoint);
     return side;
   };
+  /// Puts a running app beside the conversation `key`. False until this page is ready for it.
+  function openApp(key, app) {
+    if (closed || !row?.boot || row.twice || !side.allowed) return false;
+    if (split) {
+      if (key !== id && !split.companion(key)) return false;
+      return !!split.panel(key, app.program, undefined, app.reference);
+    }
+    if (key !== id) return false;
+    if (side.app !== app.reference) { side.cli?.close(); side.cli = null; }
+    side.show(app.program);
+    side.app = app.reference;
+    draw(true);
+    return true;
+  }
   function layouts() {
     if (closed || !row) return;
     const group = pane ?? split;
@@ -2623,7 +2637,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     detachChat: s => split?.detach(s), paneActions, layouts, openHit, focusQuestion, edit: side.edit, jumpToPeer: key => split?.jumpTo(key),
     addQuote: (text, label = desk.tr("Quote")) => writable() && !error && !box.way && !box.off && !box.dictating && !box.composing && !box.adding && box.addPrompt(text, label),
     activeChat: () => split?.active(), feed, shareScreen, compose: side.compose,
-    findText, workspace, splitChat, splitGroup: (projects, item, include, appMenu) => split?.group(projects, item, include, appMenu), companion: (id) => split?.companion(id), splitSelection: () => split?.selected(),
+    findText, workspace, openApp, splitChat, splitGroup: (projects, item, include, appMenu) => split?.group(projects, item, include, appMenu), companion: (id) => split?.companion(id), splitSelection: () => split?.selected(),
     resumeSplit() { if (side.open) side.close(true); restoreLayout = true; draw(); },
     quickCommands() {
       if (!row || closed) return [];

@@ -343,6 +343,7 @@ export function cliItem(app, number, select, active, menu) {
   return h('li', { 'data-key':href }, h('a.proj-session', { href, title:[title, title !== name && name, state && stateLabel(state)].filter(Boolean).join(' · '),
     'data-state':state, 'aria-label':[title, title !== name && name, state && stateLabel(state)].filter(Boolean).join(', '),
     'aria-current':(active ?? location.hash === href) ? 'page' : null,
+    ...(menu?.drag && !shell && !app.terminal && reference ? menu.drag(app) : {}),
     onclick:select && (e => {
       if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button) return;
       e.preventDefault(); document.querySelector('#switcher:popover-open')?.hidePopover(); select();

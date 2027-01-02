@@ -801,6 +801,10 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (!toolKinds.includes(tab)) return;
     const utility = toolKey(tab), old = panels.get(utility);
     if (old && source !== old.source) dropTool(utility, true);
+    // One pane for each program: another session of it takes the place of the one that is there.
+    else if (old && app && app !== (old.side.cli?.reference() ?? old.side.app)) {
+      old.side.cli?.close(); old.side.cli = null; old.side.app = app;
+    }
     if (!follow) grid.classList.remove("focused");
     if (!panels.has(utility)) {
       const side = adopt ?? primary.console(), s = source.s;
@@ -1607,7 +1611,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       return true;
     },
     selected: () => selectedChat()?.s,
-    panel: (id, tab, file) => showTool(panels.get(id), tab, file),
+    panel: (id, tab, file, app) => showTool(panels.get(id), tab, file, false, false, undefined, app),
     hideTerminal(id) {
       const p = panels.get(toolKey('terminal'));
       return !!p && focus === p.key && p.source.s.id === id && dropTool(p.key);
@@ -1680,7 +1684,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       if (focus !== current.id && (peer || primary.restore)) land = focus;
       if (primary.initialTool) {
         const tool = primary.initialTool;
-        tool.app = stored?.tools?.find?.(t => t?.tab === tool.tab)?.app;
+        tool.app ??= stored?.tools?.find?.(t => t?.tab === tool.tab)?.app;
         showTool(panels.get(current.id), tool.tab, null, false, true, tool);
         panels.get(toolKey(tool.tab))?.render();
       }

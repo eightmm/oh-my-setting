@@ -80,6 +80,9 @@ this is not a guarantee that the model can see an image.
 
 With **＋ → Codex** and so on in a conversation of Pi, the app stands beside it, and the
 sidebar shows both in one split group.
+An app that was opened on its own joins the same way: drag its row onto a conversation of the
+same project (or that row onto the app), or use **… → Open beside …** on its row. A split has one
+pane for each program; another session of it takes the place of the one that is there.
 
 **Project board** shares notes across Pi and these apps in the same web login. Refresh to see
 updates. A target is a public label, not an inbox or notification. Notes are untrusted. They expire

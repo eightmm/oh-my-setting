@@ -118,7 +118,7 @@ for (const target of [window, viewport]) {
     if (!(event.target instanceof Node) || !(actions?.menu.contains(event.target) || floating?.menu.contains(event.target))) positionMenus();
   }, true);
 }
-function sessionMenu(s, label, trigger, cli = null) {
+function sessionMenu(s, label, trigger, cli = null, app = null) {
   const member = trigger.closest('li')?.dataset.key;
   const switcher = document.querySelector("#switcher:popover-open");
   const drawerRect = switcher && trigger.getBoundingClientRect();
@@ -137,11 +137,15 @@ function sessionMenu(s, label, trigger, cli = null) {
     }
   }, action === "rename" ? !s.boot || s.twice : !idle || !terminal);
   const pin = !cli && !pinned(s.id);
+  const host = app && hostFor(app);
   const dialog = cli ? sheet('Session actions', h('p.session-label', null, label),
     h('div.session-options', null,
       tool([icon('sessions'), tr('Open session', '세션 열기')], () => {
         dialog.close(); switcher?.hidePopover();
         sidebarRow(member)?.querySelector('a.proj-session')?.click();
+      }),
+      host && tool([icon('sessions'), tr(`Open beside ${title(host)}`, `${title(host)} 옆에 나란히 열기`)], () => {
+        dialog.close(); switcher?.hidePopover(); attachApp(host, app);
       }),
       tool([icon('power'), tr('End…', '끝내기…')], () => { dialog.close(); switcher?.hidePopover(); cli(); })))
     : sheet("Session actions", h("p.session-label", null, label),
@@ -599,7 +603,19 @@ function rememberSession(active) {
   if (active && active !== recent[0]) recent = [active, ...recent.filter(id => id !== active)].slice(0, 20);
 }
 
-let dragging;
+let dragging, joining;
+/// The conversation of Pi that an app can stand beside: the one that is read, or else the last one of its project.
+function hostFor(app) {
+  if (app.terminal || app.shell || !app.reference) return;
+  const rows = (last('/sessions')?.sessions ?? []).filter(s => s.project_id === app.project && s.boot && !s.twice);
+  return [currentSession(), ...recent].map(id => rows.find(s => s.id === id)).find(Boolean) ?? rows[0];
+}
+// The conversation may not be on the page yet; each draw tries again for a while.
+function attachApp(s, app) {
+  joining = { session: s.id, app, until: Date.now() + 15000 };
+  if (here[0] === "session" && (here[1] === s.id || view.companion?.(s.id))) draw(true);
+  else visitSession(s.id);
+}
 function clearSessionDrag() {
   dragging?.target?.removeAttribute('data-join');
   dragging?.clear?.();
@@ -609,7 +625,7 @@ function clearSessionDrag() {
 // session title or draft to an editor or a different browser window.
 function sessionDrag(s) {
   const kind = 'application/x-oms-split';
-  const accepts = e => dragging && dragging.source.id !== s.id && e.dataTransfer?.types.includes(kind);
+  const accepts = e => dragging && (dragging.app ? dragging.app.project === s.project_id : dragging.source.id !== s.id) && e.dataTransfer?.types.includes(kind);
   return {
     draggable: 'true',
     ondragstart(e) {
@@ -636,14 +652,45 @@ function sessionDrag(s) {
     ondrop(e) {
       if (!accepts(e)) return;
       e.preventDefault(); e.stopPropagation();
-      const { source, sessions } = dragging;
+      const { source, sessions, app } = dragging;
       clearSessionDrag();
+      if (app) return attachApp(s, app);
       const latest = last('/sessions')?.sessions ?? [];
       const from = sameSession(source, latest), toRow = sameSession(s, latest);
       if (!from || !toRow || !sameSession(s, sessions) || net.lost || use('/sessions').error)
         return alert(tr('Sessions changed. Try again.', '세션이 변경되었습니다. 다시 시도하세요.'));
       const route = joinSessions(from, toRow, latest, currentSession(), view.splitChat);
       if (route) location.hash = to.session(route);
+    },
+  };
+}
+
+// A row of an app and one of a conversation can be dropped on each other.
+function appDrag(app) {
+  const kind = 'application/x-oms-split';
+  const accepts = e => dragging?.source?.project_id === app.project && e.dataTransfer?.types.includes(kind);
+  return {
+    draggable: 'true',
+    ondragstart(e) {
+      clearSessionDrag();
+      dragging = { app };
+      e.dataTransfer.clearData(); e.dataTransfer.setData(kind, 'join'); e.dataTransfer.effectAllowed = 'move';
+    },
+    ondragover(e) {
+      if (!accepts(e)) return;
+      e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+      if (dragging.target !== e.currentTarget) dragging.target?.removeAttribute('data-join');
+      dragging.target = e.currentTarget;
+      dragging.target.setAttribute('data-join', '');
+    },
+    ondragleave(e) { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.removeAttribute('data-join'); },
+    ondragend: clearSessionDrag,
+    ondrop(e) {
+      if (!accepts(e)) return;
+      e.preventDefault(); e.stopPropagation();
+      const { source } = dragging;
+      clearSessionDrag();
+      attachApp(source, app);
     },
   };
 }
@@ -705,9 +752,10 @@ function frame() {
   function appMenu(app, trigger, label) {
     sessionMenu(null, label, trigger, () => endApp(app, () => {
       if (location.hash === to.chat(app.project, app.program, app.reference)) location.hash = to.project(app.project);
-    }));
+    }), app);
   }
   appMenu.id = menuFor;
+  appMenu.drag = !compact.matches && appDrag;
   const group = view.splitGroup?.(over?.projects, (s, active, pane) => {
     taken.add(s.id);
     activeRows.push(s);
@@ -896,6 +944,9 @@ function draw(at, resize) {
   formulas(main, draw, view.eye?.());
   view.drawn?.(main, focus);
   revealSelection();
+  if (joining) queueMicrotask(() => {
+    if (joining && (Date.now() > joining.until || view.openApp?.(joining.session, joining.app))) joining = null;
+  });
   positionMenus();
   // A project of the sidebar that was put away, or taken out again, is another node now.
   const detached = !focus.isConnected && document.activeElement === document.body;
