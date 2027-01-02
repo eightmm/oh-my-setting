@@ -1101,9 +1101,9 @@ document.addEventListener("focusin", (e) => {
   // None that lies over the page hide what Tab went on to. A press beside it closes it anyway.
   const from = e.relatedTarget, left = from?.closest?.("[popover]:popover-open") ?? from?.popoverTargetElement;
   if (left?.matches(":popover-open") && !left.contains(e.target) && e.target.matches(":focus-visible")) left.hidePopover();
-  // A long draft makes its box taller than the room that the style leaves for it.
+  // A long draft and the jump buttons floating above it can cover a focused entry.
   const box = e.target.matches(".entries :focus-visible") && e.target.closest(".talk")?.querySelector(".box");
-  if (box && e.target.getBoundingClientRect().bottom > box.getBoundingClientRect().top) e.target.scrollIntoView({ block: "start" });
+  if (box && e.target.getBoundingClientRect().bottom > (box.querySelector(".reading-jumps:not(:empty)") ?? box).getBoundingClientRect().top) e.target.scrollIntoView({ block: "start" });
   // Firefox leaves what Tab reaches where it is when a part of it shows.
   if (tabbed && e.target.matches("a, button, summary, select, input")) requestAnimationFrame(() => { if (document.activeElement === e.target) e.target.scrollIntoView({ block: "nearest" }); });
   tabbed = false; // a later focus, as after a redraw, must not pull the page back

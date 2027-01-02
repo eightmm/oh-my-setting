@@ -307,7 +307,7 @@ same path, also after you moved the original. A project that is new to OMS takes
 seconds until then, and a new name or place a minute or two.
 
 **Voice input** in a writable Pi conversation is optional. Choose its language, Korean
-(default) or English, in **Reading preferences**. Tap the microphone to listen at once. Your browser may send audio to its
+(default) or English, in **Settings**. Tap the microphone to listen at once. Your browser may send audio to its
 speech recognition service; do not tap if that is unsuitable for the conversation. OMS does not
 capture or store audio. The red microphone means listening. Tentative words appear directly in the
 composer and are replaced as recognition improves. Editing a visible preview takes over the text and
@@ -786,8 +786,8 @@ or working session with control access.
   the last 30 changes in reported percentage during this visit. Positive Pi cost estimates are
   not bills. Output tokens per elapsed second include waiting, not just generation. **Timeline**
   shows recorded agent events and teams; **Jobs → Compute & GPUs** brings up machine readings.
-- In **Reading preferences**, **Interface spacing** changes list and section spacing independently of chat text and line spacing. Choose Compact, Normal or Roomy.
-  The same dialog adjusts the font and width of the conversation, sets the language of voice input and switches the
+- In **Settings**, **Interface spacing** changes list and section spacing independently of chat text and line spacing. Choose Compact, Normal or Roomy.
+  The same sheet chooses the theme, notices and saved conversations, logs out, adjusts the font and width of the conversation, sets the language of voice input and switches the
   navigation, action buttons, workspace tools and many section headings between English and
   Korean. **Language** changes the interface, not your messages. Until you choose one, a browser
   set to Korean starts in Korean and any other in English; a mobile push is always in the

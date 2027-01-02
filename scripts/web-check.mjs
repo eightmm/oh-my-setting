@@ -3592,8 +3592,6 @@ esac
     await two.dragTo(pi,{timeout:5000});
     await t.until('a second Claude joins without replacing the first',both);
     await t.until('both are grouped in the sidebar',async () => await page.locator('#switcher .split-group a[href*="/claude/"]').count()===2);
-    await page.reload();
-    await t.until('two independent Claude drafts survive reload',both);
     await t.go(`#/project/${project}`);
     const members = page.locator('.split-set [data-key^="tool:claude"]');
     await t.until('both are in the same project group',async () => await members.count()===2);
@@ -3603,8 +3601,12 @@ esac
     await page.locator('.split-choices [data-pane=claude]').click({timeout:3500});
     await t.until('plus creates an independent third chat',async () => await drafts()==='|first unsent|second unsent');
     await cli.first().locator('.split-remove').click({timeout:3500});
-    await page.reload();
     await t.until('closing the original keeps both sibling slots',async () => await drafts()==='|second unsent');
+    // CLI drafts are memory-only. Check session identities, not draft text, across reload.
+    const refs = () => page.locator('#switcher .split-group a[href*="/claude/"]').evaluateAll(as => as.map(a=>a.hash).sort().join('|'));
+    const before = await refs();
+    await page.reload();
+    await t.until('reload restores the same two remaining Claude sessions',async () => await cli.count()===2 && await refs()===before && before.split('|').length===2);
     ok('opening and restoring never submits a prompt',!starts.length);
     return [home,f];
   },
@@ -3665,6 +3667,13 @@ esac
     await t.until('CLI worker draft is appended without sending',async () => !starts.length && /keep this unsent[\s\S]*different job/.test(await cli.locator('textarea').inputValue()));
     await t.go(`#/project/${project}`);
     await t.until('project preserves both CLI panes alongside the Pi pair',async () => await page.locator('.split-set .session').count()===4 && await member.count()===1);
+    await t.go(`#/chat/${project}/claude/new`);
+    await input.fill('another Claude draft',{timeout:4000});
+    const another = page.locator(`#switcher .proj-session[href="${new URL(page.url()).hash}"]`);
+    await another.dragTo(pi(1),{timeout:5000});
+    await t.until('a second Claude joins two Pi panes and agy', async () => await chats.count()===2 && await cli.count()===2 && await cli.locator('textarea').evaluateAll(xs => xs.some(x=>x.value.includes('different job')) && xs.some(x=>x.value==='another Claude draft')));
+    await splitAction(page);
+    ok('both Claude sessions have independent board cards',await cards.count()===5 && await cards.filter({hasText:'Claude Code'}).count()===2 && !starts.length);
     return [home,f];
   },
 

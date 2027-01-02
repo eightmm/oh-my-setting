@@ -6027,8 +6027,12 @@ fn a_bad_transcript_does_not_block_run_recovery() {
     )
     .unwrap();
     // A transcript can be unreadable even though its run record is intact.
-    let path = runs.join(&bad);
-    fs::create_dir(path.join("transcript.txt")).unwrap();
+    let transcript = runs.join(&bad).join("transcript.txt");
+    // The worker may have written its first line before the server was killed.
+    if transcript.is_file() {
+        fs::remove_file(&transcript).unwrap();
+    }
+    fs::create_dir(transcript).unwrap();
     let mut c = rig.serve();
     let get =
         |c: &mut Client, id: &str| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
