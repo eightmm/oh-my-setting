@@ -72,7 +72,7 @@ Opening a page starts nothing, and only the press of **Start** asks for the plan
 Each app that runs is a session in the sidebar, with its title and whether it works, waits for you
 or is idle. This is only what the app says of itself: Codex in the title of its terminal, Claude Code
 in the title and its own session file, Antigravity by the title command that OMS gives it at the
-start. Antigravity names no session, so its first message from the web stands for the title. What an
+start. Antigravity names no session, so the first message from the web since the server began stands for the title. What an
 app does not say is **unknown**. `claude`, `codex` or `agy` that you start by hand in a web shell is
 listed too and leads to that shell. Apps in other terminals of the host are not.
 
