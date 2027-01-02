@@ -1,5 +1,7 @@
-//! Only new terminals, each a single pane. No browser-supplied paths, tmux addresses,
-//! command names or arguments. A line is stdin, never an argument or a format.
+//! Terminals that a web server of this user opened, each a single pane, and no other one.
+//! No browser-supplied paths, tmux addresses, command names or arguments. A line is stdin,
+//! never an argument or a format. They belong to the user, as everything here does: each
+//! login that may use terminals has all of them, and the next server takes them over.
 mod frame;
 
 use super::{
@@ -10,11 +12,16 @@ use super::{
     login::Known,
     random, talk,
 };
+use crate::session;
 use hyper::StatusCode;
 use oms_core::{
     billing,
     process::{self, End, Spec},
-    resources, scrub,
+    projects::registry::{self, Presence},
+    resources,
+    runs::together,
+    scrub,
+    store::Store,
     types::ProcessId,
 };
 use serde::{Deserialize, Deserializer};
@@ -38,7 +45,10 @@ pub enum Action {
         program: String,
         #[serde(default)]
         check_plan: bool,
-        /// Which of the shells, 1 to 12; none is the first. A `null` is not none.
+        /// Another one of a CLI, also while one runs.
+        #[serde(default)]
+        fresh: bool,
+        /// Which of the shells, 1 to 48; none is the first. A `null` is not none.
         #[serde(default, deserialize_with = "given")]
         slot: Option<u8>,
     },
@@ -49,7 +59,7 @@ pub enum Action {
         #[serde(default)]
         check_plan: bool,
     },
-    /// The shells that this login has open in the project.
+    /// The shells that are open in the project.
     Shells {},
     Close {
         pane: String,
@@ -101,8 +111,11 @@ impl Action {
                 program,
                 slot,
                 check_plan,
+                fresh,
             } if match program.as_str() {
-                "shell" => !check_plan && slot.is_none_or(|n| (1..=12).contains(&n)),
+                "shell" => {
+                    !check_plan && !fresh && slot.is_none_or(|n| (1..=MOST).contains(&n.into()))
+                }
                 "claude" | "codex" | "agy" => slot.is_none(),
                 _ => false,
             } =>
@@ -151,11 +164,14 @@ impl Action {
             }
             Self::Resize { .. } => Err(Refusal::bad("20 to 300 columns and 4 to 100 rows")),
             _ => Err(Refusal::bad(
-                "choose a program (only a shell has a slot, 1 to 12)",
+                "choose a program (only a shell has a slot, 1 to 48)",
             )),
         }
     }
 }
+
+/// Terminals at a time, those of an earlier server included.
+const MOST: usize = 48;
 
 pub struct Panes {
     /// Held to look one up, add or drop it, never while tmux is asked.
@@ -175,7 +191,6 @@ impl Default for Panes {
 
 struct Pane {
     id: String,
-    login: Arc<()>,
     project: String,
     program: String,
     slot: u8,
@@ -219,11 +234,53 @@ impl Panes {
         all
     }
 
-    /// Sidebar references belong to this login. They are not terminal input handles.
-    pub(super) fn programs(&self, login: &Known) -> Vec<serde_json::Value> {
+    /// Takes over the terminals of an earlier server that still run, so that a restart loses
+    /// none. Each is asked what it is; nothing was written down for it.
+    pub async fn adopt(&self, store: &Store) {
+        let Ok(known) = registry::load(store) else {
+            return;
+        };
+        let projects: Vec<_> = known
+            .entries()
+            .filter(|p| !p.archived && known.presence(p) == (Presence::Here, false))
+            .filter_map(|p| Some((directory(p.root.as_deref()?).ok()?, p.id.clone())))
+            .collect();
+        let sockets = std::fs::read_dir(session::sockets());
+        let ids: Vec<_> = sockets
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|s| {
+                let id = s
+                    .file_name()
+                    .to_str()?
+                    .strip_prefix("oms-web-")?
+                    .to_string();
+                (id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())).then_some(id)
+            })
+            .collect();
+        let mut found = Vec::new();
+        for some in ids.chunks(8) {
+            let asked = together(some.iter().map(|id| Pane::running(id, &projects))).await;
+            found.extend(asked.into_iter().flatten());
+        }
+        found.sort_by_key(|(created, _)| *created);
+        let beyond = found.len().saturating_sub(MOST);
+        let mut all = self.live();
+        for (_, mut pane) in found.into_iter().skip(beyond) {
+            if pane.program == "shell" {
+                let shells = |p: &&Arc<Pane>| p.project == pane.project && p.program == "shell";
+                pane.slot = all.iter().filter(shells).count() as u8 + 1;
+            }
+            all.push(Arc::new(pane));
+        }
+    }
+
+    /// For the sidebar. These references are not terminal input handles.
+    pub(super) fn programs(&self) -> Vec<serde_json::Value> {
         self.live()
             .iter()
-            .filter(|p| p.program != "shell" && Arc::ptr_eq(&p.login, &login.id))
+            .filter(|p| p.program != "shell")
             .map(|p| json!({"project":p.project,"program":p.program,"reference":&p.id[..24]}))
             .collect()
     }
@@ -242,12 +299,12 @@ impl Panes {
         action: &Action,
     ) -> Done {
         authorised(server, login)?;
-        let mine = |p: &Pane| Arc::ptr_eq(&p.login, &login.id) && p.project == project;
+        let here = |p: &Pane| p.project == project;
         if matches!(action, Action::Shells {}) {
             let all = self.live();
             let mut shells: Vec<_> = all
                 .iter()
-                .filter(|p| mine(p) && p.program == "shell")
+                .filter(|p| here(p) && p.program == "shell")
                 .collect();
             shells.sort_by_key(|p| p.slot);
             let shells: Vec<_> = shells
@@ -257,7 +314,7 @@ impl Panes {
             return Ok((StatusCode::OK, json!({"result": "ok", "shells": shells})));
         }
         let ours = |p: &&Arc<Pane>| {
-            mine(p)
+            here(p)
                 && match action {
                     Action::Open { program, slot, .. } => {
                         p.program == *program && p.slot == slot.unwrap_or(1)
@@ -275,7 +332,8 @@ impl Panes {
                     | Action::Resize { pane, .. } => p.id == *pane,
                 }
         };
-        let found = || self.live().iter().find(ours).cloned();
+        // Of several of one CLI, the last.
+        let found = || self.live().iter().rev().find(ours).cloned();
         // Only a deliberate Start/Reconnect may probe the selected login. Page
         // restoration uses a saved reading and never launches a provider.
         if let Action::Open {
@@ -302,7 +360,8 @@ impl Panes {
                     .map_err(|e| conflict(&e.message))?;
             }
         }
-        let (pane, fresh) = match (found(), action) {
+        let another = matches!(action, Action::Open { fresh: true, .. });
+        let (pane, fresh) = match (found().filter(|_| !another), action) {
             (Some(pane), _) => (pane, false),
             (None, Action::Open { program, slot, .. }) => {
                 let _one = self
@@ -310,12 +369,12 @@ impl Panes {
                     .try_acquire()
                     .map_err(|_| Refusal::busy("another terminal is being opened"))?;
                 // It may have been the same one.
-                if let Some(pane) = found() {
+                if let Some(pane) = found().filter(|_| !another) {
                     (pane, false)
                 } else {
-                    if self.live().len() >= 12 {
+                    if self.live().len() >= MOST {
                         return Err(Refusal::busy(
-                            "12 terminals are open; exit one of them first",
+                            "48 terminals are open; exit one of them first",
                         ));
                     }
                     let slot = slot.unwrap_or(1);
@@ -338,7 +397,7 @@ impl Panes {
             let cfg = act::settings()?;
             if directory(&root)? != pane.directory
                 || !cfg.tmux
-                || cfg.resources.map(crate::session::policy_id) != pane.limits
+                || cfg.resources.map(session::policy_id) != pane.limits
             {
                 return Err(conflict(
                     "project or resource settings changed; check the terminal on the host",
@@ -354,7 +413,7 @@ impl Panes {
             }
         }
         if let Action::Close { pane: id, seq } = action {
-            // Only the pane we created. Check the recorded process again, and check the
+            // Only a pane that a web server created. Check the recorded process again, and check the
             // server on the socket in the very same tmux command that closes the pane.
             authorised(server, login)?;
             if !process::is_alive(&pane.server) {
@@ -534,6 +593,51 @@ impl Pane {
         Ok(())
     }
 
+    /// One that still runs, and when it was opened. Its server says by its own arguments that
+    /// a web server opened it, and with what; its folder must be that of a project.
+    async fn running(id: &str, projects: &[((u64, u64), String)]) -> Option<(u64, Self)> {
+        let format = "#{pid} #{session_created} #{pane_id}";
+        let mut args = vec!["list-panes", "-a", "-F", format, ";"];
+        args.extend(USAGE);
+        let said = tmux(id, Path::new("/"), args, Vec::new(), None)
+            .await
+            .ok()?;
+        let (one, usage) = said.split_once('\n')?;
+        let [pid, created, "%0"] = one.split(' ').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let server = process::identify(pid.parse().ok().filter(|n| *n > 0)?)?;
+        let line = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
+        let socket = format!("oms-web-{id}");
+        line.split('\0').find(|a| *a == socket)?;
+        let mut rest = line.split('\0').skip_while(|a| *a != "--web-pane").skip(1);
+        let mut program = rest.next()?;
+        let mut limits = None;
+        if program == "--expected-limits" {
+            limits = Some(rest.next()?.to_string());
+            program = rest.next()?;
+        }
+        if !matches!(program, "shell" | "claude" | "codex" | "agy") {
+            return None;
+        }
+        let directory = directory(Path::new(&format!("/proc/{pid}/cwd"))).ok()?;
+        let (_, project) = projects.iter().find(|(at, _)| *at == directory)?;
+        let pane = Self {
+            id: id.to_string(),
+            project: project.clone(),
+            program: program.to_string(),
+            slot: 1,
+            key_flags: key_flags(usage),
+            directory,
+            limits,
+            seq: AtomicU32::new(0),
+            turn: Mutex::default(),
+            // It may have ended meanwhile, and its number be that of another.
+            server: Some(server).filter(process::is_alive)?,
+        };
+        Some((created.parse().ok()?, pane))
+    }
+
     async fn open(
         server: &Server,
         login: &Known,
@@ -588,28 +692,15 @@ impl Pane {
             "--inside",
             "--web-pane",
         ];
-        let expected = cfg.resources.map(crate::session::policy_id);
+        let expected = cfg.resources.map(session::policy_id);
         if let Some(expected) = &expected {
             args.extend(["--expected-limits", expected])
         }
-        // Newer tmux renders keyboard control bytes as printable text unless
-        // -S is set. Ask the private server once, without a version guess or
-        // another process. Clipboard text stays on its guarded -p path.
-        args.extend([
-            program,
-            ";",
-            "list-commands",
-            "-F",
-            "#{command_list_usage}",
-            "paste-buffer",
-        ]);
+        args.extend([program, ";"]);
+        args.extend(USAGE);
         authorised(server, login)?;
         let started = tmux(&id, &root, args, Vec::new(), home).await?;
         let (identity, usage) = started.split_once('\n').unwrap_or((&started, ""));
-        let raw = usage
-            .strip_prefix("[-")
-            .and_then(|s| s.split_once(']'))
-            .is_some_and(|(flags, _)| flags.contains('S'));
         let server = identity
             .trim()
             .strip_suffix(" %0")
@@ -619,12 +710,11 @@ impl Pane {
             .ok_or_else(|| conflict("the terminal did not stay open"))?;
         Ok(Self {
             id,
-            login: login.id.clone(),
             project: project.to_string(),
             program: program.to_string(),
             slot,
             server,
-            key_flags: if raw { "-drS" } else { "-dr" },
+            key_flags: key_flags(usage),
             directory,
             limits: expected,
             seq: AtomicU32::new(0),
@@ -633,8 +723,27 @@ impl Pane {
     }
 }
 
+/// Newer tmux renders keyboard control bytes as printable text unless -S is set. Ask the
+/// private server once, without a version guess or another process. Clipboard text stays on
+/// its guarded -p path.
+const USAGE: [&str; 4] = [
+    "list-commands",
+    "-F",
+    "#{command_list_usage}",
+    "paste-buffer",
+];
+
+fn key_flags(usage: &str) -> &'static str {
+    let flags = usage.strip_prefix("[-").and_then(|s| s.split_once(']'));
+    if flags.is_some_and(|(flags, _)| flags.contains('S')) {
+        "-drS"
+    } else {
+        "-dr"
+    }
+}
+
 // A private server per terminal: even its paste buffer and environment are not
-// shared with the next login or with an existing Pi or personal tmux server.
+// shared with the next terminal or with an existing Pi or personal tmux server.
 async fn tmux(
     id: &str,
     root: &Path,

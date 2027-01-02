@@ -403,13 +403,17 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Whether a tmux socket is that of our server, as `tmux()` reaches it.
-pub fn is_ours(socket: &Path) -> bool {
+/// Where tmux has the sockets of this user.
+pub fn sockets() -> std::path::PathBuf {
     let dir = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty());
     let dir = Path::new(dir.as_deref().unwrap_or(OsStr::new("/tmp")));
-    let ours = dir.join(format!("tmux-{}", rustix::process::getuid().as_raw()));
+    dir.join(format!("tmux-{}", rustix::process::getuid().as_raw()))
+}
+
+/// Whether a tmux socket is that of our server, as `tmux()` reaches it.
+pub fn is_ours(socket: &Path) -> bool {
     let real = |p: &Path| std::fs::canonicalize(p).ok();
-    real(&ours.join("oms")).is_some_and(|o| real(socket) == Some(o))
+    real(&sockets().join("oms")).is_some_and(|o| real(socket) == Some(o))
 }
 
 fn in_our_tmux() -> bool {

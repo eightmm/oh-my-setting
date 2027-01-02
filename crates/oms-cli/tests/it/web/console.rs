@@ -585,7 +585,7 @@ fn a_shell_takes_each_line_once_and_nothing_typed_is_logged() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn a_pane_is_of_its_login_and_only_a_terminal_login_has_one() {
+fn a_pane_is_of_the_user_and_only_a_terminal_login_has_one() {
     let Some(desk) = Desk::new() else { return };
     let rig = &desk.rig;
     let web = terminals(rig);
@@ -596,24 +596,18 @@ fn a_pane_is_of_its_login_and_only_a_terminal_login_has_one() {
     typed(&web, &project, &mut mine, line);
     shows(&web, &project, &mine.id, secret);
 
+    // Another device of the user that may have terminals goes on in the same one.
     let other = another(rig, &web, &["--control", "--terminal"]);
-    let spy = json!({"text": "printf '<%s>\\n' spy"});
     let look = json!({"action": "view", "pane": mine.id});
-    // Before the other one has a pane of its own.
-    denied(&terminal(&other, &project, &look), secret);
-    denied(
-        &input(&other, &project, &mine.id, mine.seq, spy.clone()),
-        secret,
-    );
-    // And after.
-    let theirs = open(&other, &project);
-    assert_ne!(theirs.id, mine.id);
-    assert!(!theirs.screen.contains(secret), "{}", theirs.screen);
-    denied(&terminal(&other, &project, &look), secret);
-    denied(&input(&other, &project, &mine.id, mine.seq, spy), secret);
-    let after = screen(&web, &project, &mine.id);
-    assert_eq!(after.seq, mine.seq);
-    assert!(!after.screen.contains("spy"), "{}", after.screen);
+    let mut theirs = open(&other, &project);
+    assert_eq!((&theirs.id, theirs.seq), (&mine.id, mine.seq));
+    assert!(theirs.screen.contains(secret), "{}", theirs.screen);
+    let line = json!({"text": "printf '<%s>\\n' both"});
+    typed(&other, &project, &mut theirs, line.clone());
+    shows(&web, &project, &mine.id, "<both>");
+    // What was typed for the screen of before is refused, and never typed.
+    let late = input(&web, &project, &mine.id, mine.seq, line);
+    assert_eq!(late.status, 409, "{}", late.body);
 
     // Host reports need the same grant and an opaque server-issued id, never a path.
     let report = |who: &Web, headers: &str| {
@@ -726,14 +720,12 @@ fn control_alone_gives_no_terminal() {
     assert_eq!(got.status, 403, "{}", got.body);
 }
 
-#[cfg(target_os = "linux")]
-#[test]
-fn interactive_clis_need_a_current_plan_and_open_the_requested_program_only() {
-    let Some(desk) = Desk::new() else { return };
-    let rig = &desk.rig;
+const APPS: [&str; 3] = ["codex", "claude", "agy"];
+
+/// Apps that say their name and then wait for what is typed.
+fn apps(rig: &Rig) {
     fs::create_dir(rig.home.join("probe")).unwrap();
-    let programs = ["codex", "claude", "agy"];
-    for id in programs {
+    for id in APPS {
         let path = format!("bin/{id}");
         fs::rename(rig.home.join(&path), rig.home.join("probe").join(id)).unwrap();
         rig.program(
@@ -749,10 +741,90 @@ exec "$HOME/probe/$name" "$@"
 "#,
         );
     }
+}
+
+/// A restart of the web server loses no terminal: the next one has them all, for each login
+/// that may use terminals, and takes nothing that no web server opened.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_next_server_takes_over_the_terminals_that_still_run() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    apps(rig);
+    rig.json(&["status", "--json"]);
+    let web = terminals(rig);
+    let id = project(&web, rig);
+    let app = terminal(&web, &id, &json!({"action":"open","program":"claude"}));
+    assert_eq!(app.status, 200, "{}", app.body);
+    let app = app.json()["pane"].as_str().unwrap().to_string();
+    let first = open(&web, &id);
+    let mut second = slot(&web, &id, 3);
+    let line = json!({"text": "printf '<%s>\\n' from-before"});
+    typed(&web, &id, &mut second, line);
+    shows(&web, &id, &second.id, "<from-before>");
+    let pid = |id: &str| {
+        let asked = ["display-message", "-p", "#{pid} #{pane_pid}"];
+        text(&desk.tmux(&format!("oms-web-{id}"), &asked))
+    };
+    let before = [&app, &first.id, &second.id].map(|id| pid(id));
+    // One with such a name that no web server opened.
+    let decoy = format!("oms-web-{}", "d".repeat(32));
+    let made = desk.tmux(&decoy, &["new-session", "-d", "-s", "web", "exec cat"]);
+    assert!(made.status.success(), "{}", text(&made));
+    drop(web);
+
+    // A server without terminals says nothing of them.
+    let web = Web::acting(rig);
+    assert_eq!(web.get("/api/v1/overview").json()["programs"], json!([]));
+    drop(web);
+    let web = terminals(rig);
+    let shown = json!([{"project": id, "program": "claude", "reference": &app[..24]}]);
+    assert_eq!(web.get("/api/v1/overview").json()["programs"], shown);
+    let listed = shells(&web, &id);
+    let panes: Vec<_> = listed["shells"].as_array().unwrap().iter().collect();
+    assert_eq!(panes.len(), 2, "{listed}");
+    for shell in [&first, &second] {
+        assert!(panes.iter().any(|p| p["pane"] == shell.id), "{listed}");
+    }
+    shows(&web, &id, &second.id, "<from-before>");
+    for ask in [
+        json!({"action":"attach","program":"claude","reference":&app[..24]}),
+        json!({"action":"open","program":"claude"}),
+    ] {
+        assert_eq!(terminal(&web, &id, &ask).json()["pane"], app, "{ask}");
+    }
+    // It is the same one, and it still takes what is typed.
+    let mut second = screen(&web, &id, &second.id);
+    let line = json!({"text": "printf '<%s>\\n' after"});
+    typed(&web, &id, &mut second, line);
+    shows(&web, &id, &second.id, "<after>");
+    assert_eq!(before, [&app, &first.id, &second.id].map(|id| pid(id)));
+    // Another one only where one is asked for, and then the last is the one that opens.
+    let ask = json!({"action":"open","program":"claude","fresh":true});
+    let fresh = terminal(&web, &id, &ask).json()["pane"].clone();
+    assert_ne!(fresh, app);
+    let ask = json!({"action":"open","program":"claude"});
+    assert_eq!(terminal(&web, &id, &ask).json()["pane"], fresh);
+    let less = another(rig, &web, &["--control"]);
+    assert_eq!(less.get("/api/v1/overview").json()["programs"], json!([]));
+    let close = json!({"action": "close", "pane": first.id, "seq": 0});
+    assert_eq!(terminal(&web, &id, &close).json()["result"], "closed");
+    eventually("it has ended", || {
+        let socket = format!("oms-web-{}", first.id);
+        !desk.tmux(&socket, &["has-session"]).status.success()
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interactive_clis_need_a_current_plan_and_open_the_requested_program_only() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    apps(rig);
     let web = terminals(rig);
     let id = project(&web, rig);
     let start = |name| terminal(&web, &id, &json!({"action":"open","program":name}));
-    for name in programs {
+    for name in APPS {
         assert_eq!(start(name).status, 409);
     }
     assert_eq!(rig.read("calls"), "");
@@ -762,7 +834,7 @@ exec "$HOME/probe/$name" "$@"
     fs::write(&policy, "deny_providers=['codex']").unwrap();
     assert_eq!(start("codex").status, 409);
     fs::remove_file(&policy).unwrap();
-    for name in programs {
+    for name in APPS {
         let got = start(name);
         assert_eq!(got.status, 200, "{name}: {}", got.body);
         let body = got.json();
@@ -1128,7 +1200,7 @@ fn pty_view_type_resize_and_privacy() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn pty_type_allows_more_than_thirty_batches_and_enforces_owner() {
+fn pty_type_allows_more_than_thirty_batches_and_enforces_the_grant() {
     let Some(desk) = Desk::new() else { return };
     let rig = &desk.rig;
     let web = terminals(rig);
@@ -1148,33 +1220,6 @@ fn pty_type_allows_more_than_thirty_batches_and_enforces_owner() {
     shows_view(&web, &project, &mine.id, secret);
 
     // Another terminal login cannot view, type into, or resize this pane.
-    let other = another(rig, &web, &["--control", "--terminal"]);
-    let assert_other_denied = || {
-        denied(&view_raw(&other, &project, &mine.id), secret);
-        denied(
-            &pty_type_raw(&other, &project, &mine.id, mine.seq, "echo spy\r"),
-            secret,
-        );
-        denied(
-            &pty_resize_raw(&other, &project, &mine.id, mine.seq, 50, 20),
-            secret,
-        );
-    };
-    assert_other_denied();
-    let theirs = open(&other, &project);
-    assert_ne!(theirs.id, mine.id);
-    assert!(!view(&other, &project, &theirs.id).screen.contains(secret));
-    assert_other_denied();
-
-    let still = view(&web, &project, &mine.id);
-    assert_eq!(still.seq, mine.seq);
-    assert_eq!((still.cols, still.rows), (mine.cols, mine.rows));
-    assert!(
-        !strip_sgr(&still.screen).contains("spy"),
-        "{}",
-        still.screen
-    );
-
     // Logins without terminal permission get 403; unauthenticated gets 401.
     for flags in [&["--control"][..], &[]] {
         let less = another(rig, &web, flags);
@@ -1216,7 +1261,7 @@ fn listed(panes: &[(&str, u8)]) -> Value {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
+fn each_slot_is_a_shell_of_its_own_in_its_project() {
     let Some(desk) = Desk::new() else { return };
     let rig = &desk.rig;
     // Both projects must exist before the server takes its first snapshot.
@@ -1235,12 +1280,12 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
 
     // Opened out of order; none is slot 1.
     let mut second = slot(&web, &id, 2);
-    let last = slot(&web, &id, 12);
+    let last = slot(&web, &id, 48);
     let first = open(&web, &id);
     assert_ne!(first.id, second.id);
     assert_eq!(slot(&web, &id, 1).id, first.id);
     assert_eq!(slot(&web, &id, 2).id, second.id);
-    let mut all = listed(&[(&first.id, 1), (&second.id, 2), (&last.id, 12)]);
+    let mut all = listed(&[(&first.id, 1), (&second.id, 2), (&last.id, 48)]);
     let before = log();
     assert_eq!(shells(&web, &id), all);
     assert_eq!(log(), before);
@@ -1287,12 +1332,13 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
 
     for body in [
         json!({"action": "open", "program": "shell", "slot": 0}),
-        json!({"action": "open", "program": "shell", "slot": 13}),
+        json!({"action": "open", "program": "shell", "slot": 49}),
         json!({"action": "open", "program": "shell", "slot": 257}),
         json!({"action": "open", "program": "shell", "slot": -1}),
         json!({"action": "open", "program": "shell", "slot": 1.5}),
         json!({"action": "open", "program": "shell", "slot": "2"}),
         json!({"action": "open", "program": "shell", "slot": null}),
+        json!({"action": "open", "program": "shell", "fresh": true}),
         json!({"action": "open", "program": "codex", "slot": 1}),
         json!({"action": "open", "program": "claude", "slot": null}),
         json!({"action": "shells", "slot": 1}),
@@ -1306,7 +1352,7 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
     }
     assert_eq!(shells(&web, &id), all);
 
-    // Another project and another login see none of these.
+    // Another project has none of these, and another login all.
     let all_projects = web.read("/projects?all=1");
     let beside = all_projects["projects"]
         .as_array()
@@ -1321,11 +1367,8 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
     assert_ne!(there.id, second.id);
     assert_eq!(shells(&web, &beside), listed(&[(&there.id, 2)]));
     let other = another(rig, &web, &["--control", "--terminal"]);
-    assert_eq!(shells(&other, &id), listed(&[]));
-    let theirs = slot(&other, &id, 2);
-    assert_ne!(theirs.id, second.id);
-    assert_eq!(shells(&other, &id), listed(&[(&theirs.id, 2)]));
-    assert_eq!(shells(&web, &id), all);
+    assert_eq!(shells(&other, &id), all);
+    assert_eq!(slot(&other, &id, 2).id, second.id);
     let less = another(rig, &web, &["--control"]);
     let got = terminal(&less, &id, &json!({"action": "shells"}));
     assert_eq!(got.status, 403, "{}", got.body);
@@ -1333,7 +1376,6 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
 
     let close = json!({"action": "close", "pane": second.id, "seq": second.seq});
     assert_eq!(terminal(&less, &id, &close).status, 403);
-    assert_eq!(terminal(&other, &id, &close).status, 404);
     assert_eq!(terminal(&web, &beside, &close).status, 404);
     let stale = json!({"action": "close", "pane": second.id, "seq": 0});
     assert_eq!(terminal(&web, &id, &stale).status, 409);
@@ -1350,7 +1392,7 @@ fn each_slot_is_a_shell_of_its_own_and_only_its_owner_lists_it() {
     assert_eq!(closed.json()["pane"], second.id);
     assert!(closed.json().get("screen").is_none());
     eventually("the private shell really ended", || !alive());
-    let left = listed(&[(&first.id, 1), (&last.id, 12)]);
+    let left = listed(&[(&first.id, 1), (&last.id, 48)]);
     eventually("the ended shell is not listed", || {
         shells(&web, &id) == left
     });
@@ -1426,7 +1468,7 @@ fn history_is_plain_redacted_text_of_its_own_shell() {
     assert_eq!(view(&web, &project, &at.id).seq, at.seq);
 
     let other = another(rig, &web, &["--control", "--terminal"]);
-    denied(&history(&other, &project, &at.id), "early");
+    assert!(history(&other, &project, &at.id).body.contains("early"));
     denied(&history(&web, "p00000000", &at.id), "early");
     let less = another(rig, &web, &["--control"]);
     assert_eq!(history(&less, &project, &at.id).status, 403);
@@ -1572,9 +1614,7 @@ fn the_wheel_reaches_only_a_program_that_asks_for_it() {
         let body = scroll_body(&at.id, at.seq, lines, x, y);
         assert_eq!(terminal(&web, &project, &body).status, 400, "{body}");
     }
-    let other = another(rig, &web, &["--control", "--terminal"]);
     let spy = scroll_body(&at.id, at.seq, -1, 0, 0);
-    assert_eq!(terminal(&other, &project, &spy).status, 404);
     let less = another(rig, &web, &["--control"]);
     assert_eq!(terminal(&less, &project, &spy).status, 403);
     read(&mut at, "", "e");

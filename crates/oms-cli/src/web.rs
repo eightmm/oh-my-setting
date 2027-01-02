@@ -365,6 +365,9 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         gpu: Arc::new(Semaphore::new(1)),
         manager,
     });
+    if server.terminal {
+        server.consoles.adopt(&server.manager.store).await;
+    }
     let off = record.off();
     let work = async {
         // Other accounts can read what the browser is started with. Only on Linux the code
