@@ -1591,7 +1591,7 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
 .does > summary, p.does { display: grid; grid-template-columns: 18px fit-content(50%) minmax(0, 1fr) auto auto; align-items: center; gap: 0 8px; min-height: 30px; padding: 3px 8px; margin: 0 -8px; border-radius: 9px; }
 .does > summary { cursor: pointer; }
 .does > summary:hover, .does[open] > summary { background: var(--raise); }
-.does > :not(summary) { margin-left: 26px; }
+details.does > :not(summary) { margin-left: 26px; }
 .does .icon { width: 16px; height: 16px; }
 .does .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12.5px/20px var(--mono); }
 .does b { font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
