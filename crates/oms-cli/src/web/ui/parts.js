@@ -347,8 +347,8 @@ export function cliItem(app, number, select, active, menu) {
     onclick:select && (e => {
       if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button) return;
       e.preventDefault(); document.querySelector('#switcher:popover-open')?.hidePopover(); select();
-    }) }, shape ? glyph(shape, ` ${TONES[shape]} proj-session-dot`) : icon('terminal'), h('span.proj-session-title', null, number && `${number} · `, title),
-    (shell || title !== name) && h('small', null, shell ? tr('Shell', '셸') : name)),
+    }) }, shape ? glyph(shape, ` ${TONES[shape]} proj-session-dot`) : icon('terminal'), h('span.proj-session-title', null, number && `${number} · `, title,
+    (shell || title !== name) && h('span.doing', null, [shell ? tr('Shell', '셸') : name, state === 'working' && stateLabel(state)].filter(Boolean).join(' · ')))),
     menu && !shell && reference && h('button.session-more', {type:'button', title:label, 'aria-label':`${label}: ${title}`, 'aria-haspopup':'dialog',
       'aria-expanded':String(menu.id === href), onclick:e => menu(app, e.currentTarget, title)}, icon('more')));
 }

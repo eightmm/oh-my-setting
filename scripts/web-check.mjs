@@ -5333,7 +5333,7 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     const base = () => `http://127.0.0.1:${home.port}`, code = await home.up("--terminal"), t = await Tab.open(browser, base(), code), { page } = t, id = (await t.api("/projects")).projects[0].id;
     const names = { codex: "Codex", claude: "Claude Code", agy: "Antigravity" };
     const screen = page.locator("main .native-shell"), say = page.locator("main textarea[data-key=say]"), rows = page.locator(".side .proj-session[data-state]");
-    const list = async (of = rows) => (await of.evaluateAll((all) => all.map((a) => `${a.querySelector(".proj-session-title").textContent}|${a.dataset.state}`))).sort().join(", ");
+    const list = async (of = rows) => (await of.evaluateAll((all) => all.map((a) => `${a.querySelector(".proj-session-title").firstChild.data}|${a.dataset.state}`))).sort().join(", ");
     for (const [key, name] of Object.entries(names)) {
       await t.go(`#/project/${id}`); await page.locator(".side .proj-add").first().click({ force: true }); await page.locator("#desk").getByRole("button", { name, exact: true }).click();
       await page.getByRole("button", { name: `Start ${name}` }).click(); await t.until(`${name} answers`, async () => (await screen.innerText()).includes(`interactive ${key}`));
@@ -5343,6 +5343,7 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
       ok(`${name} takes a message of two lines as it is`, (await screen.innerText()).includes("got: first line") && await say.inputValue() === "", await screen.innerText());
     }
     await t.until("the menu says what each does", async () => (await list()).includes("Repair the till|working") && /first line\|working/.test(await list()) && /Plan \d+\|working/.test(await list()));
+    ok("and under its whole title which app it is", await rows.evaluateAll((all) => all.every((a) => /^(Codex|Claude Code|Antigravity) · working$/.test(a.querySelector(".doing").innerText) && a.querySelector(".proj-session-title").scrollWidth <= a.querySelector(".proj-session-title").clientWidth)));
     ok("the head of the page says it too", /working\s+Antigravity · /.test(await page.locator("main .standing").innerText()), await page.locator("main .standing").innerText());
     await screen.locator(".xterm-helper-textarea").focus(); const typing = () => say.evaluate((e) => e === document.activeElement);
     await page.keyboard.press("Control+Backquote"); ok("the keyboard alone leads out of the app", await typing());
