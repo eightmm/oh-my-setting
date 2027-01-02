@@ -741,15 +741,34 @@ pub(crate) async fn history_tree(cwd: &Path, head: &str) -> Result<(String, Stri
 /// The directory name of the repository, also from one of its linked worktrees,
 /// and where its objects are.
 pub async fn project(cwd: &Path) -> Option<(String, PathBuf)> {
-    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-    let common = git(cwd, &args, &[]).await.ok()?;
-    let common = PathBuf::from(common.strip_suffix('\n').unwrap_or(&common));
+    let (name, common, _) = project_roots(cwd).await?;
+    Some((name, common))
+}
+
+/// Keep the working tree separate from the common directory (linked worktrees).
+/// `--show-cdup` emits only ../ components, or no record at all in a bare repo.
+pub async fn project_roots(cwd: &Path) -> Option<(String, PathBuf, Option<PathBuf>)> {
+    let args = [
+        "rev-parse",
+        "--show-cdup",
+        "--path-format=absolute",
+        "--git-common-dir",
+    ];
+    let out = git(cwd, &args, &[]).await.ok()?;
+    let out = out.strip_suffix('\n')?;
+    let (root, common) = match out.split_once('\n') {
+        Some((up, common)) if up.trim_start_matches("../").is_empty() => {
+            (Some(cwd.join(up)), common)
+        }
+        _ => (None, out),
+    };
+    let common = PathBuf::from(common);
     let named = match common.file_name()?.to_str()? {
         ".git" => common.parent()?,
         _ => &common,
     };
     let name = named.file_name()?.to_str()?.to_string();
-    Some((name, common))
+    Some((name, common, root))
 }
 
 /// What is at a path below `root`. Behind a link there is nothing for Git.

@@ -951,12 +951,7 @@ impl Server {
                 {
                     return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
                 }
-                let project = workspace::project(cwd).await;
-                let project = project.map(|(name, common)| {
-                    let place = remote::place(&name, &common);
-                    (name, place)
-                });
-                let (project, place) = project.unwrap_or_default();
+                let (project, place) = project_place(cwd).await;
                 let one = p.machine.as_deref();
                 let detail = match one {
                     Some(name) => machines::detail(store, cfg, name, cwd).await?,
@@ -993,46 +988,29 @@ impl Server {
             }
             "machines.jobs" => {
                 let p: Mine = parse(params)?;
-                let ask = cluster::Ask {
-                    machine: p.machine.as_deref(),
-                    since: p.since_secs.unwrap_or(cluster::DAY),
-                    refresh: p.refresh,
-                    wait: WAIT,
-                    now: false,
-                };
-                let cfg = manager.machine_config()?;
-                if let Some(job) = p.log {
-                    let machine = ask
-                        .machine
-                        .filter(|_| !p.failed && p.since_secs.is_none())
-                        .ok_or_else(|| {
-                            Failure::invalid("log needs a machine and no job filters")
-                        })?;
-                    let text = cluster::logs(&manager.store, &cfg, machine, &job, WAIT).await?;
-                    json!({"clusters": [], "jobs": [], "text": text})
-                } else {
-                    let all = cluster::jobs(&manager.store, &cfg, &ask).await?;
-                    let text = all.lines(p.failed, 25).join("\n");
-                    json!({"clusters": all.clusters, "jobs": all.jobs, "text": text})
-                }
+                machines_jobs(
+                    manager,
+                    p.machine.as_deref(),
+                    p.log.as_deref(),
+                    p.failed,
+                    p.since_secs,
+                    p.refresh,
+                )
+                .await?
             }
             "machines.fit" => {
                 let cwd: String = parse(take(&mut params, "cwd").unwrap_or_default())?;
                 let machine: Option<String> =
                     parse(take(&mut params, "machine").unwrap_or_default())?;
                 let refresh = take_opt(&mut params, "refresh")?;
-                let want: cluster::Want = parse(params)?;
-                let (store, cfg) = (&manager.store, &manager.machine_config()?);
-                let ask = cluster::Ask {
-                    machine: machine.as_deref(),
-                    since: cluster::DAY,
-                    refresh: refresh.unwrap_or(false),
-                    wait: WAIT,
-                    now: false,
-                };
-                let all = cluster::fit(store, cfg, Path::new(&cwd), &want, &ask).await?;
-                let text = cluster::verdicts(&want, &all).join("\n");
-                json!({"machines": all, "text": text})
+                machines_fit(
+                    manager,
+                    &cwd,
+                    machine.as_deref(),
+                    parse(params)?,
+                    refresh.unwrap_or(false),
+                )
+                .await?
             }
             "history.list" => json!(manager.history_list(&parse::<Place>(params)?.cwd).await?),
             "history.keep" => {
@@ -1095,6 +1073,69 @@ impl Server {
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
     }
+}
+
+pub async fn project_place(cwd: &Path) -> (String, String) {
+    workspace::project(cwd)
+        .await
+        .map(|(name, common)| {
+            let place = remote::place(&name, &common);
+            (name, place)
+        })
+        .unwrap_or_default()
+}
+
+/// Keep the full structured result. Only the unfiltered model overview is short.
+pub async fn machines_jobs(
+    manager: &Manager,
+    machine: Option<&str>,
+    log: Option<&str>,
+    failed: bool,
+    since_secs: Option<i64>,
+    refresh: bool,
+) -> Result<Value> {
+    let cfg = manager.machine_config()?;
+    if let Some(job) = log {
+        let name = machine
+            .filter(|_| !failed && since_secs.is_none())
+            .ok_or_else(|| Failure::invalid("log needs a machine and no job filters"))?;
+        let text = cluster::logs(&manager.store, &cfg, name, job, WAIT).await?;
+        return Ok(json!({"clusters": [], "jobs": [], "text": text}));
+    }
+    let ask = cluster::Ask {
+        machine,
+        since: since_secs.unwrap_or(cluster::DAY),
+        refresh,
+        wait: WAIT,
+        now: false,
+    };
+    let all = cluster::jobs(&manager.store, &cfg, &ask).await?;
+    let overview = machine.is_none() && !failed && since_secs.is_none();
+    let mut text = all.lines(failed, if overview { 4 } else { 25 }).join("\n");
+    if overview && all.jobs.len() > 4 {
+        text.push_str("; specify machine for details");
+    }
+    Ok(json!({"clusters": all.clusters, "jobs": all.jobs, "text": text}))
+}
+
+pub async fn machines_fit(
+    manager: &Manager,
+    cwd: &str,
+    machine: Option<&str>,
+    want: cluster::Want,
+    refresh: bool,
+) -> Result<Value> {
+    let cfg = manager.machine_config()?;
+    let ask = cluster::Ask {
+        machine,
+        since: cluster::DAY,
+        refresh,
+        wait: WAIT,
+        now: false,
+    };
+    let all = cluster::fit(&manager.store, &cfg, Path::new(cwd), &want, &ask).await?;
+    let text = cluster::verdicts(&want, &all).join("\n");
+    Ok(json!({"machines": all, "text": text}))
 }
 
 pub async fn recall(

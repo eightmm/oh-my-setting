@@ -3,7 +3,6 @@
 use crate::{one_of, stop_signal};
 use clap::{Args, Subcommand};
 use oms_core::{
-    cluster,
     config::{Config, Paths},
     history, machines, memory, remote, rpc,
     runs::{Manager, Report, Task},
@@ -12,15 +11,11 @@ use oms_core::{
     types::{Action, Failure, JobRequest, Mode, Profile, Result, RunRecord, RunRequest, RunStatus},
 };
 use serde_json::{Map, Value, json};
-use std::{
-    collections::BTreeSet, io::Read, path::Path, process::ExitCode, sync::Arc, time::Duration,
-};
+use std::{collections::BTreeSet, io::Read, path::Path, process::ExitCode, sync::Arc};
 
 pub(crate) use oms_core::{blocking, rpc::report as group_view};
 /// Maximum JSON batch specification size read from a file or stdin.
 const MAX_BATCH_SPEC: u64 = 256 * 1024;
-/// Wait bound for Slurm cluster reads.
-const CLUSTER_WAIT: Duration = Duration::from_secs(15);
 
 /// Build a shell line from command arguments (single arg is passed verbatim).
 pub fn run_command_line(command: &[String]) -> String {
@@ -107,7 +102,7 @@ pub async fn machines_status(
         return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
     }
     let cwd_path = Path::new(cwd);
-    let (project, place) = workspace::project_place(cwd_path).await;
+    let (project, place) = rpc::project_place(cwd_path).await;
     let detail = match machine {
         Some(name) => machines::detail(&manager.store, &cfg, name, cwd_path).await?,
         None => Vec::new(),
@@ -133,73 +128,6 @@ pub async fn machines_status(
     let here = machines::here(&cfg, &project).filter(|_| machine.is_none());
     let text = machines::text(&all, &detail, &rows, here);
     Ok(json!({"machines": all, "work": rows, "text": text, "again_secs": null}))
-}
-
-mod workspace {
-    use oms_core::{remote, workspace};
-    use std::path::Path;
-
-    pub(super) async fn project_place(cwd: &Path) -> (String, String) {
-        workspace::project(cwd)
-            .await
-            .map(|(name, common)| {
-                let place = remote::place(&name, &common);
-                (name, place)
-            })
-            .unwrap_or_default()
-    }
-}
-
-/// Read-only view of Slurm jobs or a single job's log across registered clusters.
-pub async fn machines_jobs(
-    manager: &Manager,
-    machine: Option<&str>,
-    log: Option<&str>,
-    failed: bool,
-    since_secs: Option<i64>,
-    refresh: bool,
-) -> Result<Value> {
-    let cfg = Config::for_machines(&Paths::from_env()?)?;
-    let ask = cluster::Ask {
-        machine,
-        since: since_secs.unwrap_or(cluster::DAY),
-        refresh,
-        wait: CLUSTER_WAIT,
-        now: false,
-    };
-    if let Some(job) = log {
-        let name = ask
-            .machine
-            .filter(|_| !failed && since_secs.is_none())
-            .ok_or_else(|| Failure::invalid("log needs a machine and no job filters"))?;
-        let text = cluster::logs(&manager.store, &cfg, name, job, CLUSTER_WAIT).await?;
-        Ok(json!({"clusters": [], "jobs": [], "text": text}))
-    } else {
-        let all = cluster::jobs(&manager.store, &cfg, &ask).await?;
-        let text = all.lines(failed, 25).join("\n");
-        Ok(json!({"clusters": all.clusters, "jobs": all.jobs, "text": text}))
-    }
-}
-
-/// Evaluate which registered machines fit the requested compute requirements.
-pub async fn machines_fit(
-    manager: &Manager,
-    cwd: &str,
-    machine: Option<&str>,
-    want: cluster::Want,
-    refresh: bool,
-) -> Result<Value> {
-    let cfg = Config::for_machines(&Paths::from_env()?)?;
-    let ask = cluster::Ask {
-        machine,
-        since: cluster::DAY,
-        refresh,
-        wait: CLUSTER_WAIT,
-        now: false,
-    };
-    let all = cluster::fit(&manager.store, &cfg, Path::new(cwd), &want, &ask).await?;
-    let text = cluster::verdicts(&want, &all).join("\n");
-    Ok(json!({"machines": all, "text": text}))
 }
 
 /// Return one schedule and all of its fires.

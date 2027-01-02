@@ -5529,6 +5529,12 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
     assert!(current());
     let calls = rig.read("history-git");
     assert!(calls.lines().count() <= 3, "{calls}");
+    rig.put("history-git", "");
+    rig.put("repo/ordinary", "new\n");
+    assert!(!current());
+    let calls = rig.read("history-git");
+    assert!(calls.lines().count() <= 2, "{calls}");
+    fs::remove_file(rig.repo.join("ordinary")).unwrap();
     let path = rig.repo.join("a.txt");
     let original = fs::read(&path).unwrap();
     fs::write(&path, "staged").unwrap();
@@ -5672,18 +5678,23 @@ fn named_results_come_back_and_their_copy_waits() {
         "HEAD",
     ]);
     fs::copy(rig.repo.join(".gitignore"), linked.join(".gitignore")).unwrap();
-    let sees = || {
+    let nested = linked.join("nested\nfolder/sub");
+    fs::create_dir_all(&nested).unwrap();
+    let sees = |from: &std::path::Path| {
         out(&rig
             .command()
-            .current_dir(&linked)
+            .current_dir(from)
             .arg("machines")
             .output()
             .unwrap())
         .contains("(the files here now)")
     };
-    assert!(sees());
+    assert!(sees(&linked) && sees(&nested));
+    fs::write(linked.join("extra"), "new\n").unwrap();
+    assert!(!sees(&nested) && current());
+    fs::remove_file(linked.join("extra")).unwrap();
     fs::write(linked.join("a.txt"), "linked edit\n").unwrap();
-    assert!(!sees());
+    assert!(!sees(&linked) && !sees(&nested));
     assert!(current());
     let other = rig.home.join("other");
     rig.git(&["init", "-q", other.to_str().unwrap()]);
@@ -6807,6 +6818,12 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
             mine["text"].as_str().unwrap().contains("down: unreachable"),
             "{mine}"
         );
+        let text = mine["text"].as_str().unwrap();
+        assert!(
+            text.contains("and 4 more") && text.contains("machine"),
+            "{text}"
+        );
+        assert_eq!(mine["jobs"].as_array().unwrap().len(), 8);
     }
     drop(server);
     assert_eq!(
