@@ -763,7 +763,7 @@ function frame() {
       text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": tr(`${over.inbox_total} waiting`, `결정 필요 ${over.inbox_total}건`) }, over.inbox_total) : null)));
   if (talks) projects.prepend(links("div.pages"));
   const find = h("button.quick-open", { type: "button", onclick: jump, title: `${tr("Quick switch")} · Ctrl/⌘ K`, "aria-label": tr("Quick switch"), "aria-keyshortcuts": "Control+k Meta+k" },
-    icon("search"), !collapsed && h("span", null, tr("Quick switch")), !collapsed && !compact.matches && h("kbd", null, "Ctrl / ⌘ K"));
+    icon("search"), !collapsed && h("span", null, tr("Quick switch")), !collapsed && !compact.matches && h("kbd", null, /^Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"));
   if (compact.matches) projects.prepend(find);
   return [
     h("div.side", { id: "side-nav" },
@@ -788,7 +788,7 @@ function frame() {
       !compact.matches && find,
       links("nav.links", { "aria-label": tr("Main", "주 메뉴") }),
       projects,
-      h("details.menu", null, h("summary", { "aria-label": tr("Settings"), title: collapsed ? tr("Settings") : null }, icon("more"), h("span", null, tr("Settings"))),
+      h("details.menu", null, h("summary", { "aria-label": tr("Settings"), title: collapsed ? tr("Settings") : null }, icon("adjust"), h("span", null, tr("Settings"))),
         h("div.tail", null,
           h("label", null, h("span", null, tr("Theme")), h("select", { "aria-label": tr("Theme"), onchange: (e) => setTheme(e.target.value) },
             [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, tr(word))))),

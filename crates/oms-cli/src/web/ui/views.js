@@ -215,17 +215,16 @@ function mix(groups, total) {
     rows.push({ key: tr(`Other (${rest.length})`, `기타 (${rest.length})`), runs: rest.reduce((n, g) => n + g.runs, 0) });
   }
   let offset = 0;
-  const arcs = rows.map(({ runs }) => {
-    const arc = svg("circle", { cx: 50, cy: 50, r: 43, pathLength: total,
-      "stroke-dasharray": `${runs} ${total}`, "stroke-dashoffset": -offset });
+  const parts = rows.map(({ runs }) => {
+    const bar = svg("rect", { x: offset, width: runs, height: 1 });
     offset += runs;
-    return arc;
+    return bar;
   });
   return h("a.run-mix", { href: "#/usage" },
-    h("span.run-ring", null, svg("svg", { viewBox: "0 0 100 100", "aria-hidden": "true" }, ...arcs), h("b", null, short(total))),
-    h("div", null, h("h3", null, tr("Worker runs · 7 days", "워커 실행 · 최근 7일")),
-      h("ul", { "aria-label": tr("Recorded runs that ended, by provider", "제공자별 종료된 실행 기록") }, rows.map(({ key, runs }) =>
-        h("li", null, h("span", null, known(key)), h("b", null, count(runs)))))));
+    h("h3", null, tr("Worker runs · 7 days", "워커 실행 · 최근 7일"), h("b.run-total", null, short(total))),
+    svg("svg", { class: "run-bar", viewBox: `0 0 ${total} 1`, preserveAspectRatio: "none", "aria-hidden": "true" }, ...parts),
+    h("ul", { "aria-label": tr("Recorded runs that ended, by provider", "제공자별 종료된 실행 기록") }, rows.map(({ key, runs }) =>
+        h("li", null, h("span", null, known(key)), h("b", null, count(runs))))));
 }
 
 /// What the runs of all providers used together. What no run reported is unknown, not none.
@@ -407,11 +406,14 @@ function signIns() {
   update();
 }
 
-/// What is left of each plan and what a week used, above everything else on the main page.
+/// What is left of each plan and what a week used: one panel above everything else on the main page.
 export function remaining(chart = false) {
+  if (chart) return h("section.quota", { "data-key": "quota" },
+    h("div.title", null, h("h2", null, tr("Usage", "사용량")), h("small.quiet", null, tr("Left in your plans", "남은 구독 한도")), h("a.resource-page", { href: "#/usage" }, tr("Details", "자세히"))),
+    part(use(PLANS), data => h("div.usage-panel", null, balances(data, true), data.summary.groups && spent(data.summary.groups, true))));
   return h("section.quota", { "data-key": "quota" },
     h("div.title", null, h("h2", null, tr("Left in your plans", "남은 구독 한도")), h("a.resource-page", { href: "#/usage" }, tr("Usage"))),
-    part(use(PLANS), data => [balances(data, chart), h("div.week", null, data.summary.groups && spent(data.summary.groups, chart))]));
+    part(use(PLANS), data => [balances(data), h("div.week", null, data.summary.groups && spent(data.summary.groups))]));
 }
 
 
