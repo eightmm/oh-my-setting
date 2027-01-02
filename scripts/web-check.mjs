@@ -783,8 +783,8 @@ esac
     await t.page.route("**/api/v1/usage*plans=1", (r) => r.fulfill({ json: { plans, unreported: [], summary: { groups, since: now - 604800, quota: [] } } }));
     await t.go("#/");
     await t.says(/a-cluster: partition old is closed; n4 is down/, "what of a cluster is out of service");
-    await t.until("weekly chart shows recorded runs, not tokens", async () => (await t.page.locator(".run-ring").textContent()) === "36");
-    ok("three provider segments", await t.page.locator(".run-ring circle").count() === 3);
+    await t.until("weekly chart shows recorded runs, not tokens", async () => (await t.page.locator(".run-total").textContent()) === "36");
+    ok("three provider segments", await t.page.locator(".run-bar rect").count() === 3);
     const cards = t.page.locator(".home .logins .login");
     const agyCard = cards.filter({ hasText: "agy" });
     ok("overview caps each plan without manufacturing weekly usage", await cards.evaluateAll((els) => els.length === 4 && els.every((e) => e.querySelectorAll('.window').length <= 2)) && await cards.filter({ hasText: "monthly" }).count() === 1);

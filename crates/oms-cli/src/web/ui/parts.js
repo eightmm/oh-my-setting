@@ -1,5 +1,5 @@
 // Pieces that several views share.
-import { age, apart, clean, count, h, icon, known, now, short, some, span, stamp, when } from "./dom.js";
+import { age, apart, clean, count, h, icon, known, now, short, some, span, stamp, svg, when } from "./dom.js";
 import { refresh, use } from "./api.js";
 import { pinned, projectStyle, searchText, sheet, tr, unread } from "./desk.js";
 
@@ -602,7 +602,7 @@ export const failWhy = (why) => tr(why, why.replace(/(^| with )exit code (\d+)$/
 /// What Slurm shows of a job, or what OMS says since it was asked to cancel it.
 export const slurmState = (state) => tr(clean(known(state)), clean(known(state)).replace(/^cancel requested; (?:Slurm still shows (.+)|nobody could check yet)$/, (_, now) => `취소 요청됨 · ${now ? `Slurm 상태 ${now}` : "아직 확인하지 못함"}`));
 /// A limit is named by its length.
-export const limitName = (name) => tr(name, name.replace(/(^|-)(?:weekly|(\d+)([hd]))(?=$| )/i, (_, dash, n, unit) => (dash && " ") + (n ? n + (unit === "h" ? "시간" : "일") : "주간")));
+export const limitName = (name) => tr(name, name.replace(/(^|-|(?<=· ))(?:weekly|(\d+)([hd]))(?=$| )/i, (_, dash, n, unit) => (dash && " ") + (n ? n + (unit === "h" ? "시간" : "일") : "주간")));
 /// What OMS started on other machines, as it last heard, with the reason where one waits or failed.
 const jobRow = (j, project) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
   lead: tile(j.project_id), text: h("b", null, jobName(j)),
@@ -808,6 +808,13 @@ function remains(q) {
 }
 const gauge = (q, left) => left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": tr(`${q.login} ${q.window}, left`, `${q.login} ${limitName(q.window)} 잔여량`) });
 
+/// The limit of a login that runs out first, as a ring. The lines beside it say the same in words.
+function planRing({ left, words }) {
+  const arc = (kind, length) => svg("circle", { class: kind, cx: 22, cy: 22, r: 18.5, pathLength: 100, "stroke-dasharray": `${length} 200` });
+  return h("span.plan-ring", { "aria-hidden": "true", class: left === null ? "" : left < 15 ? "bad" : left < 35 ? "warn" : "" },
+    svg("svg", { viewBox: "0 0 44 44" }, arc("track", 200), ...(left > 0 ? [arc("arc", Math.max(1, left))] : [])), h("b", null, left === null ? "?" : words));
+}
+
 /// A reading as old as this says when it was made.
 const STALE = 1800;
 /// The plans of one login, a line each. The one with the least left comes first.
@@ -831,12 +838,12 @@ function login(name, plans, compact = false) {
       onclick: () => sheet(tr("All plan limits", "전체 구독 한도"), planDetail(name, { plans })) }, hidden.length ? `+${hidden.length}` : icon("expand"))),
     rows.map(({ q, over, reset, left, words }) => h("div.window", { "data-key": q.window, title: reset === null ? tr("no reset known", "초기화 시각 미상")
       : `${over ? tr("reset", "초기화 시각 지남") : tr("resets", "초기화 예정")} ${stamp(reset).slice(0, 16)}` },
-      h("span.name", { title: q.window }, limitName(q.window)), gauge(q, left) || h("span"), h("span.num", null, left === null ? tr("unknown", "미확인") : words), h("span.age", null, reset !== null && !over && age(reset)))));
+      h("span.name", { title: q.window }, limitName(q.window)), gauge(q, left) || h("span"), h("span.plan-left", null, h("span.num", null, left === null ? tr("unknown", "미확인") : words), h("span.age", null, reset !== null && !over && age(reset))))), compact && planRing(all[0]));
 }
 
 export function planDetail(name, data, error) {
   const rows = data?.plans?.filter(q => q.login === name);
-  return h("div", { "data-plan": name },
+  return h("div.plan-sheet", { "data-plan": name },
     error && note("warn", tr("Could not refresh: ", "새로고침 실패: "), error.message),
     rows?.length ? login(name, rows) : empty(tr(`Remaining quota unknown: ${name}.`, `남은 한도 미확인: ${name}.`)));
 }
