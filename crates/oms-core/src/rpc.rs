@@ -340,7 +340,7 @@ impl From<Failure> for Fault {
 }
 
 /// A group as clients see it, its runs as `view` shows them.
-fn report(report: &Report) -> Value {
+pub fn report(report: &Report) -> Value {
     let mut group = serde_json::to_value(&report.group).unwrap_or_default();
     if let Some(map) = group.as_object_mut() {
         map.remove("owner");
@@ -1078,33 +1078,51 @@ impl Server {
     }
 }
 
+pub async fn recall(
+    manager: &Manager,
+    cwd: &str,
+    query: Option<String>,
+    prefer: Option<String>,
+    obsolete: bool,
+    most: usize,
+) -> Result<Value> {
+    let fill = prefer.is_some();
+    let query = prefer.or(query);
+    let mut notes = in_memory(manager, cwd, move |store, place| {
+        memory::ranked(store, place, query.as_deref(), obsolete, fill)
+    })
+    .await?;
+    memory::recheck(Path::new(cwd), &mut notes, fill && !obsolete).await;
+    let (scores, mut found): (Vec<_>, Vec<_>) = notes.into_iter().unzip();
+    let now = crate::now();
+    let text = memory::lines_at(&found, most, NOTES, now);
+    found.truncate(most);
+    let assessments = found
+        .iter()
+        .zip(scores)
+        .map(|(n, r)| {
+            (
+                n.id.clone(),
+                json!({"confidence": n.confidence(now), "relevance": r}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    Ok(json!({"entries": found, "text": text, "assessments": assessments}))
+}
+
 async fn memory_call(manager: &Manager, method: &str, mut params: Value) -> RpcResult {
     Ok(match method {
         "memory.recall" => {
             let p: Recall = parse(params)?;
-            let fill = p.prefer.is_some();
-            let query = p.prefer.or(p.query);
-            let mut notes = in_memory(manager, &p.cwd, move |store, place| {
-                memory::ranked(store, place, query.as_deref(), p.obsolete, fill)
-            })
-            .await?;
-            memory::recheck(Path::new(&p.cwd), &mut notes, fill && !p.obsolete).await;
-            let (scores, mut found): (Vec<_>, Vec<_>) = notes.into_iter().unzip();
-            let most = p.limit.unwrap_or(200);
-            let now = crate::now();
-            let text = memory::lines_at(&found, most, NOTES, now);
-            found.truncate(most);
-            let assessments = found
-                .iter()
-                .zip(scores)
-                .map(|(n, r)| {
-                    (
-                        n.id.clone(),
-                        json!({"confidence": n.confidence(now), "relevance": r}),
-                    )
-                })
-                .collect::<serde_json::Map<_, _>>();
-            json!({"entries": found, "text": text, "assessments": assessments})
+            recall(
+                manager,
+                &p.cwd,
+                p.query,
+                p.prefer,
+                p.obsolete,
+                p.limit.unwrap_or(200),
+            )
+            .await?
         }
         "memory.save" => {
             // Keep Save's strict unknown-field check: the caller cannot supply a commit.
@@ -1123,34 +1141,46 @@ async fn memory_call(manager: &Manager, method: &str, mut params: Value) -> RpcR
                     ));
                 }
             };
-            let note: memory::Save = parse(params)?;
-            let path = std::path::PathBuf::from(&cwd);
-            let (entry, known, similar) = in_memory(manager, &cwd, move |store, place| {
-                let run = citation
-                    .map(|(id, session)| memory::citation(store, &path, &session, &id))
-                    .transpose()?;
-                let (entry, known) = memory::save_with_run(store, place, note, run.as_ref())?;
-                // Only a hint: a note that was kept is never reported as failed.
-                let similar = if known {
-                    vec![]
-                } else {
-                    memory::similar(store, place, &entry).unwrap_or_default()
-                };
-                Ok((entry, known, similar))
-            })
-            .await?;
-            json!({"entry": entry, "known": known, "similar": similar})
+            save_note(manager, &cwd, parse(params)?, citation).await?
         }
         "memory.forget" => {
             let p: Forget = parse(params)?;
-            let entry = in_memory(manager, &p.cwd, move |store, place| {
-                memory::forget(store, place, &p.id, p.delete)
-            })
-            .await?;
-            json!({"entry": entry})
+            forget_note(manager, &p.cwd, p.id, p.delete).await?
         }
         _ => unreachable!(),
     })
+}
+
+pub async fn save_note(
+    manager: &Manager,
+    cwd: &str,
+    note: memory::Save,
+    citation: Option<(String, String)>,
+) -> Result<Value> {
+    let path = std::path::PathBuf::from(cwd);
+    let (entry, known, similar) = in_memory(manager, cwd, move |store, place| {
+        let run = citation
+            .map(|(id, session)| memory::citation(store, &path, &session, &id))
+            .transpose()?;
+        let (entry, known) = memory::save_with_run(store, place, note, run.as_ref())?;
+        // Only a hint: a note that was kept is never reported as failed.
+        let similar = if known {
+            vec![]
+        } else {
+            memory::similar(store, place, &entry).unwrap_or_default()
+        };
+        Ok((entry, known, similar))
+    })
+    .await?;
+    Ok(json!({"entry": entry, "known": known, "similar": similar}))
+}
+
+pub async fn forget_note(manager: &Manager, cwd: &str, id: String, delete: bool) -> Result<Value> {
+    let entry = in_memory(manager, cwd, move |store, place| {
+        memory::forget(store, place, &id, delete)
+    })
+    .await?;
+    Ok(json!({"entry": entry}))
 }
 
 impl Server {

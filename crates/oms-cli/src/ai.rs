@@ -9,56 +9,18 @@ use oms_core::{
     runs::{Manager, Report, Task},
     schedule, scrub,
     store::{PAGE, Store},
-    types::{
-        Action, Failure, FailureKind, JobRequest, Mode, Profile, Result, RunRecord, RunRequest,
-        RunStatus,
-    },
+    types::{Action, Failure, JobRequest, Mode, Profile, Result, RunRecord, RunRequest, RunStatus},
 };
 use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeSet, io::Read, path::Path, process::ExitCode, sync::Arc, time::Duration,
 };
 
-/// UTF-8 byte budget for formatted memory recall lines.
-const NOTES_BUDGET: usize = 4000;
+pub(crate) use oms_core::{blocking, rpc::report as group_view};
 /// Maximum JSON batch specification size read from a file or stdin.
 const MAX_BATCH_SPEC: u64 = 256 * 1024;
 /// Wait bound for Slurm cluster reads.
 const CLUSTER_WAIT: Duration = Duration::from_secs(15);
-
-pub(crate) async fn blocking<T: Send + 'static>(
-    work: impl FnOnce() -> Result<T> + Send + 'static,
-) -> Result<T> {
-    tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?
-}
-
-pub(crate) async fn with_store<T: Send + 'static>(
-    manager: &Manager,
-    work: impl FnOnce(&Store) -> Result<T> + Send + 'static,
-) -> Result<T> {
-    let store = manager.store.clone();
-    blocking(move || work(&store)).await
-}
-
-/// Group report view matching `oms serve`, with internal fields removed.
-pub fn group_view(report: &Report) -> Value {
-    let mut group = serde_json::to_value(&report.group).unwrap_or_default();
-    if let Some(map) = group.as_object_mut() {
-        map.remove("owner");
-        map.remove("retry_key");
-        if let Some(combined) = map.get_mut("combined").and_then(Value::as_object_mut) {
-            combined.remove("result_tree");
-        }
-    }
-    let runs: Vec<Value> = report.runs.iter().map(rpc::view).collect();
-    json!({
-        "group": group,
-        "runs": runs,
-        "comparison": report.comparison,
-    })
-}
 
 /// Build a shell line from command arguments (single arg is passed verbatim).
 pub fn run_command_line(command: &[String]) -> String {
@@ -78,30 +40,7 @@ pub async fn memory_recall(
     obsolete: bool,
     limit: usize,
 ) -> Result<Value> {
-    let place = memory::Place::of(Path::new(cwd)).await;
-    let fill = prefer.is_some();
-    let q = prefer.or(query);
-    let mut notes = with_store(manager, move |store| {
-        memory::ranked(store, &place, q.as_deref(), obsolete, fill)
-    })
-    .await?;
-    memory::recheck(Path::new(cwd), &mut notes, fill && !obsolete).await;
-    let (scores, mut found): (Vec<_>, Vec<_>) = notes.into_iter().unzip();
-    let most = limit.clamp(1, 200);
-    let now = oms_core::now();
-    let text = memory::lines_at(&found, most, NOTES_BUDGET, now);
-    found.truncate(most);
-    let assessments: Map<String, Value> = found
-        .iter()
-        .zip(scores)
-        .map(|(n, r)| {
-            (
-                n.id.clone(),
-                json!({"confidence": n.confidence(now), "relevance": r}),
-            )
-        })
-        .collect();
-    Ok(json!({"entries": found, "text": text, "assessments": assessments}))
+    rpc::recall(manager, cwd, query, prefer, obsolete, limit.clamp(1, 200)).await
 }
 
 /// Save a memory note from a non-interactive AI caller.
@@ -130,33 +69,12 @@ pub async fn memory_save(
             ));
         }
     };
-    let place = memory::Place::of(Path::new(cwd)).await;
-    let path = std::path::PathBuf::from(cwd);
-    let (entry, known, similar) = with_store(manager, move |store| {
-        let run = citation
-            .map(|(id, session)| memory::citation(store, &path, &session, &id))
-            .transpose()?;
-        let (entry, known) = memory::save_with_run(store, &place, note, run.as_ref())?;
-        let similar = if known {
-            vec![]
-        } else {
-            memory::similar(store, &place, &entry).unwrap_or_default()
-        };
-        Ok((entry, known, similar))
-    })
-    .await?;
-    Ok(json!({"entry": entry, "known": known, "similar": similar}))
+    rpc::save_note(manager, cwd, note, citation).await
 }
 
 /// Retire (never hard-delete) an inferred note visible from `cwd`.
 pub async fn memory_forget(manager: &Manager, cwd: &str, id: &str) -> Result<Value> {
-    let place = memory::Place::of(Path::new(cwd)).await;
-    let id = id.to_string();
-    let entry = with_store(manager, move |store| {
-        memory::forget(store, &place, &id, false)
-    })
-    .await?;
-    Ok(json!({"entry": entry}))
+    rpc::forget_note(manager, cwd, id.to_string(), false).await
 }
 
 /// Schedule one-shot read-only agent work from a non-interactive caller.
