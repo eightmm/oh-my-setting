@@ -5433,6 +5433,9 @@ esac
     const back = (what) => page.locator(what).first().evaluate((e) => getComputedStyle(e).backgroundColor);
     ok('the page one is on stands out', await back('.links a[aria-current]') !== await back('.links a:not([aria-current])'));
     const icon = await page.locator('.links a[aria-current] > .icon').evaluate((e) => [getComputedStyle(e).color, getComputedStyle(e.parentElement).color]); ok('with its sign', icon[0] === icon[1], icon.join(' '));
+    // On the page of a project another rule takes that colour away.
+    await t.go(`#/project/${(await t.api('/projects')).projects[0].id}`); await page.locator('.proj-link[aria-current=page]').first().waitFor();
+    const ground = await back('.links a[aria-current]'); ok('also where a project is open', !/, 0\)$/.test(ground), ground);
     await t.go('#/projects'); await page.locator('.choice button').first().waitFor();
     ok('so does the chosen filter', await back('.choice [aria-pressed=true]') !== await back('.choice [aria-pressed=false]'));
     return [home];

@@ -387,7 +387,7 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .settings-list select { flex: 0 1 auto; min-width: 0; max-width: 62%; border-color: transparent; background-color: transparent; color: var(--dim); text-align: right; text-align-last: right; }
 .settings-list p, .settings-list [data-key=notices] > :not(label) { margin: 0; padding: 0 14px 10px; font-size: var(--note); line-height: calc(18rem / 14); }
 .settings-list > p { padding-top: 10px; }
-:is(#desk, main) .settings-list > button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 4px 14px; border-radius: 0; background: none; text-align: left; }
+:is(#desk, main) .settings-list > button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 4px 14px; border: 0; border-radius: 0; background: none; text-align: left; }
 .settings-list > button > .icon { width: 18px; height: 18px; color: var(--dim); }
 
 main { padding: 24px 32px calc(48px + var(--foot)); min-width: 0; max-width: 1480px; }
@@ -698,9 +698,9 @@ main .login .window .age:empty { display: none; }
 @media (min-width: 701px) and (min-height: 481px) {
   @container usage (width < 1087px) { .usage-panel .logins:has(> :nth-child(4):last-child) { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 }
-.home .login { position: relative; grid-template-columns: 64px minmax(0, 1fr); gap: 7px 12px; align-content: center; padding: 16px 14px; background: none; border-radius: 0; box-shadow: 1px 0 var(--line), 0 1px var(--line); }
+.home .login { position: relative; grid-template-columns: max(64px, 4.5rem) minmax(0, 1fr); gap: 7px 12px; align-content: center; padding: 16px 14px; background: none; border-radius: 0; box-shadow: 1px 0 var(--line), 0 1px var(--line); }
 .home .login > :not(.plan-ring) { grid-column: 2; }
-.plan-ring { position: relative; grid-column: 1; grid-row: 1 / span 4; align-self: center; display: grid; place-items: center; width: 64px; aspect-ratio: 1; }
+.plan-ring { position: relative; grid-column: 1; grid-row: 1 / span 4; align-self: center; display: grid; place-items: center; width: max(64px, 4.5rem); aspect-ratio: 1; }
 .plan-ring svg { position: absolute; inset: 0; transform: rotate(-90deg); fill: none; stroke: var(--tone, var(--accent)); stroke-width: 5; stroke-linecap: round; }
 .plan-ring .track { stroke: var(--press); }
 .plan-ring b { font-size: var(--head); font-weight: 700; letter-spacing: -.03em; font-variant-numeric: tabular-nums; color: var(--tone, var(--ink)); }
@@ -828,6 +828,7 @@ a.row:hover, button.row:hover { background: var(--raise) !important; }
 .goal-stats .goal-count progress { width: 42px; }
 .goal > .facts, .goal > ul { border-top: 1px solid var(--line); padding: 12px 0; font-size: var(--body); }
 .goal-details { grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); }
+@media (max-width: 700px) { .goal-details { grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); } }
 .goal > .note { padding-bottom: 10px; }
 .ended-goals > summary { padding: 10px 0; font-size: var(--body); color: var(--dim); }
 .said li { overflow-wrap: anywhere; max-width: 110ch; }
@@ -847,14 +848,16 @@ a.row:hover, button.row:hover { background: var(--raise) !important; }
 .journal-alert { color: var(--bad); background: color-mix(in srgb, var(--bad) 10%, transparent); }
 .journal-recent { flex: 1; font-size: var(--sub); color: var(--dim); overflow: hidden; text-overflow: ellipsis; font-weight: 400; }
 .journal .age { font-size: var(--note); font-weight: 400; }
-.journal .group > .journal-body { padding: 0 12px 10px; margin: 0; max-height: min(56dvh, 600px); overflow: auto; border-top: 1px solid var(--line); }
+.journal .group > .journal-body { padding: 0 0 4px; margin: 0; max-height: min(56dvh, 600px); overflow: auto; border-top: 1px solid var(--line); }
 .journal .group > .tools { justify-content: space-between; padding: 6px 12px; margin: 0; border-top: 1px solid var(--line); }
 .journal .tools input { flex: 1 1 180px; min-width: 0; font-size: var(--head); min-height: 44px; }
 @container (max-width: 440px) { .journal .tools input { flex-basis: 100%; } }
 :is(.journal, #desk) .tools button[aria-pressed=true] { color: var(--accent); border-color: currentColor; }
-.journal-body .run { padding: 9px 6px; }
-.journal-body .changes { padding: 0 4px; }
-.journal-body details > summary { min-height: 44px; padding: 10px 0; cursor: pointer; }
+.journal-body :is(.rows, .changes) { border-radius: 0; box-shadow: none; } /* The card is the journal. */
+.journal-body .changes { padding: 0 0 0 14px; }
+.journal-body .changes li { padding-right: 14px; }
+.journal-body details > summary { min-height: 44px; padding: 10px 14px; cursor: pointer; }
+.journal-body > :is(p, .tools) { margin-inline: 14px; }
 @container (max-width: 440px) {
   .journal .group > summary { padding: 12px; }
   .journal .group > summary { gap: 6px; padding-inline: 10px; }
@@ -909,6 +912,7 @@ main .tools > a { display: inline-flex; align-items: center; min-height: 40px; }
 aside { position: sticky; top: 0; align-self: start; max-height: 100vh; overflow-y: auto; padding-bottom: 14px; }
 aside .facts { gap: 0; background: var(--sheet); border-radius: var(--r-xl); padding: 6px 16px; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--line) 60%, transparent); }
 aside .facts > div:last-child { border: 0; }
+aside .facts code { word-break: break-all; }
 aside .facts > div { display: grid; grid-template-columns: 92px minmax(0, 1fr); gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--line); }
 aside .facts dt { line-height: calc(18rem / 14); }
 .unfold { display: none; }
@@ -929,7 +933,6 @@ aside .facts dt { line-height: calc(18rem / 14); }
 .report blockquote strong { color: var(--ink); }
 .report hr { border: 0; border-top: 1px solid var(--line); margin: 20px 0; }
 .report del { color: var(--dim); }
-aside .facts code { word-break: break-all; }
 .host { color: var(--dim); font-size: .85em; }
 .host::before { content: "("; }
 .host::after { content: ")"; }
@@ -1004,6 +1007,7 @@ aside .facts code { word-break: break-all; }
 .jump { display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr) auto; width: 100%; border: 0; border-radius: 0; text-align: left; font-family: var(--mono); font-size: var(--note); min-height: 30px; padding: 4px 12px; background: none; }
 .jump > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files li { display: flex; }
+.files li + li { border-top: 1px solid var(--line); }
 .files .jump { flex: 1; min-width: 0; grid-template-columns: minmax(0, 1fr) fit-content(45%); }
 .files .jump > :is(.name, .num) { white-space: pre-wrap; overflow-wrap: anywhere; }
 .pick { display: none; align-items: center; padding: 0 8px; }
@@ -1011,7 +1015,8 @@ aside .facts code { word-break: break-all; }
 .revise { display: none; min-height: 0; padding: 0 9px; font: var(--note)/calc(18rem / 14) var(--sans); border-width: 0 0 0 1px; border-radius: 0; color: var(--dim); }
 .revising .hunk { grid-template-columns: 88px minmax(0, 1fr) auto; }
 .revising .revise { display: block; }
-[data-slot="patch"] { margin-top: 8px; }
+[data-slot="patch"] { margin-top: 16px; }
+[data-slot="patch"] + button { margin-top: 16px; }
 .added { color: var(--good); }
 .deleted { color: var(--bad); }
 /* Cut off, not scrolled, so that its name can stay at the top of the page. */
@@ -1025,15 +1030,14 @@ aside .facts code { word-break: break-all; }
 .fold { flex: 1; min-width: 0; position: relative; padding-left: 26px; text-align: left; border-radius: 0; font-family: var(--mono); font-size: var(--note); overflow-wrap: anywhere; }
 .file-back { flex: none; min-width: 44px; padding-inline: 8px; border-radius: 0; border-left: 0; color: var(--accent); font-size: var(--note); }
 .fold::before { content: ""; position: absolute; left: 10px; top: calc(50% - 4px); width: 8px; height: 8px; background: var(--dim); clip-path: polygon(0 20%, 100% 20%, 50% 90%); }
-.files li + li { border-top: 1px solid var(--line); }
 .fold[aria-expanded="false"]::before { clip-path: polygon(20% 0, 90% 50%, 20% 100%); }
 .code { border-top: 1px solid var(--line); border-radius: 0; padding: 0; }
 .file :is(.fold, .file-back, .code):focus-visible { outline-offset: -3px; }
 .line { display: grid; grid-template-columns: 88px minmax(0, 1fr); }
 .line.add { background: var(--added); }
 .line.del { background: var(--deleted); }
-.line.hunk, .line.meta { color: var(--dim); }
-.line.hunk { background: var(--press); }
+.line.hunk, .line.meta { gap: 0; color: var(--dim); font-size: inherit; line-height: inherit; }
+.line.hunk { align-items: center; background: var(--press); }
 .no { display: grid; grid-template-columns: 1fr 1fr; color: var(--dim); text-align: right; user-select: none; padding-right: 10px; gap: 6px; }
 .no::before { content: attr(data-old); }
 .no::after { content: attr(data-now); }
@@ -1341,6 +1345,12 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 .split-bar .split-attention::before { content: '!'; font-weight: 700; font-size: var(--head); }
 .split-bar .split-attention span, .split-bar small { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 .split-options button { display: inline-flex; align-items: center; gap: 7px; }
+/* Beside each other the heads of all kinds of panes are as high, and the buttons of the split stand in the middle of the first. */
+:root:not([data-split-tabs]) .with-splits {
+  :is(.talk, .cli-chat) > .top, .split-tool .console-head { min-height: 44px; padding-block: 0; box-sizing: border-box; }
+  .split-bar:not(.recovering) { top: 31px; align-items: center; > button { margin-top: 0; } }
+  &[data-tiles]:not(:has(.split-grid.focused)) .split-bar:not(.recovering) { top: 27px; }
+}
 .with-splits { --controls-w: 68px; }
 .with-splits:has(.split-attention:not([hidden])) { --controls-w: 99px; }
 .with-splits:has(.console.expanded) .split-bar { visibility: hidden; }
@@ -1358,12 +1368,6 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 .split-pane .talk { height: 100%; }
 .split-pane > .with-console { display: block; margin: 0; }
 .split-pane .with-console > .talk { min-height: 0; padding-block: 0; visibility: hidden; }
-/* Beside each other the heads of all kinds of panes are as high, and the buttons of the split stand in the middle of the first. */
-:root:not([data-split-tabs]) .with-splits {
-  :is(.talk, .cli-chat) > .top, .split-tool .console-head { min-height: 44px; padding-block: 0; box-sizing: border-box; }
-  .split-bar:not(.recovering) { top: 31px; align-items: center; > button { margin-top: 0; } }
-  &[data-tiles]:not(:has(.split-grid.focused)) .split-bar:not(.recovering) { top: 27px; }
-}
 .split-pane .with-console .console:not(.expanded) { position: absolute; inset: 0; height: 100%; z-index: 4; border: 1px solid var(--line); border-radius: var(--r-xl); }
 /* Size long drafts against their grid cell, not the whole viewport. */
 .with-splits .talk { container: chat-size / size; }
@@ -1924,10 +1928,11 @@ textarea[readonly] { color: var(--dim); }
 
 /* Login, keys */
 .door { width: calc(100% - 32px); max-width: 400px; margin: 14vh auto 0; padding: 28px; background: var(--sheet); border-radius: var(--r-xl); }
-.door h1 { font-size: 34px; line-height: calc(42rem / 14); font-weight: 700; letter-spacing: -.035em; }
+.door h1 { font-size: var(--title1); line-height: calc(36rem / 14); font-weight: 700; letter-spacing: -.035em; }
+.door code { white-space: nowrap; }
 .door form { display: grid; gap: 8px; margin: 22px 0 18px; }
 .door input { font: var(--title2)/calc(28rem / 14) var(--mono); letter-spacing: .08em; padding: 10px 14px; min-width: 0; background: var(--page); }
-.door button { min-height: 48px; font-size: var(--head); }
+.door button { min-height: 48px; margin-top: 6px; font-size: var(--head); }
 .boot { padding: 20px; }
 :is(.slash > .commands, .reading-jumps button, .match-steps, :is(.about, .model-picker, .delivery-options, .shell-menu, #computer):popover-open) { background: color-mix(in srgb, var(--sheet) var(--clear), transparent); -webkit-backdrop-filter: blur(24px) saturate(1.8); backdrop-filter: blur(24px) saturate(1.8); }
 .match-steps button { background: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
@@ -1989,8 +1994,8 @@ dialog::backdrop { background: rgb(0 0 0 / .32); }
 .destination :is(b, small) { display: block; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
 .destination b { color: var(--ink); font-weight: 600; }
 .destination .file-hit { white-space: pre-wrap; overflow-wrap: anywhere; }
-.find-file, .facts a.recording { min-height: 44px; }
-.facts a.recording { display: inline-flex; align-items: center; overflow-wrap: anywhere; }
+.find-file { min-height: 44px; }
+.facts a.recording { display: inline-block; margin-block: -12px; padding-block: 12px; overflow-wrap: anywhere; }
 .find-tools { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 14px; color: var(--dim); }
 .find-tools select { min-width: 0; font-size: var(--body); }
 .destination .hit > span { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; color: var(--ink); }
@@ -2125,13 +2130,13 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   .cards { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   .card .tally a { padding-inline: 8px 4px; gap: 2px 10px; }
   .row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; padding: 9px 14px; }
+  /* A row that leads somewhere says so, as no mouse shows it here. */
+  main .rows > a.row { position: relative; padding-right: 30px; }
+  main .rows > a.row::after { content: ""; position: absolute; top: calc(50% - 4px); right: 14px; width: 7px; height: 7px; border: solid var(--dim); border-width: 1.5px 1.5px 0 0; rotate: 45deg; opacity: .7; }
   .row > .tile { grid-row: 1 / span 2; align-self: start; margin-top: 2px; }
   .row > :is(.body, .side) { grid-column: 2; }
   .row .side { flex-direction: row; gap: 14px; }
   /* A reason takes the whole width, above the state. */
-  /* A row that leads somewhere says so, as no mouse shows it here. */
-  main .rows > a.row { position: relative; padding-right: 30px; }
-  main .rows > a.row::after { content: ""; position: absolute; top: calc(50% - 4px); right: 14px; width: 7px; height: 7px; border: solid var(--dim); border-width: 1.5px 1.5px 0 0; rotate: 45deg; opacity: .7; }
   .beside .row:not(:has(.why)) { display: flex; }
   .run, .alone { grid-template-columns: minmax(0, 1fr); }
   .run > :is(.body, .side), .alone > :is(.body, .side) { grid-column: 1; }
@@ -2186,13 +2191,13 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   .usage-panel .logins { padding: 0; background: none; border-radius: 0; grid-template-columns: repeat(auto-fit, minmax(74px, 1fr)); }
   .home .login { grid-template-columns: minmax(0, 1fr); justify-items: center; align-content: start; gap: 5px; padding: 14px 6px 12px; border: 0; box-shadow: none; }
   .home .login > :not(.plan-ring) { grid-column: 1; }
-  .plan-ring { order: -1; grid-row: auto; width: 56px; }
+  .plan-ring { order: -1; grid-row: auto; width: max(56px, 3.4rem); }
   .plan-ring b { font-size: var(--body); }
   .home .login h3 { display: block; max-width: 100%; font-size: var(--note); line-height: calc(16rem / 14); font-weight: 600; text-align: center; }
   .home .login h3 :is(.plan-name, .age) { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .home .login h3 .age { font-size: var(--cap); }
   .home .login .window { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-  .home .login .more-limits { position: absolute; grid-area: auto; z-index: 1; inset: 0; width: 100%; height: 100%; min-width: 0; margin: 0; padding: 0; border-radius: var(--r-xl); background: none; color: transparent; }
+  .home .login .more-limits { position: absolute; grid-area: auto; z-index: 1; inset: 0; width: 100%; height: 100%; min-width: 0; margin: 0; padding: 0; border-radius: var(--r-xl); background: none; color: transparent; forced-color-adjust: none; }
   .usage-panel > p { padding-inline: 16px; }
 }
 @media (max-width: 374px) {
@@ -2574,6 +2579,7 @@ main:has(.console) { max-width: none; }
 .shell-panel .note { margin: 14px; }
 .shell-panel .console-head { flex: none; padding-block: 0; }
 .shell-title, .programs { flex: 1; min-width: 0; }
+.shell-title { padding-left: 10px; font-size: var(--sub); font-weight: 600; }
 .programs { container-type: inline-size; display: flex; align-items: center; }
 .programs button, .programs summary { display: flex; align-items: center; min-height: 36px; font-size: var(--sub); border-radius: 0; border: 0; background: transparent; color: var(--dim); padding-inline: 10px; }
 .shells { display: flex; overflow-x: auto; min-width: 0; scrollbar-width: thin; }
@@ -2606,7 +2612,6 @@ main:has(.console) { max-width: none; }
 @media (max-width: 1000px), (max-height: 659px) { .shell-docks { display: none; } }
 @container conversations (width < 740px) { .shell-docks { display: none; } }
 @media (pointer: coarse), (max-width: 1000px) {
-.shell-title { padding-left: 10px; font-size: var(--sub); font-weight: 600; }
   .shell-panel .console-head :is(button, summary) { min-height: 44px; min-width: 44px; }
 }
 @container (width < 148px) {
@@ -2695,7 +2700,7 @@ body:has(main > .with-console > .console.expanded, .split-tool.chosen .console.e
 
 /* What is chosen is told by colour alone: with the colours of the system it needs them by name. */
 @media (forced-colors: active) {
-  :is(.split-tabs, .choice) button[aria-pressed=true], .links a[aria-current] { --accent: HighlightText; forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight; }
+  :is(.split-tabs, .choice) button[aria-pressed=true], .links a[aria-current] { --accent: HighlightText; forced-color-adjust: none; background: Highlight !important; color: HighlightText; border-color: Highlight; }
   .tabs a[aria-current] { box-shadow: none; border-bottom: 3px solid Highlight; padding-bottom: 6px; }
   .split-pane.chosen .talk, .split-pane.split-tool.chosen .console:not(.expanded), .with-splits:has(.split-grid.primary) > .talk { border-color: Highlight; }
   .turn-mark::before { forced-color-adjust: none; background: CanvasText; }
