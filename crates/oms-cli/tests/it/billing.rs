@@ -1956,6 +1956,31 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     let three = plan();
     let order: Vec<_> = (0..3).map(|i| three[i]["provider"].clone()).collect();
     assert_eq!(json!(order), json!(["claude", "codex", "agy"]), "{three}");
+    // A free second place on the quick, roomier account beats a first place
+    // elsewhere. Once both are full, use the next quick plan before the slow one.
+    rig.config("order = [\"agy\", \"codex\", \"claude\"]\n[limits]\nmax_provider_workers = 2\n");
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let before = rig.model_calls().len();
+    let mut jobs = Vec::new();
+    for i in 0..5 {
+        let id = if i == 0 {
+            a.run("FAKE=gate named", json!({"provider":"claude"}))
+        } else {
+            b.run(&format!("FAKE=gate part{i}"), json!({}))
+        };
+        jobs.push(id);
+        eventually("a peer has a place", || rig.model_calls().len() == before + i + 1);
+    }
+    rig.put("open", "");
+    assert_eq!(a.wait(&jobs[0])["provider"], "claude");
+    for (id, expected) in jobs[1..].iter().zip(["claude", "codex", "codex", "agy"]) {
+        let run = b.wait(id);
+        assert_eq!(run["provider"], expected, "{}", run["route"]);
+        assert_eq!(run["attempts"], json!([]));
+        assert_eq!(run["status"], "succeeded");
+    }
+    drop((a, b));
     fs::remove_file(rig.home.join("codex.limits")).unwrap();
     rig.json(&["status", "--json"]);
     rig.config("order = [\"codex\", \"claude\"]\n");
