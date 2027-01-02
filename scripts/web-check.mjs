@@ -239,6 +239,35 @@ function overSocket(pi, dir) {
   return pi.leave;
 }
 
+/// The words in `control`, and the colours `names`, stay readable on the ground it has under the mouse.
+async function wordsUnderMouse(t, what, control, names = []) {
+  const { page } = t;
+  for (const colorScheme of ['dark', 'light']) {
+    await page.emulateMedia({ colorScheme });
+    await control.hover();
+    await t.until(`coloured words stay readable under the mouse: ${what} (${colorScheme})`, () => control.evaluate((el, names) => {
+      const g = document.createElement('canvas').getContext('2d'), probe = document.createElement('i');
+      const light = (...layers) => {
+        for (const color of layers) { g.fillStyle = color; g.fillRect(0, 0, 1, 1); }
+        const [r, gr, b] = [...g.getImageData(0, 0, 1, 1).data].map(v => (v /= 255) <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+        return .2126 * r + .7152 * gr + .0722 * b + .05;
+      };
+      const reads = (e, color = getComputedStyle(e).color) => {
+        const grounds = []; for (let p = e; p !== el.parentElement; p = p.parentElement) grounds.unshift(getComputedStyle(p).backgroundColor);
+        const ground = light(...grounds), word = light(...grounds, color);
+        return Math.max(word, ground) / Math.min(word, ground) >= 4.5;
+      };
+      const own = [el, ...el.querySelectorAll('*')].filter(e => e.checkVisibility() && [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim()));
+      el.append(probe);
+      const named = names.every(name => { probe.style.color = `var(${name})`; return reads(el, getComputedStyle(probe).color); });
+      probe.remove();
+      return el.matches(':hover') && own.length > 0 && named && own.every(e => reads(e));
+    }, names));
+  }
+  await page.emulateMedia({ colorScheme: null });
+  await page.mouse.move(0, 0);
+}
+
 /// Stands before the server: passes on what is asked, and answers for the Pis unless they have sockets.
 async function front(home, pis, opened = () => ({ result: "opened", terminal: "shop" })) {
   const streams = new Set();
@@ -7424,10 +7453,13 @@ esac
     const original = await box.inputValue();
     await t.go(`#/run/${ids.asked}`); await page.click('button:text-is("Follow up in Pi")');
     await t.until('revisiting an edited follow-up does not append the same prefix', async () => await box.inputValue() === original && !pi.got.length);
+    await t.go(`#/project/${(await t.api('/projects')).projects.find((p) => p.root === one)?.id}`);
+    await wordsUnderMouse(t, 'head of the runs', page.locator('.journal .group > summary:has-text("failed")').first());
     // Words for another run come after those that stand there.
     await t.go(`#/run/${ids.patch}/changes`);
     await t.until("a part can be revised", async () => (await page.locator(".revise:visible").count()) > 0);
     await t.look("revise");
+    await wordsUnderMouse(t, 'Revise', page.locator('.revise:visible').first());
     await page.locator(".revise").first().click();
     await t.until("both stand there", async () => /^Follow up on run .*what of b\.txt\?\n\nRevise file 1 of the patch of run \S+?(, tree \w+)?, @@ -\d\S* \+\d\S* @@: $/.test(await box.inputValue()));
     ok("the end of a long text is in view", await box.evaluate((e) => e.scrollHeight - e.clientHeight - e.scrollTop < 2));
@@ -8274,24 +8306,7 @@ esac
     let inactive = false;
     await page.evaluate(() => localStorage.setItem('oms-side', JSON.stringify({ width: 200 })));
     await t.go('#/');
-    for (const colorScheme of ['dark', 'light']) {
-      await page.emulateMedia({ colorScheme });
-      await page.locator('button.quick-open').hover();
-      await t.until(`coloured words of a button stay readable under the mouse (${colorScheme})`, () => page.locator('button.quick-open').evaluate(el => {
-        const g = document.createElement('canvas').getContext('2d'), probe = el.ownerDocument.createElement('i');
-        const light = color => {
-          g.fillStyle = color; g.fillRect(0, 0, 1, 1);
-          const [r, gr, b] = [...g.getImageData(0, 0, 1, 1).data].map(v => (v /= 255) <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
-          return .2126 * r + .7152 * gr + .0722 * b + .05;
-        };
-        el.append(probe);
-        const ground = light(getComputedStyle(el).backgroundColor), words = ['--dim', '--accent', '--good', '--bad', '--warn'].map(name => { probe.style.color = `var(${name})`; return light(getComputedStyle(probe).color); });
-        probe.remove();
-        return el.matches(':hover') && words.every(word => Math.max(word, ground) / Math.min(word, ground) >= 4.5);
-      }));
-    }
-    await page.emulateMedia({ colorScheme: null });
-    await page.mouse.move(0, 0);
+    await wordsUnderMouse(t, 'quick switch', page.locator('button.quick-open'), ['--dim', '--accent', '--good', '--bad', '--warn']);
     await page.route('**/api/v1/overview', async route => {
       const response = await route.fetch(), json = await response.json();
       const bare = { ...json.projects[0], waiting: 0, pinned: false, now: { ...json.projects[0].now, counts: { running: 0, waiting: 0 }, sessions: [] } };

@@ -62,7 +62,8 @@ button:active:not(:disabled, [aria-disabled]) { opacity: .7; } /* no change of s
 /* A button that is a row of a list, or the head of what unfolds, is no capsule. */
 :where(.desk-list, .session-options, .about, .about *, .question-list, .split-roster article, .unfolds, .file-head, .delivery-options, .model-picker) > button { background: none; border-radius: 12px; }
 /* Under the mouse the ground is stronger, so the colours of words are too: each with 15% of the ink. */
-button:hover:not(:disabled, [aria-disabled]) { background: color-mix(in srgb, var(--ink) 7%, var(--press));
+button:hover:not(:disabled, [aria-disabled]) { background: color-mix(in srgb, var(--ink) 7%, var(--press)); }
+button:hover:not(:disabled, [aria-disabled]), .journal .group > summary:hover {
   --dim: light-dark(#55555b, #b9b9c0); --accent: light-dark(#0458b2, #78bafe); --good: light-dark(#1a6830, #65d980); --bad: light-dark(#ab211b, #fe9a92); --warn: light-dark(#7e4b05, #fec166); }
 :where(.quiet, .tool-filter) > button { color: var(--dim); } /* its own, so that it follows the line above */
 button:is(:disabled, [aria-disabled]) { color: var(--dim); cursor: default; }
@@ -872,7 +873,7 @@ aside .facts dt { line-height: 18px; }
 .files .jump > :is(.name, .num) { white-space: pre-wrap; overflow-wrap: anywhere; }
 .pick { display: none; align-items: center; padding: 0 8px; border-bottom: 1px solid var(--line); }
 .choosing .pick { display: flex; min-width: 44px; min-height: 44px; justify-content: center; cursor: pointer; }
-.revise { display: none; min-height: 0; padding: 0 9px; font: 12px/18px system-ui, sans-serif; border-width: 0 0 0 1px; border-radius: 0; }
+.revise { display: none; min-height: 0; padding: 0 9px; font: 12px/18px system-ui, sans-serif; border-width: 0 0 0 1px; border-radius: 0; color: var(--dim); }
 .revising .hunk { grid-template-columns: 88px minmax(0, 1fr) auto; }
 .revising .revise { display: block; }
 [data-slot="patch"] { margin-top: 8px; }
