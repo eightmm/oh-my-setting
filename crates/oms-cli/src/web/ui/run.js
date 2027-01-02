@@ -2,7 +2,7 @@
 import { age, count, h, icon, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
-import { agentModel, command, decided, decision, deed, doingNow, empty, facts, failWhy, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, slurmState, state, tell, title, to, took, tokens, unheard } from "./parts.js";
+import { agentModel, command, decided, decision, deed, doingNow, empty, facts, failWhy, first, live, note, opens, outcome, part, PHASES, project, quickList, reads, sameSession, section, slurmState, state, tell, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, Opening, button, direct, undecided, lacks } from "./act.js";
 import { Box, draftWarning, handoff, manageDrafts } from "./box.js";
 import { markdown } from "./md.js";
@@ -132,6 +132,9 @@ function happened(e) {
   return words(e.kind);
 }
 
+/// That it thought or wrote says something only while it does: what came of it is the next step.
+const tells = (e, i, all) => i === all.length - 1 || e.kind !== "activity" || !Object.hasOwn(PHASES, e.text);
+
 /// The event log, newest first. It is asked for what comes after the last one known.
 class Activity {
   constructor(id, changed) {
@@ -185,7 +188,7 @@ class Activity {
     if (!this.items.length) return failed || empty(tr("Nothing has been recorded yet.", "아직 기록이 없습니다."));
     const key = this.key(), { of, first, last } = this.standing ?? {};
     const there = (e) => of === key && e.seq >= first && e.seq <= last;
-    return [failed, h("ol.log", { "data-key": key }, this.items.toReversed().map((e) => h("li", { "data-key": e.seq, "data-slot": "event" },
+    return [failed, h("ol.log", { "data-key": key }, this.items.filter(tells).toReversed().map((e) => h("li", { "data-key": e.seq, "data-slot": "event" },
       there(e) ? null : [h("time", { title: stamp(e.at) }, stamp(e.at).slice(11)), h("div", null, happened(e))]))),
     this.items[0].seq > 1 && h("button", { type: "button", onclick: () => this.earlier() }, tr("Show earlier", "이전 내용 보기"))];
   }

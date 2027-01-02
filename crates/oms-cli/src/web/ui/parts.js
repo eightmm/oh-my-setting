@@ -67,7 +67,7 @@ export function step({ name = tr("Tool", "도구"), args }) {
     : (["read", "edit", "write"].includes(name) && /^path: (.+)$/m.exec(all)?.[1]) || all.trim().replace(/\n+/g, " · ");
   return [...tool(name), flat(what)];
 }
-const PHASES = { working: "작업 중", thinking: "생각 중", writing: "작성 중" };
+export const PHASES = { working: "작업 중", thinking: "생각 중", writing: "작성 중" };
 /// What a worker said that it does, as such a step: the last is whether it failed. Null for plain words.
 export function deed(text) {
   const [, mark, name, what] = /^([→✗]) (\S+) ?(.*)$/.exec(first(text)) ?? [];
