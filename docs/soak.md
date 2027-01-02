@@ -58,6 +58,11 @@ that grows by 256 MiB, 32 files or 64 threads over its first sample fails the ru
 do 512 MiB on disk or more than 64 slot files. These limits catch a runaway; a slow
 leak has to be read from the samples.
 
+Before setup the runner checks subreaper support, PID namespace, `/proc` child
+visibility and pidfd access on a live child. A missing prerequisite gives one
+`unsupported` summary, zero cycles and exit 3. Run again on a supported host;
+this is neither a pass nor a detected leak. Later failures still fail the run.
+
 The exit code is 0 only if the whole time passed, every check ran, none failed and the
 cleanup worked. It is 1 after a failure, 2 for wrong arguments and 128 plus the signal
 number after a signal. After a failed cycle it starts a new core and goes on; three in
