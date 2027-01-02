@@ -159,7 +159,8 @@ fn handshake_notifications_errors_and_eof() {
             "oms_status",
             "oms_memory",
             "oms_changes",
-            "oms_schedule"
+            "oms_schedule",
+            "oms_board"
         ]
     );
 
@@ -553,4 +554,93 @@ fn arguments_are_met_or_refused_and_a_long_output_can_be_read_whole() {
     let seen: std::collections::HashSet<_> = all.lines().collect();
     assert!((1..=12000).all(|n| seen.contains(n.to_string().as_str())));
     mcp.finish();
+}
+
+#[test]
+fn board_shared_across_mcp_and_cli_with_conflicts_and_cleanup() {
+    let rig = Rig::new();
+    let mut a = McpClient::start(&rig);
+    let mut b = McpClient::start(&rig);
+    a.init();
+    b.init();
+    let cwd = a.cwd.clone();
+
+    let (err, posted) = a.tool(
+        "oms_board",
+        json!({
+            "action": "post",
+            "cwd": cwd,
+            "program": "claude",
+            "target": "codex",
+            "text": "working on api",
+            "label": "api",
+        }),
+    );
+    assert!(!err, "{posted}");
+
+    let (err, claim_a) = a.tool(
+        "oms_board",
+        json!({
+            "action": "claim",
+            "cwd": cwd,
+            "program": "claude",
+            "label": "api",
+            "files": ["src/a.rs"],
+        }),
+    );
+    assert!(!err, "{claim_a}");
+    assert_eq!(claim_a["conflicts"], json!([]));
+
+    let (err, read_b) = b.tool("oms_board", json!({"action": "read", "cwd": cwd}));
+    assert!(!err, "{read_b}");
+    assert_eq!(read_b["posts"][0]["text"], json!("working on api"));
+    assert_eq!(read_b["posts"][0]["program"], json!("claude"));
+    assert_eq!(read_b["claims"][0]["path"], json!("src/a.rs"));
+    assert!(
+        read_b["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["program"] == "claude")
+    );
+
+    let (err, claim_b) = b.tool(
+        "oms_board",
+        json!({
+            "action": "claim",
+            "cwd": cwd,
+            "program": "codex",
+            "files": ["src/a.rs"],
+        }),
+    );
+    assert!(!err, "{claim_b}");
+    let conflicts = claim_b["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1, "{claim_b}");
+    assert_eq!(conflicts[0]["path"], json!("src/a.rs"));
+    assert_eq!(conflicts[0]["program"], json!("claude"));
+
+    let cli_post = rig.json(&["board", "post", "--to", "pi", "--as", "agy", "cli handoff"]);
+    assert_eq!(cli_post["posts_count"], json!(2));
+    let cli_show = rig.json(&["board", "show"]);
+    assert_eq!(cli_show["posts"].as_array().unwrap().len(), 2);
+    assert_eq!(cli_show["claims"].as_array().unwrap().len(), 2);
+
+    let (err, secret_refused) = b.tool(
+        "oms_board",
+        json!({
+            "action": "post",
+            "cwd": cwd,
+            "text": format!("sk-ant-api03-{}", "x".repeat(40)),
+        }),
+    );
+    assert!(err, "secret text should be rejected: {secret_refused}");
+
+    // Closing MCP client A automatically releases A's claims.
+    assert!(a.finish().success());
+    let (err, after) = b.tool("oms_board", json!({"action": "read", "cwd": cwd}));
+    assert!(!err, "{after}");
+    assert_eq!(after["conflicts"], json!([]));
+    assert_eq!(after["claims"].as_array().unwrap().len(), 1);
+    assert_eq!(after["claims"][0]["program"], json!("codex"));
+    assert!(b.finish().success());
 }

@@ -415,6 +415,8 @@ enum Command {
     Job(ai::Job),
     /// Inspect recorded workspace checkpoints and agent patches (read-only).
     Changes(ai::Changes),
+    /// Shared project workspace board (notes, advisory file claims, active shells and runs).
+    Board(ai::Board),
 }
 
 #[derive(Subcommand)]
@@ -754,6 +756,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Job(args) => return ai::run_job(&open_manager(None).await?.0, args, json).await,
         Command::Changes(args) => {
             return ai::run_changes(&open_manager(None).await?.0, args, json).await;
+        }
+        Command::Board(args) => {
+            let store = Store::open(&Paths::from_env()?.state)?;
+            return ai::run_board(&store, args, json).await;
         }
         Command::Limit { .. } => unreachable!("handled before starting the runtime"),
         Command::Pane { socket } => pane::show(&socket).await?,

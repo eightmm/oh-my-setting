@@ -314,9 +314,34 @@ function saveThreads() {
     sessionStorage.setItem(THREADS,JSON.stringify(rows));
   } catch { /* memory only */ }
 }
+function mergeServerChats(over) {
+  if (!Array.isArray(over?.chats)) return;
+  for (const c of over.chats) {
+    if (!isReference(c?.reference) || !/^p[0-9a-f]{8}$/.test(c.project) || !cliNames.has(c.program)
+        || !Array.isArray(c.ids) || !c.ids.every(validId)) continue;
+    const existing = threads.get(c.reference);
+    if (existing) {
+      const merged = [...existing.ids];
+      for (const id of c.ids) if (!merged.includes(id)) merged.push(id);
+      existing.ids = merged.slice(-24);
+      if (!existing.sending && typeof c.state === 'string') existing.state = c.state;
+      if (!existing.title && typeof c.title === 'string' && c.title) existing.title = c.title;
+      continue;
+    }
+    if (threads.size >= MOST) continue;
+    const title = typeof c.title === 'string' && new TextEncoder().encode(c.title).length <= 240 ? c.title : undefined;
+    threads.set(c.reference, {
+      project: c.project, program: c.program, reference: c.reference,
+      ids: c.ids.slice(-24), title, pin: false, closed: false,
+      direct: c.program === 'claude' && c.direct === true,
+      state: typeof c.state === 'string' ? c.state : 'idle', sending: false,
+    });
+  }
+}
 export function apps() {
   const over = use('/overview').data;
   if (!over?.terminal) return [];
+  mergeServerChats(over);
   return [...(over.programs ?? []).map(a => ({...a,terminal:true})), ...[...threads.values()].filter(a => !a.closed).sort((a,b) => Number(!!b.pin) - Number(!!a.pin))];
 }
 export const isReference = text => /^[a-f0-9]{24}$/.test(text ?? '');

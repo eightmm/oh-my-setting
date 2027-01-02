@@ -17,9 +17,11 @@ Configure your client to launch `oms mcp` over stdio:
 }
 ```
 
+`oms mcp` automatically infers the default `program` and `label` for `oms_board` from the MCP `initialize` `clientInfo.name` (`claude`, `codex`, `agy`, `pi`, or `cli`). Run `oms doctor` to check read-only whether `claude`, `codex`, and `agy` are configured with `oms mcp`.
+
 ## MCP tools
 
-Six flat tools cover OMS capabilities. Text outputs are redacted and bounded to 24 KiB per page.
+Seven flat tools cover OMS capabilities. Text outputs are redacted and bounded to 24 KiB per page.
 
 | Tool | Actions / `about` | Purpose |
 | --- | --- | --- |
@@ -29,6 +31,7 @@ Six flat tools cover OMS capabilities. Text outputs are redacted and bounded to 
 | `oms_memory` | `recall`, `save`, `forget` | Recall, save (`inferred` only), or retire cross-session project notes. |
 | `oms_changes` | `list`, `show`, `recheck` | Read-only inspection of checkpoints/patches and isolated offline rechecks. |
 | `oms_schedule` | `list`, `add`, `cancel` | List, cancel, or schedule one-shot read-only agent runs. |
+| `oms_board` | `read`, `post`, `claim`, `release` | Shared project board across Pi, Claude Code, Codex, Antigravity, CLI and `oms web`: live runs/shells, untrusted notes (30 min TTL), and advisory file claims with conflict detection. |
 
 ## Safety invariants
 
@@ -39,6 +42,7 @@ Non-interactive AI callers cannot bypass core guards:
 - **Memory**: Only `inferred` notes in `project`, `task`, or `experiment` scope are accepted; `forget` retires (`obsolete`) instead of deleting; secrets and user-backed replacements are refused.
 - **Schedules**: Only one-shot read-only agent tasks are accepted; recurring schedules and reminders require interactive approval in Pi.
 - **Steering**: Live steering (`oms_agents` `action: "steer"`) only works for runs owned by the same long-lived `oms mcp` process.
+- **Worker isolation**: Supervised workers (`oms_agents` / `oms run`) intentionally keep user MCP configs disabled so provider sandboxes enforce read-only and worktree boundaries; interactive shells connect via `oms mcp`.
 
 ## AI-callable CLI parity
 
@@ -57,4 +61,8 @@ oms --json changes list
 oms --json changes show <ID>
 oms schedule add --task "Re-check after build" --in-minutes 60
 oms schedule show <SCHEDULE_ID>
+oms --json board show
+oms --json board post --to claude "Switching to API tests"
+oms --json board claim --as codex src/main.rs
+oms --json board release --all
 ```

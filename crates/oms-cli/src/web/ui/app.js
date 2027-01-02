@@ -9,7 +9,7 @@ import { Opening } from "./act.js";
 import { broke, canName, cliNames, keepCollapsedProjects, mark, note, quickSwitch, sameSession, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
 import { appearance, clearIndex, forgetShelf, keepShelf, pinned, preferences, readingLimit, remember, saveIndex, sheet, tool, tr } from "./desk.js";
-import { archive, clearBoardPosts, nativeMenu, clearSplits, detachSaved, detachTarget, joinSessions, savedGroups, splitLayouts } from "./workspace.js";
+import { archive, clearBoardPosts, nativeMenu, notifyBoard, clearSplits, detachSaved, detachTarget, joinSessions, savedGroups, splitLayouts } from "./workspace.js";
 import { appPage, apps, chatDetails, clearReading, editChat, endApp, isReference, keepPanel, nativeSession, resources, savedChatTools } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
@@ -745,7 +745,7 @@ function jump() {
         if (last('/overview')?.read_only === false) box.manageDrafts(draw, tr('Drafts and receipts in this tab.', '이 탭에 보관된 초안과 전송 기록입니다.'), visitSession);
       } },
     recent, current: currentSession(), visitSession, latest: () => last('/sessions')?.sessions, available: !!sessions, stale: !!resource.error || !!net.lost,
-    commands,
+    commands, programs: apps(),
   });
 }
 
@@ -1050,18 +1050,21 @@ let later = null;
 listenLive((name, e) => {
   if (name === "reset") {
     refreshShown();
+    notifyBoard();
     view?.reset?.();
   } else if (name === "broken") refresh("/overview"); // tells a lost server from a lost login
   else if (name === "run" || name === "gone") {
     if (name === "run") notices.heard(e);
     const about = [e.id, e.project_id].filter(Boolean).map(encodeURIComponent);
     refreshShown((path) => SNAPSHOT.test(path) || path === "/jobs" || path.startsWith("/machines/") || (!/\/(patch|checkout|changes)$/.test(path) && path.split(/[/?]/).some((p) => about.includes(p))));
+    notifyBoard();
     view?.event?.(name, e);
     // Its project is new, and the server looks for it a few seconds later.
     if (name === "run" && !e.project_id) later ??= setTimeout(() => { later = null; if (seen()) refreshShown((path) => SNAPSHOT.test(path)); }, 5000);
   } else {
-    if (name === "sessions") refresh("/sessions");
-    if (name === "apps") return void refresh("/overview");
+    if (name === "board") { notifyBoard(); return; }
+    if (name === "sessions") { refresh("/sessions"); notifyBoard(); }
+    if (name === "apps") { notifyBoard(); return void refresh("/overview"); }
     if (name !== "state") view?.event?.(name, e);
   }
   draw();

@@ -4911,3 +4911,61 @@ test("a push is told in the language of the browser", async () => {
     assert.ok(shown[1].startsWith(begins), shown[1]);
   }
 });
+
+test("quick switch includes CLI chats and terminal apps", async (t) => {
+  const { quickSwitch } = await import(new URL("parts.js", ui));
+  const before = globalThis.location;
+  t.after(() => { globalThis.location = before; });
+  globalThis.location = { hash: "#/" };
+  const modal = new Node();
+  const ref = "a".repeat(24);
+  const termRef = "b".repeat(24);
+  quickSwitch(modal, [], [{ id: "p1", name: "App" }], [], null, {
+    programs: [
+      { project: "p1", program: "claude", reference: ref, title: "API work", state: "working", direct: true },
+      { project: "p1", program: "codex", reference: termRef, title: "Fix tests", state: "idle", terminal: true },
+    ],
+  });
+  const input = modal.querySelector("input");
+  const filter = (q) => { input.value = q; input.oninput(); return modal.find("destination").map((n) => n.textContent); };
+  assert.equal(filter("claude api").length, 1);
+  input.onkeydown({ key: "Enter", preventDefault() {} });
+  assert.equal(location.hash, `#/chat/p1/claude/${ref}`);
+  filter("codex fix");
+  input.onkeydown({ key: "Enter", preventDefault() {} });
+  assert.equal(location.hash, `#/cli/p1/codex/${termRef}`);
+});
+
+test("project board renders unified notes, claims, conflicts and releases a claim", async () => {
+  const { projectBoard } = await import(new URL("workspace.js", ui));
+  forget();
+  sent = [];
+  let claims = [
+    { path: "src/a.rs", owner: "codex-1", program: "codex", label: "codex" },
+    { path: "src/a.rs", owner: "claude-1", program: "claude", label: "claude" },
+  ];
+  answer = (path, init) => {
+    if (init.method === "POST" && path.endsWith("/direct")) {
+      const body = JSON.parse(init.body);
+      if (body.release) claims = claims.filter((c) => !(c.owner === body.release.owner && body.release.files.includes(c.path)));
+      return {
+        notes: [{ id: "n".repeat(32), program: "codex", target: "claude", at: 100, text: "Check tests" }],
+        claims,
+        conflicts: claims.length >= 2 ? claims : [],
+        participants: [{ owner: "codex-1", program: "codex", label: "codex" }],
+        live_runs: [],
+      };
+    }
+    return { sessions: [] };
+  };
+  projectBoard("p1", () => true, null);
+  await until("board loaded", () => dialog.textContent.includes("Check tests"));
+  assert.match(dialog.textContent, /Codex → Claude Code/);
+  assert.match(dialog.textContent, /File claim conflicts/);
+  assert.match(dialog.textContent, /src\/a\.rs/);
+  const releaseBtn = dialog.find("board-claim-row")[0].children.find((n) => n.nodeName === "button" && n.textContent === "Release");
+  assert.ok(releaseBtn);
+  releaseBtn.onclick();
+  await until("claim released", () => sent.some((s) => s.release?.owner === "codex-1"));
+  await until("conflict cleared", () => !dialog.textContent.includes("File claim conflicts"));
+});

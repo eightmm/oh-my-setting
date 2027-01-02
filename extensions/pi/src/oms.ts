@@ -6,7 +6,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { changes } from "./changes.ts";
 import { chat, chatBoot, idleCompaction } from "./chat.ts";
-import { sessions } from "./sessions.ts";
+import { address as peerAddress, sessions } from "./sessions.ts";
 import { update } from "./compact.ts";
 import { type Approval, Consent, denied, Questions, type SessionGuard } from "./consent.ts";
 import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, onUpgrade, replaced, terminals } from "./core.ts";
@@ -1382,7 +1382,8 @@ export default function oms(pi: ExtensionAPI): void {
 		// A group can still be checking its integrated patch after its final worker left.
 		if (event.reason === "quit" || (!live.size && !groups.size)) return core.close();
 		if (event.reason !== "reload" && core.started) {
-			await core.call("session.mail", { session: ctx.sessionManager.getSessionId(), op: "leave" }).catch((e) => warn(`Could not clear session mail: ${e.message}`));
+			const sid = ctx.sessionManager.getSessionId();
+			await core.call("session.mail", { session: sid, op: "leave", cwd: ctx.cwd, peer: peerAddress(process.pid, chatBoot(), sid) }).catch((e) => warn(`Could not clear session mail: ${e.message}`));
 		}
 		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, anchors, missed };
 	});

@@ -2452,6 +2452,19 @@ main:has(.console) { max-width: none; }
 .peer-audience summary { cursor: pointer; padding-block: 6px; }
 .peer-audience details div { max-height: min(150px, 30dvh); overflow: auto; }
 .peer-controls select { min-width: 0; flex: 1 1 130px; }
+.board-presence, .board-claims, .board-clis { display: grid; gap: 6px; margin-block: 8px; }
+.board-presence:empty, .board-claims:empty, .board-clis:empty { display: none; }
+.board-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.board-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--press); color: var(--ink); }
+button.board-chip:hover { border-color: var(--accent); }
+.board-claims-list { display: grid; gap: 4px; }
+.board-claim-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; padding: 6px 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--press); font-size: 12px; }
+.board-claim-row.bad { border-color: var(--bad); }
+.board-claim-row code { font-size: 12px; overflow-wrap: anywhere; }
+.board-claim-row button { margin-left: auto; font-size: 12px; }
+.board-conflict div { margin-top: 2px; font-size: 12px; overflow-wrap: anywhere; }
+.board-project-claims { display: grid; gap: 6px; }
+.board-clis-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
 #desk:has(.peer-feed) { scroll-padding-top: 54px; }
 @media (max-width: 500px) {
   #desk .peer-controls { display: grid; grid-template-columns: minmax(0,1fr) auto auto; gap: 4px; margin-block: 6px 0; }

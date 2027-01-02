@@ -563,6 +563,7 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
         "read_only": !control,
         "terminal": terminal,
         "programs": if terminal { server.consoles.programs() } else { Vec::new() },
+        "chats": if terminal { now.chats.clone() } else { Vec::new() },
         "counts": counts,
         // What the pages count as waiting: a run that only failed is not among it.
         "inbox_total": now.decisions,

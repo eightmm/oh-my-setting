@@ -3,7 +3,7 @@
 //! routing, sandboxing, redaction, memory rules and schedule rules stay in `oms-core`.
 use crate::ai;
 use oms_core::{
-    catalog, cluster, history, projects, rpc,
+    board, catalog, cluster, history, projects, rpc,
     runs::{Manager, Task},
     schedule, scrub,
     types::{
@@ -12,10 +12,10 @@ use oms_core::{
     usage,
 };
 use serde_json::{Map, Value, json};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
-    sync::{Semaphore, mpsc},
+    sync::{Mutex, Semaphore, mpsc},
 };
 
 const SUPPORTED_VERSIONS: &[&str] = &["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -45,6 +45,7 @@ pub async fn serve(
         out,
         slots: Arc::new(Semaphore::new(CONCURRENT)),
         session: format!("mcp-{}", std::process::id()),
+        claimed_cwds: Mutex::new(BTreeSet::new()),
     });
     let mut input = rpc::Messages::new(input);
     let mut ready = false;
@@ -124,6 +125,10 @@ pub async fn serve(
         () = server.out.closed() => {}
     }
     if let Ok(manager) = &server.manager {
+        let cwds: Vec<String> = server.claimed_cwds.lock().await.iter().cloned().collect();
+        for cwd in cwds {
+            let _ = board::release(&manager.store, Path::new(&cwd), &server.session, None).await;
+        }
         manager.shutdown().await;
     }
     drop(server);
@@ -136,6 +141,7 @@ struct Server {
     out: mpsc::Sender<Value>,
     slots: Arc<Semaphore>,
     session: String,
+    claimed_cwds: Mutex<BTreeSet<String>>,
 }
 
 impl Server {
@@ -186,6 +192,7 @@ impl Server {
                 | "oms_memory"
                 | "oms_changes"
                 | "oms_schedule"
+                | "oms_board"
         ) {
             return Err((-32602, format!("unknown tool `{name}`")));
         }
@@ -203,6 +210,7 @@ impl Server {
             "oms_memory" => self.tool_memory(manager, &args).await,
             "oms_changes" => self.tool_changes(manager, &args).await,
             "oms_schedule" => self.tool_schedule(manager, &args).await,
+            "oms_board" => self.tool_board(manager, &args).await,
             _ => unreachable!(),
         };
         Ok(match outcome {
@@ -790,6 +798,138 @@ impl Server {
             ))),
         }
     }
+
+    async fn tool_board(&self, manager: &Arc<Manager>, args: &Value) -> Result<Value> {
+        let action = need_str(args, "action")?;
+        let cwd = default_cwd(args)?;
+        let dir = Path::new(&cwd);
+        let proc_id = oms_core::process::identify(std::process::id() as i32);
+        match action {
+            "read" => {
+                let snapshot = board::read(&manager.store, dir).await?;
+                let canon_cwd = std::fs::canonicalize(dir)
+                    .ok()
+                    .map(|p| p.display().to_string());
+                let pi_sessions = ai::blocking(move || {
+                    let all = crate::session::sessions();
+                    let matching: Vec<_> = all
+                        .into_iter()
+                        .filter(|s| {
+                            let s_canon = std::fs::canonicalize(&s.directory)
+                                .ok()
+                                .map(|p| p.display().to_string());
+                            canon_cwd.is_some() && s_canon == canon_cwd
+                        })
+                        .take(32)
+                        .collect();
+                    Ok(matching)
+                })
+                .await
+                .unwrap_or_default();
+                let mut out = json!(snapshot);
+                out["pi_sessions"] = json!(pi_sessions);
+                let serialized = serde_json::to_string_pretty(&out).unwrap_or_default();
+                if serialized.len() > TEXT_LIMIT {
+                    let (text, cut) = cap_text(&serialized, 0, TEXT_LIMIT);
+                    return Ok(json!({
+                        "project": snapshot.project,
+                        "truncated_bytes": cut,
+                        "text": text,
+                    }));
+                }
+                Ok(out)
+            }
+            "post" => {
+                let text = need_str(args, "text")?.to_string();
+                let target = opt_str(args, "target").unwrap_or_else(|| "all".into());
+                let program = opt_str(args, "program").unwrap_or_else(|| "cli".into());
+                let label = opt_str(args, "label");
+                let id = opt_str(args, "id");
+                let saved = board::post(
+                    &manager.store,
+                    dir,
+                    board::PostInput {
+                        id,
+                        author: self.session.clone(),
+                        program,
+                        target,
+                        text,
+                        label,
+                        process: proc_id,
+                        max_bytes: 16 * 1024,
+                    },
+                )
+                .await?;
+                Ok(json!({
+                    "id": saved.id,
+                    "duplicate": saved.duplicate,
+                    "project": saved.board.project,
+                    "posts_count": saved.board.posts.len(),
+                }))
+            }
+            "claim" => {
+                let files: Vec<String> = match args.get("files").and_then(Value::as_array) {
+                    Some(list) => list
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                    None => Vec::new(),
+                };
+                if files.is_empty() {
+                    return Err(Failure::invalid("missing `files` array for claim"));
+                }
+                let program = opt_str(args, "program").unwrap_or_else(|| "cli".into());
+                let label = opt_str(args, "label");
+                let claimed = board::claim(
+                    &manager.store,
+                    dir,
+                    board::ClaimInput {
+                        owner: self.session.clone(),
+                        program,
+                        files,
+                        label,
+                        process: proc_id,
+                    },
+                )
+                .await?;
+                self.claimed_cwds.lock().await.insert(cwd);
+                Ok(json!({
+                    "claims": claimed.claims,
+                    "conflicts": claimed.conflicts,
+                }))
+            }
+            "release" => {
+                let files: Option<Vec<String>> = match args.get("files") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Array(list)) => {
+                        let parsed: Vec<String> = list
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect();
+                        if parsed.is_empty() {
+                            return Err(Failure::invalid("`files` must be non-empty when given"));
+                        }
+                        Some(parsed)
+                    }
+                    Some(_) => return Err(Failure::invalid("`files` must be an array")),
+                };
+                let release_all = files.is_none();
+                let snapshot = board::release(&manager.store, dir, &self.session, files).await?;
+                if release_all {
+                    self.claimed_cwds.lock().await.remove(&cwd);
+                }
+                Ok(json!({
+                    "claims": snapshot.claims,
+                    "conflicts": snapshot.conflicts,
+                }))
+            }
+            other => Err(Failure::invalid(format!(
+                "unknown oms_board action `{other}`"
+            ))),
+        }
+    }
 }
 
 fn tools_schema() -> Value {
@@ -975,7 +1115,25 @@ fn tools_schema() -> Value {
             "required": ["action"]
         }
     });
-    Value::Array(vec![agents, team, status, memory, changes, schedule])
+    let board = json!({
+        "name": "oms_board",
+        "description": "Shared project workspace board across Pi, Claude Code, Codex, Antigravity, CLI and oms web. Read active shells/runs, untrusted notes, and advisory file claims; post notes/handoffs; claim or release project-relative files to avoid edit collisions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["read", "post", "claim", "release"]},
+                "cwd": {"type": "string"},
+                "text": {"type": "string", "description": "Public note or handoff text (untrusted data, no secrets)."},
+                "target": {"type": "string", "enum": ["all", "pi", "claude", "codex", "agy"]},
+                "program": {"type": "string", "enum": ["claude", "codex", "agy", "pi", "shell", "cli"]},
+                "label": {"type": "string", "description": "Optional short label for this session or task."},
+                "id": {"type": "string", "description": "Optional 32-hex idempotency key for post."},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "1–32 project-relative paths for claim/release (omit on release to clear all own claims)."}
+            },
+            "required": ["action"]
+        }
+    });
+    Value::Array(vec![agents, team, status, memory, changes, schedule, board])
 }
 
 /// What a client asks for is met or refused: an argument that nobody reads is neither.

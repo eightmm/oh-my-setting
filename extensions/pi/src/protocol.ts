@@ -827,7 +827,10 @@ export interface Methods {
 	"agent.batch": [Receipt & { request: RunRequest; tasks: Part[]; retry_of?: string }, GroupReport];
 	/** `wait` until it ends; `cancel` stops what still runs. */
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
-	"session.mail": [{ session: string; mention?: string; op: "post" | "feed" | "leave" | "receive" | "prepare" | "sent" | "claims" | "inbox" | "cancel" | "claim" | "release"; id?: string; peer?: string; text?: string; files?: string[]; kind?: string; reply_to?: string }, { posts?: { id: string; peer: string; mention: string; text: string; at: number }[]; claims?: Record<string, number>; notes?: unknown[]; duplicate?: boolean; id?: string; cancelled?: string }];
+	"session.mail": [
+		{ session: string; mention?: string; op: "board" | "post" | "feed" | "leave" | "receive" | "prepare" | "sent" | "claims" | "inbox" | "cancel" | "claim" | "release"; id?: string; peer?: string; text?: string; files?: string[]; kind?: string; reply_to?: string; cwd?: string; label?: string; program?: string },
+		{ posts?: { id: string; peer: string; mention: string; program?: string; text: string; at: number }[]; claims?: Record<string, number>; board_claims?: unknown[]; board_conflicts?: { path: string; owner: string; program: string; label?: string }[]; board?: unknown; notes?: unknown[]; duplicate?: boolean; id?: string; cancelled?: string },
+	];
 	"goal.sandbox": [Record<string, never>, { sandbox: boolean }];
 	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];

@@ -512,6 +512,7 @@ fn the_pane_reports_its_size_shows_what_it_gets_and_ends_with_the_socket() {
     use std::os::unix::net::UnixListener;
     if !Command::new("tmux")
         .arg("-V")
+        .env("PATH", "/usr/bin:/bin")
         .output()
         .is_ok_and(|o| o.status.success())
     {
@@ -537,6 +538,7 @@ fn the_pane_reports_its_size_shows_what_it_gets_and_ends_with_the_socket() {
         .args(["-L", "oms-pane-test", "new-session", "-d", "-s", "pane"])
         .args(["-x", "80", "-y", "24", &command])
         .env("TMUX_TMPDIR", &tmux.tmp)
+        .env("PATH", format!("{}/bin:/usr/bin:/bin", tmux.tmp))
         .env("SHELL", "/bin/sh")
         .env("TERM", "xterm")
         .env_remove("TMUX")

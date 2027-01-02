@@ -107,6 +107,8 @@ pub struct Snapshot {
     pub tasks: BTreeMap<String, String>,
     /// The runs that are at work, the newest first.
     pub live: Vec<Value>,
+    /// Recent web CLI chats (Claude Code, Codex, Antigravity) discovered from run records.
+    pub chats: Vec<Value>,
     /// When it was ready: one that took long is as good as another then.
     pub done: Instant,
     /// Of what is known to have changed before it began.
@@ -292,6 +294,7 @@ fn read(
         })
     });
     let live = live.collect();
+    let chats = discover_chats(store, &registry, at);
     Ok(Snapshot {
         at,
         registry,
@@ -301,7 +304,95 @@ fn read(
         decisions,
         tasks,
         live,
+        chats,
         done: Instant::now(),
         generation,
     })
+}
+
+const MOST_CHATS: usize = 48;
+const CHAT_IDS: usize = 24;
+
+fn parse_chat_session(session: &str) -> Option<(bool, &str, &str, &str)> {
+    let (direct, rest) = if let Some(r) = session.strip_prefix("web-project-") {
+        (true, r)
+    } else {
+        (false, session.strip_prefix("web-chat-")?)
+    };
+    let mut parts = rest.splitn(3, '-');
+    let project = parts.next()?;
+    let provider = parts.next()?;
+    let reference = parts.next()?;
+    if project.len() != 9
+        || !project.starts_with('p')
+        || !project[1..].bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(provider, "claude" | "codex" | "agy")
+        || reference.len() != 24
+        || !reference.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some((direct, project, provider, reference))
+}
+
+fn discover_chats(store: &Store, registry: &Registry, at: i64) -> Vec<Value> {
+    let since = at.saturating_sub(7 * oms_core::projects::DAY);
+    let mut grouped: BTreeMap<(String, String, String, bool), Vec<RunRecord>> = BTreeMap::new();
+    for run in store.recent(since) {
+        let Some(session) = run.session.as_deref() else {
+            continue;
+        };
+        let Some((direct, project, provider, reference)) = parse_chat_session(session) else {
+            continue;
+        };
+        if registry.of(&run).map(|e| e.id.as_str()) != Some(project) {
+            continue;
+        }
+        grouped
+            .entry((
+                project.to_owned(),
+                provider.to_owned(),
+                reference.to_owned(),
+                direct,
+            ))
+            .or_default()
+            .push(run);
+    }
+    let mut chats: Vec<(i64, Value)> = grouped
+        .into_iter()
+        .map(|((project, program, reference, direct), mut runs)| {
+            runs.sort_by_key(|r| (r.created_at, r.id.clone()));
+            let title: String = gist(&runs[0]).chars().take(120).collect();
+            let last = runs.last().expect("non-empty chat group");
+            let updated_at = last.created_at;
+            let state = if last.status.is_live() {
+                "working"
+            } else if matches!(
+                last.status,
+                oms_core::types::RunStatus::Failed | oms_core::types::RunStatus::TimedOut
+            ) || last.verified.as_ref().is_some_and(|v| !v.passed)
+            {
+                "failed"
+            } else {
+                "idle"
+            };
+            let start = runs.len().saturating_sub(CHAT_IDS);
+            let ids: Vec<&str> = runs[start..].iter().map(|r| r.id.as_str()).collect();
+            (
+                updated_at,
+                json!({
+                    "project": project,
+                    "program": program,
+                    "reference": reference,
+                    "direct": direct,
+                    "ids": ids,
+                    "title": title,
+                    "state": state,
+                    "updated_at": updated_at,
+                }),
+            )
+        })
+        .collect();
+    chats.sort_by_key(|(updated_at, _)| Reverse(*updated_at));
+    chats.into_iter().take(MOST_CHATS).map(|(_, v)| v).collect()
 }

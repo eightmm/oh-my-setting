@@ -592,7 +592,7 @@ pub async fn serve(
     Ok(())
 }
 
-mod mail;
+pub(crate) mod mail;
 pub use mail::address as peer_address;
 
 struct Server {
@@ -1057,11 +1057,138 @@ impl Server {
                 moved(manager, ask.cwd, done.entry.as_ref());
                 json!(done)
             }
-            "session.mail" => self
-                .mail
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .call(parse(params)?)?,
+            "session.mail" => 'mail: {
+                let mut req: mail::Request = parse(params)?;
+                let cwd = req.cwd.take();
+                let program = req.program.take();
+                let label = req.label.take();
+                let Some(cwd_str) = cwd else {
+                    break 'mail self
+                        .mail
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .call(req)?;
+                };
+                let dir = crate::directory(&cwd_str)?;
+                let peer_addr = req.peer.as_deref().filter(|p| mail::address(p));
+                let owner = peer_addr
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("pi:{}", req.session));
+                let process = peer_addr
+                    .and_then(|p| p.split_once(':')?.0.parse::<i32>().ok())
+                    .and_then(crate::process::identify);
+                let program = program.unwrap_or_else(|| "pi".to_owned());
+                match req.op.as_str() {
+                    "board" => json!(crate::board::read(&manager.store, &dir).await?),
+                    "post" => {
+                        let id = req.id.clone();
+                        let text = req.text.clone().unwrap_or_default();
+                        let target = req.mention.clone().unwrap_or_else(|| "all".to_owned());
+                        let local = self
+                            .mail
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .call(req)?;
+                        let saved = crate::board::post(
+                            &manager.store,
+                            &dir,
+                            crate::board::PostInput {
+                                id,
+                                author: owner,
+                                program,
+                                target,
+                                text,
+                                label,
+                                process,
+                                max_bytes: 2048,
+                            },
+                        )
+                        .await?;
+                        json!({
+                            "id": local["id"],
+                            "duplicate": local["duplicate"],
+                            "board": saved.board,
+                        })
+                    }
+                    "feed" => {
+                        let mut local = self
+                            .mail
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .call(req)?;
+                        let board = crate::board::read(&manager.store, &dir).await?;
+                        if let Some(posts) = local.get_mut("posts").and_then(Value::as_array_mut) {
+                            let seen: std::collections::BTreeSet<String> = posts
+                                .iter()
+                                .filter_map(|p| {
+                                    p.get("id").and_then(Value::as_str).map(str::to_owned)
+                                })
+                                .collect();
+                            for p in &board.posts {
+                                if !seen.contains(&p.id) {
+                                    posts.push(json!({
+                                        "id": p.id,
+                                        "peer": p.author,
+                                        "mention": p.target,
+                                        "program": p.program,
+                                        "text": p.text,
+                                        "at": p.at,
+                                    }));
+                                }
+                            }
+                        }
+                        local["board"] = json!(board);
+                        local
+                    }
+                    "claim" => {
+                        let files = req.files.clone().unwrap_or_default();
+                        let mut local = self
+                            .mail
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .call(req)?;
+                        let claimed = crate::board::claim(
+                            &manager.store,
+                            &dir,
+                            crate::board::ClaimInput {
+                                owner,
+                                program,
+                                files,
+                                label,
+                                process,
+                            },
+                        )
+                        .await?;
+                        local["board_conflicts"] = json!(claimed.conflicts);
+                        local["board_claims"] = json!(claimed.board.claims);
+                        local
+                    }
+                    "release" => {
+                        let files = req.files.clone();
+                        let local = self
+                            .mail
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .call(req)?;
+                        let _ = crate::board::release(&manager.store, &dir, &owner, files).await?;
+                        local
+                    }
+                    "leave" => {
+                        let local = self
+                            .mail
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .call(req)?;
+                        let _ = crate::board::release(&manager.store, &dir, &owner, None).await?;
+                        local
+                    }
+                    _ => self
+                        .mail
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .call(req)?,
+                }
+            }
             "goal.sandbox" => {
                 if params != json!({}) {
                     return Err(Fault::Params("goal.sandbox takes no arguments".into()));

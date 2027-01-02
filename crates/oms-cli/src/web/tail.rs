@@ -249,6 +249,11 @@ impl Tail {
         self.send(vec![News::Apps]);
     }
 
+    /// The shared project board changed.
+    pub fn board(&self) {
+        self.send(vec![News::Board]);
+    }
+
     fn send(&self, news: Vec<News>) {
         let mut hub = self.hub();
         for new in news {
@@ -340,6 +345,8 @@ enum News {
     Sessions,
     /// An app in a terminal came, went or has another state or title.
     Apps,
+    /// The shared project board changed.
+    Board,
     /// What was read before may be old.
     Reset,
 }
@@ -362,6 +369,7 @@ impl News {
             Self::Talk { id } => ("talk", json!({"id": id})),
             Self::Sessions => ("sessions", json!({})),
             Self::Apps => ("apps", json!({})),
+            Self::Board => ("board", json!({})),
             Self::Reset => ("reset", json!({})),
         }
     }
@@ -373,7 +381,7 @@ impl News {
                 Some(Subject::Run(id))
             }
             Self::Talk { id } => Some(Subject::Session(id)),
-            Self::Sessions | Self::Apps | Self::Reset => None,
+            Self::Sessions | Self::Apps | Self::Board | Self::Reset => None,
         }
     }
 }
@@ -432,6 +440,8 @@ struct Index {
     listed: Option<(i64, i64)>,
     /// When a socket of a Pi last came or went.
     sockets: Option<(i64, i64)>,
+    /// Change signature of `<state>/board/*.json`.
+    board: Option<(u64, i64, i64)>,
     runs: HashMap<String, Known>,
     /// Of the watched runs, how far their output went.
     ends: HashMap<String, u64>,
@@ -450,6 +460,11 @@ impl Index {
             news.push(News::Sessions);
         }
         self.sockets = sockets;
+        let board = oms_core::board::changed_at(&server.manager.store);
+        if board != self.board && !first {
+            news.push(News::Board);
+        }
+        self.board = board;
         let mut changed = Vec::new();
         // One that has ended still changes: its patch is applied, or judged.
         let mut times: Vec<_> = self.runs.values().map(Known::changed_at).collect();

@@ -1,29 +1,53 @@
 // Optional conversation tools. Drafts use the normal session composer.
 import { attachmentNames, closedDrafts, discardWarning, outcome } from "./box.js";
 import { h, icon, stamp, clean, morph, tabKeys, apart } from "./dom.js";
-import { act, get, MESSAGE } from "./api.js";
+import { act, get, MESSAGE, use } from "./api.js";
 import { sheet, keeps, keepArrow, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
 import { held, named } from "./shown.js";
 import { apps, appAt, terminalApp, savedChatTools } from "./console.js";
 import { cliItem, cliNames, doingNow, goalTime, quickList, sameSession, sessionGlyph, sessionState, stateLabel, tell, to } from "./parts.js";
 
-// The project board spans web panes of one login; the Pi folder feed has a different audience.
+const boardListeners = new Set();
+export function notifyBoard() { for (const fn of boardListeners) fn(); }
+
+function renderClaimRows(claims, conflicts, names, onRelease, busy) {
+  const nodes = [];
+  if (conflicts?.length) {
+    const byPath = Map.groupBy(conflicts, c => c.path);
+    nodes.push(h('div.note.bad.board-conflict', null,
+      h('strong', null, tr('File claim conflicts', '파일 선점 충돌')),
+      ...[...byPath].map(([path, items]) => h('div', null,
+        h('code', null, path), ' · ',
+        items.map(c => `${names.get(c.program) ?? c.program} (${c.label || c.owner})`).join(', ')))));
+  }
+  if (claims?.length) {
+    const conflictPaths = new Set((conflicts ?? []).map(c => c.path));
+    nodes.push(h('div.board-claims-list', null,
+      claims.map(c => h('div.board-claim-row', { class: conflictPaths.has(c.path) ? 'bad' : null },
+        h('code', null, c.path),
+        h('small.quiet', null, names.get(c.program) ?? c.program, ' · ', c.label || c.owner),
+        onRelease && tool(tr('Release', '해제'), () => onRelease(c), busy)))));
+  }
+  return nodes;
+}
+
+// Unified project board shared across Pi, Claude Code, Codex, Antigravity, MCP, CLI and oms web.
 export function projectBoard(project, current, append, initial = '', recipient = 'all') {
   const path = `/projects/${encodeURIComponent(project)}/direct`;
-  const names = new Map([['all', tr('Everyone', '전체')], ['pi', 'Pi'], ...cliNames]);
-  const select = h('select', { 'aria-label':tr('For', '대상') }, [...names].map(([value, label]) => h('option', { value }, label)));
+  const names = new Map([['all', tr('Everyone', '전체')], ['pi', 'Pi'], ['web', 'Web'], ['cli', 'CLI'], ['shell', tr('Terminal', '터미널')], ...cliNames]);
+  const select = h('select', { 'aria-label':tr('For', '대상') }, [['all', names.get('all')], ['pi', 'Pi'], ...cliNames].map(([value, label]) => h('option', { value }, label)));
   select.value = recipient;
   const input = h('textarea', { rows:3, placeholder:tr('Share progress or a handoff…', '진행 상황이나 인계할 내용…') });
   input.value = initial;
-  const status = h('small.quiet', { role:'status' }), rows = h('div.peer-feed');
+  const status = h('small.quiet', { role:'status' }), presence = h('div.board-presence'), claimsEl = h('div.board-claims'), rows = h('div.peer-feed');
   const send = tool(tr('Post', '게시'), () => load(true));
   const refresh = tool(tr('Refresh', '새로고침'), () => load(false));
   const dialog = sheet(tr('Project board', '프로젝트 게시판'),
-    h('small.quiet', null, tr('Shared within this web login for 30 minutes. Labels are not private. Nothing is sent to a model.', '같은 웹 로그인에서 30분간 공유됩니다. 대상은 공개 라벨이며 모델에 자동 전송되지 않습니다.')),
-    rows, input, status, h('div.tools.peer-controls', null, select, refresh, send));
+    h('small.quiet', null, tr('Shared live across Pi, Claude Code, Codex, Antigravity, CLI and web for 30 minutes. Labels are public; nothing is auto-sent to a model.', 'Pi·Claude Code·Codex·Antigravity·CLI·웹이 30분간 실시간으로 공유합니다. 대상은 공개 라벨이며 모델에 자동 전송되지 않습니다.')),
+    presence, claimsEl, rows, input, status, h('div.tools.peer-controls', null, select, refresh, send));
   const alive = () => dialog.open && rows.isConnected && current();
   keeps(dialog, () => input.value.trim());
-  let busy = false, pending;
+  let busy = false, pending, lastBoard = null;
   function controls() {
     input.readOnly = select.disabled = refresh.disabled = busy;
     const size = new TextEncoder().encode(input.value).length;
@@ -31,22 +55,55 @@ export function projectBoard(project, current, append, initial = '', recipient =
     if (!busy) status.textContent = size > MESSAGE ? tr('Over 256 KiB', '256 KiB 초과') : `${size} B`;
   }
   input.oninput = controls;
-  async function load(post) {
+  function drawPresence(result) {
+    const items = [];
+    const go = href => () => { location.hash = href; dialog.close(); };
+    const piRows = (use('/sessions')?.data?.sessions ?? []).filter(s => s.project_id === project);
+    for (const s of piRows) {
+      const st = sessionState(s);
+      items.push(h('button.board-chip', { type:'button', onclick:go(to.session(s.id)) }, sessionGlyph(st), h('b', null, 'Pi'), ' ', title(s)));
+    }
+    const appRows = apps().filter(a => a.project === project);
+    const liveChatSessions = new Set();
+    for (const a of appRows) {
+      const href = a.terminal ? (a.shell ? to.shell(a.project, a.reference) : `#/cli/${encodeURIComponent(a.project)}/${a.program}/${a.reference}`) : to.chat(a.project, a.program, a.reference);
+      if (!a.terminal) liveChatSessions.add(`web-${a.direct ? 'project' : 'chat'}-${a.project}-${a.program}-${a.reference}`);
+      items.push(h('button.board-chip', { type:'button', onclick:go(href) }, sessionGlyph(a.state || 'unknown'), h('b', null, names.get(a.program) ?? a.program), ' ', a.title || (a.shell ? tr('Shell', '터미널') : tr('chat', '대화'))));
+    }
+    for (const r of result?.live_runs ?? []) {
+      if (r.session && liveChatSessions.has(r.session)) continue;
+      items.push(h('button.board-chip', { type:'button', onclick:go(to.run(r.id)) }, sessionGlyph('working'), h('b', null, r.provider || tr('Run', '실행')), ' ', r.task || r.id));
+    }
+    for (const p of result?.participants ?? []) {
+      if (p.program === 'pi' && piRows.length) continue;
+      items.push(h('span.board-chip', null, h('b', null, names.get(p.program) ?? p.program), ' ', p.label || p.owner));
+    }
+    presence.replaceChildren(...(items.length ? [h('small.quiet', null, tr('Active here', '이 프로젝트에서 작업 중')), h('div.board-chips', null, items)] : []));
+  }
+  function drawClaims(result) {
+    claimsEl.replaceChildren(...renderClaimRows(result?.claims, result?.conflicts, names, c => load(false, { owner: c.owner, files: [c.path] }), busy));
+  }
+  async function load(post, release) {
     if (!alive() || busy || (post && send.disabled)) return;
     if (post && (pending?.target !== select.value || pending.text !== input.value)) {
       pending = {id:crypto.randomUUID().replaceAll('-', ''), target:select.value, text:input.value};
     }
     busy = true; controls(); status.textContent = tr('Checking…', '확인 중…');
+    if (lastBoard) drawClaims(lastBoard);
     try {
-      const result = await act(path, { action:'board', post:post ? pending : undefined });
+      const payload = post ? { action:'board', post:pending } : release ? { action:'board', release } : { action:'board' };
+      const result = await act(path, payload);
       if (!alive()) return;
       if (!Array.isArray(result.notes)) throw Error(tr('Unexpected board response', '게시판 응답 오류'));
+      lastBoard = result;
       if (pending && result.notes.some(r => r.id === pending.id)) {
         if (input.value === pending.text && select.value === pending.target) input.value = '';
         pending = null;
       }
+      drawPresence(result);
+      drawClaims(result);
       rows.replaceChildren(...result.notes.map(n => h('article', null,
-        h('small', null, '→ ', names.get(n.target), ' · ', stamp(n.at)), h('p.words', null, n.text),
+        h('small', null, n.program ? `${names.get(n.program) ?? n.program} → ` : '→ ', names.get(n.target) ?? n.target, ' · ', stamp(n.at)), h('p.words', null, n.text),
         tool(tr('Copy', '복사'), async () => {
           try { await navigator.clipboard.writeText(n.text); status.textContent = tr('Copied', '복사됨'); }
           catch { status.textContent = tr('Select the text to copy.', '텍스트를 선택해 복사하세요.'); }
@@ -56,8 +113,12 @@ export function projectBoard(project, current, append, initial = '', recipient =
           if (append(quote)) dialog.close(); else status.textContent = tr('Draft unavailable', '초안을 추가할 수 없습니다');
         }))));
       busy = false; controls();
-    } catch (e) { busy = false; controls(); status.textContent = e.message; }
+      drawClaims(result);
+    } catch (e) { busy = false; controls(); if (lastBoard) drawClaims(lastBoard); status.textContent = e.message; }
   }
+  const onUpdate = () => { if (!alive()) { boardListeners.delete(onUpdate); return; } if (!busy) load(false); };
+  boardListeners.add(onUpdate);
+  dialog.addEventListener('close', () => boardListeners.delete(onUpdate), { once: true });
   load(false);
 }
 
@@ -1037,13 +1098,56 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     }
   }
   function showBoard() {
-    const roster = h("div.split-roster"), questions = h('div.board-questions');
-    const room = sheet(boardLabel, questions, h("p.quiet", null, tr("Local plans until reload. Check the folder board before editing. Drafts are not sent.", "담당 메모는 이 탭에서 새로고침 전까지 유지됩니다. 편집 전 폴더 게시판을 확인하세요. 초안은 자동 전송되지 않습니다.")), roster);
+    const sharedClaims = h('div.board-claims'), roster = h("div.split-roster"), cliSection = h('div.board-clis'), questions = h('div.board-questions');
+    const room = sheet(boardLabel, questions, sharedClaims, h("p.quiet", null, tr("Local plans until reload. Shared file claims and notes update live across Pi, Claude Code, Codex, Antigravity and CLI. Drafts are not sent.", "담당 메모는 새로고침 전까지 이 탭에 유지됩니다. 파일 선점과 게시판 메모는 Pi·Claude Code·Codex·Antigravity·CLI와 실시간 공유됩니다. 초안은 자동 전송되지 않습니다.")), roster, cliSection);
     const active = panels.get(focus)?.side?.cli ? panels.get(focus) : selectedChat();
     const projects = new Map();
     for (const { s } of chats()) if (s.project_id && !projects.has(s.project_id)) {
       projects.set(s.project_id, { name: primary.project(s.project_id), root: primary.root(s.project_id) || s.directory });
     }
+    const boardNames = new Map([['pi', 'Pi'], ['web', 'Web'], ['cli', 'CLI'], ['shell', tr('Terminal', '터미널')], ...cliNames]);
+    const allowedProject = pid => chats().some(p => p.s.project_id === pid && primary.allowed(p.s));
+    const refreshShared = async () => {
+      if (!room.open || !sharedClaims.isConnected || !open()) return;
+      const sections = [];
+      for (const [pid, meta] of projects) {
+        if (!allowedProject(pid)) continue;
+        try {
+          const data = await act(`/projects/${encodeURIComponent(pid)}/direct`, { action: 'board' });
+          if (!room.open || !sharedClaims.isConnected) return;
+          const rows = renderClaimRows(data.claims, data.conflicts, boardNames, null, false);
+          if (rows.length) sections.push(h('div.board-project-claims', null,
+            h('div.tools', null, h('strong', null, meta.name || pid), tool(tr('Project board', '프로젝트 게시판'), () => { room.close(); projectBoard(pid, open); })),
+            ...rows));
+        } catch { /* ignore unavailable project board */ }
+      }
+      sharedClaims.replaceChildren(...sections);
+    };
+    const renderClis = () => {
+      const nodes = [];
+      const openClis = toolPanes().filter(p => cliNames.has(p.side.tab));
+      const openRefs = new Set(openClis.map(p => p.side.cli?.reference?.() ?? p.side.app).filter(Boolean));
+      for (const p of openClis) {
+        nodes.push(h('button.board-chip', { type: 'button', onclick: () => { room.close(); arrange(p.key); } },
+          sessionGlyph(p.side.cli ? 'idle' : 'unknown'), h('b', null, cliNames.get(p.side.tab)), ' ', p.side.cli?.title?.() || tr('In split', '분할에 열림')));
+      }
+      for (const a of apps()) {
+        if (!projects.has(a.project) || (!a.terminal && openRefs.has(a.reference))) continue;
+        const href = a.terminal ? (a.shell ? to.shell(a.project, a.reference) : `#/cli/${encodeURIComponent(a.project)}/${a.program}/${a.reference}`) : to.chat(a.project, a.program, a.reference);
+        nodes.push(h('button.board-chip', { type: 'button', onclick: () => { room.close(); location.hash = href; } },
+          sessionGlyph(a.state || 'unknown'), h('b', null, boardNames.get(a.program) ?? a.program), ' ', a.title || (a.shell ? tr('Shell', '터미널') : tr('chat', '대화'))));
+      }
+      const boardButtons = [...projects].filter(([pid]) => allowedProject(pid))
+        .map(([pid, meta]) => tool(`${tr('Project board', '프로젝트 게시판')}${projects.size > 1 ? ` · ${meta.name || pid}` : ''}`, () => { room.close(); projectBoard(pid, open); }));
+      if (!nodes.length && !boardButtons.length) return cliSection.replaceChildren();
+      cliSection.replaceChildren(h('div.board-clis-head', null, h('strong', null, tr('CLIs & terminals', 'CLI 및 터미널')), h('div.tools', null, boardButtons)),
+        nodes.length > 0 && h('div.board-chips', null, nodes));
+    };
+    const onBoard = () => { if (!room.open || !roster.isConnected) { boardListeners.delete(onBoard); return; } refreshShared(); renderClis(); };
+    boardListeners.add(onBoard);
+    room.addEventListener('close', () => boardListeners.delete(onBoard), { once: true });
+    refreshShared();
+    renderClis();
     const participants = conversations().filter(p => p.s || p.side.cli?.summary).map(p => {
       const cli = p.side?.cli, s = p.s ?? p.source.s;
       const key = cli ? JSON.stringify(['cli',s.project_id,cli.reference(),s.directory]) : ownerKey(s);

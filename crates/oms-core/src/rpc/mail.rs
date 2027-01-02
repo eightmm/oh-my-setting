@@ -19,15 +19,18 @@ struct Inbox {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Request {
-    session: String,
-    op: String,
-    files: Option<Vec<String>>,
-    id: Option<String>,
-    peer: Option<String>,
-    text: Option<String>,
-    kind: Option<String>,
-    reply_to: Option<String>,
-    mention: Option<String>,
+    pub(super) session: String,
+    pub(super) op: String,
+    pub(super) files: Option<Vec<String>>,
+    pub(super) id: Option<String>,
+    pub(super) peer: Option<String>,
+    pub(super) text: Option<String>,
+    pub(super) kind: Option<String>,
+    pub(super) reply_to: Option<String>,
+    pub(super) mention: Option<String>,
+    pub(super) cwd: Option<String>,
+    pub(super) program: Option<String>,
+    pub(super) label: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -94,7 +97,9 @@ impl Mail {
                 let mention = req.mention.unwrap_or_default();
                 if !valid_id(&id)
                     || !address(&peer)
-                    || (mention != "all" && !address(&mention))
+                    || (mention != "all"
+                        && !matches!(mention.as_str(), "pi" | "claude" | "codex" | "agy")
+                        && !address(&mention))
                     || text.trim().is_empty()
                     || text.len() > 2048
                     || crate::scrub::redact(&text) != text

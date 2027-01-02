@@ -176,6 +176,7 @@ impl Store {
             "memory",
             "groups",
             "schedules",
+            "board",
         ] {
             private_dir(&state.join(dir))?;
         }
@@ -826,6 +827,11 @@ impl Store {
     /// The notes the user asked to keep.
     pub(crate) fn memory(&self) -> PathBuf {
         self.root.join("memory")
+    }
+
+    /// The shared short-lived workspace board across shells and web panes.
+    pub fn board(&self) -> PathBuf {
+        self.root.join("board")
     }
 
     /// What the user asked for later, and the timer that fires it.

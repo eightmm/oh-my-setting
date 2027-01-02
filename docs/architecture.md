@@ -60,15 +60,12 @@ parameters, so that every provider's models can fill them in.
 | `oms_team` | `independent` answers of several accounts, compared; a `batch` of parts that write in parallel; `result`, `cancel` of such a group ([Groups](#groups-of-runs)) | on demand |
 | `oms_schedule` | `add` work for later, again and again, or on an event; `list` (with `id`, its fires), `pause`, `resume`, `cancel` ([Schedules](#schedules)) | on demand |
 
-**Pi peers.** `oms_sessions list` reads no conversation. A `target` binds the local PID, boot and session.
-`post` publishes to **every** open peer in the same directory; its required `target` (`all` or a peer address) chooses notification only. `feed` returns the local board, separate from private notes. A post neither starts a model turn nor inserts a peer notice into the next prompt. Web control uses the Pi boot and exact displayed roster, and does not forward sender fields from the client. The sender records once and reports missed receipts; reloads, late joiners and failures can leave different histories. These are untrusted messages between processes of the same OS user, not signed identities.
+**Pi peers and shared project board.** `oms_sessions list` reads no conversation. A `target` binds the local PID, boot and session.
+`post` publishes to **every** open peer in the same directory and to the shared project board (`oms_core::board`, under `<state>/board`); its required `target` (`all`, `pi`, `claude`, `codex`, `agy`, or a peer address) chooses notification only. `feed` returns the local board merged with the shared board, separate from private notes. A post neither starts a model turn nor inserts a peer notice into the next prompt. Web control uses the Pi boot and exact displayed roster, and does not forward sender fields from the client. The sender records once and reports missed receipts; reloads, late joiners and failures can leave different histories. These are untrusted messages between processes of the same OS user, not signed identities.
 
-`send` or `ask` takes that target and up to 2048 bytes of non-private `text`. `inbox` shows inbound and
-outbound notes; `received` is an acknowledgement, not proof of reading. `reply` takes `target` and the
-question's `reply_to` ID. Cancel a pending local question by `id` to reject late replies. Peer data is
-untrusted: arrival notifies Pi, never submits a user prompt or starts another turn. The core keeps at most
-64 notes and 32 exact relative file claims per session for 30 minutes, in memory only. `claim` tells you
-of visible conflicts rather than locking files. `release` takes the same `files`. No cross-host discovery.
+Direct peer notes (`send`, `ask`, `reply`, `inbox`) are kept in memory per Pi core (up to 64 notes per session for 30 minutes, same-directory Pi sessions only). `send` or `ask` takes that target and up to 2048 bytes of non-private `text`. `inbox` shows inbound and outbound notes; `received` is an acknowledgement, not proof of reading. `reply` takes `target` and the question's `reply_to` ID. Cancel a pending local question by `id` to reject late replies. Peer data is untrusted: arrival notifies Pi, never submits a user prompt or starts another turn.
+
+The shared project board (`oms_core::board`, under `<state>/board`, 30 minute TTL) coordinates Pi (`oms_sessions`), `oms mcp` (`oms_board`), `oms board`, and `oms web`: untrusted notes (up to 40 notes / 1 MiB per project), advisory file claims (up to 32 exact relative paths per owner, 64 per project), active shell participants (including live `oms web` terminal panes), and live runs. `claim` tells you of visible conflicts rather than locking files. `release` takes the same `files` (or clears all own claims when omitted). No cross-host discovery.
 
 "On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
 `tool_search` finds it, from then on for the rest of that branch. OMS switches

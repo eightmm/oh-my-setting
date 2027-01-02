@@ -125,7 +125,7 @@ impl Place {
 /// The Git common directory, when it vouches for `cwd` as one of its worktrees; otherwise
 /// the top of the worktree, or `cwd` outside Git. A `.git` file that points at another
 /// repository's directory does not get that repository's notes.
-async fn project(cwd: &Path) -> PathBuf {
+pub(crate) async fn project(cwd: &Path) -> PathBuf {
     let real = |p: &Path| std::fs::canonicalize(p).ok();
     // Ask Git once so a directory move between lookups cannot mix worktrees.
     // Refuse ambiguous paths (including embedded newlines) instead of guessing a scope.

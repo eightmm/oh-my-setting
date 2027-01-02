@@ -70,6 +70,7 @@ impl Drop for Desk {
                     .arg("-S")
                     .arg(socket.path())
                     .arg("kill-server")
+                    .env("PATH", "/usr/bin:/bin")
                     .env_remove("TMUX")
                     .output();
             }
@@ -165,8 +166,23 @@ fn direct_board_and_long_prompts_stay_private() {
     );
     note["post"]["text"] = "changed".into();
     assert_eq!(post(&web, &note).status, 400);
-    assert_eq!(post(&other, &board).json()["notes"], json!([]));
+    // Shared across terminal logins of this user and with `oms board` CLI.
+    assert_eq!(post(&other, &board).json()["notes"][0]["target"], "codex");
     assert_eq!(post(&web, &board).json()["notes"][0]["target"], "codex");
+    let cli_board = rig.json(&["board", "show"]);
+    assert_eq!(cli_board["posts"][0]["target"], "codex");
+    let _ = rig.json(&[
+        "board", "claim", "--as", "codex", "--owner", "codex-1", "a.txt",
+    ]);
+    let seen = post(&web, &board).json();
+    assert_eq!(seen["claims"][0]["owner"], "codex-1");
+    assert_eq!(seen["claims"][0]["path"], "a.txt");
+    let released = post(
+        &web,
+        &json!({"action":"board","release":{"owner":"codex-1","files":["a.txt"]}}),
+    );
+    assert_eq!(released.status, 200, "{}", released.body);
+    assert_eq!(released.json()["claims"], json!([]));
     let mut long =
         json!({"action":"preview","provider":"claude","task":"한".repeat(80_000),"write":false});
     assert_eq!(post(&web, &long).status, 200);
@@ -284,6 +300,15 @@ fn direct_chat_project_access_is_explicit_and_cannot_cross_into_a_worker() {
     let calls = rig.model_calls();
     assert!(calls[0].contains("--settings"));
     assert!(!calls[1].contains("--settings") && calls[2].contains("--resume s-claude"));
+    let overview = web.get("/api/v1/overview").json();
+    assert!(
+        overview["chats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["reference"] == "b".repeat(24) && c["program"] == "claude"),
+        "expected web chat in overview chats: {overview}"
+    );
 }
 
 #[test]

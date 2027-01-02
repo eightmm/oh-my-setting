@@ -507,7 +507,7 @@ export function sameSession(s, sessions) {
 }
 
 /// Search a snapshot: live updates must not move the selection underneath Enter.
-export function quickSwitch(dialog, links, projects = [], sessions = [], hasDraft, { recent = [], current, visitSession, commands = [], shelf, available = true, stale = false, latest = () => sessions } = {}) {
+export function quickSwitch(dialog, links, projects = [], sessions = [], hasDraft, { recent = [], current, visitSession, commands = [], programs = [], shelf, available = true, stale = false, latest = () => sessions } = {}) {
   const names = new Map(projects.map((p) => [p.id, p.name]));
   let scope = "all";
   const attention = h("small"), total = h("small.jump-total", { role: "status" });
@@ -525,6 +525,17 @@ export function quickSwitch(dialog, links, projects = [], sessions = [], hasDraf
       busy: ["working", "compacting", "busy"].includes(sessionState(s)), draft: hasDraft?.(s.id), pin: pinned(s.id),
       status: sessionState(s), image: "sessions", other: `session ${s.model ?? ""} ${s.id} ${s.terminal ?? ""} ${s.last?.text ?? ""}`,
     })),
+    ...programs.map((a) => {
+      const appName = cliNames.get(a.program) ?? tr("Terminal", "터미널");
+      const href = a.terminal ? (a.shell ? to.shell(a.project, a.reference) : `#/cli/${encodeURIComponent(a.project)}/${a.program}/${a.reference}`) : to.chat(a.project, a.program, a.reference);
+      const st = a.state || "unknown";
+      return {
+        href, name: a.title || appName,
+        detail: [appName, a.terminal && tr("Terminal", "터미널"), a.direct && tr("Direct", "직접"), a.pin && tr("Pinned", "고정"), names.get(a.project) || a.project].filter(Boolean).join(" · "),
+        busy: ["working", "compacting", "busy"].includes(st), pin: !!a.pin, status: st,
+        image: a.terminal ? "terminal" : "agents", other: `${a.program} ${appName} ${a.reference}`,
+      };
+    }),
     ...(shelf ? [{ image: 'file', name: tr('Manage drafts', '초안 관리'), other: 'Manage drafts', detail: shelf.detail, command: true, draft: shelf.extra, run: shelf.run }] : []),
     ...(next ? [{ image: 'sessions', name: tr('Next question', '다음 답변 필요'), detail: next.name || next.id,
       command: true, session: next, other: 'Next question', run: () => visitSession(next.id) }] : []),

@@ -89,7 +89,8 @@ prior requests and the last reply summary. With an empty composer, use **Stop** 
 cancellation and confirm it. While drafting, use the chat menu instead. Closing the pane
 does not cancel anything.
 The sidebar remembers chats in this tab, including the latest 24 receipts per chat, not a second
-copy of their transcripts. Opening by name returns to the last chat for that project and app.
+copy of their transcripts. Recent chats are also discovered from project run records across tabs and
+devices. Opening by name returns to the last chat for that project and app.
 Use **New chat** for a separate conversation. Project runs remain available after closing a chat.
 
 Up to six files or pictures go along as validated paths. Access depends on the CLI sandbox;
@@ -107,10 +108,10 @@ It can change every turn. Pin and rename are local to this tab. Close keeps the 
 **Closed chats** in the same app’s title menu. Delete removes the tab’s reference and draft, not
 project runs or the provider’s history. CLI drafts are memory-only and do not survive reload.
 
-**Project board** shares notes across Pi and these apps in the same web login. Refresh to see
-updates. A target is a public label, not an inbox or notification. Notes are untrusted. They expire
-after 30 minutes and do not survive a server restart. Up to 40 notes or 1 MiB per board; 256 KiB per note.
-This is separate from the Pi folder feed.
+**Project board** shares notes, active shells/runs, and advisory file claims across Pi, Claude Code,
+Codex, Antigravity, `oms mcp`, `oms board`, and `oms web` for 30 minutes. Updates arrive live over
+the event stream. A target is a public label, not an inbox or notification. Notes are untrusted and
+are never auto-sent to a model. Up to 40 notes or 1 MiB per board; 256 KiB per note.
 
 The tab keeps up to 100 conversations. Receipts do not contain prompt text, output, login
 secrets or confirmation tickets. Unsaved CLI drafts do not survive a page reload.

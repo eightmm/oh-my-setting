@@ -1441,6 +1441,34 @@ test("two Pi sessions exchange a question and reply without triggering turns, an
 	} finally { await Promise.all([a.stop(), b.stop()]); close(); await r.close(); }
 });
 
+test("Pi oms_sessions interoperates with the shared oms board CLI without other Pi peers", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	let action: object = {};
+	const { requests, close } = await model(r.home, (n) => n % 2 ? [["oms_sessions", action]] : `done ${n}`);
+	const a = start(r.repo, "--model", "local/local");
+	try {
+		const pa = await listening(state, a);
+		const run = async (args: object) => {
+			action = args;
+			const n = requests.length + 2;
+			a.send({ type: "prompt", message: `step ${n}` });
+			await until(`step ${n}`, async () => requests.length >= n && (await look(pa)).state === "idle");
+			return JSON.parse(requests[n - 1].messages.at(-1).content);
+		};
+		execFileSync(binary, ["board", "claim", "--owner", "codex-1", "--as", "codex", "src/shared.rs"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 });
+		const claimed = await run({ action: "claim", files: ["src/shared.rs"] });
+		assert.deepEqual(claimed.conflicts, [{ target: "codex-1", path: "src/shared.rs", program: "codex" }]);
+		execFileSync(binary, ["board", "post", "--to", "pi", "--as", "codex", "hello from codex"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 });
+		const feed = await run({ action: "feed" });
+		assert.ok(feed.posts.some((p: { text: string; program?: string }) => p.text === "hello from codex" && p.program === "codex"));
+		const posted = await run({ action: "post", target: "claude", text: "handoff from pi" });
+		assert.deepEqual(posted.unconfirmed, []);
+		const shown = JSON.parse(execFileSync(binary, ["--json", "board", "show"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 }));
+		assert.ok(shown.posts.some((p: { text: string; target: string; program: string }) => p.text === "handoff from pi" && p.target === "claude" && p.program === "pi"));
+	} finally { await a.stop(); close(); await r.close(); }
+});
+
 test("a message from the web reaches the real Pi once, also after a crash, and no request has its id", async () => {
 	const r = rig();
 	const state = shortState(r.home);

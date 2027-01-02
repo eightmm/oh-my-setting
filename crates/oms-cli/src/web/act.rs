@@ -529,7 +529,7 @@ pub async fn act(
                 | Act::Queue(_)
                 | Act::Direct(
                     super::direct::Request::Preview { .. }
-                        | super::direct::Request::Board { post: Some(_) }
+                        | super::direct::Request::Board { post: Some(_), .. }
                 )
                 | Act::Terminal(console::Action::Paste { .. })
         )

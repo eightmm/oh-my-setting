@@ -694,3 +694,221 @@ pub async fn run_schedule_add(args: ScheduleAdd) -> Result<ExitCode> {
     say!("{out:#}");
     Ok(ExitCode::SUCCESS)
 }
+
+#[derive(Args)]
+pub struct Board {
+    #[command(subcommand)]
+    pub action: Option<BoardAction>,
+}
+
+#[derive(Subcommand)]
+pub enum BoardAction {
+    /// Show live runs, active shells, advisory file claims, conflicts and recent notes.
+    Show,
+    /// Post a short untrusted note or handoff to the shared project board.
+    Post {
+        /// Note text, or `-` to read from stdin.
+        text: String,
+        #[arg(long, default_value = "all")]
+        to: String,
+        #[arg(long = "as", default_value = "cli")]
+        program: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        id: Option<String>,
+    },
+    /// Claim 1–32 project-relative files (advisory; reports overlaps with other shells).
+    Claim {
+        #[arg(long = "as", default_value = "cli")]
+        program: String,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(required = true)]
+        files: Vec<String>,
+    },
+    /// Release claimed files (or all own claims with --all).
+    Release {
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        all: bool,
+        files: Vec<String>,
+    },
+}
+
+fn cli_owner(explicit: Option<String>) -> (String, Option<oms_core::types::ProcessId>) {
+    if let Some(owner) = explicit {
+        return (owner, None);
+    }
+    let ppid = rustix::process::getppid().map_or(0, |p| p.as_raw_pid());
+    if ppid > 0 {
+        let proc_id = oms_core::process::identify(ppid);
+        (format!("cli:{ppid}"), proc_id)
+    } else {
+        (format!("cli:{}", std::process::id()), None)
+    }
+}
+
+pub async fn run_board(store: &Store, verb: Board, json: bool) -> Result<ExitCode> {
+    let cwd = std::env::current_dir()?;
+    match verb.action.unwrap_or(BoardAction::Show) {
+        BoardAction::Show => {
+            let snap = oms_core::board::read(store, &cwd).await?;
+            if json {
+                say!("{:#}", json!(snap));
+            } else {
+                say!("project: {}", snap.project);
+                if !snap.participants.is_empty() {
+                    say!("participants ({}):", snap.participants.len());
+                    for p in &snap.participants {
+                        let label = p
+                            .label
+                            .as_deref()
+                            .map(|l| format!(" ({l})"))
+                            .unwrap_or_default();
+                        say!("  [{}] {}{}", p.program, p.owner, label);
+                    }
+                }
+                if !snap.live_runs.is_empty() {
+                    say!("live runs ({}):", snap.live_runs.len());
+                    for r in &snap.live_runs {
+                        let model = r.model.as_deref().unwrap_or("?");
+                        let status = serde_json::to_value(r.status).unwrap_or_default();
+                        say!(
+                            "  {} {} {model}  {}",
+                            r.id,
+                            status.as_str().unwrap_or("?"),
+                            r.task
+                        );
+                    }
+                }
+                if !snap.claims.is_empty() {
+                    say!("claims ({}):", snap.claims.len());
+                    for c in &snap.claims {
+                        say!("  {}  [{} {}]", c.path, c.program, c.owner);
+                    }
+                }
+                if !snap.conflicts.is_empty() {
+                    say!("conflicts ({}):", snap.conflicts.len());
+                    for c in &snap.conflicts {
+                        say!("  ! {}  [{} {}]", c.path, c.program, c.owner);
+                    }
+                }
+                if snap.posts.is_empty() {
+                    say!("notes: (none)");
+                } else {
+                    say!("notes ({}):", snap.posts.len());
+                    for n in snap.posts.iter().rev() {
+                        say!("  [{} → {}] {}", n.program, n.target, n.text);
+                    }
+                }
+            }
+        }
+        BoardAction::Post {
+            text,
+            to,
+            program,
+            label,
+            id,
+        } => {
+            let text = if text == "-" {
+                read_stdin_bounded(256 * 1024)?
+            } else {
+                text
+            };
+            let (author, process) = cli_owner(None);
+            let saved = oms_core::board::post(
+                store,
+                &cwd,
+                oms_core::board::PostInput {
+                    id,
+                    author,
+                    program,
+                    target: to,
+                    text,
+                    label,
+                    process,
+                    max_bytes: oms_core::board::MAX_POST_BYTES,
+                },
+            )
+            .await?;
+            if json {
+                say!(
+                    "{:#}",
+                    json!({
+                        "id": saved.id,
+                        "duplicate": saved.duplicate,
+                        "project": saved.board.project,
+                        "posts_count": saved.board.posts.len(),
+                    })
+                );
+            } else {
+                say!(
+                    "{}{}",
+                    saved.id,
+                    if saved.duplicate { " (duplicate)" } else { "" }
+                );
+            }
+        }
+        BoardAction::Claim {
+            program,
+            label,
+            owner,
+            files,
+        } => {
+            let (owner, process) = cli_owner(owner);
+            let claimed = oms_core::board::claim(
+                store,
+                &cwd,
+                oms_core::board::ClaimInput {
+                    owner,
+                    program,
+                    files,
+                    label,
+                    process,
+                },
+            )
+            .await?;
+            if json {
+                say!(
+                    "{:#}",
+                    json!({
+                        "claims": claimed.claims,
+                        "conflicts": claimed.conflicts,
+                    })
+                );
+            } else {
+                say!("claimed {} file(s)", claimed.claims.len());
+                for c in &claimed.conflicts {
+                    say!("conflict: {} held by {} ({})", c.path, c.owner, c.program);
+                }
+            }
+        }
+        BoardAction::Release { owner, all, files } => {
+            let (owner, _) = cli_owner(owner);
+            let files = if all {
+                None
+            } else if files.is_empty() {
+                return Err(Failure::invalid("pass files to release or use --all"));
+            } else {
+                Some(files)
+            };
+            let snap = oms_core::board::release(store, &cwd, &owner, files).await?;
+            if json {
+                say!(
+                    "{:#}",
+                    json!({
+                        "claims": snap.claims,
+                        "conflicts": snap.conflicts,
+                    })
+                );
+            } else {
+                say!("remaining claims: {}", snap.claims.len());
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

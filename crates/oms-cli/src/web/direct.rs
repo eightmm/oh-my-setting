@@ -31,6 +31,8 @@ pub(super) enum Request {
     },
     Board {
         post: Option<BoardPost>,
+        #[serde(default)]
+        release: Option<BoardRelease>,
     },
     Models {
         provider: String,
@@ -76,12 +78,12 @@ pub(super) struct BoardPost {
     text: String,
     target: String,
 }
-struct Note {
-    login: std::sync::Weak<()>,
-    project: String,
-    directory: (u64, u64),
-    at: i64,
-    post: BoardPost,
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct BoardRelease {
+    owner: String,
+    #[serde(default)]
+    files: Option<Vec<String>>,
 }
 struct Preview {
     at: Instant,
@@ -95,7 +97,6 @@ struct Preview {
 #[derive(Default)]
 pub(super) struct Previews {
     pending: Mutex<Vec<Preview>>,
-    notes: Mutex<Vec<Note>>,
     // Never change the billing scope of the normal web reader's saved limits.
     workers: tokio::sync::OnceCell<Arc<Manager>>,
 }
@@ -126,16 +127,13 @@ impl Previews {
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok((StatusCode::OK, json!({"files":files})));
         }
-        if let Request::Board { post } = what {
-            let now = oms_core::now();
-            let mut notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
-            notes.retain(|n| n.at > now - 1800 && n.login.strong_count() > 0);
-            let owner = Arc::downgrade(&login.id);
-            let here =
-                |n: &Note| n.login.ptr_eq(&owner) && n.project == id && n.directory == directory;
-            if let Some(p) = post {
-                if p.id.len() != 32
-                    || !p.id.bytes().all(|b| b.is_ascii_hexdigit())
+        if let Request::Board { post, release } = what {
+            let map_err = |e: oms_core::types::Failure| match e.kind {
+                oms_core::types::FailureKind::LimitReached => Refusal::busy(&e.message),
+                _ => Refusal::bad(e.message),
+            };
+            let board = if let Some(p) = post {
+                if !oms_core::board::valid_id(&p.id)
                     || !matches!(p.target.as_str(), "all" | "pi" | "claude" | "codex" | "agy")
                     || p.text.len() > super::talk::MESSAGE
                     || oms_core::scrub::redact(&p.text) != p.text
@@ -145,47 +143,65 @@ impl Previews {
                     ));
                 }
                 let text = super::talk::words_within(&p.text, super::talk::MESSAGE)?;
-                if let Some(old) = notes.iter().find(|n| here(n) && n.post.id == p.id) {
-                    if old.post.text != text || old.post.target != p.target {
-                        return Err(Refusal::bad("this note id was already used"));
-                    }
-                } else {
-                    if notes.len() >= 256
-                        || notes.iter().filter(|n| here(n)).count() >= 40
-                        || notes
-                            .iter()
-                            .filter(|n| here(n))
-                            .map(|n| n.post.text.len())
-                            .sum::<usize>()
-                            + text.len()
-                            > 1024 * 1024
-                        || notes.iter().map(|n| n.post.text.len()).sum::<usize>() + text.len()
-                            > 8 * 1024 * 1024
-                    {
-                        return Err(Refusal::busy("board full; notes expire after 30 minutes"));
-                    }
-                    notes.push(Note {
-                        login: owner.clone(),
-                        project: id.to_owned(),
-                        directory,
-                        at: now,
-                        post: BoardPost {
-                            id: p.id.clone(),
-                            text,
-                            target: p.target.clone(),
-                        },
-                    });
-                }
-            }
-            let rows: Vec<_> = notes
-                .iter()
-                .filter(|n| here(n))
-                .rev()
-                .map(
-                    |n| json!({"at":n.at,"id":n.post.id,"text":n.post.text,"target":n.post.target}),
+                let saved = oms_core::board::post(
+                    &server.manager.store,
+                    &cwd,
+                    oms_core::board::PostInput {
+                        id: Some(p.id.clone()),
+                        author: "web".into(),
+                        program: "web".into(),
+                        target: p.target.clone(),
+                        text,
+                        label: None,
+                        process: None,
+                        max_bytes: super::talk::MESSAGE,
+                    },
                 )
+                .await
+                .map_err(map_err)?;
+                server.tail.board();
+                saved.board
+            } else if let Some(r) = release {
+                let updated = oms_core::board::release(
+                    &server.manager.store,
+                    &cwd,
+                    &r.owner,
+                    r.files.clone(),
+                )
+                .await
+                .map_err(map_err)?;
+                server.tail.board();
+                updated
+            } else {
+                oms_core::board::read(&server.manager.store, &cwd)
+                    .await
+                    .map_err(map_err)?
+            };
+            let rows: Vec<_> = board
+                .posts
+                .iter()
+                .rev()
+                .map(|n| {
+                    json!({
+                        "at": n.at,
+                        "id": n.id,
+                        "text": n.text,
+                        "target": n.target,
+                        "author": n.author,
+                        "program": n.program,
+                    })
+                })
                 .collect();
-            return Ok((StatusCode::OK, json!({"notes":rows})));
+            return Ok((
+                StatusCode::OK,
+                json!({
+                    "notes": rows,
+                    "claims": board.claims,
+                    "conflicts": board.conflicts,
+                    "participants": board.participants,
+                    "live_runs": board.live_runs,
+                }),
+            ));
         }
         let manager = self
             .workers
