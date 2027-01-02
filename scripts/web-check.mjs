@@ -1712,12 +1712,14 @@ esac
     await page.route("**/api/v1/runs/r0", (route) => route.fulfill({ json: { run, project_id: project } }));
     await page.route("**/api/v1/runs/r0/events?*", (route) => {
       const after = Number(new URL(route.request().url()).searchParams.get("after"));
-      const events = Array.from({ length: Math.min(200, 220 - after) }, (_, i) => ({ seq: after + i + 1, at: 1000, kind: "activity", text: `Event ${after + i + 1}` }));
+      const events = Array.from({ length: Math.min(200, 220 - after) }, (_, i) => ({ seq: after + i + 1, at: 1000, kind: "activity", text: i ? `→ run_command step ${after + i + 1}` : "✗ command_execution step one" }));
       return route.fulfill({ json: { events } });
     });
     await agent("r0").click();
     await page.locator('.console a[href$="/activity"]').click();
     await t.until("latest activity page", async () => await page.locator(".console .log li").count() === 200);
+    ok("each step of a worker is a line as in a conversation", await page.locator(".console .log li").evaluateAll((all) => all.at(-1).innerText.includes("failed")
+      && all.slice(0, -1).every((li) => li.querySelector(".does > svg") && /Run\s+step \d+$/.test(li.innerText.trim()) && li.getBoundingClientRect().height < 50)));
     const body = page.locator(".console-body");
     await body.evaluate((el) => { el.scrollTop = el.scrollHeight; });
     await t.until("scrolling through activity appends older events", async () => await page.locator(".console .log li").count() === 220);
@@ -4162,7 +4164,8 @@ esac
     ok('voice input while Claude works', await input.inputValue()==='while working' && tty.filter(a=>a.action==='open').length===1);
     ok('references identify the original document and the re-encoded image', readFileSync(join(home.state,'web/attachments',uploads[0]),'utf8') === 'review data' && readFileSync(join(home.state,'web/pictures',uploads[1])).readUInt32BE(0) === 0x89504e47);
     await page.setViewportSize({width:390,height:800});
-    ok('phone fits the same controls above navigation', await card.locator('.bar').evaluate(bar => bar.scrollWidth <= bar.clientWidth+1 && bar.getBoundingClientRect().bottom <= innerHeight-60));
+    ok('an app has the whole phone, as a conversation has', await card.locator('.bar').evaluate(bar => bar.scrollWidth <= bar.clientWidth+1 && bar.getBoundingClientRect().bottom <= innerHeight && innerHeight - bar.getBoundingClientRect().bottom < 24
+      && !document.querySelector('.side > .links').offsetHeight && !document.querySelector('.brand').offsetHeight && document.documentElement.scrollHeight <= innerHeight));
     ok('phone shows live CLI keys and screen', await card.locator('.app-keys').isVisible() && await card.locator('.xterm').isVisible());
     if (opt.out) await page.screenshot({path:join(opt.out, 'cli-phone.png')});
     ok('no duplicate model picker', !await card.locator('.model-pick').count());
@@ -5330,7 +5333,7 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     const base = () => `http://127.0.0.1:${home.port}`, code = await home.up("--terminal"), t = await Tab.open(browser, base(), code), { page } = t, id = (await t.api("/projects")).projects[0].id;
     const names = { codex: "Codex", claude: "Claude Code", agy: "Antigravity" };
     const screen = page.locator("main .native-shell"), say = page.locator("main textarea[data-key=say]"), rows = page.locator(".side .proj-session[data-state]");
-    const list = async (of = rows) => (await of.evaluateAll((all) => all.map((a) => `${a.querySelector(".proj-session-title").textContent}|${a.dataset.state}`))).sort().join(", ");
+    const list = async (of = rows) => (await of.evaluateAll((all) => all.map((a) => `${a.querySelector(".proj-session-title").firstChild.data}|${a.dataset.state}`))).sort().join(", ");
     for (const [key, name] of Object.entries(names)) {
       await t.go(`#/project/${id}`); await page.locator(".side .proj-add").first().click({ force: true }); await page.locator("#desk").getByRole("button", { name, exact: true }).click();
       await page.getByRole("button", { name: `Start ${name}` }).click(); await t.until(`${name} answers`, async () => (await screen.innerText()).includes(`interactive ${key}`));
@@ -5340,7 +5343,8 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
       ok(`${name} takes a message of two lines as it is`, (await screen.innerText()).includes("got: first line") && await say.inputValue() === "", await screen.innerText());
     }
     await t.until("the menu says what each does", async () => (await list()).includes("Repair the till|working") && /first line\|working/.test(await list()) && /Plan \d+\|working/.test(await list()));
-    ok("the head of the page says it too", /Antigravity · working/.test(await page.locator("main .standing").innerText()), await page.locator("main .standing").innerText());
+    ok("and under its whole title which app it is", await rows.evaluateAll((all) => all.every((a) => /^(Codex|Claude Code|Antigravity) · working$/.test(a.querySelector(".doing").innerText) && a.querySelector(".proj-session-title").scrollWidth <= a.querySelector(".proj-session-title").clientWidth)));
+    ok("the head of the page says it too", /working\s+Antigravity · /.test(await page.locator("main .standing").innerText()), await page.locator("main .standing").innerText());
     await screen.locator(".xterm-helper-textarea").focus(); const typing = () => say.evaluate((e) => e === document.activeElement);
     await page.keyboard.press("Control+Backquote"); ok("the keyboard alone leads out of the app", await typing());
     await page.keyboard.press("Control+Backquote"); ok("and back", !await typing() && await screen.evaluate((e) => e.contains(document.activeElement)));

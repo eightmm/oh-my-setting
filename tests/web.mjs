@@ -655,6 +655,16 @@ test("goal clocks distinguish a deadline from a plan reset and never infer compl
   assert.equal(goalTime({ state: "active" }).short, "");
 });
 
+test("a worker's step has the words of a conversation, whoever made its tool", async () => {
+  const { doingNow, step } = await import(new URL("parts.js", ui));
+  for (const name of ["Bash", "shell", "run_command", "command_execution"]) assert.equal(doingNow(`→ ${name} cargo test`), "Run cargo test");
+  assert.equal(doingNow("✗ read_file a/b.rs"), "Read a/b.rs (failed)");
+  assert.equal(doingNow("→ update_steps "), "update_steps");
+  for (const said of ["thinking", "→ it goes", "constructor", ""]) assert.equal(doingNow(said), said.startsWith("→") ? "it goes" : said);
+  assert.deepEqual(step({ name: "constructor", args: "a: 1\nb: 2" }), ["tool", "constructor", "a: 1 · b: 2"]);
+  assert.deepEqual(step({ name: "grep", args: "pattern: x\npath: src" }), ["search", "Search", "pattern: x · path: src"]);
+});
+
 test("a goal tells what is verified from what is only said", async () => {
   const goal = (id, state, more) => ({ id, state, objective: `goal ${id}`, reason: null, until: null, check: null, ci: false, criteria: [], last: null, turns: 3, max_turns: 20, deadline: null, directory: "/repo", started_at: 1, touched_at: 2, ...more });
   const c = (text, done, verified, run = null) => ({ text, done, verified, run, why: "no matching completed check" });

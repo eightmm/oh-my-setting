@@ -48,6 +48,7 @@ code { overflow-wrap: anywhere; }
 time { white-space: nowrap; }
 .quiet { color: var(--dim); }
 .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+#said { top: 0; } /* at the end of the page it makes a full one a pixel too long */
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 button, input, select, textarea {
@@ -1265,6 +1266,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 [data-short-view] .talk:has(textarea:focus) .chat-goal { display: none; }
 .split-pane.chosen .talk { border-color: var(--accent); }
 .split-tabs button { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.with-splits .top > :is(.split-expand, .split-remove) > .icon { display: block; width: 18px; height: 18px; }
 .with-splits .top > .split-expand, .with-splits .top > .split-remove { border: none; background: none; font-size: 17px; color: var(--dim); padding: 3px 6px; }
 .with-splits .talk > .top { gap: 4px; container: chat-head / inline-size; }
 .with-splits .top .title:has(.pane-plan) { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 0 4px; }
@@ -1607,7 +1609,7 @@ details.does > :not(summary) { margin-left: 26px; }
 .does:has(> summary > .what:last-child) .what, p.does .what, [data-key=thought] .what { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; font: inherit; line-height: 20px; }
 [data-key=thought] .what { -webkit-line-clamp: 3; }
 .box { position: sticky; bottom: var(--foot); z-index: 2; margin: auto 0 -48px; padding: 6px 0 12px; background: linear-gradient(transparent, var(--page) 6px); }
-:is(.box, .cli-input) .write { box-shadow: var(--low); border-radius: 26px; padding: 5px 6px; }
+:is(.box, .cli-input) .write { box-shadow: var(--low); border-radius: 23px; padding: 2px 6px; }
 .write :is(.bar, .delivery) > button.main:has(.icon) { display: flex; align-items: center; justify-content: center; font-size: 0; padding: 0; border: none; flex: 0 0 40px; width: 40px; height: 40px; min-height: 40px; border-radius: 50%; }
 .write :is(.bar, .delivery) > button.main > .icon { stroke-width: 2.2; width: 21px; height: 21px; }
 .write .delivery.later > button.main:not(.stop) { background: var(--fill); color: #fff; }
@@ -2124,6 +2126,7 @@ main:has(.console) { max-width: none; }
 .panel-context .panel-owner { flex: 1; display: block; text-align: left; min-width: 0; padding-left: 5px; font-size: 12px; font-weight: 600; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; color: var(--ink); }
 .panel-context .icon { width: 16px; height: 16px; }
 .split-tool .console-head { padding: 2px 4px; }
+@media (min-width: 1001px) { :root:not([data-short-view]) .split-tool .cli-head { padding-bottom: 12px; } } /* as high as Pi's beside it */
 .console-head .panel-context { flex: 1; min-width: 0; padding: 0; border: 0; background: transparent; }
 .console-head .panel-owner { display: flex; align-items: center; gap: 8px; overflow: hidden; }
 .panel-owner strong { font-size: 13px; overflow: hidden; text-overflow: ellipsis; }
@@ -2186,16 +2189,22 @@ main:has(.console) { max-width: none; }
 .console-body:has(> .documents), .console .console-body:has(> [data-slot=cli]) { gap: 0; padding: 0; overflow: hidden; }
 [data-slot=cli], .cli-chat { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
 .cli-chat { padding: 8px 10px 6px; gap: 4px; }
-.cli-head { container: chat-head / inline-size; display: flex; align-items: center; flex: none; gap: 4px; padding: 0 0 6px; border-bottom: 1px solid var(--line); }
-.cli-head .title { display: grid; grid-template-columns: minmax(0,auto) auto; justify-content: start; gap: 0 3px; margin: 0 auto 0 0; min-width: 0; }
+.cli-head { container: chat-head / inline-size; display: flex; align-items: center; flex: none; gap: 4px; padding: 2px 0 14px; border-bottom: 1px solid var(--line); }
+.cli-head .title { display: grid; grid-template-columns: minmax(0,auto) auto 1fr; justify-content: start; gap: 0 3px; margin: 0 auto 0 0; min-width: 0; }
 .cli-head h1 { font-size: 15px; line-height: 20px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; margin: 0; }
-.cli-head .standing { grid-column: 1/-1; color: var(--dim); line-height: 16px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.cli-head .standing { grid-column: 1/-1; line-height: 16px; font-size: 12px; white-space: nowrap; }
+.standing > .of { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .cli-head button { background: transparent; border: 0; padding: 4px; min-width: 28px; color: var(--dim); }
 .cli-head .down { min-height: 20px; padding-block: 0; }
 .cli-head button:hover { background: var(--press); }
 .cli-head .cli-menu button { width: 100%; justify-content: start; }
 .cli-head .cli-menu { margin: auto; inset: 0; width: min(320px, 92vw); height: fit-content; }
-.web-cli { height: calc(100dvh - max(72px, var(--bar) + var(--foot) + 40px)); display: flex; flex-direction: column; }
+.web-cli { height: calc(100dvh - 16px); margin-block: -16px -40px; display: flex; flex-direction: column; }
+@media (max-width: 1000px) {
+  .web-cli { height: calc(100dvh - var(--bar) - var(--foot) - 2px); margin-block: -14px -24px; }
+  .web-cli .cli-head { position: fixed; inset: 0 0 auto; z-index: 4; height: var(--bar); padding: 0 78px 0 162px; }
+}
+@media (max-width: 470px) { .web-cli .cli-head { padding-inline: 48px 56px; } }
 .web-cli .cli-chat { padding-inline: 0; }
 .cli-input { min-width: 0; position: relative; }
 .cli-input textarea { max-height: min(30dvh, 240px); }
