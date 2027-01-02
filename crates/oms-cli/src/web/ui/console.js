@@ -7,7 +7,7 @@ import { searchText, sheet, tool, tr } from "./desk.js";
 import { act, MESSAGE, download, get, post, refresh, use } from "./api.js";
 import { mediaURL, orWhy, pictureLink } from "./shown.js";
 import { Actions, ask, button, cliModel, modelLabel, undecided } from "./act.js";
-import { projectBoard } from './workspace.js';
+import { createBoardView, projectBoard } from './workspace.js';
 import { here } from "./computers.js";
 import { markdown } from './md.js';
 import { cliNames, terminalLabel, changeLink, stepGroup, stepLabel, stepCode, stepLine, stepRow, deed, flat, PHASES, copyText, messageAction, speaker, receipt, agentModel, choice, command, doing, doingNow, facts, failWhy, flags, goalTime, live, mark, note, outcome, part, patchLabel, project as projectOf, reads, runRow, runStatus, section, state as stateMark, stateLabel, tell, to } from "./parts.js";
@@ -31,7 +31,7 @@ const size = (mib) => (typeof mib !== "number" ? tr("unknown") : mib < 1024 ? `$
 const free = (left, all) => `${size(left)} of ${size(all)}`;
 const percent = (n) => (typeof n === "number" ? `${n}%` : tr("unknown"));
 
-const TABS = [["agents", "Agents"], ["project", "Project", "projects"], ["terminal", "Terminal"]];
+const TABS = [["agents", "Agents"], ["board", "Board", "sessions"], ["project", "Project", "projects"], ["terminal", "Terminal"]];
 // A tab-local hint, not a usable handle. Always resolve against this login's live list.
 const returningShells = new Map();
 const SHELLS = 'oms-shell-return';
@@ -85,7 +85,7 @@ function takePanels() {
     if (Array.isArray(was)) kept = new Map(was.slice(-MOST)
       .filter((e) => Array.isArray(e) && validId(e[0]) && (cliNames.has(e[2]) || TABS.some(([tab]) => tab === e[2])))
       .map(([id, open, tab, width, expanded, bottom, height, axis, first, ratio, workspace]) => [id, { open: open === true, tab, expanded: expanded === true,
-        workspace: Array.isArray(workspace?.tools) && workspace.tools.length <= 16 + cliNames.size && JSON.stringify(workspace).length <= 4096 ? workspace : undefined,
+        workspace: Array.isArray(workspace?.tools) && workspace.tools.length <= 17 + cliNames.size && JSON.stringify(workspace).length <= 4096 ? workspace : undefined,
         axis: ['x','y'].includes(axis) ? axis : undefined, first: first === true, ratio: Number.isFinite(ratio) ? ratio : undefined,
         bottom: bottom === true, height: Number.isSafeInteger(height) && height > 0 ? height : undefined,
         width: Number.isSafeInteger(width) && width > 0 ? width : undefined }]));
@@ -1069,6 +1069,7 @@ export class Console {
     this.teamSession = null;
     this.positions = new Map();
     this.inspections = new Map();
+    this.boardView = null;
     this.reports = [];
     this.pending = 0;
     this.notice = null;
@@ -1100,6 +1101,7 @@ export class Console {
 
   unmount() {
     this.cli?.close(); this.cli = null;
+    this.boardView?.close(); this.boardView = null;
     this.previewScreen?.(null);
     this.display?.dispose();
     this.display = this.slot = this.size = this.frame = null;
@@ -1225,6 +1227,7 @@ export class Console {
     this.positions.clear();
     this.chose = false;
     if (chosen) {
+      this.boardView?.close(); this.boardView = null;
       if (this.open) this.show(this.tab);
       else this.close(true);
     } else {
@@ -1252,6 +1255,7 @@ export class Console {
     this.agentWindow = null;
     this.body = this.savedRun = this.checkpoint = null;
     this.inspections.clear();
+    this.boardView?.close(); this.boardView = null;
     this.clearReports();
     if (this.open) document.removeEventListener("visibilitychange", this.heard);
     if (told) {
@@ -1583,6 +1587,17 @@ export class Console {
       this.cli ??= appPane(this.id, tab, this.app === 'new' || isReference(this.app) ? this.app : null, () => this.open && this.allowed && this.tab === tab, this);
       if (cliSlot.firstChild !== this.cli.node) cliSlot.replaceChildren(this.cli.node);
       this.cli.sync();
+    }
+    const boardSlot = panel && panel.querySelector('[data-slot="board"]');
+    if (boardSlot && this.allowed && this.id) {
+      if (!this.boardView || this.boardView.project !== this.id) {
+        this.boardView?.close();
+        this.boardView = {
+          project: this.id,
+          ...createBoardView(this.id, () => this.open && this.allowed && this.tab === "board", this.compose),
+        };
+      }
+      if (boardSlot.firstChild !== this.boardView.node) boardSlot.replaceChildren(this.boardView.node);
     }
     const inspectionSlot = panel && panel.querySelector('[data-slot="inspection"]');
     if (inspectionSlot) {
@@ -2020,14 +2035,14 @@ export class Console {
   }
 
   /// `allowed` is whether this login may use a terminal.
-  get follows() { return !this.pinned && !this.run && ["agents", "project"].includes(this.tab); }
+  get follows() { return !this.pinned && !this.run && ["agents", "board", "project"].includes(this.tab); }
 
   contextBar() {
     if (!this.owner) return null;
     const action = (key, label, glyph, click, pressed) => h("button", { type: "button", "data-action": key, title: label, "aria-label": label,
       "aria-pressed": pressed == null ? null : String(pressed), onclick: click }, icon(glyph));
     const actions = [
-      this.returnOwner && ["agents", "project"].includes(this.tab) && !this.run && action("pin", this.pinned ? tr("Follow selection", "선택 따라가기") : tr("Pin session", "세션 고정"), "pin", () => {
+      this.returnOwner && ["agents", "board", "project"].includes(this.tab) && !this.run && action("pin", this.pinned ? tr("Follow selection", "선택 따라가기") : tr("Pin session", "세션 고정"), "pin", () => {
         this.pinned = !this.pinned;
         this.rememberWidth?.();
         if (!this.pinned) this.followSelection();
@@ -2038,7 +2053,7 @@ export class Console {
       !this.returnOwner && this.layouts && action("layouts", tr("Layouts", "레이아웃"), "sessions", this.layouts)].flat().filter(Boolean);
     return (this.returnOwner || actions.length > 0) && h("div.panel-context", null,
       this.returnOwner && h('button.panel-owner', { title:this.owner, onclick:this.returnOwner },
-        h('strong', null, cliNames.get(this.tab) ?? tr(({ agents:'Agents', project:'Project', terminal:'Terminal', files:'Project files', review:'Review', viewer:'Viewer' })[this.tab])),
+        h('strong', null, cliNames.get(this.tab) ?? tr(({ agents:'Agents', board:'Board', project:'Project', terminal:'Terminal', files:'Project files', review:'Review', viewer:'Viewer' })[this.tab])),
         h('span', null, this.owner)), actions);
   }
 
@@ -2054,12 +2069,14 @@ export class Console {
       if (!allowed) this.autoDocs = false;
       this.allowed = Boolean(allowed);
       this.inspections.clear();
+      this.boardView?.close(); this.boardView = null;
       this.clearReports();
       this.forget();
       this.reconnect = pending;
     }
     if (!this.open) return null;
     const terminal = this.tab === "terminal";
+    const boardTab = this.tab === "board";
     const cli = cliNames.has(this.tab);
     const inspect = this.tab === "files" || this.tab === "review";
     const expand = this.expanded ? tr("Restore", "원래 크기") : tr("Expand", "확대");
@@ -2072,7 +2089,7 @@ export class Console {
         } }, icon(this.expanded ? "restore" : "expand")),
         h("button.dismiss", { type: "button", title: tr("Close"), "aria-label": tr("Close"), onclick: () => { this.close(true); this.draw(); } }, icon("close"))),
       !terminal && !cli && !this.returnOwner && this.contextBar(),
-      h("div.console-body", { "data-key": `${this.tab} ${this.run?.id ?? ""}` }, inspect || cli ? this.allowed && this.id ? h("div", { "data-slot": cli ? "cli" : "inspection" }) : note("warn", tr("Terminal access required", "터미널 권한 필요")) : this[this.tab](session)),
+      h("div.console-body", { "data-key": `${this.tab} ${this.run?.id ?? ""}` }, inspect || cli || boardTab ? this.allowed && this.id ? h("div", { class: boardTab ? "board-slot" : null, "data-slot": cli ? "cli" : boardTab ? "board" : "inspection" }) : note("warn", tr(boardTab ? "Project and terminal access required" : "Terminal access required", boardTab ? "프로젝트와 터미널 권한 필요" : "터미널 권한 필요")) : this[this.tab](session)),
       h("div.split-resize", { "data-key": "split-resize", role: "separator", tabindex: "0", "aria-orientation": "vertical",
         "aria-label": tr("Resize session tools", "세션 도구 크기 조절"), "aria-controls": id,
         title: tr("Drag or use arrow keys to resize, double-click to reset", "드래그 또는 방향키로 조절 · 더블클릭으로 초기화"), onkeydown: (e) => this.splitKey(e) }));

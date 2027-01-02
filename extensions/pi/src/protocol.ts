@@ -751,6 +751,44 @@ export interface RouteRow {
 type Receipt = { receipt?: { request_id: string; leaf: string; notify: boolean } };
 type Branch = { session: string; cwd: string; leaves: string[] };
 
+export interface BoardPost {
+	id: string;
+	author: string;
+	program: string;
+	target: string;
+	text: string;
+	at: number;
+}
+export interface BoardClaim {
+	path: string;
+	owner: string;
+	program: string;
+	label?: string;
+	claimed_at: number;
+	expires_at: number;
+}
+export interface BoardConflict {
+	path: string;
+	owner: string;
+	program: string;
+	label?: string;
+}
+export interface BoardParticipant {
+	owner: string;
+	program: string;
+	label?: string;
+	seen_at: number;
+	expires_at: number;
+}
+export interface BoardSnapshot {
+	project: string;
+	posts: BoardPost[];
+	claims: BoardClaim[];
+	conflicts: BoardConflict[];
+	participants: BoardParticipant[];
+	live_runs?: { id: string; status: RunStatus; provider?: string; model?: string; session?: string; activity?: string; task: string }[];
+}
+
 export interface Methods {
 	"delivery.pending": [Branch, { events: string[] }];
 	"delivery.ack": [Branch & { ids: string[] }, { acknowledged: string[] }];
@@ -829,7 +867,7 @@ export interface Methods {
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	"session.mail": [
 		{ session: string; mention?: string; op: "board" | "post" | "feed" | "leave" | "receive" | "prepare" | "sent" | "claims" | "inbox" | "cancel" | "claim" | "release"; id?: string; peer?: string; text?: string; files?: string[]; kind?: string; reply_to?: string; cwd?: string; label?: string; program?: string },
-		{ posts?: { id: string; peer: string; mention: string; program?: string; text: string; at: number }[]; claims?: Record<string, number>; board_claims?: unknown[]; board_conflicts?: { path: string; owner: string; program: string; label?: string }[]; board?: unknown; notes?: unknown[]; duplicate?: boolean; id?: string; cancelled?: string },
+		{ project?: string; posts?: { id: string; peer?: string; author?: string; mention?: string; target?: string; program?: string; text: string; at: number }[]; claims?: Record<string, number> | BoardClaim[]; conflicts?: BoardConflict[]; participants?: BoardParticipant[]; live_runs?: BoardSnapshot["live_runs"]; board_claims?: BoardClaim[]; board_conflicts?: BoardConflict[]; board?: BoardSnapshot; notes?: unknown[]; duplicate?: boolean; id?: string; cancelled?: string },
 	];
 	"goal.sandbox": [Record<string, never>, { sandbox: boolean }];
 	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];

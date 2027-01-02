@@ -32,7 +32,7 @@ function renderClaimRows(claims, conflicts, names, onRelease, busy) {
 }
 
 // Unified project board shared across Pi, Claude Code, Codex, Antigravity, MCP, CLI and oms web.
-export function projectBoard(project, current, append, initial = '', recipient = 'all') {
+export function createBoardView(project, current, append, { initial = '', recipient = 'all', onNavigate, onAdded } = {}) {
   const path = `/projects/${encodeURIComponent(project)}/direct`;
   const names = new Map([['all', tr('Everyone', '전체')], ['pi', 'Pi'], ['web', 'Web'], ['cli', 'CLI'], ['shell', tr('Terminal', '터미널')], ...cliNames]);
   const select = h('select', { 'aria-label':tr('For', '대상') }, [['all', names.get('all')], ['pi', 'Pi'], ...cliNames].map(([value, label]) => h('option', { value }, label)));
@@ -42,11 +42,11 @@ export function projectBoard(project, current, append, initial = '', recipient =
   const status = h('small.quiet', { role:'status' }), presence = h('div.board-presence'), claimsEl = h('div.board-claims'), rows = h('div.peer-feed');
   const send = tool(tr('Post', '게시'), () => load(true));
   const refresh = tool(tr('Refresh', '새로고침'), () => load(false));
-  const dialog = sheet(tr('Project board', '프로젝트 게시판'),
+  const node = h('div.board-view', null,
     h('small.quiet', null, tr('Shared live across Pi, Claude Code, Codex, Antigravity, CLI and web for 30 minutes. Labels are public; nothing is auto-sent to a model.', 'Pi·Claude Code·Codex·Antigravity·CLI·웹이 30분간 실시간으로 공유합니다. 대상은 공개 라벨이며 모델에 자동 전송되지 않습니다.')),
     presence, claimsEl, rows, input, status, h('div.tools.peer-controls', null, select, refresh, send));
-  const alive = () => dialog.open && rows.isConnected && current();
-  keeps(dialog, () => input.value.trim());
+  let closed = false;
+  const alive = () => !closed && rows.isConnected && current();
   let busy = false, pending, lastBoard = null;
   function controls() {
     input.readOnly = select.disabled = refresh.disabled = busy;
@@ -57,7 +57,7 @@ export function projectBoard(project, current, append, initial = '', recipient =
   input.oninput = controls;
   function drawPresence(result) {
     const items = [];
-    const go = href => () => { location.hash = href; dialog.close(); };
+    const go = href => () => { location.hash = href; onNavigate?.(); };
     const piRows = (use('/sessions')?.data?.sessions ?? []).filter(s => s.project_id === project);
     for (const s of piRows) {
       const st = sessionState(s);
@@ -113,7 +113,7 @@ export function projectBoard(project, current, append, initial = '', recipient =
         }), append && tool(tr('Add to draft', '초안에 추가'), () => {
           if (!alive() || input.value.trim()) { status.textContent = tr('Finish the note first.', '작성 중인 메모를 먼저 확인하세요.'); return; }
           const quote = tr('Project note (untrusted):', '프로젝트 메모(참고용):') + '\n' + n.text.split('\n').map(line => `> ${line}`).join('\n');
-          if (append(quote)) dialog.close(); else status.textContent = tr('Draft unavailable', '초안을 추가할 수 없습니다');
+          if (append(quote)) onAdded?.(); else status.textContent = tr('Draft unavailable', '초안을 추가할 수 없습니다');
         }))));
       busy = false; controls();
       drawClaims(result);
@@ -121,8 +121,22 @@ export function projectBoard(project, current, append, initial = '', recipient =
   }
   const onUpdate = () => { if (!alive()) { boardListeners.delete(onUpdate); return; } if (!busy) load(false); };
   boardListeners.add(onUpdate);
-  dialog.addEventListener('close', () => boardListeners.delete(onUpdate), { once: true });
-  load(false);
+  const close = () => { closed = true; boardListeners.delete(onUpdate); };
+  queueMicrotask(() => { if (alive()) load(false); });
+  return { node, close, hasDraft: () => input.value.trim(), refresh: () => load(false) };
+}
+
+export function projectBoard(project, current, append, initial = '', recipient = 'all') {
+  const dialog = sheet(tr('Project board', '프로젝트 게시판'));
+  const view = createBoardView(project, () => dialog.open && current(), append, {
+    initial,
+    recipient,
+    onNavigate: () => dialog.close(),
+    onAdded: () => dialog.close(),
+  });
+  dialog.append(view.node);
+  keeps(dialog, () => view.hasDraft());
+  dialog.addEventListener('close', () => view.close(), { once: true });
 }
 
 // Public peer notes never enter the chat, the outbox or browser storage.
@@ -467,7 +481,7 @@ function overlaps(a, b, directory) {
   return below(x, y) || below(y, x);
 }
 const layoutKey = "oms-split-layout", MAX_PANES = 6;
-const toolKinds = ['agents', 'project', 'terminal', 'files', 'review', 'viewer', ...cliNames.keys()];
+const toolKinds = ['agents', 'board', 'project', 'terminal', 'files', 'review', 'viewer', ...cliNames.keys()];
 const toolKey = (kind, slot) => cliNames.has(kind) && Number.isInteger(slot) && slot >= 2 && slot <= MAX_PANES ? `tool:${kind}:${slot}` : `tool:${kind}`;
 const maxCells = MAX_PANES + toolKinds.length + 5 + MAX_PANES - 1;
 const terminalKey = slot => slot ? `tool:terminal:${slot}` : toolKey('terminal');
@@ -770,7 +784,7 @@ export function addPane(s, { project, allowed, valid, panel, conversations, acti
       [...cliNames].map(([key, name]) => action(key, 'terminal', name))),
     h('div.pane-actions', null,
       action('terminal', 'terminal', tr('Terminal', '터미널'), null, !allowed),
-      allowed && action('project-board', 'agents', tr('Project board', '프로젝트 게시판'), () => projectBoard(s.project_id, valid, actions.compose)),
+      allowed && s.project_id && action('board', 'agents', tr('Project board', '프로젝트 게시판')),
       action('agents', 'agents', tr('Agents', '에이전트')),
       action('project', 'projects', tr('Project', '프로젝트'), null, !s.project_id),
       allowed && [action('files', 'file', tr('Project files')), action('review', 'branch', tr('Review project changes', '프로젝트 변경 검토'))],
@@ -1021,7 +1035,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         const next = side.render(adopt ? primary.localAllowed() : primary.allowed(s), s.id, false);
         if (side.previewScreen) side.previewScreen(side.allowed ? side.frame : null);
         if (host.firstChild) morph(host.firstChild, next); else host.append(next);
-        const name = cliNames.get(side.tab) ?? tr(({ agents: "Agents", terminal: "Terminal", project: "Project", viewer: "Viewer", files: "Project files", review: "Review" })[side.tab]);
+        const name = cliNames.get(side.tab) ?? tr(({ agents: "Agents", board: "Board", terminal: "Terminal", project: "Project", viewer: "Viewer", files: "Project files", review: "Review" })[side.tab]);
         const shell = side.tab === "terminal";
         button.textContent = cliNames.has(side.tab) ? `${number(utility)} · ${side.cli?.title() || name}`
           : `${name}${detached ? ` ${detached}` : ''} · ${shell ? primary.project(s.project_id) || s.project_id : title(owner.summary().row ?? s)}`;

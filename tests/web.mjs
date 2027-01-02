@@ -4969,3 +4969,41 @@ test("project board renders unified notes, claims, conflicts and releases a clai
   await until("claim released", () => sent.some((s) => s.release?.owner === "codex-1"));
   await until("conflict cleared", () => !dialog.textContent.includes("File claim conflicts"));
 });
+
+test("console board tab mounts shared board view, reacts to notifyBoard, and cleans up on close", async (t) => {
+  const { notifyBoard } = await import(new URL("workspace.js", ui));
+  document.addEventListener = () => {};
+  document.removeEventListener = () => {};
+  t.after(() => { delete document.addEventListener; delete document.removeEventListener; });
+  forget();
+  let version = 1;
+  answer = (path, init) => {
+    if (init.method === "POST" && path.endsWith("/direct")) {
+      return {
+        notes: [{ id: "m".repeat(32), program: "agy", target: "all", at: 200, text: `Board v${version}` }],
+        claims: [],
+        conflicts: [],
+        participants: [],
+        live_runs: [],
+      };
+    }
+    return { sessions: [] };
+  };
+  const view = new Console(() => {}, "s-board");
+  view.of("p1");
+  view.show("board");
+  const root = view.render(true, "s-board", false);
+  const slot = root.querySelector('[data-slot="board"]') ?? root.find("board-slot")[0];
+  assert.ok(slot, "board slot should be rendered");
+  view.drawn({ querySelector: (sel) => (sel === ".console-body" ? { querySelector: (s) => (s === '[data-slot="board"]' ? slot : null) } : null) });
+  await until("docked board loaded", () => slot.textContent.includes("Board v1"));
+  version = 2;
+  notifyBoard();
+  await until("docked board refreshed", () => slot.textContent.includes("Board v2"));
+  view.close();
+  assert.equal(view.boardView, null);
+  version = 3;
+  notifyBoard();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(!slot.textContent.includes("Board v3"), "closed board view must stop listening");
+});

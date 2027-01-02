@@ -2192,6 +2192,18 @@ run("an agent's patch is listed, applied and removed again", async (r) => {
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 });
 
+run("oms_changes warns on preview and apply when another shell holds a board claim", async (r) => {
+	const { details } = await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true, provider: "claude" });
+	const { id } = details.run;
+	execFileSync(binary, ["board", "claim", "--owner", "codex-1", "--as", "codex", "a.txt"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 });
+	const shown = body(await r.tool("oms_changes", { id }));
+	assert.match(shown, /Advisory board claim conflict: a\.txt \[codex\]/);
+	const applied = body(await r.tool("oms_changes", { id, action: "apply" }));
+	assert.match(applied, /^Applied, recorded as c/);
+	assert.match(applied, /Advisory board claim conflict: a\.txt \[codex\]/);
+	assert.ok(r.notes.some((n) => n.includes("Advisory board claim conflict: a.txt [codex]")));
+});
+
 run("a superseded patch stays inspectable and is marked in the list and diff", async (r) => {
 	const { id } = (await r.tool("oms_agents", { action: "delegate", write: true, provider: "codex", task: "FAKE=editquota" })).details;
 	const next = await r.tool("oms_agents", { action: "delegate", id, provider: "claude", task: "finish FAKE=look" });

@@ -2453,6 +2453,11 @@ main:has(.console) { max-width: none; }
 .peer-audience details div { max-height: min(150px, 30dvh); overflow: auto; }
 .peer-controls select { min-width: 0; flex: 1 1 130px; }
 .board-presence, .board-claims, .board-clis { display: grid; gap: 6px; margin-block: 8px; }
+.board-slot, .board-view { display: flex; flex-direction: column; gap: 6px; min-height: 0; }
+.board-slot { flex: 1 1 auto; }
+.board-slot .board-view { flex: 1 1 auto; }
+.board-slot .peer-feed { flex: 1 1 auto; max-height: none; overflow: auto; }
+.board-view textarea { display: block; width: 100%; resize: vertical; }
 .board-presence:empty, .board-claims:empty, .board-clis:empty { display: none; }
 .board-chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .board-chip { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--line); background: var(--press); color: var(--ink); }

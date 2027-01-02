@@ -1444,28 +1444,35 @@ test("two Pi sessions exchange a question and reply without triggering turns, an
 test("Pi oms_sessions interoperates with the shared oms board CLI without other Pi peers", async () => {
 	const r = rig();
 	const state = shortState(r.home);
+	let toolName = "oms_sessions";
 	let action: object = {};
-	const { requests, close } = await model(r.home, (n) => n % 2 ? [["oms_sessions", action]] : `done ${n}`);
+	const { requests, close } = await model(r.home, (n) => n % 2 ? [[toolName, action]] : `done ${n}`);
 	const a = start(r.repo, "--model", "local/local");
 	try {
 		const pa = await listening(state, a);
-		const run = async (args: object) => {
+		const run = async (name: string, args: object) => {
+			toolName = name;
 			action = args;
 			const n = requests.length + 2;
 			a.send({ type: "prompt", message: `step ${n}` });
 			await until(`step ${n}`, async () => requests.length >= n && (await look(pa)).state === "idle");
-			return JSON.parse(requests[n - 1].messages.at(-1).content);
+			return requests[n - 1].messages.at(-1).content;
 		};
 		execFileSync(binary, ["board", "claim", "--owner", "codex-1", "--as", "codex", "src/shared.rs"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 });
-		const claimed = await run({ action: "claim", files: ["src/shared.rs"] });
+		const claimed = JSON.parse(await run("oms_sessions", { action: "claim", files: ["src/shared.rs"] }));
 		assert.deepEqual(claimed.conflicts, [{ target: "codex-1", path: "src/shared.rs", program: "codex" }]);
 		execFileSync(binary, ["board", "post", "--to", "pi", "--as", "codex", "hello from codex"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 });
-		const feed = await run({ action: "feed" });
+		const feed = JSON.parse(await run("oms_sessions", { action: "feed" }));
 		assert.ok(feed.posts.some((p: { text: string; program?: string }) => p.text === "hello from codex" && p.program === "codex"));
-		const posted = await run({ action: "post", target: "claude", text: "handoff from pi" });
+		const posted = JSON.parse(await run("oms_sessions", { action: "post", target: "claude", text: "handoff from pi" }));
 		assert.deepEqual(posted.unconfirmed, []);
 		const shown = JSON.parse(execFileSync(binary, ["--json", "board", "show"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 }));
 		assert.ok(shown.posts.some((p: { text: string; target: string; program: string }) => p.text === "handoff from pi" && p.target === "claude" && p.program === "pi"));
+
+		// oms_status work surfaces the shared board summary and claim conflicts.
+		const workStatus = await run("oms_status", { about: "work" });
+		assert.match(workStatus, /Project board:.*file claim.*conflict.*note/);
+		assert.match(workStatus, /Conflicts: src\/shared\.rs \[.*codex/);
 	} finally { await a.stop(); close(); await r.close(); }
 });
 

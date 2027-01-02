@@ -9,6 +9,7 @@ import type { Core } from "./core.ts";
 import { checkWarning, clean, holds, KEPT_RUNS, rough, SUPERSEDED, who } from "./format.ts";
 import { within } from "./jobs.ts";
 import { type Change, type Methods, type Run, undecided } from "./protocol.ts";
+import { address as peerAddress } from "./sessions.ts";
 
 /** Longer than this a look may not hold up the agent. */
 const PATIENCE = 1500;
@@ -21,7 +22,25 @@ const MANY = 40;
 export const HARMLESS =
 	/^(read|grep|find|ls|tool_search|oms_(agents|status|handoff|machines|goal|memory|schedule|team|sessions)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
 
-export function changes(pi: ExtensionAPI, core: Core) {
+export function changes(pi: ExtensionAPI, core: Core, boot?: () => string) {
+	async function foreignClaimWarnings(cwd: string, session: string, paths: string[]): Promise<string | null> {
+		if (!paths.length) return null;
+		const board = await core.call("session.mail", { session, op: "board", cwd }).catch(() => null);
+		if (!board || !Array.isArray(board.claims) || !board.claims.length) return null;
+		const own = new Set([`pi:${session}`, ...(boot ? [peerAddress(process.pid, boot(), session)] : [])]);
+		const wanted = new Set(paths);
+		const hits = board.claims.filter((c) => !own.has(c.owner) && wanted.has(c.path));
+		if (!hits.length) return null;
+		const byPath = new Map<string, string[]>();
+		for (const c of hits) {
+			const list = byPath.get(c.path) ?? [];
+			list.push(c.label ? `${c.program}(${c.label})` : c.program);
+			byPath.set(c.path, list);
+		}
+		const shown = [...byPath.entries()].slice(0, 10).map(([p, owners]) => `${p} [${owners.join(", ")}]`);
+		const more = byPath.size > 10 ? ` and ${byPath.size - 10} more` : "";
+		return clean(`Advisory board claim conflict: ${shown.join("; ")}${more}`);
+	}
 	/** For a batch, which parts its patch holds and which it leaves out: it is never silently partial. */
 	async function partial(id: string): Promise<string | undefined> {
 		if (!id.startsWith("g")) return undefined;
@@ -151,6 +170,14 @@ export function changes(pi: ExtensionAPI, core: Core) {
 				const forward = action === "apply";
 				const done = await core.call("history.undo", { ...which, session, forward });
 				const report = [await partial(id), outcome(done, id, forward)];
+				if (forward) {
+					const touched = (done.entry?.files ?? done.files).map((f) => f.path);
+					const claimWarning = await foreignClaimWarnings(cwd, session, touched);
+					if (claimWarning) {
+						report.push(claimWarning);
+						if (done.entry) ctx.ui.notify(claimWarning, "warning");
+					}
+				}
 				if (forward && done.entry && /^[rg]/.test(id)) {
 					report.push(`${files?.length ? "Selected paths only. " : ""}Apply did not test the resulting tree. Check it before reporting success.`);
 				}
@@ -159,8 +186,9 @@ export function changes(pi: ExtensionAPI, core: Core) {
 			const forward = /^[rg]/.test(id);
 			const shown = await core.call("history.show", which);
 			const trial = shown.total && !run?.of ? await core.call("history.undo", { ...which, forward, dry_run: true }) : undefined;
+			const claimWarning = await foreignClaimWarnings(cwd, ctx.sessionManager.getSessionId(), shown.files.map((f) => f.path));
 			const note = run?.verdict === "superseded" ? SUPERSEDED : await partial(id);
-			return text([...(note ? [note] : []), ...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"), "shown", id);
+			return text([...(note ? [note] : []), ...(claimWarning ? [claimWarning] : []), ...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"), "shown", id);
 		},
 	});
 	pi.registerTool({ ...tool, exposure: "deferred" });

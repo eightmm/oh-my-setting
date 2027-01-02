@@ -920,7 +920,7 @@ export default function oms(pi: ExtensionAPI): void {
 		return { ...text(content), details: { id, state: report.group.status, next_actions: steps } };
 	}
 
-	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh, recent: usage.recent });
+	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh, recent: usage.recent, boot: chatBoot });
 
 	async function result(id: string, { files, transcript, offset, verdict }: { files?: number; transcript?: boolean; offset?: number; verdict?: Verdict }) {
 		if (files !== undefined) {
@@ -1272,12 +1272,33 @@ export default function oms(pi: ExtensionAPI): void {
 		branch(ctx);
 		inbox(ctx);
 	});
+	async function refreshBoardStatus(ctx: ExtensionContext): Promise<void> {
+		if (!core.started || stale || !ctx.hasUI) return;
+		const session = ctx.sessionManager.getSessionId();
+		const res = await within(800, core.call("session.mail", { session, op: "board", cwd: ctx.cwd }).catch(() => null));
+		if (context !== ctx || !res) return;
+		const own = new Set([`pi:${session}`, peerAddress(process.pid, chatBoot(), session)]);
+		const conflicts = Array.isArray(res.conflicts) ? new Set(res.conflicts.map((c) => c.path)).size : 0;
+		const shells = Array.isArray(res.participants) ? res.participants.filter((p) => !own.has(p.owner)).length : 0;
+		const notes = Array.isArray(res.posts) ? res.posts.length : 0;
+		let label: string | undefined;
+		if (conflicts) label = `board: ${conflicts} claim conflict${conflicts === 1 ? "" : "s"}`;
+		else if (shells || notes) {
+			const parts = [
+				shells ? `${shells} shell${shells === 1 ? "" : "s"}` : "",
+				notes ? `${notes} note${notes === 1 ? "" : "s"}` : "",
+			].filter(Boolean);
+			label = `board: ${parts.join(" · ")}`;
+		}
+		ctx.ui.setStatus("oms-board", label);
+	}
 	let handed = false;
 	pi.on("session_start", async (event, ctx) => {
 		context = ctx;
 		departing = false;
 		branch(ctx);
 		await gate(true);
+		void refreshBoardStatus(ctx);
 		scheduling.arrive(ctx);
 		if (!stale && !kept) inbox(ctx);
 		const gone = consent.arrive();
@@ -1303,7 +1324,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!handed) release();
 		refresh();
 	});
-	const changesTool = changes(pi, core);
+	const changesTool = changes(pi, core, chatBoot);
 	pi.registerTool({ ...teamTool, exposure: "deferred" });
 	const { tool: memoryTool } = memory(pi, core, sessionGuard, consent);
 	const scheduling = schedules(pi, core, () => stale, goal.limited, () => passing.busy, sessionGuard, consent);
@@ -1365,6 +1386,7 @@ export default function oms(pi: ExtensionAPI): void {
 		working = false;
 		passing.settled(aborted, ctx);
 		if (!passing.waiting) rest(aborted);
+		void refreshBoardStatus(ctx);
 		// A check can take long; Pi need not wait for it.
 		void goal.settled(ctx, aborted);
 	});

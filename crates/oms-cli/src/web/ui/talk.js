@@ -1100,6 +1100,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   const swarm = () => { side.agentView = "board"; panel("agents"); };
   const feed = () => {
     if (!row || !writable()) return;
+    if (row.project_id && side.allowed) { panel("board"); return; }
     const boot = row.boot;
     space.swarmFeed(path, boot, () => row?.boot === boot && writable());
   };
@@ -1731,7 +1732,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   const commands = new Map([
     ["/reload", reloadPi],
-    ["/swarm", swarm], ["/swarm board", swarm], ["/swarm messages", feed], ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => { help = false; closeSignIn(); document.getElementById("computer")?.showPopover(); }],
+    ["/swarm", swarm], ["/swarm board", swarm], ["/swarm messages", feed], ["/board", () => panel("board")], ["/agents", () => panel("agents")], ["/project", () => panel("project")], ["/terminal", () => panel("terminal")], ["/resources", () => { help = false; closeSignIn(); document.getElementById("computer")?.showPopover(); }],
     ["/login", openSignIn], ["/clusters", () => document.getElementById("clusters")?.showPopover()],
     ["/plans", () => document.getElementById("plans")?.showPopover()], ["/new", start], ["/session", about], ["/context", showInfo], ["/find", findText], ["/model", openModel], ["/copy", copyLast],
     ["/files", files], ["/failures", failures], ["/activity", activity], ["/tools", workspace], ["/search", globalSearch], ["/templates", () => desk.shelf(box, true)], ["/outbox", () => desk.shelf(box, false)],
@@ -1745,6 +1746,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     if (word === "/reload") return writable() && use("/overview").data?.terminal === true;
     if (word === "/diff") return !!row?.project_id && writable() && use("/overview").data?.terminal === true;
     if (word === "/notes") return !!row?.project_id;
+    if (word === "/board") return !!row?.project_id && side.allowed;
     if (word === "/swarm messages") return !!row && writable();
     return word !== "/new" || canStart(project(row?.project_id));
   };

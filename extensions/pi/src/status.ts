@@ -6,7 +6,8 @@ import { accountSnapshot, type Core } from "./core.ts";
 import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { describe, inspect } from "./main.ts";
-import { type GitState, type Goal, type Hosted, isLive, type Methods, type Reading, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, undecided } from "./protocol.ts";
+import { type BoardConflict, type BoardParticipant, type BoardSnapshot, type GitState, type Goal, type Hosted, isLive, type Methods, type Reading, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, undecided } from "./protocol.ts";
+import { address as peerAddress } from "./sessions.ts";
 import { imported } from "./compact.ts";
 import { savedCompaction } from "./usage.ts";
 import { abroad } from "./schedule.ts";
@@ -23,6 +24,34 @@ export interface StatusHost {
 	owner(run: Run): string | null;
 	/** The user's yes to pay for every run on an account. */
 	paid: { describe(): string[]; revoke(): string[]; withdrawn(gone: string[]): string };
+	boot?(): string;
+}
+
+export function formatBoardSummary(board: Partial<BoardSnapshot> | null | undefined, ownOwners: Set<string>): string | null {
+	if (!board || !Array.isArray(board.posts)) return null;
+	const participants: BoardParticipant[] = Array.isArray(board.participants) ? board.participants : [];
+	const others = participants.filter((p) => !ownOwners.has(p.owner));
+	const claims = Array.isArray(board.claims) ? board.claims : [];
+	const conflicts: BoardConflict[] = Array.isArray(board.conflicts) ? board.conflicts : [];
+	const conflictPaths = [...new Set(conflicts.map((c) => c.path))];
+	const posts = board.posts.length;
+	if (!others.length && !claims.length && !conflictPaths.length && !posts) return null;
+	const parts = [
+		others.length && `${others.length} active shell${others.length === 1 ? "" : "s"} (${[...new Set(others.map((p) => p.program))].join(", ")})`,
+		claims.length && `${claims.length} file claim${claims.length === 1 ? "" : "s"}`,
+		conflictPaths.length && `${conflictPaths.length} conflict${conflictPaths.length === 1 ? "" : "s"}`,
+		posts && `${posts} note${posts === 1 ? "" : "s"}`,
+	].filter(Boolean);
+	const lines = [format.clean(`Project board: ${parts.join(", ")} (use oms_sessions list/feed)`)];
+	if (conflictPaths.length) {
+		const details = conflictPaths.slice(0, 5).map((path) => {
+			const owners = conflicts.filter((c) => c.path === path).map((c) => (c.label ? `${c.program}(${c.label})` : c.program));
+			return `${path} [${owners.join(", ")}]`;
+		});
+		const more = conflictPaths.length > 5 ? ` and ${conflictPaths.length - 5} more` : "";
+		lines.push(format.clean(`  Conflicts: ${details.join("; ")}${more}`));
+	}
+	return lines.join("\n");
 }
 
 const size = (tokens: number): string => (tokens < 1000 ? `${Math.round(tokens)}` : `${(tokens / 1000).toFixed(1).replace(/\.0$/, "")}k`);
@@ -150,7 +179,7 @@ function recentRuns(mine: Run[], limit: number) {
 	];
 }
 
-async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
+async function work({ core, owner, paid, boot }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
 	// Only a full page can hide this session's older runs. Keep its own runs first,
 	// followed by handed-over runs and work in other sessions.
@@ -163,7 +192,7 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 		const seen = new Set(mine.map((r) => r.id));
 		return [...mine, ...runs.filter((r) => !seen.has(r.id))];
 	});
-	const [runs, repo, remote, afar, plans] = await Promise.all([
+	const [runs, repo, remote, afar, plans, board] = await Promise.all([
 		recent,
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		core.call("github.status", { cwd: ctx.cwd, refresh: true }).then(({ reading }) => hosted(reading), (error: Error) => [`GitHub: ${orUnknown(error)}`]),
@@ -178,7 +207,10 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 			].filter(Boolean).join("\n"),
 			(error: Error) => `  ${orUnknown(error)}`,
 		),
+		core.call("session.mail", { session: here, op: "board", cwd: ctx.cwd }).catch(() => null),
 	]);
+	const ownOwners = new Set([`pi:${here}`, ...(boot ? [peerAddress(process.pid, boot(), here)] : [])]);
+	const boardLine = formatBoardSummary(board as Partial<BoardSnapshot> | null, ownOwners);
 	const mine = runs.filter((r) => owner(r) === here);
 	const others = runs.filter((r) => isLive(r) && r.cwd === ctx.cwd && owner(r) !== here);
 	const main = inspect(ctx);
@@ -187,6 +219,7 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 		`Repository: ${repo}`,
 		...remote,
 		`Main model: ${main ? describe(main) : "none"}; ${used(ctx)}`,
+		...(boardLine ? [boardLine] : []),
 		...(mine.length ? [] : ["Nothing was started in this session."]),
 		...list("Running:", mine.filter(isLive), 10),
 		...recentRuns(mine, 5),
