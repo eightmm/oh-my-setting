@@ -163,7 +163,8 @@ export function mount(host, send, resize, warn, scroll) {
       if (last && last.screen === screen && last.cols === cols && last.rows === rows && last.x === x && last.y === y
           && last.cursor === cursor && last.application === application && last.bracketed === bracketed) return false;
       last = frame;
-      if (term.cols !== cols || term.rows !== rows) term.resize(cols, rows);
+      // Narrowed with its old lines in it, xterm wraps them and stays a line too high.
+      if (term.cols !== cols || term.rows !== rows) { term.reset(); term.resize(cols, rows); }
       // A snapshot cannot ask xterm to send anything back. Modes and cursor are local controls.
       const mode = (n, on) => `\x1b[?${n}${on ? "h" : "l"}`;
       term.write(`\x1b[?25l\x1b[0m\x1b[H\x1b[2J${screen}\x1b[0m\x1b[${y + 1};${x + 1}H` +

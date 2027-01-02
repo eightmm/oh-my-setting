@@ -60,7 +60,7 @@ button:active:not(:disabled, [aria-disabled]) { opacity: .7; } /* no change of s
   :where(.title, .tools, .desk-title, .panel-top) > button { padding: 4px 13px; min-height: 30px; }
 }
 /* A button that is a row of a list, or the head of what unfolds, is no capsule. */
-:where(.desk-list, .session-options, .about, .about *, .question-list, .split-roster article, .unfolds, .file-head, .delivery-options, .model-picker, .cli-model-list, .cli-chat .commands) > button { background: none; border-radius: 12px; }
+:where(.desk-list, .session-options, .about, .about *, .question-list, .split-roster article, .unfolds, .file-head, .delivery-options, .model-picker, .cli-model-list) > button { background: none; border-radius: 12px; }
 /* Under the mouse the ground is stronger, so the colours of words are too: each with 15% of the ink. */
 button:hover:not(:disabled, [aria-disabled]) { background: color-mix(in srgb, var(--ink) 7%, var(--press)); }
 button:hover:not(:disabled, [aria-disabled]), .journal .group > summary:hover {
@@ -2176,36 +2176,25 @@ main:has(.console) { max-width: none; }
 .console-body:has(> .documents), .console .console-body:has(> [data-slot=cli]) { gap: 0; padding: 0; overflow: hidden; }
 [data-slot=cli], .cli-chat { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
 .cli-chat { padding: 8px 10px 6px; gap: 4px; }
-.cli-chat .commands button { display: flex; gap: 6px; align-items: center; justify-content: space-between; overflow-wrap: anywhere; }
-.cli-chat .commands span { flex: none; }
 .cli-head { container: chat-head / inline-size; display: flex; align-items: center; flex: none; gap: 4px; padding: 0 0 6px; border-bottom: 1px solid var(--line); }
-.cli-head > button.model-pick { width: auto; max-width: 34%; min-width: 0; }
 .cli-head .title { display: grid; grid-template-columns: minmax(0,auto) auto; justify-content: start; gap: 0 3px; margin: 0 auto 0 0; min-width: 0; }
 .cli-head h1 { font-size: 15px; line-height: 20px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; margin: 0; }
 .cli-head .standing { grid-column: 1/-1; color: var(--dim); line-height: 16px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.cli-head button:not(.model-pick) { background: transparent; border: 0; padding: 4px; min-width: 28px; color: var(--dim); }
+.cli-head button { background: transparent; border: 0; padding: 4px; min-width: 28px; color: var(--dim); }
 .cli-head .down { min-height: 20px; padding-block: 0; }
 .cli-head button:hover { background: var(--press); }
 .cli-head .cli-menu button { width: 100%; justify-content: start; }
 .cli-head .cli-menu { margin: auto; inset: 0; width: min(320px, 92vw); height: fit-content; }
-.cli-changes { display: flex; align-items: center; gap: 6px; width: fit-content; padding-block: 8px; font-size: 13px; font-weight: 600; }
-.cli-activity { padding-block: 8px; color: var(--dim); }
-.cli-events { max-height: min(35vh, 320px); overflow: auto; }
-.cli-events pre { font-size: 12px; margin: 3px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
-@container chat-head (max-width: 360px) { .cli-head .model-effort { display: none; } .cli-head > .model-pick { max-width: 24%; grid-template-columns: minmax(0,1fr) auto; gap: 2px; } }
-.web-cli { height: calc(100dvh - max(72px, var(--bar) + var(--foot) + 32px)); display: flex; flex-direction: column; max-width: 940px; margin: auto; }
+.web-cli { height: calc(100dvh - max(72px, var(--bar) + var(--foot) + 40px)); display: flex; flex-direction: column; }
 .web-cli .cli-chat { padding-inline: 0; }
 .cli-input { min-width: 0; position: relative; }
 .cli-input textarea { max-height: min(30dvh, 240px); }
-.cli-log > article > button, .cli-state button { font-size: 12px; min-height: 32px; padding: 3px 7px; border-radius: 10px; }
 .cli-picker { width: min(94vw, 490px); max-height: 90dvh; padding: 16px; }
 .cli-picker[open], .cli-model-list { display: grid; gap: 6px; }
 .cli-picker input { width: 100%; min-width: 0; }
 .cli-model-list { overflow: auto; max-height: 43dvh; }
 .cli-model-list button { display: flex; align-items: center; justify-content: space-between; gap: 10px; text-align: start; overflow-wrap: anywhere; }
 .cli-model-list button small { flex: none; max-width: 48%; }
-.cli-head .cli-phase { display: flex; align-items: center; gap: 6px; grid-column: 1/-1; min-width: 0; }
-.cli-phase .cli-ctx { font: 11px var(--mono); color: var(--dim); white-space: nowrap; }
 .cli-efforts { display: flex; flex-wrap: wrap; gap: 4px; }
 .cli-picker button[aria-pressed=true] { color: var(--accent); background: var(--press); }
 .native-shell { display: flex; flex-direction: column; height: calc(100dvh - 105px); background: #111317; border-radius: 14px; overflow: hidden; }
@@ -2214,26 +2203,18 @@ main:has(.console) { max-width: none; }
 .native-shell .console-head > button { width: auto; padding: 0 10px; }
 .native-shell .console-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .native-shell .term-view { flex: 1; min-height: 0; }
-.web-cli:has(.claude-live) { max-width: none; }
-.claude-screen { flex: 1; min-height: 0; min-width: 0; }
-.claude-screen .native-shell { height: 100%; border-radius: 10px; }
-.claude-live .cli-head { min-height: 34px; }
-.claude-live .cli-input { flex: none; }
-.claude-keys { display: flex; gap: 3px; align-items: center; justify-content: end; overflow-x: auto; flex: none; }
-.claude-keys button { font: 12px var(--mono); min-height: 28px; background: transparent; border: none; padding: 3px 8px; color: var(--dim); }
-.claude-keys button:hover { background: var(--press); color: var(--ink); }
-@media (pointer: coarse) { .claude-keys button { min-height: 40px; } }
-.cli-log { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; scrollbar-gutter: stable; padding-inline: 4px; }
-.cli-intro { min-height: 100%; display: grid; align-content: center; justify-items: center; text-align: center; gap: 5px; color: var(--dim); }
-.cli-intro strong { color: var(--accent); font-size: 1.12em; letter-spacing: -.02em; }
-.cli-log article { margin: 10px 0 22px; }
-.cli-question time { display: block; font-size: 12px; color: var(--dim); }
-.cli-question .words { white-space: pre-wrap; }
-.cli-log .report { margin: 6px 0; font-size: inherit; }
-.cli-state, .cli-log small { color: var(--dim); font-size: 12px; }
+.app-screen { flex: 1; min-height: 0; min-width: 0; }
+.app-screen .native-shell { height: 100%; border-radius: 10px; }
+.cli-chat .cli-head { min-height: 34px; }
+.cli-chat .cli-input { flex: none; }
+.app-keys { display: flex; gap: 3px; align-items: center; overflow-x: auto; flex: none; }
+.app-keys > :first-child { margin-left: auto; }
+.app-keys button { font: 12px var(--mono); min-height: 28px; background: transparent; border: none; padding: 3px 8px; color: var(--dim); }
+.app-keys button:hover { background: var(--press); color: var(--ink); }
+@media (pointer: coarse) { .app-keys { gap: 0; } .app-keys button { min-height: 40px; min-width: 40px; padding-inline: 4px; } }
+.cli-state { color: var(--dim); font-size: 12px; }
 .cli-state { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; overflow: auto; overflow-wrap: anywhere; max-height: 38%; }
 .cli-state:empty { display: none; }
-.cli-state .tools { margin-left: auto; }
 .documents { display: flex; flex: none; gap: 4px; padding: 6px 12px; overflow-x: auto; scrollbar-width: thin; border-bottom: 1px solid var(--line); }
 .documents > div { display: flex; flex: none; align-items: center; border-radius: 10px; }
 .documents > div:has([aria-pressed=true]) { background: var(--press); color: var(--accent); }

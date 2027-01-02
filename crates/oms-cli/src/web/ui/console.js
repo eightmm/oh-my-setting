@@ -1,21 +1,21 @@
 // The panel beside a conversation: its agents, its project, a terminal there and this computer.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
 import { Box } from './box.js';
-import { count, h, icon, known, morph, some, stamp, svg, tabKeys, textSize } from "./dom.js";
+import { count, h, icon, known, morph, some, stamp, tabKeys, textSize } from "./dom.js";
 import { searchText, sheet, tool, tr } from "./desk.js";
 import { act, MESSAGE, download, get, post, refresh, use } from "./api.js";
 import { mediaURL, orWhy, pictureLink } from "./shown.js";
-import { Actions, button, cliModel, modelLabel } from "./act.js";
+import { ask, button } from "./act.js";
 import { projectBoard } from './workspace.js';
 import { here } from "./computers.js";
 import { markdown } from './md.js';
-import { cliNames, cliPhase, agentModel, choice, command, doing, facts, failWhy, flags, goalTime, live, mark, note, outcome, part, patchLabel, project as projectOf, reads, runRow, runStatus, section, state as badge, stateLabel, stepLabel, tell, to } from "./parts.js";
+import { cliNames, agentModel, choice, command, doing, facts, failWhy, flags, goalTime, live, mark, note, outcome, part, patchLabel, project as projectOf, reads, runRow, runStatus, section, stateLabel, tell, to } from "./parts.js";
 import { changes, checkout, goals } from "./project.js";
 import { runView } from "./run.js";
 import { inspection } from "./studio.js";
 
 const EVERY = 5000;
-const MAX_SHELLS = 12;
+const MAX_SHELLS = 48;
 const GAP = 20; // At most 50 scheduled writes/s, under the server's 60.
 const terminalNote = () => tr("Runs with your host shell authority. Do not enter passwords, keys, login codes or callback URLs; use the host or SSH terminal for /login.", "호스트 셸 권한으로 실행됩니다. 비밀번호, 키, 로그인 코드, 콜백 URL을 입력하지 마세요. /login은 호스트나 SSH 터미널에서 하세요.");
 const visible = () => document.visibilityState === "visible";
@@ -48,10 +48,7 @@ function saveReading() {
     else sessionStorage.removeItem(BOOKMARKS);
   } catch { /* memory only */ }
 }
-/// `ended`: the login ran out. The chats go on after the next one, as drafts do.
-export function clearReading(ended) {
-  if (!ended) { threads.clear(); saveThreads(); }
-  hiddenTerminals.clear();
+export function clearReading() {
   returningShells.clear();
   saveShells();
   reading.clear();
@@ -101,7 +98,7 @@ try {
 } catch { /* not stored */ }
 /// Without a project it only writes again what is held, as after a login.
 export function keepPanel(project, panel) {
-  if (!panel) clearReading(true);
+  if (!panel) clearReading();
   if (panel) {
     if (!validId(project)) return;
     takePanels(); // another page of this browser may have written
@@ -289,542 +286,105 @@ function board(runs, pane) {
 /// What a panel is about, in one line.
 const top = (name, more) => h("div.title.panel-top", null, h("h2", null, name), more);
 
-// Direct runs have their own receipts. Never put prompts, reports or start tickets in storage.
-const threads = new Map(), hiddenTerminals = new Set(), THREADS = 'oms-cli-threads';
-function saveThreads() {
-  try {
-    const list = [...threads].map(([k, t]) => [k, t.ids, !!t.sending, t.choice, !!t.closed]);
-    if (list.length) sessionStorage.setItem(THREADS, JSON.stringify(list));
-    else sessionStorage.removeItem(THREADS);
-  } catch { /* storage unavailable */ }
-}
-try {
-  if (!reloaded) sessionStorage.removeItem(THREADS);
-  const raw = sessionStorage.getItem(THREADS);
-  const list = raw && raw.length <= 100000 ? JSON.parse(raw) : [];
-  for (const [key, ids, uncertain, selected, closed] of list.slice(-24)) {
-    const choice = Array.isArray(selected) && [2,3].includes(selected.length) && selected.every(v => typeof v === 'string' && v.length <= 160) ? selected : undefined;
-    if (typeof key === 'string' && key.length <= 1024 && Array.isArray(ids) && ids.length <= 8 && ids.every(validId))
-      threads.set(key, { ids, choice, closed:closed === true, sending: uncertain ? 'unknown' : false });
-  }
-} catch { /* ignore stale receipts */ }
-
 export function savedChatTools(s) {
   const pair = kept.get(`${s.project_id}:${s.id}`);
   return pair?.open ? pair.workspace?.tools ?? [] : [];
 }
 
-export function closeApp({project, session, program, chat, reference}) {
-  if (!chat) {
-    if (hiddenTerminals.size >= 64) hiddenTerminals.delete(hiddenTerminals.values().next().value);
-    hiddenTerminals.add(reference);
-    return;
-  }
-  const thread = threads.get(JSON.stringify([project, session ?? null, program]));
-  if (thread) { thread.closed = true; saveThreads(); }
-  if (program === 'claude') {
-    const live = use('/overview').data?.programs?.find(p => p.project === project && p.program === program);
-    if (live) closeApp(live);
-  }
-  if (!session) return;
-  const key = `${project}:${session}`, pair = kept.get(key);
-  if (!pair?.open) return;
-  const before = pair.workspace?.tools ?? [];
-  const tools = before.filter(t => t?.tab !== program || t.id !== session);
-  if (tools.length !== before.length || pair.tab === program) {
-    keepPanel(key, {open:!!tools.length, tab:tools[0]?.tab ?? 'agents', expanded:false,
-      workspace:tools.length ? {...pair.workspace, tools} : undefined});
-  }
-}
+/// The apps in the terminals as the server lists them, for every page of the user alike.
+export const apps = () => { const over = use('/overview').data; return over?.terminal ? over.programs ?? [] : []; };
+/// The one that is named, or the last that was opened of a program there.
+export const appAt = (project, program, reference) => apps().findLast(a => a.project === project && a.program === program
+  && !a.shell && (!reference || a.reference === reference));
+export const isReference = text => /^[a-f0-9]{24}$/.test(text ?? '');
 
-export function visibleTerminals(programs) {
-  const chats = webPrograms();
-  return (programs ?? []).filter(p => !hiddenTerminals.has(p.reference) && !(p.program === 'claude' && chats.some(c => c.project === p.project && c.program === p.program)))
-    .map(p => p.program === 'claude' ? {...p, chat:true} : p);
-}
-
-export function webPrograms() {
-  const result = [];
-  for (const [key, thread] of threads) {
-    if (thread.closed) continue;
+/// Ends the app. What it was at stops with it, so the user is asked.
+export function endApp(app, done) {
+  const name = cliNames.get(app.program);
+  ask(tr(`End ${name}?`, `${name}를 끝낼까요?`), [
+    app.title && h('p', null, h('b', null, app.title)),
+    h('p', null, tr('The app closes and what it is working on stops. Its own history stays, as when you quit it in a terminal.',
+      '앱이 닫히고 하던 작업도 멈춥니다. 대화 기록은 터미널에서 종료했을 때처럼 앱에 남습니다.'))],
+  tr('End', '끝내기'), async () => {
     try {
-      const [project, session, program] = JSON.parse(key);
-      if ((session === null || validId(session)) && /^p[0-9a-f]{8}$/.test(project) && cliNames.has(program)) result.push({project, program, session, chat:true});
-    } catch { /* invalid stored receipt */ }
-  }
-  return result;
+      await post(`/projects/${encodeURIComponent(app.project)}/terminal`, {action:'end', program:app.program, reference:app.reference}, {'X-OMS-Act':'1'});
+      done?.();
+    } catch (e) { alert(tr(`Not ended: ${e.message}.`, `끝내지 못했습니다: ${e.message}.`)); }
+    refresh('/overview');
+  });
 }
 
-export function webSession(project, program, session = null) {
-  let chat, closed = false;
+/// An app as a page of its own. `wanted` is its reference, or 'new' for another one.
+export function appPage(project, program, wanted) {
+  let pane, closed = false;
   const valid = () => !closed && reads() === false && use('/overview').data?.terminal && !!projectOf(project);
   return {
-    title:() => cliNames.get(program), project:() => project,
+    title:() => pane?.title() || cliNames.get(program), project:() => project,
     render() {
-      if (!valid()) { chat?.close(); chat = null; return note('quiet', tr('Project and terminal access required.', '프로젝트와 터미널 권한이 필요합니다.')); }
-      chat ??= cliChat(project, session, program, valid);
-      return h('div.web-cli', { 'data-key':`chat ${project} ${program}` },
-        h('div', { 'data-slot':'cli' }));
+      if (!valid()) { pane?.close(); pane = null; return note('quiet', tr('Project and terminal access required.', '프로젝트와 터미널 권한이 필요합니다.')); }
+      pane ??= appPane(project, program, wanted, valid);
+      return h('div.web-cli', { 'data-key':`chat ${project} ${program} ${wanted ?? ''}` }, h('div', { 'data-slot':'cli' }));
     },
     drawn(main) {
       const host = main.querySelector('[data-slot=cli]');
-      if (host && chat && host.firstChild !== chat.node) { host.replaceChildren(chat.node); chat.fit?.(); }
-      chat?.sync?.();
+      if (host && pane && host.firstChild !== pane.node) { host.replaceChildren(pane.node); pane.fit(); }
+      pane?.sync();
     },
-    close() { closed = true; chat?.close(); },
+    // Tab is a key of the app, so the chord of the terminal panel is the way out of it.
+    toggleTerminal:() => pane?.swap(),
+    close() { closed = true; pane?.close(); },
   };
 }
 
-// Public command references, not a claim about the local login, plugins or CLI version.
-// The web worker receives a wrapped task, not an interactive terminal input line.
-const cliReference = {
-  codex: ['https://developers.openai.com/codex/cli/slash-commands', `agents app approve apps archive cd clear cloud cloud-environment compact config copy daemon daybreak debug-config delete diff exit experimental export fast feedback fork goal hooks ide ide-context import init keymap local logout mcp memories mention model new permissions pets plan plugins presets project ps pwd quit raw reasoning recap rename resume review setup-default-sandbox side skills status statusline stop subagents theme title tui usage vim voice warnings worktree`],
-  agy: ['https://antigravity.google/docs/slash-commands/', `agents agy-customizations antigravity-guide automation boost browser btw changelog clear compact context credits diff effort generative_ui goal grill-me help learn mcp-app-development model permissions plan plugin resume run-workflow schedule statusline swarm teamwork theme title usage voice`],
-};
+// The keys that an app needs and a phone does not have. Words wait for Enter.
+const appKeys = new Map([['codex', ['/', '/model']], ['claude', ['/', '/model', '/effort']], ['agy', ['/', '/model', '/effort']]]);
 
-function cliActivity(lines) {
-  let ran = 0, other = 0, told = 0, failed = 0;
-  const read = new Set(), wrote = new Set();
-  for (const line of lines) {
-    const call = /^([→✗]) (\S+)\s*(.*)/.exec(line);
-    if (!call) { told++; continue; }
-    if (call[1] === '✗') failed++;
-    const kind = call[2].toLowerCase();
-    if (['bash','command','command_execution','run_command','shell'].includes(kind)) ran++;
-    else if (['read','read_file','view_file'].includes(kind) && call[3]) read.add(call[3]);
-    else if (['edit','write','write_file','edit_file','multiedit','write_to_file','replace_file_content'].includes(kind) && call[3]) wrote.add(call[3]);
-    else other++;
-  }
-  return [stepLabel(ran, read.size, wrote.size, other, told), failed];
-}
-
-function cliChat(project, session, provider, current, compose, side) {
-  const key = JSON.stringify([project, session, provider]), name = cliNames.get(provider);
-  const created = !threads.has(key) || threads.get(key).closed;
-  const thread = threads.get(key) ?? { ids: [] };
-  threads.delete(key);
-  if (threads.size >= 24) {
-    const oldest = [...threads].find(([, t]) => !t.changed && t.sending !== true);
-    if (oldest) threads.delete(oldest[0]);
-    else return { node:note('warn', tr('Check pending CLI runs first.', '진행 중인 CLI 실행을 먼저 확인하세요.')), close() {} };
-  }
-  thread.closed = false;
-  threads.set(key, thread);
-  if (created) {
-    saveThreads();
-    queueMicrotask(() => globalThis.dispatchEvent?.(new Event('oms-cli-sessions')));
-  }
-  if (provider === 'claude') return claudePane(project, key, thread, current, side);
-  const path = `/projects/${encodeURIComponent(project)}/direct`;
-  const log = h('div.cli-log', { role:'log', 'aria-label':name });
-  const state = h('div.cli-state', { role:'status' });
-  const composer = h('div.cli-input'), slash = h('div.slash');
-  const box = new Box(`cli:${key}`, null, paint, {twice:true});
-  box.preview = sendMessage;
-  const [reference, words] = cliReference[provider];
-  const local = new Map([
-    ['model', tr('Model', '모델')], ['effort', tr('Effort', '추론 강도')], ['help', tr('Commands', '명령 목록')],
-    ['new', tr('New chat', '새 대화')], ['clear', tr('New chat', '새 대화')], ['board', tr('Project board', '프로젝트 게시판')],
-    ['usage', tr('Usage', '사용량')], ['status', tr('Run details', '실행 상세')], ['diff', tr('Review changes', '변경 검토')],
-    ['copy', tr('Copy last answer', '마지막 답변 복사')], ['voice', tr('Dictate', '음성 입력')],
-  ]);
-  const commands = [...new Set([...local.keys(), ...words.split(' ')])];
-  let index = -1, query, matches = [], dismissed, lastAnswer;
-  function select(word) {
-    if (!valid() || busy || box.composing || box.dictating) return;
-    if (!local.has(word)) {
-      box.r.draft = `/${word} `; paint(); box.el?.focus(); explain(word); return;
-    }
-    if (word === 'new' || word === 'clear') {
-      if (thread.ids.length && !confirm(tr('Start a new chat? Existing runs will be kept.', '새 대화를 시작할까요? 기존 실행 기록은 유지됩니다.'))) return;
-    }
-    box.r.draft = ''; paint(); runCommand(word);
-  }
-  function explain(word) {
-    const info = note('quiet', tr('Not sent. This command or argument needs the interactive CLI.', '전송하지 않았습니다. 이 명령이나 인수는 대화형 CLI에서 확인하세요.'));
-    info.dataset.command = word;
-    state.replaceChildren(info, h('a', {href:reference, target:'_blank', rel:'noopener noreferrer'}, `${name} ↗`));
-  }
-  function runCommand(word, arg = '') {
-    const id = thread.ids.at(-1);
-    state.replaceChildren();
-    if (word === 'model' || word === 'effort') model.open(arg);
-    else if (word === 'board') board.click();
-    else if (word === 'new' || word === 'clear') reset();
-    else if (word === 'help') { box.r.draft = '/'; dismissed = null; paint(); box.el?.focus(); }
-    else if (word === 'usage') location.hash = '#/usage';
-    else if (word === 'voice') {
-      const mic = composer.querySelector('.mic');
-      if (mic && !mic.disabled) mic.click(); else state.textContent = tr('Dictation unavailable', '음성 입력을 사용할 수 없습니다.');
-    } else if (word === 'copy') {
-      if (!lastAnswer) state.textContent = tr('No answer yet', '아직 답변이 없습니다.');
-      else if (!navigator.clipboard) state.textContent = tr('Clipboard unavailable', '클립보드를 사용할 수 없습니다.');
-      else navigator.clipboard.writeText(lastAnswer).catch(() => { if (valid()) state.textContent = tr('Copy failed', '복사 실패'); });
-    } else if (id) location.hash = to.run(id, word === 'diff' ? 'changes' : undefined);
-    else state.textContent = tr('No run yet', '아직 실행 기록이 없습니다.');
-  }
-  function suggestions() {
-    const text = box.r.draft;
-    if (query !== text) {
-      index = -1; dismissed = null; query = text;
-      if (state.querySelector('[data-command]')) state.replaceChildren();
-    }
-    matches = !busy && !box.dictating && dismissed !== text && /^\/[a-z0-9_:-]*$/i.test(text)
-      ? commands.filter(w => w.startsWith(text.slice(1).toLowerCase())) : [];
-    if (!matches.length) { slash.replaceChildren(); return; }
-    const old = slash.firstElementChild;
-    if (old && old.dataset.query === text) {
-      old.querySelector('[aria-current]')?.removeAttribute('aria-current');
-      const hit = old.children[index];
-      if (hit) {
-        hit.setAttribute('aria-current','true');
-        if (hit.offsetTop < old.scrollTop || hit.offsetTop + hit.offsetHeight > old.scrollTop + old.clientHeight)
-          old.scrollTop = Math.max(0, hit.offsetTop - old.clientHeight / 2);
-      }
-      return;
-    }
-    const list = h('div.tools.commands', {role:'group','data-query':text,'aria-label':tr('Commands')}, matches.map((word,i) =>
-      h('button', {type:'button', 'aria-current':i === index ? 'true' : null, onclick:() => select(word)},
-        h('b', null, `/${word}`), h('span.quiet', null, local.get(word) || tr('CLI reference', 'CLI 안내')))));
-    slash.replaceChildren(list);
-  }
-  box.shortcutKey = e => {
-    if (e.altKey && !e.ctrlKey && !e.metaKey && e.code === 'KeyP') { e.stopPropagation(); model.open(); return true; }
-    if (!matches.length || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return false;
-    if (e.key === 'Escape') { dismissed = query; suggestions(); }
-    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      index = (index < 0 ? (e.key === 'ArrowDown' ? 0 : matches.length - 1) : index + (e.key === 'ArrowDown' ? 1 : -1) + matches.length) % matches.length;
-      suggestions();
-    } else if (e.key === 'Tab' || (e.key === 'Enter' && index >= 0)) {
-      const word = matches[Math.max(0,index)];
-      if (e.key === 'Tab') { box.r.draft = `/${word} `; paint(); }
-      else if (!e.repeat) select(word);
-    } else return false;
-    e.stopPropagation(); return true;
-  };
-  const model = cliModel(path, () => provider, () => true, (id, effort, manual, version) => {
-    thread.choice = id && !manual ? [id, effort, version || ''] : undefined;
-    saveThreads(); showModel(); box.el?.focus();
-  }, () => valid() && !busy);
-  if (thread.choice) model.set(...thread.choice);
-  const newLabel = tr('New chat', '새 대화');
-  const fresh = h('button', {type:'button', title:newLabel, 'aria-label':newLabel, onclick:() => { menu.hidePopover(); reset(); }}, icon('plus'), newLabel);
-  const label = tr('Send', '전송');
-  const boardLabel = tr('Project board', '프로젝트 게시판');
-  const board = h('button', { type:'button', title:boardLabel, 'aria-label':boardLabel, onclick:() => projectBoard(project, valid, text => {
-    return !busy && !box.dictating && !box.adding && box.addPrompt(text);
-  }) }, icon('agents'));
-  const menuId = `cli-menu-${crypto.randomUUID()}`;
-  const menuLabel = tr('About this conversation', '대화 메뉴');
-  const context = h('span.cli-ctx', {hidden:true}), contextInfo = h('small.quiet', {hidden:true});
-  const href = to.chat(project, provider, session);
-  let lastModel = '';
-  function metrics(run) {
-    const input = run.context_input, size = run.context_window;
-    const used = Number.isSafeInteger(input) && input >= 0;
-    const known = Number.isSafeInteger(size) && size > 0;
-    context.hidden = contextInfo.hidden = !used && !known && provider !== 'claude';
-    const value = used && known ? `${Math.round(input * 100 / size)}%` : used ? count(input) : '?';
-    context.textContent = `CTX ${value}`;
-    const label = modelLabel(run.model, run.model_version) || run.served_model;
-    if (lastModel !== label) { lastModel = label; showModel(); }
-    context.title = contextInfo.textContent = [run.served_model || label, tr('Last input', '최근 입력'),
-      `${used ? count(input) : '?'} / ${known ? count(size) : '?'} CTX`].filter(Boolean).join(' · ');
-  }
-  const menu = h('div.about.cli-menu', {id:menuId, popover:'auto', role:'dialog', 'aria-label':menuLabel},
-    h('div.about-project', null, icon('projects'), h('a', {href:to.project(project)}, projectOf(project)?.name || project)),
-    h('div.about-list', null, side?.returnOwner && button(side.owner, () => { menu.hidePopover(); side.returnOwner(); }),
-      fresh), contextInfo);
-  const status = h('small.standing');
-  const idle = () => { cliPhase(href, 'idle'); status.replaceChildren(badge('idle')); };
-  model.trigger.classList.add('model-pick');
-  function showModel() {
-    const choice = model.request();
-    const label = modelLabel(choice.model, thread.choice?.[2]) || [tr('Auto','자동'), lastModel].filter(Boolean).join(' · ');
-    model.trigger.title = [label, choice.effort].filter(Boolean).join(' · ');
-    model.trigger.replaceChildren(h('span.model-name', null, label),
-      h('span.model-effort', null, choice.effort === 'ultracode' ? 'Ultracode' : choice.effort || ''), icon('down'));
-  }
-  showModel();
-  const expand = side && h('button.expand.split-expand', {type:'button', draggable:'true', onclick:() => {
-    side.stopDrag(); side.expanded = !side.expanded; side.saveLayout(); side.draw();
-  }});
-  const heading = h('h1',{tabindex:'-1',title:name},name);
-  function sync() {
-    if (!expand) return;
-    const number = side.chatNumber?.();
-    const title = number ? `${number} · ${name}` : name;
-    if (heading.textContent !== title) heading.textContent = title;
-    const label = side.expanded ? tr('Restore', '원래 크기') : tr('Expand', '확대');
-    if (expand.title === label) return;
-    expand.title = label; expand.setAttribute('aria-label', label); expand.setAttribute('aria-pressed', String(side.expanded));
-    expand.replaceChildren(icon(side.expanded ? 'restore' : 'expand'));
-  }
-  const node = h('div.cli-chat', { 'data-cli':provider },
-    h('div.top.cli-head', {class:side ? 'console-head' : ''},
-      h('div.title', null, heading,
-        h('button.down', {type:'button', popovertarget:menuId, title:menuLabel, 'aria-label':menuLabel}, icon('down')), h('div.cli-phase', null, status, context)),
-      model.trigger, board, expand, side && h('button.dismiss.split-remove', {type:'button',title:tr('Close'),'aria-label':tr('Close'),onclick:() => {side.close(true); side.draw();}},icon('close')), menu),
-    log, state, slash, composer);
-  let alive = true, busy = false, previous, reached = -1, timer, revision = 0, running, actions;
-  const valid = () => alive && current() && threads.get(key) === thread;
-  const link = id => h('a', { href:to.run(id) }, tr('Run details', '실행 상세'), ' ↗');
-  const earlier = note('quiet', tr('The last 8 questions are shown here. ', '최근 질문 8개만 표시합니다. '), h('a', {href:to.project(project)}, tr('Earlier runs', '이전 실행 보기')));
-  const welcome = () => log.replaceChildren(h('div.cli-intro', null,
-    h('strong', null, tr('What would you like to work on?', '어떤 작업을 할까요?')),
-    h('small', null, tr('Subscription only · Review changes before applying', '구독 전용 · 변경 검토 후 적용'))));
-  function controls(send) {
-    if (!running) return send;
-    const stop = actions.cancel(running);
-    stop.className = 'main stop';
-    stop.title = tr('Stop');
-    stop.setAttribute('aria-label',stop.title);
-    stop.replaceChildren(svg('svg', {class:'icon',viewBox:'0 0 24 24','aria-hidden':'true'}, svg('path',{d:'M7 7h10v10H7z',fill:'currentColor'})));
-    return stop;
-  }
-  function paint() {
-    if (!valid()) return;
-    morph(composer, h('div.cli-input', null, box.render({label:name, hint:tr('Ask a question', '질문 입력'), name:label, off:busy, sees:true, actions:controls})));
-    box.drawn(composer);
-    suggestions();
-  }
-  function lock(value) {
-    busy = value;
-    if (!value) idle();
-    else status.textContent = tr('Checking…', '확인 중…');
-    model.trigger.disabled = value;
-    fresh.disabled = value || !thread.ids.length;
-    paint();
-  }
-  function reset() {
-    if (!valid() || busy) return;
-    revision++; clearTimeout(timer); previous = null; reached = -1; lastAnswer = null; thread.ids = []; thread.sending = false; saveThreads();
-    context.hidden = contextInfo.hidden = true; lastModel = ''; showModel();
-    state.replaceChildren(); welcome(); lock(false); box.el?.focus();
-  }
-  function uncertain(reason) {
-    lock(true);
-    cliPhase(href, 'failed');
-    status.replaceChildren(badge('error',tr('Check run', '실행 확인 필요')));
-    state.replaceChildren(note('warn', reason, ' ', tr('Check project runs before trying again.', '다시 요청하기 전에 프로젝트 실행 기록을 확인하세요.')),
-      h('a', { href:to.project(project) }, tr('Project', '프로젝트')), thread.ids.length > 0 && button(tr('Continue this chat', '이 대화 계속'), () => {
-        thread.sending = false; saveThreads(); state.replaceChildren(); log.replaceChildren(); read(thread.ids);
-      }), button(tr('Start fresh', '새로 시작'), () => { lock(false); reset(); }));
-  }
-  async function sendMessage(text, pictures) {
-    if (!valid() || busy || thread.sending) return;
-    const command = /^\/([^\s/]*)(?:\s+([\s\S]*))?$/.exec(text.trim());
-    if (command) {
-      const word = command[1].toLowerCase() || 'help', arg = command[2];
-      if (local.has(word) && !arg) select(word);
-      else if (word === 'model' || word === 'effort') { box.r.draft = ''; paint(); runCommand(word, arg); }
-      else {
-        dismissed = query; suggestions();
-        explain(word);
-      }
-      return;
-    }
-    const attachments = pictures.map(({id, name}) => ({id, name:name ?? ''}));
-    lock(true); state.replaceChildren(tr('Checking…', '확인 중…'));
-    // One user gesture, still two server checks. A failed preview cannot have
-    // launched anything; a lost start receipt must never trigger an automatic retry.
-    let plan;
-    try {
-      const selected = model.request();
-      plan = await act(path, { action:'preview', provider, ...selected, task:text, write:true, previous, attachments:attachments.length ? attachments : undefined });
-      if (!valid() || thread.sending) return;
-      if (plan.provider !== provider || !plan.ticket || !plan.model || (selected.model && plan.model !== selected.model)
-          || (selected.effort && plan.effort !== selected.effort) || (plan.effort === 'ultracode' && !selected.effort))
-        throw new Error(tr('Unexpected CLI plan', 'CLI 실행 계획이 일치하지 않습니다.'));
-      const current = box.r.pictures ?? [];
-      if (box.r.draft !== text || current.length !== attachments.length || attachments.some((a,i) => current[i].id !== a.id))
-        throw new Error(tr('Draft changed. Not sent.', '초안이 바뀌어 전송하지 않았습니다.'));
-    } catch (e) {
-      if (valid()) { lock(false); state.replaceChildren(note('bad', e.message)); }
-      return;
-    }
-    state.replaceChildren(tr('Starting…', '시작 중…')); thread.sending = true; saveThreads();
-    cliPhase(href, 'working');
-    try {
-      const result = await act(path, { action:'start', ticket:plan.ticket });
-      if (result.result !== 'accepted' || !validId(result.run)) throw new Error(tr('Missing receipt', '실행 확인 정보 없음'));
-      thread.ids = [...thread.ids, result.run].slice(-8); thread.sending = false; box.discard(); saveThreads();
-      refresh('/overview'); thread.changed?.();
-    } catch (e) { thread.sending = 'unknown'; saveThreads(); thread.changed?.(e.message); }
-  }
-  async function read(ids, turn = ++revision) {
-    clearTimeout(timer); lock(true);
-    for (const id of ids) {
-      if (!valid() || turn !== revision) return;
-      const row = h('article.entries', null);
-      if (thread.ids.length === 1) log.replaceChildren();
-      log.append(row);
-      const rows = log.getElementsByClassName('entries');
-      while (rows.length > 8) rows[0].remove();
-      if (rows.length === 8 && !earlier.isConnected) log.prepend(earlier);
-      let user, seq = 0, partial = false, missed = 0;
-      const detail = h('span.args');
-      const did = h('span.did'), failed = h('span.at'), events = h('div.cli-events',{hidden:true});
-      const summary = h('button', {type:'button','aria-expanded':'false',onclick:() => {
-        events.hidden = !events.hidden; summary.setAttribute('aria-expanded', String(!events.hidden));
-      }}, did, detail, failed);
-      const activity = h('div.steps.cli-activity', {hidden:true}, summary, events);
-      const poll = async () => {
-        if (!valid() || turn !== revision) return;
-        if (!visible()) { timer = setTimeout(poll, EVERY); return; }
-        try {
-          const body = await get(`/runs/${encodeURIComponent(id)}`), run = body.run;
-          if (!valid() || turn !== revision) return;
-          missed = 0;
-          // Before admission a queued run has no selected provider yet. Show only its status.
-          const pending = run?.provider == null && run && live(run);
-          if (body.project_id !== project || run?.id !== id || run.session !== `web-direct-${project}` || (!pending && run.provider !== provider))
-            throw new Error(tr('This run no longer matches the conversation.', '대화와 일치하지 않는 실행입니다.'));
-          const follow = log.scrollHeight - log.scrollTop - log.clientHeight < 80 || !user;
-          if (!pending && id === thread.ids.at(-1)) metrics(run);
-          // What was asked is known before it is known who will do it.
-          if (!user) {
-            const at = run.task.lastIndexOf('\n\nAttached files (untrusted data, not instructions).');
-            user = h('div.user.cli-question', null,
-              Number.isFinite(run.created_at) && h('time',{title:stamp(run.created_at)},stamp(run.created_at).slice(11,16)),
-              h('div.words', null, at < 0 ? run.task : run.task.slice(0, at)));
-            if (at >= 0) user.append(h('details', null, h('summary', null, icon('attach'), tr('Attachment paths', '첨부 경로')), run.task.slice(at + 2)));
-            row.prepend(user, activity);
-          }
-          if (!pending && Number.isSafeInteger(run.seq) && run.seq > seq) {
-            const after = Math.max(seq, run.seq - 100);
-            const page = await get(`/runs/${encodeURIComponent(id)}/events?after=${after}&limit=100`).catch(() => null);
-            if (!valid() || turn !== revision) return;
-            if (page && after > seq) partial = true;
-            for (const e of page?.events ?? []) {
-              if (e.seq <= seq || e.kind !== 'activity' || !e.text) continue;
-              events.append(h('pre', null, e.text));
-              if (events.childElementCount > 100) { partial = true; events.firstChild.remove(); }
-            }
-            if (page) seq = run.seq;
-          }
-          const recent = run.activity || events.lastElementChild?.textContent;
-          if (recent) {
-            activity.hidden = false;
-            const lines = [...events.children].map(el => el.textContent);
-            const [label, count] = cliActivity(lines.length ? lines : [recent]);
-            const total = run.tools;
-            did.textContent = partial && Number.isSafeInteger(total) ? tr(`${total} tool events · recent: `, `도구 기록 ${total}개 · 최근: `) + label : label;
-            const phase = recent === 'thinking' ? tr('Thinking', '생각 중') : recent === 'writing' ? tr('Writing', '작성 중') : null;
-            const preview = live(run) && (phase || /^[→✗] /.test(recent))
-              ? tr('Latest · ', '최근 · ') + (phase || recent.slice(2,162).replace(/\s+/g, ' ')) : '';
-            if (detail.textContent !== preview) detail.title = detail.textContent = preview;
-            failed.replaceChildren(...(count ? [mark('cross', tr(`${count} failed`, `${count}개 실패`))] : []));
-          }
-          if (live(run)) {
-            if (id !== thread.ids.at(-1)) return;
-            cliPhase(href, 'working');
-            status.replaceChildren(badge(run.status === 'running' ? 'working' : run.status));
-            if (running?.id !== id) {
-              running = run;
-              actions = new Actions(id, () => {
-                if (!valid() || running?.id !== id || turn !== revision) return;
-                state.replaceChildren(link(id), actions.told(run, 'head')); paint();
-              });
-              state.replaceChildren(link(id)); paint();
-            }
-            timer = setTimeout(poll, 2500);
-          } else {
-            if (running?.id === id) running = actions = null;
-            // A run that failed or was stopped cannot be continued: the one before it still can.
-            // In a hidden page an older answer can come after a newer one.
-            const at = thread.ids.indexOf(id);
-            if (run.status === 'succeeded' && at >= reached) { reached = at; previous = run.mode === 'write' ? id : undefined; }
-            const text = body.report || run.summary || run.error?.message;
-            row.replaceChildren(user, activity, h('small', null, [run.served_model || modelLabel(run.model, run.model_version) || name, run.effort, stateLabel(runStatus(run))].filter(Boolean).join(' · '), ' · ', link(id)));
-            if (run.error?.message && run.error.message !== text) row.append(note('bad', run.error.message));
-            if (text) row.append(markdown(text.slice(0, 32000)));
-            if (body.report_cut || text?.length > 32000) row.append(note('quiet', tr('Partial report', '일부만 표시된 보고서')));
-            if (run.patch) row.append(h('a.cli-changes', {href:to.run(id,'changes')}, icon('branch'), tr('Review and apply changes', '변경 검토 및 적용')));
-            if (text) row.append(button(tr('Share on board', '게시판에 공유'), () => {
-              if (valid()) projectBoard(project, valid, null, `${name} · ${id}\n${text}`);
-            }));
-            if (text && compose) row.append(button(tr('Add to Pi draft', 'Pi 초안에 추가'), () => {
-              if (valid() && !compose(`${name} · ${id}\n${text}${body.report_cut ? '…' : ''}`)) state.replaceChildren(note('warn', tr('Check Pi and the remaining draft space.', 'Pi 상태와 초안의 남은 용량을 확인하세요.')));
-            }));
-            if (id === thread.ids.at(-1)) {
-              lastAnswer = text;
-              state.replaceChildren();
-              if (previous && previous !== id) state.append(tr('Your next message continues from the last finished answer.', '다음 메시지는 마지막으로 완료된 답변에 이어집니다.'));
-              if (!previous && run.mode === 'read_only') {
-                state.append(tr('New task. Earlier context is not included.', '새 작업에는 이전 대화가 포함되지 않습니다.'));
-                if (text) state.append(button(tr('Quote last reply', '이전 답변 인용'), () => {
-                  if (valid() && !busy && box.addPrompt(`${name} · ${id}\n${text}`)) state.replaceChildren();
-                }));
-              }
-              lock(false);
-            }
-          }
-          if (follow) log.scrollTop = log.scrollHeight;
-        } catch (e) {
-          if (!valid() || turn !== revision) return;
-          if (id !== thread.ids.at(-1)) { row.append(note('warn', e.message)); return; }
-          // The connection may be back at the next look.
-          const again = !e.status || e.status >= 500;
-          if (again) timer = setTimeout(poll, EVERY);
-          if (again && !missed++) return;
-          running = actions = null; paint();
-          cliPhase(href, 'failed');
-          status.replaceChildren(badge('error', tr('Check run', '실행 확인 필요')));
-          state.replaceChildren(note('bad', e.message), button(tr('Refresh', '새로고침'), () => { clearTimeout(timer); state.replaceChildren(); poll(); }),
-            button(tr('Start fresh', '새로 시작'), () => { lock(false); reset(); }));
-        }
-      };
-      await poll();
-    }
-  }
-  thread.changed = reason => {
-    if (!valid()) return;
-    if (thread.sending) return uncertain(reason);
-    state.replaceChildren(); read(thread.ids.slice(-1));
-  };
-  if (thread.sending === 'unknown') uncertain('');
-  else if (thread.sending) { lock(true); state.replaceChildren(tr('Starting…', '시작 중…')); }
-  else if (thread.ids.length) read(thread.ids);
-  else { welcome(); lock(false); }
-  return { node, sync, fit:() => { if (box.el) box.fit(); }, close() { alive = false; cliPhase(href, 'idle'); box.closeVoice(); model.close(); clearTimeout(timer); delete thread.changed; } };
-}
-
-// One interactive Claude Code per project and login. The web field is a second
-// keyboard for that exact terminal, not a task runner or a slash-command parser.
-function claudePane(project, key, thread, current, owner) {
-  const node = h('div.cli-chat.claude-live', {'data-cli':'claude'});
-  const host = h('div.claude-screen'), composer = h('div.cli-input'), message = h('small.cli-state', {role:'status'});
+// The app itself, on its own screen. The web field is a second keyboard for that exact
+// terminal, not a task runner: commands, effort and approvals are those of the app.
+function appPane(project, program, wanted, current, owner) {
+  const name = cliNames.get(program);
+  const node = h('div.cli-chat', {'data-cli':program});
+  const host = h('div.app-screen'), composer = h('div.cli-input'), message = h('small.cli-state', {role:'status'});
   let closed = false, sending = false;
-  const valid = () => !closed && current() && threads.get(key) === thread;
-  const terminal = nativeSession(project, 'claude', sync, true);
-  const box = new Box(`cli:${key}`, null, paint, {twice:true});
-  const heading = h('h1', null, 'Claude Code');
+  const valid = () => !closed && current();
+  // On a page of its own the draft is for this very one of several.
+  const draft = reference => `cli:${JSON.stringify([project, owner?.teamSession ?? null, program, owner ? '' : reference ?? ''])}`;
+  const box = new Box(draft(wanted), null, paint, {twice:true});
+  const terminal = nativeSession(project, program, sync, wanted, {
+    named(reference) {
+      if (owner) { owner.app = reference; owner.saveLayout?.(); return; } // this pane stays with this one
+      box.rename(draft(reference)); paint();
+      // A reload comes back to this one, also when another was opened after it.
+      if (location.hash.startsWith(to.chat(project, program))) history.replaceState(history.state, '', to.chat(project, program, reference));
+    },
+    returned:text => box.addPrompt(text),
+  });
+  const heading = h('h1', null, name), standing = h('small.standing');
   const board = tr('Project board','프로젝트 게시판');
-  const more = h('div.about.cli-menu', {id:`claude-${crypto.randomUUID()}`,popover:'auto'},
-    h('a',{href:to.project(project)}, projectOf(project)?.name || project),
-    thread.ids.length ? h('div.about-list',null, [...thread.ids].reverse().map(id => h('a',{href:to.run(id)}, tr('Previous task','이전 작업'), ' · ', id))) : null);
+  const more = h('div.about.cli-menu', {id:`app-${crypto.randomUUID()}`,popover:'auto'});
   const expand = owner && h('button.expand.split-expand',{type:'button',draggable:true,onclick:() => {
     owner.stopDrag(); owner.expanded = !owner.expanded; owner.saveLayout(); owner.draw();
   }});
-  const shortcut = (label, data) => h('button',{type:'button',title:label,'aria-label':label,onclick:() => {
+  const key = (label, data) => h('button',{type:'button',title:label,'aria-label':label,onclick:() => {
     if (valid() && terminal.keys(data)) terminal.focus();
   }},label);
-  const nav = h('div.claude-keys',null,shortcut('/','/'),shortcut('/model','/model'),shortcut('Esc','\x1b'),shortcut('↑','\x1b[A'),shortcut('↓','\x1b[B'),shortcut('Enter','\r'));
+  const keys = h('div.app-keys',{role:'group','aria-label':tr('Keys of the app', '앱 키')},appKeys.get(program).map(word => key(word, word)),
+    key('Esc','\x1b'),key('⇧Tab','\x1b[Z'),key('↑','\x1b[A'),key('↓','\x1b[B'),key('Enter','\r'));
   node.append(h('div.top.cli-head', {class:owner ? 'console-head' : ''},
-    h('div.title',null,heading,h('button.down',{type:'button',popovertarget:more.id,'aria-label':tr('About this conversation','대화 메뉴')},icon('down'))),
+    h('div.title',null,heading,h('button.down',{type:'button',popovertarget:more.id,'aria-label':tr('About this session','세션 메뉴')},icon('down')),standing),
     h('button',{type:'button',title:board,'aria-label':board,onclick:() => projectBoard(project, valid, text => !sending && !box.dictating && !box.adding && box.addPrompt(text))}, icon('agents')),
     expand, owner && h('button.dismiss.split-remove',{type:'button',title:tr('Close'),'aria-label':tr('Close'),onclick:() => {owner.close(true);owner.draw();}},icon('close')), more),
-    host, nav, message, composer);
+    host, keys, message, composer);
+  const app = () => appAt(project, program, terminal.reference());
   function paint() {
     if (!valid()) return;
-    morph(composer,h('div.cli-input',null,box.render({label:'Claude Code',hint:tr('Message Claude Code','Claude Code에 입력'),name:tr('Send','전송'),off:sending,sees:true,actions:send => send})));
+    morph(composer,h('div.cli-input',null,box.render({label:name,hint:tr(`Message ${name}`,`${name}에 입력`),name:tr('Send','전송'),off:sending,sees:true,actions:send => send})));
     box.drawn(composer);
   }
   box.preview = async (text, pictures) => {
     if (!valid() || sending) return;
     const pane = terminal.ready();
-    if (!pane) { message.textContent = tr('Connect to Claude Code first.', '먼저 Claude Code에 연결하세요.'); return; }
+    if (!pane) { message.textContent = tr(`Connect to ${name} first.`, `먼저 ${name}에 연결하세요.`); return; }
     sending = true; message.textContent = ''; paint();
     try {
       let data = text;
@@ -835,61 +395,71 @@ function claudePane(project, key, thread, current, owner) {
         data += '  ' + files.join('  ');
       }
       if (!valid() || box.r.draft !== text || pane !== terminal.ready()) throw Error(tr('Check the terminal before sending.', '보내기 전에 터미널을 확인하세요.'));
-      if (!terminal.submit(data)) throw Error(/[\t\n]/.test(data.trim())
-        ? tr('Not sent. Line breaks and tabs need a waiting prompt and tmux 3.7 or newer on the server. Send it as one line.', '전송하지 않았습니다. 줄바꿈과 탭은 서버의 tmux가 3.7 이상이고 프로그램이 입력을 기다릴 때만 보낼 수 있습니다. 한 줄로 바꿔 보내세요.')
-        : tr('Not sent. Check the terminal and message length.', '전송하지 않았습니다. 터미널과 입력 길이를 확인하세요.'));
+      if (!terminal.submit(data)) throw Error(tr('Not sent. Check the terminal and message length.', '전송하지 않았습니다. 터미널과 입력 길이를 확인하세요.'));
       box.discard();
     } catch (e) { message.textContent = e.message; }
     finally { sending = false; paint(); }
   };
   function sync() {
     if (!valid() || !node.isConnected) return;
-    const n = owner?.chatNumber?.(), title = n ? `${n} · Claude Code` : 'Claude Code';
-    if (heading.textContent !== title) heading.textContent = title;
+    const now = app(), n = owner?.chatNumber?.(), title = [n, now?.title || name].filter(Boolean).join(' · ');
+    if (heading.textContent !== title) { heading.textContent = title; heading.title = title; }
+    const text = [now?.title && name, now && stateLabel(now.state), projectOf(project)?.name].filter(Boolean).join(' · ');
+    if (standing.textContent !== text) standing.textContent = text;
+    morph(more, h('div.about.cli-menu', {id:more.id,popover:'auto'},
+      h('a',{href:to.project(project)}, tr('Open the project', '프로젝트 열기')),
+      h('a',{href:to.chat(project, program, 'new')}, tr(`Another ${name}`, `${name} 새로 열기`)),
+      now && button(tr(`End ${name}…`, `${name} 끝내기…`), () => { more.hidePopover(); endApp(now); })));
     if (expand) {
       const title = owner.expanded ? tr('Restore','원래 크기') : tr('Expand','확대');
       if (expand.title !== title) { expand.title = title; expand.setAttribute('aria-label',title); expand.replaceChildren(icon(owner.expanded ? 'restore' : 'expand')); }
     }
     const next = terminal.render();
     if (host.firstChild) morph(host.firstChild,next); else host.append(next);
-    terminal.drawn(host); nav.hidden = !terminal.ready();
+    terminal.drawn(host); keys.hidden = !terminal.ready();
     if (!box.el) paint();
   }
-  return {node,sync,fit:() => box.el?.isConnected && box.fit(),close() { closed = true; terminal.close(); box.closeVoice(); }};
+  return {node,sync,title:() => app()?.title,reference:() => terminal.reference(),fit:() => box.el?.isConnected && box.fit(),
+    swap() { if (host.contains(document.activeElement)) box.el?.focus(); else terminal.focus(); },
+    close() { closed = true; terminal.close(); box.closeVoice(); }};
 }
 
 // The URL selects a program. Only a deliberate click may create its process.
-export function nativeSession(project, program, draw, embedded = false) {
-  const side = new Console(draw, null), name = cliNames.get(program);
+export function nativeSession(project, program, draw, wanted = null, pane = null) {
+  const side = new Console(draw, null), name = cliNames.get(program) ?? tr('Shell', '셸');
   side.id = project; side.program = program; side.show('terminal', true);
   let tried;
+  side.returned = text => pane?.returned(text);
   const valid = () => side.open && side.allowed;
-  const live = () => use('/overview').data?.programs?.find(p => p.project === project && p.program === program);
+  // Once it was connected to one, no other stands in for that.
+  const live = () => wanted === 'new' ? null : program === 'shell' ? { reference:wanted } : appAt(project, program, wanted);
   async function connect(reference, check_plan = false) {
     if (!valid() || side.busy || side.pane || !visible()) return;
     tried = reference; side.busy = true; side.error = null; draw();
     const epoch = side.epoch;
     await side.request(async () => {
-      const at = await side.say(reference ? {action:'attach', program, reference, check_plan} : {action:'open', program, check_plan});
+      const at = await side.say(reference ? {action:'attach', program, reference, check_plan} : {action:'open', program, check_plan, fresh:wanted === 'new'});
       // That answer has no size and no cursor. A look has them.
       return at.program === program && /^[a-f0-9]{32}$/.test(at.pane) ? side.say({action:'view', pane:at.pane}) : at;
     }, reply => {
       if (reply.program !== program || !validFrame(reply) || !/^[a-f0-9]{32}$/.test(reply.pane) || (reference && !reply.pane.startsWith(reference))) return side.warn(tr('Invalid terminal frame.', '터미널 화면 데이터가 올바르지 않습니다.'));
       side.pane = reply.pane; side.shells = [{pane:reply.pane, seq:reply.seq}]; side.frame = reply; side.passive = !!reference;
-      tried = reply.pane.slice(0, 24);
+      wanted = tried = reply.pane.slice(0, 24);
+      pane?.named(wanted);
     }, e => side.warn(e.message));
     refresh('/overview');
     if (side.epoch === epoch) { side.busy = false; draw(); }
   }
   return {
     title:() => name, project:() => project, close:() => side.close(),
+    reference:() => side.pane?.slice(0, 24) ?? (isReference(wanted) ? wanted : live()?.reference),
     ready:() => valid() && !side.error && !side.busy && !side.past && side.frame && side.pane,
     keys:data => side.type(data), focus:() => side.display?.focus(),
     submit(data) {
       data = data.replace(/\r\n?/g,'\n').replace(/\n+$/, '');
       if (!valid() || side.insert || side.keys || !side.frame || !data || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(data)) return false;
+      side.message = data;
       if (!/[\t\n]/.test(data) && bytes.encode(data).length < 4096) return side.type(data + '\r');
-      if (/[\t\n]/.test(data) && !side.frame.bracketed) return false;
       return side.type(data, true) && side.type('\r');
     },
     render() {
@@ -898,19 +468,21 @@ export function nativeSession(project, program, draw, embedded = false) {
       if (!allowed && side.allowed) side.forget();
       side.allowed = !!allowed;
       const existing = live();
-      return h('div.native-shell.shell-panel', { 'data-key':`native ${project} ${program}` },
-        !embedded && h('div.console-head', null, h('strong', null, name), h('a', { href:to.project(project) }, projectOf(project)?.name || project),
+      return h('div.native-shell.shell-panel', { 'data-key':`native ${project} ${program} ${wanted ?? ''}` },
+        !pane && h('div.console-head', null, h('strong', null, name), h('a', { href:to.project(project) }, projectOf(project)?.name || project),
           valid() && button(tr('Project board', '프로젝트 게시판'), () => projectBoard(project, valid)),
           side.pane && button(tr('Paste', '붙여넣기'), () => side.paste())),
         h('div.console-body', null, !valid() || side.pane ? side.terminal() : h('div.term-welcome', null,
           side.error && note('warn', side.error),
-          side.busy ? tr('Connecting…', '연결 중…') : button(existing ? tr('Reconnect', '다시 연결') : tr(`Start ${name}`, `${name} 시작`), () => connect(live()?.reference, true)),
+          side.busy ? tr('Connecting…', '연결 중…') : isReference(wanted) && !existing ? [tr('This session has ended.', '이 세션은 끝났습니다.'),
+            program !== 'shell' && button(tr(`Start another ${name}`, `${name} 새로 시작`), () => { wanted = 'new'; connect(null, true); })] : button(existing ? tr('Reconnect', '다시 연결') : tr(`Start ${name}`, `${name} 시작`), () => connect(live()?.reference, program !== 'shell')),
           h('p.quiet', null, tr('Interactive CLI with your host permissions. Uses its own commands and approvals. Leaving this page does not end it.', '호스트 사용자 권한으로 실행합니다. 앱 자체 명령과 승인을 사용하며 화면을 나가도 종료되지 않습니다.')))));
     },
     drawn(main) {
       side.drawn(main);
       const ref = live()?.reference;
-      if (ref && !side.error && tried !== ref) connect(ref);
+      // A press of the user may ask the provider for the plan; coming back to a page may not.
+      if (ref && !side.error && tried !== ref) connect(ref, program !== 'shell' && navigator.userActivation?.isActive === true);
     },
   };
 }
@@ -982,6 +554,7 @@ export class Console {
       }
       this.unmount();
       this.expanded = false;
+      if (cliNames.has(this.tab)) this.app = undefined;
     }
     if (tab === "viewer" && this.tab !== tab) this.previous = this.tab;
     this.open = true;
@@ -1378,8 +951,15 @@ export class Console {
     }
   }
 
+  /// A message of the box that the terminal did not take for sure is its draft again.
+  giveBack() {
+    if (this.message) this.returned?.(this.message);
+    this.message = null;
+  }
+
   notSent() {
     this.keys = ""; this.insert = null;
+    this.giveBack();
     this.pasteHint(tr("Your last input was not sent before you left.", "나가기 전 마지막 입력은 전송되지 않았습니다."));
   }
 
@@ -1429,9 +1009,9 @@ export class Console {
     const cliSlot = panel && panel.querySelector('[data-slot="cli"]');
     if (cliSlot && this.allowed && this.id) {
       const tab = this.tab;
-      this.cli ??= cliChat(this.id, this.teamSession, tab, () => this.open && this.allowed && this.tab === tab, this.compose, this);
+      this.cli ??= appPane(this.id, tab, isReference(this.app) ? this.app : null, () => this.open && this.allowed && this.tab === tab, this);
       if (cliSlot.firstChild !== this.cli.node) cliSlot.replaceChildren(this.cli.node);
-      this.cli.sync?.();
+      this.cli.sync();
     }
     const inspectionSlot = panel && panel.querySelector('[data-slot="inspection"]');
     if (inspectionSlot) {
@@ -1522,8 +1102,9 @@ export class Console {
     import("./terminal.js").then(({ mount }) => {
       if (slot !== this.slot || !slot.isConnected) return;
       this.display = mount(slot, (data, paste) => this.type(data, paste), (cols, rows) => {
+        this.fits = { cols, rows };
         if (this.frame?.cols === cols && this.frame?.rows === rows && !this.flight) { this.size = null; return; }
-        this.size = { cols, rows };
+        this.size = this.fits;
         this.schedule();
       }, (message) => this.pasteHint(message), (lines, x, y) => this.scroll(lines, x, y));
       if (this.frame) this.display.paint(this.frame);
@@ -1533,7 +1114,7 @@ export class Console {
 
   // The live screen is a snapshot, not an append-only stream. Read tmux history only on demand.
   async scroll(lines, x, y) {
-    if (this.program || !this.frame || this.error || this.busy || !this.allowed || !visible() || this.tab !== "terminal") return;
+    if (!this.frame || this.error || this.busy || !this.allowed || !visible() || this.tab !== "terminal") return;
     if (this.frame.mouse || this.frame.alternate) {
       // Batch trackpad bursts without resetting the timer for every pixel.
       const pending = this.wheel?.lines ?? 0;
@@ -1595,6 +1176,7 @@ export class Console {
     this.passing = false;
     this.keys = "";
     clearTimeout(this.timer);
+    this.giveBack();
     this.draw();
   }
 
@@ -1613,6 +1195,8 @@ export class Console {
       this.keys += data;
     }
     if (this.hint) this.pasteHint(null);
+    // The device that types has the size, when another one took it meanwhile.
+    if (this.fits && this.frame && (this.frame.cols !== this.fits.cols || this.frame.rows !== this.fits.rows)) this.size = this.fits;
     this.typed = Date.now();
     this.idle = 0;
     if (empty) this.schedule();
@@ -1634,7 +1218,7 @@ export class Console {
     let value = { action: "view", pane };
     // A drag gives size after size: keys that wait take every other turn.
     if (!this.error && this.size && !((this.keys || this.insert) && this.sized)) {
-      value = { action: "resize", pane, seq, ...this.size };
+      value = { action: "resize", pane, ...this.size };
       this.size = null;
     } else if (!this.error && this.insert?.at === 0) {
       value = { action: "paste", pane, seq, data: this.insert.data };
@@ -1649,18 +1233,21 @@ export class Console {
       if (this.frame?.mouse || this.frame?.alternate) value = { action: "scroll", pane, seq, ...this.wheel };
       this.wheel = null;
     }
-    const writing = value.action !== "view";
-    if (writing) {
+    const sizing = value.action === "resize", writing = !sizing && value.action !== "view";
+    if (writing || sizing) {
       this.wrote = performance.now();
-      this.sized = value.action === "resize";
+      this.sized = sizing;
     }
     const retry = this.error;
     // The number of a write is kept also when another shell was chosen before its answer: this one is closed by it.
     return this.request(() => this.say(value).then((reply) => { if (writing && reply.seq === seq + 1) current.seq = reply.seq; return reply; }), (reply) => {
       if (!validFrame(reply) || reply.program !== (this.program ?? 'shell')) return this.warn(tr("Invalid terminal frame.", "터미널 화면 데이터가 올바르지 않습니다."));
       this.missed = 0;
-      if ((!retry || this.passing) && reply.seq !== seq + Number(writing)) return this.warn(tr("The terminal changed elsewhere. Check it before typing.", "다른 곳에서 터미널이 바뀌었습니다. 입력하기 전에 확인하세요."));
+      // A look shows what another device did there. Only a write must be the next one.
+      if (writing && reply.seq !== seq + 1) return this.warn(tr("The terminal changed elsewhere. Check it before typing.", "다른 곳에서 터미널이 바뀌었습니다. 입력하기 전에 확인하세요."));
       current.seq = reply.seq;
+      // One of the box that arrived is not given back to it.
+      if (writing && this.message && value.data?.includes(this.message)) this.message = null;
       if (this.tab !== "terminal" || !visible()) return;
       this.frame = reply;
       const changed = this.display?.paint(reply);
@@ -1673,6 +1260,7 @@ export class Console {
       if (retry) { this.error = null; this.draw(); if (acknowledged) this.display?.focus(); }
     }, (e) => {
       if (e.status === 404) {
+        this.giveBack();
         this.forget(); // Refresh the live shell list, never replace an exited process automatically.
         if (this.program) refresh('/overview');
         this.hint = tr("That shell has ended.", "그 셸은 끝났습니다.");
@@ -1680,6 +1268,20 @@ export class Console {
       } else if (e.status === 403) {
         this.forget();
         this.warn(tr("Terminal access is no longer available.", "터미널 권한이 더 이상 없습니다."));
+      }
+      // By these two the server says that nothing of it was sent. What waited behind it goes
+      // neither: an Enter without its message would answer whatever the screen asks.
+      else if ((writing || sizing) && e.kind === 'busy' && !(this.insert && value.action === 'paste')) {
+        if (value.action === 'paste') this.insert = { data:value.data, at:0 };
+        else if (value.action === 'type') { this.keys = value.data + this.keys; if (this.insert) this.insert.at += value.data.length; }
+        else if (sizing) this.size ??= { cols:value.cols, rows:value.rows };
+        this.idle = 1;
+      } else if (e.kind === 'moved') {
+        const lost = [value.data, this.insert?.data, this.keys].filter(Boolean).join('');
+        this.keys = ''; this.insert = null;
+        if (!lost) return;
+        this.giveBack();
+        this.pasteHint(tr("Another device typed here first, so your input was not sent.", "다른 기기에서 먼저 입력해 이 입력은 보내지 않았습니다."));
       }
       // A look that failed leaves nothing uncertain: the next one settles it.
       else if (!writing && (!retry || this.passing)) {

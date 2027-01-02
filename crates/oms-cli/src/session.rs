@@ -197,10 +197,9 @@ pub fn account(id: &str, open: &Open, args: &[OsString]) -> Failure {
             }
             cli.envs(billing::login_env(&login, |name| std::env::var(name).ok()));
             cli.args(args);
-            // AGY reports disabled overage on the assumption that the run passes this setting.
             #[cfg(feature = "web")]
-            if open.web_pane && login.kind == Kind::Agy {
-                cli.args(["--settings", r#"{"useG1Credits":false}"#]);
+            if open.web_pane {
+                cli.args(crate::web::app_args(login.kind));
             }
             if alone && login.kind == Kind::Pi {
                 cli.arg("-e").arg(extension(&paths)?);
@@ -403,13 +402,17 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Whether a tmux socket is that of our server, as `tmux()` reaches it.
-pub fn is_ours(socket: &Path) -> bool {
+/// Where tmux has the sockets of this user.
+pub fn sockets() -> std::path::PathBuf {
     let dir = std::env::var_os("TMUX_TMPDIR").filter(|d| !d.is_empty());
     let dir = Path::new(dir.as_deref().unwrap_or(OsStr::new("/tmp")));
-    let ours = dir.join(format!("tmux-{}", rustix::process::getuid().as_raw()));
+    dir.join(format!("tmux-{}", rustix::process::getuid().as_raw()))
+}
+
+/// Whether a tmux socket is that of our server, as `tmux()` reaches it.
+pub fn is_ours(socket: &Path) -> bool {
     let real = |p: &Path| std::fs::canonicalize(p).ok();
-    real(&ours.join("oms")).is_some_and(|o| real(socket) == Some(o))
+    real(&sockets().join("oms")).is_some_and(|o| real(socket) == Some(o))
 }
 
 fn in_our_tmux() -> bool {

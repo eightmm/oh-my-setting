@@ -369,6 +369,13 @@ export class Box {
   get unsaved() { return memoryOnly.has(this.r); }
 
   get r() { return record(this.key); }
+
+  /// The same box under another key, with what is written in it unless there is something there.
+  rename(key) {
+    if (key === this.key || this.adding) return;
+    if (hasDraft(this.key) && !hasDraft(key)) { kept.set(key, kept.get(this.key)); kept.delete(this.key); }
+    this.key = key;
+  }
   staleDraft(boot) {
     const { bound } = this.r;
     return !!bound && bound.boot !== boot && hasDraft(this.key);
@@ -763,7 +770,7 @@ export class Box {
         h("div.lead", { "data-key": "lead" }, this.twice && h("label.add", { title: tr("Add files or pictures · files up to 8 MiB", "파일·사진 첨부 · 파일당 최대 8 MiB") }, icon('attach'),
           h("input", { type: "file", multiple: true, "aria-label": tr("Add files or pictures", "파일·사진 첨부"), disabled: !canAdd,
             onchange: (e) => { this.add(e.target.files); e.target.value = ""; } }))),
-        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, disabled: Boolean(this.preview && off), readonly: Boolean(way || this.enqueuing || (this.target && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
+        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way || this.enqueuing || ((this.target || this.preview) && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
           "aria-description": this.twice ? tr("Enter sends. Ctrl+Enter or Shift+Enter adds a new line.", "Enter로 전송합니다. Ctrl+Enter나 Shift+Enter로 줄을 바꿉니다.") : null,
           oninput: (e) => {
             const { r } = this;

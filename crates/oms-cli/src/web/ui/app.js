@@ -10,7 +10,7 @@ import { broke, canName, cliNames, keepCollapsedProjects, mark, note, quickSwitc
 import * as box from "./box.js";
 import { appearance, clearIndex, forgetShelf, keepShelf, pinned, preferences, readingLimit, remember, saveIndex, sheet, tool, tr } from "./desk.js";
 import { archive, clearBoardPosts, nativeMenu, clearSplits, detachSaved, detachTarget, joinSessions, savedGroups, splitLayouts } from "./workspace.js";
-import { clearReading, keepPanel, nativeSession, resources, closeApp, visibleTerminals, savedChatTools, webPrograms, webSession } from "./console.js";
+import { appPage, apps, clearReading, endApp, isReference, keepPanel, nativeSession, resources, savedChatTools } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
 import { checkDue, clearChecks, clusters } from "./computers.js";
@@ -143,10 +143,7 @@ function sessionMenu(s, label, trigger, cli = null) {
         dialog.close(); switcher?.hidePopover();
         sidebarRow(member)?.querySelector('a.proj-session')?.click();
       }),
-      tool([icon('power'), cli.chat ? tr('Close session') : tr('Hide terminal', '터미널 숨기기')], () => {
-        dialog.close(); switcher?.hidePopover(); cli.close();
-      })),
-    note('quiet', tr('Running tasks will continue.', '실행 중인 작업은 계속됩니다.')))
+      tool([icon('power'), tr('End…', '끝내기…')], () => { dialog.close(); switcher?.hidePopover(); cli(); })))
     : sheet("Session actions", h("p.session-label", null, label),
     h('small.session-identity', null, [s.pid && `PID ${s.pid}`, s.model].filter(Boolean).join(' · ')),
     h("div.session-options", null,
@@ -204,11 +201,9 @@ function followJournal([name, id], sameRun) {
   journalVisit = detail ? history.state?.journal : undefined;
 }
 
-addEventListener('oms-cli-sessions', () => draw(true));
-
 function make([name, id, tab, owner], intent) {
-  if (name === 'cli' && /^p[0-9a-f]{8}$/.test(id) && cliNames.has(tab)) return nativeSession(id, tab, draw);
-  if (name === 'chat' && /^p[0-9a-f]{8}$/.test(id) && cliNames.has(tab) && (!owner || owner.length <= 300)) return webSession(id, tab, owner || null);
+  if (name === 'cli' && /^p[0-9a-f]{8}$/.test(id) && tab === 'shell' && isReference(owner)) return nativeSession(id, tab, draw, owner);
+  if (name === 'chat' && /^p[0-9a-f]{8}$/.test(id) && cliNames.has(tab)) return appPage(id, tab, owner === 'new' || isReference(owner) ? owner : null);
   if (name === "change" && tab) return change(id, tab, draw, visitSession);
   if (name === "run" && id) return runView(id, tab, draw, undefined, visitSession);
   if (name === "session" && id) return talk(id, draw, intent?.id === id ? intent : null, visitSession);
@@ -423,7 +418,7 @@ function leave(ended) {
   recent = [];
   journalVisit = undefined;
   listFilters.clear();
-  clearReading(ended); // Closing a conversation may have saved a reading position.
+  clearReading(); // Closing a conversation may have saved a reading position.
   view = null;
   here = null;
   forget();
@@ -705,14 +700,10 @@ function frame() {
   const sessions = use("/sessions").data?.sessions ?? [];
   const taken = new Set(), panes = new Set(), sharedIds = new Set(), nested = new Map(), shared = [];
   const activeRows = [], groupedApps = new Set();
-  function appMenu(app, trigger, label, detach) {
-    sessionMenu(null, label, trigger, {chat:app.chat, close() {
-      if (detach && !detach()) return;
-      closeApp(app);
-      const href = app.chat ? to.chat(app.project, app.program, app.session) : to.cli(app.project, app.program);
-      if (location.hash === href) location.hash = to.project(app.project);
-      draw(true);
-    }});
+  function appMenu(app, trigger, label) {
+    sessionMenu(null, label, trigger, () => endApp(app, () => {
+      if (location.hash === to.chat(app.project, app.program, app.reference)) location.hash = to.project(app.project);
+    }));
   }
   appMenu.id = menuFor;
   const group = view.splitGroup?.(over?.projects, (s, active, pane) => {
@@ -721,7 +712,7 @@ function frame() {
     const live = sessions.find((r) => !r.twice && r.id === s.id && r.boot === s.boot && r.project_id === s.project_id && r.directory === s.directory);
     if (live) panes.add(live);
     return sessionItem(live ?? s, null, active, false, pane.draft || (!view.companion(s.id) && hasDraft(s.id)), live && menu, pane);
-  }, app => groupedApps.add(to.chat(app.project, app.program, app.session)), appMenu);
+  }, app => groupedApps.add(app.reference), appMenu);
   const place = (box, owners, rows) => {
     const id = owners[0];
     if (id && owners.every(owner => owner === id) && over?.projects?.some((p) => p.id === id)) {
@@ -738,18 +729,16 @@ function frame() {
     else location.hash = to.session(primary.id);
   };
   const savedItem = (s, pane) => sessionItem(s, null, here[0] === "session" && here[1] === s.id, false, hasDraft(s.id), menu, pane);
-  const programs = over?.terminal ? webPrograms() : [];
-  const include = a => {
-    const href = to.chat(a.project, a.program, a.session);
-    if (groupedApps.has(href) || !programs.some(p => p.project === a.project && p.program === a.program && p.session === a.session)) return false;
-    groupedApps.add(href); return true;
+  const include = app => {
+    if (groupedApps.has(app.reference)) return false;
+    groupedApps.add(app.reference); return true;
   };
   for (const { box, rows, owners } of savedGroups(sessions, over?.projects, taken, resume, draw, savedItem, savedChatTools, include, appMenu)) {
     for (const s of rows) if (s) panes.add(s);
     place(box, owners, rows);
   }
   const projects = sidebar(over?.projects, selected ? selected.project_id : inside(), ['session', 'chat', 'cli'].includes(here[0]), selected?.id ?? (here[0] === "session" ? here[1] : null),
-    { start: addSession, programs: over?.terminal ? [...programs.filter(a => !groupedApps.has(to.chat(a.project, a.program, a.session))), ...visibleTerminals(over.programs)] : [], appMenu, busy: creation.busy, hasDraft, sessionMenu: menu, nested, panes, sharedIds, jump, redraw: () => draw(true) });
+    { start: addSession, programs: apps().filter(a => !groupedApps.has(a.reference)), appMenu, busy: creation.busy, hasDraft, sessionMenu: menu, nested, panes, sharedIds, jump, redraw: () => draw(true) });
   projects.id = "switcher";
   projects.prepend(...shared);
   if (compact.matches) {
@@ -1011,6 +1000,7 @@ listenLive((name, e) => {
     if (name === "run" && !e.project_id) later ??= setTimeout(() => { later = null; if (seen()) refreshShown((path) => SNAPSHOT.test(path)); }, 5000);
   } else {
     if (name === "sessions") refresh("/sessions");
+    if (name === "apps") return void refresh("/overview");
     if (name !== "state") view?.event?.(name, e);
   }
   draw();

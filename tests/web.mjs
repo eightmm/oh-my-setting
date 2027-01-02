@@ -1243,7 +1243,7 @@ test("a notice speaks the language of the page", async () => {
     // A reason of the server keeps the number in it; an unknown one stays as it came.
     assert.equal(desk.reason("Pi (PID 4242) did not answer"), "Pi(PID 4242)가 응답하지 않았습니다");
     assert.match(desk.reason("`pi` is not in the PATH that `oms web` was started with"), /PATH에 `pi`가 없습니다$/);
-    for (const text of ["the Pi extension is not installed; run scripts/install.sh", "12 terminals are open; exit one of them first", "Turn changed. Reopen the queue."]) assert.match(desk.reason(text), /[가-힣]/);
+    for (const text of ["the Pi extension is not installed; run scripts/install.sh", "48 terminals are open; exit one of them first", "Turn changed. Reopen the queue."]) assert.match(desk.reason(text), /[가-힣]/);
     const terminal = readFileSync(new URL("../crates/oms-cli/src/web/console.rs", import.meta.url), "utf8");
     const refusals = [...terminal.matchAll(/\bconflict\(\s*"([^"]+)"/g)].map((m) => m[1]);
     assert.ok(refusals.length > 10);
@@ -3646,7 +3646,7 @@ function panel(t, project = "p1", allowed = true) {
     if (state.down) throw new TypeError("no server");
     if (path === "/gpu") return { state: "none", cards: [] };
     if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
-    if (["type", "paste", "resize"].includes(sent.at(-1)?.action)) state.seq++;
+    if (["type", "paste"].includes(sent.at(-1)?.action)) state.seq++;
     const req = sent.at(-1);
     if (req?.action === "shells") return { result: "ok", shells: state.shells ?? [] };
     if (req?.action === "close") return { result: "closed", pane: req.pane };
@@ -3846,9 +3846,9 @@ test("choosing Terminal opens a shell without a second click or a modal, avoids 
   await view.read();
   assert.deepEqual([sent[1], ...sent.slice(before)].map(({ path, headers, ...body }) => body), [
     { action: "open", program: "shell", slot: 1 },
-    { action: "resize", cols: 110, rows: 30, pane: "%1", seq: 0 },
-    { action: "type", data: "ls한", pane: "%1", seq: 1 },
-    { action: "type", data: "\x1b[A\r", pane: "%1", seq: 2 },
+    { action: "resize", cols: 110, rows: 30, pane: "%1" },
+    { action: "type", data: "ls한", pane: "%1", seq: 0 },
+    { action: "type", data: "\x1b[A\r", pane: "%1", seq: 1 },
   ]);
   assert.equal(sent[0].path, "/projects/p1/terminal");
   assert.equal(view.keys, "");

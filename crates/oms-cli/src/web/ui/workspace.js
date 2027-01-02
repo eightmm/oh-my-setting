@@ -4,6 +4,7 @@ import { h, icon, stamp, clean, morph, tabKeys, apart } from "./dom.js";
 import { act, get, MESSAGE } from "./api.js";
 import { sheet, keeps, keepArrow, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
 import { held, named } from "./shown.js";
+import { appAt } from "./console.js";
 import { cliItem, cliNames, goalTime, quickList, sameSession, sessionGlyph, sessionState, stateLabel, tell, to } from "./parts.js";
 
 // The project board spans web panes of one login; the Pi folder feed has a different audience.
@@ -573,19 +574,12 @@ export function* savedGroups(sessions, projects, taken, resume, redraw, item, sa
     for (const tool of tools ?? []) {
       const s = rows.find(s => s && s.id === tool?.id);
       if (!s || !cliNames.has(tool.tab)) continue;
-      const app = {project:s.project_id, session:s.id, program:tool.tab, chat:true};
-      if (!include(app)) continue;
+      const app = appAt(s.project_id, tool.tab, tool.app) ?? {project:s.project_id, program:tool.tab};
+      if (app.reference && !include(app)) continue;
       extra.push(cliItem(app, rows.length + extra.length + 1, () => {
         for (const t of tools) if (t) t.active = t === tool;
         open(s);
-      }, false, null, appMenu, () => {
-        const group = membership(s.id);
-        if (group?.tools === tools) {
-          group.tools = tools.filter(t => t !== tool);
-          saveGroups();
-        }
-        return true;
-      }));
+      }, false, appMenu));
     }
     return extra;
   }
@@ -657,9 +651,12 @@ export function conversationPicker(source, { sessions, project, valid, add, full
 export function nativeMenu(project, pi) {
   const dialog = sheet(tr('Open session', '세션 열기'), h('div.desk-list', null,
     pi && rawTool('Pi', () => { dialog.close(); pi(); }),
-    [...cliNames].map(([program, name]) => rawTool(name, () => {
-      dialog.close(); location.hash = to.chat(project, program);
-    }))));
+    [...cliNames].map(([program, name]) => {
+      const go = wanted => () => { dialog.close(); location.hash = to.chat(project, program, wanted); };
+      const runs = appAt(project, program);
+      return [rawTool(runs ? [name, h('small.quiet', null, ' · ', runs.title || tr('open', '열려 있음'))] : name, go(runs?.reference)),
+        runs && rawTool(tr(`Another ${name}`, `${name} 새로 열기`), go('new'))];
+    })));
 }
 
 export function addPane(s, { project, allowed, valid, panel, conversations, actions, board, partial, full }) {
@@ -761,9 +758,10 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   // Store presentation only, never a shell handle, a file, a run or a query.
   function keepTools() {
     if (mounting || !open()) return;
-    // Never restore an inspection, document or live shell from layout metadata.
+    // Never restore an inspection, document or live shell from layout metadata. The name of an
+    // app is no handle for input; with it the pane does not take up another one of its kind.
     const entries = toolPanes().filter(p => p.side.open).map(({ side, source, key }) => ({
-      id:source.s.id, tab:side.savedTab, viewer:side.tab === 'viewer', active:focus === key, pinned:!!side.pinned,
+      id:source.s.id, tab:side.savedTab, app:cliNames.has(side.tab) ? side.app : undefined, viewer:side.tab === 'viewer', active:focus === key, pinned:!!side.pinned,
       bottom:side.tab === 'terminal' && !!side.bottom, height:side.trayHeight
     }));
     if (count() === 1) {
@@ -796,7 +794,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     }
     return true;
   }
-  function showTool(source, tab, file, follow = false, restore = false, adopt) {
+  function showTool(source, tab, file, follow = false, restore = false, adopt, app) {
     if (!open() || !source || !panels.has(source.s.id)) return;
     // Restoring a CLI mounts only its frame until render() has checked the current login and session.
     if (!adopt && ((!restore && cliNames.has(tab)) || ["terminal", "review", "files"].includes(tab)) && !primary.allowed(source.s) && !(restore && primary.unsure())) return;
@@ -806,6 +804,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (!follow) grid.classList.remove("focused");
     if (!panels.has(utility)) {
       const side = adopt ?? primary.console(), s = source.s;
+      if (app) side.app = app;
       const node = h("section.split-pane.split-tool", { 'data-tool':tab }), host = h("div.with-console");
       const button = rawTool("", () => arrange(utility));
       const enter = () => { if (open() && focus !== utility && panels.get(utility)?.node === node) choose(utility); };
@@ -1630,10 +1629,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       const tools = toolPanes().filter(p => cliNames.has(p.side.tab) && primary.allowed(p.source.s));
       if (chats().length < 2 && !tools.length) return null;
       const extra = tools.map(({source, side, key}, i) => {
-        const app = {program:side.tab, session:source.s.id, project:source.s.project_id, chat:true};
-        include?.(app);
-        return cliItem(app, chats().length + i + 1, () => jumpTo(key), focus === key, null, appMenu,
-          () => panels.get(key)?.side === side && dropTool(key));
+        const app = appAt(source.s.project_id, side.tab, side.cli?.reference() ?? side.app) ?? {program:side.tab, project:source.s.project_id};
+        if (app.reference) include?.(app);
+        return cliItem(app, chats().length + i + 1, () => jumpTo(key), focus === key, appMenu);
       });
       return groupBox(chats().map((p) => p.s), projects, (s, i, project) => {
         const { tab, view } = panels.get(s.id);
@@ -1682,6 +1680,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       if (focus !== current.id && (peer || primary.restore)) land = focus;
       if (primary.initialTool) {
         const tool = primary.initialTool;
+        tool.app = stored?.tools?.find?.(t => t?.tab === tool.tab)?.app;
         showTool(panels.get(current.id), tool.tab, null, false, true, tool);
         panels.get(toolKey(tool.tab))?.render();
       }
@@ -1693,7 +1692,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         const tab = (cliNames.has(panel.tab) && owner.s.project_id) || (panel.tab === 'terminal' && (primary.allowed(owner.s) || primary.unsure())) ? panel.tab
           : panel.tab === 'agents' || !owner.s.project_id ? 'agents' : 'project';
         if (panels.has(toolKey(tab))) continue;
-        const side = showTool(owner, tab, null, true, true);
+        const side = showTool(owner, tab, null, true, true, null, panel.app);
         if (side) {
           side.pinned = panel.pinned === true;
           side.bottom = panel.bottom === true;

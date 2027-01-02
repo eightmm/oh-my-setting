@@ -454,7 +454,7 @@ impl Act {
             Self::Terminal(what) => json!({"act": "terminal", "what": match what {
                 console::Action::Open { .. } => "open",
                 console::Action::Attach { .. } => "attach",
-                console::Action::Close { .. } => "close",
+                console::Action::Close { .. } | console::Action::End { .. } => "close",
                 console::Action::Paste { .. } => "paste",
                 // Not logged.
                 _ => "look or type",

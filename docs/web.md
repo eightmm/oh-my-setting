@@ -58,71 +58,40 @@ criteria keeps its first check, which the preview shows. Neither
 running nor continuing applies the result. A failed run may have a partial
 patch; inspect it rather than silently starting over.
 
-### Native CLI sessions and the project board
+### Claude Code, Codex and Antigravity as sessions
 
-With terminal access, **＋** beside a project or **CLI chat** on its page opens a web chat
-for Claude Code, Codex or Antigravity. Its sidebar entry returns to that chat in this tab.
-**Claude Code** opens the interactive CLI inside the pane. Click **Start Claude Code**
-once. This runs with your host permissions in the project itself, not in an isolated
-patch workspace. Check the active prompt before sending; the composer types into that
-very screen and presses Enter, including during a turn. Click the terminal itself to type
-directly or use the shortcut keys below it. Claude handles `/`, `/model`, `/context`,
-`/effort`, approvals, queued messages and interruptions. No web prompt wrapper or
-second worker is involved. The microphone edits the draft; file attachments are local
-references. Multi-line pastes require bracketed paste. Previous direct tasks are links
-in the title menu, not imported into Claude. All views of one project and web login
-share the same Claude terminal. To end the process, use `/exit` in Claude.
-Use **… → Close session** on a sidebar chat to close its pane or leave the standalone chat. This doesn't
-cancel a run. Opening the same app from the same parent restores its receipts in this tab.
-For existing interactive terminals the sidebar control only hides the entry, not the process.
-One live session per program, project and web login appears below the project. Switching
-pages reconnects to that exact running program without replaying input. Exit in the CLI
-to end it. The sidebar is not a history of external sessions or previous web logins.
+With terminal access, **＋** beside a project opens Claude Code, Codex or Antigravity. Press
+**Start** once: the installed app itself runs in the project with your host permissions, not in an
+isolated copy. It edits files directly and asks for approval on its own screen. For an isolated
+patch use **Direct task…** instead. The box below types what you write into the app and presses
+Enter, also during a turn, so look at the screen first when it asks something. Every command of the
+app works as in a terminal: `/model`, `/effort`, `/goal`, skills and plugins. Click the screen to
+type directly, or use the keys above the box. <kbd>Ctrl</kbd> + <kbd>`</kbd> goes from the screen to the box and back. A message of several lines arrives as one message.
+Opening a page starts nothing, and only the press of **Start** asks for the plan.
 
-**Project board** shares notes across Pi and CLI views of one project in the same
-terminal-authorized web login. Refresh to see updates. A target is a public label, not
-an inbox or notification. Copy into a native CLI manually, or add quoted text to a
-chat draft and review it before sending. Notes are untrusted. They expire after 30 minutes
-and do not survive server restart. Up to 40 notes or 1 MiB per board; 256 KiB per note.
+Each app that runs is a session in the sidebar, with its title and whether it works, waits for you
+or is idle. This is only what the app says of itself: Codex in the title of its terminal, Claude Code
+in the title and its own session file, Antigravity by the title command that OMS gives it at the
+start. Antigravity names no session, so the first message from the web since the server began stands for the title. What an
+app does not say is **unknown**. `claude`, `codex` or `agy` that you start by hand in a web shell is
+listed too and leads to that shell. Apps in other terminals of the host are not.
+
+Every login of yours with terminal access sees the same terminals: start at the desk and go on
+on the phone. Both may type. If an app already runs, its name opens that one; **Another …** in
+the menu of the title starts a second. Apps and shells go on when the web server restarts, and the next
+server finds them by itself; log in with terminal access again to see them. **… → End…** ends
+an app after you confirm, as does its own quit command. Closing a pane or the page ends nothing.
+
+Files and pictures go along as local paths, up to six. The app opens them by its own rules. What is written in
+the box is kept in memory only, and the browser asks before it goes with the page.
+
+With **＋ → Codex** and so on in a conversation of Pi, the app stands beside it, and the
+sidebar shows both in one split group.
+
+**Project board** shares notes across Pi and these apps in the same web login. Refresh to see
+updates. A target is a public label, not an inbox or notification. Notes are untrusted. They expire
+after 30 minutes and do not survive a server restart. Up to 40 notes or 1 MiB per board; 256 KiB per note.
 This is separate from the Pi folder feed.
-
-### Codex and Antigravity conversations beside Pi
-
-Click the model or enter `/model` to select an available model and supported effort.
-`/effort` opens the same picker. Type `/` for a searchable list. Use ↑/↓ and Enter to choose,
-Tab to fill in the name or Escape to dismiss. Web actions include `/help`, `/new`, `/clear`,
-`/copy`, `/voice`, `/board`, `/usage`, `/status` and `/diff`. Status and diff open the latest
-OMS run and changes. Usage opens the OMS usage page. Entries marked **CLI reference** come
-from the public [Codex](https://developers.openai.com/codex/cli/slash-commands) and
-[Antigravity](https://antigravity.google/docs/slash-commands/) references. They aren't an
-inventory of installed plugins or user skills. Interactive commands such as `/goal` stay
-in the draft with a docs link: the job runner does not provide an interactive command prompt.
-
-For Claude, use the installed CLI's own `/ultracode` command where available.
-Workflows can use more of your plan. For an isolated Claude patch use **Direct task…** instead.
-
-Direct prompts accept up to 256 KiB of UTF-8 text;
-providers can have smaller context budgets. The composer uses the same browser dictation,
-clipboard, file picker, drop target and attachment tray as Pi. At preview, OMS validates
-up to six upload receipts and adds local file references to the request. The CLI receives
-paths, **not** inline image inputs. Tool access, the sandbox and model support determine
-whether it can read them. File names and references can appear in the task history.
-
-With the same terminal grant, choose **＋ → Codex** or **Antigravity** in a
-project chat. Select the pane in the sidebar split group to focus it in place. This is
-separate from a project-level chat. These two chats request write-capable isolated jobs.
-Use **Review and apply changes** on the answer to inspect the patch and choose what to apply.
-Older read-only runs cannot be resumed as writers; quote the previous reply into the draft
-if needed. Opening a pane doesn't start a CLI. Type a question
-and press Enter or click **Send** once. Shift+Enter adds a line. The chat checks the
-login, selected model and upload receipts before starting, without a second confirmation. If that login isn't eligible, use **Direct task…** to choose a different
-account explicitly. The panes use the direct-run API, not a terminal emulator or Pi's model.
-
-Expand the command and file counts above the Markdown result for reported progress and tools from the latest 100 events. While active, Pi previews running commands and paths. CLI panes label the latest reported tool or phase, not an inferred running command. Thinking is a phase signal only. The stop button requests cancellation of that run after confirmation. This is not a token stream or private reasoning. **Run
-details** opens the full run controls, including cancellation and patch review. After success the
-next preview requests continuation on that same login, subject to the rules above. **New chat**
-starts a separate thread without deleting any run. **Add to Pi draft** adds the available report if it fits the Pi draft;
-it does not send a message. The Pi draft and each CLI input are independent.
 
 Closing a pane does not cancel its run. This browser tab can restore the last eight run references
 per conversation on reload (up to 24 conversations). It does not save prompt text, output, login
@@ -1157,14 +1126,14 @@ restart without `--owner-terminal`.
 Click **Terminal**, enter `/terminal` or press <kbd>Ctrl</kbd> + <kbd>`</kbd> in a conversation to go straight to a shell.
 The same shortcut hides a connected terminal without ending the shell and returns focus to your draft. Switching back from another
 tab keeps your selected shell. Reopening the panel connects to the first live shell for this
-project and login, or starts one if there is none. Click **+** for another independent shell
+project, or starts one if there is none. Click **+** for another independent shell
 and switch with the numbered tabs. Leave the terminal open when switching conversations in the same browser tab.
 Returning to the same Pi session checks the live shell list and reconnects to the exact shell you left,
 without replaying input or taking keyboard focus. It never substitutes a new shell in the same slot.
 Reloading the same tab also resumes the previously connected shell. A hint in tab storage
 contains only the project, conversation, Pi boot and a partial shell ID, never input or screen contents.
-The login must still have terminal access and exactly one live shell must match. If the server has
-restarted and lists no shells, the empty tile closes instead of occupying workspace or starting a process.
+The login must still have terminal access and exactly one live shell must match. If that shell has
+ended, the empty tile closes instead of occupying workspace or starting a process.
 Use **＋ → Terminal** to start a new shell. Logging out clears the hints.
 
 The single header row keeps the shell tabs, **+**, **Terminal settings** (sliders), expand and close together.
@@ -1219,12 +1188,11 @@ IME and rendering, loaded only once a terminal opens. `python3 scripts/vendor-xt
 reproduces it from the pinned npm archive, using CSSOM instead of inline styles for the strict
 content security policy. The browser does not fetch scripts or fonts from a CDN.
 
-Closing the panel leaves the work running. Select the same shell in the same project and
-login to resume it. Type `exit` at the shell prompt to remove its tab. Each shell uses a
+Closing the panel leaves the work running. Select the same shell in the same project to resume it,
+from any login with terminal access, also after a restart of the web server. Type `exit` at the shell prompt to remove its tab. Each shell uses a
 separate tmux server, never one of your
-existing sessions. Use `exit` or the CLI's quit command **before logging out**. The host can
-still attach with the command shown in the panel; later logins cannot reclaim it from the web.
-Up to 12 live terminals per web server. A new shell starts interactive Bash with the
+existing sessions. Logging out ends none. The host can also attach with the command shown in the panel.
+Up to 48 live terminals per web server. A new shell starts interactive Bash with the
 user's login profile, or with `.bashrc` when there is no profile. As in a normal login,
 the profile must source `.bashrc` for its aliases to apply. Reconnecting does not rerun
 startup files. `HISTFILE` starts as `/dev/null`; startup files may override it and

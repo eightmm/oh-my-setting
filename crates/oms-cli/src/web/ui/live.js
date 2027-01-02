@@ -66,7 +66,7 @@ function open() {
       timer = setTimeout(open, AGAIN);
     }
   };
-  for (const name of ["run", "output", "gone", "talk", "sessions", "reset"])
+  for (const name of ["run", "output", "gone", "talk", "sessions", "apps", "reset"])
     mine.addEventListener(name, (e) => {
       if (source !== mine) return;
       heard();
