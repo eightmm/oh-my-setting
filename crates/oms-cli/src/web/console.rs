@@ -285,6 +285,7 @@ impl Panes {
                     .to_string();
                 (id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())).then_some(id)
             })
+            .take(1024)
             .collect();
         let mut found = Vec::new();
         for some in ids.chunks(8) {

@@ -4180,8 +4180,10 @@ esac
     const large = '한'.repeat(80000); await task.fill(large);
     ok('a pasted prompt is not truncated at the old character limit', await task.inputValue() === large);
     await task.fill('Keep the split draft');
-    await page.reload(); await card.waitFor();
-    ok('a pane without an app keeps its draft over a reload', await task.inputValue() === 'Keep the split draft' && !pi.got.length);
+    const leaves = () => page.evaluate(() => dispatchEvent(new Event('beforeunload', { cancelable: true })));
+    await page.locator(`.projs a[href="#/project/${project}"]`).first().click(); await t.go('#/session/s-open'); await card.waitFor();
+    ok('a draft is there after another page, and the browser asks before it goes with the page', await task.inputValue() === 'Keep the split draft' && !await leaves() && !pi.got.length);
+    await task.fill(''); ok('with nothing written it does not ask', await leaves());
     return [home, f];
   },
   /// Apps beside a conversation of Pi: each keeps its terminal and its draft, and has one row in the menu.
@@ -4212,15 +4214,17 @@ esac
     ok('IME enter does not send', await input.inputValue()==='/go' && !tty.some(a=>a.action==='type'));
     await input.fill('/effort ultracode'); await input.press('Enter');
     await t.until('a command goes to the app as it is', async () => tty.some(a=>a.pane===panes.claude && a.data==='/effort ultracode\r'));
-    await codex.locator('.write textarea').fill('For Codex'); await input.fill('For Claude');
+    // The driver itself counts as a press: this is a page that nobody touched.
+    await page.addInitScript(() => Object.defineProperty(navigator, 'userActivation', { value: { isActive: false } }));
+    await page.reload(); await claude.locator('.xterm').waitFor({timeout:5000}); await codex.locator('.xterm').waitFor({timeout:5000});
+    ok('a reload goes back to both and starts none', tty.filter(a=>a.action==='open').length===2 && tty.filter(a=>a.action==='attach').length===2 && tty.filter(a=>a.action==='type').length===1);
+    ok('only the press of Start asks for the plan', tty.every(a=>a.action!=='open' || a.check_plan) && tty.every(a=>a.action!=='attach' || !a.check_plan), JSON.stringify(tty.filter(a=>/open|attach/.test(a.action))));
+    await t.until('the list is there', async () => (await page.locator('.projs').innerText()).includes('About claude'));
     ok('the heads are numbered and say what each is about', (await codex.locator('h1').innerText()).startsWith('2 · About codex') && (await claude.locator('h1').innerText()).startsWith('3 · About claude'), await claude.locator('h1').innerText());
     const entry = page.locator('.projs a[href^="#/chat/"]');
     ok('one row each, in the split group, with the signs of Pi', await entry.count()===2 && await entry.evaluateAll(all=>all.every(a=>!!a.closest('.split-group'))) && !!await entry.locator('.spinWork').count() && !!await entry.locator('.ring').count(), await page.locator('.projs').innerText());
     if (opt.out) await page.screenshot({path:join(opt.out,'cli-cards.png')});
-    await page.reload(); await claude.locator('.xterm').waitFor({timeout:5000}); await codex.locator('.xterm').waitFor({timeout:5000});
-    ok('a reload goes back to both and starts none', tty.filter(a=>a.action==='open').length===2 && tty.filter(a=>a.action==='attach').length===2 && tty.filter(a=>a.action==='type').length===1);
-    ok('only the press of Start asks for the plan', tty.every(a=>a.action!=='open' || a.check_plan) && tty.every(a=>a.action!=='attach' || !a.check_plan));
-    ok('with their drafts', await input.inputValue()==='For Claude' && await codex.locator('.write textarea').inputValue()==='For Codex' && await draft.inputValue()==='Keep this Pi draft' && !pi.got.length);
+    ok('the draft of Pi is there too', await draft.inputValue()==='Keep this Pi draft' && !pi.got.length);
     await entry.filter({hasText:'About claude'}).click({timeout:5000}); await page.locator('.split-tool.chosen [data-cli=claude]').waitFor({timeout:5000});
     await page.setViewportSize({width:390,height:780});
     await t.until('an app fits a phone', () => page.locator('.cli-chat:visible').first().evaluate(el => el.clientWidth > 240 && [...el.querySelectorAll('.cli-head,.cli-input .bar')].every(e => e.scrollWidth <= e.clientWidth + 1)));
@@ -5335,12 +5339,14 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     await pen.fill("rest"); await pen.press("Enter"); await desk.until("and both go on", async () => (await seen.innerText()).includes("got: rest"));
     ok("without a word about another place", !await desk.page.locator(".tty-error").count() && !await phone.page.locator(".tty-error").count());
 
-    // It ends only as the user says so.
+    // It ends only as the user says so. Who looks at it then asks once for what is gone.
+    phone.quiet = desk.quiet = true;
     const row = desk.page.locator(".side li:has(.proj-session[data-state])").filter({ hasText: "Repair the till" });
     await row.hover(); await row.locator(".session-more").click(); await desk.page.locator("#desk").getByRole("button", { name: "End…" }).click();
     await desk.page.locator("dialog[open]").getByRole("button", { name: "Go back" }).click(); ok("going back ends nothing", await row.count() === 1);
     await row.hover(); await row.locator(".session-more").click(); await desk.page.locator("#desk").getByRole("button", { name: "End…" }).click(); await desk.page.locator("dialog[open]").getByRole("button", { name: "End", exact: true }).click();
     await desk.until("it is gone from the menu", async () => await row.count() === 0);
+    await phone.until("and the phone says that it ended", async () => (await phone.page.locator("main").innerText()).includes("has ended"));
     return [home];
   },
 

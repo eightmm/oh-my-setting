@@ -1243,7 +1243,7 @@ test("a notice speaks the language of the page", async () => {
     // A reason of the server keeps the number in it; an unknown one stays as it came.
     assert.equal(desk.reason("Pi (PID 4242) did not answer"), "Pi(PID 4242)가 응답하지 않았습니다");
     assert.match(desk.reason("`pi` is not in the PATH that `oms web` was started with"), /PATH에 `pi`가 없습니다$/);
-    for (const text of ["the Pi extension is not installed; run scripts/install.sh", "12 terminals are open; exit one of them first", "Turn changed. Reopen the queue."]) assert.match(desk.reason(text), /[가-힣]/);
+    for (const text of ["the Pi extension is not installed; run scripts/install.sh", "48 terminals are open; exit one of them first", "Turn changed. Reopen the queue."]) assert.match(desk.reason(text), /[가-힣]/);
     const terminal = readFileSync(new URL("../crates/oms-cli/src/web/console.rs", import.meta.url), "utf8");
     const refusals = [...terminal.matchAll(/\bconflict\(\s*"([^"]+)"/g)].map((m) => m[1]);
     assert.ok(refusals.length > 10);

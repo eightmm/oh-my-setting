@@ -539,7 +539,7 @@ const korean = {
   "this terminal login has ended": "터미널 로그인이 끝났습니다. 다시 로그인하세요",
   "check project permissions and `oms status` on the host; a recent subscription with overage off is required": "프로젝트 권한과 서버의 `oms status`를 확인하세요. 최근에 확인된 구독이 있고 추가 과금이 꺼져 있어야 합니다",
   "terminals need tmux; tmux = false turns them off": "터미널에는 tmux가 필요합니다. 설정에 tmux = false가 있으면 꺼집니다",
-  "project or resource settings changed; check the terminal on the host": "프로젝트나 자원 설정이 바뀌었습니다. 서버에서 터미널을 확인하세요",
+  "the project or its settings changed; check the terminal on the host": "프로젝트나 그 설정이 바뀌었습니다. 서버에서 터미널을 확인하세요",
   "project directory unavailable": "프로젝트 폴더를 열 수 없습니다",
   "the directory of this project is not there now": "지금은 이 프로젝트의 폴더가 없습니다",
   "terminal server changed; nothing closed": "터미널 서버가 바뀌어 아무것도 닫지 않았습니다",
