@@ -2732,7 +2732,7 @@ esac
     ok('a matching run link in Changes stays folded', !await edits.locator('details[open]').count());
     if (opt.out) await runs.screenshot({ path: join(opt.out, 'returned-runs.png') });
     for (let i = 0; i < 4; i++) {
-      await page.keyboard.press('Shift+Tab');
+      await page.keyboard.press('Shift+Tab'); await sleep(60);
       ok('reverse tab stays below search controls', await runs.evaluate(j => j.querySelector('a:focus')?.getBoundingClientRect().top >= j.querySelector('.tools').getBoundingClientRect().bottom - 1));
     }
     await runSearch.fill(ids.failed);
@@ -4987,6 +4987,25 @@ esac
       await t.until(`the row at ${y} opens`, () => page.evaluate((href) => location.hash === href && !document.querySelector('main a.row'), href));
       await page.goBack(); await t.until(`Back finds ${y}`, () => page.evaluate((y) => location.hash === '#/inbox' && Math.abs(scrollY - y) < 2, y), 3000);
     }
+    return [home];
+  },
+
+  /// What Tab reaches is in view as a whole. Firefox by itself leaves a row where a part of it shows.
+  async tabbedRows(browser) {
+    const { home, ids } = seeded(); for (let i = 0; i < 16; i++) home.copy(ids.patch, `rtab${i}`, { task: `Change number ${i}` });
+    const code = await home.up(), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code, { viewport: { width: 1280, height: 620 } }), { page } = t;
+    await t.go('#/inbox'); await page.locator('main a.row').nth(15).waitFor();
+    const cut = () => page.evaluate(() => { const r = document.activeElement.getBoundingClientRect(); return document.activeElement.matches('main a.row') ? Math.round(Math.max(0, -r.top, r.bottom - innerHeight)) : null; });
+    for (const key of ['Tab', 'Shift+Tab']) {
+      const cuts = []; for (let i = 0; i < 60 && cuts.length < 14; i++) { await page.keyboard.press(key); await sleep(60); const by = await cut(); if (by !== null) cuts.push(by); }
+      ok(`${key} brings every row into view`, cuts.length > 9 && cuts.every((by) => by < 3), cuts.join());
+    }
+    // Put back without a scroll after the wheel, as a redraw does, the focus does not pull the page to it.
+    await page.keyboard.press('Tab'); await sleep(60); await page.evaluate(() => { const e = document.activeElement; scrollTo(0, scrollY > 300 ? 0 : 600); e.blur(); e.focus({ preventScroll: true }); });
+    const went = await page.evaluate(() => scrollY); await sleep(100); ok('a focus that is put back does not scroll', await page.evaluate(() => scrollY) === went, `${went} ${await page.evaluate(() => scrollY)}`);
+    const row = page.locator('main a.row').nth(6), top = () => row.evaluate((e) => Math.round(e.getBoundingClientRect().top));
+    await row.evaluate((e) => scrollBy(0, e.getBoundingClientRect().bottom - innerHeight - 20)); await sleep(300); const from = await top(); const { x } = await row.boundingBox();
+    await page.mouse.move(x + 40, from + 8); await page.mouse.down(); await sleep(150); ok('and a press moves nothing', await top() === from, `${from} ${await top()}`); await page.mouse.move(2, 2); await page.mouse.up();
     return [home];
   },
 
