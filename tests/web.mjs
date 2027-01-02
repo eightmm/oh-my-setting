@@ -4485,7 +4485,7 @@ test("sidebar session titles avoid raw ids/paths, sanitize text, keep duplicate-
     { id: uuid, pid: 101, project_id: "p1", name: null, terminal: "shop", directory: "/secret/work/shop", state: "busy", last: { text: "Check **deploy** [docs](https://a.example) now", at: 90 } },
     { id: "s-term", pid: 102, project_id: "p1", name: "   ", terminal: "auth-pane", directory: "/secret/work/shop", state: "idle", last: null },
     { id: "s-plain", pid: 103, project_id: "p1", name: null, terminal: "shop", directory: "/secret/work/shop", state: "weird_state", last: null },
-    { id: "s-dirty", pid: 104, project_id: "p1", name: "\x1b[31mhi\x1b[0m\u202e", state: "working", last: { at: 80 } },
+    { id: "s-dirty", pid: 104, project_id: "p1", name: "\x1b[31mhi\x1b[0m\u202e", state: "working", last: { at: 80 }, doing: { name: "bash", args: "command: cargo test\ntimeout: 5" } },
     { id: "dup", pid: 201, project_id: "p1", name: "Shared", state: "working", last: { at: 70 } },
     { id: "dup", pid: 202, project_id: "p1", name: "Shared", state: "working", last: { at: 60 } },
     ...many,
@@ -4505,7 +4505,8 @@ test("sidebar session titles avoid raw ids/paths, sanitize text, keep duplicate-
   assert.doesNotMatch(byHref(uuid)[0].textContent, new RegExp(`${uuid}|/secret/work`));
   assert.equal(byHref("s-term")[0].find("proj-session-title")[0].textContent, "auth-pane");
   assert.equal(byHref("s-plain")[0].find("proj-session-title")[0].textContent, "Conversation");
-  assert.equal(byHref("s-dirty")[0].find("proj-session-title")[0].textContent, "hi<U+202E>");
+  assert.equal(byHref("s-dirty")[0].find("proj-session-title")[0].textContent, "hi<U+202E>Run cargo test");
+  assert.match(byHref("dup")[0].textContent, /working$/, "between two steps it only works");
 
   // Duplicate same ID with different PIDs: not merged, no fabricated PID route, distinct data-keys and PID meta.
   const dups = byHref("dup");

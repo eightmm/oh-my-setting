@@ -196,7 +196,10 @@ fn the_conversations_of_open_sessions_are_listed_and_shown() {
     let mut want = http["sessions"].clone();
     // The list has the last thing that was said, asked for once while nothing changes.
     let last = json!({"kind": "assistant", "text": "I run them.", "at": 1798509001});
-    want["sessions"][0] = with(row.clone(), json!({"last": last}));
+    want["sessions"][0] = with(
+        row.clone(),
+        json!({"last": last, "doing": {"name": "read", "args": "path: README.md"}}),
+    );
     want["silent"] = json!([]);
     want["others"] = json!([other]);
     assert_eq!(told(&web, "/sessions"), want);

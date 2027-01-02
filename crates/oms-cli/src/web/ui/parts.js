@@ -51,6 +51,23 @@ export function mark(shape, text, tone = TONES[shape]) {
 }
 // A state this page does not know yet is shown as it came.
 export const stateLabel = name => tr(STATES[name]?.[0] ?? (name ? String(name).replaceAll("_", " ") : "unknown"));
+const TOOLS = { bash: ["terminal", "Run", "실행"], read: ["file", "Read", "읽기"], edit: ["rename", "Edit", "수정"], write: ["rename", "Write", "쓰기"],
+  grep: ["search"], find: ["search"], ls: ["projects"] };
+export const flat = (text) => clean(text).replace(/\s+/g, " ").trim();
+/// A call of a tool in words: its drawing, its name, and what it works on.
+export function step({ name = tr("Tool", "도구"), args }) {
+  const [glyph, en, ko] = TOOLS[name] ?? [name.startsWith("oms") ? "agents" : "tool"];
+  const all = clean(args ?? "");
+  const what = name === "bash" ? all.replace(/^timeout: [\d.]+\n|\ntimeout: [\d.]+$/, "").trim().replace(/^command: /, "")
+    : (en && /^path: (.+)$/m.exec(all)?.[1]) ?? all.trim().replace(/\n+/g, " · ");
+  return [glyph, en ? tr(en, ko) : name, flat(what)];
+}
+/// What Pi is at now, for a list of sessions. Between two steps it only works.
+function atWork(s) {
+  if (sessionState(s) !== "working") return null;
+  const [, name, what] = s.doing ? step(s.doing) : [];
+  return h("span.doing", null, name ? [h("b", null, name), " ", what] : stateLabel("working"));
+}
 export function stepLabel(ran, read, wrote, other, told, thought) {
   const named = [ran && `ran ${some(ran, 'command')}`, read && `read ${some(read, 'file')}`, wrote && `edited ${some(wrote, 'file')}`].filter(Boolean);
   const all = [...named, other && some(other, named.length ? 'other call' : 'tool call')].filter(Boolean).join(', ') || (told ? some(told, 'notice') : some(thought, 'thought'));
@@ -235,7 +252,7 @@ export function sessionItem(s, p, current, duplicate, draft, sessionMenu, pane =
       "aria-current": current && !duplicate ? "page" : null, "aria-label": aria },
       glyph(shape, ` ${TONES[shape]} proj-session-dot`),
       h("span.proj-session-title", null, pane?.number && `${pane.number} · `, pin && "★ ", draft && h("small", null, tr("Draft"), " · "), fresh ? h("b", null, "● ", label) : label,
-        extra && h('span.proj-session-meta.quiet', null, extra)),
+        extra && h('span.proj-session-meta.quiet', null, extra), atWork(s)),
       status === "asking" && h("span.badge", null, tr("asks you", "답변 필요")),
       status === "compacting" && h("span.proj-session-meta", null, word),
       pane?.project && h("span.split-project", { title: s.directory || pane.project }, pane.project)),
@@ -607,7 +624,7 @@ export const model = (s) => h("span", { title: known(s.model) }, String(known(s.
 export const sessionRow = (s, where, split, namesake = false) => line("a.row.session", { class: `${where ? "" : "alone"}${split?.picked ? " picked" : ""}`, href: to.session(s.id), onclick: split?.onclick, "data-key": `${s.id} ${s.pid}`, title: s.directory }, {
   lead: where && tile(s.project_id, where),
   text: [h("b", null, split?.number && `${split.number} · `, s.name || where || tr("Conversation", "이름 없는 세션")), (s.name || !where) && where && h("span.quiet", null, ` ${where}`)],
-  meta: [namesake && s.pid && `PID ${s.pid}`, split?.chip, s.last && h("span.last", null, lastly(s)), model(s), !split && s.terminal && tr(`terminal ${s.terminal}`, `터미널 ${s.terminal}`)],
+  meta: [namesake && s.pid && `PID ${s.pid}`, split?.chip, s.doing && atWork(s) || s.last && h("span.last", null, lastly(s)), model(s), !split && s.terminal && tr(`terminal ${s.terminal}`, `터미널 ${s.terminal}`)],
   side: [state(sessionState(s)), s.last?.at > 0 && h("span.age", null, when(s.last.at))],
 });
 /// Whether Pi can be started in the directory of a project.
