@@ -1306,7 +1306,7 @@ impl Observations {
         if r.status == RunStatus::Succeeded
             && r.fallbacks == 0
             && r.verified != Some(false)
-            && !matches!(verdict, Some(Verdict::Rejected | Verdict::Superseded))
+            && matches!(verdict, None | Some(Verdict::Accepted))
             && let Some((_, worked)) = r.phases()
         {
             self.worked.push(worked as u64);
@@ -2082,6 +2082,7 @@ mod tests {
         run.served_model = run.model.clone();
         run.status = RunStatus::Succeeded;
         run.created_at = now - 10;
+        run.started_at = Some(now - 9);
         run.finished_at = Some(now);
         run.patch = Some("patch".into());
         let mut next = 0;
@@ -2157,6 +2158,9 @@ mod tests {
         // Work without a quality label: unjudged, partial, superseded, trouble.
         add(&run, "unlabelled", "bugfix", None);
         let partial = Some(Verdict::PartiallyAccepted);
+        for _ in 0..8 {
+            add(&run, "unfinished", "bugfix", partial);
+        }
         let id = add(&run, "unlabelled", "bugfix", partial);
         applied(&store, &id);
         applied(&store, &id);
@@ -2179,6 +2183,8 @@ mod tests {
 
         let all = evidence(&store, Action::Delegate, Mode::Write, Some("bugfix"));
         let of = |login: &str| &all[&(login.into(), "model".into(), None)];
+        let e = of("unfinished");
+        assert_eq!((e.partial, e.usual_secs), (8, None));
         let e = of("revised");
         assert_eq!((e.scope, e.usual_secs), (Scope::ActionMode, None));
         assert_eq!(e.adopted, Share { of: 1, yes: 0 });
@@ -2187,6 +2193,7 @@ mod tests {
         assert!(cost.contains("n=9") && cost.contains("8 follow-ups (80s total)"));
         let e = of("exact");
         assert_eq!((e.scope, e.exact, e.runs), (Scope::Exact, true, 8));
+        assert_eq!(e.usual_secs, Some(9));
         assert_eq!(e.adopted, Share { of: 8, yes: 8 });
         assert_eq!((e.posterior_percent, e.confidence_percent), (Some(83), 67));
         let e = of("related");
