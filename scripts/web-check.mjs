@@ -4189,11 +4189,11 @@ esac
   /// Apps beside a conversation of Pi: each keeps its terminal and its draft, and has one row in the menu.
   async clicards(browser) {
     const { home, f, t, pi, project } = await talking(browser, { terminal: true });
-    const { page } = t, tty = [], panes = { codex: 'c'.repeat(32), claude: 'b'.repeat(32) }, open = new Set(); let seq = 0;
+    const { page } = t, tty = [], panes = { codex: 'c'.repeat(32), claude: 'b'.repeat(32) }, open = new Set(); let seq = 0, later = false;
     await page.setViewportSize({width:1536,height:900});
     await page.route('**/api/v1/overview', async r => {
       const data = await (await r.fetch()).json();
-      await r.fulfill({json:{...data,programs:[...open].map(program => ({project,program,reference:panes[program].slice(0,24),title:`About ${program}`,state:program === 'codex' ? 'working' : 'idle',shell:false}))}});
+      await r.fulfill({json:{...data,programs:[...open].map(program => ({project,program,reference:panes[program].slice(0,24),title:`About ${program}`,state:program === 'codex' ? 'working' : 'idle',shell:false})).concat(later ? {project,program:'claude',reference:'d'.repeat(24),title:'Later claude',state:'idle',shell:false} : [])}});
     });
     await page.route('**/projects/*/terminal', route => {
       const data = route.request().postDataJSON(), program = data.program ?? Object.keys(panes).find(p => panes[p] === data.pane); tty.push({...data, program});
@@ -4225,6 +4225,10 @@ esac
     ok('one row each, in the split group, with the signs of Pi', await entry.count()===2 && await entry.evaluateAll(all=>all.every(a=>!!a.closest('.split-group'))) && !!await entry.locator('.spinWork').count() && !!await entry.locator('.ring').count(), await page.locator('.projs').innerText());
     if (opt.out) await page.screenshot({path:join(opt.out,'cli-cards.png')});
     ok('the draft of Pi is there too', await draft.inputValue()==='Keep this Pi draft' && !pi.got.length);
+    // Another one that was opened meanwhile does not take the place of the one in the pane.
+    await input.fill('Only for this one'); later = true; const before = tty.length; await page.locator(`.projs a[href="#/project/${project}"]`).first().click(); await t.go('#/session/s-open'); await claude.locator('.xterm').waitFor({timeout:5000});
+    await t.until('both are listed', async () => (await page.locator('.projs').innerText()).includes('Later claude'));
+    ok('the pane stays with its own app', tty.slice(before).every(a=>a.program!=='claude' || (a.reference ?? a.pane).startsWith(panes.claude.slice(0,24))) && (await claude.locator('h1').innerText()).includes('About claude') && await input.inputValue()==='Only for this one', await claude.locator('h1').innerText());
     await entry.filter({hasText:'About claude'}).click({timeout:5000}); await page.locator('.split-tool.chosen [data-cli=claude]').waitFor({timeout:5000});
     await page.setViewportSize({width:390,height:780});
     await t.until('an app fits a phone', () => page.locator('.cli-chat:visible').first().evaluate(el => el.clientWidth > 240 && [...el.querySelectorAll('.cli-head,.cli-input .bar')].every(e => e.scrollWidth <= e.clientWidth + 1)));
@@ -5346,7 +5350,10 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     ok("only once", (await seen.innerText()).split("got: sent once").length === 2);
     const enters = () => seen.innerText().then((text) => text.split("got:").length); const before = await enters();
     no = ["paste", 409, "moved"]; await write.fill("line a\nline b"); await write.press("Enter"); await desk.until("a message that did not go is in the box again", async () => await write.inputValue() === "line a\nline b");
-    await sleep(900); ok("and no Enter went without it", await enters() === before, await seen.innerText()); await write.fill("");
+    await sleep(900); ok("and no Enter went without it", await enters() === before, await seen.innerText());
+    await write.fill("/model"); await write.press("Enter"); await desk.until("a command arrives", async () => (await seen.innerText()).includes("got: /model"));
+    no = ["type", 409, "moved"]; await desk.page.locator("main .app-keys").getByRole("button", { name: "/model" }).click(); await desk.page.getByText("Another device typed here first").waitFor();
+    ok("what arrived does not come back into the box", await write.inputValue() === "", await write.inputValue());
 
     // It ends only as the user says so. Who looks at it then asks once for what is gone.
     phone.quiet = desk.quiet = true;

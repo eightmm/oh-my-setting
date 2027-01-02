@@ -350,7 +350,7 @@ function appPane(project, program, wanted, current, owner) {
   const box = new Box(draft(wanted), null, paint, {twice:true});
   const terminal = nativeSession(project, program, sync, wanted, {
     named(reference) {
-      if (owner) return;
+      if (owner) { owner.app = reference; owner.saveLayout?.(); return; } // this pane stays with this one
       box.rename(draft(reference)); paint();
       // A reload comes back to this one, also when another was opened after it.
       if (location.hash.startsWith(to.chat(project, program))) history.replaceState(history.state, '', to.chat(project, program, reference));
@@ -424,9 +424,8 @@ function appPane(project, program, wanted, current, owner) {
 export function nativeSession(project, program, draw, wanted = null, pane = null) {
   const side = new Console(draw, null), name = cliNames.get(program) ?? tr('Shell', '셸');
   side.id = project; side.program = program; side.show('terminal', true);
-  let tried, sent;
-  // A message of the box that did not go is given back to it.
-  side.unsent = lost => { if (sent && lost.includes(sent)) pane?.returned(sent); sent = null; };
+  let tried;
+  side.unsent = text => pane?.returned(text);
   const valid = () => side.open && side.allowed;
   // Once it was connected to one, no other stands in for that.
   const live = () => wanted === 'new' ? null : program === 'shell' ? { reference:wanted } : appAt(project, program, wanted);
@@ -455,7 +454,7 @@ export function nativeSession(project, program, draw, wanted = null, pane = null
     submit(data) {
       data = data.replace(/\r\n?/g,'\n').replace(/\n+$/, '');
       if (!valid() || side.insert || side.keys || !side.frame || !data || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(data)) return false;
-      sent = data;
+      side.message = data;
       if (!/[\t\n]/.test(data) && bytes.encode(data).length < 4096) return side.type(data + '\r');
       return side.type(data, true) && side.type('\r');
     },
@@ -471,7 +470,8 @@ export function nativeSession(project, program, draw, wanted = null, pane = null
           side.pane && button(tr('Paste', '붙여넣기'), () => side.paste())),
         h('div.console-body', null, !valid() || side.pane ? side.terminal() : h('div.term-welcome', null,
           side.error && note('warn', side.error),
-          side.busy ? tr('Connecting…', '연결 중…') : isReference(wanted) && !existing ? tr('This session has ended.', '이 세션은 끝났습니다.') : button(existing ? tr('Reconnect', '다시 연결') : tr(`Start ${name}`, `${name} 시작`), () => connect(live()?.reference, program !== 'shell')),
+          side.busy ? tr('Connecting…', '연결 중…') : isReference(wanted) && !existing ? [tr('This session has ended.', '이 세션은 끝났습니다.'),
+            program !== 'shell' && button(tr(`Start another ${name}`, `${name} 새로 시작`), () => { wanted = 'new'; connect(null, true); })] : button(existing ? tr('Reconnect', '다시 연결') : tr(`Start ${name}`, `${name} 시작`), () => connect(live()?.reference, program !== 'shell')),
           h('p.quiet', null, tr('Interactive CLI with your host permissions. Uses its own commands and approvals. Leaving this page does not end it.', '호스트 사용자 권한으로 실행합니다. 앱 자체 명령과 승인을 사용하며 화면을 나가도 종료되지 않습니다.')))));
     },
     drawn(main) {
@@ -550,6 +550,7 @@ export class Console {
       }
       this.unmount();
       this.expanded = false;
+      if (cliNames.has(this.tab)) this.app = undefined;
     }
     if (tab === "viewer" && this.tab !== tab) this.previous = this.tab;
     this.open = true;
@@ -997,7 +998,7 @@ export class Console {
     const cliSlot = panel && panel.querySelector('[data-slot="cli"]');
     if (cliSlot && this.allowed && this.id) {
       const tab = this.tab;
-      this.cli ??= appPane(this.id, tab, null, () => this.open && this.allowed && this.tab === tab, this);
+      this.cli ??= appPane(this.id, tab, isReference(this.app) ? this.app : null, () => this.open && this.allowed && this.tab === tab, this);
       if (cliSlot.firstChild !== this.cli.node) cliSlot.replaceChildren(this.cli.node);
       this.cli.sync();
     }
@@ -1233,6 +1234,8 @@ export class Console {
       // A look shows what another device did there. Only a write must be the next one.
       if (writing && reply.seq !== seq + 1) return this.warn(tr("The terminal changed elsewhere. Check it before typing.", "다른 곳에서 터미널이 바뀌었습니다. 입력하기 전에 확인하세요."));
       current.seq = reply.seq;
+      // One of the box that arrived is not given back to it.
+      if (writing && this.message && value.data?.includes(this.message)) this.message = null;
       if (this.tab !== "terminal" || !visible()) return;
       this.frame = reply;
       const changed = this.display?.paint(reply);
@@ -1264,7 +1267,8 @@ export class Console {
         const lost = [value.data, this.insert?.data, this.keys].filter(Boolean).join('');
         this.keys = ''; this.insert = null;
         if (!lost) return;
-        this.unsent?.(lost);
+        if (this.message && lost.includes(this.message)) this.unsent(this.message);
+        this.message = null;
         this.pasteHint(tr("Another device typed here first, so your input was not sent.", "다른 기기에서 먼저 입력해 이 입력은 보내지 않았습니다."));
       }
       // A look that failed leaves nothing uncertain: the next one settles it.

@@ -530,9 +530,15 @@ impl Panes {
                 bytes.extend_from_slice(data.as_bytes());
                 let words = data.trim();
                 let whole = matches!(action, Action::Paste { .. }) || data.ends_with('\r');
-                // What it asks for at a sign-in is no title.
+                // Only for the one that names no session. What it asks for at a sign-in is no title.
                 let asks = || pane.app().is_some_and(|a| a.state == Some("asking"));
-                if whole && words.len() > 1 && !words.starts_with(['/', '\x1b']) && !asks() {
+                let nameless = pane.program == "agy";
+                if nameless
+                    && whole
+                    && words.len() > 1
+                    && !words.starts_with(['/', '\x1b'])
+                    && !asks()
+                {
                     let line = words.lines().next().unwrap_or_default();
                     pane.asked.get_or_init(|| apps::short(line));
                 }
