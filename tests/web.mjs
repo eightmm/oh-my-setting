@@ -2168,7 +2168,7 @@ test("each step is a line with what it works on, and many earlier ones stand beh
     step("a3", "assistant", { text: "Next batch.", calls: [
       { id: "c2", name: "read", args: "offset: 10\npath: src/a.rs" },
       { id: "c3", name: "read", args: "path: src/a.rs" },
-      { id: "c4", name: "bash", args: "command: cargo test --nocapture" },
+      { id: "c4", name: "bash", args: "command: cargo test --nocapture\ntimeout: 9\nx\ntimeout: 30" },
     ] }),
     step("t2", "tool", { call: "c2", tool: "read", text: "fn a() {}", failed: false }),
     step("t3", "tool", { call: "c3", tool: "read", text: "fn a() {}", failed: false }),
@@ -2189,7 +2189,7 @@ test("each step is a line with what it works on, and many earlier ones stand beh
     "Noticemodel vllm/qwen4",
     "Readsrc/a.rsdone",
     "Readsrc/a.rsdone",
-    "Runcargo test --nocapturefailed",
+    "Runcargo test --nocapture timeout: 9 xfailed",
     "oms_agentsaction: status · id: r1failed",
     "Noticeworker metadata line 1 worker metadata line 2",
     "Editsrc/a.rsrunning",

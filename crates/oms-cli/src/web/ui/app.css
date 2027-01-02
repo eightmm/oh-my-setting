@@ -1586,13 +1586,13 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
 .call pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; background: var(--raise); border-radius: 12px; padding: 10px 14px; margin: 4px 0 8px; }
 .report + .call { margin-top: 10px; }
 /* A step: what it is, on what, and how it stands. Commands, reads, notices and thoughts alike. */
-.does > summary, p.does { display: grid; grid-template-columns: 18px auto minmax(0, 1fr) auto auto; align-items: center; gap: 0 8px; min-height: 30px; padding: 3px 8px; margin: 0 -8px; border-radius: 9px; }
+.does > summary, p.does { display: grid; grid-template-columns: 18px fit-content(50%) minmax(0, 1fr) auto auto; align-items: center; gap: 0 8px; min-height: 30px; padding: 3px 8px; margin: 0 -8px; border-radius: 9px; }
 .does > summary { cursor: pointer; }
 .does > summary:hover, .does[open] > summary { background: var(--raise); }
 .does > :not(summary) { margin-left: 26px; }
 .does .icon { width: 16px; height: 16px; }
 .does .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12.5px/20px var(--mono); }
-.does b { font-weight: 500; }
+.does b { font-weight: 500; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .does .elapsed { font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* What a running command wrote last: lines of it, each as wide as there is room. */
 .does .wrote { grid-column: 2 / -1; padding: 2px 0 2px 10px; border-left: 2px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: pre; font: 11.5px/17px var(--mono); }

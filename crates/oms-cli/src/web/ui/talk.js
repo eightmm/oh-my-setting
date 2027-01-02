@@ -192,18 +192,18 @@ const flat = (text) => clean(text).replace(/\s+/g, " ").trim();
 function called({ name = desk.tr("Tool", "도구"), args }, ...end) {
   const [glyph, en, ko] = TOOLS[name] ?? [name.startsWith("oms") ? "agents" : "tool"];
   const all = clean(args ?? "");
-  const what = name === "bash" ? all.replace(/(^|\n)timeout: [\d.]+(?=\n|$)/, "").trim().replace(/^command: /, "")
+  const what = name === "bash" ? all.replace(/^timeout: [\d.]+\n|\ntimeout: [\d.]+$/, "").trim().replace(/^command: /, "")
     : (en && /^path: (.+)$/m.exec(all)?.[1]) ?? all.trim().replace(/\n+/g, " · ");
   return line(glyph, en ? desk.tr(en, ko) : name, flat(what), end);
 }
 /// The last lines that a running command wrote.
 const written = (tail) => clean(tail?.text ?? "").split("\n").filter((l) => l.trim()).slice(-3).join("\n");
-/// What the model thinks: the end of it while it does, its beginning afterwards.
-function thinks({ text, cut }, now = false) {
+/// What the model thinks: the end of it while it does, its beginning afterwards. Until Pi has stored it, `cut` is before it.
+function thinks({ text, cut }, now = false, tail = now) {
   const plain = flat(text.replace(/^#+ |\*\*|`/gm, ""));
-  const say = now && plain.length > 160 ? `…${plain.slice(-160).replace(/^\S* /, "")}` : plain;
+  const say = now && plain.length > 160 ? `…${plain.slice(-160).replace(/^\S* /, "")}` : tail && cut > 0 ? `…${plain}` : plain;
   return row(line("thought", desk.tr("Thought", "생각"), say, now && h("span.at", null, running())),
-    cut > 0 && now && h("p.quiet", null, left(cut)), markdown(text), ...(now ? [] : more({ cut })));
+    cut > 0 && tail && h("p.quiet", null, left(cut)), markdown(text), ...(tail ? [] : more({ cut })));
 }
 
 /// One call of a tool, to which its result comes later.
@@ -2187,7 +2187,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     stale = Boolean(same && rendered.text && text?.startsWith(rendered.text) && rendered.last === list.last && !seen && !place.follow && !place.pane);
     if (stale) return;
     rendered = { text, cut, thought, thinking, others, last: list.last };
-    const idea = last.thought && thinks(last.thought, thinking);
+    const idea = last.thought && thinks(last.thought, thinking, true);
+    // One that is open stays open when it becomes an entry.
+    if (!idea && now.querySelector('[data-key=thought]')?.open) {
+      const kept = [...list.items.values()].slice(-4).flatMap((i) => i.parts).findLast((p) => p.thinks)?.el.querySelector("details");
+      if (kept) kept.open = true;
+    }
     idea?.setAttribute("data-key", "thought");
     morph(now, h("div.now", null, idea,
       last.live && h("div.assistant", { "data-key": "live" }, h("p.who", null, h("b", null, "Pi"), " ", h("span.quiet", null, desk.tr("writes", "작성 중"))),
