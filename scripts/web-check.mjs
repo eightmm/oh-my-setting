@@ -5400,6 +5400,22 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     return [home];
   },
 
+  /// The line that opens earlier steps stays where it was pressed, also at the end of the page.
+  async openSteps(browser) {
+    const { home, t, pi } = await talking(browser), { page } = t;
+    for (let i = 0; i < 12; i++) { pi.say("user", `question ${i}`); pi.say("assistant", `answer ${i} ${"with some words ".repeat(60)}`); }
+    pi.say("user", "do the long work"); pi.put({ state: "working" }); await t.until("the work is asked for", async () => (await page.locator("main").innerText()).includes("do the long work"));
+    for (let i = 0; i < 30; i++) { pi.say("assistant", "", { calls: [{ id: `c${i}`, name: "bash", args: `command: make ${i}` }] }); pi.say("tool", "ok", { call: `c${i}`, tool: "bash" }); pi.touch(); await sleep(60); }
+    const line = page.locator("main li.steps:not([hidden]) > button").last(), top = () => line.evaluate((e) => Math.round(e.getBoundingClientRect().top));
+    for (const [width, height] of [[1280, 800], [390, 844]]) {
+      await page.setViewportSize({ width, height }); await sleep(500); await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight)); await sleep(500);
+      const box = await line.boundingBox(), was = await top(); await page.mouse.click(box.x + 20, box.y + box.height / 2); await sleep(400);
+      ok(`${width}: the earlier steps open below the line that was pressed`, await line.getAttribute("aria-expanded") === "true" && Math.abs(await top() - was) < 3, `${was} ${await top()}`);
+      await line.press("Enter"); await sleep(300);
+    }
+    return [home];
+  },
+
   /// A sign-in outlives one answer that is lost.
   async lostLogin(browser) {
     const home = new Home({ terminal: true }), root = home.repo("shop"); home.oms(root, "status", "--json"); home.oms(root, "run", "hello", "--provider", "codex");
