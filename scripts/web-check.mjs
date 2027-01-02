@@ -1817,7 +1817,7 @@ esac
     ok("and in which terminal it is, once pressed", /Model[^]*In a terminal/.test(await t.page.locator("#about:popover-open").innerText()));
     await t.page.keyboard.press("Escape");
     ok("Escape closes that, and the conversation stays", (await t.page.locator("#about:popover-open").count()) === 0 && /#\/session\//.test(t.page.url()), t.page.url());
-    for (const [menu, opener] of [["#about", ".talk .down"], ["#computer", "[popovertarget=computer]"]]) {
+    for (const [menu, opener] of [["#about", ".talk .down"], ["#plans", "[popovertarget=plans]"]]) {
       const open = t.page.locator(`${menu}:popover-open`), by = t.page.locator(opener).first();
       await by.press("Enter"); await open.waitFor();
       await t.until(`${menu} has something to press`, async () => await open.locator("button:enabled, a[href], summary, select:enabled").count() > 0);
@@ -7433,6 +7433,31 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     await t.says('While reading the commands');
     await frames(5);
     ok('opening commands holds their heading, even across a new reply', Math.abs((await group.boundingBox()).y - y) < 2 && await t.gap() > 100);
+    // What goes on now stands there without a click, and nothing of it goes while somebody reads it.
+    const work = (n) => { pi.say('assistant', '', { thought: { text: `**Plan ${n}** of it`, cut: 0 }, calls: [{ id: `go${n}`, name: 'bash', args: `command: make part${n} ${'and more '.repeat(30)}` }] }); pi.say('tool', 'ok', { call: `go${n}`, tool: 'bash' }); };
+    await page.locator('button.newest').click();
+    pi.say('user', 'Go on with it');
+    for (let n = 0; n < 9; n++) work(n);
+    pi.say('assistant', '', { calls: [{ id: 'now', name: 'read', args: 'path: src/now.rs' }] });
+    pi.tools = [{ id: 'now', name: 'read', args: 'path: src/now.rs' }]; pi.put({ state: 'working' });
+    const lines = () => page.evaluate(() => { const asked = [...document.querySelectorAll('.entries > .user')].at(-1);
+      return [...document.querySelectorAll('.does > summary')].filter((s) => s.offsetHeight && asked.compareDocumentPosition(s) & 4).map((s) => s.innerText.replace(/\s+/g, ' ').trim()); });
+    await t.until('the running step is seen with what it works on', async () => /^Read src\/now\.rs .*running$/.test((await lines()).at(-1)));
+    ok('the latest steps stand there, the first ones behind a line', (await lines()).length === 8 && !(await lines()).some((text) => text.includes('part2 ')) && /Ran \d+ commands/.test(await page.locator('.steps > button:visible').last().innerText()), (await lines()).join('|').slice(0, 300));
+    pi.say('tool', 'ok', { call: 'now', tool: 'read' }); pi.tools = []; pi.thinking = true;
+    pi.thought = { text: `${'long ago '.repeat(60)}\n\nand **now** this`, cut: 0 }; pi.touch();
+    await t.until('a thought is followed while it goes on', async () => /^Thought ….* and now this running$/.test((await lines()).at(-1)));
+    ok('the end is followed with it', await t.gap() < 2, await t.gap());
+    await page.mouse.move(700, 320); await page.mouse.wheel(0, -120); await frames(6);
+    const read = await page.locator('.does:visible', { hasText: 'part6 ' }).elementHandle(), at = () => read.evaluate((el) => el.getBoundingClientRect().top), was = await at();
+    for (let n = 9; n < 13; n++) { work(n); await frames(4); }
+    await t.until('more steps came', async () => (await lines()).some((text) => text.includes('part12 ')));
+    ok('a step that is read stays where it is while others come', was > 0 && Math.abs(await at() - was) < 2, `${was} ${await at()}`);
+    await page.locator('button.newest').click(); work(13);
+    await t.until('at the end the first ones go again', async () => (await lines()).some((text) => text.includes('part13 ')) && !(await lines()).some((text) => text.includes('part6 ')));
+    await page.setViewportSize({ width: 360, height: 780 }); await frames(10);
+    const high = await page.locator('.does:visible > summary').evaluateAll((all) => all.map((s) => [s.offsetHeight, s.getBoundingClientRect().right]));
+    ok('on a phone each is a line to tap, inside the page', high.every(([h, right]) => h >= 40 && h < 70 && right <= 360) && await page.evaluate(() => document.documentElement.scrollWidth) <= 360, high.join(' '));
     return [home, f];
   },
   async long(browser) {
