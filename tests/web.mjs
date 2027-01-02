@@ -2136,16 +2136,13 @@ test("the conversation is shown as text, with a call and its result in one place
   const { slot, view, state, look, text, draw } = await talking({ now: { ...chat.session, session: chat.session.session, sent: [] } });
   draw();
   const all = slot.textContent;
-  assert.match(all, /run the tests.*I run them\.☆Ran 2 commands1 failedfailed bashcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
-  assert.match(all, /model vllm\/qwen4.*In the terminal\$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running read · README\.mdpath: README\.md/s);
+  assert.match(all, /run the tests.*I run them\..*☆Runcurl -d .* localhostfailedcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
+  assert.match(all, /ThoughtLook first\. With .*I run them\./s, "what it thought stands before its words");
+  assert.match(all, /Noticemodel vllm\/qwen4.*In the terminalls\$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*ReadREADME\.mdrunningpath: README\.md/s);
   const call = slot.find("call")[0];
   call.open = true;
-  // Steps of work are one line until it is opened, and then all that belong to it are there.
-  const [steps, of] = [slot.find("steps")[0], () => slot.find("step").map((n) => n.hidden)];
-  assert.ok(of().length > 2 && of().every(Boolean));
-  steps.childNodes[0].onclick();
-  assert.deepEqual(of().slice(0, 3), [false, false, false]);
-  assert.equal(steps.childNodes[0]["aria-expanded"], "true");
+  // A few steps of work all stand there.
+  assert.ok(slot.find("step").length > 2 && slot.find("step").every((n) => !n.hidden) && slot.find("steps").every((n) => n.hidden));
   const link = "https://example.invalid/a?b=1";
   state.entries = [...state.entries, { id: "e8", at: 5, kind: "assistant", text: `See ${link}. [x](javascript:alert(1)) <b>no</b> javascript://x/%0aalert(1) file:///etc/x`, cut: 0, images: 1 }, { id: "e9", at: 6, kind: "newer", text: "of a later Pi", cut: 0, images: 0 }];
   state.live = null;
@@ -2160,7 +2157,7 @@ test("the conversation is shown as text, with a call and its result in one place
   view.close();
 });
 
-test("collapsed steps hide raw arguments and metadata while keeping counts, activity, failures and partly open rows", async () => {
+test("each step is a line with what it works on, and many earlier ones stand behind one that counts them and their failures", async () => {
   const step = (id, kind, more) => ({ id, at: 1, kind, text: "", cut: 0, images: 0, ...more });
   const entries = [
     step("u1", "user", { text: "Check the worker" }),
@@ -2180,7 +2177,6 @@ test("collapsed steps hide raw arguments and metadata while keeping counts, acti
     step("t5", "tool", { call: "c5", tool: "oms_agents", text: "timeout", failed: true }),
     step("n2", "note", { text: "worker metadata line 1\nworker metadata line 2" }),
     step("a5", "assistant", { calls: [{ id: "c6", name: "edit", args: "path: src/a.rs\noldText: a\nnewText: b" }] }),
-    step("a6", "assistant", { error: "usage limit reached" }),
   ];
   const { slot, view, state, look, draw } = await talking({
     now: { entries, tools: [{ id: "c6", name: "edit", args: "path: src/a.rs\noldText: a\nnewText: b" }, { id: "c7", name: "bash", args: "command: echo hi" }] },
@@ -2188,41 +2184,42 @@ test("collapsed steps hide raw arguments and metadata while keeping counts, acti
   draw();
   const headers = slot.find("steps").map((s) => s.childNodes[0].textContent);
   assert.deepEqual(headers, [
-    "1 tool call",
-    "1 notice",
-    "Ran 1 command, read 1 file, edited 1 file, 1 other calledit · src/a.rs2 failedrunning",
-  ]);
-  for (const header of headers) assert.doesNotMatch(header, /secret-arg-1|vllm\/qwen4|cargo test|oldText|worker metadata/);
-  // Only the live command is previewed; bodies keep full arguments for drill-down.
+    "", "", "",
+  ], "no few steps are counted");
   const summaries = slot.find("call").map((d) => d.querySelector("summary")?.textContent ?? d.textContent);
   assert.deepEqual(summaries, [
-    "done oms_agents",
-    "done read",
-    "done read",
-    "failed bash",
-    "failed oms_agents",
-    "Notice",
-    "running edit",
-    "running bash · echo hi",
+    "oms_agentsaction: delegate · task: secret-arg-1 · provider: codexdone",
+    "Noticemodel vllm/qwen4",
+    "Readsrc/a.rsdone",
+    "Readsrc/a.rsdone",
+    "Runcargo test --nocapturefailed",
+    "oms_agentsaction: status · id: r1failed",
+    "Noticeworker metadata line 1 worker metadata line 2",
+    "Editsrc/a.rsrunning",
+    "Runecho hirunning",
   ]);
-  assert.match(slot.textContent, /Check the worker.*Looking now\..*Done\..*Next batch\..*usage limit reached/s);
+  assert.match(slot.textContent, /Check the worker.*Looking now\..*Done\..*Next batch\./s);
   assert.match(slot.textContent, /secret-arg-1.*cargo test --nocapture.*worker metadata line 2.*command: echo hi/s);
 
-  // Partly open rows survive a refresh with new steps.
-  const group = slot.find("steps")[2];
-  group.childNodes[0].onclick();
-  const calls = slot.find("call");
-  calls[3].open = true; // failed bash opened; others stay closed
-  assert.equal(calls[1].open, undefined);
-  state.entries = [...state.entries, step("t6", "tool", { call: "c6", tool: "edit", text: "ok", failed: false })];
-  state.tools = [];
+  // With more of them the first go behind one line, but for what is open, and nothing is made twice.
+  const calls = slot.find("call"), group = slot.find("steps")[2];
+  calls[4].open = true;
+  state.entries = [...state.entries, step("t6", "tool", { call: "c6", tool: "edit", text: "ok", failed: false }),
+    ...Array.from({ length: 7 }, (_, n) => step(`b${n}`, "assistant", { thought: n ? undefined : { text: "# Plan\nRead **all** of it", cut: 9 }, calls: [{ id: `d${n}`, name: "bash", args: `timeout: 5\ncommand: cd x\nmake ${n}` }] }))];
+  state.tools = [{ id: "d6", name: "bash", args: "command: make 6" }];
   await look();
   draw();
-  assert.equal(group.childNodes[0]["aria-expanded"], "true");
-  assert.equal(slot.find("call")[3], calls[3]);
-  assert.equal(calls[3].open, true);
-  assert.equal(calls[1].open, undefined);
-  assert.equal(slot.find("steps")[2].childNodes[0].textContent, "Ran 1 command, read 1 file, edited 1 file, 1 other call2 failed");
+  const now = slot.find("steps").findLast((s) => !s.hidden), shown = () => slot.find("step").filter((n) => !n.hidden).map((n) => n.textContent);
+  assert.equal(now.childNodes[0].textContent, "Ran 1 command, read 1 file, edited 1 file, 1 other call2 failed");
+  assert.equal(slot.find("call")[4], calls[4]);
+  assert.match(shown().join("\n"), /cargo test --nocapture/, "what is open stays");
+  assert.match(shown().join("\n"), /ThoughtPlan Read all of it.*9 bytes more are not shown here\./s);
+  assert.match(shown().at(-1), /^Runcd x make 6running/);
+  assert.ok(!shown().some((t) => t.includes("action: status")));
+  now.childNodes[0].onclick();
+  assert.ok(now.childNodes[0]["aria-expanded"] === "true" && shown().some((t) => t.includes("action: status")));
+  now.childNodes[0].onclick();
+  assert.ok(!shown().some((t) => /action: status|cargo test/.test(t)), "closed by hand, all of them go");
   view.close();
 });
 

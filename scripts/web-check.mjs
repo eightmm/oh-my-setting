@@ -153,7 +153,7 @@ export class Pi {
     const lost = to < 0 || (after && (!from || to - from > limit));
     const end = to < 0 ? this.entries.length : to;
     const begin = Math.max(lost ? 0 : from, end - limit);
-    return { entries: this.entries.slice(begin, end), more: begin > 0 && (lost || !after) ? this.entries[begin].id : null, reset: Boolean(lost), live: this.live, tools: this.tools, sent: this.sent.slice(-32) };
+    return { entries: this.entries.slice(begin, end), more: begin > 0 && (lost || !after) ? this.entries[begin].id : null, reset: Boolean(lost), live: this.live, thought: this.thought ?? null, thinking: Boolean(this.thinking), tools: this.tools, sent: this.sent.slice(-32) };
   }
   send(ask) {
     this.got.push(ask);
@@ -1863,8 +1863,8 @@ esac
     await page.setViewportSize({ width: 1440, height: 900 });
     ok("what comes from Pi is text", await page.evaluate(() => !document.querySelector(".talk b b, .talk script, .talk .words b") && [...document.querySelectorAll(".entries a")].every((a) => /^https?:/.test(a.getAttribute("href")) && a.rel.includes("noopener") && a.textContent === a.getAttribute("href"))), await t.main());
     ok("an address can be opened", (await page.locator('.entries a[href="https://example.invalid/a?b=1"]').count()) === 1);
-    const states = (await page.locator(".steps button").allInnerTexts()).join();
-    ok("steps are one line, which says that one failed", /Ran \d+ commands[^]*failed/.test(states) && (await page.locator(".call:visible").count()) < 3, states);
+    const lines = await page.locator(".does:visible").evaluateAll((all) => all.map((d) => { const s = d.querySelector("summary") ?? d; return [s.innerText.replace(/\s+/g, " ").trim(), s.offsetHeight]; }));
+    ok("each step is one line with what it works on, and says that it failed", lines.some(([text]) => /^Run curl -d .* failed$/.test(text)) && lines.every(([, high]) => high < 52), JSON.stringify(lines));
 
     for (let i = 0; i < 40; i++) pi.say("assistant", `Line ${i} of a long talk.\n\nWith two parts.`);
     await t.says("Line 39 of");
@@ -1897,7 +1897,6 @@ esac
     ok("the panel can be closed from there", shut.y >= 0 && (await t.gap()) < 5, JSON.stringify(shut));
     await page.locator(".console .dismiss").click();
     // Somebody reads above, with something opened.
-    await page.locator(".steps button").first().click();
     await page.locator(".call summary").first().click();
     await page.mouse.move(600, 400);
     await t.leaves("it can be left");

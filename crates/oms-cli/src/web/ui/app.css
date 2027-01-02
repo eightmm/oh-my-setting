@@ -1506,14 +1506,9 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
 .entries > .summary details[open] > summary::before, .steps button[aria-expanded="true"]::before { transform: rotate(45deg) translate(-2px, -2px); }
 .steps button:hover { color: var(--ink); }
 .steps .did { flex: 0 1 auto; min-width: 0; }
-.steps button:has(.args:not(:empty)) { display: grid; grid-template-columns: auto minmax(0,1fr) auto; gap: 2px 9px; }
-.steps .args:empty { display: none; }
-.steps .args:not(:empty) { grid-column: 2 / -1; grid-row: 2; padding-bottom: 4px; color: var(--ink); }
-.now .call .args { display: block; }
-.steps .args, .now .call .args { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--mono); font-size: 12px; }
-.steps .at { display: flex; flex-wrap: wrap; justify-content: end; gap: 2px 8px; margin-left: auto; font-size: 13px; }
-.entries > .step { margin-left: 5px; padding: 0 0 0 16px; border-left: 2px solid var(--line); color: var(--dim); }
-.entries > .note > .call summary { display: block; }
+.steps .at { margin-left: auto; font-size: 13px; }
+.entries > :is(.step, .step-files), .now > .does { padding: 0; }
+.entries > :not(.step, .steps) + .step:not([hidden]), .entries > .steps + .step { margin-top: 4px; }
 .entries > .note .report { font-size: calc(13px * var(--scale)); line-height: 1.62; }
 /* Whose words they are shows by where they stand. */
 .talk .who b, .assistant > .who { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -1586,13 +1581,23 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
 .call { min-width: 0; font-size: 13px; }
 .call summary { display: flex; align-items: baseline; gap: 8px; list-style: none; padding: 3px 0; color: var(--dim); }
 .call summary::-webkit-details-marker { display: none; }
-.call .at { order: 1; margin-left: auto; }
-.note > .call summary { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 3px 0; color: var(--dim); }
 .call summary:hover { color: var(--ink); }
 .call b { color: var(--ink); font-weight: 600; }
-.call pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; background: var(--sheet); border-radius: 12px; padding: 10px 14px; margin: 4px 0 8px; }
+.call pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto; background: var(--raise); border-radius: 12px; padding: 10px 14px; margin: 4px 0 8px; }
 .report + .call { margin-top: 10px; }
+/* A step: what it is, on what, and how it stands. Commands, reads, notices and thoughts alike. */
+.does > summary, p.does { display: grid; grid-template-columns: 18px auto minmax(0, 1fr) auto auto; align-items: center; gap: 0 8px; min-height: 30px; padding: 3px 8px; margin: 0 -8px; border-radius: 9px; }
+.does > summary { cursor: pointer; }
+.does > summary:hover, .does[open] > summary { background: var(--raise); }
+.does > :not(summary) { margin-left: 26px; }
+.does .icon { width: 16px; height: 16px; }
+.does .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12.5px/20px var(--mono); }
+.does b { font-weight: 500; }
+.does .elapsed { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.does:has(> summary .live) .what { color: var(--ink); }
+/* Thoughts and notices are words: two lines of them, in the letters of the page. */
+.does:has(> summary > .what:last-child) .what, p.does .what, [data-key=thought] .what { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; font: inherit; line-height: 20px; }
+[data-key=thought] .what { -webkit-line-clamp: 3; }
 .box { position: sticky; bottom: var(--foot); z-index: 2; margin: auto 0 -48px; padding: 6px 0 12px; background: linear-gradient(transparent, var(--page) 6px); }
 :is(.box, .cli-input) .write { box-shadow: var(--low); border-radius: 26px; padding: 5px 6px; }
 .write :is(.bar, .delivery) > button.main:has(.icon) { display: flex; align-items: center; justify-content: center; font-size: 0; padding: 0; border: none; flex: 0 0 40px; width: 40px; height: 40px; min-height: 40px; border-radius: 50%; }
@@ -1951,6 +1956,8 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   .revise, .jump { min-height: 40px; }
   .call summary { padding: 7px 0; min-height: 40px; }
   .steps button { min-height: 40px; }
+  .does > summary, p.does { margin: 0; padding: 3px 0; }
+  .does .live > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .added button, .write .added button { width: 40px; height: 40px; }
   .one { display: block; }
   aside { position: static; max-height: none; margin: 12px 0; padding: 0; overflow: visible; }

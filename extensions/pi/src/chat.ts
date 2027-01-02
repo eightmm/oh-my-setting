@@ -72,6 +72,8 @@ interface Row {
 	call?: string;
 	tool?: string;
 	failed?: boolean;
+	/** What the model thought before it, as far as Pi was given words for it. */
+	thought?: { text: string; cut: number };
 	tokens_before?: number;
 	tokens?: number;
 }
@@ -164,7 +166,11 @@ const words = (content: unknown): string =>
 // biome-ignore lint: a block has what its type says; anything else is not looked at.
 const blocks = (content: unknown, type: string): any[] => (Array.isArray(content) ? content.filter((b) => b?.type === type) : []);
 
-/** What a page shows of an entry; nothing for thinking, system messages and what Pi or an extension only notes. */
+/** The words of a model's thinking; none where the provider keeps them to itself. */
+const thoughts = (content: unknown): string =>
+	blocks(content, "thinking").filter((b) => !b.redacted && typeof b.thinking === "string" && b.thinking.trim()).map((b) => b.thinking.trim()).join("\n\n");
+
+/** What a page shows of an entry; nothing for system messages and what Pi or an extension only notes. */
 function row(entry: SessionEntry, expandableBytes = SAID): Row | undefined {
 	const show = (kind: Row["kind"], content: unknown, most = SAID, more: Partial<Row> = {}): Row => ({
 		id: entry.id,
@@ -191,7 +197,9 @@ function row(entry: SessionEntry, expandableBytes = SAID): Row | undefined {
 	if (message.role !== "assistant") return undefined;
 	const calls = blocks(message.content, "toolCall").map((c) => ({ id: c.id, name: c.name, args: args(c.arguments) }));
 	const error = message.stopReason === "aborted" ? "stopped" : message.errorMessage && cut(message.errorMessage, WROTE).text;
+	const thought = thoughts(message.content);
 	const said = show("assistant", message.content, SAID, {
+		...(thought ? { thought: cut(thought, SAID) } : {}),
 		model: `${message.provider}/${message.model}`,
 		...(Number.isSafeInteger(message.usage?.totalTokens) && message.usage.totalTokens > 0 ? { tokens: message.usage.totalTokens } : {}),
 		...(Number.isSafeInteger(message.usage?.output) && message.usage.output > 0 ? { output_tokens: message.usage.output } : {}),
@@ -199,7 +207,7 @@ function row(entry: SessionEntry, expandableBytes = SAID): Row | undefined {
 		...(error ? { error } : {}),
 		...(calls.length ? { calls } : {}),
 	});
-	return said.text || calls.length || error ? said : undefined;
+	return said.text || calls.length || error || thought ? said : undefined;
 }
 
 /**
@@ -228,7 +236,7 @@ export function page(session: Session, { before, after, limit = GIVEN }: { befor
 		}
 		if (shown) {
 			entries.push(shown);
-			size += Buffer.byteLength(shown.text) + (shown.calls ?? []).reduce((sum, c) => sum + c.args.length, 0);
+			size += Buffer.byteLength(shown.text) + Buffer.byteLength(shown.thought?.text ?? "") + (shown.calls ?? []).reduce((sum, c) => sum + c.args.length, 0);
 		}
 		last = id;
 		id = entry.parentId;
@@ -507,7 +515,8 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			return error("failed", "no such recent message on this branch");
 		}
 		const limit = Number.isInteger(ask.limit) ? Math.min(GIVEN, Math.max(1, ask.limit as number)) : GIVEN;
-		const said = live && words((live as { content?: unknown }).content);
+		const { content } = (live ?? {}) as { content?: unknown };
+		const [said, thought] = [words(content ?? []), live?.role === "assistant" && thoughts(content)];
 		return {
 			...greeting(ctx),
 			context: ask.context === true ? context(ctx) : undefined,
@@ -517,6 +526,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			confirmation: confirmation(ctx),
 			...page(ctx.sessionManager, { before: at("before"), after: at("after"), limit }),
 			live: said ? cut(said, SAID, true) : null,
+			thought: thought ? cut(thought, WROTE, true) : undefined,
 			thinking: (live?.role === "assistant" && thinking && !tools.size) || undefined,
 			tools: [...tools].slice(-GIVEN).map(([id, call]) => ({ id, name: call.name, args: args(call.args) })),
 		};
@@ -985,7 +995,6 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		self.rev++;
 	});
 	pi.on("message_update", ({ message, assistantMessageEvent }) => {
-		// Forward only the phase, never the reasoning block or its deltas.
 		thinking = assistantMessageEvent?.type === "thinking_start" || assistantMessageEvent?.type === "thinking_delta";
 		live = message;
 		self.rev++;

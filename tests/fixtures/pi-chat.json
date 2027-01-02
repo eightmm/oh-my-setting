@@ -175,6 +175,10 @@
           "cut": 0,
           "images": 0,
           "model": "vllm/qwen4",
+          "thought": {
+            "text": "**Look first.** With password=hunter2hunter2 it ran.",
+            "cut": 0
+          },
           "calls": [
             {
               "id": "c1",
@@ -348,6 +352,10 @@
           "cut": 0,
           "images": 0,
           "model": "vllm/qwen4",
+          "thought": {
+            "text": "**Look first.** With password=hunter2hunter2 it ran.",
+            "cut": 0
+          },
           "calls": [
             {
               "id": "c1",
@@ -408,6 +416,7 @@
         "text": "The tests ",
         "cut": 0
       },
+      "thought": null,
       "thinking": false,
       "tools": [
         {
