@@ -1391,6 +1391,9 @@ fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<RouteKey, Evide
         }
         let enough = |o: &Observations| o.evidence.adopted.of >= ENOUGH;
         let [exact, related, all] = scopes;
+        if all.evidence.runs == 0 {
+            continue;
+        }
         let e = if enough(&exact) {
             exact.finish(Scope::Exact)
         } else if enough(&related) {
@@ -2113,6 +2116,7 @@ mod tests {
             add(&correction, "revised", "bugfix", yes);
         }
         add(&run, "revised", "bugfix", no);
+        add(&correction, "follow-only", "bugfix", yes);
         for kind in ["bug-fix", "review", "docs"] {
             add(&run, "exact", kind, no);
         }
@@ -2183,6 +2187,7 @@ mod tests {
 
         let all = evidence(&store, Action::Delegate, Mode::Write, Some("bugfix"));
         let of = |login: &str| &all[&(login.into(), "model".into(), None)];
+        assert!(!all.contains_key(&("follow-only".into(), "model".into(), None)));
         let e = of("unfinished");
         assert_eq!((e.partial, e.usual_secs), (8, None));
         let e = of("revised");
