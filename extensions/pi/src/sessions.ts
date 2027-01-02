@@ -7,6 +7,7 @@ import { Type } from "typebox";
 import type { SessionGuard } from "./consent.ts";
 import { type Core, stateRoot } from "./core.ts";
 import { flat } from "./format.ts";
+import { within } from "./jobs.ts";
 import { showsProgress } from "./usage.ts";
 
 // A PID alone can be reused. Bind each address to the Pi boot and open conversation too.
@@ -136,7 +137,7 @@ export function news(pi: ExtensionAPI, core: Pick<Core, "call" | "started" | "pr
 		if (!core.started || core.protocol === undefined || Date.now() - looked < 60_000) return;
 		looked = Date.now();
 		const peer = called(ctx.sessionManager.getSessionId());
-		const found = await core.call("session.board", { cwd: ctx.cwd, peer, op: "news", since }).catch(() => undefined);
+		const found = await within(1500, core.call("session.board", { cwd: ctx.cwd, peer, op: "news", since }));
 		if (found?.at) since = found.at;
 		return found?.text ? { customType: "oms-peer-notice", content: found.text, display: false } : undefined;
 	};
