@@ -1269,14 +1269,14 @@ The arrow by a project folds its sessions without closing them. Use **Collapse a
 or **Current only** above the list. A folded row still shows activity or a pending decision. This
 browser remembers the last 100 folded project IDs. Idle temporary and cache projects are under
 **Temporary (N)**. To group favorites at the top, open a project and choose **Pin project**
-under **Project list**, or `oms projects pin ID`. **Unpin project** restores normal order.
+under **In the project list**, or `oms projects pin ID`. **Unpin project** restores normal order.
 
 With terminal permission, choose **Projects → ＋ Add project** and enter an existing trusted directory **on the server**, such as `~/git/my-project`. Use its actual absolute path or `~/…`, not a symlink. Inside Git, enter the main checkout root. **Add & open Pi** registers that folder, then opens OMS there or connects to its existing Pi. It sends no prompt. The directory remains registered if startup fails; use **Open Pi** from its project page to try again. Registration does not create a directory, initialize Git, or restore archived projects. Only open folders you trust: Pi can load project settings and extensions.
 
-With a control login, open a project and choose **Archive** under **Project list**.
+With a control login, open a project and choose **Archive…** under **In the project list**.
 Confirm to hide it from the overview and sidebar. This changes only the listing:
-no files, sessions or history are deleted. In **Projects**, select **Show archived
-projects too**, open it, and choose **Restore to the list** to bring it back.
+no files, sessions or history are deleted. In **Projects**, select **Archived too**,
+open it, and choose **Restore to the list…** to bring it back.
 The browser refuses to archive pinned projects or those with known active work,
 open sessions, decisions or unfinished goals. This is a check, not a lock against
 work starting later. Project names alone are never a reason to hide them.
@@ -1522,7 +1522,7 @@ patch that waits or a login that is needed: for those look into the inbox.
   permission to run. Run `oms machines --discover` on the OMS host to update that reading.
   **Reload list** rereads the configuration and saved results only.
 - **Jobs** lists first what has not ended, as far as OMS heard. One that waits or failed says why, as Slurm or OMS put it.
-- **Usage** on a narrow page begins with runs, successes, failures, cancellations and tokens; "All numbers" shows the rest. Where some
+- **Usage** begins with runs, successes, failures, cancellations and tokens; **All numbers** shows the rest. Where some
   runs reported no tokens the sum is "at least", and where none did "unknown".
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is

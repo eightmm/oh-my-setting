@@ -648,10 +648,9 @@ button.omitted { margin-left: auto; min-height: 44px; white-space: nowrap; color
 .place b { flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: var(--body); }
 .place .state { flex: 1 0 100%; white-space: normal; }
 .flow :is(.top, .place, .rest):hover { background: var(--raise); }
-.flow.lit .row.on { background: var(--press); box-shadow: inset 3px 0 var(--tone, var(--accent)); }
-.flow.lit .place.on { background: var(--press); box-shadow: inset 3px 0 var(--stripe, transparent), 0 0 0 1.5px var(--accent); }
-.flow .place.ill { --stripe: var(--warn); }
-.flow .place[aria-pressed=true] { --stripe: var(--accent); }
+.flow.lit .row.on { background: var(--mine); }
+.flow.lit .place.on { background: var(--mine); box-shadow: 0 0 0 1.5px var(--accent); }
+.flow.lit .place[aria-pressed=true] { box-shadow: 0 0 0 2.5px var(--accent); }
 @media (forced-colors: active) {
   .flow .place, .from > article { outline: 1px solid CanvasText; outline-offset: -1px; }
   .flow .place.ill { text-decoration: underline dotted; }
@@ -755,7 +754,7 @@ main .login .window .age:empty { display: none; }
 .split-set > header small { color: var(--dim); }
 .split-set > header a { margin-left: auto; display: inline-flex; align-items: center; min-height: 44px; font-weight: 600; color: var(--accent); text-decoration: none; }
 .split-set > header a:hover { text-decoration: underline; }
-.split-set .row.picked { box-shadow: inset 3px 0 var(--accent); }
+.split-set .row.picked { background: var(--mine); }
 .split-set .row .meta { gap: 3px 8px; align-items: center; }
 .split-set .row .last { order: -1; white-space: nowrap; }
 .split-chip { font-size: var(--cap); line-height: calc(18rem / 14); padding: 0 6px; border-radius: var(--r-s); background: var(--mine); color: var(--accent); }
@@ -1461,6 +1460,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 #desk h3 { margin: 16px 0 6px; }
 #desk button { white-space: normal; overflow-wrap: anywhere; }
 .desk-list > :is(button, div, a) { display: block; padding: 9px; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; }
+.desk-list > :last-child { border-bottom: 0; }
 .desk-list small, .desk-list span { display: block; }
 .desk-list small, .elapsed { color: var(--dim); font-size: var(--note); }
 .desk-list pre { max-height: 35dvh; overflow: auto; }
