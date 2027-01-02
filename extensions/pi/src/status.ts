@@ -698,11 +698,11 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Git/CI/PR/jobs/limits. recap on resume. routes: evidence. revoke_paid only on request.",
+			"Git/CI/PR/jobs/limits. recap on resume. models: accounts. routes: preview. revoke_paid only on request.",
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),
 			revoke_paid: Type.Optional(Type.Boolean()),
-			route: Type.Optional(Type.Unsafe<Partial<RunRequest> & { offset?: number; write?: boolean; id?: string }>({ type: "object", description: "agent fields + offset; provider/model for detail" })),
+			route: Type.Optional(Type.Unsafe<Partial<RunRequest> & { offset?: number; write?: boolean; id?: string }>({ type: "object", description: "agent fields + offset; provider + model for detail" })),
 		}),
 		async execute(_id, { about, revoke_paid, route }, _signal, _onUpdate, ctx) {
 			// These are shown field by field, which a core kept from before an update may lack.

@@ -1338,7 +1338,7 @@ export default function oms(pi: ExtensionAPI): void {
 		pi.registerTool({ ...machinesTool, exposure: machinesHere === false ? "hidden" : exposure });
 		pi.registerTool({ ...statusTool, promptGuidelines: [
 			...(machinesHere === false ? [] : ["For live progress or direct checks, read logs via oms_machines or SSH."]),
-			"Fix known issues directly. As work unfolds, weigh a whole oms_agents background:true task against setup and review.",
+			"Prefer direct for known fixes. For independent work weigh oms_agents background:true overlap against setup and review.",
 			...(search ? [later(machinesHere !== false, builtin)] : [])] });
 		if (search && !pi.getActiveTools().includes("tool_search")) pi.setActiveTools([...pi.getActiveTools(), "tool_search"]);
 		goal.declare();
