@@ -82,12 +82,12 @@ pub struct Talk {
     looks: Arc<Semaphore>,
     /// tmux is asked by one at a time: if it hangs, one thread does.
     terminals: Arc<Semaphore>,
-    /// The last words of each open conversation, by process.
+    /// The last words and the present step of each open conversation, by process.
     said: Mutex<HashMap<u32, Heard>>,
 }
 
-/// Of which boot and revision, and the last words then.
-type Heard = (String, u64, Option<Last>);
+/// Of which boot and revision, and the last words and the step then.
+type Heard = (String, u64, Option<Last>, Option<Doing>);
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -982,6 +982,13 @@ struct Last {
     at: i64,
 }
 
+/// The call that a turn is at now, for the same list.
+#[derive(Clone, Serialize)]
+struct Doing {
+    name: String,
+    args: String,
+}
+
 /// None where nobody listens, or somebody else does.
 async fn greet(pid: u32, path: &Path, keep: &Keep) -> Option<Met> {
     let by = Instant::now() + GREETING;
@@ -1088,9 +1095,9 @@ impl Talk {
 
     /// What was last said in each of these, by process. Only one in which something changed is
     /// asked again, and one that does not answer in time has nothing to show.
-    async fn last(&self, open: Vec<(&Greeting, UnixStream)>) -> HashMap<u32, Last> {
+    async fn last(&self, open: Vec<(&Greeting, UnixStream)>) -> HashMap<u32, Heard> {
         let mut kept = std::mem::take(&mut *self.said.lock().unwrap_or_else(|e| e.into_inner()));
-        kept.retain(|pid, (boot, _, _)| open.iter().any(|(s, _)| s.pid == *pid && s.boot == *boot));
+        kept.retain(|pid, (boot, ..)| open.iter().any(|(s, _)| s.pid == *pid && s.boot == *boot));
         let mut asked = JoinSet::new();
         for (said, mut io) in open {
             if kept.get(&said.pid).is_some_and(|k| k.1 == said.rev) {
@@ -1102,7 +1109,11 @@ impl Talk {
                 let Asked::Answer(answer) = ask(&mut io, &request, GREETING).await else {
                     return None;
                 };
-                let page = Page::read(&answer, LATEST)?;
+                let mut page = Page::read(&answer, LATEST)?;
+                let doing = page.tools.pop().map(|t| Doing {
+                    name: t.name,
+                    args: scrub::head(&t.args, GIST).into(),
+                });
                 let spoken = |e: &Entry| {
                     matches!(e.kind, Kind::User | Kind::Assistant) && !e.text.trim().is_empty()
                 };
@@ -1111,20 +1122,17 @@ impl Talk {
                     text: scrub::head(e.text.trim(), GIST).into(),
                     at: e.at,
                 });
-                Some((pid, (boot, rev, last)))
+                Some((pid, (boot, rev, last, doing)))
             });
         }
         while let Some(got) = asked.join_next().await {
-            if let Ok(Some((pid, (boot, rev, last)))) = got {
+            if let Ok(Some((pid, (boot, rev, last, doing)))) = got {
                 // A turn can end in so many calls that no word is among the latest entries.
                 let last = last.or_else(|| kept.remove(&pid).and_then(|k| k.2));
-                kept.insert(pid, (boot, rev, last));
+                kept.insert(pid, (boot, rev, last, doing));
             }
         }
-        let all = kept
-            .iter()
-            .filter_map(|(pid, k)| Some((*pid, k.2.clone()?)));
-        let all = all.collect();
+        let all = kept.clone();
         *self.said.lock().unwrap_or_else(|e| e.into_inner()) = kept;
         all
     }
@@ -1580,7 +1588,9 @@ pub async fn list(server: &Arc<Server>) -> Result<Value, Refusal> {
         let rows = open.iter().map(|said| {
             let same = open.iter().filter(|s| s.session == said.session).count();
             let mut row = said.row(same > 1, own.get(said.cwd.as_str()), &terminals);
-            row["last"] = json!(last.get(&said.pid));
+            let heard = last.get(&said.pid);
+            row["last"] = json!(heard.and_then(|h| h.2.as_ref()));
+            row["doing"] = json!(heard.and_then(|h| h.3.as_ref()));
             row
         });
         let rest = others

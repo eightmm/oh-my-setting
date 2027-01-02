@@ -5,7 +5,7 @@ import { Opening, ask, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { listing } from "./code.js";
-import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, stateLabel, stepLabel, tell, to } from "./parts.js";
+import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, stateLabel, step, stepLabel, flat, tell, to } from "./parts.js";
 import { Box, handoff, manageDrafts, previewWords, write } from "./box.js";
 import * as desk from "./desk.js";
 import * as space from "./workspace.js";
@@ -181,21 +181,12 @@ function userWords(e, expand) {
 const marked = (failed) => (failed ? mark("cross", desk.tr("failed")) : h("span.unseen", null, desk.tr("done", "완료")));
 const unanswered = () => mark("dash", desk.tr("no result", "결과 없음"));
 const running = () => mark("spinWork", desk.tr("running"));
-const TOOLS = { bash: ["terminal", "Run", "실행"], read: ["file", "Read", "읽기"], edit: ["rename", "Edit", "수정"], write: ["rename", "Write", "쓰기"],
-  grep: ["search"], find: ["search"], ls: ["projects"] };
 const LINE = 240; // characters; the rest is a click away
 /// A step of work in a line: what it is, on what, and how it stands.
 const line = (glyph, name, what, ...end) => [icon(glyph), h("b", null, name), h("span.what", null, what.length > LINE ? `${what.slice(0, LINE)}…` : what), end];
 const row = (head, ...body) => h("details.call.does", null, h("summary", null, head), body);
-const flat = (text) => clean(text).replace(/\s+/g, " ").trim();
 /// The same line for a call that has ended, one at work and one that Pi has not stored yet.
-function called({ name = desk.tr("Tool", "도구"), args }, ...end) {
-  const [glyph, en, ko] = TOOLS[name] ?? [name.startsWith("oms") ? "agents" : "tool"];
-  const all = clean(args ?? "");
-  const what = name === "bash" ? all.replace(/^timeout: [\d.]+\n|\ntimeout: [\d.]+$/, "").trim().replace(/^command: /, "")
-    : (en && /^path: (.+)$/m.exec(all)?.[1]) ?? all.trim().replace(/\n+/g, " · ");
-  return line(glyph, en ? desk.tr(en, ko) : name, flat(what), end);
-}
+const called = (call, ...end) => line(...step(call), end);
 /// The last lines that a running command wrote.
 const written = (tail) => clean(tail?.text ?? "").split("\n").filter((l) => l.trim()).slice(-3).join("\n");
 /// What the model thinks: the end of it while it does, its beginning afterwards. Until Pi has stored it, `cut` is before it.

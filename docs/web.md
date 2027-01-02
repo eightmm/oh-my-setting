@@ -513,7 +513,7 @@ commands, read 2 files", says what the earlier ones did and how many failed, and
 What the model thought is what its provider gives Pi: a summary, all of it, or nothing. While Pi
 thinks, the line follows the end of it. Keys are hidden as anywhere else, and of a long thought up
 to 32 KiB are shown, 4 KiB while it goes on. Pi needs the OMS of this version: one that was open
-before needs `/reload` once.
+before needs `/reload` once. The sidebar says under a session that works which step it is at.
 
 What Pi and workers write is drawn as Markdown, as is a `.md` file under [Files](#fetched-files). Formulas
 stand between `$…$` or `\(…\)`, or `$$…$$`, `\[…\]`, `\begin{align}…\end{align}` or a ` ```math ` block
