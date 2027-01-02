@@ -14,7 +14,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use std::{path::Path, sync::Arc};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{Semaphore, mpsc},
 };
 
@@ -423,10 +423,54 @@ fn notification(notice: Notice) -> Value {
     json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
 
+/// Newline-delimited JSON shared by the two stdio protocols. Parse just one
+/// frame before dispatch, so backpressure also bounds the number of parsed rows.
+pub struct Messages<R> {
+    input: BufReader<R>,
+    lines: Lines,
+}
+
+impl<R: AsyncRead + Unpin> Messages<R> {
+    pub fn new(input: R) -> Self {
+        Self {
+            input: BufReader::with_capacity(32 * 1024, input),
+            lines: Lines::default(),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<std::result::Result<Value, &'static str>> {
+        loop {
+            let bytes = self.input.fill_buf().await.ok()?;
+            if bytes.is_empty() {
+                return None;
+            }
+            let n = bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |i| i + 1);
+            let dropped = self.lines.dropped;
+            let mut row = None;
+            self.lines.push(&bytes[..n], &mut |line| {
+                if !line.trim().is_empty() {
+                    row = Some(serde_json::from_str(line).map_err(|_| "parse error"));
+                }
+                true
+            });
+            self.input.consume(n);
+            if self.lines.dropped != dropped {
+                return Some(Err("message too large"));
+            }
+            if row.is_some() {
+                return row;
+            }
+        }
+    }
+}
+
 /// Serves one client until it disconnects, asks for shutdown or `stop` fires,
 /// then cancels what is still running.
 pub async fn serve(
-    mut input: impl AsyncRead + Unpin,
+    input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin + Send + 'static,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
@@ -458,75 +502,57 @@ pub async fn serve(
         watching: std::sync::Mutex::default(),
         mail: std::sync::Mutex::default(),
     });
-    let mut lines = Lines::default();
-    let mut chunk = vec![0u8; 32 * 1024];
+    let mut input = Messages::new(input);
     let mut ready = false;
     let read = async {
-        loop {
-            let n = input.read(&mut chunk).await.unwrap_or(0);
-            if n == 0 {
-                return;
-            }
-            let mut rows = Vec::new();
-            let dropped = lines.dropped;
-            lines.push(&chunk[..n], &mut |line| {
-                rows.push(line.to_string());
-                true
-            });
-            if lines.dropped > dropped {
-                server
-                    .reply(Value::Null, error(-32700, "message too large", None))
-                    .await;
-            }
-            for row in rows.iter().filter(|r| !r.trim().is_empty()) {
-                let Ok(row) = serde_json::from_str::<Value>(row) else {
-                    server
-                        .reply(Value::Null, error(-32700, "parse error", None))
-                        .await;
+        while let Some(message) = input.next().await {
+            let mut row = match message {
+                Ok(row) => row,
+                Err(reason) => {
+                    server.reply(Value::Null, error(-32700, reason, None)).await;
                     continue;
-                };
-                let id = row.get("id").cloned().unwrap_or_default();
-                let method = row.get("method").and_then(Value::as_str).map(String::from);
-                let params = row.get("params").cloned().unwrap_or_else(|| json!({}));
-                let body = match method.as_deref() {
-                    _ if row.get("jsonrpc") != Some(&json!("2.0")) => {
-                        error(-32600, "expected jsonrpc 2.0", None)
-                    }
-                    None => error(-32600, "missing method", None),
-                    Some("initialize") => {
-                        let out = server.initialize(params).await;
-                        ready |= out.is_ok();
-                        response(out)
-                    }
-                    Some(name) if !METHODS.contains(&name) => {
-                        error(-32601, &format!("unknown method `{name}`"), None)
-                    }
-                    Some("shutdown") => {
-                        server.reply(id, json!({"result": {}})).await;
-                        return;
-                    }
-                    Some(_) if !ready => error(-32600, "call initialize first", None),
-                    // Quick, and the way out when every slot waits for a run.
-                    Some(name @ "agent.cancel") => response(server.call(name, params).await),
-                    Some(name) => {
-                        let Ok(permit) = server.slots.clone().try_acquire_owned() else {
-                            let text = format!("{CONCURRENT} requests are already open");
-                            let busy = Failure::new(FailureKind::LimitReached, text);
-                            server.reply(id, Fault::Failed(busy).body()).await;
-                            continue;
-                        };
-                        let (server, name) = (server.clone(), name.to_string());
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            server
-                                .reply(id, response(server.call(&name, params).await))
-                                .await;
-                        });
+                }
+            };
+            let id = take(&mut row, "id").unwrap_or_default();
+            let params = take(&mut row, "params").unwrap_or_else(|| json!({}));
+            let body = match row.get("method").and_then(Value::as_str) {
+                _ if row.get("jsonrpc") != Some(&json!("2.0")) => {
+                    error(-32600, "expected jsonrpc 2.0", None)
+                }
+                None => error(-32600, "missing method", None),
+                Some("initialize") => {
+                    let out = server.initialize(params).await;
+                    ready |= out.is_ok();
+                    response(out)
+                }
+                Some(name) if !METHODS.contains(&name) => {
+                    error(-32601, &format!("unknown method `{name}`"), None)
+                }
+                Some("shutdown") => {
+                    server.reply(id, json!({"result": {}})).await;
+                    return;
+                }
+                Some(_) if !ready => error(-32600, "call initialize first", None),
+                // Quick, and the way out when every slot waits for a run.
+                Some(name @ "agent.cancel") => response(server.call(name, params).await),
+                Some(name) => {
+                    let Ok(permit) = server.slots.clone().try_acquire_owned() else {
+                        let text = format!("{CONCURRENT} requests are already open");
+                        let busy = Failure::new(FailureKind::LimitReached, text);
+                        server.reply(id, Fault::Failed(busy).body()).await;
                         continue;
-                    }
-                };
-                server.reply(id, body).await;
-            }
+                    };
+                    let (server, name) = (server.clone(), name.to_string());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        server
+                            .reply(id, response(server.call(&name, params).await))
+                            .await;
+                    });
+                    continue;
+                }
+            };
+            server.reply(id, body).await;
         }
     };
     // Raced as a whole: not even a reply to a stuck client may delay a stop.
@@ -1159,8 +1185,8 @@ impl Server {
             let timer = with_store(manager, |s| Ok(schedule::timer(s))).await?;
             return Ok(json!({"schedules": all, "timer": timer}));
         }
-        let now = crate::now();
         if params.get("id").is_some() {
+            let now = crate::now();
             let ch: schedule::Change = parse(params)?;
             self.client.check_receipt(&ch)?;
             let s = with_store(manager, move |s| {
@@ -1176,77 +1202,7 @@ impl Server {
             }
             return Ok(json!({"schedule": s, "needs_approval": false, "digest": null}));
         }
-        let add: schedule::Add = parse(params)?;
-        let immediate = add.in_minutes == Some(0);
-        let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
-        let mut facts = schedule::Facts::default();
-        if let Some(run) = &add.after_run {
-            let source = manager
-                .store
-                .load(run)
-                .map_err(|_| Failure::invalid(format!("no run `{run}` to wait for")))?;
-            if add.after_condition == Some(schedule::RunOn::ArtifactsVerified)
-                && source.remote.is_none_or(|r| r.required.is_empty())
-            {
-                return Err(Failure::invalid(
-                    "artifacts_verified needs a remote run with required results",
-                )
-                .into());
-            }
-        }
-        if let Some(event) = &add.watch {
-            schedule::validate_watch(manager, Path::new(&add.cwd), event)?;
-        }
-        if add.ci.is_some() {
-            let here = github::here(Path::new(&add.cwd)).await?;
-            let here = here
-                .ok_or_else(|| Failure::invalid("no commit here that Git would push to GitHub"))?;
-            facts.commit = Some(here.commit);
-        }
-        let (approved, dry_run, given) = (add.approved, add.dry_run, add.digest.clone());
-        let planned =
-            blocking(move || schedule::plan(add, facts, now, &schedule::local_offset)).await?;
-        let needs = planned.needs_approval();
-        let digest = schedule::digest(&request, &planned);
-        if dry_run {
-            let digest = if needs {
-                self.client.preview(&planned.id, &digest)?
-            } else {
-                digest
-            };
-            return Ok(json!({"schedule": planned, "needs_approval": needs, "digest": digest}));
-        }
-        let (s, receipt) = if needs && approved {
-            let given = given.ok_or_else(|| Failure::invalid("missing schedule confirmation"))?;
-            let client = self.client.clone();
-            with_store(manager, move |s| {
-                Ok((client.confirm(s, planned, &given, &digest)?, given))
-            })
-            .await?
-        } else {
-            (
-                with_store(manager, move |s| schedule::add(s, planned, false)).await?,
-                digest,
-            )
-        };
-        let mut result = json!({"schedule": s, "needs_approval": needs, "digest": receipt});
-        if immediate {
-            // The book is the receipt. Do not depend on a later schedule.list or
-            // an open stdio client to start the one-shot tick. Its lock and the
-            // per-fire claim also cover a concurrent timer or a lost reply.
-            if s.state == schedule::State::Active
-                && let Err(e) = schedule::hand_over()
-            {
-                result["note"] = json!(format!(
-                    "Saved, but could not launch the tick: {e}. Check this schedule, do not submit again."
-                ));
-            }
-        } else if s.state == schedule::State::Active
-            && matches!(s.action, schedule::Do::Agent { .. })
-        {
-            with_store(manager, |s| Ok(schedule::arm(s))).await?;
-        }
-        Ok(result)
+        Ok(schedule::create(manager, parse(params)?, Some(&self.client)).await?)
     }
 }
 

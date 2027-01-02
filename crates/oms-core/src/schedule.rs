@@ -16,10 +16,11 @@ use crate::{
     types::{Action, Failure, FailureKind, Result, RunStatus},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -350,6 +351,76 @@ pub fn digest(request: &serde_json::Value, plan: &Schedule) -> String {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
     }
     format!("{hash:016x}")
+}
+
+/// Shared by RPC and non-interactive callers. Only the client that issued
+/// a preview can confirm it. A saved ID is a receipt even if the tick fails.
+pub async fn create(
+    manager: &Manager,
+    mut req: Add,
+    client: Option<&Arc<Client>>,
+) -> Result<Value> {
+    let immediate = req.in_minutes == Some(0);
+    let mut facts = Facts::default();
+    if let Some(run) = &req.after_run {
+        let source = manager
+            .store
+            .load(run)
+            .map_err(|_| Failure::invalid(format!("no run `{run}` to wait for")))?;
+        if req.after_condition == Some(RunOn::ArtifactsVerified)
+            && source.remote.is_none_or(|r| r.required.is_empty())
+        {
+            return Err(Failure::invalid(
+                "artifacts_verified needs a remote run with required results",
+            ));
+        }
+    }
+    if let Some(event) = &req.watch {
+        validate_watch(manager, Path::new(&req.cwd), event)?;
+    }
+    if req.ci.is_some() {
+        let here = crate::github::here(Path::new(&req.cwd))
+            .await?
+            .ok_or_else(|| Failure::invalid("no commit here that Git would push to GitHub"))?;
+        facts.commit = Some(here.commit);
+    }
+    let (approved, dry_run, given) = (req.approved, req.dry_run, req.digest.take());
+    let request = serde_json::to_value(&req).map_err(|e| Failure::invalid(e.to_string()))?;
+    let now = crate::now();
+    let planned = blocking(move || plan(req, facts, now, &local_offset)).await?;
+    let needs = planned.needs_approval();
+    let digest = digest(&request, &planned);
+    let interactive =
+        || client.ok_or_else(|| Failure::invalid("missing interactive schedule confirmation"));
+    if dry_run {
+        let token = if needs {
+            interactive()?.preview(&planned.id, &digest)?
+        } else {
+            digest
+        };
+        return Ok(json!({"schedule": planned, "needs_approval": needs, "digest": token}));
+    }
+    let store = manager.store.clone();
+    let (s, receipt) = if needs && approved {
+        let given = given.ok_or_else(|| Failure::invalid("missing schedule confirmation"))?;
+        let client = interactive()?.clone();
+        blocking(move || Ok((client.confirm(&store, planned, &given, &digest)?, given))).await?
+    } else {
+        (blocking(move || add(&store, planned, false)).await?, digest)
+    };
+    let mut result = json!({"schedule": s, "needs_approval": needs, "digest": receipt});
+    if s.state != State::Active {
+        return Ok(result);
+    }
+    if immediate && let Err(e) = hand_over() {
+        result["note"] = json!(format!(
+            "Saved, but could not launch the tick: {e}. Check this schedule, do not submit again."
+        ));
+    } else if !immediate && matches!(s.action, Do::Agent { .. }) {
+        let store = manager.store.clone();
+        blocking(move || Ok(arm(&store))).await?;
+    }
+    Ok(result)
 }
 
 /// What only the caller can find out: the commit checked out.

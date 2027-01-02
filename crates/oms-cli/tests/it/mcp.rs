@@ -114,6 +114,19 @@ fn handshake_notifications_errors_and_eof() {
     let rig = Rig::new();
     let mut c = McpClient::start(&rig);
 
+    // Fragmented JSON, blank rows and a bad frame must not swallow the next ID.
+    let input = c.stdin.as_mut().unwrap();
+    input
+        .write_all(b" \n{bad}\r\n{\"jsonrpc\":\"2.0\",\"id\":")
+        .unwrap();
+    input.write_all(b"\"x\",\"method\":\"ping\"}\n").unwrap();
+    input.write_all(&vec![b'x'; 4 * 1024 * 1024 + 1]).unwrap();
+    input.write_all(b"\n\n").unwrap();
+    let next = || c.rows.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(next()["error"]["message"], "parse error");
+    assert_eq!(next()["id"], "x");
+    assert_eq!(next()["error"]["message"], "message too large");
+
     // Must initialize first.
     let pre = c.raw_call("tools/list", json!({}));
     assert_eq!(pre["error"]["code"], json!(-32600));
@@ -447,6 +460,14 @@ fn team_status_memory_changes_and_schedule() {
     );
     assert!(!err, "{added}");
     let sid = added["schedule"]["id"].as_str().unwrap().to_string();
+    let (err, missing) = c.tool(
+        "oms_schedule",
+        json!({"action":"add", "task":"follow", "after_run":"rmissing", "cwd":cwd}),
+    );
+    assert!(
+        err && missing.as_str().unwrap().contains("no run `rmissing`"),
+        "{missing}"
+    );
 
     let (err, slist) = c.tool("oms_schedule", json!({"action": "list", "cwd": cwd}));
     assert!(!err, "{slist}");

@@ -5,7 +5,7 @@ use clap::{Args, Subcommand};
 use oms_core::{
     cluster,
     config::{Config, Paths},
-    github, history, machines, memory, remote, rpc,
+    history, machines, memory, remote, rpc,
     runs::{Manager, Report, Task},
     schedule, scrub,
     store::{PAGE, Store},
@@ -174,54 +174,7 @@ pub async fn schedule_add(manager: &Arc<Manager>, mut add: schedule::Add) -> Res
     }
     add.approved = false;
     add.dry_run = false;
-    let immediate = add.in_minutes == Some(0);
-    let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
-    let mut facts = schedule::Facts::default();
-    if let Some(run) = &add.after_run {
-        let source = manager
-            .store
-            .load(run)
-            .map_err(|_| Failure::invalid(format!("no run `{run}` to wait for")))?;
-        if add.after_condition == Some(schedule::RunOn::ArtifactsVerified)
-            && source.remote.is_none_or(|r| r.required.is_empty())
-        {
-            return Err(Failure::invalid(
-                "artifacts_verified needs a remote run with required results",
-            ));
-        }
-    }
-    if let Some(event) = &add.watch {
-        schedule::validate_watch(manager, Path::new(&add.cwd), event)?;
-    }
-    if add.ci.is_some() {
-        let here = github::here(Path::new(&add.cwd)).await?;
-        let here =
-            here.ok_or_else(|| Failure::invalid("no commit here that Git would push to GitHub"))?;
-        facts.commit = Some(here.commit);
-    }
-    let now = oms_core::now();
-    let planned =
-        blocking(move || schedule::plan(add, facts, now, &schedule::local_offset)).await?;
-    let needs = planned.needs_approval();
-    let digest = schedule::digest(&request, &planned);
-    let s = with_store(manager, move |store| schedule::add(store, planned, false)).await?;
-    let mut result = json!({"schedule": s, "needs_approval": needs, "digest": digest});
-    if immediate {
-        if s.state == schedule::State::Active
-            && let Err(e) = schedule::hand_over()
-        {
-            result["note"] = json!(format!(
-                "Saved, but could not launch the tick: {e}. Check this schedule, do not submit again."
-            ));
-        }
-    } else if s.state == schedule::State::Active && matches!(s.action, schedule::Do::Agent { .. }) {
-        with_store(manager, |store| {
-            schedule::arm(store);
-            Ok(())
-        })
-        .await?;
-    }
-    Ok(result)
+    schedule::create(manager, add, None).await
 }
 
 /// Read-only status of registered machines and saved remote runs for `cwd`.
