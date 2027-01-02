@@ -1959,7 +1959,7 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     // A free second place on the quick, roomier account beats a first place
     // elsewhere. Once both are full, use the next quick plan before the slow one.
     let slots = Rig::new();
-    slots.config("order = [\"agy\", \"codex\", \"claude\"]\n[limits]\nmax_provider_workers = 2\n");
+    slots.config("order = [\"agy\", \"codex\", \"claude\"]\n[limits]\nmax_provider_workers = 2\nmax_parallel_workers = 4\n");
     slots.put(ledger, &agy);
     slots.put("codex.limits", &limits(65));
     let mut a = slots.serve();
