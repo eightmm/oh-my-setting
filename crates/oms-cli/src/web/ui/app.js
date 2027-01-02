@@ -949,7 +949,7 @@ document.addEventListener("toggle", (e) => {
     if (e.newState === 'open' && menu.matches(':popover-open')) {
       const chat = menu.closest('.talk');
       let trigger = e.source ?? (chat ? chat.querySelector(menu.matches('.model-picker') ? '.model-pick' : `[popovertarget="${CSS.escape(menu.id)}"]`) : document.querySelector(`[popovertarget="${menu.id}"]`));
-      if (!chat && !trigger?.offsetWidth) trigger = document.querySelector('[popovertarget="computer"]');
+      if (!chat && !trigger?.offsetWidth) trigger = document.querySelector('.switcher');
       if (trigger) {
         floating = { menu, trigger };
         const info = menu.querySelector('.about-info');
