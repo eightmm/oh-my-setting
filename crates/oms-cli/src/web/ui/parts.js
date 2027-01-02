@@ -333,11 +333,10 @@ function activity(p, list) {
   return h("span.proj-status", { title: label, "aria-label": label }, glyph(shape, ` ${TONES[shape]}`), list.length);
 }
 
-/// An app in a terminal, in the side menu as a session of Pi is. One without a reference is a
-/// pane that is not connected to one yet.
+/// Web chats share Pi's sidebar. Existing interactive processes keep explicit terminal links.
 export function cliItem(app, number, select, active, menu) {
   const { project, program, reference, shell } = app, name = cliNames.get(program);
-  const href = shell ? to.shell(project, reference) : to.chat(project, program, reference);
+  const href = shell ? to.shell(project, reference) : app.terminal ? `#/cli/${project}/${program}/${reference}` : to.chat(project, program, reference);
   const title = app.title || name, state = reference ? app.state : null;
   const shape = STATES[state]?.[1];
   const label = tr('Session actions');

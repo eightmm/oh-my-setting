@@ -60,30 +60,23 @@ patch; inspect it rather than silently starting over.
 
 ### Claude Code, Codex and Antigravity as sessions
 
-With terminal access, **＋** beside a project opens Claude Code, Codex or Antigravity. Press
-**Start** once: the installed app itself runs in the project with your host permissions, not in an
-isolated copy. It edits files directly and asks for approval on its own screen. For an isolated
-patch use **Direct task…** instead. The box below types what you write into the app and presses
-Enter, also during a turn, so look at the screen first when it asks something. Every command of the
-app works as in a terminal: `/model`, `/effort`, `/goal`, skills and plugins. Click the screen to
-type directly, or use the keys above the box. <kbd>Ctrl</kbd> + <kbd>`</kbd> goes from the screen to the box and back. A message of several lines arrives as one message.
-Opening a page starts nothing, and only the press of **Start** asks for the plan.
+With terminal access, **＋** beside a project opens an OMS chat. Opening or restoring it does not
+start a process. Send once to run the official subscription CLI in a writable isolated copy. Review
+its changes before applying them. The conversation shows Markdown and reported activity, not
+a terminal screen. Use **Terminal** separately for interactive commands. `/model` and `/effort`
+open the web picker; commands marked **CLI reference** are not sent.
 
-Each app that runs is a session in the sidebar, with its title and whether it works, waits for you
-or is idle. This is only what the app says of itself: Codex in the title of its terminal, Claude Code
-in the title and its own session file, Antigravity by the title command that OMS gives it at the
-start. Antigravity names no session, so the first message from the web since the server began stands for the title. What an
-app does not say is **unknown**. `claude`, `codex` or `agy` that you start by hand in a web shell is
-listed too and leads to that shell. Apps in other terminals of the host are not.
+During a run, Send queues a continuation on the same CLI. It starts only after success, not as an
+interrupt. Claude Code and Codex resume the CLI session. Antigravity pins its shell to the
+previous working directory, so each follow-up starts a fresh CLI conversation with bounded
+prior requests and the last reply summary. Cancel from the running message. Closing the pane
+does not cancel anything.
+The sidebar remembers chats in this tab, including the latest 24 receipts per chat, not a second
+copy of their transcripts. Opening by name returns to the last chat for that project and app.
+Use **New chat** for a separate conversation. Project runs remain available after closing a chat.
 
-Every login of yours with terminal access sees the same terminals: start at the desk and go on
-on the phone. Both may type. If an app already runs, its name opens that one; **Another …** in
-the menu of the title starts a second. Apps and shells go on when the web server restarts, and the next
-server finds them by itself; log in with terminal access again to see them. **… → End…** ends
-an app after you confirm, as does its own quit command. Closing a pane or the page ends nothing.
-
-Files and pictures go along as local paths, up to six. The app opens them by its own rules. What is written in
-the box is kept in memory only, and the browser asks before it goes with the page.
+Up to six files or pictures go along as validated paths. Access depends on the CLI sandbox;
+this is not a guarantee that the model can see an image.
 
 With **＋ → Codex** and so on in a conversation of Pi, the app stands beside it, and the
 sidebar shows both in one split group.
@@ -93,9 +86,8 @@ updates. A target is a public label, not an inbox or notification. Notes are unt
 after 30 minutes and do not survive a server restart. Up to 40 notes or 1 MiB per board; 256 KiB per note.
 This is separate from the Pi folder feed.
 
-Closing a pane does not cancel its run. This browser tab can restore the last eight run references
-per conversation on reload (up to 24 conversations). It does not save prompt text, output, login
-secrets or confirmation tickets in those receipts. Unsaved CLI drafts do not survive a page reload.
+The tab keeps up to 100 conversations. Receipts do not contain prompt text, output, login
+secrets or confirmation tickets. Unsaved CLI drafts do not survive a page reload.
 A lost confirmation is not replayed. Check the project's runs if the outcome is unclear.
 
 ## What Overview shows
@@ -507,8 +499,9 @@ compaction summary loads up to 256 KiB from the same Pi; closing it drops the ex
 Each step that Pi takes between two things that were said is a line: what it is, on what, and how
 it stands: a command, the path that is read or changed, any other tool with what it was called
 with, a notice, and what the model thought. The running one stands there too, with its time and,
-for a command, the last lines that it wrote. Click a line for all of it. Of many steps the last eight or so are shown, and a line before them, "Ran 3
-commands, read 2 files", says what the earlier ones did and how many failed, and opens them.
+for a command, the last lines that it wrote. Only the latest step is shown by default. A live
+thought or tool takes that same spot. Click the summary above it (for example, “Ran 3 commands,
+read 2 files”) to see earlier steps and failures. Open details stay in place while you read.
 
 What the model thought is what its provider gives Pi: a summary, all of it, or nothing. While Pi
 thinks, the line follows the end of it. Keys are hidden as anywhere else, and of a long thought up

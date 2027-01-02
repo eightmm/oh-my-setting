@@ -733,7 +733,7 @@ impl Manager {
     pub(super) fn context_bytes(&self, req: &RunRequest, id: &str) -> usize {
         match &req.local_brief {
             Some((_, text)) => text.len(),
-            None => self.story(id).len() + self.unfinished(id).len(),
+            None => self.story(id, req.cli_chat).len() + self.unfinished(id).len(),
         }
     }
 

@@ -220,7 +220,11 @@ impl Manager {
             ));
         }
         let job = Job {
-            prompt: &prompt,
+            prompt: if call.req.cli_chat {
+                call.prompt
+            } else {
+                &prompt
+            },
             model: &call.choice.model,
             effort: call.choice.effort.as_deref(),
             mode,
@@ -232,7 +236,11 @@ impl Manager {
             sandbox: sandbox.as_deref(),
         };
         let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
-        let command = call.login.kind.command(&job);
+        let command = if call.req.cli_chat {
+            call.login.kind.chat_command(&job)
+        } else {
+            call.login.kind.command(&job)
+        };
         let depth = self.depth.saturating_add(1).to_string();
         env.push((DEPTH_ENV.into(), depth));
         env.push((process::RUN_ENV.into(), call.id.into()));

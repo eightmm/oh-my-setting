@@ -1865,9 +1865,16 @@ esac
     await page.setViewportSize({ width: 1440, height: 900 });
     ok("what comes from Pi is text", await page.evaluate(() => !document.querySelector(".talk b b, .talk script, .talk .words b") && [...document.querySelectorAll(".entries a")].every((a) => /^https?:/.test(a.getAttribute("href")) && a.rel.includes("noopener") && a.textContent === a.getAttribute("href"))), await t.main());
     ok("an address can be opened", (await page.locator('.entries a[href="https://example.invalid/a?b=1"]').count()) === 1);
+    const failedGroup = page.locator('.entries .steps > button').filter({hasText:'1 failed'}).first();
+    ok('a folded command still signals its failure', await failedGroup.isVisible());
+    const foldedFailure = await failedGroup.getAttribute('aria-expanded') === 'false';
+    if (foldedFailure) await failedGroup.evaluate(el => el.click());
     const lines = await page.locator(".does:visible").evaluateAll((all) => all.map((d) => { const s = d.querySelector("summary") ?? d; return [s.innerText.replace(/\s+/g, " ").trim(), s.offsetHeight]; }));
     ok("each step is one line with what it works on, and says that it failed", lines.some(([text]) => /^Run curl -d .* failed$/.test(text)) && lines.every(([, high]) => high < 52), JSON.stringify(lines));
 
+    if (foldedFailure) await failedGroup.evaluate(el => el.click());
+    await page.evaluate(() => window.scrollTo(0,document.documentElement.scrollHeight));
+    await t.until('back at the bottom after inspecting the failure',async () => (await t.gap()) < 5);
     for (let i = 0; i < 40; i++) pi.say("assistant", `Line ${i} of a long talk.\n\nWith two parts.`);
     await t.says("Line 39 of");
     ok("the end is followed", (await t.gap()) < 5, await t.gap());
@@ -4137,44 +4144,17 @@ esac
     ok('voice and two references survive navigation', await input.inputValue()==='Review my attachments' && await card.locator('figure').count()===2);
     if (opt.out) await page.screenshot({path:join(opt.out, 'cli-web.png')});
     ok('navigation never opens Claude or sends a draft', !tty.length);
-    await card.getByText('Start Claude Code',{exact:true}).click(); await card.locator('.xterm').waitFor();
     await card.locator('.cli-input .main').click();
-    await t.until('one click types the attachment request', async () => tty.some(a=>a.action==='type'));
-    ok('file and voice send once without creating a worker', requests.join() === 'references' && !pi.got.length);
-    await input.fill('More'); await card.locator('input[type=file]').setInputFiles({name:'more.md',mimeType:'text/markdown',buffer:Buffer.from('more')}); await card.locator('.added figcaption').waitFor();
-    await input.press('Enter'); await t.until('a message with a file is sent', async () => await input.inputValue() === '');
-    ok('and the field keeps the keyboard', await input.evaluate(el => document.activeElement === el)); requests.pop();
-    // What the terminal did not take for sure is the draft again, also after the page was out of sight.
-    for (const [why, answer] of [['another device was first', r => r.fulfill({status:409,json:{error:{kind:'moved',message:'moved'}}})], ['the connection is lost', r => r.abort()]]) {
-      await page.evaluate(() => { for (const v of ['hidden', 'visible']) { Object.defineProperty(document, 'visibilityState', {configurable:true,get:() => v}); document.dispatchEvent(new Event('visibilitychange')); } delete document.visibilityState; });
-      const refuse = r => r.request().postDataJSON().action === 'type' ? answer(r) : r.fallback();
-      t.quiet = true; await page.route('**/projects/*/terminal', refuse);
-      await input.fill('My words'); await input.press('Enter'); await card.locator('.tty-error').waitFor();
-      ok(`the words come back when ${why}`, await input.inputValue() === 'My words');
-      await page.unroute('**/projects/*/terminal', refuse); await input.fill('');
-      const again = card.getByText('Read the screen again'); if (await again.count()) await again.click();
-      await t.until('the screen is there again', async () => await card.locator('.app-keys').isVisible()); t.quiet = false;
-    }
-    const stdin = tty.find(a=>a.action==='type').data;
-    const uploads = stdin.match(/[a-f0-9]{32}\.(?:bin|png)/g) ?? [];
-    ok('Claude receives typed words, voice and both local uploads', stdin.startsWith('Review my attachments') && stdin.endsWith('\r') && stdin.includes('review.md') && uploads.length === 2 && !pi.got.length);
-    await input.fill('/model'); await input.press('Enter');
-    await t.until('native model command while working', async () => tty.some(a=>a.data==='/model\r' && a.pane===pane));
-    await mic.click(); await page.evaluate(() => testMic.say('while working',true)); await mic.click();
-    ok('voice input while Claude works', await input.inputValue()==='while working' && tty.filter(a=>a.action==='open').length===1);
-    ok('references identify the original document and the re-encoded image', readFileSync(join(home.state,'web/attachments',uploads[0]),'utf8') === 'review data' && readFileSync(join(home.state,'web/pictures',uploads[1])).readUInt32BE(0) === 0x89504e47);
+    await t.until('one submission launches a checked CLI run',async () => requests.includes('start'));
+    await card.locator('.cli-question').waitFor({timeout:6000});
+    ok('the message and both attachments belong to the web chat', (await card.locator('.cli-question').innerText()).includes('Review my attachments') && (await card.locator('.cli-question details').textContent()).includes('review.md'));
+    ok('only the subscription path was used',requests.join(',')==='preview,start' && !tty.length && !pi.got.length);
     await page.setViewportSize({width:390,height:800});
-    ok('an app has the whole phone, as a conversation has', await card.locator('.bar').evaluate(bar => bar.scrollWidth <= bar.clientWidth+1 && bar.getBoundingClientRect().bottom <= innerHeight && innerHeight - bar.getBoundingClientRect().bottom < 24
-      && !document.querySelector('.side > .links').offsetHeight && !document.querySelector('.brand').offsetHeight && document.documentElement.scrollHeight <= innerHeight));
-    ok('phone shows live CLI keys and screen', await card.locator('.app-keys').isVisible() && await card.locator('.xterm').isVisible());
-    if (opt.out) await page.screenshot({path:join(opt.out, 'cli-phone.png')});
-    ok('no duplicate model picker', !await card.locator('.model-pick').count());
-    for (const provider of ['codex','agy']) {
-      await page.evaluate(hash => location.hash = hash, `#/chat/${project}/${provider}`);
+    for (const provider of ['codex','agy','claude']) {
+      await t.go(`#/chat/${project}/${provider}`);
       const chat = page.locator(`.web-cli [data-cli=${provider}]`);
-      await chat.locator('textarea').fill(provider);
-      await chat.locator('.mic').click(); await page.evaluate(() => testMic.say('draft',true)); await chat.locator('.mic').click();
-      ok(`${provider} shares the composer but not the draft`, await chat.locator('textarea').inputValue() === `${provider} draft` && await chat.locator('input[type=file]').count() === 1 && requests.join() === 'references');
+      await chat.locator('.write textarea').waitFor({timeout:5000});
+      ok(`${provider} has a phone composer instead of a terminal`, !await chat.locator('.xterm,.app-keys').count() && !tty.length && await chat.locator('.mic').count()===1 && await chat.evaluate(el => el.querySelector('.cli-head').scrollWidth <= el.querySelector('.cli-head').clientWidth+1));
     }
     return [home,f];
   },
@@ -4202,59 +4182,56 @@ esac
     await task.fill(''); ok('with nothing written it does not ask', await leaves());
     return [home, f];
   },
-  /// Apps beside a conversation of Pi: each keeps its terminal and its draft, and has one row in the menu.
   async clicards(browser) {
     const { home, f, t, pi, project } = await talking(browser, { terminal: true });
-    const { page } = t, tty = [], panes = { codex: 'c'.repeat(32), claude: 'b'.repeat(32) }, open = new Set(); let seq = 0, later = false;
+    const { page } = t, calls = [];
     await page.setViewportSize({width:1536,height:900});
-    await page.route('**/api/v1/overview', async r => {
-      const data = await (await r.fetch()).json();
-      await r.fulfill({json:{...data,programs:[...open].map(program => ({project,program,reference:panes[program].slice(0,24),title:`About ${program}`,state:program === 'codex' ? 'working' : 'idle',shell:false})).concat(later ? {project,program:'claude',reference:'d'.repeat(24),title:'Later claude',state:'idle',shell:false} : [])}});
+    await page.route('**/projects/*/direct', route => {
+      const body = route.request().postDataJSON();
+      if (body.action === 'models') return route.fulfill({json:{provider:body.provider,models:[{id:'test-model',version:'9.7',efforts:body.provider === 'claude' ? ['high','xhigh','ultracode'] : ['high'],context:32000}]}});
+      calls.push(body);
+      return route.fulfill({ json:body.action === 'preview' ? {provider:body.provider,model:body.previous ? 'unexpected-model' : 'test-model',effort:'high',ticket:'single-use',reasons:[]}
+        : {result:'accepted',run:'rcli1'} });
     });
-    await page.route('**/projects/*/terminal', route => {
-      const data = route.request().postDataJSON(), program = data.program ?? Object.keys(panes).find(p => panes[p] === data.pane); tty.push({...data, program});
-      if (data.action === 'open') open.add(program);
-      if (['type','paste'].includes(data.action)) seq++;
-      return route.fulfill({json:{result:'ok',program,pane:panes[program],seq,screen:`Screen of ${program}`,cols:80,rows:24,x:1,y:1,cursor:true}});
-    });
+    let finished = false;
+    await page.route('**/runs/rcli1/events?*', route => route.fulfill({json:{events:[{kind:'activity',seq:1,text:'Reviewing parser'}, {kind:'activity',seq:2,text:'→ command npm test'}]}}));
+    await page.route('**/runs/rcli1', route => route.fulfill({json:{project_id:project, report:'A **clear** recommendation.',
+      run:{id:'rcli1', seq:2, session:`web-chat-${project}-codex-${calls[0].chat}`, provider:'codex', mode:'write', patch:true, model:'test-model', task:'Review the parser', status:finished ? 'succeeded' : 'running'}}}));
     const add = async name => {
       await page.locator('.open-split:visible, .split-add:visible').first().click(); await page.locator(`.split-choices [data-pane=${name}]`).click();
       const card = page.locator(`[data-cli=${name}]`); await card.waitFor(); return card;
     };
     const draft = page.locator('.talk .write textarea').first(); await draft.fill('Keep this Pi draft');
-    const codex = await add('codex'); ok('a pane starts nothing by itself', !tty.length);
-    await codex.getByText('Start Codex',{exact:true}).click(); await codex.locator('.xterm').waitFor();
-    const claude = await add('claude'), input = claude.locator('.write textarea');
-    await claude.getByText('Start Claude Code',{exact:true}).click(); await claude.locator('.xterm').waitFor();
-    await input.fill('/go'); await input.dispatchEvent('keydown',{key:'Enter',isComposing:true});
-    ok('IME enter does not send', await input.inputValue()==='/go' && !tty.some(a=>a.action==='type'));
-    await input.fill('/effort ultracode'); await input.press('Enter');
-    await t.until('a command goes to the app as it is', async () => tty.some(a=>a.pane===panes.claude && a.data==='/effort ultracode\r'));
-    // The driver itself counts as a press: this is a page that nobody touched.
-    await page.addInitScript(() => Object.defineProperty(navigator, 'userActivation', { value: { isActive: false } }));
-    await page.reload(); await claude.locator('.xterm').waitFor({timeout:5000}); await codex.locator('.xterm').waitFor({timeout:5000});
-    ok('a reload goes back to both and starts none', tty.filter(a=>a.action==='open').length===2 && tty.filter(a=>a.action==='attach').length===2 && tty.filter(a=>a.action==='type').length===1);
-    ok('only the press of Start asks for the plan', tty.every(a=>a.action!=='open' || a.check_plan) && tty.every(a=>a.action!=='attach' || !a.check_plan), JSON.stringify(tty.filter(a=>/open|attach/.test(a.action))));
-    await t.until('the list is there', async () => (await page.locator('.projs').innerText()).includes('About claude'));
-    ok('the heads are numbered and say what each is about', (await codex.locator('h1').innerText()).startsWith('2 · About codex') && (await claude.locator('h1').innerText()).startsWith('3 · About claude'), await claude.locator('h1').innerText());
-    const entry = page.locator('.projs a[href^="#/chat/"]');
-    ok('one row each, in the split group, with the signs of Pi', await entry.count()===2 && await entry.evaluateAll(all=>all.every(a=>!!a.closest('.split-group'))) && !!await entry.locator('.spinWork').count() && !!await entry.locator('.ring').count(), await page.locator('.projs').innerText());
+    const codex = await add('codex'), task = codex.locator('textarea');
+    await task.fill('/');
+    ok('Codex command reference is not the Claude list', await codex.locator('.commands b:text-is("/worktree")').count()===1 && !await codex.locator('.commands b:text-is("/claude-api")').count());
+    await task.fill('/mod'); await task.press('ArrowDown'); await task.press('Enter');
+    await page.locator('.cli-picker').waitFor({timeout:3000}); await page.keyboard.press('Escape');
+    await task.fill('Review the parser'); await codex.locator('.cli-model').click();
+    await page.locator('.cli-picker [data-model="test-model"]').click();
+    await page.locator('.cli-efforts button:text-is("high")').click();
+    await page.locator('.cli-picker .tools button').last().click();
+    ok('the model release stays in the header', await codex.locator('.model-name').textContent()==='test-model 9.7');
+    ok('selecting a model preserves text without a preview', await task.inputValue() === 'Review the parser' && !calls.length);
+    await task.press('Enter');
+    await t.until('Enter starts the checked request', async () => calls.length >= 2);
+    ok('preview includes explicit model and effort', calls[0].model === 'test-model' && calls[0].effort === 'high');
+    ok('Enter sends once without a second button or a stray boolean', calls.length === 2 && calls[0].action === 'preview' && calls[0].write && calls[0].provider === 'codex' && calls[1].action==='start' && !pi.got.length && !await codex.locator('.cli-state button.main').count() && !(await codex.innerText()).includes('false'));
+    await codex.locator('.cli-activity button').waitFor({timeout:5000});
+    ok('the current command and count are visible together', (await codex.locator('.args').innerText()).includes('npm test') && await codex.locator('.did').innerText()==='Ran 1 command');
+    await task.fill('Check again'); await task.press('Enter'); await codex.locator('.cli-state .bad').waitFor({timeout:5000});
+    ok('working follow-up is bound to the receipt; model mismatch preserves text', calls.length===3 && calls[2].previous==='rcli1' && calls[2].after_success && await task.inputValue()==='Check again');
+    finished = true;
+    await codex.locator('.report strong').waitFor({timeout:5000});
+    await codex.locator('.cli-activity button').click();
+    ok('structured tool rows, Markdown and review link', (await codex.locator('.cli-events').innerText()).includes('npm test') && await codex.locator('.cli-changes').getAttribute('href')==='#/run/rcli1/changes');
+    const claude = await add('claude'); await claude.locator('textarea').fill('Another draft');
+    ok('independent composers', await task.inputValue()==='Check again' && await draft.inputValue()==='Keep this Pi draft' && !pi.got.length);
     if (opt.out) await page.screenshot({path:join(opt.out,'cli-cards.png')});
-    ok('the draft of Pi is there too', await draft.inputValue()==='Keep this Pi draft' && !pi.got.length);
-    // Another one that was opened meanwhile does not take the place of the one in the pane.
-    await input.fill('Only for this one'); later = true; const before = tty.length; await page.locator(`.projs a[href="#/project/${project}"]`).first().click();
-    await t.until('both are listed', async () => (await page.locator('.projs').innerText()).includes('Later claude'));
-    await t.go('#/session/s-open'); await claude.locator('.xterm').waitFor({timeout:5000});
-    ok('the pane stays with its own app', tty.slice(before).every(a=>a.program!=='claude' || (a.reference ?? a.pane).startsWith(panes.claude.slice(0,24))) && (await claude.locator('h1').innerText()).includes('About claude') && await input.inputValue()==='Only for this one', await claude.locator('h1').innerText());
-    await entry.filter({hasText:'About claude'}).click({timeout:5000}); await page.locator('.split-tool.chosen [data-cli=claude]').waitFor({timeout:5000});
-    await page.setViewportSize({width:390,height:780});
-    await t.until('an app fits a phone', () => page.locator('.cli-chat:visible').first().evaluate(el => el.clientWidth > 240 && [...el.querySelectorAll('.cli-head,.cli-input .bar')].every(e => e.scrollWidth <= e.clientWidth + 1)));
-    await page.setViewportSize({width:320,height:640});
-    ok('on a narrow one the first key can still be reached', await page.locator('.app-keys:visible').first().evaluate(el => { el.scrollLeft = 0; return el.firstChild.getBoundingClientRect().left >= el.getBoundingClientRect().left - 1; }));
-    return [home, f];
+    await page.reload(); await codex.locator('.report strong').waitFor({timeout:6000});
+    ok('reload only reads receipts',calls.length===3 && !await page.locator('.xterm').count());
+    return [home,f];
   },
-
-  /// A phone drops a page that is not looked at and loads it again: the reader is where they were.
   async reloadPlace(browser) {
     const { home, one, ids } = seeded(), code = await home.up();
     const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
@@ -4770,8 +4747,10 @@ esac
   },
   /// A page from before an update cannot use a part from after it: only loading the page again helps.
   async newerPart(browser) {
-    const { home, f, t, pi } = await talking(browser, { terminal: true }); const { page } = t;
-    const pane = 'b'.repeat(32), id = 'f'.repeat(32);
+    const { home, f, t, pi, one } = await talking(browser, { terminal: true }); const { page } = t;
+    const pane = 'b'.repeat(32);
+    mkdirSync(join(one,'artifacts'),{recursive:true});
+    writeFileSync(join(one,'artifacts/a.xyz'),'1\n\nO 0 0 0',{mode:0o600});
     let seq = 1, cols = 80, rows = 24;
     t.quiet = true;
     await page.route('**/projects/*/terminal', (route) => {
@@ -4783,7 +4762,7 @@ esac
     await page.route('**/api/v1/report', (route) => route.fulfill({ json: { name: 'a.xyz', kind: 'xyz', text: '1\n\nO 0 0 0' } }));
     for (const part of ['terminal', 'structure']) await page.route(`**/${part}.js`, (route) => route.fulfill({ contentType: 'text/javascript',
       body: `import { ofTheNextVersion } from "./dom.js"; export const mount = ofTheNextVersion, structure = mount;` }));
-    pi.say('assistant', 'A molecule.', { files: [{ id, name: 'a.xyz', kind: 'xyz', size: 9, artifact: true }] });
+    pi.say('assistant', 'A molecule. [View](artifacts/a.xyz)');
     await t.says('A molecule.');
     await page.locator('.write textarea').first().click(); await page.keyboard.press('Control+Backquote');
     await t.until('the terminal says to reload', async () => (await page.locator('.console').innerText()).includes('Could not load the terminal. Reload the page.'));
@@ -5315,96 +5294,44 @@ esac
     return [home, f];
   },
 
-  /// Each CLI is its real app, shown as a session: with its title and state, on every device of
-  /// the user, and after another server took the place of the one that opened it.
+  /// Real server, fake official CLIs. No tmux or terminal protocol in a chat.
   async apps(browser) {
-    const home = new Home({ terminal: true }), root = home.repo("shop"), probe = join(home.dir, "probe"); mkdirSync(probe);
-    for (const name of ["codex", "claude", "agy"]) {
-      const at = join(home.dir, "bin", name); symlinkSync(join(REPO, "tests/fake/provider.sh"), join(probe, name)); rmSync(at);
-      writeFileSync(at, `#!/bin/bash
-name=\${0##*/}; [ -t 0 ] || exec "$HOME/probe/$name" "$@"
-say() { s=busy w='⠙ Working' a=working; [ "$1" = rest ] && s=idle w=Ready a=idle
-  case $name in claude) mkdir -p "$HOME/.claude/sessions"; echo "{\\"procStart\\":\\"$(cut -d' ' -f22 /proc/$$/stat)\\",\\"status\\":\\"$s\\"}" >"$HOME/.claude/sessions/$$.json"; printf '\\033]0;✳ Plan %s\\007' $$ ;;
-  codex) printf '\\033]0;%s | Repair the till\\007' "$w" ;; agy) printf '\\033]0;agent %s\\007' "$a" ;; esac; }
-echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line"; say "$line"; done
-`, { mode: 0o755 });
+    const home = new Home({terminal:true}), root = home.repo('shop');
+    home.oms(root,'run','hello','--provider','codex'); home.oms(root,'status','--json');
+    const code = await home.up('--terminal'), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`,code), {page} = t;
+    const id = (await t.api('/projects')).projects[0].id;
+    const tty = [], calls = [];
+    page.on('request',r => {
+      if (r.url().endsWith('/terminal')) tty.push(r.postDataJSON().action);
+      if (r.url().endsWith('/direct')) calls.push(r.postDataJSON());
+    });
+    for (const program of ['claude','agy','codex']) {
+      await t.go(`#/chat/${id}/${program}`);
+      const chat = page.locator(`.web-cli [data-cli=${program}]`), input = chat.locator('textarea');
+      await input.fill(`Review the ${program} change`); await input.press('Enter');
+      await chat.locator('.assistant .report').waitFor({timeout:10000});
+      const url = page.url();
+      ok(`${program} uses its own writing CLI`,calls.at(-2)?.provider===program && calls.at(-2)?.write && !tty.length);
+      const raw = readFileSync(join(home.dir,`task.${program}`),'utf8').trimEnd();
+      const content = program === 'codex' ? raw : JSON.parse(raw).message.content;
+      ok(`${program} gets only the original message`,content===`Review the ${program} change`);
+      await t.go(`#/project/${id}`); await t.go(`#/chat/${id}/${program}`);
+      await chat.locator('.assistant .report').waitFor({timeout:5000});
+      ok(`${program} reopens the same chat`,page.url()===url && /[a-f0-9]{24}$/.test(url));
+      const prior = calls.at(-2);
+      await input.fill('Continue with the same CLI'); await input.press('Enter');
+      await t.until(`${program} returns the second reply`,async () => (await chat.locator('.assistant .report').count()) === 2,10000);
+      const next = calls.at(-2);
+      ok(`${program} continues its own session`,next.chat===prior.chat && next.provider===program && !!next.previous && !next.after_success);
+      const sent = readFileSync(join(home.dir,`task.${program}`),'utf8').trimEnd();
+      const follow = program === 'codex' ? sent : JSON.parse(sent).message.content;
+      ok(`${program} passes the follow-up with history only for a fresh agy shell`,program === 'agy'
+        ? follow.includes('Review the agy change') && follow.endsWith('Continue with the same CLI')
+        : follow === 'Continue with the same CLI');
     }
-    home.oms(root, "run", "hello", "--provider", "codex"); home.oms(root, "status", "--json");
-    const base = () => `http://127.0.0.1:${home.port}`, code = await home.up("--terminal"), t = await Tab.open(browser, base(), code), { page } = t, id = (await t.api("/projects")).projects[0].id;
-    const names = { codex: "Codex", claude: "Claude Code", agy: "Antigravity" };
-    const screen = page.locator("main .native-shell"), say = page.locator("main textarea[data-key=say]"), rows = page.locator(".side .proj-session[data-state]");
-    const list = async (of = rows) => (await of.evaluateAll((all) => all.map((a) => `${a.querySelector(".proj-session-title").firstChild.data}|${a.dataset.state}`))).sort().join(", ");
-    for (const [key, name] of Object.entries(names)) {
-      await t.go(`#/project/${id}`); await page.locator(".side .proj-add").first().click({ force: true }); await page.locator("#desk").getByRole("button", { name, exact: true }).click();
-      await page.getByRole("button", { name: `Start ${name}` }).click(); await t.until(`${name} answers`, async () => (await screen.innerText()).includes(`interactive ${key}`));
-      await t.until("its address names it", () => page.evaluate(() => /\/[a-f0-9]{24}$/.test(location.hash)));
-      await say.fill("first line\n\tsecond line"); await say.press("Enter");
-      await t.until("both lines reach it", async () => (await screen.innerText()).includes("second line"));
-      ok(`${name} takes a message of two lines as it is`, (await screen.innerText()).includes("got: first line") && await say.inputValue() === "", await screen.innerText());
-    }
-    await t.until("the menu says what each does", async () => (await list()).includes("Repair the till|working") && /first line\|working/.test(await list()) && /Plan \d+\|working/.test(await list()));
-    ok("and under its whole title which app it is", await rows.evaluateAll((all) => all.every((a) => /^(Codex|Claude Code|Antigravity) · working$/.test(a.querySelector(".doing").innerText) && a.querySelector(".proj-session-title").scrollWidth <= a.querySelector(".proj-session-title").clientWidth)));
-    ok("the head of the page says it too", /working\s+Antigravity · /.test(await page.locator("main .standing").innerText()), await page.locator("main .standing").innerText());
-    await screen.locator(".xterm-helper-textarea").focus(); const typing = () => say.evaluate((e) => e === document.activeElement);
-    await page.keyboard.press("Control+Backquote"); ok("the keyboard alone leads out of the app", await typing());
-    await page.keyboard.press("Control+Backquote"); ok("and back", !await typing() && await screen.evaluate((e) => e.contains(document.activeElement)));
-    await say.fill("rest"); await say.press("Enter"); await t.until("one that waits is idle", async () => (await list()).includes("first line|idle"));
-    // A second Claude Code only when one is asked for.
-    const claude = rows.filter({ hasText: "Plan" }); await claude.first().click(); await t.until("the one that runs is shown", async () => (await screen.innerText()).includes("interactive claude"));
-    const first = await page.evaluate(() => location.hash); await page.locator("main .cli-head .down").click(); await page.getByRole("link", { name: "Another Claude Code" }).click();
-    await page.getByRole("button", { name: "Start Claude Code" }).click(); await t.until("there are two", async () => await claude.count() === 2);
-    await t.until("with an address each", () => page.evaluate((was) => location.hash !== was && /\/[a-f0-9]{24}$/.test(location.hash), first));
-    await say.fill("only the second"); await say.press("Enter"); await t.until("the second has it", async () => (await screen.innerText()).includes("only the second"));
-    await say.fill("a draft for the second");
-    await t.go(first); await t.until("the first is there", async () => (await screen.innerText()).includes("first line")); ok("each opens its own, with its own draft", !(await screen.innerText()).includes("only the second") && await say.inputValue() === "", await screen.innerText());
-    for (let slot = 1; slot <= 14; slot++) await page.evaluate(([id, slot]) => fetch(`/api/v1/projects/${id}/terminal`, { method: "POST", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, body: JSON.stringify({ action: "open", program: "shell", slot }) }), [id, slot]);
-    if (opt.out) await page.screenshot({ path: join(opt.out, "apps-wide.png") });
-
-    // Another server, and a phone that signs in by itself.
-    t.quiet = true; await home.down(); const next = await home.up("--terminal");
-    const phone = await Tab.open(browser, base(), next, { viewport: { width: 390, height: 844 }, hasTouch: true });
-    const has = (await phone.api("/overview")).programs; ok("the next server lists all that run", has.length === 4, JSON.stringify(has));
-    await phone.go(`#/chat/${id}/codex`); const there = phone.page.locator("main .native-shell");
-    await phone.until("the phone shows the same Codex", async () => (await there.innerText()).includes("got: first line"));
-    const pen = phone.page.locator("main textarea[data-key=say]"); await pen.fill("from the phone"); await pen.press("Enter");
-    await phone.until("and goes on in it", async () => (await there.innerText()).includes("got: from the phone"));
-    ok("its keys are wide enough for a finger", await phone.page.locator("main .app-keys button").evaluateAll((all) => all.length > 5 && all.every((b) => b.getBoundingClientRect().width >= 40)));
-    ok("nothing is wider than the phone", await phone.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    if (opt.out) await phone.page.screenshot({ path: join(opt.out, "apps-phone.png") });
-    const shells = await phone.page.evaluate(async (id) => (await (await fetch(`/api/v1/projects/${id}/terminal`, { method: "POST", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, body: '{"action":"shells"}' })).json()).shells.length, id);
-    ok("with its 14 shells", shells === 14, shells);
-
-    // Two devices on one terminal: what one typed the other sees, and goes on.
-    const desk = await Tab.open(browser, base(), home.code("--control", "--terminal")); await desk.go(`#/chat/${id}/codex`);
-    const seen = desk.page.locator("main .native-shell"), write = desk.page.locator("main textarea[data-key=say]");
-    await desk.until("another device has it as well", async () => (await seen.innerText()).includes("from the phone"));
-    await write.fill("from the desk"); await write.press("Enter"); await phone.until("the phone sees it", async () => (await there.innerText()).includes("from the desk"));
-    await pen.fill("rest"); await pen.press("Enter"); await desk.until("and both go on", async () => (await seen.innerText()).includes("got: rest"));
-    ok("without a word about another place", !await desk.page.locator(".tty-error").count() && !await phone.page.locator(".tty-error").count());
-
-    // What the server refuses goes once when it was busy, and back into the box when another was first.
-    let no; await desk.page.route("**/terminal", (r) => { const [action, status, kind] = no ?? []; if (r.request().postDataJSON().action !== action) return r.fallback(); no = null; return r.fulfill({ status, json: { error: { kind, message: "no" } } }); });
-    desk.quiet = true; no = ["type", 503, "busy"]; await write.fill("sent once"); await write.press("Enter"); await desk.until("it goes after a busy answer", async () => (await seen.innerText()).includes("got: sent once"));
-    ok("only once", (await seen.innerText()).split("got: sent once").length === 2);
-    const enters = () => seen.innerText().then((text) => text.split("got:").length); const before = await enters();
-    no = ["paste", 409, "moved"]; await write.fill("line a\nline b"); await write.press("Enter"); await desk.until("a message that did not go is in the box again", async () => await write.inputValue() === "line a\nline b");
-    await sleep(900); ok("and no Enter went without it", await enters() === before, await seen.innerText());
-    await write.fill("/model"); await write.press("Enter"); await desk.until("a command arrives", async () => (await seen.innerText()).includes("got: /model"));
-    no = ["type", 409, "moved"]; await desk.page.locator("main .app-keys").getByRole("button", { name: "/model" }).click(); await desk.page.getByText("Another device typed here first").waitFor();
-    ok("what arrived does not come back into the box", await write.inputValue() === "", await write.inputValue());
-
-    // It ends only as the user says so. Who looks at it then asks once for what is gone.
-    phone.quiet = desk.quiet = true;
-    const row = desk.page.locator(".side li:has(.proj-session[data-state])").filter({ hasText: "Repair the till" });
-    await row.hover(); await row.locator(".session-more").click(); await desk.page.locator("#desk").getByRole("button", { name: "End…" }).click();
-    await desk.page.locator("dialog[open]").getByRole("button", { name: "Go back" }).click(); ok("going back ends nothing", await row.count() === 1);
-    await row.hover(); await row.locator(".session-more").click(); await desk.page.locator("#desk").getByRole("button", { name: "End…" }).click(); await desk.page.locator("dialog[open]").getByRole("button", { name: "End", exact: true }).click();
-    await desk.until("it is gone from the menu", async () => await row.count() === 0);
-    await phone.until("and the phone says that it ended", async () => (await phone.page.locator("main").innerText()).includes("has ended"));
+    ok('only explicit sends start runs',calls.filter(c => c.action==='start').length===6 && !tty.length);
     return [home];
   },
-
-  /// The line that opens earlier steps stays where it was pressed, also at the end of the page.
   async openSteps(browser) {
     const { home, t, pi } = await talking(browser), { page } = t;
     for (let i = 0; i < 12; i++) { pi.say("user", `question ${i}`); pi.say("assistant", `answer ${i} ${"with some words ".repeat(60)}`); }
@@ -7464,18 +7391,30 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
       return [...document.querySelectorAll('.does > summary')].filter((s) => s.offsetHeight && asked.compareDocumentPosition(s) & 4).map((s) => s.innerText.replace(/\s+/g, ' ').trim()); });
     await t.until('the running step is seen with what it works on', async () => /^Read src\/now\.rs .*running a long line .* 2 of 9 3 of 9$/.test((await lines()).at(-1)));
     ok('what it wrote last is three lines at most, within the page', await page.locator('.wrote:visible').evaluate((el) => el.offsetHeight < 60 && el.getBoundingClientRect().right <= innerWidth && el.clientWidth < el.scrollWidth));
-    ok('the latest steps stand there, the first ones behind a line', (await lines()).length === 8 && !(await lines()).some((text) => text.includes('part2 ')) && /Ran \d+ commands/.test(await page.locator('.steps > button:visible').last().innerText()), (await lines()).join('|').slice(0, 300));
+    ok('only the newest step stands outside the summary', (await lines()).length === 1 && !(await lines()).some((text) => text.includes('part2 ')) && /Ran \d+ commands/.test(await page.locator('.steps > button:visible').last().innerText()), (await lines()).join('|').slice(0, 300));
     pi.say('tool', 'ok', { call: 'now', tool: 'read' }); pi.tools = []; pi.thinking = true;
-    pi.thought = { text: `${'long ago '.repeat(60)}\n\nand **now** this`, cut: 0 }; pi.touch();
+    pi.thought = { text: `${'long ago '.repeat(60)}\n\nand **now** this\n`, cut: 0 }; pi.touch();
     await t.until('a thought is followed while it goes on', async () => /^Thought ….* and now this running$/.test((await lines()).at(-1)));
     ok('the end is followed with it', await t.gap() < 2, await t.gap());
-    await page.mouse.move(700, 320); await page.mouse.wheel(0, -120); await frames(6);
-    const read = await page.locator('.does:visible', { hasText: 'part6 ' }).elementHandle(), at = () => read.evaluate((el) => el.getBoundingClientRect().top), was = await at();
+    ok('the live thought replaces the last tool', (await lines()).length === 1);
+    const history = page.locator('.steps > button').last();
+    await history.click();
+    const read = await page.locator('.does:visible', { hasText: 'part6 ' }).elementHandle();
+    await read.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
+    await page.mouse.move(700,320); await page.mouse.wheel(0,-60); await frames(12);
+    const at = () => read.evaluate((el) => el.getBoundingClientRect().top), was = await at();
+    pi.thought = null; pi.thinking = false;
     for (let n = 9; n < 13; n++) { work(n); await frames(4); }
     await t.until('more steps came', async () => (await lines()).some((text) => text.includes('part12 ')));
     ok('a step that is read stays where it is while others come', was > 0 && Math.abs(await at() - was) < 2, `${was} ${await at()}`);
-    await page.locator('button.newest').click(); work(13);
+    await history.click();
+    if (await page.locator('button.newest').isVisible()) await page.locator('button.newest').click();
+    work(13);
     await t.until('at the end the first ones go again', async () => (await lines()).some((text) => text.includes('part13 ')) && !(await lines()).some((text) => text.includes('part6 ')));
+    pi.say('note','Background update'); pi.touch();
+    await t.until('only the notice remains after a tool',async () => (await lines()).length === 0 && await page.locator('.note.step:visible').filter({hasText:'Background update'}).count() === 1);
+    pi.say('assistant','',{calls:[{id:'parallel-a',name:'bash',args:'command: first'}, {id:'parallel-b',name:'bash',args:'command: second'}]}); pi.touch();
+    await t.until('one line even for parallel calls',async () => (await lines()).length === 1 && (await lines())[0].includes('second'));
     await page.setViewportSize({ width: 360, height: 780 }); await frames(10);
     const high = await page.locator('.does:visible > summary').evaluateAll((all) => all.map((s) => [s.offsetHeight, s.getBoundingClientRect().right]));
     ok('on a phone each is a line to tap, inside the page', high.every(([h, right]) => h >= 40 && h < 70 && right <= 360) && await page.evaluate(() => document.documentElement.scrollWidth) <= 360, high.join(' '));

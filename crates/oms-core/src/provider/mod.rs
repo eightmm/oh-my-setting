@@ -414,10 +414,17 @@ impl Kind {
     pub fn command(self, job: &Job<'_>) -> Command {
         match self {
             Self::Codex => codex::command(job),
-            Self::Claude => claude::command(job),
+            Self::Claude => claude::command(job, false),
             Self::Agy => agy::command(job),
             Self::Kiro => kiro::command(job),
             Self::Pi => pi::command(job),
+        }
+    }
+
+    pub(crate) fn chat_command(self, job: &Job<'_>) -> Command {
+        match self {
+            Self::Claude => claude::command(job, true),
+            _ => self.command(job),
         }
     }
 

@@ -202,7 +202,7 @@ function followJournal([name, id], sameRun) {
 }
 
 function make([name, id, tab, owner], intent) {
-  if (name === 'cli' && /^p[0-9a-f]{8}$/.test(id) && tab === 'shell' && isReference(owner)) return nativeSession(id, tab, draw, owner);
+  if (name === 'cli' && /^p[0-9a-f]{8}$/.test(id) && (tab === 'shell' || cliNames.has(tab)) && isReference(owner)) return nativeSession(id, tab, draw, owner);
   if (name === 'chat' && /^p[0-9a-f]{8}$/.test(id) && cliNames.has(tab)) return appPage(id, tab, owner === 'new' || isReference(owner) ? owner : null);
   if (name === "change" && tab) return change(id, tab, draw, visitSession);
   if (name === "run" && id) return runView(id, tab, draw, undefined, visitSession);

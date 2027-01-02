@@ -229,6 +229,46 @@ fn direct_ultracode_requires_an_explicit_workflow_request() {
 }
 
 #[test]
+fn direct_chat_waits_for_the_same_writing_cli() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 50, RunStatus::Succeeded));
+    let web = terminals(&rig);
+    let path = format!("/api/v1/projects/{}/direct", project(&web, &rig));
+    let post = |b: &Value| web.send("POST", &path, &web.ours(), &b.to_string());
+    let start = |request: &Value| {
+        let plan = post(request);
+        assert_eq!(plan.status, 200, "{}", plan.body);
+        let accepted = post(&json!({"action":"start","ticket":plan.json()["ticket"]}));
+        assert_eq!(accepted.status, 202, "{}", accepted.body);
+        accepted.json()["run"].as_str().unwrap().to_owned()
+    };
+    let first = start(
+        &json!({"action":"preview","provider":"claude","task":"FAKE=slow","write":true,"chat":"a".repeat(24)}),
+    );
+    eventually("CLI started", || !rig.model_calls().is_empty());
+    let mut next = json!({"action":"preview","provider":"codex","task":"follow up",
+        "write":true,"previous":first,"after_success":true,"chat":"b".repeat(24)});
+    assert_eq!(post(&next).status, 400);
+    next["chat"] = "a".repeat(24).into();
+    assert_eq!(post(&next).status, 400);
+    next["provider"] = "claude".into();
+    let second = start(&next);
+    assert_eq!(rig.model_calls().len(), 1);
+    eventually("follow-up ended", || {
+        store.load(&second).is_ok_and(|r| !r.status.is_live())
+    });
+    let done = store.load(&second).unwrap();
+    assert_eq!(done.status, RunStatus::Succeeded, "{:?}", done.error);
+    let calls = rig.model_calls();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].contains("--resume s-claude"));
+    let input: Value =
+        serde_json::from_slice(&fs::read(rig.home.join("task.claude")).unwrap()).unwrap();
+    assert_eq!(input["message"]["content"], "follow up");
+}
+
+#[test]
 fn direct_tasks_require_a_private_preview_and_never_call_pi() {
     let rig = Rig::new();
     let store = store(&rig);

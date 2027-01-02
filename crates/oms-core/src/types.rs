@@ -295,6 +295,9 @@ pub struct RunRequest {
     pub request_root: Option<String>,
     #[serde(skip)]
     pub receipt: Option<crate::delivery::Receipt>,
+    /// Web chat sends the user's turn, not the delegation prompt. Never an RPC option.
+    #[serde(skip)]
+    pub cli_chat: bool,
     #[serde(default, skip_serializing_if = "Requirements::empty")]
     pub requirements: Requirements,
     pub action: Action,

@@ -2146,13 +2146,15 @@ test("the conversation is shown as text, with a call and its result in one place
   const { slot, view, state, look, text, draw } = await talking({ now: { ...chat.session, session: chat.session.session, sent: [] } });
   draw();
   const all = slot.textContent;
-  assert.match(all, /run the tests.*I run them\..*☆Runcurl -d .* localhostfailedcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
+  assert.match(all, /run the tests.*I run them\..*☆Ran 1 command1 failedRuncurl -d .* localhostfailedcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
   assert.match(all, /ThoughtLook first\. With .*I run them\./s, "what it thought stands before its words");
   assert.match(all, /Noticemodel vllm\/qwen4.*In the terminalls\$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*ReadREADME\.mdrunningpath: README\.md/s);
   const call = slot.find("call")[0];
   call.open = true;
-  // A few steps of work all stand there.
-  assert.ok(slot.find("step").length > 2 && slot.find("step").every((n) => !n.hidden) && !slot.find("steps").length);
+  assert.equal(slot.find('steps').length, 1);
+  assert.equal(slot.find('step').filter(n => n.hidden).length, 2, 'the command and notice are folded');
+  slot.find('steps')[0].childNodes[0].onclick();
+  assert.ok(slot.find('step').every(n => !n.hidden));
   const link = "https://example.invalid/a?b=1";
   state.entries = [...state.entries, { id: "e8", at: 5, kind: "assistant", text: `See ${link}. [x](javascript:alert(1)) <b>no</b> javascript://x/%0aalert(1) file:///etc/x`, cut: 0, images: 1 }, { id: "e9", at: 6, kind: "newer", text: "of a later Pi", cut: 0, images: 0 }];
   state.live = null;
@@ -2192,7 +2194,8 @@ test("each step is a line with what it works on, and many earlier ones stand beh
     now: { entries, tools: [{ id: "c6", name: "edit", args: "path: src/a.rs\noldText: a\nnewText: b" }, { id: "c7", name: "bash", args: "command: echo hi" }] },
   });
   draw();
-  assert.equal(slot.find("steps").length, 0, "no few steps are counted");
+  assert.equal(slot.find("steps").length, 1, "the current run folds all preceding activity since the last reply");
+  assert.equal(slot.find('step').filter(n => !n.hidden).length, 2, 'only the two earlier replies have a historical preview');
   const summaries = slot.find("call").map((d) => d.querySelector("summary")?.textContent ?? d.textContent);
   assert.deepEqual(summaries, [
     "oms_agentsaction: delegate · task: secret-arg-1 · provider: codexdone",
@@ -2210,6 +2213,7 @@ test("each step is a line with what it works on, and many earlier ones stand beh
 
   // With more of them the first go behind one line, but for what is open, and nothing is made twice.
   const calls = slot.find("call");
+  slot.find('steps')[0].childNodes[0].onclick();
   calls[4].open = true;
   state.entries = [...state.entries, step("t6", "tool", { call: "c6", tool: "edit", text: "ok", failed: false }),
     ...Array.from({ length: 7 }, (_, n) => step(`b${n}`, "assistant", { thought: n ? undefined : { text: "# Plan\nRead **all** of it", cut: 9 }, calls: [{ id: `d${n}`, name: "bash", args: `timeout: 5\ncommand: cd x\nmake ${n}` }] }))];
@@ -2217,16 +2221,15 @@ test("each step is a line with what it works on, and many earlier ones stand beh
   await look();
   draw();
   const [now] = slot.find("steps"), shown = () => slot.find("step").filter((n) => !n.hidden).map((n) => n.textContent);
-  assert.equal(now.childNodes[0].textContent, "Ran 1 command, read 1 file, edited 1 file, 1 other call2 failed");
+  assert.equal(now.childNodes[0].textContent, "Ran 7 commands, read 1 file, edited 1 file, 1 other call2 failed");
   assert.equal(slot.find("call")[4], calls[4]);
   assert.match(shown().join("\n"), /cargo test --nocapture/, "what is open stays");
   assert.match(shown().join("\n"), /ThoughtPlan Read all of it.*9 bytes more are not shown here\./s);
   assert.match(shown().at(-1), /^Runcd x make 6runningtwo\n3 of 9\nthreetimeout/);
-  assert.ok(!shown().some((t) => t.includes("action: status")));
-  now.childNodes[0].onclick();
   assert.ok(now.childNodes[0]["aria-expanded"] === "true" && shown().some((t) => t.includes("action: status")));
   now.childNodes[0].onclick();
-  assert.ok(!shown().some((t) => /action: status|cargo test/.test(t)), "closed by hand, all of them go");
+  assert.ok(!shown().some((t) => /action: status|cargo test|ThoughtPlan|make [0-5]/.test(t)), "only the latest command remains after collapse");
+  assert.match(shown().at(-1), /make 6/);
   view.close();
 });
 

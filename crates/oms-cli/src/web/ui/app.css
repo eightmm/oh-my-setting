@@ -2222,15 +2222,22 @@ main:has(.console) { max-width: none; }
 .native-shell .console-head > button { width: auto; padding: 0 10px; }
 .native-shell .console-body { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .native-shell .term-view { flex: 1; min-height: 0; }
-.app-screen { flex: 1; min-height: 0; min-width: 0; }
-.app-screen .native-shell { height: 100%; border-radius: 10px; }
+.cli-changes { display: flex; align-items: center; gap: 6px; width: fit-content; padding-block: 8px; font-size: 13px; font-weight: 600; }
+.cli-activity { padding-block: 8px; color: var(--dim); }
+.cli-events { max-height: min(35vh, 320px); overflow: auto; }
+.cli-events pre { font-size: 12px; margin: 3px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.cli-log > article > button, .cli-state button { font-size: 12px; min-height: 32px; padding: 3px 7px; border-radius: 10px; }
+.cli-head .cli-phase { display: flex; align-items: center; gap: 6px; grid-column: 1/-1; min-width: 0; }
+.cli-phase .cli-ctx { font: 11px var(--mono); color: var(--dim); white-space: nowrap; }
+.cli-log { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; overflow-wrap: anywhere; scrollbar-gutter: stable; padding-inline: 4px; }
+.cli-intro { min-height: 100%; display: grid; align-content: center; justify-items: center; text-align: center; gap: 5px; color: var(--dim); }
+.cli-intro strong { color: var(--accent); font-size: 1.12em; letter-spacing: -.02em; }
+.cli-log article { margin: 10px 0 22px; }
+.cli-question time { display: block; font-size: 12px; color: var(--dim); }
+.cli-question .words { white-space: pre-wrap; }
+.cli-log .report { margin: 6px 0; font-size: inherit; }
 .cli-chat .cli-head { min-height: 34px; }
 .cli-chat .cli-input { flex: none; }
-.app-keys { display: flex; gap: 3px; align-items: center; overflow-x: auto; flex: none; }
-.app-keys > :first-child { margin-left: auto; }
-.app-keys button { font: 12px var(--mono); min-height: 28px; background: transparent; border: none; padding: 3px 8px; color: var(--dim); }
-.app-keys button:hover { background: var(--press); color: var(--ink); }
-@media (pointer: coarse) { .app-keys { gap: 0; } .app-keys button { min-height: 40px; min-width: 40px; padding-inline: 4px; } }
 .cli-state { color: var(--dim); font-size: 12px; }
 .cli-state { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; overflow: auto; overflow-wrap: anywhere; max-height: 38%; }
 .cli-state:empty { display: none; }

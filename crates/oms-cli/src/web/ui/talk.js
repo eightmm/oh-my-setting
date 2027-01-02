@@ -192,7 +192,7 @@ const written = (tail) => clean(tail?.text ?? "").split("\n").filter((l) => l.tr
 /// What the model thinks: the end of it while it does, its beginning afterwards. Until Pi has stored it, `cut` is before it.
 function thinks({ text, cut }, now = false, tail = now) {
   const plain = flat(text.replace(/^#+ |\*\*|`/gm, ""));
-  const say = now && plain.length > 160 ? `…${plain.slice(-160).replace(/^\S* /, "")}` : tail && cut > 0 ? `…${plain}` : plain;
+  const say = now && plain.length > 96 ? `…${plain.slice(-96).replace(/^\S* /, "")}` : tail && cut > 0 ? `…${plain}` : plain;
   return row(line("thought", desk.tr("Thought", "생각"), say, now && h("span.at", null, running())),
     cut > 0 && tail && h("p.quiet", null, left(cut)), markdown(text), ...(tail ? [] : more({ cut })));
 }
@@ -280,9 +280,7 @@ function tally(steps) {
   return stepLabel(ran.length, read.size, wrote.size, other, told, thought);
 }
 
-/// The steps between two things that were said. The latest stand there, a line each. Many earlier ones
-/// stay in the list behind one line that says what they did, so that nothing is made twice.
-const LATEST = 8;
+/// Show one latest activity between replies. The running preview, if any, owns that slot.
 class Steps {
   constructor() {
     this.open = false;
@@ -297,11 +295,9 @@ class Steps {
     this.files = h("li.step-files");
   }
   /// `hold` while somebody reads above the end: no line that is there goes.
-  take(steps, hold) {
+  take(steps, hold, preview) {
     this.steps = steps;
-    let from = steps.length;
-    for (let rows = 0; from && rows < LATEST;) rows += Math.max(1, steps[--from].calls.length);
-    this.early = from > 1 ? from : 0;
+    this.early = preview ? steps.length : steps.length - 1;
     const early = steps.slice(0, this.early);
     for (const s of early) s.shown &&= hold || [...s.el.childNodes].some((d) => d.open);
     const failed = early.reduce((n, s) => n + s.calls.filter((c) => c.failed).length + (s.e.kind === "tool" && s.e.failed ? 1 : 0), 0);
@@ -441,7 +437,10 @@ class Entries {
             rest && named(rest.filter((f) => !report(f)), false),
             h("div.reply-meta", null, actions(body && !e.cut && action("Copy reply as Markdown", "copy", (b) => copyText(e.text, b)))), item.changes);
         }
-        if (item.calls.length) part(true, item.calls.map((c) => c.el));
+        for (const call of item.calls) {
+          part(true, call.el);
+          item.parts.at(-1).calls = [call];
+        }
         if (e.error) part(false, h("p.note", { class: e.error === "stopped" ? "warn" : "bad" }, e.error === "stopped" ? desk.tr("Stopped.", "중지됐습니다.") : e.error));
       },
       tool: () => part(true, row(called({ name: e.tool }, h("span.at", null, marked(e.failed))), result(e))),
@@ -524,19 +523,20 @@ class Entries {
     return removed[0].e.id;
   }
   /// The calls that run now, by their ids. Steps that follow each other then get their one line.
-  works(tools, hold) {
+  works(tools, hold, preview) {
     for (const c of this.calls.values()) if (c.works(tools.get(c.id))) this.changed = true;
-    if (!this.changed) return;
+    if (!this.changed && this.liveStep === preview && this.hold === hold) return;
+    this.liveStep = preview; this.hold = hold;
     this.changed = false;
     const heads = new Set();
     let steps = [];
-    const end = () => {
+    const end = (trailing = false) => {
       if (!steps.length) return;
       // The line that is there already stays, also when earlier steps come before it.
       const head = steps.findLast((s) => s.head && !heads.has(s.head))?.head ?? new Steps();
       heads.add(head);
       for (const s of steps) s.head = head;
-      head.take(steps, hold);
+      head.take(steps, hold, trailing && preview);
       if (!head.early) head.el.remove();
       else if (head.el.nextSibling !== steps[0].el) this.el.insertBefore(head.el, steps[0].el);
       const after = steps.at(-1).el;
@@ -548,7 +548,7 @@ class Entries {
       if (p.step) steps.push(p);
       else end();
     }
-    end();
+    end(true);
     for (const head of this.heads) if (!heads.has(head)) head.remove();
     this.heads = heads;
   }
@@ -2165,11 +2165,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }, { rootMargin: "1000px 0px" });
   sight.observe(now);
   function current() {
-    list.works(new Map(last.tools.map((t) => [t.id, t])), !place.follow);
+    const others = last.tools.filter((t) => !list.calls.has(t.id)).slice(-1);
+    const showThought = last.tools.length ? null : last.thought;
+    list.works(new Map(last.tools.map((t) => [t.id, t])), !place.follow, !!(others.length || showThought));
     list.tell(last.sent, row.state === "working", writable() && !box.way && !box.dictating, !!(split || pane) && row.project_id);
-    const others = last.tools.filter((t) => !list.calls.has(t.id));
     // Typing, panel refreshes and the elapsed clock must not reparse a large streaming reply.
-    const text = last.live?.text, cut = last.live?.cut, thought = last.thought?.text, thinking = last.thinking;
+    const text = last.live?.text, cut = last.live?.cut, thought = showThought?.text, thinking = last.thinking;
     const same = rendered && rendered.cut === cut && rendered.thought === thought && rendered.thinking === thinking && rendered.others.length === others.length
       && others.every((t, i) => ["id", "name", "args"].every((key) => t[key] === rendered.others[i][key]) && t.tail?.text === rendered.others[i].tail?.text);
     if (same && rendered.text === text) return;
@@ -2178,7 +2179,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     stale = Boolean(same && rendered.text && text?.startsWith(rendered.text) && rendered.last === list.last && !seen && !place.follow && !place.pane);
     if (stale) return;
     rendered = { text, cut, thought, thinking, others, last: list.last };
-    const idea = last.thought && thinks(last.thought, thinking, true);
+    const idea = showThought && thinks(showThought, thinking, true);
     // One that is open stays open when it becomes an entry.
     if (!idea && now.querySelector('[data-key=thought]')?.open) {
       const kept = [...list.items.values()].slice(-4).flatMap((i) => i.parts).findLast((p) => p.thinks)?.el.querySelector("details");
