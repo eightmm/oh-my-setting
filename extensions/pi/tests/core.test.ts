@@ -61,6 +61,32 @@ test("a brief gap after marker retirement neither loses nor duplicates an upgrad
 	assert.equal(calls, 1);
 });
 
+test("only overlapping matching provider reads share an RPC; no snapshot survives notice, failure or refresh", async () => {
+	const core = new Core({ onNotice() {}, onRecovered() {}, onLost() {} });
+	const pending = new Map();
+	const calls: number[] = [];
+	const write = (line: string) => calls.push(JSON.parse(line).id);
+	Reflect.set(core, "connecting", Promise.resolve({ pending, child: { stdin: { write } } }));
+	const reply = (row: object) => Reflect.get(core, "receive").call(core, JSON.stringify(row), pending);
+	const read = (p = {}) => core.call("providers.list", p);
+	const first = Promise.all(Array.from({ length: 10 }, () => read()));
+	await Promise.resolve();
+	assert.deepEqual(calls, [1]);
+	reply({ method: "agent.finished" });
+	const next = Promise.allSettled([read(), read(), read({ local_health: true }), read({ refresh: true }), read({ refresh: true }), read()]);
+	await Promise.resolve();
+	assert.deepEqual(calls, [1, 2, 3, 4, 5, 6]);
+	reply({ id: 2, error: { message: "offline" } });
+	for (const id of [1, 3, 4, 5, 6]) reply({ id, result: { providers: [] } });
+	assert.equal((await first).length, 10);
+	assert.deepEqual((await next).map(r => r.status), ["rejected", "rejected", ...Array(4).fill("fulfilled")]);
+	const retry = read();
+	await Promise.resolve();
+	assert.deepEqual([...pending.keys()], [7]);
+	reply({ id: 7, result: { providers: [] } });
+	await retry;
+});
+
 test("an RPC write failure rejects and removes the pending request", { timeout: 1000 }, async () => {
 	const core = new Core({ onNotice() {}, onRecovered() {}, onLost() {} });
 	const pending = new Map();
