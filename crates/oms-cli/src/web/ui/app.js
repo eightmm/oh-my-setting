@@ -489,7 +489,7 @@ settingsFrom((again) => {
   return {
     look: h("div", { "data-pref": "theme" }, h("span", null, tr("Theme")), choice(tr("Theme"), [["system", tr("Auto")], ["light", tr("Light")], ["dark", tr("Dark")]], theme(), (t) => { setTheme(t); again('[data-pref=theme] [aria-pressed=true]'); })),
     sizes: SIZES.map(([key, text]) => h("label", null, h("span", null, tr(text)), textSize(key, tr(text), draw))),
-    notices: quiet ? h("p.quiet", null, quiet) : notices.setting(() => { draw(); again('.notice-level'); }),
+    notices: quiet ? h("p.quiet.no-notices", { tabindex: "-1" }, quiet) : notices.setting(() => { draw(); again('.notice-level'); }),
     more: [away(tr("Saved conversations"), "file", archive), away(tr("Keys"), "terminal", help)],
     leave: away(tr("Log out"), "power", logout),
   };
@@ -1045,7 +1045,11 @@ function say() {
 
 // Native light dismissal and Escape leave the terminal and its selection alone.
 document.addEventListener("toggle", (e) => {
-  if (PANELS.includes(e.target.id)) draw();
+  if (PANELS.includes(e.target.id)) {
+    draw();
+    // The browser gives the focus back only after the first of the popovers that lie over each other.
+    if (e.newState === "closed" && (document.activeElement === document.body || e.target.contains(document.activeElement))) document.querySelector(`#switcher:popover-open [popovertarget=${e.target.id}]`)?.focus();
+  }
   const menu = e.target;
   if (menu.matches('.about-info[open]') && menu.closest(':popover-open')) {
     menu.closest('.about').scrollTop = Math.max(0, menu.offsetTop - 6);
@@ -1129,7 +1133,8 @@ for (const kind of ["keydown", "pointerdown"]) addEventListener(kind, (e) => { t
 document.addEventListener("focusin", (e) => {
   // None that lies over the page hide what Tab went on to. A press beside it closes it anyway.
   const from = e.relatedTarget, left = from?.closest?.("[popover]:popover-open") ?? from?.popoverTargetElement;
-  if (left?.matches(":popover-open") && !left.contains(e.target) && e.target.matches(":focus-visible")) left.hidePopover();
+  const inner = e.target.closest("[popover]:popover-open")?.id; // hiding the drawer hides what was opened from it too
+  if (left?.matches(":popover-open") && !left.contains(e.target) && e.target.matches(":focus-visible") && !(inner && left.querySelector(`[popovertarget="${CSS.escape(inner)}"]`))) left.hidePopover();
   // A long draft and the jump buttons floating above it can cover a focused entry.
   const box = e.target.matches(".entries :focus-visible") && e.target.closest(".talk")?.querySelector(".box");
   if (box && e.target.getBoundingClientRect().bottom > (box.querySelector(".reading-jumps:not(:empty)") ?? box).getBoundingClientRect().top) e.target.scrollIntoView({ block: "start" });

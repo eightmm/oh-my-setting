@@ -35,7 +35,6 @@
   font: 87.5%/1.5 var(--sans); /* 14px at the usual size */
   scroll-padding: var(--bar) 0 var(--foot);
 }
-@media (max-width: 700px) { :root { font-size: 100%; } } /* a phone is read at arm's length: words of 16px */
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] { color-scheme: dark; }
 @media (prefers-contrast: more) { :root { --line: light-dark(#8a8a90, #8e8e96); --dim: light-dark(#3f3f45, #d6d6dc); --clear: 100%; } }
@@ -326,7 +325,7 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
   /* Search takes the whole of a phone, as its keyboard leaves half of it. */
   :root #quick[open] { inset: 0; top: var(--view-top, 0px); width: 100%; max-width: none; height: var(--view-height, 100dvh); max-height: none; margin: 0; padding-top: env(safe-area-inset-top, 0px); border: 0; border-radius: 0; }
   #quick .quick-list { flex: 1; max-height: none; }
-  .quick-head { padding: 8px 4px 8px 16px; border-bottom: 1px solid var(--line); }
+  #quick .quick-head { padding: 8px 4px 8px 16px; }
   .about-name { display: block; padding: 12px 10px 4px; font-size: var(--call); line-height: calc(20rem / 14); overflow-wrap: anywhere; }
   #quick .quick-head button { width: auto; padding: 0 12px; background: none; color: var(--accent); }
   #quick .quick-head button > .icon { display: none; }
@@ -414,6 +413,8 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .settings-list p, .settings-list [data-key=notices] > :not(label) { margin: 0; padding: 0 14px 10px; font-size: var(--note); line-height: calc(18rem / 14); }
 .settings-list > p { padding-top: 10px; }
 :is(#desk, main) .settings-list > button { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 4px 14px; border: 0; border-radius: 0; background: none; text-align: left; }
+.settings-list > button:focus-visible { outline-offset: -3px; border-radius: var(--r-l); }
+@media (pointer: coarse) { .settings-list select { min-height: 44px; } .settings-list .choice button { min-height: 40px; } }
 .settings-list > button > .icon { width: 18px; height: 18px; color: var(--dim); }
 
 main { padding: 24px 32px calc(48px + var(--foot)); min-width: 0; max-width: 1480px; }
@@ -454,8 +455,8 @@ main > .title > h1 ~ button { margin-left: auto; }
 }
 .group { margin-top: 20px; }
 .group > summary { padding: 6px 0; }
-/* The whole path is in the facts below. */
-@media (max-width: 700px) { .place-path { direction: rtl; display: inline-block; max-width: calc(100% - 110px); margin-left: 6px; vertical-align: bottom; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } }
+/* On a phone its end, and all of it once it is open. */
+@media (max-width: 700px) { .group:not([open]) .place-path { direction: rtl; display: inline-block; max-width: calc(100% - 110px); margin-left: 6px; vertical-align: bottom; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } }
 .tools[data-key=asks] > a { padding: 7px 14px; border-radius: var(--r-xl); background: var(--mine); font-weight: 600; text-decoration: none; }
 .tools[data-key=asks] > a:hover { background: var(--press); }
 summary { list-style: none; cursor: pointer; }
@@ -499,7 +500,9 @@ input[type="search"]:not([role=combobox]) { padding-left: 34px; background-repea
 .choice { display: inline-flex; max-width: 100%; gap: 2px; padding: 2px; border-radius: 99px; background: var(--press); overflow-x: auto; scrollbar-width: none; overscroll-behavior-x: contain; }
 .choice button { flex: 0 0 auto; background: none; min-height: 30px; padding: 3px 13px; white-space: nowrap; }
 .choice button[aria-pressed="true"] { background: light-dark(#fff, #636369); font-weight: 600; box-shadow: 0 1px 3px rgb(0 0 0 / .12); }
-.choice button:focus-visible { z-index: 1; position: relative; }
+.choice button:focus-visible { outline-offset: -2px; }
+/* Nothing tells on a phone that there is more at the side. */
+@media (max-width: 480px) { .tools > .choice { flex-wrap: wrap; border-radius: var(--r-xl); } .tools > .choice button { flex: 1 1 auto; } }
 
 /* The main page: all of it at one look */
 .home { display: grid; grid-template-columns: minmax(0, 1.65fr) minmax(304px, 1fr); gap: 0 20px; align-items: start; }
@@ -701,7 +704,7 @@ button.omitted { margin-left: auto; min-height: 44px; white-space: nowrap; color
 .meters { display: grid; gap: 3px; width: 100%; padding: 2px 0; }
 .machine .meta > .meters { white-space: normal; }
 .room { margin-bottom: 10px; padding: 12px 16px; border-radius: var(--r-xl); background: var(--sheet); font-size: var(--sub); }
-@media (max-width: 700px) { main .meters > .window { grid-template-columns: 6ch minmax(24px, 1fr) 4ch minmax(0, 11ch); gap: 5px; } }
+@media (max-width: 700px) { main .meters > .window { grid-template-columns: 7.5ch minmax(24px, 1fr) 4ch minmax(0, 11ch); gap: 5px; } }
 main .login .window { grid-template-columns: minmax(0, 1fr) auto auto; gap: 3px 8px; line-height: calc(18rem / 14); font-size: var(--sub); }
 main .login .window > :nth-child(2) { grid-area: 2 / 1 / 3 / -1; }
 main .login progress { height: 5px; }
@@ -952,7 +955,7 @@ aside .facts dt { line-height: calc(18rem / 14); }
 .report p, .report .item > div, .report :is(h3, h4, h5, h6), blockquote, .words { overflow-wrap: anywhere; min-width: 0; }
 .report p { white-space: pre-line; }
 .report :is(h3, h4, h5, h6) { font-size: calc(var(--head) * var(--scale, 1)); line-height: 1.5; margin-top: 24px; }
-.report h3 { font-size: calc(19px * var(--scale, 1)); line-height: 1.42; letter-spacing: -.01em; }
+.report h3 { font-size: calc(19rem / 14 * var(--scale, 1)); line-height: 1.42; letter-spacing: -.01em; }
 .report > :first-child { margin-top: 0; }
 .report pre { overflow-x: auto; background: var(--sheet); border-radius: var(--r-l); padding: 12px 14px; font-size: calc(var(--sub) * var(--scale, 1)); line-height: 1.54; tab-size: 4; }
 .report code { background: var(--press); border-radius: var(--r-s); padding: 1px 5px; }
@@ -1615,7 +1618,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 .team-reports pre { max-height: 44dvh; overflow: auto; }
 .branch-lines button { margin-inline-start: 12px; }
 .compare-grid select { max-width: 100%; }
-@media (max-width: 1000px) { #desk :is(button, select, input), .talk button.star { min-height: 40px; } .talk button.star { min-width: 40px; } }
+@media (max-width: 1000px) { #desk :is(button, select, input), .talk button.star { min-height: 40px; } #desk .settings-list select { min-height: 44px; } .talk button.star { min-width: 40px; } }
 .console:not(.shell-panel) .console-body { --scale: var(--panel-scale, 1); }
 .entries, .now, .console:not(.shell-panel) .console-body { font-size: calc(1rem * var(--scale)); line-height: 1.5; }
 .entries { list-style: none; container: messages / inline-size; }
@@ -2079,7 +2082,7 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
 
 @media (max-width: 1000px) {
   /* On its side a phone has its camera beside the page. */
-  :root { --safe-l: env(safe-area-inset-left, 0px); --safe-r: env(safe-area-inset-right, 0px); --bar: 50px; --foot: calc(72px + env(safe-area-inset-bottom)); font-size: var(--call); line-height: calc(22rem / 14); }
+  :root { --safe-l: env(safe-area-inset-left, 0px); --safe-r: env(safe-area-inset-right, 0px); --bar: 50px; --foot: calc(72px + env(safe-area-inset-bottom)); font-size: 100%; line-height: calc(22rem / 14); } /* words of 16px, for an arm's length */
   .in { display: block; }
   /* The side dissolves: its head and menu share the top, its links go to the bottom. */
   .side { height: 50px; flex-direction: row; align-items: center; justify-content: space-between; padding: 0 calc(8px + var(--safe-r)) 0 calc(16px + var(--safe-l)); background: var(--page); z-index: 5; gap: 8px; }
@@ -2293,8 +2296,8 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
 @media (prefers-reduced-motion: no-preference) {
   .links a, .projs a, a.row, button { transition: background-color var(--quick); }
   .proj-toggle .icon { transition: transform .12s; }
-  .slash > .commands { animation: rise var(--quick) ease-out; }
-  @keyframes rise { from { translate: 0 8px; opacity: 0; } }
+  .slash > .commands { animation: lift var(--quick) ease-out; }
+  @keyframes lift { from { translate: 0 8px; opacity: 0; } }
   .wires a { transition: opacity .12s; }
   .wires .live .wire { opacity: .7; }
   .wires .pulse { display: inline; animation: along 2.4s linear infinite; }

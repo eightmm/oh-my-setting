@@ -9661,6 +9661,16 @@ esac
     await page.locator(".switcher").click();
     await computer.click();
     await t.until("phone popover fits and the draft remains accessible", async () => popup.evaluate((e) => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth));
+    await computer.focus();
+    await page.keyboard.press("Tab");
+    const close = popup.locator(".sheet-close");
+    await close.focus();
+    ok("the drawer stays while the keyboard is in what it opened", await popup.count() === 1 && await page.locator("#switcher:popover-open").count() === 1);
+    await page.keyboard.press("Enter");
+    await t.until("closing computer gives the focus back to its button in the drawer", async () => !await popup.count()
+      && await computer.evaluate((e) => e === document.activeElement && e.matches("#switcher:popover-open *")));
+    await computer.click();
+    await popup.waitFor();
     await page.mouse.click(470, 60);
     await t.until("outside click dismisses computer", async () => !await popup.count() && !await page.locator(".console").count());
     await page.setViewportSize({ width: 1440, height: 900 });

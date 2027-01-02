@@ -738,7 +738,8 @@ let frame = () => ({});
 export const settingsFrom = (rows) => { frame = rows; };
 /// All settings in one place. Each holds at once; what is behind the sheet shows it.
 export function preferences(draw, at) {
-  const again = (place) => preferences(draw, place);
+  // An answer of the browser can come when another sheet stands there.
+  const again = (place) => { const now = document.getElementById("desk"); if (now.open && now.dataset.holds === "settings-sheet") preferences(draw, place); };
   const own = frame(again);
   const row = (key) => {
     const [, title, values] = choices.find(([k]) => k === key);
@@ -757,7 +758,7 @@ export function preferences(draw, at) {
     own.more && group(null, own.more),
     own.leave && group(null, own.leave)));
   dialog.setAttribute("closedby", "any");
-  if (at) { const place = dialog.querySelector(at); place?.scrollIntoView({ block: "nearest" }); place?.focus(); }
+  if (at) { const place = dialog.querySelector(at); place?.scrollIntoView({ block: "center" }); place?.focus(); }
   return dialog;
 }
 

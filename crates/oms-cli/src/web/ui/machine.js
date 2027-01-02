@@ -33,7 +33,7 @@ export function machine(name, draw) {
         return [
           !CLOSED[m.state] && m.off?.length > 0 && note("warn", ill(m)),
           actions.told({}, "look"),
-          section("What it has", m.looked_at && h("span.quiet", null, tr("as of ", ""), when(m.looked_at), tr("", " 기준")), bars(m) && h("div.room", null, bars(m)), m.facts.length ? [
+          section("What it has", m.looked_at && h("span.quiet", null, tr("as of ", ""), when(m.looked_at), tr("", " 기준"), m.scheduler && m.room && tr(" · Allocated or unavailable", " · 할당 또는 사용 불가")), bars(m) && h("div.room", null, bars(m)), m.facts.length ? [
             h("ul.plain.said", null, m.facts.map((line) => h("li", null, line))),
             m.facts.some((line) => / then\b/.test(line)) && empty(tr("\u201cthen\u201d marks what changes fast and is old by now.", "\u201cthen\u201d은 빨리 바뀌어 지금은 오래됐을 값을 뜻합니다.")),
           ] : empty(CLOSED[m.state] ? tr("No hardware details on file.", "저장된 하드웨어 정보가 없습니다.") : tr("OMS has not looked at it yet.", "아직 확인한 적이 없습니다."))),

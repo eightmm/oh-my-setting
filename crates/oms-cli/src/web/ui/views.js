@@ -540,7 +540,7 @@ export function inbox(draw, only = "", remember) {
       const r = use("/inbox");
       const tools = (...more) => h("div.tools", { "data-key": "tools" }, more,
         reads() && h("span.quiet", null, tr("This page only reads. To decide, open /oms in Pi.", "읽기 전용 페이지입니다. 결정은 Pi에서 /oms로 하세요.")));
-      return [title("Inbox", taken(r.data), h("button.bell", { type: "button", "aria-haspopup": "dialog", title: tr("Notices", "알림"), "aria-label": tr("Notices", "알림"), onclick: () => preferences(draw, ".notice-level") }, icon("bell"))), part(r, (d) => {
+      return [title("Inbox", taken(r.data), h("button.bell", { type: "button", "aria-haspopup": "dialog", title: tr("Notices", "알림"), "aria-label": tr("Notices", "알림"), onclick: () => preferences(draw, ".notice-level, .no-notices") }, icon("bell"))), part(r, (d) => {
         const [asks, [text, href]] = asked(only), question = asks > 0 && h("div.tools", { "data-key": "asks" }, href ? h("a", { href }, text) : text);
         if (!d.total && !only && !d.items.length) return [tools(), question || empty(tr("Nothing needs you.", "확인할 항목이 없습니다."))];
         const all = owners(d.items, only);
@@ -937,7 +937,7 @@ export function machines() {
         const on = usable(d);
         const closed = d.machines.filter((m) => !on.includes(m));
         return [
-          (d.local || on.length > 0) && h("div.rows", null, d.local && here(), on.map((m) => machine(m, [m.gpus?.length > 0 && h("span.free.stands", null, free(m.gpus)),
+          (d.local || on.length > 0) && h("div.rows", null, d.local && here(), on.map((m) => machine(m, [m.room && m.hardware && h("span.what", null, m.hardware), m.gpus?.length > 0 && h("span.free.stands", null, free(m.gpus)),
             m.note && h("span.what", null, m.note)]))),
           !d.machines.length && empty(tr("No machine is configured. Add ", "등록된 머신이 없습니다. OMS를 실행하는 컴퓨터의 "), h("code", null, tr("[machines.NAME]", "~/.config/oms/config.toml")), tr(" to ", "에 "),
             h("code", null, tr("~/.config/oms/config.toml", "[machines.이름]")), tr(" on the computer that runs OMS.", "을 추가하세요.")),
