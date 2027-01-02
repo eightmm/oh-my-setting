@@ -10,7 +10,7 @@ import { savedCompaction } from "../src/usage.ts";
 import { Hud } from "../src/hud.ts";
 import { clock } from "../src/format.ts";
 import type { Hub, Revision } from "../src/hub.ts";
-import type { Methods } from "../src/protocol.ts";
+import { type Methods, PROTOCOL_VERSION } from "../src/protocol.ts";
 import { binary, body, inHub, onCluster, onGitHub, type Rig, rig, run, until } from "./rig.ts";
 
 run("a review folds repeated and minor details only in the first report", async (r) => {
@@ -2230,7 +2230,7 @@ run("a look that fails costs one turn, not the session", async (r) => {
 
 run("a look that takes long does not hold up the agent", async (r) => {
 	const stuck = join(r.home, "stuck");
-	writeFileSync(stuck, `#!/bin/sh\nread -r _\necho '{"jsonrpc":"2.0","id":1,"result":{}}'\nexec cat >"$HOME/asked"\n`, { mode: 0o755 });
+	writeFileSync(stuck, `#!/bin/sh\nread -r _\necho '{"jsonrpc":"2.0","id":1,"result":{"protocol_version":${PROTOCOL_VERSION}}}'\nexec cat >"$HOME/asked"\n`, { mode: 0o755 });
 	process.env.OMS_BIN = stuck;
 	r.ctx.mode = "rpc";
 	const started = Date.now();
@@ -2239,7 +2239,7 @@ run("a look that takes long does not hold up the agent", async (r) => {
 	assert.ok(Date.now() - started < 5000);
 	assert.match(r.notes.join("\n"), /^Changes are not recorded [^\n]* takes too long here\.$/);
 	const asked = readFileSync(join(r.home, "asked"), "utf8").trim().split("\n");
-	assert.equal(asked.filter((line) => !line.includes('"machines.status"')).length, 1, "asked once");
+	for (const look of ["workspace.changes", "session.board"]) assert.equal(asked.filter((line) => line.includes(`"${look}"`)).length, 1, `${look} asked once`);
 	assert.match(body(await r.tool("oms_changes", { action: "resume" })), /next edit/);
 });
 
