@@ -421,7 +421,7 @@ function appPane(project, program, wanted, current, owner) {
   }
   return {node,sync,title:() => app()?.title,reference:() => terminal.reference(),fit:() => box.el?.isConnected && box.fit(),
     swap() { if (host.contains(document.activeElement)) box.el?.focus(); else terminal.focus(); },
-    close() { closed = true; terminal.close(); box.closeVoice(); }};
+    close() { terminal.leave(); closed = true; terminal.close(); box.closeVoice(); }};
 }
 
 // The URL selects a program. Only a deliberate click may create its process.
@@ -455,6 +455,8 @@ export function nativeSession(project, program, draw, wanted = null, pane = null
     reference:() => side.pane?.slice(0, 24) ?? (isReference(wanted) ? wanted : live()?.reference),
     ready:() => valid() && !side.error && !side.busy && !side.past && side.frame && side.pane,
     keys:data => side.type(data), focus:() => side.display?.focus(),
+    // What still waits here when its page is left was not sent.
+    leave() { if (side.message && (side.keys + (side.insert?.data ?? '')).includes(side.message)) side.giveBack(); },
     submit(data) {
       data = data.replace(/\r\n?/g,'\n').replace(/\n+$/, '');
       if (!valid() || side.insert || side.keys || !side.frame || !data || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(data)) return false;
