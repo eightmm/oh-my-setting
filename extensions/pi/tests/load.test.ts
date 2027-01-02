@@ -373,7 +373,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 1_750, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 1_680, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes \([^\n]*not in Git\)[^\n]*oms_handoff \([^\n]*context is nearly full\), oms_memory \([^\n]*asking again\), oms_team \([^\n]*\), oms_schedule \([^\n]*on an event\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -394,14 +394,14 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_goal", "oms_machines", "oms_status"]);
 
 		// Search each as the rule says in a fresh session. Already loaded tools could mask a second match.
-		const rule = /tool_search with an exact name and limit 1 loads: [^\n]*/.exec(String(requests[3].messages[0].content))![0];
+		const rule = /tool_search exact name: [^\n]*/.exec(String(requests[3].messages[0].content))![0];
 		const named = [...rule.matchAll(/(oms_\w+) \(/g)].map(([, name]) => name!);
 		assert.deepEqual(named.toSorted(), ["oms_agents", "oms_changes", "oms_goal", "oms_handoff", "oms_machines", "oms_memory", "oms_schedule", "oms_sessions", "oms_team"]);
 		for (const name of named) {
 			session.send({ id: name, type: "new_session" });
 			await session.until(new RegExp(`"id":"${name}"[^\\n]*"success":true`));
 			const first = requests.length;
-			turns[first + 1] = [search(name, 1)];
+			turns[first + 1] = [search(name)];
 			const settled = () => session.seen.out.split('"type":"agent_settled"').length;
 			const before = settled();
 			session.send({ type: "prompt", message: `find ${name}` });
