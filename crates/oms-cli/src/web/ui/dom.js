@@ -101,6 +101,8 @@ const ICONS = {
   paste: "M9 5H5v16h14V5h-4M9 3h6v4H9zM9 12h6M9 16h4",
   panelOpen: "M3 5h18v14H3zM9 5v14M14 9l3 3-3 3",
   agents: "M9 3h6v6H9zM12 9v3M5 15v-3h14v3M2 15h6v6H2zM16 15h6v6h-6z",
+  thought: "M9 17c0-3-3-4-3-8a6 6 0 0 1 12 0c0 4-3 5-3 8zM9.5 20.5h5",
+  tool: "M14 6a4.5 4.5 0 0 1 6-2l-3 3 2 2 3-3a4.5 4.5 0 0 1-6 5.5L8 20.5a2 2 0 0 1-3.5-3.5L14 9z",
   mic: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",
 };
 export function svg(tag, attrs, ...children) {

@@ -153,7 +153,7 @@ export class Pi {
     const lost = to < 0 || (after && (!from || to - from > limit));
     const end = to < 0 ? this.entries.length : to;
     const begin = Math.max(lost ? 0 : from, end - limit);
-    return { entries: this.entries.slice(begin, end), more: begin > 0 && (lost || !after) ? this.entries[begin].id : null, reset: Boolean(lost), live: this.live, tools: this.tools, sent: this.sent.slice(-32) };
+    return { entries: this.entries.slice(begin, end), more: begin > 0 && (lost || !after) ? this.entries[begin].id : null, reset: Boolean(lost), live: this.live, thought: this.thought ?? null, thinking: Boolean(this.thinking), tools: this.tools, sent: this.sent.slice(-32) };
   }
   send(ask) {
     this.got.push(ask);
@@ -1817,7 +1817,7 @@ esac
     ok("and in which terminal it is, once pressed", /Model[^]*In a terminal/.test(await t.page.locator("#about:popover-open").innerText()));
     await t.page.keyboard.press("Escape");
     ok("Escape closes that, and the conversation stays", (await t.page.locator("#about:popover-open").count()) === 0 && /#\/session\//.test(t.page.url()), t.page.url());
-    for (const [menu, opener] of [["#about", ".talk .down"], ["#computer", "[popovertarget=computer]"]]) {
+    for (const [menu, opener] of [["#about", ".talk .down"], ["#plans", "[popovertarget=plans]"]]) {
       const open = t.page.locator(`${menu}:popover-open`), by = t.page.locator(opener).first();
       await by.press("Enter"); await open.waitFor();
       await t.until(`${menu} has something to press`, async () => await open.locator("button:enabled, a[href], summary, select:enabled").count() > 0);
@@ -1863,8 +1863,8 @@ esac
     await page.setViewportSize({ width: 1440, height: 900 });
     ok("what comes from Pi is text", await page.evaluate(() => !document.querySelector(".talk b b, .talk script, .talk .words b") && [...document.querySelectorAll(".entries a")].every((a) => /^https?:/.test(a.getAttribute("href")) && a.rel.includes("noopener") && a.textContent === a.getAttribute("href"))), await t.main());
     ok("an address can be opened", (await page.locator('.entries a[href="https://example.invalid/a?b=1"]').count()) === 1);
-    const states = (await page.locator(".steps button").allInnerTexts()).join();
-    ok("steps are one line, which says that one failed", /Ran \d+ commands[^]*failed/.test(states) && (await page.locator(".call:visible").count()) < 3, states);
+    const lines = await page.locator(".does:visible").evaluateAll((all) => all.map((d) => { const s = d.querySelector("summary") ?? d; return [s.innerText.replace(/\s+/g, " ").trim(), s.offsetHeight]; }));
+    ok("each step is one line with what it works on, and says that it failed", lines.some(([text]) => /^Run curl -d .* failed$/.test(text)) && lines.every(([, high]) => high < 52), JSON.stringify(lines));
 
     for (let i = 0; i < 40; i++) pi.say("assistant", `Line ${i} of a long talk.\n\nWith two parts.`);
     await t.says("Line 39 of");
@@ -1897,7 +1897,6 @@ esac
     ok("the panel can be closed from there", shut.y >= 0 && (await t.gap()) < 5, JSON.stringify(shut));
     await page.locator(".console .dismiss").click();
     // Somebody reads above, with something opened.
-    await page.locator(".steps button").first().click();
     await page.locator(".call summary").first().click();
     await page.mouse.move(600, 400);
     await t.leaves("it can be left");
@@ -5401,6 +5400,22 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     return [home];
   },
 
+  /// The line that opens earlier steps stays where it was pressed, also at the end of the page.
+  async openSteps(browser) {
+    const { home, t, pi } = await talking(browser), { page } = t;
+    for (let i = 0; i < 12; i++) { pi.say("user", `question ${i}`); pi.say("assistant", `answer ${i} ${"with some words ".repeat(60)}`); }
+    pi.say("user", "do the long work"); pi.put({ state: "working" }); await t.until("the work is asked for", async () => (await page.locator("main").innerText()).includes("do the long work"));
+    for (let i = 0; i < 30; i++) { pi.say("assistant", "", { calls: [{ id: `c${i}`, name: "bash", args: `command: make ${i}` }] }); pi.say("tool", "ok", { call: `c${i}`, tool: "bash" }); pi.touch(); await sleep(60); }
+    const line = page.locator("main li.steps:not([hidden]) > button").last(), top = () => line.evaluate((e) => Math.round(e.getBoundingClientRect().top));
+    for (const [width, height] of [[1280, 800], [390, 844]]) {
+      await page.setViewportSize({ width, height }); await sleep(500); await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight)); await sleep(500);
+      const box = await line.boundingBox(), was = await top(); await page.mouse.click(box.x + 20, box.y + box.height / 2); await sleep(400);
+      ok(`${width}: the earlier steps open below the line that was pressed`, await line.getAttribute("aria-expanded") === "true" && Math.abs(await top() - was) < 3, `${was} ${await top()}`);
+      await line.press("Enter"); await sleep(300);
+    }
+    return [home];
+  },
+
   /// A sign-in outlives one answer that is lost.
   async lostLogin(browser) {
     const home = new Home({ terminal: true }), root = home.repo("shop"); home.oms(root, "status", "--json"); home.oms(root, "run", "hello", "--provider", "codex");
@@ -7434,6 +7449,32 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     await t.says('While reading the commands');
     await frames(5);
     ok('opening commands holds their heading, even across a new reply', Math.abs((await group.boundingBox()).y - y) < 2 && await t.gap() > 100);
+    // What goes on now stands there without a click, and nothing of it goes while somebody reads it.
+    const work = (n) => { pi.say('assistant', '', { thought: { text: `**Plan ${n}** of it`, cut: 0 }, calls: [{ id: `go${n}`, name: 'bash', args: `command: make part${n} ${'and more '.repeat(30)}` }] }); pi.say('tool', 'ok', { call: `go${n}`, tool: 'bash' }); };
+    await page.locator('button.newest').click();
+    pi.say('user', 'Go on with it');
+    for (let n = 0; n < 9; n++) work(n);
+    pi.say('assistant', '', { calls: [{ id: 'now', name: 'read', args: 'path: src/now.rs' }] });
+    pi.tools = [{ id: 'now', name: 'read', args: 'path: src/now.rs', tail: { text: `first\n${'a long line '.repeat(40)}\n2 of 9\n3 of 9\n`, cut: 0 } }]; pi.put({ state: 'working' });
+    const lines = () => page.evaluate(() => { const asked = [...document.querySelectorAll('.entries > .user')].at(-1);
+      return [...document.querySelectorAll('.does > summary')].filter((s) => s.offsetHeight && asked.compareDocumentPosition(s) & 4).map((s) => s.innerText.replace(/\s+/g, ' ').trim()); });
+    await t.until('the running step is seen with what it works on', async () => /^Read src\/now\.rs .*running a long line .* 2 of 9 3 of 9$/.test((await lines()).at(-1)));
+    ok('what it wrote last is three lines at most, within the page', await page.locator('.wrote:visible').evaluate((el) => el.offsetHeight < 60 && el.getBoundingClientRect().right <= innerWidth && el.clientWidth < el.scrollWidth));
+    ok('the latest steps stand there, the first ones behind a line', (await lines()).length === 8 && !(await lines()).some((text) => text.includes('part2 ')) && /Ran \d+ commands/.test(await page.locator('.steps > button:visible').last().innerText()), (await lines()).join('|').slice(0, 300));
+    pi.say('tool', 'ok', { call: 'now', tool: 'read' }); pi.tools = []; pi.thinking = true;
+    pi.thought = { text: `${'long ago '.repeat(60)}\n\nand **now** this`, cut: 0 }; pi.touch();
+    await t.until('a thought is followed while it goes on', async () => /^Thought ….* and now this running$/.test((await lines()).at(-1)));
+    ok('the end is followed with it', await t.gap() < 2, await t.gap());
+    await page.mouse.move(700, 320); await page.mouse.wheel(0, -120); await frames(6);
+    const read = await page.locator('.does:visible', { hasText: 'part6 ' }).elementHandle(), at = () => read.evaluate((el) => el.getBoundingClientRect().top), was = await at();
+    for (let n = 9; n < 13; n++) { work(n); await frames(4); }
+    await t.until('more steps came', async () => (await lines()).some((text) => text.includes('part12 ')));
+    ok('a step that is read stays where it is while others come', was > 0 && Math.abs(await at() - was) < 2, `${was} ${await at()}`);
+    await page.locator('button.newest').click(); work(13);
+    await t.until('at the end the first ones go again', async () => (await lines()).some((text) => text.includes('part13 ')) && !(await lines()).some((text) => text.includes('part6 ')));
+    await page.setViewportSize({ width: 360, height: 780 }); await frames(10);
+    const high = await page.locator('.does:visible > summary').evaluateAll((all) => all.map((s) => [s.offsetHeight, s.getBoundingClientRect().right]));
+    ok('on a phone each is a line to tap, inside the page', high.every(([h, right]) => h >= 40 && h < 70 && right <= 360) && await page.evaluate(() => document.documentElement.scrollWidth) <= 360, high.join(' '));
     return [home, f];
   },
   async long(browser) {
@@ -8881,7 +8922,7 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
       await current.waitFor();
       await t.until(`current session is visible with a long list at ${width}`, visible);
       const links = page.locator(phone ? '#switcher .pages a' : '#side-nav .links a');
-      ok(`all four destinations fit at ${width}`, await links.evaluateAll(rows => rows.length === 4 && rows.every(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().top >= 0)));
+      ok(`all destinations fit at ${width}`, await links.evaluateAll((rows, n) => rows.length === n && rows.every(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().top >= 0), phone ? 6 : 4));
       if (opt.out) await page.screenshot({ path: join(opt.out, `sidebar-${width}.png`) });
       await nav.evaluate(el => { el.scrollTop = 0; });
       if (phone) {
@@ -9286,6 +9327,8 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     await visit(2, null);
     await page.setViewportSize({ width: 360, height: 740 });
     await checkTitle("beta");
+    ok("beside a conversation on a phone the title has its room", !await computer.count());
+    await page.setViewportSize({ width: 480, height: 740 });
     await computer.click();
     await t.until("phone popover fits and the draft remains accessible", async () => popup.evaluate((e) => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth));
     await page.locator(".write textarea").click();
@@ -9530,14 +9573,13 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
       !(await plansPop.count()) && page.url().endsWith("/s-a2"));
 
     await page.setViewportSize({ width: 320, height: 740 });
-    await computer.click();
-    await clusters.click();
+    await page.locator("button.switcher").waitFor(); await sleep(300); // the change of width closes what is open
+    await page.evaluate(() => document.getElementById("clusters").showPopover()); // as /clusters does
     await t.until("Clusters popover fits at 320px", async () => (await clustersPop.count()) === 1 && await fits(clustersPop));
     await t.until("mobile Machines entry is in the popover header", () => clustersPop.locator('.title a[href="#/machines"]').isVisible());
     await page.keyboard.press("Escape");
     await t.until("Escape closes Clusters popover at 320px", async () => !(await clustersPop.count()));
-    await computer.click();
-    await plans.click();
+    await page.evaluate(() => document.getElementById("plans").showPopover());
     await t.until("Plans popover fits at 320px", async () => (await plansPop.count()) === 1 && await fits(plansPop));
     await t.until("mobile Usage entry is in the popover header", () => plansPop.locator('.title a[href="#/usage"]').isVisible());
     await page.keyboard.press("Escape");

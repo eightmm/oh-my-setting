@@ -168,6 +168,9 @@ struct Call {
     id: String,
     name: String,
     args: String,
+    /// The end of what it has written, while it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tail: Option<Part>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -205,6 +208,9 @@ struct Entry {
     tool: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     failed: Option<bool>,
+    /// What the model thought before it, where its provider gives words for that.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thought: Option<Part>,
     /// Total tokens reported by Pi for this model response, if known.
     #[serde(skip_serializing_if = "Option::is_none")]
     tokens: Option<u64>,
@@ -231,9 +237,9 @@ impl Entry {
     }
 }
 
-/// The end of the answer that is being written.
+/// A text, and how many bytes of it are missing.
 #[derive(Serialize, Deserialize)]
-struct Live {
+struct Part {
     text: String,
     cut: u64,
 }
@@ -249,7 +255,9 @@ struct Page {
     entries: Vec<Entry>,
     more: Option<String>,
     reset: bool,
-    live: Option<Live>,
+    /// The end of the answer that is being written, and of the thinking before it.
+    live: Option<Part>,
+    thought: Option<Part>,
     #[serde(default)]
     thinking: bool,
     tools: Vec<Call>,
@@ -887,6 +895,9 @@ impl Page {
             some(&mut entry.error, PLACE);
             some(&mut entry.call, NAME);
             some(&mut entry.tool, NAME);
+            if let Some(thought) = &mut entry.thought {
+                part(&mut thought.text, &mut thought.cut, false, TEXT);
+            }
         }
         let calls = page.entries.iter_mut().filter_map(|e| e.calls.as_mut());
         for call in calls.flatten().chain(&mut page.tools) {
@@ -894,7 +905,10 @@ impl Page {
             cleaned(&mut call.name, NAME);
             cleaned(&mut call.args, ARGS);
         }
-        if let Some(live) = &mut page.live {
+        let calls = page.entries.iter_mut().filter_map(|e| e.calls.as_mut());
+        let calls = calls.flatten().chain(&mut page.tools);
+        let tails = calls.filter_map(|c| c.tail.as_mut());
+        for live in page.live.iter_mut().chain(&mut page.thought).chain(tails) {
             // Half a key is not known as one, and the other half may be on its way.
             let word = live
                 .text
@@ -1741,6 +1755,7 @@ pub async fn show(
             "more": page.more,
             "reset": page.reset,
             "live": page.live,
+            "thought": page.thought,
             "thinking": page.thinking,
             "tools": page.tools,
             "sent": said.sent,

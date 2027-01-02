@@ -178,37 +178,64 @@ function userWords(e, expand) {
   return [body, toggle, status || null, files];
 }
 
-const marked = (failed) => (failed ? mark("cross", desk.tr("failed")) : mark("disc", desk.tr("done", "완료")));
+const marked = (failed) => (failed ? mark("cross", desk.tr("failed")) : h("span.unseen", null, desk.tr("done", "완료")));
 const unanswered = () => mark("dash", desk.tr("no result", "결과 없음"));
-const observed = (from) => desk.tr(` · observed ${span((performance.now() - from) / 1000)}`, ` · ${span((performance.now() - from) / 1000)} 경과`);
-// Keep arbitrary tool payloads (edits, prompts, etc.) inside the disclosure.
-function toolPreview(name, args) {
-  const field = name === 'bash' ? /^command: (.+)$/m : ['read','edit','write'].includes(name) ? /^path: (.+)$/m : null;
-  const detail = field?.exec(clean(args))?.[1];
-  return detail ? `${name} · ${detail.slice(0, 160)}` : name;
+const running = () => mark("spinWork", desk.tr("running"));
+const TOOLS = { bash: ["terminal", "Run", "실행"], read: ["file", "Read", "읽기"], edit: ["rename", "Edit", "수정"], write: ["rename", "Write", "쓰기"],
+  grep: ["search"], find: ["search"], ls: ["projects"] };
+const LINE = 240; // characters; the rest is a click away
+/// A step of work in a line: what it is, on what, and how it stands.
+const line = (glyph, name, what, ...end) => [icon(glyph), h("b", null, name), h("span.what", null, what.length > LINE ? `${what.slice(0, LINE)}…` : what), end];
+const row = (head, ...body) => h("details.call.does", null, h("summary", null, head), body);
+const flat = (text) => clean(text).replace(/\s+/g, " ").trim();
+/// The same line for a call that has ended, one at work and one that Pi has not stored yet.
+function called({ name = desk.tr("Tool", "도구"), args }, ...end) {
+  const [glyph, en, ko] = TOOLS[name] ?? [name.startsWith("oms") ? "agents" : "tool"];
+  const all = clean(args ?? "");
+  const what = name === "bash" ? all.replace(/^timeout: [\d.]+\n|\ntimeout: [\d.]+$/, "").trim().replace(/^command: /, "")
+    : (en && /^path: (.+)$/m.exec(all)?.[1]) ?? all.trim().replace(/\n+/g, " · ");
+  return line(glyph, en ? desk.tr(en, ko) : name, flat(what), end);
 }
+/// The last lines that a running command wrote.
+const written = (tail) => clean(tail?.text ?? "").split("\n").filter((l) => l.trim()).slice(-3).join("\n");
+/// What the model thinks: the end of it while it does, its beginning afterwards. Until Pi has stored it, `cut` is before it.
+function thinks({ text, cut }, now = false, tail = now) {
+  const plain = flat(text.replace(/^#+ |\*\*|`/gm, ""));
+  const say = now && plain.length > 160 ? `…${plain.slice(-160).replace(/^\S* /, "")}` : tail && cut > 0 ? `…${plain}` : plain;
+  return row(line("thought", desk.tr("Thought", "생각"), say, now && h("span.at", null, running())),
+    cut > 0 && tail && h("p.quiet", null, left(cut)), markdown(text), ...(tail ? [] : more({ cut })));
+}
+
 /// One call of a tool, to which its result comes later.
 class Call {
-  constructor({ id, name, args }) {
+  constructor(call) {
+    const { id, name, args } = call;
     const path = ["read", "edit", "write"].includes(name) && /^path: (.+)$/m.exec(clean(args))?.[1];
-    Object.assign(this, { id, name, path, preview: toolPreview(name, args), now: false, failed: false });
-    this.elapsed = h("span.elapsed");
+    Object.assign(this, { id, name, path, now: false, failed: false });
+    // Only as long as this page saw it work.
+    this.elapsed = h("span.elapsed", { title: desk.tr("Time observed by this page", "이 화면에서 본 시간") });
     this.at = h("span.at", null, unanswered());
     this.out = h("div");
-    this.el = h("details.call", null, h("summary", null, this.at, " ", h("b", null, name), this.elapsed),
-      args && code(args, desk.tr(`What ${name} was called with`, `${name} 호출 내용`)), this.out);
+    this.tail = h("span.wrote");
+    this.el = row(called(call, this.elapsed, this.at, this.tail), args && code(args, desk.tr(`What ${name} was called with`, `${name} 호출 내용`)), this.out);
   }
-  works(now) {
+  works(tool) {
+    const now = !!tool, tail = written(tool?.tail);
+    if (this.tail.textContent !== tail) this.tail.textContent = tail;
     if (this.now === now) return false;
     this.now = now;
     this.started = now ? performance.now() : null;
     this.elapsed.textContent = "";
-    this.at.replaceChildren(now ? mark("half", desk.tr("running")) : unanswered());
+    this.at.replaceChildren(now ? running() : unanswered());
     return true;
+  }
+  clock() {
+    if (this.started != null) this.elapsed.textContent = span((performance.now() - this.started) / 1000);
   }
   fill(e) {
     Object.assign(this, { now: false, failed: Boolean(e.failed), files: e.files });
-    if (this.started != null) this.elapsed.textContent = observed(this.started);
+    this.tail.textContent = "";
+    this.clock();
     this.at.replaceChildren(marked(e.failed));
     this.out.replaceChildren(...result(e));
   }
@@ -246,54 +273,52 @@ function summary(e, expand) {
 /// What some steps did, in words: `Ran 3 commands, read 2 files`.
 function tally(steps) {
   const [ran, read, wrote] = [[], new Set(), new Set()];
-  let [other, told] = [0, 0];
-  for (const { e, calls } of steps) {
+  let [other, told, thought] = [0, 0, 0];
+  for (const { e, calls, thinks } of steps) {
     for (const c of calls) {
       if (c.name === "bash") ran.push(c);
       else if (c.name === "read") read.add(c.path || c.id);
       else if (["edit", "write"].includes(c.name)) wrote.add(c.path || c.id);
       else other++;
     }
-    if (e.kind === "command") ran.push(e);
+    if (thinks) thought++;
+    else if (e.kind === "command") ran.push(e);
     else if (e.kind === "tool") other++;
     else if (!calls.length) told++;
   }
-  return stepLabel(ran.length, read.size, wrote.size, other, told);
+  return stepLabel(ran.length, read.size, wrote.size, other, told, thought);
 }
 
-/// The one line of the steps between two things that were said. They stay in the list and are hidden
-/// until it is opened, so that nothing in them is made twice.
+/// The steps between two things that were said. The latest stand there, a line each. Many earlier ones
+/// stay in the list behind one line that says what they did, so that nothing is made twice.
+const LATEST = 8;
 class Steps {
   constructor() {
     this.open = false;
     this.did = h("span.did");
-    this.args = h("span.args");
     this.at = h("span.at");
     this.button = h("button", { type: "button", onclick: () => {
       this.open = !this.open;
+      if (!this.open) for (const s of this.steps) s.shown = false;
       this.show();
-      // One step needs no second click.
-      if (this.open && this.steps.length === 1) for (const d of this.steps[0].el.querySelectorAll("details")) d.open = true;
-    } }, this.did, this.args, this.at);
-    this.files = h("div");
-    this.el = h("li.steps", null, this.button, this.files);
+    } }, this.did, this.at);
+    this.el = h("li.steps", null, this.button);
+    this.files = h("li.step-files");
   }
-  take(steps) {
+  /// `hold` while somebody reads above the end: no line that is there goes.
+  take(steps, hold) {
     this.steps = steps;
-    const calls = steps.flatMap((s) => s.calls);
-    const works = calls.findLast((c) => c.now);
-    const failed = calls.filter((c) => c.failed).length + steps.filter((s) => s.e.kind === "tool" && s.e.failed).length;
-    const label = tally(steps), name = works?.preview ?? '';
+    let from = steps.length;
+    for (let rows = 0; from && rows < LATEST;) rows += Math.max(1, steps[--from].calls.length);
+    this.early = from > 1 ? from : 0;
+    const early = steps.slice(0, this.early);
+    for (const s of early) s.shown &&= hold || [...s.el.childNodes].some((d) => d.open);
+    const failed = early.reduce((n, s) => n + s.calls.filter((c) => c.failed).length + (s.e.kind === "tool" && s.e.failed ? 1 : 0), 0);
+    const label = early.length ? tally(early) : "";
     if (this.did.textContent !== label) this.did.textContent = label;
-    if (this.args.textContent !== name) this.args.title = this.args.textContent = name;
-    const bad = failed && (steps.length > 1 || calls.length > 1 ? desk.tr(`${count(failed)} failed`, `${count(failed)}개 실패`) : desk.tr('failed'));
-    if (this.failed !== bad || this.running !== !!works) {
-      this.failed = bad;
-      this.running = !!works;
-      this.at.replaceChildren(...[
-        bad && mark('cross', bad),
-        works && mark('half', desk.tr('running')),
-      ].filter(Boolean));
+    if (this.failed !== failed) {
+      this.failed = failed;
+      this.at.replaceChildren(...(failed ? [mark("cross", desk.tr(`${count(failed)} failed`, `${count(failed)}개 실패`))] : []));
     }
     const files = new Map(steps.flatMap((s) => [...(s.files ?? []), ...s.calls.flatMap((c) => c.files ?? [])]).map((f) => [f.id, f]));
     const ids = [...files.keys()].join();
@@ -304,10 +329,17 @@ class Steps {
     this.show();
   }
   show() {
-    if (this.button.getAttribute('aria-expanded') !== String(this.open)) this.button.setAttribute('aria-expanded', String(this.open));
-    for (const s of this.steps) if (!!s.el.hidden !== !this.open) s.el.hidden = !this.open;
+    if (this.button.getAttribute("aria-expanded") !== String(this.open)) this.button.setAttribute("aria-expanded", String(this.open));
+    for (const [i, s] of this.steps.entries()) {
+      s.shown = this.open || i >= this.early || !!s.shown;
+      if (!!s.el.hidden !== !s.shown) s.el.hidden = !s.shown;
+    }
   }
+  remove() { this.el.remove(); this.files.remove(); }
 }
+
+/// Where an entry begins for who looks for it: at its words, not at the steps before them.
+const spoken = (item) => item?.parts.find((p) => !p.step) ?? item?.parts[0];
 
 /// The entries of a conversation, oldest first. Each is made once: what the reader opened stays open.
 class Entries {
@@ -352,7 +384,7 @@ class Entries {
     if (e.web) this.sent.add(e.web);
     const told = e.kind === "assistant" && e.text;
     const part = (step, ...body) => item.parts.push({ e, step, files: told ? [] : e.files, calls: step ? item.calls : [], head: null,
-      el: h("li", { class: step ? `${e.kind} step` : e.kind, "data-key": [e.id, item.parts.length || null].filter(Boolean).join(" ") }, body) });
+      el: h("li", { class: step ? `${e.kind} step` : e.kind, "data-key": [e.id, item.parts.some((p) => !p.thinks) && item.parts.length].filter(Boolean).join(" ") }, body) });
     const who = (name, extra) => h("p.who", null, h("b", null, name), " ", clock(e.at), extra);
     const save = () => {
       const key = this.id;
@@ -383,6 +415,7 @@ class Entries {
         part(false, who(desk.tr("You"), actions(copy)), userWords(e, this.onExpand), pictures(e), named(e.files, false), item.said);
       },
       assistant: () => {
+        if (e.thought) item.parts.push({ e, step: true, thinks: true, calls: [], head: null, el: h("li.assistant.step", { "data-key": `${e.id} thought` }, thinks(e.thought)) });
         const report = (f) => ["html", "csv", "xyz", "mol", "sdf", "pdb", "cif", "js", "text", "markdown", "archive"].includes(f.kind);
         const linked = new Set();
         const button = (file, label) => {
@@ -420,11 +453,15 @@ class Entries {
         if (item.calls.length) part(true, item.calls.map((c) => c.el));
         if (e.error) part(false, h("p.note", { class: e.error === "stopped" ? "warn" : "bad" }, e.error === "stopped" ? desk.tr("Stopped.", "중지됐습니다.") : e.error));
       },
-      tool: () => part(true, folded(e, [h("b", null, e.tool), h("span.at", null, marked(e.failed))], result(e))),
-      command: () => part(true, folded(e, desk.tr("In the terminal", "터미널에서 실행"), code(e.text, desk.tr("Command and output", "명령과 출력")), more(e))),
+      tool: () => part(true, row(called({ name: e.tool }, h("span.at", null, marked(e.failed))), result(e))),
+      command: () => part(true, row(line("terminal", desk.tr("In the terminal", "터미널"), clean(e.text).split("\n")[0].replace(/^\$ /, "")),
+        code(e.text, desk.tr("Command and output", "명령과 출력")), more(e))),
       summary: () => part(false, summary(e, this.onExpand)),
       // What an extension tells the model can be long.
-      note: () => part(true, long ? folded(e, desk.tr("Notice", "알림"), markdown(e.text), more(e)) : [h("p.quiet", null, e.text), more(e)]),
+      note: () => {
+        const head = line("bell", desk.tr("Notice", "알림"), flat(e.text));
+        part(true, long ? row(head, markdown(e.text), more(e)) : [h("p.call.does", null, head), more(e)]);
+      },
     };
     // A kind that this page does not know yet is shown like a note.
     (kinds[e.kind] ?? kinds.note)();
@@ -470,7 +507,7 @@ class Entries {
       call.fill(item.e);
       call.el.open = own.el.querySelector("details").open;
       // Keep the visible group (and its disclosure) when a leading result joins its call.
-      const part = items.findLast(i => i.calls.includes(call))?.parts.find(p => p.step);
+      const part = items.findLast(i => i.calls.includes(call))?.parts.find(p => p.calls.includes(call));
       if (part) part.head = own.head;
       own.el.remove();
       item.parts = [];
@@ -495,9 +532,9 @@ class Entries {
     this.changed = true;
     return removed[0].e.id;
   }
-  /// Which calls run now, by their ids. Steps that follow each other then get their one line.
-  works(ids) {
-    for (const c of this.calls.values()) if (c.works(ids.has(c.id))) this.changed = true;
+  /// The calls that run now, by their ids. Steps that follow each other then get their one line.
+  works(tools, hold) {
+    for (const c of this.calls.values()) if (c.works(tools.get(c.id))) this.changed = true;
     if (!this.changed) return;
     this.changed = false;
     const heads = new Set();
@@ -508,8 +545,12 @@ class Entries {
       const head = steps.findLast((s) => s.head && !heads.has(s.head))?.head ?? new Steps();
       heads.add(head);
       for (const s of steps) s.head = head;
-      if (head.el.nextSibling !== steps[0].el) this.el.insertBefore(head.el, steps[0].el);
-      head.take(steps);
+      head.take(steps, hold);
+      if (!head.early) head.el.remove();
+      else if (head.el.nextSibling !== steps[0].el) this.el.insertBefore(head.el, steps[0].el);
+      const after = steps.at(-1).el;
+      if (!head.ids) head.files.remove();
+      else if (after.nextSibling !== head.files) this.el.insertBefore(head.files, after.nextSibling);
       steps = [];
     };
     for (const p of [...this.items.values()].flatMap((i) => i.parts)) {
@@ -517,7 +558,7 @@ class Entries {
       else end();
     }
     end();
-    for (const head of this.heads) if (!heads.has(head)) head.el.remove();
+    for (const head of this.heads) if (!heads.has(head)) head.remove();
     this.heads = heads;
   }
   /// What became of the last message from the web, at its entry.
@@ -1149,7 +1190,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const item = list.items.get(key);
     if (closed || !item?.parts.length) { say(desk.tr("Message no longer loaded. Search again.", "불러온 대화에 이 메시지가 더 이상 없습니다. 다시 검색하세요.")); return; }
     if (!control) rememberJump();
-    const el = item.parts[0].el;
+    const { el } = spoken(item);
     if (item.e.kind === "summary") el.querySelector("details").open = true;
     if (item.e.kind === "user") el.querySelector('.words-toggle[aria-expanded="false"]')?.click();
     place.follow = false;
@@ -1652,7 +1693,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         if (found !== snapshot) return;
         const item = list.items.get(ids[found.at]);
         found = null;
-        if (original.has(item?.e)) item.parts[0]?.el.focus({ preventScroll: true });
+        if (original.has(item?.e)) spoken(item)?.el.focus({ preventScroll: true });
         draw();
       } }, icon('close')));
   }
@@ -2055,8 +2096,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
 
   function rememberPlace() {
     if (!row || !list.size || landing) return;
-    const first = !place.follow && [...list.items.values()].find(({ parts }) => parts.length && !parts[0].step && parts[0].el.getBoundingClientRect().bottom > 64);
-    desk.remember(id, { anchor: first?.e?.id ?? null, top: first ? first.parts[0].el.getBoundingClientRect().top : 0 });
+    const first = !place.follow && [...list.items.values()].find((i) => i.parts.length && !spoken(i).step && spoken(i).el.getBoundingClientRect().bottom > 64);
+    desk.remember(id, { anchor: first?.e?.id ?? null, top: first ? spoken(first).el.getBoundingClientRect().top : 0 });
   }
 
   async function page() {
@@ -2133,26 +2174,31 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }, { rootMargin: "1000px 0px" });
   sight.observe(now);
   function current() {
-    list.works(new Set(last.tools.map((t) => t.id)));
+    list.works(new Map(last.tools.map((t) => [t.id, t])), !place.follow);
     list.tell(last.sent, row.state === "working", writable() && !box.way && !box.dictating, !!(split || pane) && row.project_id);
     const others = last.tools.filter((t) => !list.calls.has(t.id));
     // Typing, panel refreshes and the elapsed clock must not reparse a large streaming reply.
-    const text = last.live?.text, cut = last.live?.cut;
-    const same = rendered && rendered.cut === cut && rendered.others.length === others.length
-      && others.every((t, i) => ["id", "name", "args"].every((key) => t[key] === rendered.others[i][key]));
+    const text = last.live?.text, cut = last.live?.cut, thought = last.thought?.text, thinking = last.thinking;
+    const same = rendered && rendered.cut === cut && rendered.thought === thought && rendered.thinking === thinking && rendered.others.length === others.length
+      && others.every((t, i) => ["id", "name", "args"].every((key) => t[key] === rendered.others[i][key]) && t.tail?.text === rendered.others[i].tail?.text);
     if (same && rendered.text === text) return;
     // Far below the reader only a longer part of the same reply may wait, never one whose entry is there.
     // A pane has no margin around what is seen of it.
     stale = Boolean(same && rendered.text && text?.startsWith(rendered.text) && rendered.last === list.last && !seen && !place.follow && !place.pane);
     if (stale) return;
-    rendered = { text, cut, others, last: list.last };
-    morph(now, h("div.now", null,
+    rendered = { text, cut, thought, thinking, others, last: list.last };
+    const idea = last.thought && thinks(last.thought, thinking, true);
+    // One that is open stays open when it becomes an entry.
+    if (!idea && now.querySelector('[data-key=thought]')?.open) {
+      const kept = [...list.items.values()].slice(-4).flatMap((i) => i.parts).findLast((p) => p.thinks)?.el.querySelector("details");
+      if (kept) kept.open = true;
+    }
+    idea?.setAttribute("data-key", "thought");
+    morph(now, h("div.now", null, idea,
       last.live && h("div.assistant", { "data-key": "live" }, h("p.who", null, h("b", null, "Pi"), " ", h("span.quiet", null, desk.tr("writes", "작성 중"))),
         last.live.cut > 0 && h("p.quiet", null, desk.tr(`The first ${count(last.live.cut)} bytes are not shown until it is done.`, `앞부분 ${count(last.live.cut)}바이트는 답변이 끝나면 표시합니다.`)), markdown(last.live.text, true)),
-      others.map((t) => t.args
-        ? h("details.call", { "data-key": t.id }, h("summary", null, h("span.at", null, mark("half", desk.tr("running"))), " ", h("b.args", null, toolPreview(t.name, t.args))),
-            code(t.args, desk.tr(`What ${t.name} was called with`, `${t.name} 호출 내용`)))
-        : h("p.call", { "data-key": t.id }, mark("half", desk.tr("running")), " ", h("b", null, t.name)))));
+      others.map((t) => h("details.call.does", { "data-key": t.id }, h("summary", null, called(t, h("span.at", null, running()), h("span.wrote", null, written(t.tail)))),
+        t.args && code(t.args, desk.tr(`What ${t.name} was called with`, `${t.name} 호출 내용`))))));
   }
 
   const mayFinish = () => writable() && !finishing && !box.way && !box.adding && !box.dictating && !error && !active() && sessionState(row) === "idle" && use("/overview").data?.terminal === true;
@@ -2573,7 +2619,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
 
   const elapsed = setInterval(() => {
     if (document.visibilityState !== "visible") return;
-    for (const call of list.calls.values()) if (call.now && call.started != null) call.elapsed.textContent = observed(call.started);
+    for (const call of list.calls.values()) if (call.now) call.clock();
   }, 1000);
   const timer = !pane && setInterval(() => {
     if (!split && document.visibilityState === "visible" && (stream.state !== "open" || (error && !gone()))) look();
@@ -2746,7 +2792,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       if (landing && list.size) {
         const hit = landing;
         const { entry, top, query } = hit;
-        const target = list.items.get(entry)?.parts[0]?.el;
+        const target = spoken(list.items.get(entry))?.el;
         if (target || (query && hit.boot !== row?.boot)) {
           landing = null;
           landed = true;

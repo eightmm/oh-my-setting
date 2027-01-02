@@ -41,7 +41,8 @@ const sample = () =>
 		["e0", { type: "thinking_level_change", thinkingLevel: "off" }],
 		["e1", user("run the tests", { omsId: samples.request.send.id })],
 		["e2", assistant("I run them.", { content: [
-			{ type: "thinking", thinking: "hidden" },
+			{ type: "thinking", thinking: "**Look first.** With password=hunter2hunter2 it ran." },
+			{ type: "thinking", thinking: "sealed", redacted: true, thinkingSignature: "x" },
 			{ type: "text", text: "I run them." },
 			{ type: "toolCall", id: "c1", name: "bash", arguments: { command: 'curl -d {"password":"hunter2hunter2"} localhost', timeout: 5 } },
 		] })],
@@ -601,12 +602,17 @@ test("greeting and page are the samples the web reads", async () => {
 		assert.deepEqual([asking.state, asking.asks], ["asking", samples.greeting.asking.asks]);
 		await emit("ui_prompt_end");
 
-		await emit("message_update", { message: { role: "assistant", content: [{ type: "thinking", thinking: "never-forward-this" }] }, assistantMessageEvent: { type: "thinking_delta", delta: "never-forward-this" } });
+		await emit("message_update", { message: { role: "assistant", content: [{ type: "thinking", thinking: "Which file is it?" }] }, assistantMessageEvent: { type: "thinking_delta", delta: "it?" } });
 		const phase = await ask(path, { op: "talk" });
-		assert.equal(phase.thinking, true);
-		assert.ok(!JSON.stringify(phase).includes("never-forward-this"));
-		await emit("message_update", { message: { role: "assistant", content: [{ type: "thinking", thinking: "no" }, { type: "text", text: "The tests " }] } });
-		assert.equal((await ask(path, { op: "talk" })).thinking, undefined);
+		assert.deepEqual([phase.thinking, phase.thought, phase.live], [true, { text: "Which file is it?", cut: 0 }, null]);
+		await emit("message_update", { message: { role: "assistant", content: [{ type: "thinking", thinking: "no".repeat(4000) }, { type: "text", text: "The tests " }] } });
+		const writes = await ask(path, { op: "talk" });
+		assert.deepEqual([writes.thinking, writes.thought.text.length, writes.thought.cut], [undefined, 4096, 3904], "the end of it, while it goes on");
+		await emit("tool_execution_start", { toolCallId: "c2", toolName: "read", args: { path: "README.md" } });
+		await emit("tool_execution_update", { toolCallId: "c2", partialResult: { content: [{ type: "text", text: `${"x".repeat(2000)}\n# OMS\n` }] } });
+		const [{ tail, ...call }] = (await ask(path, { op: "talk", limit: 1 })).tools;
+		assert.deepEqual([call, tail.text.slice(-7), tail.text.length, tail.cut], [samples.answer.talk.tools[0], "\n# OMS\n", 1024, 983], "the end of what it has written");
+		await emit("tool_execution_update", { toolCallId: "gone", partialResult: { content: [] } });
 		await emit("tool_execution_start", { toolCallId: "c2", toolName: "read", args: { path: "README.md" } });
 		const { entries, more, reset, live, tools } = await ask(path, { op: "talk", limit: 7 });
 		const want = samples.answer.talk;

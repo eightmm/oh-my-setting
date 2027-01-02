@@ -51,12 +51,12 @@ export function mark(shape, text, tone = TONES[shape]) {
 }
 // A state this page does not know yet is shown as it came.
 export const stateLabel = name => tr(STATES[name]?.[0] ?? (name ? String(name).replaceAll("_", " ") : "unknown"));
-export function stepLabel(ran, read, wrote, other, told) {
+export function stepLabel(ran, read, wrote, other, told, thought) {
   const named = [ran && `ran ${some(ran, 'command')}`, read && `read ${some(read, 'file')}`, wrote && `edited ${some(wrote, 'file')}`].filter(Boolean);
-  const all = [...named, other && some(other, named.length ? 'other call' : 'tool call')].filter(Boolean).join(', ') || some(told, 'notice');
+  const all = [...named, other && some(other, named.length ? 'other call' : 'tool call')].filter(Boolean).join(', ') || (told ? some(told, 'notice') : some(thought, 'thought'));
   return tr(all.charAt(0).toUpperCase() + all.slice(1),
     [ran && `명령 ${count(ran)}개 실행`, read && `파일 ${count(read)}개 읽음`, wrote && `파일 ${count(wrote)}개 수정`,
-      other && `${named.length ? '다른 ' : ''}도구 호출 ${count(other)}개`].filter(Boolean).join(', ') || `알림 ${count(told)}개`);
+      other && `${named.length ? '다른 ' : ''}도구 호출 ${count(other)}개`].filter(Boolean).join(', ') || (told ? `알림 ${count(told)}개` : `생각 ${count(thought)}개`));
 }
 
 export function state(name, label = stateLabel(name)) {

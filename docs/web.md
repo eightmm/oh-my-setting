@@ -504,8 +504,16 @@ It preserves the draft and does not search unloaded history. The token count
 is the size of the context before compaction, not the number of tokens saved. Opening a long
 compaction summary loads up to 256 KiB from the same Pi; closing it drops the extra text.
 
-Commands, reads and other steps between two things that were said stand on one line, "Ran 3
-commands, read 2 files", which opens to all of them and says if one failed.
+Each step that Pi takes between two things that were said is a line: what it is, on what, and how
+it stands: a command, the path that is read or changed, any other tool with what it was called
+with, a notice, and what the model thought. The running one stands there too, with its time and,
+for a command, the last lines that it wrote. Click a line for all of it. Of many steps the last eight or so are shown, and a line before them, "Ran 3
+commands, read 2 files", says what the earlier ones did and how many failed, and opens them.
+
+What the model thought is what its provider gives Pi: a summary, all of it, or nothing. While Pi
+thinks, the line follows the end of it. Keys are hidden as anywhere else, and of a long thought up
+to 32 KiB are shown, 4 KiB while it goes on. Pi needs the OMS of this version: one that was open
+before needs `/reload` once.
 
 What Pi and workers write is drawn as Markdown, as is a `.md` file under [Files](#fetched-files). Formulas
 stand between `$…$` or `\(…\)`, or `$$…$$`, `\[…\]`, `\begin{align}…\end{align}` or a ` ```math ` block
@@ -1088,7 +1096,8 @@ as Overview. An expired reading or a reset without a new measurement shows as un
 not a replenished allowance. Model groups are never averaged.
 
 **Plans** (`/plans`) shows remaining subscription allowances, reset times and the week's recorded
-worker use. In a narrow phone chat, tap **Computer** to find both buttons. Opening either
+worker use. In a narrow phone chat the buttons give way to the title: open
+**Machines** or **Usage** in the drawer. Opening either
 popover contacts no machine or provider. In **Clusters**, clicking **Refresh** at the top
 immediately checks enabled machines via SSH, one at a time, without a confirmation dialog.
 Read-only logins get **Refresh** for saved readings only. For control logins the popover also

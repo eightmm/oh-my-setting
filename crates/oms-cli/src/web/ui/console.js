@@ -419,9 +419,10 @@ function appPane(project, program, wanted, current, owner) {
     terminal.drawn(host); keys.hidden = !terminal.ready();
     if (!box.el) paint();
   }
+  addEventListener('beforeunload', terminal.leave);
   return {node,sync,title:() => app()?.title,reference:() => terminal.reference(),fit:() => box.el?.isConnected && box.fit(),
     swap() { if (host.contains(document.activeElement)) box.el?.focus(); else terminal.focus(); },
-    close() { closed = true; terminal.close(); box.closeVoice(); }};
+    close() { removeEventListener('beforeunload', terminal.leave); terminal.leave(); closed = true; terminal.close(); box.closeVoice(); }};
 }
 
 // The URL selects a program. Only a deliberate click may create its process.
@@ -455,6 +456,12 @@ export function nativeSession(project, program, draw, wanted = null, pane = null
     reference:() => side.pane?.slice(0, 24) ?? (isReference(wanted) ? wanted : live()?.reference),
     ready:() => valid() && !side.error && !side.busy && !side.past && side.frame && side.pane,
     keys:data => side.type(data), focus:() => side.display?.focus(),
+    // What still waits here when its page is left was not sent.
+    leave(e) {
+      if (!side.message || !(side.keys + (side.insert?.data ?? '')).includes(side.message)) return;
+      side.keys = ''; side.insert = null; side.giveBack();
+      e?.preventDefault(); // the browser asks before it drops it, as for any draft
+    },
     submit(data) {
       data = data.replace(/\r\n?/g,'\n').replace(/\n+$/, '');
       if (!valid() || side.insert || side.keys || !side.frame || !data || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(data)) return false;
@@ -1281,7 +1288,9 @@ export class Console {
         this.keys = ''; this.insert = null;
         if (!lost) return;
         this.giveBack();
-        this.pasteHint(tr("Another device typed here first, so your input was not sent.", "다른 기기에서 먼저 입력해 이 입력은 보내지 않았습니다."));
+        // The words of several lines went before their Enter.
+        this.pasteHint(lost === '\r' ? tr("Another device typed here first, so Enter was not sent. Check the screen.", "다른 기기에서 먼저 입력해 Enter는 보내지 않았습니다. 화면을 확인하세요.")
+          : tr("Another device typed here first, so your input was not sent.", "다른 기기에서 먼저 입력해 이 입력은 보내지 않았습니다."));
       }
       // A look that failed leaves nothing uncertain: the next one settles it.
       else if (!writing && (!retry || this.passing)) {

@@ -208,12 +208,14 @@ fn the_conversations_of_open_sessions_are_listed_and_shown() {
     // The same body as the page is tested with, but for what is hidden or cut anew here.
     let mut want = http["session"].clone();
     want["session"] = row.clone();
-    let args = &mut want["entries"][1]["calls"][0]["args"];
-    *args = args
-        .as_str()
-        .unwrap()
-        .replace("hunter2hunter2", "[redacted]")
-        .into();
+    for key in ["/calls/0/args", "/thought/text"] {
+        let text = want["entries"][1].pointer_mut(key).unwrap();
+        *text = text
+            .as_str()
+            .unwrap()
+            .replace("hunter2hunter2", "[redacted]")
+            .into();
+    }
     (want["entries"][2]["text"], want["entries"][2]["cut"]) = (json!("no such"), json!(17));
     let path = format!("/sessions/{S1}");
     assert_eq!(told(&web, &path), want);
@@ -417,7 +419,8 @@ fn what_pi_says_is_shown_without_keys_and_with_all_its_lines() {
         entry(&"\u{1b}".repeat(30_000), 0),
         {"id": key, "at": 1, "kind": "assistant", "text": "", "cut": 0, "images": 0,
             "error": format!("401 for {key}"), "more": key,
-            "calls": [{"id": "c1", "name": "bash",
+            "thought": {"text": format!("{key} or\nsk-ant-a1B2"), "cut": 20},
+            "calls": [{"id": "c1", "name": "bash", "tail": {"text": format!("{key}\n"), "cut": 0},
                 "args": "command: curl -d {\"password\":\"hunter2hunter2\"} x\nAPI_KEY=abcd1234abcd1234"}]},
     ]);
     let said = greeting(
@@ -427,8 +430,10 @@ fn what_pi_says_is_shown_without_keys_and_with_all_its_lines() {
             "title": format!("{} sk-ant-a1B2", "x ".repeat(506))}}),
     );
     let live = json!({"text": format!("2B2\nnext {key} then\n日本語の答え。hunt"), "cut": 9});
-    let tools = json!([{"id": "c2", "name": "bash", "args": format!("command: echo {key}")}]);
-    let more = json!({"entries": entries, "live": live, "tools": tools, "extra": key});
+    let tools =
+        json!([{"id": "c2", "name": "bash", "args": format!("command: echo {key}"), "tail": live}]);
+    let more =
+        json!({"entries": entries, "live": live, "thought": live, "tools": tools, "extra": key});
     let _pi = Pi::open(&rig, said, move |said, _| Some(talked(said, more.clone())));
 
     let web = Web::known(&rig);
@@ -450,10 +455,13 @@ fn what_pi_says_is_shown_without_keys_and_with_all_its_lines() {
         body["entries"][3]["cut"].as_u64().unwrap() as usize,
         30_000 * 8 - text(3).len()
     );
-    assert_eq!(
-        body["live"],
-        json!({"text": "next [redacted] then\n日本語の答え。", "cut": 13})
-    );
+    for live in [&body["live"], &body["thought"], &body["tools"][0]["tail"]] {
+        assert_eq!(
+            live,
+            &json!({"text": "next [redacted] then\n日本語の答え。", "cut": 13})
+        );
+    }
+    assert_eq!(body["entries"][4]["thought"]["text"], "[redacted] or");
     assert_eq!(body["tools"][0]["args"], "command: echo [redacted]");
     // Only its owner can say which keys of no known form there are.
     drop(web);

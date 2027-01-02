@@ -750,8 +750,10 @@ function frame() {
   const collapsed = !compact.matches && side.collapsed;
   const liveDot = !net.lost && stream.state === "open" && !(compact.matches && here[0] === "session");
   const [minW, maxW] = sideBounds();
-  // Machines and Usage live in the resource popovers, but remain jump and key targets.
-  const links = (what, attrs) => h(what, attrs, LINKS.filter(([href]) => href !== "#/machines" && href !== "#/usage").map(([href, text]) =>
+  // Machines and Usage live in the resource popovers, but remain jump and key targets. Beside a
+  // conversation on a phone there is no room for these, so the drawer has all pages.
+  const talks = compact.matches && here[0] === "session";
+  const links = (what, attrs) => h(what, attrs, LINKS.filter(([href]) => talks || (href !== "#/machines" && href !== "#/usage")).map(([href, text]) =>
     h("a", {
       href,
       "aria-current": href === on ? 'page' : href === `${on}s` ? 'location' : null,
@@ -759,7 +761,7 @@ function frame() {
       "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${tr(text)}, ${over.inbox_total}` : tr(text)) : null,
     }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, tr(text)),
       text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": tr(`${over.inbox_total} waiting`, `결정 필요 ${over.inbox_total}건`) }, over.inbox_total) : null)));
-  if (compact.matches && here[0] === "session") projects.prepend(links("div.pages"));
+  if (talks) projects.prepend(links("div.pages"));
   const find = h("button.quick-open", { type: "button", onclick: jump, title: `${tr("Quick switch")} · Ctrl/⌘ K`, "aria-label": tr("Quick switch"), "aria-keyshortcuts": "Control+k Meta+k" },
     icon("search"), !collapsed && h("span", null, tr("Quick switch")), !collapsed && !compact.matches && h("kbd", null, "Ctrl / ⌘ K"));
   if (compact.matches) projects.prepend(find);
@@ -769,14 +771,7 @@ function frame() {
         h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": tr("Projects and sessions", "프로젝트와 세션") }, icon("sessions")),
         h("a.brand", { href: "#/" }, "OMS", liveDot && h("i.shape.disc.good", { title: tr("Live", "실시간"), "aria-hidden": "true" })),
         compact.matches && here[0] !== "session" && h("button.mobile-switch", { type: "button", onclick: jump, "aria-label": tr("Quick switch") }, icon("search")),
-        panel("computer", "Computer", "Computer resources", "machines", () => [
-          h("div.more-readings", null, [["clusters", "Clusters"], ["plans", "Plans"]].map(([id, name]) =>
-            h("button", { type: "button", onclick: () => {
-              document.getElementById("computer").hidePopover();
-              document.getElementById(id).showPopover();
-            } }, tr(name)))),
-          resources(inside()),
-        ]),
+        panel("computer", "Computer", "Computer resources", "machines", () => resources(inside())),
         panel("clusters", "Clusters", "Clusters", "clusters", () => clusters(draw), ["machine", "machines"].includes(here[0])),
         panel("plans", "Plans", "Plans", "plans", remaining, here[0] === "usage"),
         h("button.side-toggle", {
@@ -954,7 +949,7 @@ document.addEventListener("toggle", (e) => {
     if (e.newState === 'open' && menu.matches(':popover-open')) {
       const chat = menu.closest('.talk');
       let trigger = e.source ?? (chat ? chat.querySelector(menu.matches('.model-picker') ? '.model-pick' : `[popovertarget="${CSS.escape(menu.id)}"]`) : document.querySelector(`[popovertarget="${menu.id}"]`));
-      if (!chat && !trigger?.offsetWidth) trigger = document.querySelector('[popovertarget="computer"]');
+      if (!chat && !trigger?.offsetWidth) trigger = document.querySelector('.switcher');
       if (trigger) {
         floating = { menu, trigger };
         const info = menu.querySelector('.about-info');
