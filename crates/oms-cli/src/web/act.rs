@@ -220,10 +220,9 @@ struct Check {
 struct Opening {
     #[serde(default)]
     fresh: bool,
+    /// The key profile that is to pay for it; the press of the user names it.
     #[serde(default)]
-    confirm_anthropic_api: bool,
-    #[serde(default)]
-    confirm_paid_provider: String,
+    confirm_paid_provider: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -445,7 +444,7 @@ impl Act {
             Self::Look(check) => json!({"act": "look", "automatic": check.automatic}),
             Self::Direct(req) => json!({"act":"direct", "operation":req.name()}),
             Self::Open(req) => {
-                json!({"act": if req.confirm_anthropic_api || !req.confirm_paid_provider.is_empty() {"open_console_api"} else {"open"}})
+                json!({"act": if req.confirm_paid_provider.is_some() {"open_console_api"} else {"open"}})
             }
             Self::Add(_) => json!({"act": "add_project"}),
             Self::Today => json!({"act": "today"}),
@@ -843,18 +842,12 @@ async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
         }
         Act::Direct(req) => server.acts.direct.run(server, login, id, req).await,
         Act::Open(req) => {
-            let provider = match (
-                req.confirm_anthropic_api,
-                req.confirm_paid_provider.as_str(),
-            ) {
-                (false, "") => None,
-                (true, "") => Some("anthropic"),
-                (false, id) if pi::profile_provider(id).is_some() => Some(id),
-                (false, _) => return Err(Refusal::bad("unsupported Pi API profile")),
-                (true, _) => return Err(Refusal::bad("choose one API provider")),
-            };
+            let provider = req.confirm_paid_provider.as_deref();
             if let Some(provider) = provider {
                 console::authorised(server, login)?;
+                if pi::profile_provider(provider).is_none() {
+                    return Err(Refusal::bad("unsupported Pi API profile"));
+                }
                 let paths = Paths::from_env().map_err(refused)?;
                 let cfg = Config::load(&paths).map_err(refused)?;
                 if !req.fresh
@@ -900,7 +893,6 @@ async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
     }
 }
 
-/// Asks the owner of a run to stop it: when it has, its record says so.
 // Only the official CLI sees login I/O. Its private terminal is never a web shell.
 async fn pi_login(server: &Server, owner: &Known, id: &str) -> Done {
     use oms_core::provider::Kind;
@@ -983,6 +975,7 @@ async fn pi_login(server: &Server, owner: &Known, id: &str) -> Done {
     Ok((StatusCode::OK, json!({"pending":started})))
 }
 
+/// Asks the owner of a run to stop it: when it has, its record says so.
 async fn cancel(server: &Server, id: &str) -> Done {
     let manager = server.manager.clone();
     let mut run = manager.get(id).map_err(refused)?;
