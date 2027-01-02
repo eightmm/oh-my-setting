@@ -3906,6 +3906,14 @@ esac
     await search.click(); await release.click();
     await t.until('draft returns unchanged', async () => await peer.locator('textarea').inputValue() === 'keep this');
     ok('no sends moving between groups', pis.every(p => !p.got.length));
+    await page.setViewportSize({ width: 390, height: 844 });
+    await save([]); await t.go(`#/session/${a.id}`); await page.locator('.open-split').click(); await picker.getByRole('button', { name: 'Agents' }).click();
+    await page.locator('.split-tabs button').nth(1).waitFor({ timeout: 5000 }); await sleep(300);
+    await plus.click(); await search.click(); await results.nth(1).click();
+    await t.until('a chat that joins on a phone has its tab in sight', () => page.evaluate(() => {
+      const bar = document.querySelector('.split-tabs').getBoundingClientRect(), tab = document.querySelector('.split-tabs [aria-pressed=true]'), at = tab.getBoundingClientRect();
+      return tab.style.order === '3' && at.left >= bar.left - 1 && at.right <= bar.right + 1; // it is put in its place last
+    }));
     return [home, f];
   },
 
