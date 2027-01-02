@@ -1629,7 +1629,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       const tools = toolPanes().filter(p => cliNames.has(p.side.tab) && primary.allowed(p.source.s));
       if (chats().length < 2 && !tools.length) return null;
       const extra = tools.map(({source, side, key}, i) => {
-        const app = appAt(source.s.project_id, side.tab, side.cli?.reference()) ?? {program:side.tab, project:source.s.project_id};
+        const app = appAt(source.s.project_id, side.tab, side.cli?.reference() ?? side.app) ?? {program:side.tab, project:source.s.project_id};
         if (app.reference) include?.(app);
         return cliItem(app, chats().length + i + 1, () => jumpTo(key), focus === key, appMenu);
       });

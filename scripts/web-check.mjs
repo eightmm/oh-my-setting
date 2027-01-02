@@ -4226,8 +4226,9 @@ esac
     if (opt.out) await page.screenshot({path:join(opt.out,'cli-cards.png')});
     ok('the draft of Pi is there too', await draft.inputValue()==='Keep this Pi draft' && !pi.got.length);
     // Another one that was opened meanwhile does not take the place of the one in the pane.
-    await input.fill('Only for this one'); later = true; const before = tty.length; await page.locator(`.projs a[href="#/project/${project}"]`).first().click(); await t.go('#/session/s-open'); await claude.locator('.xterm').waitFor({timeout:5000});
+    await input.fill('Only for this one'); later = true; const before = tty.length; await page.locator(`.projs a[href="#/project/${project}"]`).first().click();
     await t.until('both are listed', async () => (await page.locator('.projs').innerText()).includes('Later claude'));
+    await t.go('#/session/s-open'); await claude.locator('.xterm').waitFor({timeout:5000});
     ok('the pane stays with its own app', tty.slice(before).every(a=>a.program!=='claude' || (a.reference ?? a.pane).startsWith(panes.claude.slice(0,24))) && (await claude.locator('h1').innerText()).includes('About claude') && await input.inputValue()==='Only for this one', await claude.locator('h1').innerText());
     await entry.filter({hasText:'About claude'}).click({timeout:5000}); await page.locator('.split-tool.chosen [data-cli=claude]').waitFor({timeout:5000});
     await page.setViewportSize({width:390,height:780});
