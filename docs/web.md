@@ -1096,7 +1096,8 @@ as Overview. An expired reading or a reset without a new measurement shows as un
 not a replenished allowance. Model groups are never averaged.
 
 **Plans** (`/plans`) shows remaining subscription allowances, reset times and the week's recorded
-worker use. In a narrow phone chat, tap **Computer** to find both buttons. Opening either
+worker use. In a narrow phone chat the buttons give way to the title: open
+**Machines** or **Usage** in the drawer. Opening either
 popover contacts no machine or provider. In **Clusters**, clicking **Refresh** at the top
 immediately checks enabled machines via SSH, one at a time, without a confirmation dialog.
 Read-only logins get **Refresh** for saved readings only. For control logins the popover also
