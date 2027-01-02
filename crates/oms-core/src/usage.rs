@@ -1646,10 +1646,10 @@ pub fn text(s: &Summary) -> String {
                 parts.push(format!("{} of {} runs reported none", g.unmeasured, g.runs));
             }
             let covered = |n: u64| {
-                if g.input_incomplete {
-                    format!("partial: {n} observed input covered")
-                } else if n < g.input_tokens {
+                if n < g.input_tokens {
                     format!("partial: {n} of {} input covered", g.input_tokens)
+                } else if g.input_incomplete {
+                    format!("partial: {n} observed input covered")
                 } else {
                     format!("{n} input covered")
                 }
@@ -2354,6 +2354,7 @@ mod tests {
         assert!(pi.input_incomplete && pi.output_incomplete);
         let text = super::text(&summary(&store, WEEK, By::Login));
         assert!(text.contains("unknown (7 observed) tokens in, unknown (0 observed) out"));
+        assert!(text.contains("partial: 7 observed input covered"));
         // Quota rows only on change.
         let mut q = crate::quota::Quota {
             windows: vec![crate::quota::Window {
