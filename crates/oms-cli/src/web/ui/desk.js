@@ -85,7 +85,7 @@ export function sheet(title, ...children) {
     h("button.sheet-close", { type: "button", "aria-label": tr("Close"), onclick: () => {
       if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
     } }, icon("close"))), ...children.flat().filter(Boolean));
-  dialog.dataset.holds = children.flat().find((c) => c?.matches?.(".toolbox, .large-draft"))?.classList[0] ?? "";
+  dialog.dataset.holds = children.flat().find((c) => c?.matches?.(".toolbox, .large-draft, .plan-sheet"))?.classList[0] ?? "";
   if (!dialog.open) dialog.showModal();
   else if (document.activeElement === document.body) dialog.querySelector("button").focus(); // as in one that opens
   dialog.scrollTop = 0;

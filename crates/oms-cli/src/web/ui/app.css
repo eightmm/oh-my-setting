@@ -62,13 +62,13 @@ button:active:not(:disabled, [aria-disabled]) { opacity: .7; } /* no change of s
 /* A button that is a row of a list, or the head of what unfolds, is no capsule. */
 :where(.desk-list, .session-options, .about, .about *, .question-list, .split-roster article, .unfolds, .file-head, .delivery-options, .model-picker, .cli-model-list) > button { background: none; border-radius: 12px; }
 /* Under the mouse the ground is stronger, so the colours of words are too: each with 15% of the ink. */
-button:hover:not(:disabled, [aria-disabled]) { background: color-mix(in srgb, var(--ink) 7%, var(--press)); }
+@media (hover: hover) { button:hover:not(:disabled, [aria-disabled]) { background: color-mix(in srgb, var(--ink) 7%, var(--press)); } } /* a finger leaves no hover behind */
 button:hover:not(:disabled, [aria-disabled]), .journal .group > summary:hover {
   --dim: light-dark(#55555b, #b9b9c0); --accent: light-dark(#0458b2, #78bafe); --good: light-dark(#1a6830, #65d980); --bad: light-dark(#ab211b, #fe9a92); --warn: light-dark(#7e4b05, #fec166); }
 :where(.quiet, .tool-filter) > button { color: var(--dim); } /* its own, so that it follows the line above */
 button:is(:disabled, [aria-disabled]) { color: var(--dim); cursor: default; }
 button.main { background: var(--fill); color: #fff; font-weight: 600; }
-button.main:hover:not(:disabled, [aria-disabled]) { background: color-mix(in srgb, #000 14%, var(--fill)); }
+@media (hover: hover) { button.main:hover:not(:disabled, [aria-disabled]) { background: color-mix(in srgb, #000 14%, var(--fill)); } }
 button.main:is(:disabled, [aria-disabled]) { background: var(--press); border-color: var(--line); color: var(--dim); }
 select { appearance: none; padding-inline-end: 28px; text-overflow: ellipsis; background-repeat: no-repeat; background-size: 5px 5px; background-position: right 15px top 52%, right 10.5px top 52%;
   background-image: linear-gradient(45deg, transparent 50%, var(--dim) 50%), linear-gradient(-45deg, transparent 50%, var(--dim) 50%); }
@@ -241,7 +241,9 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .projs div { position: relative; border-radius: 10px; }
 .projs > div + div { margin-top: 4px; }
 .here:not(.is-collapsed) > .proj-link[aria-current="true"],
+/* (and the page's place above, where both stand in one column) */
 .in:not([data-side=collapsed]) > .side:has(.proj-link[aria-current="page"]) .links a[aria-current="location"] { background: none; }
+@media (max-width: 1000px) { .in:not([data-side=collapsed]) > .side:has(.proj-link[aria-current="page"]) .links a[aria-current="location"] { background: var(--mine); } }
 .here:not(.is-collapsed) > .proj-link[aria-current="true"]:hover,
 .in:not([data-side=collapsed]) > .side:has(.proj-link[aria-current="page"]) .links a[aria-current="location"]:hover { background: var(--raise); }
 .projs div > a { padding: 5px 10px; }
@@ -290,6 +292,10 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
   overflow: auto; overscroll-behavior: contain;
 }
 #desk > .session-options ~ .note { margin: 4px 10px 6px; font-size: 12px; }
+/* On a phone the limits of a plan rise from the edge that the thumb reaches. */
+@media (max-width: 700px) and (min-height: 481px) {
+  #desk[data-holds=plan-sheet][open] { position: fixed; inset: auto 8px calc(8px + env(safe-area-inset-bottom, 0px)); width: auto; max-width: none; max-height: calc(100dvh - 72px); margin: 0; border-radius: 28px; }
+}
 .session-options { display: grid; }
 .session-options button { display: flex; align-items: center; gap: 10px; border: none; min-height: 42px; }
 .session-options button:last-child { color: var(--bad); border-top: 1px solid var(--line); border-radius: 0 0 10px 10px; margin-top: 4px; }
@@ -445,7 +451,7 @@ input[type="search"] { width: 260px; }
 .account-heading button { flex: none; border-radius: 20px; padding-inline: 14px; }
 .account-heading h1 { min-width: 0; overflow-wrap: anywhere; }
 .home > header h1 { font-size: clamp(24px, 2vw, 30px); line-height: 1.25; letter-spacing: -.028em; }
-@media (min-width: 400px) { .home > header h1 span { white-space: nowrap; } }
+@media (min-width: 340px) { .home > header h1 span { white-space: nowrap; } }
 #desk .pi-accounts .tools { flex-wrap: nowrap; justify-content: space-between; gap: 12px; }
 .pi-accounts .tools button { flex: none; font-size: 13px; }
 #desk .pi-accounts .desk-list .tools { flex-wrap: wrap; }
@@ -1617,9 +1623,9 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
   /* Older messages show their actions when touched: over the text, and a moment later, as the touch is
      for what stood there. They also go a moment later: Safari ends the hover at each new touch. */
   .entries > li.user { position: relative; }
-  .entries > li:not(:nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { position: absolute; z-index: 1; right: 0; bottom: 100%; margin: 0; padding: 2px; background: var(--sheet); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--low); clip-path: inset(-12px); transition: clip-path 0s .3s; }
+  .entries > li:is(.user, :not(:nth-last-child(-n+2))) .message-tools:not(:has(.star[aria-pressed="true"])) { position: absolute; z-index: 1; right: 0; bottom: 100%; margin: 0; padding: 2px; background: var(--sheet); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--low); clip-path: inset(-12px); transition: clip-path 0s .3s; }
   .entries > li:not(:nth-last-child(-n+2)) .reply-meta .message-tools:not(:has(.star[aria-pressed="true"])) { bottom: auto; top: 0; } /* below its last words */
-  .entries > li:not(:hover, :focus-within, :nth-last-child(-n+2)) .message-tools:not(:has(.star[aria-pressed="true"])) { clip-path: inset(50%); }
+  .entries > li:is(.user, :not(:nth-last-child(-n+2))):not(:hover, :focus-within) .message-tools:not(:has(.star[aria-pressed="true"])) { clip-path: inset(50%); }
 }
 .words { white-space: pre-wrap; font-size: calc(15px * var(--scale, 1)); line-height: 1.6; }
 :is(.user, .mine) > .words:not(.expanded):has(+ .words-toggle) { display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; overflow: hidden; }
@@ -1849,6 +1855,7 @@ dialog { background: var(--sheet); color: var(--ink); border: 0; border-radius: 
 dialog::backdrop { background: rgb(0 0 0 / .32); }
 .quick-open { display: flex; align-items: center; gap: 9px; padding: 7px 10px; color: var(--dim); }
 .quick-open kbd { margin-left: auto; font: 500 12px/18px system-ui, sans-serif; white-space: nowrap; padding: 0; border: 0; }
+@media (hover: none) { .projs .quick-open.quick-open { background: color-mix(in srgb, var(--ink) 6%, var(--sheet)); } }
 .projs .quick-open:not(:hover) { background: color-mix(in srgb, var(--ink) 6%, var(--sheet)); }
 .projs .quick-open { position: sticky; top: 0; z-index: 3; width: 100%; min-height: 44px; margin-bottom: 6px; box-shadow: 0 0 0 6px var(--sheet), 0 -16px var(--sheet); }
 @media (min-width: 1001px) and (max-height: 620px) {
@@ -1998,6 +2005,9 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   .choice button { min-height: 40px; }
   .group > summary { padding: 9px 0; }
   .check { min-height: 40px; }
+  .check input { width: 20px; height: 20px; }
+  .home > header p a, .home .outages a { padding-block: 9px; }
+  .card .tally a { min-height: 40px; }
   .title:has(> h1) { min-height: 40px; }
   .tabs a { padding-block: 9px; }
   /* The name of the conversation takes the place of the page's own. */
@@ -2036,12 +2046,13 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   .tabs { gap: 0; }
   .home > header h1 { font-size: 23px; line-height: 29px; }
   .cards { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  .card .tally a { padding-inline: 8px 4px; gap: 2px 10px; }
   .row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; padding: 12px 14px; }
   .row > .tile { grid-row: 1 / span 2; align-self: start; margin-top: 2px; }
   .row > :is(.body, .side) { grid-column: 2; }
   .row .side { flex-direction: row; gap: 14px; }
   /* A reason takes the whole width, above the state. */
-  :is(.beside .row, .row.job):not(:has(.why)) { display: flex; }
+  .beside .row:not(:has(.why)) { display: flex; }
   .run, .alone { grid-template-columns: minmax(0, 1fr); }
   .run > :is(.body, .side), .alone > :is(.body, .side) { grid-column: 1; }
   .row .root { display: none; }
@@ -2067,7 +2078,7 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   main .login h3 { grid-row: auto; flex-direction: row; justify-content: space-between; }
   main .login .window { grid-column: 1; }
   .tools label:has(select) { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-  .tools label:has(select):has(+ .check) { flex-basis: calc(100% - 10em); flex-wrap: nowrap; }
+  .tools label:has(select):has(+ .check) { flex: 1 1 164px; flex-wrap: nowrap; gap: 8px; }
   .tools select { flex: 1; min-width: 0; max-width: 100%; }
   #desk .tools:not(article > *) > :is(select, input:not([type=checkbox])) { flex-basis: 148px; } /* else a line of buttons leaves it no room */
   .task-board article .tools button { min-width: 40px; }
@@ -2077,7 +2088,7 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   .usage-filters .choice { flex: 1 1 100%; }
   .usage-filters .choice button { flex: 1; padding-inline: 2px; min-height: 44px; font-size: 14px; }
   .usage-filters select { min-height: 44px; }
-  .lean tr { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 10px; }
+  .lean tr { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px 10px; }
   .lean td { font-size: 14px; }
   .line { grid-template-columns: minmax(0, 1fr); padding: 0 8px; }
   .no { display: none; }
@@ -2117,7 +2128,7 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
 }
 @media (max-width: 470px) {
   /* A badge of the first button instead of another column beside the title. */
-  [data-page^="session "] .head .link { left: 32px; right: auto; top: 4px; pointer-events: none; }
+  [data-page^="session "] .head .link { left: 30px; right: auto; top: 11px; pointer-events: none; }
   .head .link { flex: none; }
   .head .link :is(.state > span, .quiet) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   [data-page^="session "] .head > .side-computer { display: none; }

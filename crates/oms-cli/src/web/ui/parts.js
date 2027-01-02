@@ -826,7 +826,7 @@ function login(name, plans, compact = false) {
 
 export function planDetail(name, data, error) {
   const rows = data?.plans?.filter(q => q.login === name);
-  return h("div", { "data-plan": name },
+  return h("div.plan-sheet", { "data-plan": name },
     error && note("warn", tr("Could not refresh: ", "새로고침 실패: "), error.message),
     rows?.length ? login(name, rows) : empty(tr(`Remaining quota unknown: ${name}.`, `남은 한도 미확인: ${name}.`)));
 }
