@@ -1027,8 +1027,8 @@ test("the machine list says when each last answered, and folds those that OMS do
   button(draw(), "Reload list").onclick();
   await until("new inventory", () => draw().textContent.includes("lab2"));
   // An answer from then is not said to be one of now, and Tailscale is named only where it differs.
-  assert.deepEqual(draw().find("machine").slice(0, 4).map((m) => m.textContent.replace(/\d+d ago/g, "AGO")), ["plainnever connectedNo hardware details yet.",
-    "worksanswered AGOworks is good", "awayanswered AGO, offline on Tailscale AGOn4 is down, AGOaway is good", "shutunreachable AGOshut is good"]);
+  assert.deepEqual(draw().find("machine").slice(0, 4).map((m) => m.textContent.replace(/\d+d ago/g, "AGO")), ["plainNo hardware details yet.never connected",
+    "worksMeasured AGONothing is known of it.works is good", "awayMeasured AGONothing is known of it.away is goodn4 is downanswered AGO, offline on Tailscale AGO", "shutMeasured AGONothing is known of it.shut is goodunreachable AGO"]);
   const [closed] = draw().find("group");
   assert.match(closed.textContent, /^3 machines that OMS does not connect tolab0linux.*lab1linux.*lab2linux/);
   assert.equal(closed.open, undefined);
@@ -1053,7 +1053,7 @@ test("a machine is looked at only where that is allowed, and says what came of i
   }
   const { draw } = open({ off: ["n4 is down"], tailscale: { state: "offline", at: 9 }, jobs: [{ id: "m1", phase: "succeeded", live: false }, { id: "m2", phase: "running", live: true }] });
   await until("the button", () => button(draw(), "Look now"));
-  assert.match(draw().textContent, /^labavailable .* ago, offline on Tailscale .* agon4 is down, .* ago/, "what is wrong with it stands at the top");
+  assert.match(draw().textContent, /^labavailable .* ago, offline on Tailscale .* agoLook nown4 is down, .* ago/, "what is wrong with it stands at the top");
   assert.deepEqual(draw().find("job").map((j) => j["data-key"]), ["m2", "m1"], "what still runs comes first");
   assert.deepEqual(sent, []);
   button(draw(), "Look now").onclick();
@@ -2344,7 +2344,7 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.deepEqual(ways(page), ["1 failed", "1 more to look at", "All 7"]);
   assert.equal(page.find("card")[0].find("tally")[0].children[0].href, "#/inbox/p1");
   assert.deepEqual(every_node(page, (n) => n.textContent === "1 question for you" && n.href).map((n) => n.href), ["#/session/s2"]);
-  assert.equal(page.find('account-heading')[0].textContent, '7 decisions and 1 question for you, 2 at workAccounts');
+  assert.equal(every_node(page, (n) => n.nodeName === "h1")[0].textContent, '7 decisions and 1 question for you, 2 at work');
   assert.match(page.textContent, /3 done and 1 failed in 24 hours1 more to look at/);
   assert.deepEqual(page.find("work").map((n) => [n.textContent.replace(/\d+[smhd]+( ago)?/, "AGE"), n.href]), [
     ["Conversationasks youPi · Localqwen4", "#/session/s2"],
@@ -2510,8 +2510,8 @@ test("what to do today is asked for by a press, once, and its words wait in the 
   const open = async (now, words) => { view?.close(); today = now; forget(); sent = []; view = overview(() => {}); await until(`${words}`, () => words.test(card()?.textContent)); return card(); };
   const asks = (node) => ["Suggest what to do", "Suggest again"].filter((b) => button(node, b));
 
-  assert.deepEqual(asks(await open(none, /^TodaySuggest what to do$/)), ["Suggest what to do"]);
-  assert.match(button(card(), "Suggest what to do").title, /One model reads a few facts of each project, once\./);
+  assert.deepEqual(asks(await open(none, /Suggest what to do/)), ["Suggest what to do"]);
+  assert.match(card().textContent, /One model reads a few facts of each project, once\./);
   assert.deepEqual(sent, [], "nothing is asked without a press");
   today = { ...none, state: "working", run: "r1" };
   button(card(), "Suggest what to do").onclick();
@@ -2908,7 +2908,7 @@ test("the overview leads with every saved plan and a week of worker usage, even 
     assert.equal(plan(page).length, readings.length);
     assert.ok(page.textContent.indexOf("Left in your plans") < page.textContent.indexOf("Projects"));
     const [chart] = page.find("week-chart");
-    assert.deepEqual(of("dd", chart).map((el) => el.textContent), ["at least 1,250", "at least 250", "at least 50"]);
+    assert.deepEqual(of("dd", chart).map((el) => el.textContent), ["≥ 1,250", "≥ 250", "≥ 50"]);
     assert.deepEqual(of("li", chart).map((el) => el.textContent), ["first3", "second1"]);
     assert.deepEqual(of("rect", chart).map((el) => [el.x, el.width]), [[0, 3], [3, 1]]);
     assert.deepEqual(asked.filter((p) => p.startsWith("/usage")), ["/usage?days=7&by=provider&plans=1"]);
@@ -2988,7 +2988,7 @@ test("tokens that runs did not report are not shown as none", async () => {
   await until("the table", () => draw().find("lean").length === 1);
   const totals = draw().find("lean")[0].childNodes[1].childNodes.map((r) => r.childNodes.filter((c) => /put tokens/.test(c["data-head"])).map((c) => c.textContent).join());
   assert.deepEqual(totals, ["5,6", "at least 5,at least 6", "unknown,unknown", "at least 10,999,6"]);
-  const cache = draw().find("lean")[0].childNodes[1].childNodes.map(r => r.childNodes.find(c => c["data-head"] === "Of input cached").textContent);
+  const cache = draw().find("lean")[0].childNodes[1].childNodes.map(r => r.childNodes.find(c => c["data-head"] === "Cached input").textContent);
   assert.deepEqual(cache, ["unknown", "at least 0", "unknown", "at least 10,599"]);
   button(draw(), "All numbers").onclick();
   assert.equal(draw().find("lean").length, 0);
@@ -4281,7 +4281,7 @@ test("without permission or a project no terminal is offered, and unknown resour
   await denied.view.shell(1);
   const shown = () => { begin(); const textContent = resources(null).filter(Boolean).map((n) => n.textContent).join(" "); settle(); return textContent; };
   await until("read", () => /1, unknown, 3/.test(shown()));
-  assert.match(shown(), /This computer.*Memory.*unknown.*Swap free.*unknown of unknown.*CPU unknown, I\/O unknown/);
+  assert.match(shown(), /This computer.*Memory.*unknown.*Swap free.*unknown.*Pressure.*unknown/);
   assert.deepEqual(sent, []);
 });
 

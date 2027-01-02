@@ -2,6 +2,7 @@
 import { count, h, known, some, when } from "./dom.js";
 import { refresh, use } from "./api.js";
 import { Actions, button } from "./act.js";
+import { bars } from "./computers.js";
 import { tr } from "./desk.js";
 import { empty, facts, ill, jobLimit, jobTable, note, omsState, part, reads, section, stands, tailscale, title, unheard } from "./parts.js";
 
@@ -26,15 +27,18 @@ export function machine(name, draw) {
       const r = use(path);
       if (unheard(r)) return [title(tr("Machine ", "머신 "), h("code", null, name)), note("warn", tr("The configuration has no machine of this name.", "설정에 이 이름의 머신이 없습니다.")),
         h("a", { href: "#/machines" }, tr("Go to the machines", "머신 목록으로"))];
-      return [title(name, r.data && (CLOSED[r.data.state] ? omsState(r.data.state) : stands(r.data))), part(r, (m) => {
+      return [title(name, r.data && (CLOSED[r.data.state] ? omsState(r.data.state) : stands(r.data)),
+        r.data && reads() === false && !CLOSED[r.data.state] && button("Look now", look, actions.busy)), part(r, (m) => {
         const may = reads() === false && !CLOSED[m.state];
         return [
           !CLOSED[m.state] && m.off?.length > 0 && note("warn", ill(m)),
-          note("quiet", tr(...(CLOSED[m.state] ?? (may ? ["As OMS last saw it. Visible control pages check enabled machines via SSH every five minutes.", "OMS의 마지막 기록입니다. 이 페이지가 보이는 동안 5분마다 사용 중인 머신을 SSH로 점검합니다."]
-            : ["As OMS last saw it. This page does not connect to it.", "OMS의 마지막 기록입니다. 이 페이지는 머신에 접속하지 않습니다."])))),
-          may && h("div.tools", null, button("Look now", look, actions.busy)),
           actions.told({}, "look"),
-          facts([
+          section("What it has", m.looked_at && h("span.quiet", null, tr("as of ", ""), when(m.looked_at), tr("", " 기준"), m.scheduler && m.room && tr(" · Allocated or unavailable", " · 할당 또는 사용 불가")), bars(m) && h("div.room", null, bars(m)), m.facts.length ? [
+            h("ul.plain.said", null, m.facts.map((line) => h("li", null, line))),
+            m.facts.some((line) => / then\b/.test(line)) && empty(tr("\u201cthen\u201d marks what changes fast and is old by now.", "\u201cthen\u201d은 빨리 바뀌어 지금은 오래됐을 값을 뜻합니다.")),
+          ] : empty(CLOSED[m.state] ? tr("No hardware details on file.", "저장된 하드웨어 정보가 없습니다.") : tr("OMS has not looked at it yet.", "아직 확인한 적이 없습니다."))),
+          section("Started there by OMS", null, jobLimit(m), m.jobs.length ? jobTable(m.jobs, null, false) : empty(tr("Nothing that OMS still keeps.", "OMS에 남은 기록이 없습니다."))),
+          section(tr("Details", "상세 정보"), null, facts([
             ["Tailscale", m.tailscale && [tailscale(m.tailscale),
               h("div.quiet", null, tr("A saved status, not an SSH check. ", "저장된 상태이며 SSH로 확인한 것이 아닙니다. OMS 호스트에서 "), h("code", null, "oms machines --discover"), tr(" on the OMS host updates it.", " 명령으로 갱신합니다."))]],
             ["System", m.tailscale?.os, "운영체제"],
@@ -47,12 +51,9 @@ export function machine(name, draw) {
             ["Usable until", m.until, "사용 기한"],
             ["Data in", m.data && h("code", null, m.data), "데이터 위치"],
             ["Note", m.note, "메모"],
-          ], "wide"),
-          section("What it has", m.looked_at && h("span.quiet", null, tr("as of ", ""), when(m.looked_at), tr("", " 기준")), m.facts.length ? [
-            h("ul.plain.said", null, m.facts.map((line) => h("li", null, line))),
-            m.facts.some((line) => / then\b/.test(line)) && empty(tr("\u201cthen\u201d marks what changes fast and is old by now.", "\u201cthen\u201d은 빨리 바뀌어 지금은 오래됐을 값을 뜻합니다.")),
-          ] : empty(CLOSED[m.state] ? tr("No hardware details on file.", "저장된 하드웨어 정보가 없습니다.") : tr("OMS has not looked at it yet.", "아직 확인한 적이 없습니다."))),
-          section("Started there by OMS", null, jobLimit(m), m.jobs.length ? jobTable(m.jobs) : empty(tr("Nothing that OMS still keeps.", "OMS에 남은 기록이 없습니다."))),
+          ], "wide")),
+          h("p.note.quiet.under", null, tr(...(CLOSED[m.state] ?? (may ? ["As OMS last saw it. Visible control pages check enabled machines via SSH every five minutes.", "OMS의 마지막 기록입니다. 이 페이지가 보이는 동안 5분마다 사용 중인 머신을 SSH로 점검합니다."]
+            : ["As OMS last saw it. This page does not connect to it.", "OMS의 마지막 기록입니다. 이 페이지는 머신에 접속하지 않습니다."])))),
         ];
       })];
     },

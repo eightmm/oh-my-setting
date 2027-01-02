@@ -104,8 +104,8 @@ export const none = () => (matchMedia("(pointer: coarse)").matches && !matchMedi
   : !globalThis.Notification && tr("This browser shows no notices of a page.", "이 브라우저는 페이지 알림을 지원하지 않습니다."));
 export function setting(draw) {
   const now = on() ? level() : "off";
-  return h("div.tools", { "data-key": "notices" },
-    h("label", null, tr("Notices ", "알림 "), h("select.notice-level", { onchange: (e) => choose(e.target, draw) },
+  return h("div", { "data-key": "notices" },
+    h("label", null, h("span", null, tr("Tell me of", "알려 줄 일")), h("select.notice-level", { onchange: (e) => choose(e.target, draw) },
       Object.entries(LEVELS).map(([name, [text, , ko]]) => h("option", { value: name, selected: name === now }, tr(text, ko))))),
     refused ? note("warn", refused) : now !== "off" && h("span.quiet", null, tr("as long as a page of OMS is open", "OMS 페이지가 열려 있는 동안")));
 }
