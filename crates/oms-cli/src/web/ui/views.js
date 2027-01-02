@@ -936,12 +936,12 @@ export function machines() {
         const on = usable(d);
         const closed = d.machines.filter((m) => !on.includes(m));
         return [
-          h("p.note.quiet", null, reads() === false ? tr("Visible control pages check enabled machines via SSH every five minutes.", "이 페이지가 보이는 동안 5분마다 사용 중인 머신을 SSH로 점검합니다.") : tr("As OMS last heard of them. This page connects to no machine.", "OMS의 마지막 기록입니다. 이 페이지는 머신에 접속하지 않습니다.")),
           on.length > 0 && h("div.rows", null, on.map(machineRow)),
           !d.machines.length && empty(tr("No machine is configured. Add ", "등록된 머신이 없습니다. OMS를 실행하는 컴퓨터의 "), h("code", null, tr("[machines.NAME]", "~/.config/oms/config.toml")), tr(" to ", "에 "),
             h("code", null, tr("~/.config/oms/config.toml", "[machines.이름]")), tr(" on the computer that runs OMS.", "을 추가하세요.")),
           closed.length > 0 && fold("machines closed", !on.length, tr(`${some(closed.length, "machine")} that OMS does not connect to`, `OMS가 접속하지 않는 머신 ${count(closed.length)}대`), h("div.rows", null, closed.map(machineRow))),
           d.local && h("div.rows", null, here()),
+          h("p.quiet", null, reads() === false ? tr("Visible control pages check enabled machines via SSH every five minutes.", "이 페이지가 보이는 동안 5분마다 사용 중인 머신을 SSH로 점검합니다.") : tr("As OMS last heard of them. This page connects to no machine.", "OMS의 마지막 기록입니다. 이 페이지는 머신에 접속하지 않습니다.")),
         ];
       })];
     },

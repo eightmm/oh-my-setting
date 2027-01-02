@@ -8967,7 +8967,7 @@ esac
     await page.locator('#desk [data-pref=font]').selectOption('default');
     await page.evaluate(() => localStorage.removeItem('oms-appearance'));
     await page.keyboard.press('Escape');
-    ok('closing the settings returns to the button of the drawer that led there', await page.locator('.switcher').evaluate(el => el === document.activeElement));
+    await t.until('closing the settings returns to the button of the drawer that led there', () => page.locator('.switcher').evaluate(el => el === document.activeElement));
     await key('ㅎ', 'KeyG'); await key('ㅔ', 'KeyP');
     ok('Korean g p opens projects', page.url().endsWith('#/projects'));
     const id = (await t.api(`/projects/${project}/runs`)).runs[0].id;
