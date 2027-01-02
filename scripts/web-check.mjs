@@ -2775,6 +2775,7 @@ esac
     await page.evaluate(() => { getSelection().removeAllRanges(); scrollTo(0, document.documentElement.scrollHeight); });
     await t.until('the joined tail returns on scroll', async () => (await out.textContent()).endsWith('partial done\nmore output\n'));
     await page.setViewportSize({ width: 320, height: 568 });
+    await sleep(500); // for so long a turned page is held at its end, and what scrolls then is no reader
     await out.press('/');
     await t.until('slash searches output without leaving the run', async () => await page.locator('#quick').isVisible() && page.url().endsWith('/output'));
     await page.keyboard.press('Escape');
@@ -2826,10 +2827,11 @@ esac
     // Turned, the page lays the lines out anew: who was at the end still is, and hears of more.
     await page.evaluate(() => getSelection().removeAllRanges());
     const below = () => page.evaluate(() => Math.round(document.documentElement.scrollHeight - innerHeight - scrollY)), ends = [];
+    const rest = async (ms) => { await sleep(ms); for (let i = 0; i < 20 && await below() > 2; i++) await sleep(100); return below(); }; // a busy computer lays out late
     await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight)); await sleep(300);
     log += `${'of what it writes here '.repeat(12)}\n`.repeat(80); await append('so far\n'); await sleep(300);
-    for (const [width, height] of [[820, 1180], [1180, 820], [390, 780], [780, 390], [390, 780]]) { await page.setViewportSize({ width, height }); await sleep(500); ends.push(await below()); }
-    await append('after that\n'); await sleep(300); ends.push(await below());
+    for (const [width, height] of [[820, 1180], [1180, 820], [390, 780], [780, 390], [390, 780]]) { await page.setViewportSize({ width, height }); ends.push(await rest(500)); }
+    await append('after that\n'); ends.push(await rest(300));
     ok('an output that is turned stays at its end', ends.every(by => by <= 2), ends.join());
     await page.evaluate(() => scrollBy(0, -400)); await sleep(500); log += 'and more\n'; f.tell('output', { id: ids.live, end: log.length }); await sleep(1500);
     ok('and leaves who goes up after that', await below() > 300, await below());

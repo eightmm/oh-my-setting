@@ -1389,7 +1389,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 }
 .with-splits .split-tabs { margin-left: var(--controls-w); }
 @container chat-head (max-width: 240px) { .with-splits .top > .model-pick { display: none; } }
-.split-tabs { display: none; overflow-x: auto; }
+.split-tabs { display: none; overflow-x: auto; scroll-padding-inline: 8px; }
 .split-pane { margin: 0; min-width: 0; min-height: 0; position: relative; overflow: clip; border-radius: var(--r-xl); }
 .split-pane > div { height: 100%; min-width: 0; }
 .split-pane .talk { height: 100%; }
