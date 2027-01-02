@@ -646,6 +646,8 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 	assert.match(first, /line 1 of a long report[^]*\[end \w{8}\]\n\[\d+ more/, "OMS's own words stay outside the block");
 	const next = body(await r.tool("oms_agents", { action: "result", id: details.run.id, offset: 24_000, verdict: "accepted" }));
 	assert.notEqual(next.slice(0, 5000), first.slice(0, 5000));
+	assert.match(next, /details: offset 0\nVerdict: accepted\./);
+	assert.doesNotMatch(next, /Selected model:|Provider-reported model:|Provider confirmed|line 1 of a long report/);
 	const calls = mock.method(Core.prototype, "call");
 	try {
 		const transcript = await r.tool("oms_agents", { action: "result", id: details.run.id, transcript: true });
@@ -666,7 +668,7 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 		assert.match(body(saved), /partially_accepted[^]*offset 0/);
 		assert.doesNotMatch(body(saved), /line 1 of a long report/);
 		const again = await r.tool("oms_agents", { action: "result", id, offset: 0, verdict: "accepted" });
-		assert.match(body(again), /line 1 of a long report/);
+		assert.match(body(again), /(?:Selected model:|Provider confirmed)[^]*line 1 of a long report/);
 		assert.equal(again.details.verdict_only, undefined);
 	} finally { calls.mock.restore(); }
 	// A verify's id names the run whose result it checks; it follows up nothing.
@@ -2086,6 +2088,8 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	};
 	await r.command("handoff");
 	assert.deepEqual(told, [2, 2], "the brief is first, then the result");
+	assert.match(sent.join(), new RegExp(`Pending delivery;[^]*${id}`));
+	assert.doesNotMatch(sent.join(), /Still working;/);
 	assert.match(sent.join(), /Files not committed: a\.txt/, "Git is read at the switch, not when the tool queued it");
 	// It comes at the first end of a step after OMS has heard of it, and has waited for others that end with it.
 	await until("the result in the new session", async () => {

@@ -1,6 +1,6 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
 import { age, apart, count, h, icon, known, morph, now, short, some, span, stamp, svg, when } from "./dom.js";
-import { get, net, refresh, use } from "./api.js";
+import { act, get, net, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button, direct } from "./act.js";
 import { computers, here, measured } from "./computers.js";
 import { searchText, sheet, tr } from "./desk.js";
@@ -9,7 +9,7 @@ import { changes, checkout, goals, journal, journalSearch } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
 import { CLOSED, broke, canOpenPi, choice, decides, empty, facts, flags, fold, ill, jobLimit, jobName, jobTable, lastly, line, liveRow, logins, mark, matchingTitles, mobile, model, note, omsState, openIn, part, planDetail, projectRow, reads, runRow, runStatus, section, sessionRow, sessionState, stands, state, stateLabel, summary, table, taken, tile, title, to, tokenAmount, troubles, unfold, unheard, unreached, waitingRow, jobWhy, limitName } from "./parts.js";
 import { Today, offer } from "./today.js";
-import { splitLayouts } from "./workspace.js";
+import { nativeMenu, projectBoard, splitLayouts } from "./workspace.js";
 
 const waitingList = (items) => h("div.rows", null, items.map((i) => waitingRow(i)));
 
@@ -256,6 +256,157 @@ function balances({ plans, unreported }, compact = false) {
     unreported?.length > 0 && empty(tr(`Remaining quota unknown: ${unreported.join(", ")}.`, `남은 한도 미확인: ${unreported.join(", ")}.`))];
 }
 
+function signIns() {
+  const canLogin = use('/overview').data?.terminal === true;
+  const status = h('p.quiet', { role: 'status' });
+  const rows = h('div.desk-list');
+  const refresh = button(tr('Refresh', '새로고침'), () => update());
+  const providers = [
+    ['openai-codex', 'ChatGPT · Codex', tr('ChatGPT account', 'ChatGPT 계정')],
+    ['google-ai-ultra', 'Google AI Ultra', tr('Separate from AGY', 'AGY와 별도 인증')],
+    ['anthropic', 'Claude · Anthropic', tr('Paid per token, outside Claude plan limits', '구독 한도 외 토큰별 추가 과금')],
+  ];
+  let selected = 'anthropic', catalog, states, slots = {}, index, shared, expanded = false;
+  function consoleRow(allowed, pending) {
+    const provider = selected, keys = slots[provider];
+    // Browser display preferences only. Never accept free text or persist a credential.
+    const names = ['', tr('Personal', '개인'), tr('Work', '업무'), tr('Research', '연구'), tr('Testing', '테스트'), tr('Backup', '예비')];
+    const pref = `oms-slot:${provider}:`;
+    const read = key => { try { return Number.parseInt(localStorage.getItem(pref + key), 10); } catch { return NaN; } };
+    const preferred = read('default');
+    index ??= keys[preferred] === 'api_key' ? preferred : Math.max(0, keys.indexOf('api_key'));
+    const save = (key, value) => {
+      try { localStorage.setItem(pref + key, value); }
+      catch { status.textContent = tr('Browser storage unavailable', '브라우저 저장소를 사용할 수 없습니다'); return; }
+      rows.firstElementChild.replaceWith(consoleRow(allowed, pending));
+    };
+    const state = keys[index], profile = index ? `${provider}~${index + 1}` : provider;
+    const count = list => list.filter(k => k === 'api_key').length;
+    const all = Object.values(slots).flat();
+    const total = `${count(all)}${all.includes(null) ? '+' : ''}`;
+    const picker = h('select', { 'aria-label': tr('API provider', 'API 공급자'), disabled: pending },
+      catalog.map(([id, name]) => {
+        const list = slots[id] ?? [], n = count(list);
+        return h('option', { value: id }, `${name}${n ? ` · ✓ ${n}` : ''}${list.includes(null) ? ' · ?' : ''}`);
+      }));
+    picker.value = provider;
+    picker.onchange = () => { selected = picker.value; index = undefined; expanded = false; update(null, false, true); };
+    const slot = h('select', { 'aria-label': tr('Key slot', '키 번호'), disabled: pending },
+      keys.map((key, i) => h('option', { value: String(i) }, `${i === preferred && key === 'api_key' ? '★ ' : ''}${names[read(i)] || tr('Key', '키')} ${i + 1} · ${key === 'api_key' ? tr('✓ Saved', '✓ 등록됨') : key === 'not_ready' ? tr('Empty', '비어 있음') : tr('Unknown', '확인 불가')}`)));
+    slot.value = String(index);
+    slot.onchange = () => { index = Number(slot.value); rows.firstElementChild.replaceWith(consoleRow(allowed, pending)); };
+    const saved = state === 'api_key';
+    const tag = h('select', { 'aria-label': tr('Slot label', '키 별칭'), disabled: pending }, names.map((name, i) => h('option', { value: String(i) }, name || tr('No label', '별칭 없음'))));
+    tag.value = String(names[read(index)] ? read(index) : 0);
+    tag.onchange = () => save(index, tag.value);
+    const project = h('select', { 'aria-label': tr('Project', '프로젝트') },
+      h('option', { value: '' }, tr('Choose project', '프로젝트 선택')),
+      (use('/overview').data?.projects ?? []).map(p => h('option', { value: p.id }, p.name)));
+    const open = button(tr('New paid API session', '유료 API 세션 시작'), async () => {
+      const id = project.value;
+      if (!id || open.disabled || !rows.isConnected) return;
+      refresh.disabled = true;
+      const held = [...rows.querySelectorAll('button, select')].filter(control => !control.disabled);
+      for (const control of held) control.disabled = true;
+      try {
+        await act(`/projects/${encodeURIComponent(id)}/open`, { fresh: true, confirm_paid_provider: profile });
+        if (!rows.isConnected) return;
+        document.getElementById('desk').close();
+        location.hash = to.project(id);
+      } catch (e) {
+        const refused = e.told && e.status < 500;
+        status.textContent = refused ? `${e.message}.` : tr('Could not confirm launch. Check sessions before retrying.', '실행을 확인하지 못했습니다. 재시도 전에 세션을 확인하세요.');
+        if (refused) for (const control of held) control.disabled = false;
+      } finally { refresh.disabled = false; }
+    });
+    open.disabled = true;
+    project.onchange = () => { open.disabled = !project.value; };
+    const label = shared === 'api_key' ? tr('✓ API key configured', '✓ API 키 설정됨') : shared === 'oauth' ? '✓ OAuth' : shared === 'configured' ? tr('✓ Connected', '✓ 연결됨') : shared === 'empty' ? tr('Not set', '미등록') : tr('Unknown', '확인 불가');
+    const extra = h('details.key-slots', { open: expanded || count(keys) > 0 },
+      h('summary', null, tr(`Separate keys · ${count(keys)} saved`, `별도 키 · ${count(keys)}개 등록`)),
+      keys.length > 1 && h('div.tools', null, slot), h('div.title', null,
+      h('small', null, saved ? tr('API key saved', 'API 키 등록됨') : state === 'not_ready' ? tr('No API key', '키 미등록') : tr('Unknown', '확인 불가')),
+      canLogin && !pending && (saved || state === 'not_ready') && button(saved ? tr('Replace key', '키 교체') : tr('Add key', '키 등록'), () => update(`${profile}-console`))),
+      saved && !pending && keys.length > 1 && h('div.tools', null, tag,
+        button(index === preferred ? tr('Clear browser default', '기본 선택 해제') : tr('Default in this browser', '이 브라우저에서 기본 선택'), () => save('default', index === preferred ? -1 : index))),
+      h('small', null, tr('Used only in a separate session. Balance not checked.', '별도 세션에서만 사용 · 잔액 미확인')),
+      saved && !allowed && h('small', null, tr('Paid sessions disabled by host policy.', '서버 정책상 유료 세션이 꺼져 있습니다.')),
+      saved && allowed && canLogin && !pending && h('div.tools', null, project, open));
+    extra.ontoggle = () => { if (extra.isConnected) expanded = extra.open; };
+    return h('div.key-card', null,
+      h('div.key-heading', null, h('b', null, tr('API provider', 'API 공급자')), h('small', null, tr(`Separate API keys · ${total} saved`, `전체 별도 키 · ${total}개 등록`))), picker,
+      h('div.title', null, h('b', null, tr('Pi default', 'Pi 공용')), h(['api_key', 'configured', 'oauth'].includes(shared) ? 'small.key-ready' : 'small', null, label),
+        canLogin && !pending && shared === 'empty' && button(tr('Add to Pi', 'Pi 공용으로 등록'), () => update(`${provider}-shared`))),
+      h('small', null, tr('All projects on this host · usage may be billed', '이 서버의 모든 프로젝트에서 사용 · 과금 가능')),
+      extra);
+  }
+  const attach = 'tmux -S "${XDG_STATE_HOME:-$HOME/.local/state}/oms/pi-auth.sock" attach';
+  const target = h('small');
+  const help = h('details', null, h('summary', null, tr('How to reach the private terminal', '전용 입력 창 연결 방법')),
+    h('p', null, tr('Connect to this host over SSH as the same user and run the copied command. Ctrl+C cancels.', '같은 계정으로 이 서버에 SSH 접속 후 복사한 명령을 실행하세요. 취소는 Ctrl+C입니다.')),
+    button(tr('Copy connection command', '연결 명령 복사'), async () => {
+      try { await navigator.clipboard.writeText(attach); status.textContent = tr('Copied', '복사했습니다'); }
+      catch { status.textContent = tr('Clipboard unavailable', '클립보드를 사용할 수 없습니다'); }
+    }));
+  const next = h('div.approval', { hidden: true }, target, h('b', null, tr('Waiting for approval', 'Pi 인증 대기 중')),
+    h('p', null, tr('Finish in the private Pi terminal within 5 minutes. This page updates automatically.', '5분 안에 Pi 전용 창에서 인증을 마치면 여기에 자동 반영됩니다.')), help);
+  let timer, remaining = 0;
+  async function update(id, watch = false, keyOnly = false) {
+    if (refresh.disabled || reads() !== false || !rows.isConnected) return;
+    clearTimeout(timer);
+    refresh.disabled = true;
+    for (const b of rows.querySelectorAll('button, select')) b.disabled = true;
+    status.textContent = id ? tr('Starting Pi…', 'Pi 로그인 시작 중…') : '';
+    try {
+      const pending = !keyOnly && canLogin && (await act('/pi/login', { provider: id || 'pending' })).pending;
+      next.hidden = !pending;
+      if (!pending) { target.textContent = ''; help.open = false; }
+      if (pending && id) {
+        const name = providers.find(([key]) => id === key)?.[1] ?? catalog.find(([key]) => selected === key)?.[1];
+        const scope = id.endsWith('-shared') ? tr('Pi default', 'Pi 공용') : id.endsWith('-console') ? tr(`Key ${index + 1}`, `키 ${index + 1}번`) : '';
+        target.textContent = [name, scope].filter(Boolean).join(' · ');
+      }
+      if (pending && !watch) remaining = 32;
+      const again = pending && remaining-- > 0;
+      if (again) timer = setTimeout(() => update(null, true), 10000);
+      if (pending && (watch || id)) {
+        status.textContent = again ? '' : tr('No longer checking. Refresh after you sign in.', '더 확인하지 않습니다. 인증을 마친 뒤 새로고침하세요.');
+        return;
+      }
+      status.textContent = tr('Checking Pi…', 'Pi 인증 확인 중…');
+      let info;
+      if (!keyOnly) {
+        info = await act('/pi/sign-ins', {});
+        catalog = info.key_providers ?? [['anthropic', 'Anthropic Console']];
+        states = info.states;
+        slots = info.key_slots ?? { anthropic: [info.console] };
+      }
+      if (keyOnly || selected !== 'anthropic') {
+        info = await act('/pi/sign-ins', { api_provider: selected });
+        if (info.api_provider !== selected) throw Error();
+        slots[selected] = info.key_slots?.[selected] ?? [info.console];
+      }
+      shared = info.shared;
+      rows.replaceChildren(consoleRow(info.console_allowed === true, pending), h('b.account-list-title', null, tr('Account sign-ins', '계정 연결')), ...providers.map(([key, name, hint]) => {
+        const ready = ['oauth', 'configured'].includes(states[key]);
+        const label = ready ? tr('Connected', '연결됨') : states[key] === 'not_ready' ? tr('Not connected', '미연결') : tr('Unknown', '확인 불가');
+        return h('div', null, h('div.title', null, h('b', null, name), h(ready ? 'small.key-ready' : 'small', null, label),
+          canLogin && !pending && !ready && button(tr('Sign in', '로그인'), () => update(key))), h('small', null, hint));
+      }));
+      const connected = providers.filter(([key]) => ['oauth', 'configured'].includes(states[key])).length;
+      status.textContent = canLogin ? tr(`${connected} of ${providers.length} accounts connected`, `계정 ${providers.length}개 중 ${connected}개 연결됨`) : tr('Terminal permission required to sign in.', '로그인하려면 터미널 권한이 필요합니다.');
+    } catch (e) {
+      // The sign-in goes on in its own terminal: a lost answer does not end the wait.
+      const again = watch && remaining-- > 0;
+      if (again) timer = setTimeout(() => update(null, true), 10000);
+      status.textContent = [e.told && `${e.message}.`, again ? tr('Could not confirm Pi status. Checking again…', 'Pi 상태를 확인하지 못했습니다. 다시 확인하는 중…')
+        : tr('Could not confirm Pi status. Refresh before trying again.', 'Pi 상태를 확인하지 못했습니다. 새로고침 후 다시 시도하세요.')].filter(Boolean).join(' ');
+    } finally { refresh.disabled = false; }
+  }
+  sheet(tr('Pi accounts', 'Pi 계정'), h('div.pi-accounts', null, h('div.tools', null, status, refresh), next, rows));
+  update();
+}
+
 /// What is left of each plan and what a week used, above everything else on the main page.
 export function remaining(chart = false) {
   return h("section.quota", { "data-key": "quota" },
@@ -314,7 +465,7 @@ export function overview(draw, saved, remember, visitSession) {
         const hasWork = d.projects.length > 0 || d.live?.length > 0 || use('/sessions').data?.sessions.some(s => sessionState(s) !== 'idle');
         const map = hasWork && picture(flow, d);
         return h("div.home", null,
-          h("header", null, h("h1", { tabindex: "-1" }, standing(d)),
+          h("header", null, h('div.account-heading', null, h("h1", { tabindex: "-1" }, standing(d)), d.read_only === false && button(tr('Accounts', '계정'), signIns)),
             h("p.quiet", null, (c.done > 0 || failed > 0) && h("span", null, c.done > 0 && tr(`${count(c.done)} done`, `완료 ${count(c.done)}건`),
               c.done && failed ? tr(" and ", " · ") : "", failed > 0 && h("a", { href: "#/inbox", onclick: openNews }, failures), tr(" in 24 hours", " · 최근 24시간")),
               waits.data && odd(waits.data), taken(d)),
@@ -617,7 +768,10 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
       none && !canOpen && empty(tr('None open.', '열린 세션이 없습니다.')),
       canOpen && h('div.tools', null, none && h('span.quiet', null, tr('None open.', '열린 세션이 없습니다.')), fresh ? button(tr("New session…", "새 세션…"), () => opening.fresh(p, go), opening.busy)
         : button(tr("Open Pi here…", "여기서 Pi 열기…"), () => opening.ask(p, go), opening.busy)),
-      canOpen && use('/overview').data?.terminal && button(tr('Direct task…', '직접 실행…'), () => direct(id, null, p.name)),
+      canOpen && use('/overview').data?.terminal && [
+        button(tr('CLI chat', 'CLI 대화'), () => nativeMenu(id)),
+        button(tr('Project board', '프로젝트 게시판'), () => projectBoard(id, () => !opening.closed)),
+        button(tr('Direct task…', '직접 실행…'), () => direct(id, null, p.name))],
       opening.told({}, "open"),
       mobile(p),
     ];

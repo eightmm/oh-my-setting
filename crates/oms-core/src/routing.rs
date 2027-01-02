@@ -1105,7 +1105,7 @@ pub(crate) fn candidate(
             format!("{id} keeps no session to continue; start a new run"),
         );
     }
-    let (model, why) = pick_model(want, status, cfg, project)?;
+    let (mut model, why) = pick_model(want, status, cfg, project)?;
     if want.made_by(id, &model.id) {
         return Err(Failure::invalid(format!(
             "{id} with {} made the result under check; choose a different model",
@@ -1157,6 +1157,22 @@ pub(crate) fn candidate(
     reasons.extend(why);
     if project.denies(&status.provider, &model.id) {
         return denied(&format!(" for {}", model.id));
+    }
+    // Claude's --effort ultracode is an opt-in workflow launch, never an
+    // automatic reasoning level. Do not trust fallback aliases for xhigh.
+    if status.provider == "claude" {
+        model.efforts.retain(|level| level != "ultracode");
+        if want.mode == Mode::Write
+            && cost == Billing::Subscription
+            && status.models_source == "claude initialize"
+            && status
+                .models
+                .iter()
+                .any(|m| m.id == model.id && m.efforts.iter().any(|e| e == "xhigh"))
+            && supports_ultracode(status.version.as_deref())
+        {
+            model.efforts.push("ultracode".into());
+        }
     }
     let effort = pick_effort(want, &model, want.requirements.preferred(cfg), &mut reasons)?;
     billing::admit(cfg, status, &model, fallback, want.agreed())?;
@@ -1375,6 +1391,16 @@ fn elsewhere<'a>(
         .min_by_key(|m| !m.id.contains(prefer))
 }
 
+// Older CLIs silently run at default effort when passed this flag.
+fn supports_ultracode(version: Option<&str>) -> bool {
+    let Some(version) = version.and_then(|v| v.split_whitespace().next()) else {
+        return false;
+    };
+    let mut parts = version.split('.').map(str::parse::<u32>);
+    matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(Ok(a)), Some(Ok(b)), Some(Ok(c)), None) if (a,b,c) >= (2,1,203))
+}
+
 fn pick_effort(
     want: &Want<'_>,
     model: &ModelInfo,
@@ -1423,6 +1449,19 @@ fn pick_effort(
         }
         return Ok(Some(wanted.into()));
     }
+    // Keep the direction of an automatic request when the endpoint lacks
+    // that extreme. An explicit effort was already validated above.
+    if supported("medium")
+        && matches!(
+            (wanted, model.default_effort.as_deref()),
+            ("high", None | Some("low")) | ("low", None | Some("high"))
+        )
+    {
+        reasons.push(format!(
+            "effort {wanted} is unavailable; using medium: {why}"
+        ));
+        return Ok(Some("medium".into()));
+    }
     // A local server may default to deep reasoning even on a fresh lookup.
     // Only bridge a missing middle when both neighbouring levels are known.
     if wanted == "medium"
@@ -1448,6 +1487,15 @@ mod tests {
         provider::{Billing, Capabilities, Location, Support},
         quota::{Quota, Window},
     };
+
+    #[test]
+    fn ultracode_requires_a_known_cli_version() {
+        for version in [None, Some("2.1.202"), Some("2.1.203-rc"), Some("unknown")] {
+            assert!(!supports_ultracode(version));
+        }
+        assert!(supports_ultracode(Some("2.1.203 (Claude Code)")));
+        assert!(supports_ultracode(Some("2.2.0")));
+    }
 
     fn status(id: &str, vendor: &str, models: &[&str]) -> Status {
         Status {
@@ -1543,6 +1591,34 @@ mod tests {
     }
     fn ids(p: &Plan) -> Vec<&str> {
         p.choices.iter().map(|c| c.provider.as_str()).collect()
+    }
+
+    #[test]
+    fn ultracode_is_opt_in_and_needs_a_live_write_model() {
+        let mut s = status("claude", "anthropic", &["opus"]);
+        s.version = Some("2.1.358 (Claude Code)".into());
+        s.models_source = "claude initialize".into();
+        let mut w = want(Action::Delegate);
+        w.mode = Mode::Write;
+        w.provider = Some("claude");
+        w.model = Some("opus");
+        w.effort = Some("ultracode");
+        assert!(go(&w, std::slice::from_ref(&s)).is_err());
+        s.models[0].efforts.push("xhigh".into());
+        let route = |w: &Want<'_>| go(w, std::slice::from_ref(&s));
+        let chosen = route(&w).unwrap();
+        assert_eq!(chosen.choices[0].effort.as_deref(), Some("ultracode"));
+        w.effort = None;
+        assert_ne!(
+            route(&w).unwrap().choices[0].effort.as_deref(),
+            Some("ultracode")
+        );
+        w.effort = Some("ultracode");
+        w.mode = Mode::ReadOnly;
+        assert!(route(&w).is_err());
+        w.mode = Mode::Write;
+        s.models_source = "cli aliases".into();
+        assert!(go(&w, &[s]).is_err());
     }
 
     #[test]

@@ -37,10 +37,12 @@ macro_rules! say {
     }};
 }
 
+mod ai;
 mod attempt;
 mod ci;
 mod clusters;
 mod doctor;
+mod mcp;
 mod narrow;
 mod on;
 mod pane;
@@ -401,6 +403,18 @@ enum Command {
     },
     /// Serve JSON-RPC on stdin and stdout for a harness extension.
     Serve,
+    /// Serve Model Context Protocol (MCP) tools on stdin and stdout for any AI client.
+    Mcp,
+    /// Run independent multi-account comparisons or parallel scoped write batches.
+    #[command(subcommand)]
+    Team(ai::Team),
+    /// Recall, save or retire cross-session OMS memory notes.
+    #[command(subcommand)]
+    Memory(ai::Memory),
+    /// Run a tracked local command with workspace capture and failure-cause diagnosis.
+    Job(ai::Job),
+    /// Inspect recorded workspace checkpoints and agent patches (read-only).
+    Changes(ai::Changes),
 }
 
 #[derive(Subcommand)]
@@ -415,6 +429,10 @@ enum Later {
     Restore { identity: String },
     /// End one; its id is in `oms schedule`.
     Cancel { id: String },
+    /// Schedule one-shot read-only agent work.
+    Add(Box<ai::ScheduleAdd>),
+    /// Show one schedule and all of its fires.
+    Show { id: String },
     /// Fire what is due and look at remote runs; the timer runs this.
     #[command(hide = true)]
     Tick,
@@ -458,6 +476,9 @@ struct Run {
     /// Completion criteria for one delegate --write task. Requires --verify on a clean reconstruction of the patch.
     #[arg(long)]
     acceptance: Option<String>,
+    /// For verify: check this ended run's result with an independent account/model.
+    #[arg(long, value_name = "RUN")]
+    of: Option<String>,
     /// You agree to pay for this run; for your own scripts, where no question can be
     /// asked. An agent has to leave this to the user.
     #[arg(long)]
@@ -595,7 +616,7 @@ fn own_way() -> bool {
 async fn guarded(command: Command, json: bool) -> Result<ExitCode> {
     if !matches!(
         command,
-        Command::Serve | Command::Pane { .. } | Command::Sandbox { .. }
+        Command::Serve | Command::Mcp | Command::Pane { .. } | Command::Sandbox { .. }
     ) {
         let (ready, listening) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -722,6 +743,17 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
     match command {
         Command::Serve => {
             rpc::serve(tokio::io::stdin(), tokio::io::stdout(), stop_signal()).await?;
+        }
+        Command::Mcp => {
+            mcp::serve(tokio::io::stdin(), tokio::io::stdout(), stop_signal()).await?;
+        }
+        Command::Team(verb) => return ai::run_team(&open_manager(None).await?.0, verb, json).await,
+        Command::Memory(verb) => {
+            return ai::run_memory(&open_manager(None).await?.0, verb, json).await;
+        }
+        Command::Job(args) => return ai::run_job(&open_manager(None).await?.0, args, json).await,
+        Command::Changes(args) => {
+            return ai::run_changes(&open_manager(None).await?.0, args, json).await;
         }
         Command::Limit { .. } => unreachable!("handled before starting the runtime"),
         Command::Pane { socket } => pane::show(&socket).await?,
@@ -1220,6 +1252,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         base: args.base,
         verify: args.verify,
         acceptance: args.acceptance,
+        of: args.of,
         session: Some("cli".into()),
         ..Default::default()
     };
@@ -1701,6 +1734,8 @@ async fn later(what: Option<Later>) -> Result<ExitCode> {
             schedule::settled(&store);
             say!("{:#}", json!({"schedule": s}));
         }
+        Some(Later::Add(args)) => return ai::run_schedule_add(*args).await,
+        Some(Later::Show { id }) => say!("{:#}", ai::schedule_show(&store, &id)?),
         None => {
             let all = schedule::load(&store)?;
             say!(

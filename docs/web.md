@@ -58,6 +58,77 @@ criteria keeps its first check, which the preview shows. Neither
 running nor continuing applies the result. A failed run may have a partial
 patch; inspect it rather than silently starting over.
 
+### Native CLI sessions and the project board
+
+With terminal access, **＋** beside a project or **CLI chat** on its page opens a web chat
+for Claude Code, Codex or Antigravity. Its sidebar entry returns to that chat in this tab.
+**Claude Code** opens the interactive CLI inside the pane. Click **Start Claude Code**
+once. This runs with your host permissions in the project itself, not in an isolated
+patch workspace. Check the active prompt before sending; the composer types into that
+very screen and presses Enter, including during a turn. Click the terminal itself to type
+directly or use the shortcut keys below it. Claude handles `/`, `/model`, `/context`,
+`/effort`, approvals, queued messages and interruptions. No web prompt wrapper or
+second worker is involved. The microphone edits the draft; file attachments are local
+references. Multi-line pastes require bracketed paste. Previous direct tasks are links
+in the title menu, not imported into Claude. All views of one project and web login
+share the same Claude terminal. To end the process, use `/exit` in Claude.
+Use **… → Close session** on a sidebar chat to close its pane or leave the standalone chat. This doesn't
+cancel a run. Opening the same app from the same parent restores its receipts in this tab.
+For existing interactive terminals the sidebar control only hides the entry, not the process.
+One live session per program, project and web login appears below the project. Switching
+pages reconnects to that exact running program without replaying input. Exit in the CLI
+to end it. The sidebar is not a history of external sessions or previous web logins.
+
+**Project board** shares notes across Pi and CLI views of one project in the same
+terminal-authorized web login. Refresh to see updates. A target is a public label, not
+an inbox or notification. Copy into a native CLI manually, or add quoted text to a
+chat draft and review it before sending. Notes are untrusted. They expire after 30 minutes
+and do not survive server restart. Up to 40 notes or 1 MiB per board; 256 KiB per note.
+This is separate from the Pi folder feed.
+
+### Codex and Antigravity conversations beside Pi
+
+Click the model or enter `/model` to select an available model and supported effort.
+`/effort` opens the same picker. Type `/` for a searchable list. Use ↑/↓ and Enter to choose,
+Tab to fill in the name or Escape to dismiss. Web actions include `/help`, `/new`, `/clear`,
+`/copy`, `/voice`, `/board`, `/usage`, `/status` and `/diff`. Status and diff open the latest
+OMS run and changes. Usage opens the OMS usage page. Entries marked **CLI reference** come
+from the public [Codex](https://developers.openai.com/codex/cli/slash-commands) and
+[Antigravity](https://antigravity.google/docs/slash-commands/) references. They aren't an
+inventory of installed plugins or user skills. Interactive commands such as `/goal` stay
+in the draft with a docs link: the job runner does not provide an interactive command prompt.
+
+For Claude, use the installed CLI's own `/ultracode` command where available.
+Workflows can use more of your plan. For an isolated Claude patch use **Direct task…** instead.
+
+Direct prompts accept up to 256 KiB of UTF-8 text;
+providers can have smaller context budgets. The composer uses the same browser dictation,
+clipboard, file picker, drop target and attachment tray as Pi. At preview, OMS validates
+up to six upload receipts and adds local file references to the request. The CLI receives
+paths, **not** inline image inputs. Tool access, the sandbox and model support determine
+whether it can read them. File names and references can appear in the task history.
+
+With the same terminal grant, choose **＋ → Codex** or **Antigravity** in a
+project chat. Select the pane in the sidebar split group to focus it in place. This is
+separate from a project-level chat. These two chats request write-capable isolated jobs.
+Use **Review and apply changes** on the answer to inspect the patch and choose what to apply.
+Older read-only runs cannot be resumed as writers; quote the previous reply into the draft
+if needed. Opening a pane doesn't start a CLI. Type a question
+and press Enter or click **Send** once. Shift+Enter adds a line. The chat checks the
+login, selected model and upload receipts before starting, without a second confirmation. If that login isn't eligible, use **Direct task…** to choose a different
+account explicitly. The panes use the direct-run API, not a terminal emulator or Pi's model.
+
+Expand the command and file counts above the Markdown result for reported progress and tools from the latest 100 events. While active, Pi previews running commands and paths. CLI panes label the latest reported tool or phase, not an inferred running command. Thinking is a phase signal only. The stop button requests cancellation of that run after confirmation. This is not a token stream or private reasoning. **Run
+details** opens the full run controls, including cancellation and patch review. After success the
+next preview requests continuation on that same login, subject to the rules above. **New chat**
+starts a separate thread without deleting any run. **Add to Pi draft** adds the available report if it fits the Pi draft;
+it does not send a message. The Pi draft and each CLI input are independent.
+
+Closing a pane does not cancel its run. This browser tab can restore the last eight run references
+per conversation on reload (up to 24 conversations). It does not save prompt text, output, login
+secrets or confirmation tickets in those receipts. Unsaved CLI drafts do not survive a page reload.
+A lost confirmation is not replayed. Check the project's runs if the outcome is unclear.
+
 ## What Overview shows
 
 First what waits for you, then how much is left in each plan: a card for each login, a line for
@@ -457,8 +528,7 @@ for example just after compaction and before the next reply. Older extensions ma
 A turning arc means Pi is working, inward arrows mean context compression, and an hourglass
 means busy. An open circle means idle; a diamond marks a question. The icons stay still when
 your device requests reduced motion. While Pi compacts context, the session list and
-conversation show **compacting**. The notice
-above the draft says whether you requested it or Pi reached a context threshold or overflowed.
+conversation header show **compacting**. Hover over the header status to see whether you requested it or Pi reached a context threshold or overflowed.
 Afterwards, open **Context compacted** in the conversation to read the summary. The context
 menu also jumps to the last compaction in the loaded messages (not an ordinary branch summary).
 It preserves the draft and does not search unloaded history. The token count
@@ -533,8 +603,8 @@ or working session with control access.
   On internal Back or Forward navigation, browsers that cannot cancel the address change may
   show the destination address while you finish editing. Close the editor to finish navigating.
   The outbox belongs to one session. It cannot recall or change a message already queued in Pi.
-- **Editable queue** sends a separate list of up to eight 4 KiB prompts to the OMS extension in
-  that Pi. During context compaction, press Enter or **Queue** to append text directly. **Edit queue**
+- **Editable queue** sends a separate list of up to eight prompts (256 KiB total on updated Pi) to the OMS extension in
+  that Pi. During context compaction, press Enter or **Queue** to append text directly. **Conversation tools → Editable queue**
   lets you remove or reorder prompts. A successful manual compaction releases the first prompt once
   Pi is idle. Automatic compaction waits for the current reply to finish. Each successful reply releases
   one prompt after subscription and session checks. A failed compaction, stopped turn,
@@ -982,6 +1052,20 @@ lists mark the comparison incomplete. Reopen the selection to change it and clea
 execution status, not acceptance: an undecided patch needs attention and a failed check
 still goes under **Failed**. Filtering neither requests more runs nor starts workers.
 
+**Overview → Accounts** (top right). Opening Accounts with a control login checks the host's default Pi login for Codex, Anthropic and Google AI Ultra via `pi auth check --no-refresh`. The overview alone does not probe. Connected means Pi reports local readiness, not that a provider accepted a request or that a plan covers it. Unknown includes a missing CLI, disabled Pi, a custom Pi home, or an unsupported response. Claude Code and AGY use separate logins.
+
+**Choose provider → Add to Pi** registers a key with the current host user's default Pi profile. Use it across projects in ordinary Pi sessions on that host, not on other hosts or in custom profiles. The option appears only if the official CLI explicitly reports no credentials for the selected provider. OMS checks again at launch and refuses an existing OAuth login, key or unknown state. Do not run another login while completing registration. This does not change billing permissions, the default model or worker accounts. Standalone Pi outside OMS may incur charges under that provider's terms.
+
+**Separate keys → Add key** keeps the default profile unchanged. Both actions start the official `pi auth login <provider> --api-key` on the host. Enter keys only at Pi's private prompt using the SSH attach action below, never in web chat or the web terminal. Pi manages separate profiles under OMS state: `pi-console` for existing Anthropic Console keys and `pi-key-<provider>` for others. Each provider has four numbered key slots. Existing keys stay in slot 1. Choose an empty slot to add a second key, or a saved slot to replace that key only. The selected slot is used for the new session; there is no rotation or fallback. OAuth is separate. The total counts confirmed saved slots, not unique secrets. A `+` means the total may be higher; `?` marks a provider with unchecked or unknown slots. Opening the panel checks up to eight existing key profiles, at most four concurrently. Selecting a provider checks only its slots. Missing profiles need no Pi subprocess. The web API takes a provider ID, never a key. Saved means local Pi status, not proof of a valid balance or a live request.
+
+A saved slot can have a label (Personal, Work, Research, Testing or Backup) and a star for the default selection in this browser. These preferences belong to the slot, not its contents: replacing the key keeps the label. Only numeric choices are stored locally. An empty or unchecked slot cannot be restored as the preferred paid key. Always check the selected number before launching; the star never starts a session or changes Pi's default credentials.
+
+The list is reviewed against Pi's built-in providers with `auth.apiKey.login`, not arbitrary extensions or endpoints. Installed versions can differ. For example, use OpenAI for an API key, not the Codex account login. TypeSafe supports classification, not a main chat session. Some providers need additional setup, such as an endpoint or region.
+
+Registration alone cannot enable paid sessions. With permission for the selected provider as a paid Pi main model (see [providers](providers.md)), a terminal-authorized user can choose a project and explicitly start a **New paid API session**. This opens a fresh Pi with the separate profile, not a change to the current session, a new worker account or automatic fallback. The project must allow Pi and that provider. API tokens may incur fees beyond credits. Check provider limits first; OMS does not enforce a dollar cap or know the remaining credits. The existing `allow_main_providers` setting applies to all Pi mains for that provider, including OAuth, not just this key.
+
+**Sign in** requires terminal permission. It starts `pi auth login` for the selected provider in a private tmux terminal on the host, not a web shell. Only one can run at once. The pending panel shows the provider and scope. Expand **How to reach the private terminal** only if needed; **Copy connection command** is for an SSH session on that host as the same user. Follow Pi's prompts there within five minutes, or press Ctrl+C there to cancel. Closing the dialog does not cancel. The page checks for the end of the private session, then checks Pi again; use Refresh to check sooner. A session ending does not itself mean success. OMS does not read the terminal or receive OAuth links, callbacks or codes.
+
 **Pi sign-in.** Open the conversation menu (the title arrow or **…** when there is no separate
 title) and choose **Sign in to Pi**, or type `/login`. This is separate from signing in to
 OMS or to a worker CLI. The current model's login method comes from Pi's local registry:
@@ -1077,8 +1161,11 @@ project and login, or starts one if there is none. Click **+** for another indep
 and switch with the numbered tabs. Leave the terminal open when switching conversations in the same browser tab.
 Returning to the same Pi session checks the live shell list and reconnects to the exact shell you left,
 without replaying input or taking keyboard focus. It never substitutes a new shell in the same slot.
-The shell identifier stays in page memory only. Reloading, logging out or opening another browser tab
-clears that association. A restored terminal then only lists shells; select a shell to connect.
+Reloading the same tab also resumes the previously connected shell. A hint in tab storage
+contains only the project, conversation, Pi boot and a partial shell ID, never input or screen contents.
+The login must still have terminal access and exactly one live shell must match. If the server has
+restarted and lists no shells, the empty tile closes instead of occupying workspace or starting a process.
+Use **＋ → Terminal** to start a new shell. Logging out clears the hints.
 
 The single header row keeps the shell tabs, **+**, **Terminal settings** (sliders), expand and close together.
 Open settings to see the project and conversation, jump back to the conversation, change the text size,

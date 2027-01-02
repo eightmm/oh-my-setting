@@ -239,6 +239,35 @@ function overSocket(pi, dir) {
   return pi.leave;
 }
 
+/// The words in `control`, and the colours `names`, stay readable on the ground it has under the mouse.
+async function wordsUnderMouse(t, what, control, names = []) {
+  const { page } = t;
+  for (const colorScheme of ['dark', 'light']) {
+    await page.emulateMedia({ colorScheme });
+    await control.hover();
+    await t.until(`coloured words stay readable under the mouse: ${what} (${colorScheme})`, () => control.evaluate((el, names) => {
+      const g = document.createElement('canvas').getContext('2d'), probe = document.createElement('i');
+      const light = (...layers) => {
+        for (const color of layers) { g.fillStyle = color; g.fillRect(0, 0, 1, 1); }
+        const [r, gr, b] = [...g.getImageData(0, 0, 1, 1).data].map(v => (v /= 255) <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+        return .2126 * r + .7152 * gr + .0722 * b + .05;
+      };
+      const reads = (e, color = getComputedStyle(e).color) => {
+        const grounds = []; for (let p = e; p !== el.parentElement; p = p.parentElement) grounds.unshift(getComputedStyle(p).backgroundColor);
+        const ground = light(...grounds), word = light(...grounds, color);
+        return Math.max(word, ground) / Math.min(word, ground) >= 4.5;
+      };
+      const own = [el, ...el.querySelectorAll('*')].filter(e => e.checkVisibility() && [...e.childNodes].some(n => n.nodeType === 3 && n.data.trim()));
+      el.append(probe);
+      const named = names.every(name => { probe.style.color = `var(${name})`; return reads(el, getComputedStyle(probe).color); });
+      probe.remove();
+      return el.matches(':hover') && own.length > 0 && named && own.every(e => reads(e));
+    }, names));
+  }
+  await page.emulateMedia({ colorScheme: null });
+  await page.mouse.move(0, 0);
+}
+
 /// Stands before the server: passes on what is asked, and answers for the Pis unless they have sockets.
 async function front(home, pis, opened = () => ({ result: "opened", terminal: "shop" })) {
   const streams = new Set();
@@ -790,6 +819,85 @@ esac
 
   /// The main page: what to do today, and the picture of what runs where. The records are of this
   /// script, as this OMS has no machine and asks no model.
+  async signins(browser) {
+    const { home } = seeded(), code = await home.up('--terminal');
+    const f = await front(home, []), t = await Tab.open(browser, f.base, code), { page } = t;
+    let checks = 0;
+    await page.route('**/api/v1/pi/sign-ins', r => {
+      const selected = r.request().postDataJSON().api_provider;
+      if (selected) {
+        ok('check only selected key profile', ['openai', 'anthropic'].includes(selected) && Object.keys(r.request().postDataJSON()).length === 1);
+        if (selected === 'anthropic') return r.fulfill({ json: { api_provider: selected, shared: 'oauth', console_allowed: false, key_slots: { anthropic: ['api_key','not_ready','not_ready','not_ready'] } } });
+        return r.fulfill({ json: { api_provider: selected, shared: starts.includes('openai-shared') ? 'api_key' : 'empty', console: 'api_key', console_allowed: true, key_slots: { openai: ['api_key','api_key','not_ready',null] } } });
+      }
+      checks++;
+      ok('fixed sign-in check with no user input', r.request().method() === 'POST' && r.request().postData() === '{}');
+      return r.fulfill({ json: { shared: 'oauth', key_providers: [['anthropic', 'Anthropic Console'], ['openai', 'OpenAI']], console: checks >= 3 ? 'api_key' : 'not_ready', console_allowed: checks >= 4, states: { anthropic: 'oauth', 'google-ai-ultra': checks === 1 ? 'not_ready' : 'oauth', 'openai-codex': 'unexpected@example.org' } } });
+    });
+    const starts = [];
+    await page.route('**/api/v1/pi/login', r => {
+      const id = r.request().postDataJSON().provider;
+      if (id !== 'pending') starts.push(id);
+      return r.fulfill({ json: { pending: id !== 'pending' } });
+    });
+    await page.locator('.home > header').getByRole('button', { name: 'Accounts' }).click();
+    const dialog = page.locator('#desk:modal');
+    await t.until('status only', async () => (await dialog.innerText()).includes('Not connected') && !(await dialog.innerText()).includes('example.org'));
+    ok('no automatic login', starts.length === 0 && checks === 1 && (await dialog.innerText()).includes('Paid per token'));
+    ok('no code collection or command list', !await dialog.locator('input, textarea, a, code').count());
+    await page.setViewportSize({ width: 320, height: 690 });
+    await dialog.locator('.desk-list > div').filter({hasText:'Google AI Ultra'}).getByRole('button',{name:'Sign in'}).click();
+    await dialog.getByText('Waiting for approval').waitFor();
+    ok('one explicit login', starts.join() === 'google-ai-ultra');
+    ok('no shell instructions in the main flow', !/ssh|tmux/i.test(await dialog.innerText()) && !await dialog.getByRole('button', { name: 'Copy connection command' }).count());
+    await dialog.getByText('How to reach the private terminal').click();
+    ok('optional connection help', await dialog.getByRole('button', { name: 'Copy connection command' }).isVisible());
+    await dialog.getByRole('button', { name: 'Refresh' }).click();
+    await t.until('status refreshed', async () => await dialog.getByText('Connected', { exact: true }).count() === 2);
+    ok('existing OAuth protected and extra keys collapsed', !await dialog.getByRole('button', { name: 'Add to Pi' }).count() && !await dialog.getByRole('button', { name: 'Add key' }).count());
+    await dialog.getByText('Separate keys · 0 saved').click();
+    await dialog.getByRole('button', { name: 'Add key' }).click();
+    await dialog.getByText('Waiting for approval').waitFor();
+    ok('key registration is separate, no web secret input', starts[1] === 'anthropic-console' && !await dialog.locator('input,textarea').count());
+    await dialog.getByRole('button', { name: 'Refresh' }).click();
+    await dialog.getByText('API key saved').waitFor();
+    ok('registration never enables spending', !await dialog.getByRole('button', { name: 'New paid API session' }).count());
+    await dialog.getByRole('combobox', { name: 'API provider' }).selectOption('openai');
+    const paid = dialog.getByRole('button', { name: 'New paid API session' });
+    await paid.waitFor();
+    ok('paid project selection is explicit', await paid.isDisabled());
+    await dialog.getByRole('button', { name: 'Add to Pi' }).click();
+    await dialog.getByText('Waiting for approval').waitFor();
+    ok('only requested shared provider', starts[2] === 'openai-shared');
+    ok('pending login shows scope, not commands', await dialog.getByText('OpenAI · Pi default').isVisible() && !/ssh|tmux/i.test(await dialog.innerText()));
+    await dialog.getByRole('button', { name: 'Refresh' }).click();
+    await dialog.getByText('✓ API key configured').waitFor();
+    ok('no shared overwrite', !await dialog.getByRole('button', { name: 'Add to Pi' }).count());
+    ok('saved counts and unknown are distinct', await dialog.getByText('API keys · 3+ saved').isVisible() && (await dialog.getByRole('combobox', { name: 'API provider' }).locator('option:checked').innerText()).includes('✓ 2'));
+    const slot = dialog.getByRole('combobox', { name: 'Key slot' });
+    await slot.selectOption('2');
+    ok('empty slot can add but cannot launch', await dialog.getByRole('button', { name: 'Add key' }).isVisible() && !await paid.count());
+    await slot.selectOption('1');
+    await dialog.getByRole('combobox', { name: 'Slot label' }).selectOption('3');
+    await dialog.getByRole('button', { name: 'Default in this browser' }).click();
+    ok('named default is display only', (await slot.locator('option:checked').innerText()).includes('★ Research 2') && await paid.isDisabled());
+    const api = dialog.getByRole('combobox', { name: 'API provider' });
+    await api.selectOption('anthropic');
+    await api.selectOption('openai');
+    await t.until('restore verified slot only', async () => await slot.inputValue() === '1' && await paid.isDisabled());
+    ok('narrow sign-in panel fits', await dialog.evaluate(e => e.scrollWidth <= e.clientWidth + 1));
+    let launches = 0;
+    await page.route('**/api/v1/projects/*/open', r => {
+      const req = r.request().postDataJSON();
+      ok('paid session must be new and confirmed', req.fresh === true && req.confirm_paid_provider === 'openai~2' && checks === 4);
+      launches++;
+      return r.fulfill({ json: { result: 'opened' } });
+    });
+    await dialog.getByRole('combobox', { name: 'Project' }).selectOption({ index: 1 });
+    await paid.click();
+    await t.until('one paid session requested', async () => launches === 1 && !await dialog.count());
+    return [home, f];
+  },
   async main(browser) {
     const { home, one, two } = seeded();
     const third = home.repo("notes");
@@ -1639,11 +1747,31 @@ esac
     });
     for (const [state, compacting] of [['busy', 'manual'], ['working', 'threshold']]) {
       pi.put({ state, compacting });
-      await t.says('Compacting context…', 'compacting');
+      await t.until('header reports current compaction', async () => (await page.locator('.talk .standing').getAttribute('title'))?.includes(compacting === 'manual' ? 'Manual request' : 'Near the context limit'));
       await box.fill(compacting);
       await box.press('Enter');
       await t.until('queued, not sent directly', async () => rows.at(-1) === compacting && await box.inputValue() === '');
+      const chip = page.locator('.write .queue-receipt');
+      await chip.waitFor();
+      ok('success stays inline without a warning', (await chip.innerText()).includes(`${rows.length}/8`) && !await page.locator('.write .word .warn').count());
+      if (state === 'working') {
+        for (const width of [320, 390, 650]) {
+          await page.setViewportSize({ width, height: 780 });
+          ok('queue fits one row at ' + width, await page.locator('.write').evaluate(el => el.scrollWidth <= el.clientWidth + 1 && el.offsetHeight < 65 && el.querySelector('textarea').clientWidth >= 60));
+          if (opt.out) await page.locator('.box').screenshot({ path: join(opt.out, `queue-${width}.png`) });
+        }
+        await chip.click();
+        await t.until('receipt opens editable queue', async () => await page.locator('#desk:modal textarea').count() === rows.length);
+        await page.keyboard.press('Escape');
+      }
     }
+    const long = '한'.repeat(80000);
+    await box.fill(long); await box.press('Enter');
+    await t.until('large follow-up is queued intact', async () => rows.at(-1) === long && !await box.inputValue());
+    const extra = '가'.repeat(8000);
+    await box.fill(extra); await box.press('Enter');
+    await t.says('Queue total exceeds', 'combined limit checked');
+    ok('over-budget text stays in the composer', await box.inputValue() === extra && rows.pop() === long);
     // Somebody types on while it is queued.
     wait = 150;
     await box.fill('once'); await box.press('Enter'); await page.keyboard.type(' more', { delay: 30 });
@@ -1655,12 +1783,21 @@ esac
     await box.press('Enter');
     await t.says('Check the editable queue', 'paused list is not rearmed');
     ok('keeps prior order and unsent draft', rows.join() === 'first,manual,threshold' && !pi.got.length && await box.inputValue() === 'keep draft' && !await box.evaluate((el) => el.readOnly));
+    paused = false; rows.length = 0;
+    await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
+    await page.reload();
+    await box.fill('다음 질문'); await box.press('Enter');
+    await page.getByRole('button', { name: '대기열에 추가됨 1/8 · 대기열 편집' }).waitFor();
+    if (opt.out) await page.locator('.box').screenshot({ path: join(opt.out, 'queue-ko.png') });
+    await box.fill('새 초안');
+    await t.until('new draft clears the receipt', async () => !await page.locator('.queue-receipt').count());
     return [home, f];
   },
   async chat(browser) {
     const { home, f, t, pi } = await talking(browser);
     pi.put({ state: "working", compacting: "threshold", context: { used: 90000, window: 100000 } });
-    await t.says("Compacting context…", "Pi compacts during a turn");
+    await t.page.locator('.talk .standing .compressCtx').waitFor();
+    ok('one compaction indicator, no queue banner', await t.page.locator('.talk .compressCtx').count() === 1 && !/Edit queue|Compacting context…/.test(await t.main()));
     const compression = t.page.locator('.talk .standing .compressCtx svg');
     await t.page.emulateMedia({ reducedMotion: 'no-preference' });
     ok('context compression has a folding glyph instead of the work spinner', await compression.evaluate(el => getComputedStyle(el).animationName === 'context-fold'));
@@ -1735,6 +1872,15 @@ esac
     // A trackpad starts with small deltas. A redraw must not reclaim the bottom
     // between events or each step starts from the same position.
     await page.mouse.move(600, 400);
+    await page.mouse.wheel(0, -1);
+    await t.until('one wheel pixel leaves the bottom', async () => await t.gap() === 1);
+    const readingY = await page.evaluate(() => scrollY);
+    pi.say('assistant', 'An update at the live edge');
+    await t.says('An update at the live edge');
+    await sleep(350);
+    ok('a single pixel up holds through a new reply', await page.evaluate(() => scrollY) === readingY && await page.locator('button.newest').isVisible());
+    await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+    await t.until('back at the live edge', async () => await t.gap() === 0 && !await page.locator('button.newest').count());
     const smallSteps = [];
     for (let i = 0; i < 5; i++) {
       await page.mouse.wheel(0, -7);
@@ -1742,6 +1888,7 @@ esac
       smallSteps.push(await t.gap());
     }
     ok("small upward wheel steps accumulate without snapping back", smallSteps.every((gap, i) => Math.abs(gap - 7 * (i + 1)) < 2), smallSteps.join(", "));
+    await t.until('scrolling back to the live edge cleared the previous unread count', async () => await page.locator('button.newest[aria-label="Newest"]').isVisible());
     await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
     await t.until("returning to the bottom resumes following", async () => !await page.locator('button.newest').count());
     // Beside a long talk at its end, the panel stands whole in the window.
@@ -2951,6 +3098,11 @@ esac
     await away();
     await t.until('phone returns to the same shell without launching one', async () => await panel.locator('.xterm').isVisible() && await secondTab.getAttribute('aria-pressed') === 'true' && !actions.includes('open'));
     await page.setViewportSize({ width:1480, height:920 });
+    actions.length = 0;
+    // Exercise the order where terminal permission arrives after the saved layout.
+    await page.route('**/api/v1/overview', async route => { await sleep(700); await route.fallback(); }, {times:1});
+    await page.reload();
+    await t.until('same-tab reload reconnects to the exact live second shell', async () => await panel.locator('.xterm').isVisible() && await secondTab.getAttribute('aria-pressed') === 'true' && actions.includes('view') && !actions.includes('open'));
     second = 'f'.repeat(32);
     await away();
     await t.until('replacement in the same slot is never attached', async () => await secondTab.isVisible() && await panel.locator('.term-welcome').isVisible() && actions.join() === 'shells');
@@ -3940,6 +4092,265 @@ esac
     await t.until("another run shows its own", async () => (await report.innerText()).includes("Of another run."));
     await page.goBack();
     await t.until("a new report takes its place", async () => (await report.innerText()).includes("written again") && !(await report.innerText()).includes("Part 1") && await page.locator("#main .one .report").count() === 1);
+    return [home, f];
+  },
+
+  async cliinput(browser) {
+    const {home, f, t, pi, project} = await talking(browser, { terminal:true });
+    const {page} = t;
+    await page.setViewportSize({width:1440,height:880});
+    await page.evaluate(() => { window.SpeechRecognition = class {
+      start() { window.testMic = this; }
+      say(transcript, isFinal) { this.onresult({results:[Object.assign([{ transcript }], {isFinal})]}); }
+      stop() { this.onend(); } abort() {}
+    }; });
+    const requests = [];
+    page.on('request', r => { if (r.url().endsWith('/direct')) requests.push(r.postDataJSON().action); });
+    await page.locator('.projs .here .proj-link').first().hover();
+    await page.locator('.projs .here .proj-add').first().click({ timeout:5000 });
+    const tty = [], pane = 'b'.repeat(32); let seq = 0;
+    await page.route('**/projects/*/terminal', route => {
+      const data = route.request().postDataJSON(); tty.push(data);
+      if (['type','paste','resize'].includes(data.action)) seq++;
+      return route.fulfill({json:{result:'ok',program:'claude',pane,seq,screen:'Claude Code · Working',cols:80,rows:24,x:1,y:1,cursor:true}});
+    });
+    await page.locator('dialog[open]').getByText('Claude Code',{exact:true}).click();
+    const card = page.locator('.web-cli [data-cli=claude]'), input = card.locator('.write textarea');
+    await input.fill('Review');
+    const mic = card.locator('.mic'); await mic.click();
+    await page.evaluate(() => testMic.say('my',false));
+    ok('voice interim stays local', await input.inputValue()==='Review my' && !requests.length);
+    await page.evaluate(() => testMic.say('my attachments',true)); await mic.click();
+    ok('one final in the shared composer', await input.inputValue()==='Review my attachments');
+    await input.evaluate(el => {
+      const dt = new DataTransfer(); dt.items.add(new File(['review data'],'review.md',{type:'text/markdown'}));
+      el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:dt, bubbles:true,cancelable:true}));
+    });
+    await card.locator('.added figcaption').waitFor();
+    const png = await page.screenshot({clip:{x:0,y:0,width:32,height:32}});
+    await card.locator('input[type=file]').setInputFiles({name:'sample.png',mimeType:'image/png',buffer:png});
+    await card.locator('.added img').waitFor();
+    ok('attachments do not start a model', !requests.length && !pi.got.length);
+    const sidebar = page.locator(`.projs a[href="#/chat/${project}/claude"]`);
+    await sidebar.waitFor(); await page.locator(`.projs a[href="#/project/${project}"]`).first().click(); await sidebar.click();
+    await card.locator('.added img').waitFor();
+    ok('voice and two references survive navigation', await input.inputValue()==='Review my attachments' && await card.locator('figure').count()===2);
+    if (opt.out) await page.screenshot({path:join(opt.out, 'cli-web.png')});
+    ok('navigation never opens Claude or sends a draft', !tty.length);
+    await card.getByText('Start Claude Code',{exact:true}).click(); await card.locator('.xterm').waitFor();
+    await card.locator('.cli-input .main').click();
+    await t.until('one click types the attachment request', async () => tty.some(a=>a.action==='type'));
+    ok('file and voice send once without creating a worker', requests.join() === 'references' && !pi.got.length);
+    const stdin = tty.find(a=>a.action==='type').data;
+    const uploads = stdin.match(/[a-f0-9]{32}\.(?:bin|png)/g) ?? [];
+    ok('Claude receives typed words, voice and both local uploads', stdin.startsWith('Review my attachments') && stdin.endsWith('\r') && stdin.includes('review.md') && uploads.length === 2 && !pi.got.length);
+    await input.fill('/model'); await input.press('Enter');
+    await t.until('native model command while working', async () => tty.some(a=>a.data==='/model\r' && a.pane===pane));
+    await mic.click(); await page.evaluate(() => testMic.say('while working',true)); await mic.click();
+    ok('voice input while Claude works', await input.inputValue()==='while working' && tty.filter(a=>a.action==='open').length===1);
+    ok('references identify the original document and the re-encoded image', readFileSync(join(home.state,'web/attachments',uploads[0]),'utf8') === 'review data' && readFileSync(join(home.state,'web/pictures',uploads[1])).readUInt32BE(0) === 0x89504e47);
+    await page.setViewportSize({width:390,height:800});
+    ok('phone fits the same controls above navigation', await card.locator('.bar').evaluate(bar => bar.scrollWidth <= bar.clientWidth+1 && bar.getBoundingClientRect().bottom <= innerHeight-60));
+    ok('phone shows live CLI keys and screen', await card.locator('.claude-keys').isVisible() && await card.locator('.xterm').isVisible());
+    if (opt.out) await page.screenshot({path:join(opt.out, 'cli-phone.png')});
+    ok('no duplicate model picker', !await card.locator('.model-pick').count());
+    for (const provider of ['codex','agy']) {
+      await page.evaluate(hash => location.hash = hash, `#/chat/${project}/${provider}`);
+      const chat = page.locator(`.web-cli [data-cli=${provider}]`);
+      await chat.locator('textarea').fill(provider);
+      await chat.locator('.mic').click(); await page.evaluate(() => testMic.say('draft',true)); await chat.locator('.mic').click();
+      ok(`${provider} shares the composer but not the draft`, await chat.locator('textarea').inputValue() === `${provider} draft` && await chat.locator('input[type=file]').count() === 1 && requests.join() === 'references');
+    }
+    await page.setViewportSize({width:1440,height:850});
+    const appLink = page.locator(`.projs a[href="#/chat/${project}/agy"]`);
+    await appLink.hover({timeout:4000});
+    const more = appLink.locator('..').locator('.session-more');
+    await more.click({timeout:3000});
+    ok('CLI uses the session menu without closing the chat', await more.getAttribute('aria-expanded')==='true' && await page.locator('#desk .session-options').isVisible() && await page.locator('.web-cli').isVisible());
+    await page.keyboard.press('Escape'); await more.click();
+    await page.locator('#desk .session-options').getByText('Close session',{exact:true}).click({timeout:3000});
+    await t.until('standalone chat closes back to its project', async () => !await appLink.count() && new URL(page.url()).hash===`#/project/${project}`);
+    await t.go(`#/chat/${project}/agy`);
+    await t.until('opening the same app restores its draft without sending', async () => await appLink.count()===1 && await page.locator('.web-cli textarea').inputValue()==='agy draft' && requests.join()==='references');
+    return [home,f];
+  },
+  async clidesk(browser) {
+    const { home, f, t, pi, project } = await talking(browser, {terminal:true});
+    const {page} = t;
+    const draft = page.locator('.talk .write textarea').first(); await draft.fill('Keep my text');
+    await page.locator('.open-split:visible').first().click();
+    await page.locator('[data-pane=project-board]').click();
+    const board = page.locator('dialog[open]');
+    await board.locator('textarea').fill('parser ready'); await board.locator('select').selectOption('codex');
+    await board.getByRole('button',{name:'Post',exact:true}).click();
+    await board.locator('.peer-feed article').waitFor(); await page.keyboard.press('Escape');
+    await page.locator('.open-split:visible').first().click(); await page.locator('[data-pane=codex]').click();
+    const card = page.locator('[data-cli=codex]'), task = card.locator('textarea');
+    await task.fill('Review this'); await card.locator('[aria-label="Project board"]').click();
+    await board.getByText('Add to draft',{exact:true}).click();
+    ok('project handoff appends without sending', (await task.inputValue()).includes('Review this\n\nProject note') && (await task.inputValue()).endsWith('parser ready') && await draft.inputValue() === 'Keep my text' && !pi.got.length);
+    const large = '한'.repeat(80000); await task.fill(large);
+    ok('a pasted prompt is not truncated at the old character limit', await task.inputValue() === large);
+    await task.fill('Keep the split draft');
+    const webLink = page.locator(`.projs a[href^="#/chat/${project}/codex/"]`);
+    await webLink.waitFor({timeout:5000});
+    const actions = [], pane = 'f'.repeat(32); let started = false, seq = 0;
+    await page.route('**/api/v1/overview', async r => {
+      const data = await (await r.fetch()).json();
+      await r.fulfill({json:{...data,programs:started ? [{project,program:'codex',reference:pane.slice(0,24)}] : []}});
+    });
+    await page.route('**/projects/*/terminal', r => {
+      const body = r.request().postDataJSON(); actions.push(body); if (body.action === 'open') started = true;
+      if (['type','resize','paste'].includes(body.action)) seq++;
+      return r.fulfill({json:{result:'ok',program:'codex',pane,seq,screen:'Test console',cols:80,rows:24,x:1,y:1,cursor:true}});
+    });
+    ok('no second CLI launch or mode switch in chat', !await card.locator('.native-link,select').count());
+    await t.go(`#/cli/${project}/codex`);
+    const start = page.getByRole('button',{name:'Start Codex',exact:true}); await start.waitFor();
+    ok('route never creates a native session', !actions.length); await start.click();
+    const link = page.locator(`.projs a[href="#/cli/${project}/codex"]`);
+    await link.waitFor(); await page.locator('.native-shell .xterm').waitFor();
+    ok('native session does not auto-paste a chat draft', !actions.some(a=>a.action==='paste') && !await page.getByRole('button',{name:'Paste draft',exact:true}).isVisible());
+    await page.locator(`.projs a[href="#/project/${project}"]`).first().click(); await link.click();
+    await page.locator('.native-shell .xterm').waitFor();
+    await t.until('same live CLI is attached without a second launch', async () => actions.some(a=>a.action === 'attach' && a.reference === pane.slice(0,24)));
+    ok('sidebar active, no replay', await link.getAttribute('aria-current') === 'page' && actions.filter(a=>a.action==='open').length===1 && !actions.some(a=>a.action==='type'));
+    await page.locator('.native-shell .xterm-helper-textarea').focus(); await page.keyboard.type('/model');
+    await t.until('native key events go only to the attached pane', async () => actions.filter(a=>a.action==='type' && a.pane===pane).map(a=>a.data).join('') === '/model');
+    await webLink.click();
+    await t.until('split sidebar entry retrieves its own chat draft', async () => await task.inputValue()==='Keep the split draft' && await webLink.getAttribute('aria-current')==='page');
+    await page.reload(); await webLink.waitFor({timeout:5000});
+    ok('sidebar keeps the split chat on reload, separate from terminal', await webLink.count()===1 && await link.count()===1);
+    await page.locator(`.projs a[href="#/project/${project}"]`).first().click();
+    await webLink.hover(); await webLink.locator('..').locator('.session-more').click({timeout:3000});
+    await page.locator('#desk .session-options').getByText('Close session',{exact:true}).click({timeout:3000});
+    await t.until('inactive split closes from sidebar', async () => !await webLink.count() && await link.count()===1);
+    await link.hover(); await link.locator('..').locator('.session-more').click({timeout:3000});
+    await page.locator('#desk .session-options').getByText('Hide terminal',{exact:true}).click({timeout:3000});
+    await t.until('hide a terminal without sending input or launching another', async () => !await link.count() && actions.filter(a=>a.action==='open').length===1);
+    ok('no Pi messages', !pi.got.length);
+    return [home, f];
+  },
+  async clicards(browser) {
+    const { home, f, t, pi, project } = await talking(browser, { terminal: true });
+    const { page } = t, calls = [];
+    await page.setViewportSize({width:1536,height:900});
+    await page.route('**/projects/*/direct', route => {
+      const body = route.request().postDataJSON();
+      if (body.action === 'models') return route.fulfill({json:{provider:body.provider,models:[{id:'test-model',version:'9.7',efforts:body.provider === 'claude' ? ['high','xhigh','ultracode'] : ['high'],context:32000}]}});
+      calls.push(body);
+      return route.fulfill({ json:body.action === 'preview' ? {provider:body.provider,model:body.previous ? 'unexpected-model' : 'test-model',effort:'high',ticket:'single-use',reasons:[]}
+        : {result:'accepted',run:'rcli1'} });
+    });
+    let reads = 0;
+    await page.route('**/runs/rcli1/events?*', route => route.fulfill({json:{events:[{kind:'activity',seq:1,text:'Reviewing parser'}, {kind:'activity',seq:2,text:'→ command npm test'}]}}));
+    await page.route('**/runs/rcli1', route => route.fulfill({json:{project_id:project, report:'A **clear** recommendation.',
+      run:{id:'rcli1', seq:2, session:`web-direct-${project}`, provider:'codex', mode:'write', patch:true, model:'test-model', task:'Review the parser', status:++reads === 1 ? 'running' : 'succeeded'}}}));
+    const add = async name => {
+      await page.locator('.open-split:visible, .split-add:visible').first().click(); await page.locator(`.split-choices [data-pane=${name}]`).click();
+      const card = page.locator(`[data-cli=${name}]`); await card.waitFor(); return card;
+    };
+    const draft = page.locator('.talk .write textarea').first(); await draft.fill('Keep this Pi draft');
+    const codex = await add('codex'), task = codex.locator('textarea');
+    await task.fill('/');
+    ok('Codex command reference is not the Claude list', await codex.locator('.commands b:text-is("/worktree")').count()===1 && !await codex.locator('.commands b:text-is("/claude-api")').count());
+    await task.fill('/mod'); await task.press('ArrowDown'); await task.press('Enter');
+    await page.locator('.cli-picker').waitFor({timeout:3000}); await page.keyboard.press('Escape');
+    await task.fill('Review the parser'); await codex.locator('.cli-model').click();
+    await page.locator('.cli-picker [data-model="test-model"]').click();
+    await page.locator('.cli-efforts button:text-is("high")').click();
+    await page.locator('.cli-picker .tools button').last().click();
+    ok('the model release stays in the header', await codex.locator('.model-name').textContent()==='test-model 9.7');
+    ok('selecting a model preserves text without a preview', await task.inputValue() === 'Review the parser' && !calls.length);
+    await task.press('Enter');
+    await t.until('Enter starts the checked request', async () => calls.length >= 2);
+    ok('preview includes explicit model and effort', calls[0].model === 'test-model' && calls[0].effort === 'high');
+    ok('Enter sends once without a second button or a stray boolean', calls.length === 2 && calls[0].action === 'preview' && calls[0].write && calls[0].provider === 'codex' && calls[1].action==='start' && !pi.got.length && !await codex.locator('.cli-state button.main').count() && !(await codex.innerText()).includes('false'));
+    await codex.locator('.cli-input .main.stop').waitFor({timeout:3500});
+    ok('CLI and Pi use the same working icon', !!await page.locator('.projs a[href*="/codex/"] .proj-session-dot.spinWork').count());
+    ok('one count and the latest command together while live', await codex.locator('.cli-activity .args').textContent()==='Latest · command npm test' && await codex.locator('.cli-activity .did').textContent()==='Ran 1 command');
+    if (opt.out) await page.screenshot({path:join(opt.out,'cli-live-command.png')});
+    await codex.locator('.cli-input .main.stop').click({timeout:3500});
+    ok('live CLI has a numbered header, one run link and the standard cancel dialog', await page.locator('#ask[open]').isVisible() && await codex.locator('a[href="#/run/rcli1"]').count()===1 && (await codex.locator('h1').innerText()).startsWith('2 · '));
+    await page.locator('#ask button').first().click();
+    await t.until('direct CLI run shows its Markdown answer in place', async () => await codex.locator('.report strong').isVisible());
+    ok('patch review leads to the correct changes', await codex.locator('.cli-changes').getAttribute('href') === '#/run/rcli1/changes');
+    ok('commands collapse like Pi, not raw command lines', await codex.locator('.cli-activity .did').textContent()==='Ran 1 command' && !await codex.locator('.cli-events').isVisible());
+    await codex.locator('.cli-activity button').click({timeout:3500});
+    ok('reported progress and command stay above the finished answer', (await codex.locator('.cli-events pre').allTextContents()).join('|')==='Reviewing parser|→ command npm test');
+    await task.fill('Check again'); await task.press('Enter'); await codex.locator('.cli-state .bad').waitFor();
+    ok('a changed model blocks launch and preserves the continuation draft', calls.length === 3 && calls[1].ticket === 'single-use' && calls[2].previous === 'rcli1' && await task.isEnabled() && await task.inputValue()==='Check again');
+    const claude = await add('claude');
+    const claudeInput = claude.locator('.write textarea');
+    const tty = [], pane = 'b'.repeat(32); let sequence = 0;
+    await page.route('**/api/v1/overview', async r => {
+      const data = await (await r.fetch()).json();
+      await r.fulfill({json:{...data,programs:tty.length ? [{project,program:'claude',reference:pane.slice(0,24)}] : []}});
+    });
+    await page.route('**/projects/*/terminal', route => {
+      const data = route.request().postDataJSON(); tty.push(data);
+      if (['type','paste','resize'].includes(data.action)) sequence++;
+      return route.fulfill({json:{result:'ok',program:'claude',pane,seq:sequence,screen:'Claude Code · Working',cols:80,rows:24,x:1,y:1,cursor:true}});
+    });
+    await claude.getByText('Start Claude Code',{exact:true}).click(); await claude.locator('.xterm').waitFor();
+    await claudeInput.fill('/go'); await claudeInput.dispatchEvent('keydown',{key:'Enter',isComposing:true});
+    ok('IME enter does not choose or send', await claudeInput.inputValue()==='/go' && calls.length===3);
+    await claudeInput.fill('/goal finish this'); await claudeInput.press('Enter');
+    await t.until('native slash command sent to the pane', async () => tty.some(a=>a.pane===pane && a.data==='/goal finish this\r'));
+    ok('no separate Claude worker', calls.length===3 && !await claude.locator('.commands').count());
+    await claudeInput.fill('Check the layout');
+    ok('independent drafts with both CLIs next to Pi', await task.inputValue() === 'Check again' && await draft.inputValue() === 'Keep this Pi draft' && !pi.got.length);
+    if (opt.out) await page.screenshot({path:join(opt.out,'cli-cards.png')});
+    await codex.locator('article button').filter({hasText:'Add to Pi draft'}).click();
+    await t.until('a CLI answer appends to the right draft without sending', async () => (await draft.inputValue()).startsWith('Keep this Pi draft') && (await draft.inputValue()).includes('recommendation') && !pi.got.length);
+    await page.reload(); await codex.locator('.report strong').waitFor(); await claude.waitFor();
+    ok('CLI receipts restore without replaying requests or storing their text', calls.length === 3 && !(await page.evaluate(() => sessionStorage.getItem('oms-cli-threads'))).includes('parser'));
+    await page.unroute('**/projects/*/direct');
+    await claude.locator('.xterm').waitFor({timeout:5000});
+    for (const prompt of ['Inspect this project', 'Explain the change']) {
+      await claudeInput.fill(prompt); await claudeInput.press('Enter');
+      await t.until('messages go to the same Claude while it is busy', async () => tty.some(a=>a.data===prompt+'\r' && a.pane===pane));
+    }
+    ok('only explicit Start checks the plan, not automatic attach', tty.find(a=>a.action==='open')?.check_plan === true && tty.find(a=>a.action==='attach')?.check_plan === false);
+    ok('attach only and no replay', tty.filter(a=>a.action==='open').length===1 && tty.some(a=>a.action==='attach') && tty.filter(a=>a.action==='type').length===3);
+    let starts = 0, previews = 0;
+    await page.route('**/projects/*/direct', route => {
+      const body = route.request().postDataJSON();
+      if (body.action === 'start') starts++;
+      return route.fulfill({json:body.action === 'preview' ? {ticket:'preview',model:'mock',provider:body.write && previews++ ? 'agy' : 'codex'} : {result:'missing'}});
+    });
+    const agy = await add('agy'), prompt = agy.locator('textarea');
+    ok('Antigravity has no mode switch', !await agy.locator('select').count());
+    await prompt.fill('/gener'); await prompt.press('Tab');
+    ok('Tab fills the full CLI command without sending', await prompt.inputValue()==='/generative_ui ' && !await agy.locator('.cli-state button.main').count());
+    await prompt.fill('/sw');
+    ok('Antigravity-specific commands filter in place', await agy.locator('.commands b:text-is("/swarm")').count()===1);
+    await prompt.press('Escape');
+    ok('Escape leaves slash draft intact', !await agy.locator('.commands').count() && await prompt.inputValue()==='/sw');
+    await prompt.fill('Review changes'); await prompt.press('Enter'); await agy.locator('.note.bad').waitFor();
+    ok('another provider cannot take the request', !starts && await prompt.isEnabled() && await prompt.inputValue() === 'Review changes');
+    await agy.locator('.cli-input button.main').evaluate(el => { el.click(); el.click(); });
+    await agy.locator('.note.warn').waitFor();
+    ok('an uncertain start locks the composer', starts === 1 && await prompt.isDisabled());
+    await page.reload(); await agy.locator('.note.warn').waitFor();
+    ok('reloading never retries the start', starts === 1 && await prompt.isDisabled() && !pi.got.length);
+    await page.setViewportSize({width:390,height:780});
+    await t.until('CLI controls fit a mobile pane', () => page.locator('.cli-chat:visible').first().evaluate(el => el.clientWidth > 240 && [...el.querySelectorAll('.cli-head,.cli-input .bar')].every(e => e.scrollWidth <= e.clientWidth + 1)));
+    await page.setViewportSize({width:1440,height:880});
+    const entry = page.locator('.projs a[href^="#/chat/"][href*="/claude/"]');
+    ok('Claude uses the idle session ring', !!await entry.locator('.proj-session-dot.ring').count());
+    ok('CLI is inside the split group only', await entry.count()===1 && await entry.evaluate(a=>!!a.closest('.split-group')));
+    await entry.click({timeout:5000});
+    await page.locator('.split-tool.chosen [data-cli=claude] .xterm').waitFor({timeout:5000});
+    ok('one Claude sidebar item', !await page.locator('.projs a[href$="/claude"][href^="#/cli/"]').count() && starts===1 && !pi.got.length);
+    if (opt.out) await page.screenshot({path:join(opt.out,'cli-sidebar.png')});
+    await entry.hover(); await entry.locator('..').locator('.session-more').click({timeout:3000});
+    await page.locator('#desk .session-options').getByText('Close session',{exact:true}).click({timeout:3000});
+    await t.until('sidebar close removes only Claude', async () => !await entry.count() && !await claude.count() && await codex.isVisible() && await agy.isVisible());
+    await page.reload(); await agy.locator('.note.warn').waitFor();
+    ok('closed chat remains closed after reload', !await entry.count() && !await claude.count());
+    await add('claude'); await claude.locator('.xterm').waitFor({timeout:5000});
+    ok('reopen attaches and never resends', tty.filter(a=>a.action==='open').length===1 && tty.filter(a=>a.action==='type').length===3 && starts===1);
     return [home, f];
   },
 
@@ -4990,6 +5401,88 @@ esac
     return [home];
   },
 
+  /// Claude Code is opened by the real server here: its answer to `open` has no size of the screen.
+  async claudeOpen(browser) {
+    const home = new Home({ terminal: true }), root = home.repo("shop"), claude = join(home.dir, "bin", "claude"), probe = join(home.dir, "probe");
+    mkdirSync(probe); symlinkSync(join(REPO, "tests/fake/provider.sh"), join(probe, "claude")); rmSync(claude);
+    writeFileSync(claude, `#!/bin/bash\nif [ "$#" = 0 ] && [ -t 0 ]; then echo "interactive claude"; while IFS= read -r line; do echo "got: $line"; done; exit; fi\nexec "$HOME/probe/claude" "$@"\n`, { mode: 0o755 });
+    home.oms(root, "run", "hello", "--provider", "codex"); home.oms(root, "status", "--json");
+    const code = await home.up("--terminal"), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t, id = (await t.api("/projects")).projects[0].id;
+    await t.go(`#/cli/${id}/claude`);
+    await page.getByRole("button", { name: "Start Claude Code" }).click();
+    const screen = page.locator("main .native-shell");
+    await t.until("the terminal answers", async () => /interactive claude|Invalid/.test(await screen.innerText()));
+    ok("Claude Code that the real server opens is shown", (await screen.innerText()).includes("interactive claude"), await screen.innerText());
+    await page.reload(); await sleep(1500);
+    ok("… and again after a reload", (await screen.innerText()).includes("interactive claude"), await screen.innerText());
+    await t.go(`#/chat/${id}/claude`); const say = page.locator("main textarea[data-key=say]"); await say.fill("look at it"); await say.press("Enter"); await sleep(1500);
+    const chat = await page.locator("main").innerText();
+    ok("… and a message from the chat reaches it", chat.includes("got: look at it"), chat);
+    // The stand-in asks for no bracketed paste: two lines would be two messages.
+    await say.fill("one\ntwo"); await say.press("Enter"); await t.until("the chat says why", async () => (await page.locator("main .cli-state").innerText()).includes("tmux 3.7"));
+    ok("… and two lines that cannot be sent stay in the box", await say.inputValue() === "one\ntwo" && !(await page.locator("main").innerText()).includes("got: one"));
+    return [home];
+  },
+
+  /// A chat with a CLI goes on after a run that was stopped, and after an answer that was lost.
+  async cliAgain(browser) {
+    const home = new Home({ terminal: true }), root = home.repo("shop"), codex = join(home.dir, "bin", "codex"), probe = join(home.dir, "probe");
+    mkdirSync(probe); symlinkSync(join(REPO, "tests/fake/provider.sh"), join(probe, "codex")); rmSync(codex);
+    writeFileSync(codex, `#!/bin/bash\n[ "$1" = exec ] || exec "$HOME/probe/codex" "$@"\ntask=$(cat); printf %s "$task" >"$HOME/asked"\ncase $task in *WAIT*) echo '{"type":"thread.started","thread_id":"s-codex"}'; sleep 60; exit ;; *SLOWLY*) sleep 4 ;; esac\nprintf hello | "$HOME/probe/codex" "$@"\n`, { mode: 0o755 });
+    home.oms(root, "status", "--json"); home.oms(root, "run", "hello", "--provider", "codex");
+    const code = await home.up("--terminal"), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t, id = (await t.api("/projects")).projects[0].id;
+    await t.go(`#/chat/${id}/codex`);
+    const say = page.locator("main textarea[data-key=say]"), state = page.locator("main .cli-state"), stop = page.locator("main .cli-input .stop");
+    const ask = async (words) => { await say.fill(words); await say.press("Enter"); };
+    const ended = (n) => t.until(`answer ${n} is there`, async () => await page.locator("main .cli-log article > button:text-is('Share on board')").count() === n, 20_000);
+    await ask("first question"); await ended(1);
+    await ask("WAIT"); await stop.waitFor(); await stop.click(); await page.locator("dialog[open] button").last().click(); await stop.waitFor({ state: "detached" });
+    ok("a stopped run says where the next message goes on", (await state.innerText()).includes("continues from the last finished answer"), await state.innerText());
+    await ask("third question"); await t.until("the third question is asked", async () => readFileSync(join(home.dir, "asked"), "utf8").includes("third question"));
+    ok("… and the next run knows the first question", readFileSync(join(home.dir, "asked"), "utf8").includes("first question"), readFileSync(join(home.dir, "asked"), "utf8").slice(-600));
+    await t.until("the third run ends", async () => !await stop.count() && !await say.isDisabled());
+    let reads = 0; t.quiet = true; await page.route("**/api/v1/runs/*", (r) => reads++ === 1 ? r.abort() : r.continue());
+    const before = await page.locator("main .cli-log article > button").count();
+    await ask("SLOWLY"); await sleep(12_000);
+    ok("one lost answer does not end the chat", await page.locator("main .cli-log article > button").count() === before + 1 && !(await state.innerText()).includes("cannot be reached"), `${reads} reads, ${await state.innerText()}`);
+    return [home];
+  },
+
+  /// A sign-in and a question to a CLI outlive one answer that is lost.
+  async lostCli(browser) {
+    const home = new Home({ terminal: true }), root = home.repo("shop"); home.oms(root, "status", "--json"); home.oms(root, "run", "hello", "--provider", "codex");
+    const code = await home.up("--terminal"), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t, id = (await t.api("/projects")).projects[0].id; t.quiet = true;
+    await t.go(`#/chat/${id}/codex`);
+    const say = page.locator("main textarea[data-key=say]"), state = page.locator("main .cli-state"), log = page.locator("main .cli-log");
+    const ask = async (words, n) => { await say.fill(words); await say.press("Enter"); if (n) await t.until(`answer ${n}`, async () => await log.getByRole("button", { name: "Share on board" }).count() === n && !await say.isDisabled(), 20_000); };
+    for (let i = 1; i <= 9; i++) { await ask(`question ${i}`, Math.min(i, 8)); if (i === 7) ok("seven questions need no word about earlier ones", !await log.getByText("The last 8 questions").count()); await t.until("the question is there", async () => (await log.innerText()).includes(`question ${i}`)); await t.until("the run ended", async () => !await say.isDisabled()); }
+    ok("where the first question is gone, the page says where it is", !(await log.innerText()).includes("question 1\n") && await log.getByRole("link", { name: "Earlier runs" }).getAttribute("href", { timeout: 1000 }).catch(() => null) === `#/project/${id}`);
+    await page.route("**/direct", (r) => r.request().postDataJSON().action === "start" ? r.abort() : r.continue());
+    await ask("lost question"); await state.getByRole("button", { name: "Continue this chat" }).click({ timeout: 6000 }).catch(() => {});
+    await page.unroute("**/direct");
+    await t.until("the chat goes on after a lost start", async () => !await say.isDisabled() && (await log.innerText()).includes("question 9"));
+    ok("… with the question still in the box", await say.inputValue() === "lost question", await say.inputValue());
+    const leaves = () => page.evaluate(() => dispatchEvent(new Event("beforeunload", { cancelable: true })));
+    ok("… and the browser asks before that goes with the page", !await leaves());
+    await say.fill(""); ok("with nothing written it does not ask", await leaves());
+    let looks = 0, lose = false, pending = true;
+    await page.route("**/api/v1/pi/login", (r) => { const { provider } = r.request().postDataJSON(); if (provider === "pending") looks++; return lose && looks === 2 ? r.abort() : r.fulfill({ json: { pending: provider === "pending" ? pending && lose : true } }); });
+    await page.route("**/api/v1/pi/sign-ins", (r) => r.fulfill({ json: { api_provider: "anthropic", shared: "empty", key_providers: [["anthropic", "Anthropic Console"]], console: "not_ready", key_slots: { anthropic: ["api_key"] }, console_allowed: true, states: { anthropic: "not_ready", "openai-codex": lose ? "oauth" : "not_ready", "google-ai-ultra": "not_ready" } } }));
+    await page.route("**/api/v1/projects/*/open", (r) => r.fulfill({ status: 409, json: { error: { kind: "conflict", message: "paid use is not allowed here" } } }));
+    await t.go("#/"); await page.locator(".home > header").getByRole("button", { name: "Accounts" }).click();
+    const dialog = page.locator("#desk:modal"), paid = dialog.getByRole("button", { name: "New paid API session" });
+    await dialog.getByRole("combobox", { name: "Project" }).selectOption({ index: 1 }); await paid.click();
+    await t.until("a refused paid session says why", async () => (await dialog.innerText()).includes("paid use is not allowed here"));
+    ok("… and the choice can be changed at once", await paid.isEnabled());
+    await page.clock.install(); lose = true; await dialog.locator(".desk-list > div").filter({ hasText: "ChatGPT" }).getByRole("button", { name: "Sign in" }).click(); await dialog.getByText("Waiting for approval").waitFor();
+    await page.clock.runFor(10_100); await t.until("a look is lost", async () => (await dialog.innerText()).includes("Checking again"));
+    pending = false; await page.clock.runFor(10_100); await t.until("the sign-in is seen after a lost look", async () => (await dialog.innerText()).includes("1 of 3 accounts connected"));
+    pending = true; await dialog.locator(".desk-list > div").filter({ hasText: "Google" }).getByRole("button", { name: "Sign in" }).click(); await dialog.getByText("Waiting for approval").waitFor();
+    for (let i = 0; i < 34; i++) { await page.clock.runFor(10_100); await sleep(30); }
+    ok("when it no longer looks, it says so", (await dialog.innerText()).includes("No longer checking"), await dialog.innerText());
+    return [home];
+  },
+
   /// What Tab reaches is in view as a whole. Firefox by itself leaves a row where a part of it shows.
   async tabbedRows(browser) {
     const { home, ids } = seeded(); for (let i = 0; i < 16; i++) home.copy(ids.patch, `rtab${i}`, { task: `Change number ${i}` });
@@ -5008,6 +5501,24 @@ esac
     await page.mouse.move(x + 40, from + 8); await page.mouse.down(); await sleep(150); ok('and a press moves nothing', await top() === from, `${from} ${await top()}`); await page.mouse.move(2, 2); await page.mouse.up();
     return [home];
   },
+
+  /// A chat with a CLI goes on after a login that ran out, as after a restart of the server. A logout ends it.
+  async chatLogin(browser) {
+    const home = new Home({ terminal: true }), root = home.repo("shop"); home.oms(root, "status", "--json"); home.oms(root, "run", "hello", "--provider", "codex");
+    const code = await home.up("--terminal"), t = await Tab.open(browser, `http://127.0.0.1:${home.port}`, code), { page } = t, id = (await t.api("/projects")).projects[0].id; t.quiet = true;
+    const say = page.locator("main textarea[data-key=say]"), log = page.locator("main .cli-log"), door = page.getByLabel("Login code");
+    const again = async () => { await door.waitFor(); await door.fill(home.code("--control", "--terminal")); await door.press("Enter"); await door.waitFor({ state: "detached" }); await t.go(`#/chat/${id}/codex`); await sleep(1500); };
+    await t.go(`#/chat/${id}/codex`); await say.fill("first question"); await say.press("Enter");
+    await t.until("the answer is there", async () => await log.getByRole("button", { name: "Share on board" }).count() === 1 && !await say.isDisabled(), 20_000);
+    await say.fill("half a thought"); await page.context().clearCookies(); await again();
+    ok("a chat is there after a login that ran out", (await log.innerText()).includes("first question"), await log.innerText());
+    ok("… with what was being written", await say.inputValue() === "half a thought", await say.inputValue());
+    await page.reload(); await sleep(1500); ok("… and after a reload", (await log.innerText()).includes("first question"), await log.innerText());
+    await page.evaluate(() => [...document.querySelectorAll("button")].find((b) => b.textContent === "Log out").click()); await again();
+    ok("a logout ends it", !(await log.innerText()).includes("first question") && !await say.inputValue(), await log.innerText());
+    return [home];
+  },
+
 
   /// Small things that only a look at the windows showed.
   async windowLines(browser) {
@@ -5151,7 +5662,7 @@ esac
     tool = grid.locator('[data-tool=terminal]');
     await pin.click(); await chats.first().locator('.write textarea').click();
     await page.keyboard.press('Control+Backquote');
-    await t.until('temporary terminal belongs to the selected chat', async () => await tool.locator('.share-screen:enabled').count() === 1 && (await tool.locator('.shell-owner').textContent()).includes(names[0]));
+    await t.until('temporary terminal belongs to the selected chat', async () => await tool.locator('.xterm').isVisible() && await tool.locator('.share-screen:enabled').count() === 1 && (await tool.locator('.shell-owner').textContent()).includes(names[0]));
     await chats.first().locator('.write textarea').click();
     await page.keyboard.press('Control+Backquote');
     await t.until('returning to the same temporary terminal keeps it open', async () => await tool.locator('.term-view').isVisible() && await tool.evaluate(el => el.classList.contains('chosen')));
@@ -5186,7 +5697,7 @@ esac
     await t.until('same shortcut closes the terminal', async () => !await tool.count());
     await grid.locator('.split-pane[data-session=s-team-5] .split-remove').click();
     await grid.locator('.split-add').click();
-    await page.locator('.split-choices button:not(.search-chats)').first().click();
+    await page.locator('.split-choices [data-pane=terminal]').click();
     await t.until('terminal opens beside five chats only by request', async () => await tool.locator('.term-view').isVisible() && await chats.count() === 5 && terminal.includes('view'));
     if (opt.out) await page.screenshot({ path: join(opt.out, 'split-terminal.png') });
     const returnTo = page.url().slice(page.url().indexOf('#'));
@@ -5196,7 +5707,12 @@ esac
     await t.go(returnTo);
     await t.until('split restores the existing terminal with five chats, never launching a shell', async () =>
       await tool.locator('.xterm').isVisible() && await chats.count() === 5 && terminal[0] === 'shells' && terminal.includes('view') && !terminal.includes('open'));
-    await tool.locator('.dismiss').click();
+    terminal.length = 0;
+    await page.reload();
+    await t.until('five-chat reload resumes the shell without a launch', async () => await tool.locator('.xterm').isVisible() && terminal.includes('view') && !terminal.includes('open'));
+    await page.route('**/projects/*/terminal', r => r.fulfill({ json:{ result:'ok', shells:[] } }));
+    await page.reload();
+    await t.until('after a server restart no empty terminal takes up a tile', async () => await chats.count() === 5 && await boardPane.isVisible() && !await tool.count());
     await boardPane.locator('.dismiss').click();
     await boardPane.waitFor({state:'detached'});
     await t.go(`#/project/${project}`);
@@ -5776,8 +6292,16 @@ esac
     await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
     const files = [['점수.csv', 'csv', '이름,값\n가,1\n나,2'], ['물.xyz', 'xyz', '3\nwater\nO 0 0 0\nH 0.9572 0 0\nH -0.24 0.9266 0'], ['파동.js', 'js', '(x)'], ['빈.html', 'html', '<p></p>']]
       .map(([name, kind, text], i) => ({ id: `${i + 1}`.repeat(32), name, kind, text, size: text.length, artifact: true }));
-    await page.route('**/api/v1/report', (route) => { const { id } = route.request().postDataJSON(); const { name, kind, text } = files.find((x) => x.id === id); return route.fulfill({ json: { name, kind, text } }); });
-    pi.say('assistant', '보고서입니다.', { files: files.map(({ text, ...x }) => x) });
+    if (opt.socket) {
+      // Socket entries cannot supply file handles. OMS resolves links in the project.
+      const dir = join(pi.row.directory, 'artifacts');
+      mkdirSync(dir, { recursive: true });
+      for (const { name, text } of files) writeFileSync(join(dir, name), text);
+      pi.say('assistant', '보고서입니다. ' + files.map(({ name }) => `[${name}](artifacts/${name})`).join(' '));
+    } else {
+      await page.route('**/api/v1/report', (route) => { const { id } = route.request().postDataJSON(); const { name, kind, text } = files.find((x) => x.id === id); return route.fulfill({ json: { name, kind, text } }); });
+      pi.say('assistant', '보고서입니다.', { files: files.map(({ text, ...x }) => x) });
+    }
     await page.reload(); await t.says('보고서입니다.');
     for (const { name } of files) {
       await page.locator('.entries button.preview').filter({ hasText: name }).click();
@@ -5810,7 +6334,7 @@ esac
     await page.evaluate(() => localStorage.setItem('oms-appearance', JSON.stringify({ lang: 'ko' })));
     pi.put({ state: 'working', compacting: 'manual', context: { used: 87500, window: 100000 } });
     await page.reload(); await t.says('Which file is it?');
-    ok('manual compaction in Korean', (await t.main()).includes('수동 요청'));
+    ok('manual compaction only in the Korean header', (await page.locator('.talk .standing').getAttribute('title')).includes('수동 요청') && (await t.main()).split('컨텍스트 압축 중').length === 2 && !(await t.main()).includes('대기열 편집'));
     const menu = page.locator('.talk .down');
     await menu.click();
     const details = page.locator('#about .about-info summary');
@@ -5886,7 +6410,12 @@ esac
     // A failed download is told in the pane that shows the report.
     await page.route('**/api/v1/report', (route) => route.request().postDataJSON().download ? route.fulfill({ json: {} })
       : route.fulfill({ json: { name: 'note.csv', kind: 'csv', text: `${'a,'.repeat(40)}b\n${`${'1,'.repeat(40)}2\n`.repeat(100)}` } }));
-    a.say('assistant', 'A table.', { files: [{ id: 'f'.repeat(32), name: 'note.csv', kind: 'csv', size: 7, artifact: true }] });
+    if (opt.socket) {
+      const dir = join(a.row.directory, 'artifacts');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'note.csv'), 'a,b\n1,2');
+      a.say('assistant', 'A table. [note.csv](artifacts/note.csv)');
+    } else a.say('assistant', 'A table.', { files: [{ id: 'f'.repeat(32), name: 'note.csv', kind: 'csv', size: 7, artifact: true }] });
     await page.locator('.entries button.preview').first().click();
     const viewer = page.locator('.split-tool[data-tool=viewer]');
     await viewer.locator('.report-content td').first().waitFor();
@@ -7424,10 +7953,13 @@ esac
     const original = await box.inputValue();
     await t.go(`#/run/${ids.asked}`); await page.click('button:text-is("Follow up in Pi")');
     await t.until('revisiting an edited follow-up does not append the same prefix', async () => await box.inputValue() === original && !pi.got.length);
+    await t.go(`#/project/${(await t.api('/projects')).projects.find((p) => p.root === one)?.id}`);
+    await wordsUnderMouse(t, 'head of the runs', page.locator('.journal .group > summary:has-text("failed")').first());
     // Words for another run come after those that stand there.
     await t.go(`#/run/${ids.patch}/changes`);
     await t.until("a part can be revised", async () => (await page.locator(".revise:visible").count()) > 0);
     await t.look("revise");
+    await wordsUnderMouse(t, 'Revise', page.locator('.revise:visible').first());
     await page.locator(".revise").first().click();
     await t.until("both stand there", async () => /^Follow up on run .*what of b\.txt\?\n\nRevise file 1 of the patch of run \S+?(, tree \w+)?, @@ -\d\S* \+\d\S* @@: $/.test(await box.inputValue()));
     ok("the end of a long text is in view", await box.evaluate((e) => e.scrollHeight - e.clientHeight - e.scrollTop < 2));
@@ -7603,17 +8135,19 @@ esac
     const added = page.locator(".write .added img");
     await paste(3000, 1500);
     await t.until("a picture that is pasted is added", async () => (await added.count()) === 1);
+    await added.first().evaluate((i) => i.decode());
+    ok('image alone adds no instruction and cannot be sent', !await page.locator('.write textarea').inputValue() && !(await page.locator('.write .word').innerText()).trim() && await page.locator('.write button.main').getAttribute('aria-disabled') === 'true');
     // It is asked for once it is in sight: decode() before that is refused.
     await t.until("and drawn", () => added.first().evaluate((i) => i.naturalWidth > 0));
     ok("and made as small as a model looks at", (await added.first().evaluate((i) => `${i.naturalWidth} ${i.naturalHeight}`)) === "2000 1000");
     ok("words that come with a picture of them stay words", await paste(10, 10, "a table"));
     pi.put({ state: "working", compacting: "threshold" });
-    await t.until("the queue is offered", async () => (await t.main()).includes("Compacting"));
+    await page.locator('.talk .standing .compressCtx').waitFor();
     await paste(20, 20);
     await t.until("a picture that the queue cannot take is refused in words", async () => (await page.locator(".write").innerText()).includes("files cannot wait in the queue"));
     ok("and not added", await added.count() === 1);
     pi.put({ state: "idle", compacting: undefined });
-    await t.until("the queue is gone", async () => !(await t.main()).includes("Compacting"));
+    await page.locator('.talk .standing .compressCtx').waitFor({state:'detached'});
     // A photo that says where it was taken.
     const photo = Buffer.from(await page.evaluate(() => new Promise((r) => { const c = Object.assign(document.createElement("canvas"), { width: 80, height: 60 }); c.getContext("2d").fillRect(0, 0, 9, 9); c.toBlob(async (b) => r([...new Uint8Array(await b.arrayBuffer())]), "image/jpeg"); })));
     const place = Buffer.from("Exif\0\0MM\0*\0\0\0\x08\0\0GPS here");
@@ -8274,24 +8808,7 @@ esac
     let inactive = false;
     await page.evaluate(() => localStorage.setItem('oms-side', JSON.stringify({ width: 200 })));
     await t.go('#/');
-    for (const colorScheme of ['dark', 'light']) {
-      await page.emulateMedia({ colorScheme });
-      await page.locator('button.quick-open').hover();
-      await t.until(`coloured words of a button stay readable under the mouse (${colorScheme})`, () => page.locator('button.quick-open').evaluate(el => {
-        const g = document.createElement('canvas').getContext('2d'), probe = el.ownerDocument.createElement('i');
-        const light = color => {
-          g.fillStyle = color; g.fillRect(0, 0, 1, 1);
-          const [r, gr, b] = [...g.getImageData(0, 0, 1, 1).data].map(v => (v /= 255) <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
-          return .2126 * r + .7152 * gr + .0722 * b + .05;
-        };
-        el.append(probe);
-        const ground = light(getComputedStyle(el).backgroundColor), words = ['--dim', '--accent', '--good', '--bad', '--warn'].map(name => { probe.style.color = `var(${name})`; return light(getComputedStyle(probe).color); });
-        probe.remove();
-        return el.matches(':hover') && words.every(word => Math.max(word, ground) / Math.min(word, ground) >= 4.5);
-      }));
-    }
-    await page.emulateMedia({ colorScheme: null });
-    await page.mouse.move(0, 0);
+    await wordsUnderMouse(t, 'quick switch', page.locator('button.quick-open'), ['--dim', '--accent', '--good', '--bad', '--warn']);
     await page.route('**/api/v1/overview', async route => {
       const response = await route.fetch(), json = await response.json();
       const bare = { ...json.projects[0], waiting: 0, pinned: false, now: { ...json.projects[0].now, counts: { running: 0, waiting: 0 }, sessions: [] } };
@@ -8746,6 +9263,7 @@ esac
       if (/\/projects\/[^/]+\/terminal$/.test(new URL(req.url()).pathname) && req.postDataJSON()?.action === "shells") lists++;
     });
     const all = (await t.api("/projects")).projects;
+    if (terminalOn) await page.route('**/projects/*/terminal', r => r.fulfill({ json: { result:'ok', shells:[{ slot:1, pane:'a'.repeat(32), seq:1 }] } }));
     const alpha = all.find((p) => p.root === one).id;
     const ids = ["s-a1", "s-a2", "s-b1"];
     for (const [i, directory] of [one, one, two].entries()) {
@@ -8923,6 +9441,7 @@ esac
     await visit(0, null);
     await visit(1, "agents");
     await page.keyboard.press("Escape");
+    await page.locator('[data-tool=agents]').waitFor({ state:'detached', timeout:4000 });
     await visit(1, null, true);
     // Independent browser preferences, without opening a terminal or sending the draft.
     await draft.fill("Font size draft");
@@ -9463,16 +9982,12 @@ esac
       ok("reopening reuses the first shell with no additional launches",
         calls[0] === "shells" && calls.includes("view") && !calls.includes("open") && tracked.length === 2, calls.join());
 
-      // Automatic project panel restore (wide reload) must only list, with no start or view.
+      // Reload may resume the same live shell, never launch a replacement.
       calls.length = 0;
       await page.reload();
       await t.says("Which file is it?");
-      await t.until("wide reload restores the terminal tab and lists shells without connecting", async () =>
-        (await shell(1).count()) === 1
-        && (await shell(2).count()) === 1
-        && (await page.locator(".term-welcome").count()) === 1
-        && (await page.locator(".term-welcome").innerText()).includes("Choose a shell above"));
-      ok("automatic restore only lists shells", calls.slice(calls.indexOf("shells")).join() === "shells" && !(await term.count()) && !calls.includes("open"), calls.join());
+      await t.until('reload returns to the same live shell', async () => await shell(1).getAttribute('aria-pressed') === 'true' && await shell(2).count() === 1 && (await screen()).includes('H3'));
+      ok('reload never starts or types', calls.includes('shells') && calls.includes('view') && !calls.some(a => ['open','type','paste'].includes(a)), calls.join());
 
       // /terminal also reuses the first live shell directly without a second click.
       await page.locator(".console .dismiss").click();
@@ -9814,8 +10329,8 @@ async function run(names) {
     for (const t of tabs) {
       t.quiet = true;
       // Finish in-flight mock responses before closing their request context.
-      await t.page.unrouteAll({ behavior: 'wait' });
-      await t.context.close();
+      await t.page?.unrouteAll({ behavior: 'wait' });
+      await t.context?.close();
     }
     f?.close();
     await home?.down();

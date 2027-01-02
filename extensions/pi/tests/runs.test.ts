@@ -657,7 +657,7 @@ run("a run that an aborted call had joined goes along in a handoff and reports t
 		return { cancelled: false };
 	};
 	await r.command("handoff");
-	assert.match(brief, new RegExp(`Still working; their results will arrive here as messages:\\n- ${id} ask`));
+	assert.match(brief, new RegExp(`Pending delivery; results will arrive here as messages:\\n- ${id} ask`));
 	writeFileSync(join(r.home, "open"), "");
 	await until("its end", () => r.status.at(-1) === undefined);
 	await new Promise((done) => setTimeout(done, 700));

@@ -391,6 +391,9 @@ impl Manager {
                     run.started_at = run.started_at.or(Some(crate::now()));
                     run.provider = Some(choice.provider.clone());
                     run.model = Some(choice.model.id.clone());
+                    run.model_version.clone_from(&choice.model.alias_version);
+                    run.context_input = None;
+                    run.context_window = choice.model.context_window;
                     run.endpoint.clone_from(&choice.model.endpoint);
                     run.local_config.clone_from(&local_config);
                     run.effort = choice.effort.clone();

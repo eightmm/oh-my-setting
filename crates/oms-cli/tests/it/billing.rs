@@ -4384,6 +4384,12 @@ fn a_scoped_spec_selects_the_live_middle_model_without_overriding_a_request() {
         assert_eq!(choice["model"]["id"], model, "{plan}");
         assert_eq!(choice["effort"], effort, "{plan}");
     }
+    // Missing extreme levels should not turn quality-first into the lowest
+    // reasoning level, or a quick lookup into a deep one.
+    for (profile, preference) in [("deep", "balanced"), ("fast", "quality-first")] {
+        let plan = c.call("route.resolve", json!({"action":"ask", "profile":profile, "provider":"codex", "model":"gpt-9-sol", "requirements":{"preference":preference}, "task":"same task", "cwd":rig.repo})).unwrap();
+        assert_eq!(plan["choices"][0]["effort"], "medium", "{plan}");
+    }
     for action in ["delegate", "review"] {
         let plan = c
             .call(

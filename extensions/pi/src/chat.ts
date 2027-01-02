@@ -236,9 +236,18 @@ export function page(session: Session, { before, after, limit = GIVEN }: { befor
 	return { entries: entries.reverse(), more, reset: !found && (before ?? after) !== undefined };
 }
 
+const IDLE_COMPACT = "oms-idle-compact";
+export function idleCompaction(pi: ExtensionAPI, ctx: ExtensionContext, set?: boolean): boolean {
+	const last = ctx.sessionManager.getEntries().findLast((e) => e.type === "custom" && e.customType === IDLE_COMPACT);
+	const enabled = !last || (last.type === "custom" && last.data === true);
+	if (set !== undefined && set !== enabled) pi.appendEntry(IDLE_COMPACT, set);
+	return set ?? enabled;
+}
+
 export interface ChatHost {
 	reload?(current: () => boolean): void;
 	working?(session: string): boolean;
+	interruptible?(): boolean;
 	questions?: Questions;
 	/** The session that is open; none while Pi leaves it. */
 	session(): string | undefined;
@@ -348,6 +357,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	let asks: { kind: string; title: string } | null = null;
 	/** The answer that is being written, and the calls at work. */
 	let live: Message | undefined;
+	let thinking = false;
 	const tools = new Map<string, { name: string; args: unknown }>();
 	let pane: string | null = null;
 	let told = "";
@@ -507,6 +517,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			confirmation: confirmation(ctx),
 			...page(ctx.sessionManager, { before: at("before"), after: at("after"), limit }),
 			live: said ? cut(said, SAID, true) : null,
+			thinking: (live?.role === "assistant" && thinking && !tools.size) || undefined,
 			tools: [...tools].slice(-GIVEN).map(([id, call]) => ({ id, name: call.name, args: args(call.args) })),
 		};
 	}
@@ -523,7 +534,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		if (!idle(ctx) || host.working?.(session)) return error("failed", "Wait for Pi, queued messages, agents and goals to finish first.");
 		if (ask.op === "reload") {
 			if (!host.reload || ctx.mode !== "tui") return error("unsupported", "Reload needs an interactive Pi terminal.");
-			if (ctx.ui.getEditorText() || pending.length || compacting) return error("failed", "Wait for Pi to finish and clear its terminal draft before reloading.");
+			if (ctx.ui.getEditorText() || pending.length || compacting || host.interruptible?.() === false) return error("failed", "Wait for Pi to finish and clear its terminal draft before reloading.");
 			return { v: 1, accepted: "reload" };
 		}
 		if (typeof ctx.shutdown !== "function") return error("unsupported", "This Pi cannot shut down from the web.");
@@ -700,7 +711,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			if (ask.boot !== self.boot || ask.turn !== self.turn) return error("elsewhere", "Turn changed. Reopen the queue.");
 			if (ask.rows != null) {
 				const rows = ask.rows;
-				if (ask.version !== version || !Array.isArray(rows) || rows.length > 8 || rows.some((s) => !isText(s, 4096) || /^[!/]/.test(s.trim()))) return error("unsupported", "Queue changed or invalid. Reopen it.");
+				if (ask.version !== version || !Array.isArray(rows) || rows.length > 8 || rows.some((s) => !isText(s, TEXT) || /^[!/]/.test(s.trim())) || rows.reduce((n, s) => n + Buffer.byteLength(s), 0) > TEXT) return error("unsupported", "Queue changed or invalid. Reopen it.");
 				const state = doing(here);
 				const during = compacting && !prompting && !host.busy() && !choosing && !here.signal?.aborted;
 				if (rows.length && (!here.model || !(during || (state.state === "working" && running)))) return error("unsupported", "Add or edit follow-ups during a working turn or compaction.");
@@ -770,7 +781,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			let said: object | undefined;
 			try {
 				const request = JSON.parse(text);
-				if (size > LINE && !isSend(request?.op)) return void socket.destroy();
+				if (size > LINE && !isSend(request?.op) && request?.op !== "queue") return void socket.destroy();
 				said = await answer(request, () => gone);
 				if (said && "accepted" in said && said.accepted === "reload" && !gone) {
 					// Let the reply leave first. The command checks this same turn again before reloading.
@@ -835,7 +846,44 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		}
 	}
 
+	// At most two checks and one attempt per successful reply. No polling or retries.
+	let quiet: NodeJS.Timeout | undefined;
+	function cancelQuiet() {
+		clearTimeout(quiet);
+		quiet = undefined;
+	}
+	function afterReply(ctx: ExtensionContext) {
+		cancelQuiet();
+		const model = ctx.model, leaf = ctx.sessionManager.getLeafId();
+		if (!model || !leaf || !here || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return;
+		const minute = 60_000, due = Date.now() + 60 * minute;
+		const check = (early: boolean) => {
+			quiet = undefined;
+			try {
+				if (!here || host.session() !== session || ctx.sessionManager.getSessionId() !== session || ctx.sessionManager.getLeafId() !== leaf
+					|| ctx.model !== model || running || starting || prompting || compacting || pending.length || armed || tools.size
+					|| host.working?.(session) || host.interruptible?.() === false || !idle(ctx) || ctx.ui.getEditorText()
+					|| pi.getSettings().compaction?.enabled === false || !idleCompaction(pi, ctx)) return;
+				const billing = inspect(ctx)?.billing;
+				if ((billing !== "verified_subscription" && billing !== "local") || ctx.modelRegistry.hasConfiguredAuth(model) !== true) return;
+				const usage = ctx.getContextUsage();
+				if (!usage || usage.tokens === null || !Number.isSafeInteger(usage.tokens) || !Number.isSafeInteger(usage.contextWindow)
+					|| usage.contextWindow <= 0 || usage.tokens < Math.max(32_000, usage.contextWindow / 2)) return;
+				const remaining = due - Date.now();
+				if (early && remaining > 0 && usage.tokens < usage.contextWindow * 0.75) {
+					quiet = setTimeout(check, Math.min(remaining, 50 * minute), false).unref();
+					return;
+				}
+				ctx.compact({ onError: (error) => {
+					if (here && host.session() === session) ctx.ui.notify(`Idle compaction failed: ${error.message}`, "warning");
+				} });
+			} catch { /* Missing settings, auth or context are never permission to run. */ }
+		};
+		quiet = setTimeout(check, 10 * minute, true).unref();
+	}
+	pi.on("model_select", cancelQuiet);
 	pi.on("session_start", (_event, ctx) => {
+		cancelQuiet();
 		here = ctx;
 		session = ctx.sessionManager.getSessionId();
 		if (ctx.mode !== "tui" && ctx.mode !== "rpc") return;
@@ -843,6 +891,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		listen();
 	});
 	pi.on("session_shutdown", ({ reason }, ctx) => {
+		cancelQuiet();
 		// After /reload the same session goes on.
 		if (here && reason !== "reload") {
 			look(ctx);
@@ -866,6 +915,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 
 	// The other handlers of OMS have let it pass; an extension loaded later can still take or change it.
 	pi.on("input", async (event) => {
+		cancelQuiet();
 		const m = event.source === "extension" ? mine().findLast((m) => m.passed === undefined && m.text === event.text) : undefined;
 		if (m) {
 			// Pi 1.10 would begin a run in the session that it has left.
@@ -887,9 +937,10 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		}
 		return undefined;
 	});
-	pi.on("session_before_tree", () => { starting = false; });
+	pi.on("session_before_tree", () => { cancelQuiet(); starting = false; });
 	let beforeTurn = false;
 	pi.on("session_before_compact", ({ reason }) => {
+		cancelQuiet();
 		beforeTurn = starting && !running && reason !== "manual";
 		starting = false;
 		compacting = reason;
@@ -907,6 +958,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	});
 	// Not `agent_start`, which comes again for each retry.
 	pi.on("before_agent_start", async (event) => {
+		cancelQuiet();
 		// An extension loaded later held the message until Pi had left the session. Nothing can stop
 		// that run any more, so it is not begun: Pi waits nowhere for a prompt that an extension gave
 		// it. For one that was typed it does, and would read no other.
@@ -926,12 +978,15 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	pi.on("message_start", ({ message }, ctx) => {
 		if (message.role === "assistant") {
 			live = message;
+			thinking = false;
 			look(ctx);
 			for (const m of mine()) if (m.state === "delivered") set(m, "begun");
 		}
 		self.rev++;
 	});
-	pi.on("message_update", ({ message }) => {
+	pi.on("message_update", ({ message, assistantMessageEvent }) => {
+		// Forward only the phase, never the reasoning block or its deltas.
+		thinking = assistantMessageEvent?.type === "thinking_start" || assistantMessageEvent?.type === "thinking_delta";
 		live = message;
 		self.rev++;
 	});
@@ -999,7 +1054,11 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		look(ctx, true);
 		if (!event.aborted) void push?.notify();
 		if (event.aborted || !finished) armed = undefined;
-		else drain();
+		else {
+			drain();
+			afterReply(ctx);
+		}
+		finished = false;
 		running = false;
 		live = undefined;
 		tools.clear();

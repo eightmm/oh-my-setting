@@ -196,6 +196,269 @@ pub fn events(row: &Value) -> Vec<Event> {
     }
 }
 
+/// Built-ins reviewed against Pi's builtinProviders().auth.apiKey.login. Never
+/// accept arbitrary CLI arguments, profile paths or third-party providers here.
+pub const KEY_PROVIDERS: &[(&str, &str)] = &[
+    ("anthropic", "Anthropic Console"),
+    ("openai", "OpenAI"),
+    ("google", "Google Gemini"),
+    ("openrouter", "OpenRouter"),
+    ("deepseek", "DeepSeek"),
+    ("mistral", "Mistral"),
+    ("amazon-bedrock", "Amazon Bedrock"),
+    ("ant-ling", "Ant Ling"),
+    ("azure", "Azure"),
+    ("baseten", "Baseten"),
+    ("cerebras", "Cerebras"),
+    ("cloudflare-ai-gateway", "Cloudflare AI Gateway"),
+    ("cloudflare-workers-ai", "Cloudflare Workers AI"),
+    ("fireworks", "Fireworks"),
+    ("github-copilot", "GitHub Copilot"),
+    ("google-vertex", "Google Vertex AI"),
+    ("groq", "Groq"),
+    ("huggingface", "Hugging Face"),
+    ("kimi-coding", "Kimi For Coding"),
+    ("meta", "Meta"),
+    ("minimax", "MiniMax"),
+    ("minimax-cn", "MiniMax CN"),
+    ("moonshotai", "Moonshot AI"),
+    ("moonshotai-cn", "Moonshot AI CN"),
+    ("nvidia", "NVIDIA"),
+    ("opencode", "OpenCode Zen"),
+    ("opencode-go", "OpenCode Go"),
+    ("qwen-token-plan", "Qwen Token Plan Team"),
+    ("qwen-token-plan-cn", "Qwen Token Plan Team CN"),
+    ("qwen-token-plan-individual", "Qwen Token Plan Individual"),
+    (
+        "qwen-token-plan-individual-cn",
+        "Qwen Token Plan Individual CN",
+    ),
+    ("radius", "Radius"),
+    ("together", "Together"),
+    ("typesafe", "TypeSafe"),
+    ("vercel-ai-gateway", "Vercel AI Gateway"),
+    ("xai", "xAI"),
+    ("xiaomi", "Xiaomi"),
+    ("xiaomi-token-plan-ams", "Xiaomi Token Plan AMS"),
+    ("xiaomi-token-plan-cn", "Xiaomi Token Plan CN"),
+    ("xiaomi-token-plan-sgp", "Xiaomi Token Plan SGP"),
+    ("zai", "Z.AI"),
+    ("zai-coding-cn", "Z.AI Coding CN"),
+];
+
+pub fn key_provider(id: &str) -> Option<&'static str> {
+    KEY_PROVIDERS.iter().find(|p| p.0 == id).map(|p| p.0)
+}
+
+// The unsuffixed profile is the original key. Never pass a slot to Pi as a provider.
+const SLOTS: [&str; 4] = ["", "~2", "~3", "~4"];
+
+pub fn profile_provider(profile: &str) -> Option<&'static str> {
+    let id = profile.split('~').next()?;
+    let suffix = &profile[id.len()..];
+    if !SLOTS.contains(&suffix) {
+        return None;
+    }
+    key_provider(id)
+}
+
+fn key_home(paths: &Paths, id: &str) -> Option<PathBuf> {
+    profile_provider(id)?;
+    Some(paths.state.join(if id == "anthropic" {
+        "pi-console".into()
+    } else {
+        format!("pi-key-{id}")
+    }))
+}
+
+/// Only on explicit account inspection. Empty slots do not spawn Pi. Bound the
+/// initial check; selecting a provider always checks every one of its slots.
+pub async fn key_slots(cfg: &Config, paths: &Paths, selected: Option<&str>) -> Value {
+    let mut slots = serde_json::json!({});
+    let mut checks = Vec::new();
+    for &(provider, _) in KEY_PROVIDERS {
+        if selected.is_some_and(|id| id != provider) {
+            continue;
+        }
+        let mut rows = Vec::new();
+        for suffix in SLOTS {
+            let profile = format!("{provider}{suffix}");
+            let empty =
+                key_home(paths, &profile).is_some_and(|home| home.try_exists().ok() == Some(false));
+            if !empty && checks.len() < 8 {
+                checks.push((provider, rows.len(), profile));
+            }
+            rows.push(if empty {
+                Value::from("not_ready")
+            } else {
+                Value::Null
+            });
+        }
+        slots[provider] = Value::Array(rows);
+    }
+    for group in checks.chunks(4) {
+        for (provider, index, state) in
+            crate::runs::together(group.iter().map(|(provider, index, profile)| async move {
+                (*provider, *index, console_state(cfg, paths, profile).await)
+            }))
+            .await
+        {
+            slots[provider][index] = serde_json::json!(state);
+        }
+    }
+    slots
+}
+
+pub fn console_login(cfg: &Config, paths: &Paths, id: &str, create: bool) -> Option<Login> {
+    use std::os::unix::fs::MetadataExt;
+    let home = key_home(paths, id)?;
+    let mut login = cfg.login("pi").ok()?;
+    if login.account.home.is_some()
+        || cfg.provider("pi").enabled == Some(false)
+        || std::env::var_os("PI_CODING_AGENT_DIR").is_some()
+    {
+        return None;
+    }
+    if create {
+        crate::store::private_dir(&home).ok()?;
+    }
+    let meta = home.symlink_metadata().ok()?;
+    if !meta.is_dir()
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o077 != 0
+    {
+        return None;
+    }
+    login.id = format!("{id}-console");
+    login.account.home = Some(home);
+    login.account.pi_provider = Some(profile_provider(id)?.into());
+    login.account.metered = true;
+    Some(login)
+}
+
+pub fn console_allowed(cfg: &Config, id: &str) -> bool {
+    let Some(id) = profile_provider(id) else {
+        return false;
+    };
+    id != "typesafe"
+        && !cfg.billing.never_pay
+        && (cfg.metered_allowed() || cfg.billing.allow_main_providers.iter().any(|p| p == id))
+}
+
+pub fn console_session(
+    cfg: &Config,
+    paths: &Paths,
+    dir: &std::path::Path,
+    id: &str,
+) -> Result<Login> {
+    if console_allowed(cfg, id)
+        && let Some(provider) = profile_provider(id)
+        && !crate::config::Project::load(dir)?.denies("pi", provider)
+        && let Some(login) = console_login(cfg, paths, id, false)
+    {
+        return Ok(login);
+    }
+    Err(Failure::invalid(
+        "Pi API session is unavailable or not allowed here",
+    ))
+}
+
+pub async fn console_state(cfg: &Config, paths: &Paths, id: &str) -> Option<&'static str> {
+    if !key_home(paths, id)?.try_exists().ok()? {
+        return Some("not_ready");
+    }
+    let login = console_login(cfg, paths, id, false)?;
+    let id = profile_provider(id)?;
+    let probe = Probe {
+        login: &login,
+        cfg,
+        paths,
+        program: Kind::Pi.find(cfg)?,
+    };
+    let mut spec = probe.spec(&auth_args(id));
+    spec.timeout = Duration::from_secs(8);
+    let (code, out, _) = process::capture(spec).await.ok()?;
+    let row: Value = serde_json::from_str(&out).ok()?;
+    if text(&row, "provider") != id || text(&row, "reason") == "provider_not_found" {
+        return None;
+    }
+    match (code, text(&row, "status"), text(&row, "authType")) {
+        (0, "ready", "api_key") => Some("api_key"),
+        (1, "not_ready", _) => Some("not_ready"),
+        _ => None,
+    }
+}
+
+/// Explicit operator check only. Do not refresh, enumerate models, or return CLI output.
+pub async fn sign_ins(
+    cfg: &Config,
+    paths: &Paths,
+    selected: Option<&str>,
+) -> (Value, Option<&'static str>) {
+    let mut result = serde_json::json!({});
+    let mut shared = None;
+    let (Ok(login), Some(program)) = (cfg.login("pi"), Kind::Pi.find(cfg)) else {
+        return (result, shared);
+    };
+    if cfg.provider("pi").enabled == Some(false)
+        || login.account.home.is_some()
+        || std::env::var_os("PI_CODING_AGENT_DIR").is_some()
+    {
+        return (result, shared);
+    }
+    let probe = Probe {
+        login: &login,
+        cfg,
+        paths,
+        program,
+    };
+    let check = |id| {
+        let mut spec = probe.spec(&auth_args(id));
+        spec.timeout = Duration::from_secs(8);
+        async move {
+            let (code, out, _) = process::capture(spec).await.ok()?;
+            let row: Value = serde_json::from_str(&out).ok()?;
+            let status = match (code, text(&row, "status"), text(&row, "authType")) {
+                (0, "ready", "oauth") => "oauth",
+                (0, "ready", _) => "configured",
+                (1, "not_ready", _) => "not_ready",
+                _ => return None,
+            };
+            // Only an exact, explicitly empty profile can be offered for registration.
+            let key = if text(&row, "provider") != id {
+                None
+            } else {
+                match (status, text(&row, "authType"), text(&row, "reason")) {
+                    ("not_ready", _, "credentials_not_configured") => Some("empty"),
+                    ("oauth", _, _) => Some("oauth"),
+                    ("configured", "api_key", _) => Some("api_key"),
+                    ("configured", _, _) => Some("configured"),
+                    _ => None,
+                }
+            };
+            Some((id, status, key))
+        }
+    };
+    let defaults = ["openai-codex", "anthropic", "google-ai-ultra"];
+    let ids = selected.as_slice();
+    let ids = if ids.is_empty() { &defaults[..] } else { ids };
+    for (id, state, key) in crate::runs::together(ids.iter().copied().map(check))
+        .await
+        .into_iter()
+        .flatten()
+    {
+        result[id] = serde_json::json!(state);
+        if id == selected.unwrap_or("anthropic") {
+            shared = key;
+        }
+    }
+    (result, shared)
+}
+
+fn auth_args(id: &str) -> [&str; 6] {
+    ["auth", "check", "--provider", id, "--json", "--no-refresh"]
+}
+
 pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     s.transport = "pi_native".into();
     // Pi has no sandbox of its own: its tools get one from OMS.
@@ -261,7 +524,7 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     for some in asked.chunks(3) {
         let check = async |id: &&str| {
             // Only the kind of credential is read, never its value.
-            let args = ["auth", "check", "--provider", id, "--json", "--no-refresh"];
+            let args = auth_args(id);
             let row = p.json(&args).await.unwrap_or_default();
             (text(&row, "status") == "ready")
                 .then(|| (id.to_string(), text(&row, "authType").to_string()))

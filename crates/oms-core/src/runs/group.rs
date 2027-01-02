@@ -857,7 +857,7 @@ impl Manager {
         self.start_batch(req, tasks, None).await
     }
 
-    pub(crate) async fn start_batch(
+    pub async fn start_batch(
         self: &Arc<Self>,
         mut req: RunRequest,
         tasks: Vec<Task>,

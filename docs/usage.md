@@ -204,6 +204,7 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models (current releases; `/oms models all` expands variants), login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |
+| `/oms idle-compact`, `/oms idle-compact off`, `/oms idle-compact on` | check or change idle compaction for this session |
 | `/oms footer oms`, `/oms footer pi` | two aligned rows below the editor, or restore Pi's own footer; lasts until Pi quits |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
 | `/oms hud height auto`, `/oms hud height N` | the pane above Pi follows its content again, or keeps N rows |
@@ -412,6 +413,17 @@ Look there first whether the main or its workers are the larger part. For a look
 tries a local model that fits before the light model of a plan. It is not meant for reviews or edits.
 A lighter main is chosen in Pi, and Pi's own compaction setting decides how much of a long
 conversation is read again with each request.
+
+After a successful reply, a running Pi terminal or RPC session checks for **10 minutes idle
+at 75% context**. At 50–75% it waits until **one hour idle** and checks again. Both require
+at least 32,000 tokens, the same conversation and model, and a verified subscription or local login. A new input or another
+compaction cancels the check. Active work, questions, queued messages and text in the Pi editor
+block it. The check runs without a browser; browser-only drafts are not visible to Pi. It never
+starts Pi, retries a failed summary or compacts again without a new reply. A summary itself uses
+tokens and may use plan quota; net savings depend on future turns and prompt caching.
+Use `/oms idle-compact off` to disable this for the session without affecting Pi's usual threshold.
+Disabling compaction in Pi also disables this check. Manual `/compact` remains available.
+
 A separate terminal's `oms on` isn't automatically charged to a Pi request.
 
 By default, OMS routes work to subscription logins and can use

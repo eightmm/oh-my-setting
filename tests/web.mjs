@@ -1248,6 +1248,9 @@ test("a notice speaks the language of the page", async () => {
     const refusals = [...terminal.matchAll(/\bconflict\(\s*"([^"]+)"/g)].map((m) => m[1]);
     assert.ok(refusals.length > 10);
     assert.deepEqual(refusals.filter((text) => !/[가-힣]/.test(desk.reason(text))), [], "every refusal of the terminal has Korean words");
+    const accounts = readFileSync(new URL("../crates/oms-core/src/runs/accounts.rs", import.meta.url), "utf8");
+    const [, unread] = /"\{id\}(: need a recent [^"]+)"/.exec(accounts);
+    assert.match(desk.reason(`claude${unread}`), /^claude: .*[가-힣]/);
     for (const text of ["fatal: not a git repository", "exit 128", "constructor", ""]) assert.equal(desk.reason(text), text);
     await noticing("off");
     await noticing("ends");
@@ -2105,13 +2108,13 @@ test("compaction is visible even during a turn, then leaves a folded summary", a
   t.after(view.close);
   state.session = { ...state.session, state: "busy", compacting: "manual" };
   await look();
-  assert.match(draw().textContent, /Compacting context… Manual request\./);
-  assert.ok(button(draw(), 'Edit queue'));
+  assert.match(draw().find('standing')[0].title, /Manual request\./);
+  assert.doesNotMatch(draw().textContent, /Compacting context…|Edit queue/);
   assert.ok(button(draw(), 'Queue'));
   state.session = { ...state.session, state: "working", compacting: "overflow" };
   await look();
   assert.equal(draw().find("standing")[0].textContent, "compacting");
-  assert.match(draw().textContent, /Compacting context… Context limit exceeded\./);
+  assert.match(draw().find('standing')[0].title, /Context limit exceeded\./);
   assert.ok(button(draw(), "Stop"));
   state.session = { ...state.session, compacting: undefined };
   state.entries = [{ ...chat.session.entries[5], tokens_before: 123456, cut: 123 }];
@@ -2134,7 +2137,7 @@ test("the conversation is shown as text, with a call and its result in one place
   draw();
   const all = slot.textContent;
   assert.match(all, /run the tests.*I run them\.☆Ran 2 commands1 failedfailed bashcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
-  assert.match(all, /model vllm\/qwen4.*In the terminal\$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running readpath: README\.md/s);
+  assert.match(all, /model vllm\/qwen4.*In the terminal\$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*running read · README\.mdpath: README\.md/s);
   const call = slot.find("call")[0];
   call.open = true;
   // Steps of work are one line until it is opened, and then all that belong to it are there.
@@ -2187,10 +2190,10 @@ test("collapsed steps hide raw arguments and metadata while keeping counts, acti
   assert.deepEqual(headers, [
     "1 tool call",
     "1 notice",
-    "Ran 1 command, read 1 file, edited 1 file, 1 other calledit2 failedrunning",
+    "Ran 1 command, read 1 file, edited 1 file, 1 other calledit · src/a.rs2 failedrunning",
   ]);
   for (const header of headers) assert.doesNotMatch(header, /secret-arg-1|vllm\/qwen4|cargo test|oldText|worker metadata/);
-  // Summaries inside disclosures also omit raw arguments and verbose note text, while bodies keep drill-down.
+  // Only the live command is previewed; bodies keep full arguments for drill-down.
   const summaries = slot.find("call").map((d) => d.querySelector("summary")?.textContent ?? d.textContent);
   assert.deepEqual(summaries, [
     "done oms_agents",
@@ -2200,7 +2203,7 @@ test("collapsed steps hide raw arguments and metadata while keeping counts, acti
     "failed oms_agents",
     "Notice",
     "running edit",
-    "running bash",
+    "running bash · echo hi",
   ]);
   assert.match(slot.textContent, /Check the worker.*Looking now\..*Done\..*Next batch\..*usage limit reached/s);
   assert.match(slot.textContent, /secret-arg-1.*cargo test --nocapture.*worker metadata line 2.*command: echo hi/s);
@@ -2329,7 +2332,8 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.deepEqual(ways(page), ["1 failed", "1 more to look at", "All 7"]);
   assert.equal(page.find("card")[0].find("tally")[0].children[0].href, "#/inbox/p1");
   assert.deepEqual(every_node(page, (n) => n.textContent === "1 question for you" && n.href).map((n) => n.href), ["#/session/s2"]);
-  assert.match(page.textContent, /7 decisions and 1 question for you, 2 at work3 done and 1 failed in 24 hours1 more to look at/);
+  assert.equal(page.find('account-heading')[0].textContent, '7 decisions and 1 question for you, 2 at workAccounts');
+  assert.match(page.textContent, /3 done and 1 failed in 24 hours1 more to look at/);
   assert.deepEqual(page.find("work").map((n) => [n.textContent.replace(/\d+[smhd]+( ago)?/, "AGE"), n.href]), [
     ["Conversationasks youPi · Localqwen4", "#/session/s2"],
     ["Fix the parserrunningAGEcodex · LocalReads parser.rs", "#/run/r9"],

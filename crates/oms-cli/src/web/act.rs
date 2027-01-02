@@ -20,6 +20,7 @@ use oms_core::{
     config::{Config, Paths},
     history, machines,
     projects::registry::{self, Change, Presence, Row},
+    provider::pi,
     remote, scrub,
     store::Store,
     types::{Action, Failure, FailureKind, RunRecord, RunStatus, Verdict},
@@ -79,6 +80,8 @@ pub struct Acts {
 
 #[derive(Clone, Copy)]
 pub enum Verb {
+    PiLogin,
+    SignIns,
     Cancel,
     Stop,
     Verdict,
@@ -117,6 +120,12 @@ pub enum Listing {
 pub fn verb(path: &str) -> Option<(Verb, &str)> {
     if let Some(name) = path.strip_prefix("machines/") {
         return Some((Verb::Look, name.strip_suffix("/look")?));
+    }
+    if path == "pi/login" {
+        return Some((Verb::PiLogin, ""));
+    }
+    if path == "pi/sign-ins" {
+        return Some((Verb::SignIns, ""));
     }
     if path == "projects/add" {
         return Some((Verb::Add, ""));
@@ -166,6 +175,8 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
 
 /// An action with what was sent for it.
 enum Act {
+    PiLogin(String),
+    SignIns(Option<&'static str>),
     Cancel,
     Stop,
     Verdict(Verdict),
@@ -187,7 +198,7 @@ enum Act {
     Direct(super::direct::Request),
     Studio(studio::Request),
     /// Whether another Pi is asked for, beside one that is open there.
-    Open(bool),
+    Open(Opening),
     Add(String),
     Listing(Listing),
     Today,
@@ -209,6 +220,10 @@ struct Check {
 struct Opening {
     #[serde(default)]
     fresh: bool,
+    #[serde(default)]
+    confirm_anthropic_api: bool,
+    #[serde(default)]
+    confirm_paid_provider: String,
 }
 
 #[derive(Deserialize)]
@@ -274,9 +289,49 @@ impl Verb {
             Self::Direct => parse(body, "a direct task or its confirmation").map(Act::Direct),
             Self::Open => {
                 let form = "{\"fresh\": true or false, or none}";
-                parse(body, form).map(|Opening { fresh }| Act::Open(fresh))
+                parse(body, form).map(Act::Open)
             }
             Self::Today => parse(body, "{}").map(|Nothing {}| Act::Today),
+            Self::SignIns => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Check {
+                    #[serde(default)]
+                    api_provider: String,
+                }
+                let Check { api_provider } = parse(body, "a Pi API provider")?;
+                if api_provider.is_empty() {
+                    Ok(Act::SignIns(None))
+                } else {
+                    pi::key_provider(&api_provider)
+                        .map(|id| Act::SignIns(Some(id)))
+                        .ok_or_else(|| Refusal::bad("unsupported Pi API provider"))
+                }
+            }
+            Self::PiLogin => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Login {
+                    provider: String,
+                }
+                let Login { provider: id } = parse(body, "a Pi login name")?;
+                if matches!(
+                    id.as_str(),
+                    "openai-codex" | "google-ai-ultra" | "anthropic" | "pending"
+                ) || id
+                    .strip_suffix("-shared")
+                    .and_then(pi::key_provider)
+                    .is_some()
+                    || id
+                        .strip_suffix("-console")
+                        .and_then(pi::profile_provider)
+                        .is_some()
+                {
+                    Ok(Act::PiLogin(id))
+                } else {
+                    Err(Refusal::bad("unsupported Pi login"))
+                }
+            }
             Self::Studio => parse(body, "a workspace action").map(Act::Studio),
             Self::Terminal => {
                 let action: console::Action = parse(body, "a terminal action")?;
@@ -389,12 +444,17 @@ impl Act {
             Self::Stop => json!({"act": "stop"}),
             Self::Look(check) => json!({"act": "look", "automatic": check.automatic}),
             Self::Direct(req) => json!({"act":"direct", "operation":req.name()}),
-            Self::Open(_) => json!({"act": "open"}),
+            Self::Open(req) => {
+                json!({"act": if req.confirm_anthropic_api || !req.confirm_paid_provider.is_empty() {"open_console_api"} else {"open"}})
+            }
             Self::Add(_) => json!({"act": "add_project"}),
             Self::Today => json!({"act": "today"}),
+            Self::SignIns(_) => json!({"act": "pi_sign_ins"}),
+            Self::PiLogin(id) => json!({"act":"pi_login", "operation":id}),
             Self::Studio(req) => json!({"act":"studio", "operation": req.name()}),
             Self::Terminal(what) => json!({"act": "terminal", "what": match what {
                 console::Action::Open { .. } => "open",
+                console::Action::Attach { .. } => "attach",
                 console::Action::Close { .. } => "close",
                 console::Action::Paste { .. } => "paste",
                 // Not logged.
@@ -441,7 +501,7 @@ pub async fn act(
     allowed(server, door, &known, request.headers())?;
     if matches!(
         verb,
-        Verb::Terminal | Verb::Studio | Verb::Push | Verb::Finish(_) | Verb::Add
+        Verb::PiLogin | Verb::Terminal | Verb::Studio | Verb::Push | Verb::Finish(_) | Verb::Add
     ) && !(server.terminal && known.terminal)
     {
         return Err(Refusal::new(
@@ -455,7 +515,7 @@ pub async fn act(
         ));
     }
     let most = match verb {
-        Verb::Send | Verb::Terminal => SEND_BODY,
+        Verb::Send | Verb::Queue | Verb::Terminal | Verb::Direct => SEND_BODY,
         _ => BODY,
     };
     let body = api::body(request, most).await?;
@@ -466,7 +526,13 @@ pub async fn act(
     if body.len() > BODY
         && !matches!(
             act,
-            Act::Send(_) | Act::Terminal(console::Action::Paste { .. })
+            Act::Send(_)
+                | Act::Queue(_)
+                | Act::Direct(
+                    super::direct::Request::Preview { .. }
+                        | super::direct::Request::Board { post: Some(_) }
+                )
+                | Act::Terminal(console::Action::Paste { .. })
         )
     {
         return Err(Refusal::new(
@@ -477,7 +543,7 @@ pub async fn act(
     }
     let of = match act {
         // It is for all projects.
-        Act::Today | Act::Add(_) => None,
+        Act::Today | Act::SignIns(_) | Act::PiLogin(_) | Act::Add(_) => None,
         Act::Look(_) => {
             let name = id.to_string();
             // Only the configuration names a machine, never a page.
@@ -508,7 +574,7 @@ pub async fn act(
         | Act::Studio(_)
         | Act::Listing(_)
         | Act::Undo(_)
-        | Act::Terminal(console::Action::Open { .. }) => {
+        | Act::Terminal(console::Action::Open { .. } | console::Action::Attach { .. }) => {
             project::project(server, id).await?;
             Some("project")
         }
@@ -776,9 +842,53 @@ async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
             ))
         }
         Act::Direct(req) => server.acts.direct.run(server, login, id, req).await,
-        Act::Open(fresh) => open(server, id, *fresh).await,
+        Act::Open(req) => {
+            let provider = match (
+                req.confirm_anthropic_api,
+                req.confirm_paid_provider.as_str(),
+            ) {
+                (false, "") => None,
+                (true, "") => Some("anthropic"),
+                (false, id) if pi::profile_provider(id).is_some() => Some(id),
+                (false, _) => return Err(Refusal::bad("unsupported Pi API profile")),
+                (true, _) => return Err(Refusal::bad("choose one API provider")),
+            };
+            if let Some(provider) = provider {
+                console::authorised(server, login)?;
+                let paths = Paths::from_env().map_err(refused)?;
+                let cfg = Config::load(&paths).map_err(refused)?;
+                if !req.fresh
+                    || !pi::console_allowed(&cfg, provider)
+                    || pi::console_state(&cfg, &paths, provider).await != Some("api_key")
+                {
+                    return Err(Refusal::bad(
+                        "a new session, a Pi API key and paid main permission are required",
+                    ));
+                }
+                console::authorised(server, login)?;
+            }
+            open(server, id, req.fresh, provider).await
+        }
         Act::Listing(change) => listing(server, id, *change).await,
         Act::Today => today::ask(server),
+        Act::PiLogin(id) => {
+            console::authorised(server, login)?;
+            pi_login(server, login, id).await
+        }
+        Act::SignIns(selected) => {
+            let paths = Paths::from_env().map_err(refused)?;
+            let cfg = Config::load(&paths).map_err(refused)?;
+            let provider = selected.unwrap_or("anthropic");
+            let slots = pi::key_slots(&cfg, &paths, *selected).await;
+            let mut result = json!({"api_provider":provider,"console":slots[provider][0],"key_slots":slots,"console_allowed":pi::console_allowed(&cfg, provider)});
+            let (states, shared) = pi::sign_ins(&cfg, &paths, *selected).await;
+            result["shared"] = json!(shared);
+            if selected.is_none() {
+                result["states"] = states;
+                result["key_providers"] = json!(pi::KEY_PROVIDERS);
+            }
+            Ok((StatusCode::OK, result))
+        }
         Act::Studio(req) => {
             let _permit = server
                 .acts
@@ -791,6 +901,88 @@ async fn run(server: &Arc<Server>, id: &str, act: &Act, login: &Known) -> Done {
 }
 
 /// Asks the owner of a run to stop it: when it has, its record says so.
+// Only the official CLI sees login I/O. Its private terminal is never a web shell.
+async fn pi_login(server: &Server, owner: &Known, id: &str) -> Done {
+    use oms_core::provider::Kind;
+    let paths = Paths::from_env().map_err(refused)?;
+    let cfg = Config::load(&paths).map_err(refused)?;
+    let pi = cfg.provider("pi");
+    if pi.enabled == Some(false) || pi.home.is_some() {
+        return Err(Refusal::bad("default Pi login unavailable"));
+    }
+    let mut cmd = tokio::process::Command::new("tmux");
+    cmd.current_dir(&paths.state)
+        .env_remove("TMUX")
+        .args(["-f", "/dev/null", "-S"])
+        .arg(paths.state.join("pi-auth.sock"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    if id == "pending" {
+        cmd.args(["has-session", "-t", "=pi-auth"]);
+    } else {
+        let program = Kind::Pi
+            .find(&cfg)
+            .ok_or_else(|| Refusal::bad("Pi unavailable"))?;
+        cmd.args([
+            "new-session",
+            "-d",
+            "-s",
+            "pi-auth",
+            "-x",
+            "110",
+            "-y",
+            "32",
+            "--",
+            "timeout",
+            "-k",
+            "5s",
+            "300s",
+        ])
+        .arg(program);
+        if let Some(profile) = id.strip_suffix("-console") {
+            let provider = pi::profile_provider(profile)
+                .ok_or_else(|| Refusal::bad("invalid Pi key profile"))?;
+            let login = pi::console_login(&cfg, &paths, profile, true)
+                .ok_or_else(|| Refusal::bad("private Pi profile unavailable"))?;
+            let env = oms_core::billing::worker_env(
+                &cfg,
+                &login,
+                oms_core::process::own_env().into_iter(),
+            );
+            cmd.env_clear().envs(env).env_remove("TMUX").args([
+                "auth",
+                "login",
+                provider,
+                "--api-key",
+            ]);
+        } else if let Some(provider) = id.strip_suffix("-shared") {
+            if pi::sign_ins(&cfg, &paths, Some(provider)).await.1 != Some("empty") {
+                return Err(Refusal::bad(
+                    "Pi already has a login or its status is unknown",
+                ));
+            }
+            console::authorised(server, owner)?;
+            cmd.args(["auth", "login", provider, "--api-key"]);
+        } else {
+            cmd.args(["auth", "login", id, "--no-browser"]);
+        }
+    }
+    let started = timeout(Duration::from_secs(4), cmd.status())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| Refusal::busy("Pi login terminal unavailable"))?
+        .success();
+    if !started && id != "pending" {
+        return Err(Refusal::busy(
+            "Pi login not started; check for a pending login",
+        ));
+    }
+    Ok((StatusCode::OK, json!({"pending":started})))
+}
+
 async fn cancel(server: &Server, id: &str) -> Done {
     let manager = server.manager.clone();
     let mut run = manager.get(id).map_err(refused)?;
@@ -878,7 +1070,8 @@ pub(super) fn root(server: &Server, id: &str) -> Result<PathBuf, Refusal> {
 
 /// Opens Pi in a project, where OMS knows it to be, or says that it is open there. A `fresh`
 /// one is another session of its own, or a refusal.
-async fn open(server: &Server, id: &str, fresh: bool) -> Done {
+async fn open(server: &Server, id: &str, fresh: bool, console_api: Option<&str>) -> Done {
+    let console_api = console_api.map(str::to_owned);
     let root = root(server, id)?;
     // A tmux that hangs takes this one place, and no more of those for all actions.
     let by = Instant::now() + OPEN;
@@ -887,7 +1080,7 @@ async fn open(server: &Server, id: &str, fresh: bool) -> Done {
         place.map_err(|_| Refusal::busy("another session is being opened; wait for that"))?;
     let work = tokio::task::spawn_blocking(move || {
         let _place = place;
-        session::open_at(&root, fresh)
+        session::open_at(&root, fresh, console_api.as_deref())
     });
     let left = by.saturating_duration_since(Instant::now());
     let late = |_| {

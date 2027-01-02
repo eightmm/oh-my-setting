@@ -1,9 +1,11 @@
 //! The real binary against fake provider CLIs.
+mod ai;
 mod billing;
 mod doctor;
 mod github;
 mod history;
 mod jobs;
+mod mcp;
 mod projects;
 mod remote;
 mod reserve;

@@ -44,6 +44,9 @@ pub struct Open {
     #[cfg(feature = "web")]
     #[arg(long, hide = true, requires = "inside")]
     web_pane: bool,
+    #[cfg(feature = "web")]
+    #[arg(long, hide = true, requires = "inside")]
+    console_api: Option<String>,
 }
 
 impl Open {
@@ -80,6 +83,36 @@ pub fn pi(open: &Open) -> Failure {
         become_kept(wanted, open, "", &["--inside"], || {
             let limits = cfg.as_ref().map_err(Clone::clone)?.resources;
             let mut pi = Command::new("pi");
+            #[cfg(feature = "web")]
+            if let Some(provider) = open.console_api.as_deref() {
+                let cfg = cfg.as_ref().map_err(Clone::clone)?;
+                let login = oms_core::provider::pi::console_session(
+                    cfg,
+                    &paths,
+                    &std::env::current_dir()?,
+                    provider,
+                )?;
+                pi = Command::new(
+                    Kind::Pi
+                        .find(cfg)
+                        .ok_or_else(|| Failure::invalid("Pi unavailable"))?,
+                );
+                for (name, _) in std::env::vars_os() {
+                    if name
+                        .to_str()
+                        .is_some_and(|name| billing::overrides_login(cfg, &login, name))
+                    {
+                        pi.env_remove(name);
+                    }
+                }
+                pi.envs(billing::login_env(&login, |_| None));
+                let id = login
+                    .account
+                    .pi_provider
+                    .as_deref()
+                    .ok_or_else(|| Failure::invalid("missing Pi provider"))?;
+                pi.args(["--provider", id, "--no-extensions"]);
+            }
             pi.arg("-e").arg(extension(&paths)?);
             Ok((pi, limits))
         })
@@ -300,7 +333,7 @@ const OPENED: usize = 20;
 /// Opens Pi in a directory for nobody's terminal yet, unless it is open there and no `fresh`
 /// one is asked for: whether it was opened now, and the name of the session.
 #[cfg(feature = "web")]
-pub fn open_at(dir: &Path, fresh: bool) -> Result<(bool, String)> {
+pub fn open_at(dir: &Path, fresh: bool, console_api: Option<&str>) -> Result<(bool, String)> {
     let refuse = |text: &str| Err(Failure::invalid(text));
     let paths = Paths::from_env()?;
     let cfg = Config::load(&paths);
@@ -314,7 +347,18 @@ pub fn open_at(dir: &Path, fresh: bool) -> Result<(bool, String)> {
     if !std::env::current_exe().is_ok_and(|me| me.is_file()) {
         return refuse("OMS was updated; start `oms web` anew");
     }
-    let Some(here) = Here::find(dir.into(), "") else {
+    let label = if let Some(provider) = console_api {
+        oms_core::provider::pi::console_session(
+            cfg.as_ref().map_err(Clone::clone)?,
+            &paths,
+            dir,
+            provider,
+        )?
+        .id
+    } else {
+        String::new()
+    };
+    let Some(here) = Here::find(dir.into(), &label) else {
         return refuse("this directory does not exist any more");
     };
     let open = |sessions: &[Session]| here.pick(sessions, false).map(|s| s.info.name.clone());
@@ -328,7 +372,12 @@ pub fn open_at(dir: &Path, fresh: bool) -> Result<(bool, String)> {
         )));
     }
     let name = here.free(&sessions);
-    match here.create(&name, &["--inside"], cfg?.resources) {
+    let args: &[&str] = if let Some(provider) = console_api {
+        &["--inside", "--console-api", provider]
+    } else {
+        &["--inside"]
+    };
+    match here.create(&name, args, cfg?.resources) {
         Ok(_) => Ok((true, name)),
         // No other one stands in for a new one.
         Err(e) if fresh => Err(e),

@@ -557,6 +557,7 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
         "revision": oms_core::build().1,
         "read_only": !control,
         "terminal": terminal,
+        "programs": if terminal { server.consoles.programs(known) } else { Vec::new() },
         "counts": counts,
         // What the pages count as waiting: a run that only failed is not among it.
         "inbox_total": now.decisions,

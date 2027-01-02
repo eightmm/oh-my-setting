@@ -676,6 +676,14 @@ pub struct RunRecord {
     /// Fingerprint of the local catalog and harness at dispatch, not a credential.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_config: Option<String>,
+    /// Catalog release of the selected alias, not a replacement for the selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_version: Option<String>,
+    /// Last main-model request, including cache hits and writes. Not cumulative usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_input: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
     /// What the provider says it served; it can differ from the request.
     pub served_model: Option<String>,
     /// The served model is of another vendor than the one asked for.

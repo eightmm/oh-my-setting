@@ -408,6 +408,7 @@
         "text": "The tests ",
         "cut": 0
       },
+      "thinking": false,
       "tools": [
         {
           "id": "c2",

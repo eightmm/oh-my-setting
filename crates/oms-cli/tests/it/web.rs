@@ -1879,6 +1879,179 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
 }
 
 #[test]
+fn pi_login_only_starts_a_fixed_private_terminal() {
+    let rig = Rig::new();
+    rig.program(
+        "bin/tmux",
+        "#!/bin/sh\ncase $4 in */pi-auth.sock) ;; *) exit 1;; esac\necho \"$@\" >>\"$HOME/login-call\"\necho PRIVATE\n",
+    );
+    let send = |web: &Web, id: &str| {
+        web.send(
+            "POST",
+            "/api/v1/pi/login",
+            &web.ours(),
+            &json!({"provider":id}).to_string(),
+        )
+    };
+    let plain = Web::acting(&rig);
+    assert_eq!(send(&plain, "anthropic").status, 403);
+    drop(plain);
+    let mut web = Web::with(&rig, &["--control", "--terminal"]);
+    web.log_in();
+    assert_eq!(send(&web, "anthropic --api-key").status, 400);
+    assert!(!rig.home.join("login-call").exists());
+    let got = send(&web, "google-ai-ultra");
+    assert_eq!(got.status, 200, "{}", got.body);
+    assert_eq!(got.json()["pending"], true);
+    assert!(!got.body.contains("PRIVATE"));
+    assert!(
+        rig.read("login-call")
+            .contains("auth login google-ai-ultra --no-browser")
+    );
+    assert_eq!(send(&web, "pending").status, 200);
+    assert!(rig.read("login-call").contains("has-session -t =pi-auth"));
+    let key = web.send(
+        "POST",
+        "/api/v1/pi/login",
+        &web.ours(),
+        r#"{"provider":"anthropic-console","key":"never-accepted"}"#,
+    );
+    assert_eq!(key.status, 400);
+    assert_eq!(send(&web, "anthropic-console").status, 200);
+    assert!(
+        rig.read("login-call")
+            .contains("auth login anthropic --api-key")
+    );
+    rig.program(
+        "bin/pi",
+        r#"#!/bin/sh
+[ "$1 $2 $3 $4" = 'auth check --provider anthropic' ] || exit 1
+case "$PI_CODING_AGENT_DIR" in
+ */oms/pi-console) echo '{"status":"ready","provider":"anthropic","authType":"api_key","detail":"never-exposed"}' ;;
+ '') echo '{"status":"ready","authType":"oauth"}' ;;
+ *) exit 1 ;;
+esac
+"#,
+    );
+    let checked = web.send("POST", "/api/v1/pi/sign-ins", &web.ours(), "{}");
+    assert_eq!(checked.json()["console"], "api_key");
+    assert_eq!(checked.json()["console_allowed"], false);
+    assert_eq!(checked.json()["states"]["anthropic"], "oauth");
+    assert!(!checked.body.contains("never-exposed"));
+    let providers = checked.json()["key_providers"].as_array().unwrap().clone();
+    assert!(providers.iter().any(|p| p[0] == "openai"));
+    for bad in [
+        "../pi-console",
+        "openai-codex-console",
+        "openai --help-console",
+        "unknown-console",
+    ] {
+        assert_eq!(send(&web, bad).status, 400);
+    }
+    let check = |id: &str| {
+        web.send(
+            "POST",
+            "/api/v1/pi/sign-ins",
+            &web.ours(),
+            &json!({"api_provider":id}).to_string(),
+        )
+    };
+    assert_eq!(check("../pi").status, 400);
+    assert_eq!(check("openai").json()["console"], "not_ready");
+    assert_eq!(send(&web, "openai-console").status, 200);
+    assert!(
+        rig.read("login-call")
+            .contains("auth login openai --api-key")
+    );
+    rig.program(
+        "bin/pi",
+        r#"#!/bin/sh
+[ "$1 $2 $3 $4" = 'auth check --provider openai' ] || exit 1
+case "$PI_CODING_AGENT_DIR" in
+ */oms/pi-key-openai) echo '{"status":"ready","provider":"openai","authType":"api_key"}' ;;
+ *) exit 1 ;;
+esac
+"#,
+    );
+    let selected = check("openai").json();
+    assert_eq!(selected["console"], "api_key");
+    assert!(selected.get("states").is_none());
+    assert!(check("anthropic").json()["console"].is_null());
+    for bad in [
+        "openai~0-console",
+        "openai~1-console",
+        "openai~5-console",
+        "openai~2~3-console",
+        "openai~../x-console",
+    ] {
+        assert_eq!(send(&web, bad).status, 400);
+    }
+    assert_eq!(send(&web, "openai~2-console").status, 200);
+    rig.program("bin/pi", r#"#!/bin/sh
+[ "$1 $2 $3 $4" = 'auth check --provider openai' ] || exit 1
+case "$PI_CODING_AGENT_DIR" in
+ */oms/pi-key-openai|*/oms/pi-key-openai~2) echo '{"status":"ready","provider":"openai","authType":"api_key"}' ;;
+ *) exit 1 ;;
+esac
+"#);
+    assert_eq!(
+        check("openai").json()["key_slots"]["openai"],
+        json!(["api_key", "api_key", "not_ready", "not_ready"])
+    );
+    assert!(!rig.read("login-call").contains("auth login openai~"));
+    assert_eq!(send(&web, "openai~2-shared").status, 400);
+    assert_eq!(send(&web, "openai-shared").status, 400);
+    rig.program("bin/pi", r#"#!/bin/sh
+[ -z "$PI_CODING_AGENT_DIR" ] || exit 1
+case "$4" in
+anthropic) echo '{"provider":"anthropic","status":"ready","authType":"oauth"}' ;;
+openai) echo '{"provider":"openai","status":"not_ready","reason":"credentials_not_configured"}'; exit 1 ;;
+google) echo '{"provider":"google","status":"ready","authType":"api_key"}' ;;
+esac
+"#);
+    assert_eq!(send(&web, "anthropic-shared").status, 400);
+    assert_eq!(send(&web, "google-shared").status, 400);
+    assert_eq!(check("openai").json()["shared"], "empty");
+    assert_eq!(send(&web, "openai-shared").status, 200);
+    assert!(
+        rig.read("login-call")
+            .lines()
+            .last()
+            .unwrap()
+            .ends_with("auth login openai --api-key")
+    );
+}
+
+#[test]
+fn pi_sign_ins_are_explicit_and_return_only_known_states() {
+    let rig = Rig::new();
+    let path = "/api/v1/pi/sign-ins";
+    let read = Web::known(&rig);
+    assert_eq!(read.send("POST", path, &read.ours(), "{}").status, 403);
+    drop(read);
+    let web = Web::acting(&rig);
+    rig.put(
+        "pi.auth.anthropic",
+        r#"{"status":"ready","authType":"api_key","email":"hidden@example.org"}"#,
+    );
+    rig.put("calls", "");
+    assert_ne!(web.get(path).status, 200);
+    assert_eq!(
+        web.send("POST", path, &web.ours(), r#"{"provider":"other"}"#)
+            .status,
+        400
+    );
+    assert_eq!(rig.read("calls"), "");
+    let got = web.send("POST", path, &web.ours(), "{}");
+    assert_eq!(got.status, 200, "{}", got.body);
+    assert_eq!(
+        got.json()["states"],
+        json!({"openai-codex":"oauth", "anthropic":"configured", "google-ai-ultra":"not_ready"})
+    );
+    assert!(!got.body.contains("hidden"));
+}
+
+#[test]
 fn the_home_page_reads_saved_limits_without_calling_a_provider() {
     let rig = Rig::new();
     // What the user allows to be paid is part of what a reading is kept for.

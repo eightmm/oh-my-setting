@@ -1,11 +1,11 @@
 // A conversation that is open in Pi: what was said, what Pi writes now, and the box to write to it.
 import { clean, count, h, icon, known, morph, some, span, stamp, svg } from "./dom.js";
-import { act, get, last as cached, refresh, use } from "./api.js";
+import { act, get, last as cached, MESSAGE, refresh, use } from "./api.js";
 import { Opening, ask, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { listing } from "./code.js";
-import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, stateLabel, tell, to } from "./parts.js";
+import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, stateLabel, stepLabel, tell, to } from "./parts.js";
 import { Box, handoff, manageDrafts, previewWords, write } from "./box.js";
 import * as desk from "./desk.js";
 import * as space from "./workspace.js";
@@ -181,11 +181,17 @@ function userWords(e, expand) {
 const marked = (failed) => (failed ? mark("cross", desk.tr("failed")) : mark("disc", desk.tr("done", "완료")));
 const unanswered = () => mark("dash", desk.tr("no result", "결과 없음"));
 const observed = (from) => desk.tr(` · observed ${span((performance.now() - from) / 1000)}`, ` · ${span((performance.now() - from) / 1000)} 경과`);
+// Keep arbitrary tool payloads (edits, prompts, etc.) inside the disclosure.
+function toolPreview(name, args) {
+  const field = name === 'bash' ? /^command: (.+)$/m : ['read','edit','write'].includes(name) ? /^path: (.+)$/m : null;
+  const detail = field?.exec(clean(args))?.[1];
+  return detail ? `${name} · ${detail.slice(0, 160)}` : name;
+}
 /// One call of a tool, to which its result comes later.
 class Call {
   constructor({ id, name, args }) {
     const path = ["read", "edit", "write"].includes(name) && /^path: (.+)$/m.exec(clean(args))?.[1];
-    Object.assign(this, { id, name, path, now: false, failed: false });
+    Object.assign(this, { id, name, path, preview: toolPreview(name, args), now: false, failed: false });
     this.elapsed = h("span.elapsed");
     this.at = h("span.at", null, unanswered());
     this.out = h("div");
@@ -252,11 +258,7 @@ function tally(steps) {
     else if (e.kind === "tool") other++;
     else if (!calls.length) told++;
   }
-  const named = [ran.length && `ran ${some(ran.length, "command")}`, read.size && `read ${some(read.size, "file")}`, wrote.size && `edited ${some(wrote.size, "file")}`].filter(Boolean);
-  const all = [...named, other && some(other, named.length ? "other call" : "tool call")].filter(Boolean).join(", ") || some(told, "notice");
-  return desk.tr(all.charAt(0).toUpperCase() + all.slice(1),
-    [ran.length && `명령 ${count(ran.length)}개 실행`, read.size && `파일 ${count(read.size)}개 읽음`, wrote.size && `파일 ${count(wrote.size)}개 수정`,
-      other && `${named.length ? "다른 " : ""}도구 호출 ${count(other)}개`].filter(Boolean).join(", ") || `알림 ${count(told)}개`);
+  return stepLabel(ran.length, read.size, wrote.size, other, told);
 }
 
 /// The one line of the steps between two things that were said. They stay in the list and are hidden
@@ -281,9 +283,9 @@ class Steps {
     const calls = steps.flatMap((s) => s.calls);
     const works = calls.findLast((c) => c.now);
     const failed = calls.filter((c) => c.failed).length + steps.filter((s) => s.e.kind === "tool" && s.e.failed).length;
-    const label = tally(steps), name = works?.name ?? '';
+    const label = tally(steps), name = works?.preview ?? '';
     if (this.did.textContent !== label) this.did.textContent = label;
-    if (this.args.textContent !== name) this.args.textContent = name;
+    if (this.args.textContent !== name) this.args.title = this.args.textContent = name;
     const bad = failed && (steps.length > 1 || calls.length > 1 ? desk.tr(`${count(failed)} failed`, `${count(failed)}개 실패`) : desk.tr('failed'));
     if (this.failed !== bad || this.running !== !!works) {
       this.failed = bad;
@@ -568,15 +570,9 @@ class Place {
       // close to the end is not a request to undo a small upward scroll.
       // Who went on from the end of the chat to the pinned code reads that, and follows nothing.
       // A chat that only became shorter moved nobody.
-      if (gap <= 1) this.follow = gap > -PAST || !this.under() || (was && Math.abs(top - this.y) < 1);
+      if (gap < .5) this.follow = gap > -PAST || !this.under() || (was && Math.abs(top - this.y) < 1);
       // A new width lays the text out anew. Where the browser leaves the page then is no scroll of the reader.
-      else if (top < this.y && !turned) {
-        this.follow = false;
-        if (this.target != null) {
-          (this.pane ?? globalThis).scrollTo({ top, behavior: "instant" });
-          this.target = null;
-        }
-      }
+      else if (top < this.y && !turned) this.follow = false;
       this.y = top;
       return was !== this.follow;
     };
@@ -653,17 +649,15 @@ class Place {
     this.observer.observe(pane);
   }
   move(by) { if (this.pane) this.pane.scrollBy(0, by); else scrollBy(0, by); }
-  end(streaming = false) {
+  end() {
     this.follow = true;
     this.spot = null;
     if (this.hidden) return;
     const height = this.height, top = this.top;
     const delta = height - this.size - top, code = this.under(), to = code ? height - this.size : height;
-    if (delta <= 1 && (!code || delta > -PAST)) { this.target = null; this.y = top; return; }
-    if (streaming && delta > 4 && delta < 200 && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      if (this.target !== height) (this.pane ?? globalThis).scrollTo({ top: to, behavior: "smooth" });
-      this.target = height;
-    } else { this.target = null; (this.pane ?? globalThis).scrollTo(0, to); }
+    // A pending smooth scroll can outlive this frame and undo the reader's next wheel step.
+    // Don't pin a barely overflowing page to its last pixel before a group expands.
+    if (delta > 1 || (code && delta <= -PAST)) (this.pane ?? globalThis).scrollTo({ top: to, behavior: 'instant' });
     this.y = this.top;
   }
   // CSS can resize a pane before the next render. Keep a row relative to its own pane.
@@ -1129,7 +1123,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   };
   const canStart = (p) => canOpenPi(p) && !opening.busy && !row?.twice && !error;
   function paneActions(add) {
-    return { gallery, layouts, start: row && canStart(project(row.project_id)) ? () => start(add) : null };
+    return { gallery, layouts, compose: side.compose, start: row && canStart(project(row.project_id)) ? () => start(add) : null };
   }
   function addPane() {
     if (closed || !row?.boot || row.twice) return;
@@ -1977,7 +1971,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       // What had been handed over is not known any more.
       box.learn(n, gone() ? [] : null);
       if (gone()) {
-        if (last) last = { ...last, live: null, tools: [] };
+        if (last) last = { ...last, live: null, thinking: false, tools: [] };
       }
     }
     busy = false;
@@ -2156,7 +2150,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       last.live && h("div.assistant", { "data-key": "live" }, h("p.who", null, h("b", null, "Pi"), " ", h("span.quiet", null, desk.tr("writes", "작성 중"))),
         last.live.cut > 0 && h("p.quiet", null, desk.tr(`The first ${count(last.live.cut)} bytes are not shown until it is done.`, `앞부분 ${count(last.live.cut)}바이트는 답변이 끝나면 표시합니다.`)), markdown(last.live.text, true)),
       others.map((t) => t.args
-        ? h("details.call", { "data-key": t.id }, h("summary", null, h("span.at", null, mark("half", desk.tr("running"))), " ", h("b", null, t.name)),
+        ? h("details.call", { "data-key": t.id }, h("summary", null, h("span.at", null, mark("half", desk.tr("running"))), " ", h("b.args", null, toolPreview(t.name, t.args))),
             code(t.args, desk.tr(`What ${t.name} was called with`, `${t.name} 호출 내용`)))
         : h("p.call", { "data-key": t.id }, mark("half", desk.tr("running")), " ", h("b", null, t.name)))));
   }
@@ -2243,8 +2237,14 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
 
   function standing() {
-    const item = gone() ? mark("dash", desk.tr("not open", "열려 있지 않음")) : silent() ? mark("bang", desk.tr("no answer", "응답 없음")) : state(sessionState(row));
-    return h("div.standing", { "data-key": "standing", title: item.textContent }, item);
+    const phase = row.confirmation ? 'question' : sessionState(row);
+    const thinking = phase === 'working' && last?.thinking && !last.tools.length;
+    const item = gone() ? mark('dash', desk.tr('not open', '열려 있지 않음')) : silent() ? mark('bang', desk.tr('no answer', '응답 없음'))
+      : thinking ? state(phase, desk.tr('Thinking…', '생각 중…')) : state(phase);
+    const reason = !gone() && !silent() && !row.confirmation && sessionState(row) === 'compacting' && {
+      manual: desk.tr('Manual request.', '수동 요청입니다.'), threshold: desk.tr('Near the context limit.', '컨텍스트 한도에 가까워졌습니다.'), overflow: desk.tr('Context limit exceeded.', '컨텍스트 한도를 넘었습니다.'),
+    }[row.compacting];
+    return h("div.standing", { "data-key": "standing", title: reason ? `${item.textContent} · ${reason}` : item.textContent }, item);
   }
 
   function modelButton() {
@@ -2358,11 +2358,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const data = await act(url, { at });
     if (data.result !== 'ok' || !writable() || row.boot !== boot || row.turn !== turn || !row.compacting) throw Error(data.why || check);
     if (data.paused || data.rows.length >= 8 || data.rows.includes(text)) throw Error(check);
+    if (new TextEncoder().encode(data.rows.join('') + text).length > MESSAGE) throw Error(desk.tr('Queue total exceeds 256 KiB. Draft unchanged.', '대기열 합계가 256 KiB를 넘습니다. 초안은 유지됩니다.'));
     let saved;
     try { saved = await act(url, { at, version: data.version, rows: [...data.rows, text] }); }
     catch { throw Error(check); }
     if (saved.result !== 'ok' || saved.rows?.length !== data.rows.length + 1) throw Error(saved.why || check);
-    return desk.tr(`Queued · ${saved.rows.length}/8`, `대기열에 추가됨 · ${saved.rows.length}/8`);
+    return { boot, turn, count: saved.rows.length, open: () => space.pending(row, box.text()) };
   }
 
   function actions(send) {
@@ -2443,6 +2444,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           button(desk.tr("Agents", "에이전트"), () => panel("agents")))));
   }
   function readingJumps() {
+    // Scrolling to the live edge acknowledges the same entries as clicking Newest.
+    if (!apart && place.follow) fresh = 0;
     const back = desk.tr('Back to reading', '읽던 위치');
     const end = fresh ? desk.tr(`Newest (${count(fresh)} more)`, `최신 (새 항목 ${count(fresh)}개)`) : desk.tr('Newest', '최신');
     return h('div.reading-jumps', { class: found ? 'stepping' : null, 'data-key': 'reading-jumps' },
@@ -2469,6 +2472,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     const current = row;
     box.target = cell ? target : null;
     box.enqueue = row.compacting && !row.asks && row.model && !error ? enqueue : null;
+    if (!box.enqueue || box.queued?.boot !== row.boot || box.queued?.turn !== row.turn) box.queued = null;
     if (read !== false || gone()) box.closeVoice();
     return h("div.box", { "data-key": `at ${id}` },
       readingJumps(),
@@ -2492,9 +2496,6 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       signIn && loginPanel(),
       h("div", { "data-key": "why" },
         question(),
-        !gone() && !silent() && row.compacting && note("quiet", state('compacting', desk.tr('Compacting context…', '컨텍스트 압축 중…')), " ",
-          { manual: desk.tr("Manual request.", "수동 요청입니다."), threshold: desk.tr("Near the context limit.", "컨텍스트 한도에 가까워졌습니다."), overflow: desk.tr("Context limit exceeded.", "컨텍스트 한도를 넘었습니다.") }[row.compacting],
-          box.enqueue && button(desk.tr('Edit queue', '대기열 편집'), () => space.pending(row, box.text()))),
         !gone() && !row.compacting && row.state === "busy" && note("quiet", desk.tr(`Pi takes no message now: ${known(row.why && desk.reason(row.why))}.`, `지금은 Pi에 메시지를 보낼 수 없습니다: ${known(row.why && desk.reason(row.why))}.`)),
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", desk.tr("Open in two Pi processes; close one to write from here.", "두 Pi 프로세스에서 열려 있습니다. 하나를 닫아야 여기서 쓸 수 있습니다.")),
@@ -2584,7 +2585,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     detachChat: s => split?.detach(s), paneActions, layouts, openHit, focusQuestion, edit: side.edit, jumpToPeer: key => split?.jumpTo(key),
     addQuote: (text, label = desk.tr("Quote")) => writable() && !error && !box.way && !box.off && !box.dictating && !box.composing && !box.adding && box.addPrompt(text, label),
     activeChat: () => split?.active(), feed, shareScreen, compose: side.compose,
-    findText, workspace, splitChat, splitGroup: (projects, item) => split?.group(projects, item), companion: (id) => split?.companion(id), splitSelection: () => split?.selected(),
+    findText, workspace, splitChat, splitGroup: (projects, item, include, appMenu) => split?.group(projects, item, include, appMenu), companion: (id) => split?.companion(id), splitSelection: () => split?.selected(),
     resumeSplit() { if (side.open) side.close(true); restoreLayout = true; draw(); },
     quickCommands() {
       if (!row || closed) return [];
@@ -2767,7 +2768,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
         }
       }
       if (!landed) {
-        if (place.follow) place.end(row?.state === "working" && !!last?.live?.text && !landing);
+        if (place.follow) place.end();
         else held();
       }
       markSeen();
@@ -2785,7 +2786,6 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     close() {
       rememberPlace();
       closed = true;
-      split?.rememberShell();
       side.leave();
       unsplit();
       globalThis.CSS?.highlights?.delete("oms-match");
