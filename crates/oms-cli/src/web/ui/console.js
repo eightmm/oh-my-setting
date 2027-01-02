@@ -9,7 +9,7 @@ import { ask, button } from "./act.js";
 import { projectBoard } from './workspace.js';
 import { here } from "./computers.js";
 import { markdown } from './md.js';
-import { cliNames, agentModel, choice, command, doing, facts, failWhy, flags, goalTime, live, mark, note, outcome, part, patchLabel, project as projectOf, reads, runRow, runStatus, section, state as stateMark, stateLabel, tell, to } from "./parts.js";
+import { cliNames, agentModel, choice, command, doing, doingNow, facts, failWhy, flags, goalTime, live, mark, note, outcome, part, patchLabel, project as projectOf, reads, runRow, runStatus, section, state as stateMark, stateLabel, tell, to } from "./parts.js";
 import { changes, checkout, goals } from "./project.js";
 import { runView } from "./run.js";
 import { inspection } from "./studio.js";
@@ -1731,7 +1731,7 @@ export class Console {
         const matches = (this.team ? picked?.[1] ?? [] : agents).filter((r) => {
           if (!words[0]) return true;
           const text = searchText([r.id, r.name, r.task, r.provider, r.model, r.served_model, r.group, r.remote?.machine,
-            runStatus(r), stateLabel(runStatus(r)), patchLabel(r), runStatus(r) !== "succeeded" ? r.activity : ""].join(" "));
+            runStatus(r), stateLabel(runStatus(r)), patchLabel(r), runStatus(r) !== "succeeded" ? `${r.activity ?? ""} ${doingNow(r.activity)}` : ""].join(" "));
           return words.every((word) => text.includes(word));
         });
         const rows = this.stage ? matches.filter((r) => stageOf(r) === this.stage) : matches;

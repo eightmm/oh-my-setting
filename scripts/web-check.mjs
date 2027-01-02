@@ -117,7 +117,7 @@ function seeded() {
   // At work, and owned by this script, which lives.
   const mine = readFileSync(`/proc/${process.pid}/stat`, "utf8").split(") ").at(-1).split(" ")[19];
   ids.live = "rlive1";
-  home.copy(ids.asked, ids.live, { status: "running", action: "delegate", provider: "claude", model: "test-writer", served_model: null, task: "Write the tests", session: "s-open", finished_at: null, created_at: Math.floor(Date.now() / 1000), started_at: Math.floor(Date.now() / 1000), activity: "reads a.txt", summary: "", owner: { pid: process.pid, started: mine } });
+  home.copy(ids.asked, ids.live, { status: "running", action: "delegate", provider: "claude", model: "test-writer", served_model: null, task: "Write the tests", session: "s-open", finished_at: null, created_at: Math.floor(Date.now() / 1000), started_at: Math.floor(Date.now() / 1000), activity: "→ run_command make a.txt", summary: "", owner: { pid: process.pid, started: mine } });
   return { home, one, two, ids };
 }
 
@@ -1356,7 +1356,7 @@ esac
     await page.locator('.top [data-tab="agents"]').click();
     await t.until("only this session's four subagents", async () => (await page.locator(".swarm a.row").count()) === 4);
     const panel = await t.text(".console");
-    ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "reads a.txt", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
+    ok("group, activity and failures", ["Team", "Check imports", "failed", "Check build", "check failed", "Write the tests", "Run make a.txt", "running"].every((s) => panel.includes(s)) && !panel.includes("A different session"), panel);
     const agent = (id) => page.locator(`.swarm a.row[data-key="${id}"]`);
     const reported = await agent("rverify").innerText();
     ok("the same row identifies provider and both models", ["agy", "build-auto", "build-model-extended-context"].every((v) => reported.includes(v)), reported);
@@ -1532,7 +1532,7 @@ esac
     }
     ok("board replaces the duplicate list", !await views.getByText("List").count());
     const search = page.locator(".agent-search");
-    for (const [term, ...ids] of [["보고서".normalize("NFD"), "rfailed"], ["reads a.txt", "rlive1"], ["patch to review", "rdocs", "rverify"]]) {
+    for (const [term, ...ids] of [["보고서".normalize("NFD"), "rfailed"], ["Run make a.txt", "rlive1"], ["patch to review", "rdocs", "rverify"]]) {
       await search.fill(term);
       await t.until(`search includes ${term}`, () => only(...ids));
     }
