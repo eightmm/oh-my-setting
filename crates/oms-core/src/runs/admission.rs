@@ -644,9 +644,10 @@ impl Manager {
         }
         // A follow-up sent while the run works waits for it, where its provider allows.
         let kind = old.provider.as_deref().and_then(|p| self.login(p));
-        // The shell of agy stays in the folder where the conversation began, which is gone.
+        // The shell of agy stays in the folder where the conversation began, which is gone
+        // for isolated copies; direct project chats stay in the checkout directory.
         let stuck = kind.is_none_or(|(login, _)| {
-            login.kind == Kind::Agy
+            (login.kind == Kind::Agy && old.project_chat.is_none())
                 || !Capabilities::of(login.kind).usable(Capability::SessionResume)
         });
         if let Some((login, _)) = kind.filter(|_| old.status.is_live() && !wrote)

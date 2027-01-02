@@ -85,9 +85,12 @@ impl Manager {
         let checkout = match mode {
             Mode::Write if call.req.project_chat.is_some() => {
                 if !call.req.cli_chat
-                    || call.req.provider.as_deref() != Some("claude")
-                    || call.login.kind != Kind::Claude
-                    || call.login.id != "claude"
+                    || !matches!(
+                        call.req.provider.as_deref(),
+                        Some("claude" | "codex" | "agy")
+                    )
+                    || !matches!(call.login.kind, Kind::Claude | Kind::Codex | Kind::Agy)
+                    || call.login.id != call.login.kind.id()
                     || call.req.paid.is_some()
                     || call.req.verify.is_some()
                     || pinned.is_some()
@@ -254,7 +257,10 @@ impl Manager {
             if mode != Mode::Write || billing != Some(Billing::Subscription) {
                 return Err(Failure::invalid("project chat requires a subscription"));
             }
-            crate::provider::project_chat(&job)
+            call.login
+                .kind
+                .project_chat_command(&job)
+                .ok_or_else(|| Failure::invalid("provider does not support native project chat"))?
         } else if call.req.cli_chat {
             call.login.kind.chat_command(&job)
         } else {

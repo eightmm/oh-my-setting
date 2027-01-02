@@ -64,13 +64,14 @@ With terminal access, **＋** beside a project opens an OMS chat. Opening or res
 start a process. By default the official subscription CLI runs in a writable isolated copy. Review
 its changes before applying them.
 
-For **Claude Code**, choose **Work directly in project** before the first message and confirm
-only for a trusted project. This grants the CLI shell and edit access as the web server user,
-including Git, network access and installed dependencies. The **Direct** badge means changes
-are immediate in the shared checkout, with no patch review or automatic rollback. Cancellation
-cannot undo commands. After a reload the next send requires confirmation again. Start a new
-chat to change scope. Delegated workers and existing isolated conversations remain isolated.
-Subscription checks, CLI-managed restrictions and host network policies still apply.
+For **Claude Code, Codex and Antigravity**, choose **Work directly in project** before the first
+message and confirm only for a trusted project. This grants the CLI shell and edit access as the
+web server user, including Git, network access and installed dependencies. The **Direct** badge
+means changes are immediate in the shared checkout, with no patch review or automatic rollback.
+Cancellation cannot undo commands. After a reload the next send requires confirmation again.
+Start a new chat to change scope. Delegated workers and existing isolated conversations remain
+isolated. Subscription checks, CLI-managed restrictions (including ignored user config/rules for
+Codex and credit-overage/MCP denials for Antigravity) and host network policies still apply.
 
 Pi, Claude Code, Codex and Antigravity share the composer, message controls, Markdown and
 activity summaries. A visible browser tab uses one event stream, even in split view. Changes
@@ -83,11 +84,11 @@ private history. `/continue` prepares an editable request to finish and verify t
 work; review it and press Send or Queue. Commands marked **CLI reference** are not sent.
 
 During a run, Send queues a continuation on the same CLI. It starts only after success, not as an
-interrupt. Claude Code and Codex resume the CLI session. Antigravity pins its shell to the
-previous working directory, so each follow-up starts a fresh CLI conversation with bounded
-prior requests and the last reply summary. With an empty composer, use **Stop** to request
-cancellation and confirm it. While drafting, use the chat menu instead. Closing the pane
-does not cancel anything.
+interrupt. Claude Code and Codex resume the CLI session. Antigravity resumes its CLI conversation
+in direct project chats; for isolated copies it pins its shell to the previous working directory,
+so each isolated follow-up starts a fresh CLI conversation with bounded prior requests and the
+last reply summary. With an empty composer, use **Stop** to request cancellation and confirm it.
+While drafting, use the chat menu instead. Closing the pane does not cancel anything.
 The sidebar remembers chats in this tab, including the latest 24 receipts per chat, not a second
 copy of their transcripts. Recent chats are also discovered from project run records across tabs and
 devices. Opening by name returns to the last chat for that project and app.

@@ -4970,7 +4970,7 @@ test("project board renders unified notes, claims, conflicts and releases a clai
   await until("conflict cleared", () => !dialog.textContent.includes("File claim conflicts"));
 });
 
-test("console board tab mounts shared board view, reacts to notifyBoard, and cleans up on close", async (t) => {
+test("console board tab mounts shared board view, reacts to notifyBoard, and cleans up on tab switch and close", async (t) => {
   const { notifyBoard } = await import(new URL("workspace.js", ui));
   document.addEventListener = () => {};
   document.removeEventListener = () => {};
@@ -5000,10 +5000,172 @@ test("console board tab mounts shared board view, reacts to notifyBoard, and cle
   version = 2;
   notifyBoard();
   await until("docked board refreshed", () => slot.textContent.includes("Board v2"));
-  view.close();
+
+  // Switching to another tab disposes the boardView so returning creates a fresh live listener.
+  view.show("agents");
+  view.drawn({ querySelector: (sel) => (sel === ".console-body" ? { querySelector: () => null } : null) });
   assert.equal(view.boardView, null);
   version = 3;
   notifyBoard();
   await new Promise((r) => setTimeout(r, 30));
-  assert.ok(!slot.textContent.includes("Board v3"), "closed board view must stop listening");
+  assert.ok(!slot.textContent.includes("Board v3"), "hidden board view must stop listening");
+
+  view.show("board");
+  const root2 = view.render(true, "s-board", false);
+  const slot2 = root2.querySelector('[data-slot="board"]') ?? root2.find("board-slot")[0];
+  view.drawn({ querySelector: (sel) => (sel === ".console-body" ? { querySelector: (s) => (s === '[data-slot="board"]' ? slot2 : null) } : null) });
+  await until("returned board loaded fresh data", () => slot2.textContent.includes("Board v3"));
+  version = 4;
+  notifyBoard();
+  await until("returned board reacts to notifyBoard", () => slot2.textContent.includes("Board v4"));
+
+  view.close();
+  assert.equal(view.boardView, null);
+  version = 5;
+  notifyBoard();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(!slot2.textContent.includes("Board v5"), "closed board view must stop listening");
+});
+
+test("direct project chat option is offered for codex and agy with provider name confirmation", async (t) => {
+  const { appPage } = await import(new URL("console.js", ui));
+  const prevConfirm = globalThis.confirm;
+  const prevLocation = globalThis.location;
+  const prevHistory = globalThis.history;
+  const prevAdd = document.addEventListener;
+  const prevRem = document.removeEventListener;
+  const prevClassList = Object.getOwnPropertyDescriptor(Node.prototype, "classList");
+  const prevQuery = Node.prototype.querySelector;
+  document.addEventListener = () => {};
+  document.removeEventListener = () => {};
+  Node.prototype.querySelector = function (what) {
+    if (what.startsWith(".")) return this.find(what.slice(1))[0] ?? null;
+    return prevQuery.call(this, what);
+  };
+  Object.defineProperty(Node.prototype, "classList", {
+    configurable: true,
+    get() {
+      return {
+        add: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.add(n);
+          this.className = [...set].join(" ");
+        },
+        remove: (...names) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          for (const n of names) set.delete(n);
+          this.className = [...set].join(" ");
+        },
+        toggle: (n, force) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean));
+          const on = force ?? !set.has(n);
+          if (on) set.add(n); else set.delete(n);
+          this.className = [...set].join(" ");
+          return on;
+        },
+        contains: (n) => this.className.split(/\s+/).includes(n),
+      };
+    },
+  });
+  t.after(() => {
+    globalThis.confirm = prevConfirm;
+    globalThis.location = prevLocation;
+    globalThis.history = prevHistory;
+    if (prevClassList) Object.defineProperty(Node.prototype, "classList", prevClassList);
+    else delete Node.prototype.classList;
+    Node.prototype.querySelector = prevQuery;
+    if (prevAdd) document.addEventListener = prevAdd; else delete document.addEventListener;
+    if (prevRem) document.removeEventListener = prevRem; else delete document.removeEventListener;
+  });
+  globalThis.location = { hash: "#/chat/p1/codex/new" };
+  globalThis.history = { state: null, replaceState() {} };
+
+  for (const [provider, display] of [["codex", "Codex"], ["agy", "Antigravity"]]) {
+    forget();
+    const previews = [];
+    const prompts = [];
+    globalThis.confirm = (msg) => { prompts.push(msg); return true; };
+    answer = (path, init) => {
+      if (path === "/overview") return { read_only: false, terminal: true, projects: [{ id: "p1", name: "App" }] };
+      if (init.method === "POST" && path.endsWith("/direct")) {
+        const body = JSON.parse(init.body);
+        if (body.action === "preview") {
+          previews.push(body);
+          return { ticket: "t".repeat(16), project_chat: true, provider, model: "m1" };
+        }
+        if (body.action === "start") return { result: "accepted", run: "r1" };
+        if (body.action === "models") return { models: [{ id: "m1", efforts: [] }] };
+      }
+      if (path.startsWith("/runs/r1")) {
+        return { run: { id: "r1", status: "succeeded", provider, task: "hi", session: `web-project-p1-${provider}-x`, project_chat: [1, 1], seq: 0, mode: "write" } };
+      }
+      return { sessions: [] };
+    };
+    begin();
+    use("/overview");
+    await until("overview loaded", () => use("/overview").data?.terminal === true);
+    const page = appPage("p1", provider, "new");
+    const rendered = page.render();
+    const slot = rendered.children[0];
+    assert.ok(slot, `${provider} should render cli slot`);
+    page.drawn({ querySelector: (s) => (s === "[data-slot=cli]" ? slot : null) });
+    const allButtons = (n) => (n.nodeName === "button" ? [n] : n.childNodes.flatMap(allButtons));
+    const directBtn = allButtons(slot).find((b) => b.textContent === "Work directly in project");
+    assert.ok(directBtn, `${provider} should show Work directly in project button`);
+    directBtn.onclick();
+    assert.equal(prompts.length, 1);
+    assert.ok(prompts[0].includes(`Allow ${display} to edit App directly`), prompts[0]);
+    const input = slot.querySelector("textarea");
+    assert.ok(input, `${provider} should have composer textarea`);
+    input.value = "hello";
+    input.oninput?.({ target: input });
+    input.onkeydown?.({ key: "Enter", shiftKey: false, preventDefault() {}, stopPropagation() {} });
+    await until(`${provider} preview sent`, () => previews.length === 1);
+    assert.equal(previews[0].project_chat, true);
+    assert.equal(previews[0].provider, provider);
+    page.close();
+  }
+});
+
+test("direct chat flag persists for codex and agy in overview merge and reload restore", async (t) => {
+  const { forget, begin, use } = await import(new URL("api.js", ui));
+  const { apps } = await import(new URL("console.js", ui));
+  const project = "p12345678";
+  const codexRef = "c".repeat(24);
+  const agyRef = "a".repeat(24);
+  forget();
+  answer = (path) => {
+    if (path === "/overview") {
+      return {
+        read_only: false,
+        terminal: true,
+        projects: [{ id: project, name: "App" }],
+        chats: [
+          { project, program: "codex", reference: codexRef, ids: ["r1"], title: "Codex direct", state: "idle", direct: true },
+          { project, program: "agy", reference: agyRef, ids: ["r2"], title: "AGY direct", state: "idle", direct: true },
+        ],
+      };
+    }
+    return { sessions: [] };
+  };
+  begin();
+  use("/overview");
+  await until("overview chats loaded", () => use("/overview").data?.chats?.length === 2);
+  const merged = apps();
+  assert.equal(merged.find((c) => c.reference === codexRef)?.direct, true);
+  assert.equal(merged.find((c) => c.reference === agyRef)?.direct, true);
+
+  const prev = sessionStorage.getItem("oms-web-chats");
+  t.after(() => {
+    if (prev === null) sessionStorage.removeItem("oms-web-chats");
+    else sessionStorage.setItem("oms-web-chats", prev);
+  });
+  sessionStorage.setItem("oms-web-chats", JSON.stringify([
+    { project, program: "codex", reference: codexRef, ids: ["r1"], direct: true },
+    { project, program: "agy", reference: agyRef, ids: ["r2"], direct: true },
+  ]));
+  const reloaded = await import(new URL("console.js?direct-restore=1", ui));
+  const restored = reloaded.apps();
+  assert.equal(restored.find((c) => c.reference === codexRef)?.direct, true);
+  assert.equal(restored.find((c) => c.reference === agyRef)?.direct, true);
 });

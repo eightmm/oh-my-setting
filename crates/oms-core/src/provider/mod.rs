@@ -18,7 +18,6 @@ use std::{
 mod agy;
 mod caps;
 mod claude;
-pub(crate) use claude::project_chat;
 mod codex;
 mod kiro;
 pub mod pi;
@@ -433,6 +432,15 @@ impl Kind {
         match self {
             Self::Claude => claude::command(job, true),
             _ => self.command(job),
+        }
+    }
+
+    pub(crate) fn project_chat_command(self, job: &Job<'_>) -> Option<Command> {
+        match self {
+            Self::Claude => Some(claude::project_chat(job)),
+            Self::Codex => Some(codex::project_chat(job)),
+            Self::Agy => Some(agy::project_chat(job)),
+            _ => None,
         }
     }
 
@@ -1303,5 +1311,76 @@ mod tests {
             });
             assert!(last.unwrap().contains("a.txt: hello"), "{kind:?} text");
         }
+    }
+
+    #[test]
+    fn project_chat_commands_keep_provider_guards() {
+        let cfg = Config::default();
+        let paths = crate::config::Paths {
+            config: PathBuf::from("/tmp/oms-cfg"),
+            state: PathBuf::from("/tmp/oms-state"),
+            data: PathBuf::from("/tmp/oms-data"),
+        };
+        let model = ModelInfo::named("test-model");
+        let job = Job {
+            prompt: "check files",
+            model: &model,
+            effort: None,
+            mode: Mode::Write,
+            resume: Some("sess-1"),
+            cfg: &cfg,
+            paths: &paths,
+            cwd: Path::new("/tmp/project"),
+            copy: None,
+            sandbox: None,
+        };
+        let args = |cmd: Command| -> Vec<String> {
+            cmd.args
+                .into_iter()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let claude = args(Kind::Claude.project_chat_command(&job).unwrap());
+        assert!(claude.contains(&"-p".into()));
+        assert!(claude.contains(&"--strict-mcp-config".into()));
+        assert!(
+            claude
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "acceptEdits"])
+        );
+        assert!(claude.windows(2).any(|w| w == ["--allowedTools", "Bash"]));
+        assert!(!claude.contains(&"--settings".into()));
+        assert!(claude.windows(2).any(|w| w == ["--resume", "sess-1"]));
+
+        let codex = args(Kind::Codex.project_chat_command(&job).unwrap());
+        assert_eq!(codex.first().map(String::as_str), Some("exec"));
+        assert!(codex.contains(&"--ignore-user-config".into()));
+        assert!(codex.contains(&"--ignore-rules".into()));
+        assert!(
+            codex
+                .windows(2)
+                .any(|w| w == ["--sandbox", "danger-full-access"])
+        );
+        assert!(
+            codex
+                .windows(2)
+                .any(|w| w == ["-c", "approval_policy=\"never\""])
+        );
+        assert!(codex.windows(2).any(|w| w == ["-c", "features.apps=false"]));
+        assert!(codex.windows(2).any(|w| w == ["--cd", "/tmp/project"]));
+        assert!(codex.windows(2).any(|w| w == ["resume", "sess-1"]));
+
+        let agy = args(Kind::Agy.project_chat_command(&job).unwrap());
+        assert!(agy.windows(2).any(|w| w == ["--mode", "auto"]));
+        assert!(!agy.contains(&"--sandbox".into()));
+        let settings_idx = agy.iter().position(|a| a == "--settings").unwrap();
+        let settings: Value = serde_json::from_str(&agy[settings_idx + 1]).unwrap();
+        assert_eq!(settings["useG1Credits"], json!(false));
+        assert_eq!(settings["permissions"]["deny"], json!(["mcp(*)"]));
+        assert!(agy.windows(2).any(|w| w == ["--conversation", "sess-1"]));
+
+        assert!(Kind::Kiro.project_chat_command(&job).is_none());
+        assert!(Kind::Pi.project_chat_command(&job).is_none());
     }
 }

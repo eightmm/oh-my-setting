@@ -312,6 +312,129 @@ fn direct_chat_project_access_is_explicit_and_cannot_cross_into_a_worker() {
 }
 
 #[test]
+fn direct_chat_project_access_supports_codex_and_agy() {
+    for (provider, chat_key, session_id) in [
+        ("codex", "c".repeat(24), "s-codex"),
+        ("agy", "d".repeat(24), "s-agy"),
+    ] {
+        let rig = Rig::new();
+        let store = store(&rig);
+        save(&store, &record(&rig, "r1", 50, RunStatus::Succeeded));
+        let web = terminals(&rig);
+        let path = format!("/api/v1/projects/{}/direct", project(&web, &rig));
+        let post = |b: &Value| web.send("POST", &path, &web.ours(), &b.to_string());
+        let mut request = json!({
+            "action": "preview",
+            "provider": provider,
+            "task": "FAKE=edit",
+            "write": true,
+            "project_chat": true,
+        });
+        assert_eq!(post(&request).status, 400, "{provider} requires chat key");
+        request["chat"] = chat_key.clone().into();
+        let control = another(&rig, &web, &["--control"]);
+        assert_eq!(
+            control
+                .send("POST", &path, &control.ours(), &request.to_string())
+                .status,
+            403,
+            "{provider} requires terminal grant"
+        );
+        let send = |req: &Value| {
+            let plan = post(req);
+            assert_eq!(plan.status, 200, "{provider}: {}", plan.body);
+            assert_eq!(plan.json()["project_chat"], req["project_chat"]);
+            let started = post(&json!({"action": "start", "ticket": plan.json()["ticket"]}));
+            assert_eq!(started.status, 202, "{provider}: {}", started.body);
+            let id = started.json()["run"].as_str().unwrap().to_owned();
+            eventually("project chat finished", || {
+                store.load(&id).is_ok_and(|r| !r.status.is_live())
+            });
+            let run = store.load(&id).unwrap();
+            assert_eq!(
+                run.status,
+                RunStatus::Succeeded,
+                "{provider}: {:?}",
+                run.error
+            );
+            run
+        };
+        let marker = rig.repo.join(format!("made-by-{provider}"));
+        request["project_chat"] = false.into();
+        let isolated = send(&request);
+        assert!(isolated.patch.is_some() && !marker.exists(), "{provider}");
+        request["project_chat"] = true.into();
+        request["previous"] = isolated.id.into();
+        assert_eq!(post(&request).status, 400, "{provider} cannot switch scope");
+        request["previous"] = Value::Null;
+        let native = send(&request);
+        assert!(native.patch.is_none() && marker.exists(), "{provider}");
+        request["previous"] = native.id.into();
+        request["project_chat"] = false.into();
+        assert_eq!(post(&request).status, 400, "{provider} cannot leave scope");
+        request["project_chat"] = true.into();
+        request["task"] = "continue".into();
+        send(&request);
+        let calls: Vec<_> = rig
+            .model_calls()
+            .into_iter()
+            .filter(|c| c.starts_with(&format!("{provider} ")))
+            .collect();
+        let exec_calls: Vec<_> = match provider {
+            "codex" => calls
+                .into_iter()
+                .filter(|c| c.starts_with("codex exec "))
+                .collect(),
+            "agy" => calls
+                .into_iter()
+                .filter(|c| c.contains("--input-format stream-json"))
+                .collect(),
+            _ => unreachable!(),
+        };
+        assert_eq!(exec_calls.len(), 3, "{provider}: {exec_calls:?}");
+        match provider {
+            "codex" => {
+                assert!(
+                    exec_calls[0].contains("--sandbox workspace-write"),
+                    "{exec_calls:?}"
+                );
+                for direct in &exec_calls[1..] {
+                    assert!(
+                        direct.contains("--sandbox danger-full-access")
+                            && direct.contains("--ignore-user-config")
+                            && direct.contains("--ignore-rules"),
+                        "{direct}"
+                    );
+                }
+                assert!(
+                    exec_calls[2].contains(&format!("resume {session_id}")),
+                    "{}",
+                    exec_calls[2]
+                );
+            }
+            "agy" => {
+                assert!(exec_calls[0].contains("--sandbox"), "{exec_calls:?}");
+                for direct in &exec_calls[1..] {
+                    assert!(
+                        !direct.contains("--sandbox")
+                            && direct.contains("--mode auto")
+                            && direct.contains("\"useG1Credits\":false")
+                            && direct.contains("mcp(*)"),
+                        "{direct}"
+                    );
+                }
+                assert!(
+                    exec_calls[2].contains(&format!("--conversation {session_id}")),
+                    "{}",
+                    exec_calls[2]
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
 fn direct_chat_waits_for_the_same_writing_cli() {
     let rig = Rig::new();
     let store = store(&rig);

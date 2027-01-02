@@ -4,6 +4,43 @@ use serde_json::json;
 
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
+/// A user opening Antigravity under their terminal grant, not a delegated job.
+/// Keep credit-overage and MCP guards while running in the project checkout.
+pub(crate) fn project_chat(job: &Job<'_>) -> Command {
+    let mut settings = json!({});
+    if !job.cfg.billing.allow_credit_overage {
+        settings["useG1Credits"] = json!(false);
+    }
+    settings["permissions"] = json!({"deny": ["mcp(*)"]});
+    let model = match job.effort {
+        Some(effort) if !job.model.efforts.is_empty() => format!("{}-{effort}", job.model.id),
+        _ => job.model.id.clone(),
+    };
+    let mut args: Vec<OsString> = [
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--model",
+        &model,
+        "--settings",
+        &settings.to_string(),
+        "--mode",
+        "auto",
+    ]
+    .map(Into::into)
+    .into();
+    if let Some(session) = job.resume {
+        args.extend(["--conversation", session].map(OsString::from));
+    }
+    let line = json!({"event": "user", "message": {"content": job.prompt}});
+    Command {
+        args,
+        stdin: format!("{line}\n").into_bytes(),
+        env: Vec::new(),
+    }
+}
+
 pub fn command(job: &Job<'_>) -> Command {
     let overage = job.cfg.billing.allow_credit_overage;
     let mut settings = json!({});

@@ -333,7 +333,7 @@ function mergeServerChats(over) {
     threads.set(c.reference, {
       project: c.project, program: c.program, reference: c.reference,
       ids: c.ids.slice(-24), title, pin: false, closed: false,
-      direct: c.program === 'claude' && c.direct === true,
+      direct: cliNames.has(c.program) && c.direct === true,
       state: typeof c.state === 'string' ? c.state : 'idle', sending: false,
     });
   }
@@ -354,7 +354,7 @@ try {
     const choice = Array.isArray(t.choice) && t.choice.length === 3 && t.choice.every(x => typeof x === 'string') ? t.choice : undefined;
     const {project,program,reference,ids} = t;
     const title = typeof t.title === 'string' && new TextEncoder().encode(t.title).length <= 240 ? t.title : undefined;
-    threads.set(reference,{project,program,reference,ids,choice,title,pin:t.pin === true,closed:t.closed === true,direct:program === 'claude' && t.direct === true,state:'idle',sending:t.sending ? 'unknown' : false});
+    threads.set(reference,{project,program,reference,ids,choice,title,pin:t.pin === true,closed:t.closed === true,direct:cliNames.has(program) && t.direct === true,state:'idle',sending:t.sending ? 'unknown' : false});
   }
 } catch { /* memory only */ }
 // A reference is a hint only. Never type into a shell that happened to run this app.
@@ -694,11 +694,11 @@ function appPane(project, program, wanted, current, owner) {
       `${used ? count(input) : '?'} / ${known ? count(size) : '?'} CTX`].filter(Boolean).join(' · ');
   }
   const projectLabel = tr('Work directly in project', '프로젝트에서 직접 작업');
-  const approve = () => confirm(tr(`Allow Claude Code to edit ${projectOf(project)?.name || project} directly and run shell commands as your user? This includes Git, network access and installed dependencies. No patch review or automatic undo.`, `Claude Code가 ${projectOf(project)?.name || project} 원본을 바로 수정하고 내 계정으로 터미널 명령을 실행하도록 허용할까요? Git·네트워크·설치된 의존성을 사용할 수 있습니다. 변경 검토나 자동 복구 없이 적용됩니다.`));
+  const approve = () => confirm(tr(`Allow ${name} to edit ${projectOf(project)?.name || project} directly and run shell commands as your user? This includes Git, network access and installed dependencies. No patch review or automatic undo.`, `${name}가 ${projectOf(project)?.name || project} 원본을 바로 수정하고 내 계정으로 터미널 명령을 실행하도록 허용할까요? Git·네트워크·설치된 의존성을 사용할 수 있습니다. 변경 검토나 자동 복구 없이 적용됩니다.`));
   const menu = h('div.about.cli-menu', {id:menuId, popover:'auto', role:'dialog', 'aria-label':menuLabel},
     h('div.about-project', null, icon('projects'), h('a', {href:to.project(project)}, projectOf(project)?.name || project)),
     h('div.about-list', null, side?.returnOwner && button(side.owner, () => { menu.hidePopover(); side.returnOwner(); }),
-      fresh), provider === 'claude' && h('small.quiet',null,thread.direct ? projectLabel : tr('Isolated changes · Start a new chat to work directly.', '격리 작업 · 직접 작업은 새 대화에서 선택하세요.')), contextInfo);
+      fresh), cliNames.has(provider) && h('small.quiet',null,thread.direct ? projectLabel : tr('Isolated changes · Start a new chat to work directly.', '격리 작업 · 직접 작업은 새 대화에서 선택하세요.')), contextInfo);
   menu.addEventListener('beforetoggle', e => {
     if (e.newState !== 'open') return;
     menu.querySelector('.closed-chats')?.remove();
@@ -761,7 +761,7 @@ function appPane(project, program, wanted, current, owner) {
   const welcome = () => log.replaceChildren(h('div.cli-intro', null,
     h('strong', null, tr('What would you like to work on?', '어떤 작업을 할까요?')),
     h('small', null, thread.direct ? tr('Direct edits and commands in this checkout', '프로젝트 원본에서 바로 수정·실행') : tr('Subscription CLI · Review changes before applying', '구독 CLI · 변경 검토 후 적용')),
-    provider === 'claude' && !thread.direct && button(projectLabel, () => {
+    cliNames.has(provider) && !thread.direct && button(projectLabel, () => {
       if (!valid() || busy || thread.ids.length || !approve()) return;
       thread.direct = true; thread.approved = true; saveThreads();
       node.querySelector('.cli-scope').hidden = false;
@@ -1598,6 +1598,9 @@ export class Console {
         };
       }
       if (boardSlot.firstChild !== this.boardView.node) boardSlot.replaceChildren(this.boardView.node);
+    } else if (this.boardView) {
+      this.boardView.close();
+      this.boardView = null;
     }
     const inspectionSlot = panel && panel.querySelector('[data-slot="inspection"]');
     if (inspectionSlot) {

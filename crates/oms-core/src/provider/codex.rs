@@ -17,6 +17,45 @@ const CLOSED: &[&str] = &[
     "remote_plugin",
 ];
 
+/// A user opening Codex under their terminal grant, not a delegated job.
+/// Keep subscription auth, closed non-file features, and ignored user config/rules.
+pub(crate) fn project_chat(job: &Job<'_>) -> Command {
+    let mut args: Vec<OsString> = [
+        "exec",
+        "--json",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--sandbox",
+        "danger-full-access",
+        "--model",
+        &job.model.id,
+        "-c",
+        "approval_policy=\"never\"",
+    ]
+    .map(Into::into)
+    .into();
+    for feature in CLOSED {
+        args.extend(["-c".into(), format!("features.{feature}=false").into()]);
+    }
+    if let Some(effort) = job.effort {
+        args.extend([
+            "-c".into(),
+            format!("model_reasoning_effort=\"{effort}\"").into(),
+        ]);
+    }
+    if let Some(session) = job.resume {
+        args.extend(["--cd".into(), job.cwd.as_os_str().to_owned()]);
+        args.extend(["resume", session].map(OsString::from));
+    }
+    args.push("-".into());
+    Command {
+        args,
+        stdin: job.prompt.as_bytes().to_vec(),
+        env: Vec::new(),
+    }
+}
+
 pub fn command(job: &Job<'_>) -> Command {
     let mut args: Vec<OsString> = ["exec", "--json", "--skip-git-repo-check"]
         .map(Into::into)

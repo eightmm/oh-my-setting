@@ -367,9 +367,9 @@ impl Previews {
             ));
         }
         let mode = if write { Mode::Write } else { Mode::ReadOnly };
-        if native && (chat.is_none() || provider != "claude") {
+        if native && (chat.is_none() || !matches!(provider.as_str(), "claude" | "codex" | "agy")) {
             return Err(Refusal::bad(
-                "native workspace requires a Claude Code conversation",
+                "native workspace requires a Claude Code, Codex, or Antigravity conversation",
             ));
         }
         let session = if let Some(key) = chat {
