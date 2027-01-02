@@ -1231,7 +1231,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 .with-splits:has(.split-grid.primary) > .talk { border-color: var(--accent); }
 .with-splits .turn-rail { display: none; }
 @media (min-width: 1001px) {
-  .tool-pair:not([data-tiles]):not(:has(.split-grid.focused)) > .talk:has(.turn-rail:not([hidden])) { padding-left: 32px; }
+  .tool-pair:not([data-tiles]):not(:has(.split-grid.focused)) > .talk:has(.turn-rail:not([hidden])) { --rail: 18px; padding-left: 32px; }
   .tool-pair:not([data-tiles]):not(:has(.split-grid.focused)) .turn-rail:not([hidden]) { display: block; }
 }
 .with-splits .talk > .top { position: sticky; inset: 0 0 auto; height: auto; margin: 0 0 4px; padding: 4px 0; }
@@ -1381,7 +1381,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 .with-splits .agent-shortcut { display: grid; place-items: center; background: transparent; color: var(--dim); border: none; padding: 4px; }
 .with-splits .agent-shortcut:hover { background: var(--press); }
 @container conversations (width >= 740px) {
-  :root:not([data-split-tabs]) .with-splits:not(:has(.split-grid.focused)):has(.split-add) :is(.talk[data-corner], .split-pane[data-corner] .talk) > .top { padding-left: calc(var(--controls-w) - 8px); }
+  :root:not([data-split-tabs]) .with-splits:not(:has(.split-grid.focused)):has(.split-add) :is(.talk[data-corner], .split-pane[data-corner] .talk) > .top { padding-left: calc(var(--controls-w) - 8px - var(--rail, 0px)); }
   :root:not([data-split-tabs]) .with-splits:not(:has(.split-grid.focused)) .split-tool[data-corner] .console:not(.expanded) .console-head { padding-left: var(--controls-w); }
 }
 .with-splits .split-tabs { margin-left: var(--controls-w); }
@@ -1417,7 +1417,7 @@ main > .told { position: sticky; top: var(--bar); z-index: 5; background: var(--
 @container chat-head (max-width: 490px) { .with-splits .top :is(.find-chat, .ways button:not([data-tab=agents])) { display: none; } .with-splits :is(.talk, .cli-chat) > .top > .model-pick { max-width: clamp(80px, 100cqw - 248px, 205px); } }
 @container chat-head (max-width: 365px) {
   .with-splits .top .context { display: none; }
-  .with-splits .talk .top h1:not(:empty) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; font-size: var(--sub); line-height: calc(16rem / 14); }
+  .with-splits .talk .top h1:not(:empty) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 1; white-space: normal; word-break: break-all; font-size: var(--sub); line-height: calc(18rem / 14); }
 }
 .with-splits:has(.split-grid.focused) { grid-template-columns: minmax(0,1fr); grid-template-rows: auto auto; }
 .with-splits:has(.split-grid.focused:not(.primary)) > .talk, .split-grid.focused .split-pane:not(.chosen) { display: none; }
