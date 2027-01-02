@@ -226,11 +226,13 @@ impl Manager {
 
     /// What a new worker needs to go on with the work of others: what was asked, the
     /// oldest first, and what the last one said.
-    pub(super) fn story(&self, id: &str) -> String {
+    pub(super) fn story(&self, id: &str, chat: bool) -> String {
         let row: Vec<_> = self.before(id).collect();
-        let mut out = String::from(
-            "You go on with the work of another worker. What it was asked, the oldest first:",
-        );
+        let mut out = String::from(if chat {
+            "Previous messages in this conversation, oldest first:"
+        } else {
+            "You go on with the work of another worker. What it was asked, the oldest first:"
+        });
         let asked = |run: &RunRecord| {
             let mut text = format!("\n\n{}", run.task.trim());
             let told = run

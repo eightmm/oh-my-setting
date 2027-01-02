@@ -221,6 +221,11 @@ clean) begin; sleep 1; say "NO FINDINGS"; end "NO FINDINGS" ;;
 secret) begin; say "found $(cat "$HOME/secret")"; end "found $(cat "$HOME/secret")" ;;
 firstline) begin; sed -i '1s/.*/first/' a.txt; say "edited"; end "edited" ;;
 lastline) begin; sed -i '$s/.*/last/' a.txt; say "edited"; end "edited" ;;
+subagent)
+    begin
+    echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"private-tool-id","name":"Agent","input":{"subagent_type":"Explore","prompt":"internal task"}}]}}'
+    echo '{"type":"assistant","parent_tool_use_id":"private-tool-id","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/lib.rs"}}]}}'
+    end "reviewed" ;;
 edit) begin; echo "by $me" >"made-by-$me"; echo changed >a.txt; say "edited"; end "edited" ;;
 many) begin; mkdir many; (cd many && seq 2100 | split -l 1 -a 3 - f); say "made"; end "made" ;;
 moves) begin; mv a.txt b.txt; printf 'new\033]0;\nunseen\n' >c.txt; say "moved"; end "moved" ;;

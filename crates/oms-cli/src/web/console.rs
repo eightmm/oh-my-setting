@@ -321,20 +321,25 @@ impl Panes {
             let app = p.app();
             let program = match &app {
                 Some(app) => app.program,
+                None if p.program == "shell" => "shell",
                 None => apps::known(&p.program)?,
             };
             let (mut title, state) = app.map_or_else(Default::default, |a| (a.title, a.state));
             if title.is_empty() && p.program != "shell" {
                 title = p.asked.get().cloned().unwrap_or_default();
             }
-            Some(json!({
+            let mut row = json!({
                 "project": p.project,
                 "program": program,
                 "reference": &p.id[..24],
                 "title": title,
                 "state": state.unwrap_or("unknown"),
                 "shell": p.program == "shell",
-            }))
+            });
+            if p.program == "shell" {
+                row["slot"] = p.slot.into();
+            }
+            Some(row)
         });
         rows.collect()
     }

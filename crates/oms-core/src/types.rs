@@ -295,6 +295,12 @@ pub struct RunRequest {
     pub request_root: Option<String>,
     #[serde(skip)]
     pub receipt: Option<crate::delivery::Receipt>,
+    /// Web chat sends the user's turn, not the delegation prompt. Never an RPC option.
+    #[serde(skip)]
+    pub cli_chat: bool,
+    /// Terminal-authorised native conversation. Not a worker or an RPC option.
+    #[serde(skip)]
+    pub project_chat: Option<(u64, u64)>,
     #[serde(default, skip_serializing_if = "Requirements::empty")]
     pub requirements: Requirements,
     pub action: Action,
@@ -733,6 +739,9 @@ pub struct RunRecord {
     pub candidates: Vec<crate::routing::Candidate>,
     pub attempts: Vec<Attempt>,
     pub provider_session: Option<String>,
+    /// Device and inode of a native project conversation; never resume it as a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_chat: Option<(u64, u64)>,
     /// The earlier run whose work this one goes on with.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues: Option<String>,

@@ -61,7 +61,7 @@ export function mount(host, send, resize, warn, scroll) {
     // Never turn code, TSV or a multi-line prompt into a different one-liner.
     // The server also checks the foreground application's mode at delivery.
     if (!last?.bracketed && /[\t\n]/.test(text)) {
-      return warn(tr("Nothing pasted. Line breaks and tabs need bracketed paste. Wait for the prompt or use a shell with tmux 3.7 or newer.", "붙여넣지 않았습니다. 줄바꿈과 탭에는 bracketed paste가 필요합니다. 프롬프트를 기다리거나 tmux 3.7 이상의 셸을 사용하세요."));
+      return warn(tr("Nothing pasted. Line breaks and tabs need bracketed paste. Wait for the prompt or use a shell with tmux 3.7 or newer.", "붙여넣지 않았습니다. 줄바꿈과 탭에는 bracketed paste가 필요합니다. 프롬프트를 기다리거나 tmux 3.7 이상의 터미널을 사용하세요."));
     }
     send(text, true);
   };

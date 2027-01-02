@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-/// Activity goes into the event log, and with it the record, at most this often.
+/// Sample progress hints. A bounded set of CLI chat tool calls is recorded separately.
 const ACTIVITY_GAP: Duration = Duration::from_secs(2);
 
 /// Writes a live run's log and record in the order its changes were made, so that
@@ -127,12 +127,27 @@ impl Manager {
         id: &str,
         change: impl FnOnce(&mut RunRecord),
     ) -> Option<RunRecord> {
+        self.record_update(id, false, change)
+    }
+
+    pub(super) fn record_update(
+        &self,
+        id: &str,
+        chat_tool: bool,
+        change: impl FnOnce(&mut RunRecord),
+    ) -> Option<RunRecord> {
         let (mut run, writer) = {
             let mut live = lock(&self.live);
             let live = live.get_mut(id)?;
-            let before = Seen::of(&live.run);
+            let mut before = Seen::of(&live.run);
             change(&mut live.run);
-            let due = live.logged.is_none_or(|t| t.elapsed() >= ACTIVITY_GAP);
+            // A fast child can launch and finish between two progress samples. Keep
+            // separate calls (even identical ones) up to the chat history budget.
+            let keep = chat_tool && live.run.tools <= 100;
+            if keep {
+                before.activity = None;
+            }
+            let due = keep || live.logged.is_none_or(|t| t.elapsed() >= ACTIVITY_GAP);
             let what = happened(Some(&before), &live.run, due);
             if what.is_empty() {
                 return Some(live.run.clone());
