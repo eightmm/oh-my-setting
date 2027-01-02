@@ -37,7 +37,10 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Mutex, Semaphore, watch};
+use tokio::{
+    sync::{Mutex, Semaphore, watch},
+    time::timeout,
+};
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -298,6 +301,8 @@ impl Panes {
             }
             all.push(Arc::new(pane));
         }
+        drop(all);
+        self.look().await;
     }
 
     /// The apps, for the sidebar. These references are not terminal input handles.
@@ -442,10 +447,10 @@ impl Panes {
             }
             _ => return Err(Refusal::missing("terminal not open here")),
         };
-        // Never queue old keystrokes behind a stalled disk. Other terminals go on.
-        let _turn = pane
-            .turn
-            .try_lock()
+        // Two devices look at one terminal: each waits for a look of the other, but no
+        // keystrokes wait behind a stalled disk. Other terminals go on.
+        let _turn = timeout(Duration::from_millis(300), pane.turn.lock())
+            .await
             .map_err(|_| Refusal::busy("another request to this terminal is under way"))?;
         // Do not send input meant for a replacement checkout into the old process.
         if !fresh && !matches!(action, Action::View { .. } | Action::History { .. }) {

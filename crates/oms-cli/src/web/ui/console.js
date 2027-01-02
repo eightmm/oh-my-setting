@@ -1243,6 +1243,8 @@ export class Console {
         this.forget();
         this.warn(tr("Terminal access is no longer available.", "터미널 권한이 더 이상 없습니다."));
       }
+      // Nothing of it was sent, as the server says by this.
+      else if (e.kind === 'busy' && value.action === 'type') { this.keys = value.data + this.keys; this.idle = 1; }
       else if (e.kind === 'moved') this.pasteHint(tr("Another device typed here first, so your input was not sent.", "다른 기기에서 먼저 입력해 이 입력은 보내지 않았습니다."));
       // A look that failed leaves nothing uncertain: the next one settles it.
       else if (!writing && (!retry || this.passing)) {

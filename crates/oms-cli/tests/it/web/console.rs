@@ -790,12 +790,11 @@ fn the_next_server_takes_over_the_terminals_that_still_run() {
     drop(web);
     let web = terminals(rig);
     let programs = || web.get("/api/v1/overview").json()["programs"].clone();
-    // Before it was looked at, its state is not known.
     let claude = |title: &str, state: &str| {
         json!([{"project": id, "program": "claude", "reference": &app[..24],
             "title": title, "state": state, "shell": false}])
     };
-    assert_eq!(programs(), claude("", "unknown"));
+    assert_eq!(programs(), claude("A plan", "idle"));
     let listed = shells(&web, &id);
     let panes: Vec<_> = listed["shells"].as_array().unwrap().iter().collect();
     assert_eq!(panes.len(), 2, "{listed}");
@@ -832,7 +831,7 @@ fn the_next_server_takes_over_the_terminals_that_still_run() {
     let fresh = fresh.as_str().unwrap();
     assert_eq!(end(&web, fresh).json()["result"], "closed");
     assert_eq!(end(&web, fresh).status, 404);
-    assert_eq!(programs(), claude("", "unknown"));
+    assert_eq!(programs(), claude("A plan", "idle"));
     let close = json!({"action": "close", "pane": first.id, "seq": 0});
     assert_eq!(terminal(&web, &id, &close).json()["result"], "closed");
     eventually("it has ended", || {
