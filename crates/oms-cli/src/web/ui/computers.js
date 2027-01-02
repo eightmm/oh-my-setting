@@ -57,12 +57,16 @@ export function here(reading = use("/resources")) {
 // Connection checks and hardware observations have independent clocks.
 export const measured = m => m.looked_at ? [tr("Measured ", "측정 "), when(m.looked_at)] : tr("Reading time unknown", "측정 시각 미상");
 
-function machine(m, told) {
-  const bars = m.room && Object.values(m.room).some(Boolean);
-  const quantity = (n, all) => tr(`${count(n)} of ${count(all)}`, `${count(n)} / ${count(all)}`);
+const quantity = (n, all) => tr(`${count(n)} of ${count(all)}`, `${count(n)} / ${count(all)}`);
+/// What of a cluster is given away or cannot be used, as of the last look.
+export const bars = (m) => m.room && Object.values(m.room).some(Boolean)
+  && h("span.meters", null, used("CPU", m.room.cpus, quantity), used("Memory", m.room.memory_mb, size), used("GPU", m.room.gpus, quantity));
+
+export function machine(m, told) {
+  const room = bars(m);
   return row("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, m.name,
-    [(m.looked_at || bars) && h("span.stands", null, measured(m), bars && m.scheduler && tr(" · Allocated or unavailable", " · 할당 또는 사용 불가")),
-      bars ? h("span.meters", null, used("CPU", m.room.cpus, quantity), used("Memory", m.room.memory_mb, size), used("GPU", m.room.gpus, quantity)) : h("span.what", null, said(m))],
+    [(m.looked_at || room) && h("span.stands", null, measured(m), room && m.scheduler && tr(" · Allocated or unavailable", " · 할당 또는 사용 불가")),
+      room || h("span.what", null, said(m))],
     [told, ill(m, false), (m.last?.state !== "available" || ["offline", "replaced"].includes(m.tailscale?.state)) && stands(m)]);
 }
 

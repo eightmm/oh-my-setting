@@ -2,7 +2,7 @@
 import { age, apart, count, h, icon, known, morph, now, short, some, span, stamp, svg, when } from "./dom.js";
 import { act, get, net, refresh, use } from "./api.js";
 import { Actions, Opening, ask, button, direct } from "./act.js";
-import { computers, here, measured } from "./computers.js";
+import { computers, here, machine, measured } from "./computers.js";
 import { preferences, searchText, sheet, tr } from "./desk.js";
 import { Flow } from "./flow.js";
 import { changes, checkout, goals, journal, journalSearch } from "./project.js";
@@ -54,7 +54,7 @@ function projectList(draw, more, filters) {
         h("input", { type: "search", "aria-label": tr("Search projects", "프로젝트 검색"), placeholder: `${tr("Search projects", "프로젝트 검색")}${matchMedia("(hover: hover) and (pointer: fine)").matches ? " (/)" : ""}`, maxlength: 4096, value: text, oninput: (e) => { text = e.target.value; change(); } }),
         choice(tr("Show", "표시"), Object.entries(FILTERS).filter(([name, [, test]]) => name !== "away" || name === only || projects.some(test))
           .map(([name, [word, test]]) => [name, [word, r.data && h("span.num", null, ` ${found.filter(test).length}`)]]), only, (v) => { only = v; change(); }),
-        h("label", null, tr("Order ", "정렬 "), h("select", { onchange: (e) => { by = e.target.value; change(); } },
+        h("label.order", null, tr("Order ", "정렬 "), h("select", { onchange: (e) => { by = e.target.value; change(); } },
           h("option", { value: "first", selected: by === "first" }, tr("Recommended", "추천순")), h("option", { value: "used", selected: by === "used" }, tr("Last used", "최근 사용순")), h("option", { value: "name", selected: by === "name" }, tr("Name", "이름순")))),
         more()),
       part(r, () => (shown.length ? h("div.rows", null, shown.map(projectRow))
@@ -606,7 +606,7 @@ export function projects(draw, filters = {}, remember) {
       h("button.main", { type: "submit" }, tr("Add & open Pi", "추가하고 Pi 열기"))));
     input.focus();
   }
-  const list = projectList(change, () => h("label.check", null, h("input", { type: "checkbox", checked: all, onchange: (e) => { all = e.target.checked; change(); } }), tr(" Archived too", " 보관된 프로젝트 포함")), filters);
+  const list = projectList(change, () => h("label.check", null, h("input", { type: "checkbox", checked: all, onchange: (e) => { all = e.target.checked; change(); } }), tr(" Archived too", " 보관됨 포함")), filters);
   return {
     title: () => tr("Projects"),
     close: () => { opening.closed = true; },
@@ -743,10 +743,11 @@ function listing(p, actions) {
   const question = () => ask(tr(p.archived ? `Restore ${known(p.name)} to the list?` : `Archive ${known(p.name)}?`, p.archived ? `${known(p.name)}을(를) 목록으로 복원할까요?` : `${known(p.name)}을(를) 보관할까요?`), [
     h("p", null, p.archived ? tr("It is listed again.", "목록에 다시 나타납니다.") : tr("It is left out of the project list and the overview. No file or run is deleted and nothing is stopped. You can restore it from this page.", "프로젝트 목록과 개요에서 빠집니다. 파일이나 실행을 지우거나 멈추지 않으며, 이 페이지에서 복원할 수 있습니다.")),
   ], yes, go);
-  return section(tr('Project list', '프로젝트 목록'),
-    h('div.tools.project-list-actions', null,
-      !p.archived && button(p.pinned ? tr("Unpin project", "프로젝트 고정 해제") : tr("Pin project", "프로젝트 고정"), pin, actions.busy),
-      button(tr(word, p.archived ? "목록에 복원…" : "보관…"), question, actions.busy || why || (!p.archived && !talks))),
+  const row = (glyph, ...rest) => { const b = button(...rest); b.prepend(icon(glyph)); return b; };
+  return section(tr("In the project list", "프로젝트 목록에서"), null,
+    h("div.settings-list", null,
+      !p.archived && row("pin", p.pinned ? tr("Unpin project", "프로젝트 고정 해제") : tr("Pin project", "프로젝트 고정"), pin, actions.busy),
+      row(p.archived ? "restore" : "file", tr(word, p.archived ? "목록에 복원…" : "보관…"), question, actions.busy || why || (!p.archived && !talks))),
     why && h("p.note.quiet", null, tr(`It cannot be archived while ${why[0]}.`, `${why[1]} 보관할 수 없습니다.`)),
     actions.told({}, "list"));
 }
@@ -846,7 +847,7 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
         const work = use("/jobs");
         const jobs = work.data?.jobs.filter((j) => j.project_id === id) || [];
         return [
-          fold(`about ${id}`, false, [tr("Details ", "상세 정보 "), h("span.quiet.place-path", null, p.root)], facts([
+          fold(`about ${id}`, false, [tr("Details ", "상세 정보 "), h("span.quiet.place-path", null, h("bdi", null, p.root))], facts([
             ...(!p.root ? [['Directory', tr('unknown: known only from remote work', '미확인 · 원격 작업으로만 확인됨'), '작업 폴더']] : []),
             ["Place", [WHERE[p.presence] ? tr(...WHERE[p.presence]) : known(p.presence), p.replaced && tr(". Another repository is there now", " · 지금은 다른 저장소가 있음")], "위치"],
             ["Checkout", checkout(p), "체크아웃"],
@@ -936,12 +937,12 @@ export function machines() {
         const on = usable(d);
         const closed = d.machines.filter((m) => !on.includes(m));
         return [
-          on.length > 0 && h("div.rows", null, on.map(machineRow)),
+          (d.local || on.length > 0) && h("div.rows", null, d.local && here(), on.map((m) => machine(m, [m.gpus?.length > 0 && h("span.free.stands", null, free(m.gpus)),
+            m.note && h("span.what", null, m.note)]))),
           !d.machines.length && empty(tr("No machine is configured. Add ", "등록된 머신이 없습니다. OMS를 실행하는 컴퓨터의 "), h("code", null, tr("[machines.NAME]", "~/.config/oms/config.toml")), tr(" to ", "에 "),
             h("code", null, tr("~/.config/oms/config.toml", "[machines.이름]")), tr(" on the computer that runs OMS.", "을 추가하세요.")),
           closed.length > 0 && fold("machines closed", !on.length, tr(`${some(closed.length, "machine")} that OMS does not connect to`, `OMS가 접속하지 않는 머신 ${count(closed.length)}대`), h("div.rows", null, closed.map(machineRow))),
-          d.local && h("div.rows", null, here()),
-          h("p.quiet", null, reads() === false ? tr("Visible control pages check enabled machines via SSH every five minutes.", "이 페이지가 보이는 동안 5분마다 사용 중인 머신을 SSH로 점검합니다.") : tr("As OMS last heard of them. This page connects to no machine.", "OMS의 마지막 기록입니다. 이 페이지는 머신에 접속하지 않습니다.")),
+          h("p.note.quiet.under", null, reads() === false ? tr("Visible control pages check enabled machines via SSH every five minutes.", "이 페이지가 보이는 동안 5분마다 사용 중인 머신을 SSH로 점검합니다.") : tr("As OMS last heard of them. This page connects to no machine.", "OMS의 마지막 기록입니다. 이 페이지는 머신에 접속하지 않습니다.")),
         ];
       })];
     },
@@ -1021,7 +1022,7 @@ export function jobs(draw, filters = {}, remember) {
             scope && part(scope, () => scope.error?.kind === 'network'
               ? note('warn', tr('Showing older jobs for this machine.', '이 머신의 이전 작업 기록을 표시합니다.'))
               : pendingPage(scope) && h('p.note.quiet', { role: 'status' }, tr('Refreshing machine history…', '머신 기록 갱신 중…'))),
-            jobLimit(d) ?? empty(tr("Last reported by OMS. Filtering does not contact machines.", "OMS의 마지막 기록입니다. 필터링할 때 머신에 접속하지 않습니다.")),
+            jobLimit(d),
             only !== "over" && live.length > 0 && section("Not ended", null, jobTable(live, projects)),
             only !== "live" && over.length > 0 && section("Ended", null, jobTable(over, projects)),
             !loading && !groups.some(([key, , rows]) => key === only && rows.length) && empty(tr("No matches in the loaded jobs.", "불러온 작업 중 일치하는 항목이 없습니다."), " ", button(tr("Clear filters", "필터 초기화"), e => {
@@ -1030,6 +1031,7 @@ export function jobs(draw, filters = {}, remember) {
               only = "all";
               input.focus(); change();
             })),
+            h("p.note.quiet.under", null, tr("Last reported by OMS. Filtering does not contact machines.", "OMS의 마지막 기록입니다. 필터링할 때 머신에 접속하지 않습니다.")),
           ];
         })];
     },
@@ -1046,7 +1048,7 @@ export function usage(draw) {
   let page, tall = 0, waits = false; // how high they stood before others were asked for
   const runs = () => page?.querySelector(".usage-filters")?.closest("section");
   const choose = (change) => { tall = runs()?.offsetHeight ?? 0; change(); draw(); };
-  let all = false; // on a phone, which else shows the first few numbers of each
+  let all = false; // or the first few numbers of each
   /// What a run did not report is in no sum.
   const amount = (g, n, open) => tokenAmount(g.unmeasured === g.runs ? null : n, open || g.unmeasured > 0);
   const group = (g) => ({
@@ -1075,7 +1077,7 @@ export function usage(draw) {
       waits = !period.data && !period.error;
       return [title("Usage"),
         h("section", { "data-key": "quota" }, h("div.title", null, h("h2", null, tr("Left in your plans", "남은 구독 한도"))), part(plans, data => balances(data))),
-        section("Runs that ended", [s && h("span.quiet", null, tr("since ", ""), stamp(s.since).slice(0, 10), tr("", "부터")), (s ? s.groups.length > 0 : waits && tall > 0) && h("button.narrow", { type: "button", onclick: () => { all = !all; draw(); } }, all ? tr("Fewer numbers", "요약 보기") : tr("All numbers", "전체 수치"))],
+        section("Runs that ended", [s && h("span.quiet", null, tr("since ", ""), stamp(s.since).slice(0, 10), tr("", "부터")), (s ? s.groups.length > 0 : waits && tall > 0) && h("button.numbers", { type: "button", onclick: () => { all = !all; draw(); } }, all ? tr("Fewer numbers", "요약 보기") : tr("All numbers", "전체 수치"))],
           h("div.tools.usage-filters", null,
             choice(tr("Period", "기간"), DAYS.map(([n, label]) => [n, tr(label, `${n}일`)]), days, v => choose(() => { days = v; })),
             h("label", null, tr("Grouped by ", "그룹 기준 "), h("select", { onchange: e => choose(() => { by = e.target.value; }) },

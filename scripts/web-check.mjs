@@ -2683,7 +2683,7 @@ esac
     await t.until('resolution never switches project', async () => (await t.main()).includes('No items for this project') && !await page.locator('.wait').count() && await filter.inputValue() === shop.id);
     await page.setViewportSize({ width: 320, height: 640 });
     if (opt.out) await page.screenshot({ path: join(opt.out, 'inbox-resolved.png') });
-    ok('empty project fits a narrow phone', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await t.until('empty project fits a narrow phone', () => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.getByRole('button', { name: 'Show all projects', exact: true }).click({ timeout: 4000 });
     await page.locator('.wait').click({ timeout: 4000 });
     await t.until('other project run opens', async () => page.url().endsWith('/' + ids.long));

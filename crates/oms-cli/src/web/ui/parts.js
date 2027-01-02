@@ -670,9 +670,9 @@ export const slurmState = (state) => tr(clean(known(state)), clean(known(state))
 /// A limit is named by its length.
 export const limitName = (name) => tr(name, name.replace(/(^|-|(?<=· ))(?:weekly|(\d+)([hd]))(?=$| )/i, (_, dash, n, unit) => (dash && " ") + (n ? n + (unit === "h" ? "시간" : "일") : "주간")));
 /// What OMS started on other machines, as it last heard, with the reason where one waits or failed.
-const jobRow = (j, project) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
+const jobRow = (j, project, there = true) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
   lead: tile(j.project_id), text: h("b", null, jobName(j)),
-  meta: [project && h('span', { title: project }, project), h("span.name", { title: j.machine }, j.machine),
+  meta: [project && h('span', { title: project }, project), there && h("span.name", { title: j.machine }, j.machine),
     j.job && !j.why?.includes(`job ${j.job}`) && tr(`job ${j.job}`, `작업 ${j.job}`), h("span", null, tr('sent ', '제출 '), when(j.started_at)),
     j.live && h("span.seen", null, tr('seen ', '기록 '), when(j.seen_at)), j.why && h("span.why", null, jobWhy(j.why))],
   side: state(j.phase),
@@ -683,7 +683,7 @@ export function jobLimit({ jobs, jobs_total: total, jobs_live: live }) {
   return h("p.note.quiet", null, tr(`Loaded ${count(jobs.length)} of ${count(total)} saved jobs.`, `저장된 작업 ${count(total)}개 중 ${count(jobs.length)}개 불러옴.`),
     missing > 0 && h("strong", null, " ", tr(`${some(missing, "unfinished job")} not shown.`, `미종료 작업 ${count(missing)}개가 더 있습니다.`)));
 }
-export const jobTable = (jobs, names) => h("div.rows", null, jobs.toSorted((a, b) => Boolean(b.live) - Boolean(a.live)).map(j => jobRow(j, names?.get(j.project_id))));
+export const jobTable = (jobs, names, there) => h("div.rows", null, jobs.toSorted((a, b) => Boolean(b.live) - Boolean(a.live)).map(j => jobRow(j, names?.get(j.project_id), there)));
 
 /// How a machine stood when OMS last heard of it. An answer from then says nothing of now, and
 /// Tailscale is named only where it came later and speaks against it.
