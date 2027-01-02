@@ -330,6 +330,8 @@ export function appPage(project, program, wanted) {
       if (host && pane && host.firstChild !== pane.node) { host.replaceChildren(pane.node); pane.fit(); }
       pane?.sync();
     },
+    // Tab is a key of the app, so the chord of the terminal panel is the way out of it.
+    toggleTerminal:() => pane?.swap(),
     close() { closed = true; pane?.close(); },
   };
 }
@@ -417,7 +419,9 @@ function appPane(project, program, wanted, current, owner) {
     terminal.drawn(host); keys.hidden = !terminal.ready();
     if (!box.el) paint();
   }
-  return {node,sync,title:() => app()?.title,reference:() => terminal.reference(),fit:() => box.el?.isConnected && box.fit(),close() { closed = true; terminal.close(); box.closeVoice(); }};
+  return {node,sync,title:() => app()?.title,reference:() => terminal.reference(),fit:() => box.el?.isConnected && box.fit(),
+    swap() { if (host.contains(document.activeElement)) box.el?.focus(); else terminal.focus(); },
+    close() { closed = true; terminal.close(); box.closeVoice(); }};
 }
 
 // The URL selects a program. Only a deliberate click may create its process.

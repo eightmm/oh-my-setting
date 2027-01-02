@@ -5328,6 +5328,9 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     }
     await t.until("the menu says what each does", async () => (await list()).includes("Repair the till|working") && /first line\|working/.test(await list()) && /Plan \d+\|working/.test(await list()));
     ok("the head of the page says it too", /Antigravity · working/.test(await page.locator("main .standing").innerText()), await page.locator("main .standing").innerText());
+    await screen.locator(".xterm-helper-textarea").focus(); const typing = () => say.evaluate((e) => e === document.activeElement);
+    await page.keyboard.press("Control+Backquote"); ok("the keyboard alone leads out of the app", await typing());
+    await page.keyboard.press("Control+Backquote"); ok("and back", !await typing() && await screen.evaluate((e) => e.contains(document.activeElement)));
     await say.fill("rest"); await say.press("Enter"); await t.until("one that waits is idle", async () => (await list()).includes("first line|idle"));
     // A second Claude Code only when one is asked for.
     const claude = rows.filter({ hasText: "Plan" }); await claude.first().click(); await t.until("the one that runs is shown", async () => (await screen.innerText()).includes("interactive claude"));

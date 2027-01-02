@@ -66,7 +66,7 @@ isolated copy. It edits files directly and asks for approval on its own screen. 
 patch use **Direct task…** instead. The box below types what you write into the app and presses
 Enter, also during a turn, so look at the screen first when it asks something. Every command of the
 app works as in a terminal: `/model`, `/effort`, `/goal`, skills and plugins. Click the screen to
-type directly, or use the keys above the box. A message of several lines arrives as one message.
+type directly, or use the keys above the box. <kbd>Ctrl</kbd> + <kbd>`</kbd> goes from the screen to the box and back. A message of several lines arrives as one message.
 Opening a page starts nothing, and only the press of **Start** asks for the plan.
 
 Each app that runs is a session in the sidebar, with its title and whether it works, waits for you
