@@ -122,6 +122,14 @@ pub struct PostResult {
 }
 
 #[derive(Clone, Debug)]
+pub struct ParticipantInput {
+    pub owner: String,
+    pub program: String,
+    pub label: Option<String>,
+    pub process: Option<ProcessId>,
+}
+
+#[derive(Clone, Debug)]
 pub struct ClaimInput {
     pub owner: String,
     pub program: String,
@@ -562,6 +570,34 @@ pub async fn post(store: &Store, cwd: &Path, input: PostInput) -> Result<PostRes
     })
 }
 
+pub async fn join(store: &Store, cwd: &Path, input: ParticipantInput) -> Result<()> {
+    if !valid_program(&input.program) {
+        return Err(Failure::invalid("invalid board program"));
+    }
+    if !valid_owner(&input.owner) {
+        return Err(Failure::invalid("invalid participant owner"));
+    }
+    let label = clean_label(input.label)?;
+    let project_root = memory::project(cwd).await.display().to_string();
+    let s = store.clone();
+    let pr = project_root.clone();
+    crate::blocking(move || {
+        mutate(&s, &pr, |file, now| {
+            touch_participant(
+                file,
+                &input.owner,
+                &input.program,
+                label,
+                input.process,
+                now,
+            );
+            Ok(((), true))
+        })
+    })
+    .await?;
+    Ok(())
+}
+
 pub async fn claim(store: &Store, cwd: &Path, input: ClaimInput) -> Result<ClaimResult> {
     if !valid_program(&input.program) {
         return Err(Failure::invalid("invalid board program"));
@@ -906,6 +942,74 @@ mod tests {
         let empty = release(&store, &repo, "codex-b", None).await.unwrap();
         assert!(empty.claims.is_empty());
         assert!(empty.participants.is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn join_updates_releases_and_prunes_dead_participants() {
+        let (root, store) = temp_store("join");
+        let repo = root.join("repo");
+        let self_pid = process::identify(std::process::id() as i32);
+
+        join(
+            &store,
+            &repo,
+            ParticipantInput {
+                owner: "web-pane-123".into(),
+                program: "shell".into(),
+                label: Some("Shell 1".into()),
+                process: self_pid.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let snap = read(&store, &repo).await.unwrap();
+        assert_eq!(snap.participants.len(), 1);
+        assert_eq!(snap.participants[0].owner, "web-pane-123");
+        assert_eq!(snap.participants[0].program, "shell");
+        assert_eq!(snap.participants[0].label.as_deref(), Some("Shell 1"));
+
+        join(
+            &store,
+            &repo,
+            ParticipantInput {
+                owner: "web-pane-123".into(),
+                program: "shell".into(),
+                label: Some("Renamed shell".into()),
+                process: self_pid,
+            },
+        )
+        .await
+        .unwrap();
+        let snap = read(&store, &repo).await.unwrap();
+        assert_eq!(snap.participants.len(), 1);
+        assert_eq!(snap.participants[0].label.as_deref(), Some("Renamed shell"));
+
+        let mut dead = Command::new("true").spawn().unwrap();
+        let dead_pid = dead.id() as i32;
+        let _ = dead.wait().unwrap();
+        join(
+            &store,
+            &repo,
+            ParticipantInput {
+                owner: "web-pane-dead".into(),
+                program: "codex".into(),
+                label: None,
+                process: Some(ProcessId {
+                    pid: dead_pid,
+                    started: "0".into(),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let snap = read(&store, &repo).await.unwrap();
+        assert_eq!(snap.participants.len(), 1);
+        assert_eq!(snap.participants[0].owner, "web-pane-123");
+
+        let snap = release(&store, &repo, "web-pane-123", None).await.unwrap();
+        assert!(snap.participants.is_empty());
 
         let _ = fs::remove_dir_all(&root);
     }

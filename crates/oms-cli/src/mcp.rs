@@ -45,6 +45,7 @@ pub async fn serve(
         out,
         slots: Arc::new(Semaphore::new(CONCURRENT)),
         session: format!("mcp-{}", std::process::id()),
+        client: Mutex::new(ClientIdentity::default()),
         claimed_cwds: Mutex::new(BTreeSet::new()),
     });
     let mut input = rpc::Messages::new(input);
@@ -136,11 +137,55 @@ pub async fn serve(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ClientIdentity {
+    program: String,
+    label: Option<String>,
+}
+
+impl Default for ClientIdentity {
+    fn default() -> Self {
+        Self {
+            program: "cli".into(),
+            label: None,
+        }
+    }
+}
+
+fn infer_client(params: &Value) -> ClientIdentity {
+    let Some(raw) = params.pointer("/clientInfo/name").and_then(Value::as_str) else {
+        return ClientIdentity::default();
+    };
+    let lower = raw.to_ascii_lowercase();
+    let program = if lower.contains("claude") {
+        "claude"
+    } else if lower.contains("codex") {
+        "codex"
+    } else if lower.contains("antigravity") || lower.contains("agy") {
+        "agy"
+    } else if lower == "pi" || lower.starts_with("pi-") || lower.starts_with("pi ") {
+        "pi"
+    } else {
+        "cli"
+    };
+    let trimmed = raw.trim();
+    let label = (!trimmed.is_empty()
+        && trimmed.len() <= board::MAX_LABEL_BYTES
+        && !trimmed.chars().any(char::is_control)
+        && scrub::redact(trimmed) == trimmed)
+        .then(|| trimmed.to_owned());
+    ClientIdentity {
+        program: program.into(),
+        label,
+    }
+}
+
 struct Server {
     manager: Result<Arc<Manager>>,
     out: mpsc::Sender<Value>,
     slots: Arc<Semaphore>,
     session: String,
+    client: Mutex<ClientIdentity>,
     claimed_cwds: Mutex<BTreeSet<String>>,
 }
 
@@ -165,6 +210,7 @@ impl Server {
         let version = requested
             .filter(|v| SUPPORTED_VERSIONS.contains(v))
             .unwrap_or("2025-03-26");
+        *self.client.lock().await = infer_client(params);
         Ok(json!({
             "protocolVersion": version,
             "capabilities": {"tools": {}},
@@ -842,8 +888,9 @@ impl Server {
             "post" => {
                 let text = need_str(args, "text")?.to_string();
                 let target = opt_str(args, "target").unwrap_or_else(|| "all".into());
-                let program = opt_str(args, "program").unwrap_or_else(|| "cli".into());
-                let label = opt_str(args, "label");
+                let client = self.client.lock().await.clone();
+                let program = opt_str(args, "program").unwrap_or(client.program);
+                let label = opt_str(args, "label").or(client.label);
                 let id = opt_str(args, "id");
                 let saved = board::post(
                     &manager.store,
@@ -879,8 +926,9 @@ impl Server {
                 if files.is_empty() {
                     return Err(Failure::invalid("missing `files` array for claim"));
                 }
-                let program = opt_str(args, "program").unwrap_or_else(|| "cli".into());
-                let label = opt_str(args, "label");
+                let client = self.client.lock().await.clone();
+                let program = opt_str(args, "program").unwrap_or(client.program);
+                let label = opt_str(args, "label").or(client.label);
                 let claimed = board::claim(
                     &manager.store,
                     dir,
@@ -1125,7 +1173,7 @@ fn tools_schema() -> Value {
                 "cwd": {"type": "string"},
                 "text": {"type": "string", "description": "Public note or handoff text (untrusted data, no secrets)."},
                 "target": {"type": "string", "enum": ["all", "pi", "claude", "codex", "agy"]},
-                "program": {"type": "string", "enum": ["claude", "codex", "agy", "pi", "shell", "cli"]},
+                "program": {"type": "string", "enum": ["claude", "codex", "agy", "pi", "shell", "cli"], "description": "Defaults to the connected MCP client (claude, codex, agy, pi, or cli)."},
                 "label": {"type": "string", "description": "Optional short label for this session or task."},
                 "id": {"type": "string", "description": "Optional 32-hex idempotency key for post."},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "1–32 project-relative paths for claim/release (omit on release to clear all own claims)."}

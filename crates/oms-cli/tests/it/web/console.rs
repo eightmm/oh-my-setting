@@ -1894,3 +1894,41 @@ fn resources_are_numbers_or_unknown() {
     web.cookie.clear();
     assert_eq!(web.get("/api/v1/resources").status, 401);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn web_shell_pane_registers_and_leaves_shared_project_board() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    let web = terminals(rig);
+    let project = project(&web, rig);
+    let opened = open(&web, &project);
+    let owner = format!("web-pane-{}", &opened.id[..24]);
+
+    let shown = rig.json(&["board", "show"]);
+    assert!(
+        shown["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["owner"] == owner && p["program"] == "shell"),
+        "expected web pane participant in {shown}"
+    );
+
+    let closed = terminal(
+        &web,
+        &project,
+        &json!({"action": "close", "pane": opened.id, "seq": opened.seq}),
+    );
+    assert_eq!(closed.status, 200, "{}", closed.body);
+
+    let after = rig.json(&["board", "show"]);
+    assert!(
+        after["participants"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["owner"] != owner),
+        "expected web pane participant to be removed in {after}"
+    );
+}

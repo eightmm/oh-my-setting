@@ -644,3 +644,84 @@ fn board_shared_across_mcp_and_cli_with_conflicts_and_cleanup() {
     assert_eq!(after["claims"][0]["program"], json!("codex"));
     assert!(b.finish().success());
 }
+
+#[test]
+fn mcp_infers_board_program_and_label_from_client_info() {
+    let rig = Rig::new();
+    let cases = [
+        ("claude-code", "claude"),
+        ("codex-cli", "codex"),
+        ("antigravity", "agy"),
+        ("mystery-editor", "cli"),
+    ];
+    for (client_name, expected_program) in cases {
+        let mut c = McpClient::start(&rig);
+        let reply = c.raw_call(
+            "initialize",
+            json!({
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": client_name, "version": "1.0"}
+            }),
+        );
+        assert!(reply.get("error").is_none(), "{reply}");
+        c.notify("notifications/initialized", json!({}));
+        let cwd = c.cwd.clone();
+        let (err, posted) = c.tool(
+            "oms_board",
+            json!({
+                "action": "post",
+                "cwd": cwd,
+                "text": format!("hello from {client_name}"),
+            }),
+        );
+        assert!(!err, "{posted}");
+        let (err, claimed) = c.tool(
+            "oms_board",
+            json!({
+                "action": "claim",
+                "cwd": cwd,
+                "files": [format!("src/{expected_program}.rs")],
+            }),
+        );
+        assert!(!err, "{claimed}");
+        let (err, read) = c.tool("oms_board", json!({"action": "read", "cwd": cwd}));
+        assert!(!err, "{read}");
+        assert!(read["posts"].as_array().unwrap().iter().any(|p| {
+            p["text"] == format!("hello from {client_name}") && p["program"] == expected_program
+        }));
+        let claim = read["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|cl| cl["path"] == format!("src/{expected_program}.rs"))
+            .unwrap_or_else(|| panic!("missing claim for {client_name}: {read}"));
+        assert_eq!(claim["program"], json!(expected_program));
+        assert_eq!(claim["label"], json!(client_name));
+
+        // Explicit program/label override the inferred client identity.
+        if client_name == "claude-code" {
+            let (err, overridden) = c.tool(
+                "oms_board",
+                json!({
+                    "action": "post",
+                    "cwd": cwd,
+                    "program": "codex",
+                    "label": "override",
+                    "text": "explicit override",
+                }),
+            );
+            assert!(!err, "{overridden}");
+            let (err, read2) = c.tool("oms_board", json!({"action": "read", "cwd": cwd}));
+            assert!(!err, "{read2}");
+            assert!(
+                read2["posts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|p| p["text"] == "explicit override" && p["program"] == "codex")
+            );
+        }
+        assert!(c.finish().success());
+    }
+}

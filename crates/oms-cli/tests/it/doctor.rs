@@ -724,3 +724,43 @@ fn doctor_says_per_provider_what_worked_what_failed_and_where_a_failure_goes() {
     assert!(all[1]["last_success_at"].is_i64(), "{all}");
     assert!(all[0]["last_success_at"].is_null(), "{all}");
 }
+
+#[test]
+fn doctor_reports_mcp_client_configuration_without_leaking_secrets() {
+    let rig = rigged();
+    let initial = lines(&rig);
+    let row = line(&initial, "MCP clients");
+    assert!(row.contains("not configured"), "{row}");
+    assert!(row.contains("docs/mcp.md"), "{row}");
+
+    rig.put(
+        ".claude.json",
+        r#"{
+            "mcpServers": {
+                "other": {"command": "node", "args": ["x.js"], "env": {"TOKEN": "sk-ant-secret-do-not-print"}},
+                "oms": {"command": "/home/user/.local/bin/oms", "args": ["mcp"]}
+            }
+        }"#,
+    );
+    let partial = lines(&rig);
+    let row = line(&partial, "MCP clients");
+    assert!(row.contains("ready"), "{row}");
+    assert!(row.contains("connected: claude"), "{row}");
+    assert!(row.contains("not configured: codex, agy"), "{row}");
+
+    rig.put(
+        ".codex/config.toml",
+        "[mcp_servers.oms]\ncommand = \"oms\"\nargs = [\"mcp\"]\n",
+    );
+    rig.put(
+        ".gemini/antigravity/mcp_config.json",
+        r#"{"mcpServers":{"oms":{"command":"oms","args":["mcp"]}}}"#,
+    );
+    let full = lines(&rig);
+    let row = line(&full, "MCP clients");
+    assert!(row.contains("ready"), "{row}");
+    assert!(row.contains("claude, codex, agy connected"), "{row}");
+    let json = rig.json(&["doctor"]).to_string();
+    assert!(!full.join("\n").contains("sk-ant-secret-do-not-print"));
+    assert!(!json.contains("sk-ant-secret-do-not-print"));
+}

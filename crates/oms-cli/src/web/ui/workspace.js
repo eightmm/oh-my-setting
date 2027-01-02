@@ -65,9 +65,11 @@ export function projectBoard(project, current, append, initial = '', recipient =
     }
     const appRows = apps().filter(a => a.project === project);
     const liveChatSessions = new Set();
+    const livePaneOwners = new Set();
     for (const a of appRows) {
       const href = a.terminal ? (a.shell ? to.shell(a.project, a.reference) : `#/cli/${encodeURIComponent(a.project)}/${a.program}/${a.reference}`) : to.chat(a.project, a.program, a.reference);
-      if (!a.terminal) liveChatSessions.add(`web-${a.direct ? 'project' : 'chat'}-${a.project}-${a.program}-${a.reference}`);
+      if (a.terminal) livePaneOwners.add(`web-pane-${a.reference}`);
+      else liveChatSessions.add(`web-${a.direct ? 'project' : 'chat'}-${a.project}-${a.program}-${a.reference}`);
       items.push(h('button.board-chip', { type:'button', onclick:go(href) }, sessionGlyph(a.state || 'unknown'), h('b', null, names.get(a.program) ?? a.program), ' ', a.title || (a.shell ? tr('Shell', '터미널') : tr('chat', '대화'))));
     }
     for (const r of result?.live_runs ?? []) {
@@ -76,6 +78,7 @@ export function projectBoard(project, current, append, initial = '', recipient =
     }
     for (const p of result?.participants ?? []) {
       if (p.program === 'pi' && piRows.length) continue;
+      if (livePaneOwners.has(p.owner)) continue;
       items.push(h('span.board-chip', null, h('b', null, names.get(p.program) ?? p.program), ' ', p.label || p.owner));
     }
     presence.replaceChildren(...(items.length ? [h('small.quiet', null, tr('Active here', '이 프로젝트에서 작업 중')), h('div.board-chips', null, items)] : []));

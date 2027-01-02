@@ -846,6 +846,125 @@ fn brief(input: &Value) -> String {
     crate::scrub::head(&crate::scrub::redact(line), 160).to_string()
 }
 
+/// Read-only MCP client registration status for `oms doctor`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpClientCheck {
+    pub id: &'static str,
+    pub installed: bool,
+    pub configured: bool,
+}
+
+fn read_config_capped(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const LIMIT: u64 = 2 * 1024 * 1024;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > LIMIT {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn is_oms_mcp_command(command: &str, args: &[&str]) -> bool {
+    Path::new(command).file_name().and_then(|s| s.to_str()) == Some("oms")
+        && args.first().copied() == Some("mcp")
+}
+
+fn json_has_oms_mcp(path: &Path) -> bool {
+    let Some(text) = read_config_capped(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&text) else {
+        return false;
+    };
+    let Some(servers) = val.get("mcpServers").and_then(Value::as_object) else {
+        return false;
+    };
+    servers.values().any(|entry| {
+        let Some(command) = entry.get("command").and_then(Value::as_str) else {
+            return false;
+        };
+        let args: Vec<&str> = entry
+            .get("args")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        is_oms_mcp_command(command, &args)
+    })
+}
+
+fn toml_has_oms_mcp(path: &Path) -> bool {
+    let Some(text) = read_config_capped(path) else {
+        return false;
+    };
+    let Ok(val) = toml::from_str::<toml::Value>(&text) else {
+        return false;
+    };
+    let Some(servers) = val.get("mcp_servers").and_then(toml::Value::as_table) else {
+        return false;
+    };
+    servers.values().any(|entry| {
+        let Some(command) = entry.get("command").and_then(toml::Value::as_str) else {
+            return false;
+        };
+        let args: Vec<&str> = entry
+            .get("args")
+            .and_then(toml::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(toml::Value::as_str)
+            .collect();
+        is_oms_mcp_command(command, &args)
+    })
+}
+
+/// Checks whether Claude Code, Codex, and AGY have `oms mcp` registered.
+/// Strictly inspects `command` and `args` only; never returns secrets or env values.
+pub fn mcp_clients(home: &Path) -> Vec<McpClientCheck> {
+    let mut claude_paths = Vec::new();
+    if let Some(dir) = std::env::var_os(Kind::Claude.home_env())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        claude_paths.push(dir.join(".claude.json"));
+        claude_paths.push(dir.join("settings.json"));
+    }
+    claude_paths.push(home.join(".claude.json"));
+    claude_paths.push(home.join(".claude/settings.json"));
+
+    let codex_path = std::env::var_os(Kind::Codex.home_env())
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"))
+        .join("config.toml");
+
+    let agy_paths = [
+        home.join(".gemini/antigravity/mcp_config.json"),
+        home.join(".gemini/antigravity-cli/mcp_config.json"),
+    ];
+
+    vec![
+        McpClientCheck {
+            id: "claude",
+            installed: find_program(None, "claude").is_some(),
+            configured: claude_paths.iter().any(|p| json_has_oms_mcp(p)),
+        },
+        McpClientCheck {
+            id: "codex",
+            installed: find_program(None, "codex").is_some(),
+            configured: toml_has_oms_mcp(&codex_path),
+        },
+        McpClientCheck {
+            id: "agy",
+            installed: find_program(None, "agy").is_some(),
+            configured: agy_paths.iter().any(|p| json_has_oms_mcp(p)),
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

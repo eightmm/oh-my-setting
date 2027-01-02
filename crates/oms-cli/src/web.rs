@@ -470,7 +470,7 @@ async fn apps(server: &Server) {
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
         let heard = server.terminal && server.streams.available_permits() < STREAMS;
-        if heard && server.consoles.look().await {
+        if heard && server.consoles.look(&server.manager.store).await {
             server.tail.apps();
         }
     }

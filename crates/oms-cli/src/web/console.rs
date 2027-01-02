@@ -30,10 +30,10 @@ use serde_json::{Value, json};
 use std::{
     ffi::OsString,
     os::unix::fs::MetadataExt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, MutexGuard, PoisonError,
-        atomic::{AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicI64, AtomicU32, Ordering::Relaxed},
     },
     time::Duration,
 };
@@ -226,6 +226,8 @@ struct Pane {
     asked: std::sync::OnceLock<String>,
     key_flags: &'static str,
     directory: (u64, u64),
+    root_dir: PathBuf,
+    board_seen: AtomicI64,
     /// Changed only by whoever has the turn.
     seq: AtomicU32,
     turn: Mutex<()>,
@@ -271,7 +273,10 @@ impl Panes {
         let projects: Vec<_> = known
             .entries()
             .filter(|p| !p.archived && known.presence(p) == (Presence::Here, false))
-            .filter_map(|p| Some((directory(p.root.as_deref()?).ok()?, p.id.clone())))
+            .filter_map(|p| {
+                let root = p.root.as_deref()?;
+                Some((directory(root).ok()?, p.id.clone(), root.to_path_buf()))
+            })
             .collect();
         let sockets = std::fs::read_dir(session::sockets());
         let ids: Vec<_> = sockets
@@ -311,7 +316,11 @@ impl Panes {
                 all.push(Arc::new(pane));
             }
         }
-        self.look().await;
+        self.look(store).await;
+        let all = self.live().clone();
+        for some in all.chunks(8) {
+            together(some.iter().map(|p| p.sync_board(store, true))).await;
+        }
     }
 
     /// The apps, for the sidebar. These references are not terminal input handles.
@@ -345,10 +354,19 @@ impl Panes {
     }
 
     /// Asks every terminal what runs in it, and says whether that is other than before.
-    pub async fn look(&self) -> bool {
+    pub async fn look(&self, store: &Store) -> bool {
         let all = self.live().clone();
         for some in all.chunks(8) {
-            together(some.iter().map(|p| p.look())).await;
+            let titles: Vec<_> = together(some.iter().map(|p| async move {
+                let before = p.board_label();
+                p.look().await;
+                let after = p.board_label();
+                (p, before != after)
+            }))
+            .await;
+            for (p, title_changed) in titles {
+                p.sync_board(store, title_changed).await;
+            }
         }
         let now = json!(self.programs());
         let mut told = self.told.lock().unwrap_or_else(PoisonError::into_inner);
@@ -456,6 +474,8 @@ impl Panes {
                     let pane = Pane::open(server, login, project, program, slot).await?;
                     let pane = Arc::new(pane);
                     self.live().push(pane.clone());
+                    pane.sync_board(&server.manager.store, true).await;
+                    server.tail.board();
                     (pane, true)
                 }
             }
@@ -512,6 +532,14 @@ impl Panes {
                 return Err(conflict("terminal server changed; nothing closed"));
             }
             self.live().retain(|p| p.id != pane.id);
+            let _ = oms_core::board::release(
+                &server.manager.store,
+                &pane.root_dir,
+                &pane.board_owner(),
+                None,
+            )
+            .await;
+            server.tail.board();
             authorised(server, login)?;
             return Ok((StatusCode::OK, json!({"result":"closed", "pane":pane.id})));
         }
@@ -671,6 +699,52 @@ async fn history(id: &str) -> Result<String, Refusal> {
 }
 
 impl Pane {
+    fn board_owner(&self) -> String {
+        format!("web-pane-{}", &self.id[..24])
+    }
+
+    fn board_label(&self) -> Option<String> {
+        let raw = self
+            .app()
+            .map(|a| a.title)
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.asked.get().cloned())
+            .or_else(|| (self.program == "shell").then(|| format!("Shell {}", self.slot)))?;
+        let redacted = scrub::redact(&raw);
+        let cleaned: String = redacted.chars().filter(|c| !c.is_control()).collect();
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let capped = scrub::head(trimmed, oms_core::board::MAX_LABEL_BYTES).trim();
+        if capped.is_empty() || scrub::redact(capped) != capped {
+            return None;
+        }
+        Some(capped.to_owned())
+    }
+
+    async fn sync_board(&self, store: &Store, force: bool) {
+        let now = oms_core::now();
+        let last = self.board_seen.load(Relaxed);
+        if !force && last > 0 && now - last < 600 {
+            return;
+        }
+        let res = oms_core::board::join(
+            store,
+            &self.root_dir,
+            oms_core::board::ParticipantInput {
+                owner: self.board_owner(),
+                program: self.program.clone(),
+                label: self.board_label(),
+                process: Some(self.server.clone()),
+            },
+        )
+        .await;
+        if res.is_ok() {
+            self.board_seen.store(now, Relaxed);
+        }
+    }
+
     fn app(&self) -> Option<apps::App> {
         let app = self.app.lock().unwrap_or_else(PoisonError::into_inner);
         app.clone()
@@ -708,7 +782,7 @@ impl Pane {
 
     /// One that still runs, and when it was opened. Its server says by its own arguments that
     /// a web server opened it, and with what; its folder must be that of a project.
-    async fn running(id: &str, projects: &[((u64, u64), String)]) -> Option<(u64, Self)> {
+    async fn running(id: &str, projects: &[((u64, u64), String, PathBuf)]) -> Option<(u64, Self)> {
         let format = "#{pid} #{session_created} #{pane_pid} #{pane_id}";
         let mut args = vec!["list-panes", "-a", "-F", format, ";"];
         args.extend(USAGE);
@@ -736,7 +810,7 @@ impl Pane {
             apps::known(program)?;
         }
         let directory = directory(Path::new(&format!("/proc/{pid}/cwd"))).ok()?;
-        let (_, project) = projects.iter().find(|(at, _)| *at == directory)?;
+        let (_, project, root_dir) = projects.iter().find(|(at, _, _)| *at == directory)?;
         let pane = Self {
             id: id.to_string(),
             project: project.clone(),
@@ -747,6 +821,8 @@ impl Pane {
             asked: Default::default(),
             key_flags: key_flags(usage),
             directory,
+            root_dir: root_dir.clone(),
+            board_seen: AtomicI64::new(0),
             seq: AtomicU32::new(0),
             turn: Mutex::default(),
             // It may have ended meanwhile, and its number be that of another.
@@ -762,18 +838,19 @@ impl Pane {
         program: &str,
         slot: u8,
     ) -> Result<Self, Refusal> {
-        let root = act::root(server, project)?;
-        let directory = directory(&root)?;
+        let root_dir = act::root(server, project)?;
+        let root = root_dir.as_path();
+        let directory = directory(root)?;
         let cfg = act::settings()?;
         if !cfg.tmux {
             return Err(conflict("terminals need tmux; tmux = false turns them off"));
         }
-        resources::preflight(&root, cfg.resources).map_err(act::refused)?;
+        resources::preflight(root, cfg.resources).map_err(act::refused)?;
         let home = if program == "shell" {
             None
         } else {
             let account = cfg.login(program)?;
-            server.manager.check_interactive(program, &root).map_err(|_| {
+            server.manager.check_interactive(program, root).map_err(|_| {
                 conflict("check project permissions and `oms status` on the host; a recent subscription with overage off is required")
             })?;
             Some(account.kind.home_env())
@@ -816,7 +893,7 @@ impl Pane {
         args.extend([program, ";"]);
         args.extend(USAGE);
         authorised(server, login)?;
-        let started = tmux(&id, &root, args, Vec::new(), home).await?;
+        let started = tmux(&id, root, args, Vec::new(), home).await?;
         let (identity, usage) = started.split_once('\n').unwrap_or((&started, ""));
         let (server, root) = identity
             .trim()
@@ -837,6 +914,8 @@ impl Pane {
             asked: Default::default(),
             key_flags: key_flags(usage),
             directory,
+            root_dir,
+            board_seen: AtomicI64::new(0),
             seq: AtomicU32::new(0),
             turn: Mutex::default(),
         })

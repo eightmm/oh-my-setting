@@ -117,7 +117,7 @@ pub async fn tools(paths: &Paths, network: &Tailscale, deep: bool) -> Vec<Tool> 
     let limit = if deep { DEEP } else { QUICK };
     let agent = agent_dir();
     let listed = settings(&agent);
-    let (mut all, oms, tmux, git, ssh, gh, tailscale, slurm) = tokio::join!(
+    let (mut all, oms, tmux, git, ssh, gh, tailscale, slurm, mcp) = tokio::join!(
         timed(&["Pi"], limit, pi(deep)),
         oms(paths, &agent, listed.as_deref(), limit),
         timed(
@@ -148,14 +148,68 @@ pub async fn tools(paths: &Paths, network: &Tailscale, deep: bool) -> Vec<Tool> 
             limit,
             one(program("Slurm", "squeue", "--version", ""))
         ),
+        timed(&["MCP clients"], limit, mcp_clients(limit)),
     );
     all.extend(oms);
     if let Some(listed) = &listed {
         all.extend(packages(paths, &agent, listed));
     }
-    all.extend([tmux, git, ssh, gh, tailscale, slurm].into_iter().flatten());
+    all.extend(
+        [tmux, git, ssh, gh, tailscale, slurm, mcp]
+            .into_iter()
+            .flatten(),
+    );
     all.push(language_servers());
     all
+}
+
+async fn mcp_clients(limit: Duration) -> Vec<Tool> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let Some(clients) = blocking(limit, move || oms_core::provider::mcp_clients(&home)).await
+    else {
+        return vec![Tool::new(
+            "MCP clients",
+            TIMED_OUT,
+            "MCP configs were not read in time",
+        )];
+    };
+    let connected: Vec<&str> = clients
+        .iter()
+        .filter(|c| c.configured)
+        .map(|c| c.id)
+        .collect();
+    let missing: Vec<&str> = clients
+        .iter()
+        .filter(|c| c.installed && !c.configured)
+        .map(|c| c.id)
+        .collect();
+    let tool = match (connected.is_empty(), missing.is_empty()) {
+        (false, true) => Tool::new(
+            "MCP clients",
+            READY,
+            format!("{} connected", connected.join(", ")),
+        ),
+        (false, false) => Tool::new(
+            "MCP clients",
+            READY,
+            format!(
+                "connected: {}; not configured: {} (add `oms mcp`, see docs/mcp.md)",
+                connected.join(", "),
+                missing.join(", ")
+            ),
+        ),
+        (true, false) => Tool::new(
+            "MCP clients",
+            NOT_CONFIGURED,
+            format!("add `oms mcp` to {} (see docs/mcp.md)", missing.join(", ")),
+        ),
+        (true, true) => Tool::new(
+            "MCP clients",
+            NOT_CONFIGURED,
+            "no claude, codex, or agy CLI found; add `oms mcp` in any MCP client",
+        ),
+    };
+    vec![tool]
 }
 
 async fn one(tool: impl Future<Output = Tool>) -> Vec<Tool> {
