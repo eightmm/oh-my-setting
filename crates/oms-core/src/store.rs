@@ -176,6 +176,7 @@ impl Store {
             "memory",
             "groups",
             "schedules",
+            "board",
         ] {
             private_dir(&state.join(dir))?;
         }
@@ -829,6 +830,9 @@ impl Store {
     }
 
     /// What the user asked for later, and the timer that fires it.
+    pub(crate) fn board(&self) -> PathBuf {
+        self.root.join("board")
+    }
     pub(crate) fn schedules(&self) -> PathBuf {
         self.root.join("schedules")
     }

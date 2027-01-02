@@ -61,6 +61,10 @@ export interface Note {
 }
 
 /** What the core makes of a note now, by note id in a `memory.recall`; absent from a core built before it was added. */
+/** On the project board. `mention` is `all` or one name; everybody can read it. */
+export type BoardNote = { id: string; peer: string; mention: string; text: string; at: number };
+/** Advisory: nothing is locked. */
+export type BoardClaim = { path: string; peer: string; until: number };
 export type NoteAssessment = { confidence: "user_backed" | "inferred" | "recheck" | "obsolete"; relevance: number | null };
 
 export const SCHEDULE_STATES = ["active", "paused", "done", "cancelled", "expired", "failed"] as const;
@@ -827,7 +831,12 @@ export interface Methods {
 	"agent.batch": [Receipt & { request: RunRequest; tasks: Part[]; retry_of?: string }, GroupReport];
 	/** `wait` until it ends; `cancel` stops what still runs. */
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
-	"session.mail": [{ session: string; mention?: string; op: "post" | "feed" | "leave" | "receive" | "prepare" | "sent" | "claims" | "inbox" | "cancel" | "claim" | "release"; id?: string; peer?: string; text?: string; files?: string[]; kind?: string; reply_to?: string }, { posts?: { id: string; peer: string; mention: string; text: string; at: number }[]; claims?: Record<string, number>; notes?: unknown[]; duplicate?: boolean; id?: string; cancelled?: string }];
+	"session.mail": [{ session: string; op: "leave" | "receive" | "prepare" | "sent" | "inbox" | "cancel"; id?: string; peer?: string; text?: string; kind?: string; reply_to?: string }, { notes?: unknown[]; duplicate?: boolean; id?: string; cancelled?: string }];
+	/** What every program in this project can read. `peer` is who asks; the answer depends on `op`. */
+	"session.board": [
+		{ cwd: string; peer: string; op: "read" | "news" | "post" | "claim" | "release"; id?: string; mention?: string; text?: string; files?: string[]; since?: number },
+		{ posts?: BoardNote[]; claims?: BoardClaim[]; active?: { peer: string; running: number; since: number; about: string }[]; conflicts?: BoardClaim[]; text?: string | null; at?: number; id?: string; duplicate?: boolean },
+	];
 	"goal.sandbox": [Record<string, never>, { sandbox: boolean }];
 	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];
 	"goal.update": [{ session: string } & GoalOp, { goal: Goal | null; next: "none" | "continue" | "met" | "capped" | "stopped" }];

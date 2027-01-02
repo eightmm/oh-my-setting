@@ -6,7 +6,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { changes } from "./changes.ts";
 import { chat, chatBoot, idleCompaction } from "./chat.ts";
-import { sessions } from "./sessions.ts";
+import { news, sessions } from "./sessions.ts";
 import { update } from "./compact.ts";
 import { type Approval, Consent, denied, Questions, type SessionGuard } from "./consent.ts";
 import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, onUpgrade, replaced, terminals } from "./core.ts";
@@ -1310,6 +1310,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const scheduling = schedules(pi, core, () => stale, goal.limited, () => passing.busy, sessionGuard, consent);
 
 	const sessionsTool = sessions(core, sessionGuard, chatBoot);
+	news(pi, core);
 	const deferred = [agentsTool, changesTool, passing.tool, goal.tool, memoryTool, teamTool, scheduling.tool, sessionsTool];
 	// Pi fills even an exact search with other matches. Use its documented one-tool
 	// lookup only for our own deferred declarations, never another extension's search.

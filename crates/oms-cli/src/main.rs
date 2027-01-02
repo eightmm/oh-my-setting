@@ -39,6 +39,7 @@ macro_rules! say {
 
 mod ai;
 mod attempt;
+mod board;
 mod ci;
 mod clusters;
 mod doctor;
@@ -411,6 +412,11 @@ enum Command {
     /// Recall, save or retire cross-session OMS memory notes.
     #[command(subcommand)]
     Memory(ai::Memory),
+    /// What the agents of this project tell each other: who works here, who changes which file, and notes of the last day
+    Board {
+        #[command(subcommand)]
+        verb: Option<board::Verb>,
+    },
     /// Run a tracked local command with workspace capture and failure-cause diagnosis.
     Job(ai::Job),
     /// Inspect recorded workspace checkpoints and agent patches (read-only).
@@ -751,6 +757,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Memory(verb) => {
             return ai::run_memory(&open_manager(None).await?.0, verb, json).await;
         }
+        Command::Board { verb } => board::run(verb, json).await?,
         Command::Job(args) => return ai::run_job(&open_manager(None).await?.0, args, json).await,
         Command::Changes(args) => {
             return ai::run_changes(&open_manager(None).await?.0, args, json).await;

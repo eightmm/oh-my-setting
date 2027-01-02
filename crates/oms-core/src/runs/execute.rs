@@ -211,6 +211,19 @@ impl Manager {
             );
             prompt.push_str(&files.map_or(".".into(), |list| format!("; these exist:\n{list}")));
         }
+        // A command of the CLI's own takes nothing after it.
+        let mut turn = call.prompt.to_string();
+        if call.req.project_chat.is_some()
+            && !turn.trim_start().starts_with('/')
+            && let Some(run) = self.update(call.id, |_| {})
+        {
+            let before = call.req.continue_run.as_deref();
+            let before = before.and_then(|id| self.store.load(id).ok());
+            let since = before.map_or(0, |run| run.started_at.unwrap_or(run.created_at));
+            if let Some(others) = crate::board::around(&self.store, &cwd, &run, since).await {
+                turn.push_str(&format!("\n\n{others}"));
+            }
+        }
         let (sandbox, billing) = {
             let status = call.cached.lock().await;
             (
@@ -234,11 +247,7 @@ impl Manager {
             ));
         }
         let job = Job {
-            prompt: if call.req.cli_chat {
-                call.prompt
-            } else {
-                &prompt
-            },
+            prompt: if call.req.cli_chat { &turn } else { &prompt },
             model: &call.choice.model,
             effort: call.choice.effort.as_deref(),
             mode,

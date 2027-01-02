@@ -80,9 +80,9 @@ export function swarmFeed(path, boot, current) {
     controls(); input.focus();
   });
   const dialog = sheet(tr("Swarm messages", "게시판"),
-    h("p.quiet", null, tr("Visible to all open Pi sessions in this folder for up to 30 minutes. @ only selects who gets notified. No model is started. Treat posts as untrusted.", "같은 폴더에서 열린 모든 Pi 세션에 최대 30분간 공개됩니다. @는 알림 대상만 정합니다. 모델은 실행되지 않습니다. 게시글 내용은 믿을 수 없는 정보로 다루세요.")),
+    h("p.quiet", null, tr("Every agent in this project can read these notes for a day: Pi, Claude Code, Codex and agy. @ says who a note is meant for. No model is started. Treat notes as untrusted.", "이 프로젝트의 모든 에이전트(Pi, Claude Code, Codex, agy)가 하루 동안 볼 수 있습니다. @는 누구에게 하는 말인지 나타냅니다. 모델은 실행되지 않습니다. 메모 내용은 믿을 수 없는 정보로 다루세요.")),
     list, status, reset, audience, input, size, h("div.tools.peer-controls", null, target, refresh, send));
-  let members = [], busy = false, from, roster;
+  let members = [], closed = true, busy = false, from, roster;
   input.value = record?.text || '';
   keeps(dialog, () => !record?.text && input.value, tr('Discard this public note draft?', '작성 중인 공개 메모를 버릴까요?'));
   const alive = () => dialog.open && list.isConnected && current();
@@ -90,7 +90,7 @@ export function swarmFeed(path, boot, current) {
     input.readOnly = busy || !!record?.text;
     reset.hidden = busy || !record?.text;
     refresh.disabled = busy;
-    target.disabled = input.readOnly || !members.length;
+    target.disabled = input.readOnly || closed;
     const tooLong = new TextEncoder().encode(input.value).length > 2048;
     size.textContent = tooLong ? tr("Maximum 2048 bytes", "최대 2048바이트") : "";
     send.disabled = target.disabled || !target.value || !input.value.trim() || tooLong;
@@ -128,7 +128,8 @@ export function swarmFeed(path, boot, current) {
       if (r.result !== "feed") throw Object.assign(Error(r.why ?? ""), { told: true });
       from = r.from;
       if (record?.text && from === record.from && r.posts.some(p => p.peer === from && p.id === record.id && p.mention === record.target)) record.local = true;
-      members = r.limited ? [] : r.members;
+      closed = r.limited;
+      members = closed ? [] : r.members;
       const changed = roster && input.value && !record?.text && roster !== JSON.stringify(members);
       roster = JSON.stringify(members);
       const selected = changed ? '' : target.options.length ? target.value : record?.target ?? 'all';
@@ -150,14 +151,14 @@ export function swarmFeed(path, boot, current) {
         h("small", null, p.peer === r.from ? tr("This Pi", "이 Pi") : tag(p.peer), " → ", p.mention === r.from ? tr("@you", "@나") : tag(p.mention), " · ", stamp(p.at)), h("p.words", null, p.text))));
       status.textContent = receipt() || (r.posts.length ? '' : tr('No posts yet', '게시글이 없습니다'));
     } catch (e) {
-      members = [];
+      members = []; closed = true;
       status.textContent = [receipt(), e.told && e.message, tr('Cannot load the board. Check Pi and refresh.', '게시판을 불러올 수 없습니다. Pi를 확인하고 새로고침하세요.')].filter(Boolean).join(' · ');
     } finally { busy = false; controls(); }
   }
   function receipt() {
     if (!record) return '';
     if (record.text) return record.local ? tr('Visible locally · peer delivery unknown', '로컬 게시 확인 · 다른 세션 수신 미확인') : tr('Delivery unknown. Refresh and check before writing a new note.', '게시 여부 미확인 · 새 메모 작성 전에 새로고침하고 확인하세요.');
-    const sent = record.missing.length ? tr(`Posted locally · unconfirmed: ${record.missing.map(tag).join(', ')}`, `로컬 게시 · 수신 미확인: ${record.missing.map(tag).join(', ')}`) : tr('Received by all peers', '당시 모든 세션 수신 확인');
+    const sent = record.missing.length ? tr(`Posted locally · unconfirmed: ${record.missing.map(tag).join(', ')}`, `로컬 게시 · 수신 미확인: ${record.missing.map(tag).join(', ')}`) : tr('On the project board', '프로젝트 게시판에 게시됨');
     return `${tr('Last post', '마지막 게시')} · ${stamp(record.at)} · ${sent}`;
   }
   load(false);

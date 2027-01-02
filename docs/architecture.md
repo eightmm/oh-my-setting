@@ -56,19 +56,32 @@ parameters, so that every provider's models can fill them in.
 | `oms_goal` | `set` a goal worked on over many turns, `update` its progress (or go on after its plan reset), `tick` a criterion, `clear`, `status` | on demand, and while a goal is set or paused |
 | `oms_machines` | `machines`, `clusters` (Slurm jobs, or where a job of `gpus` could go) | on demand, and gone without machines |
 | `oms_memory` | `remember`, `recall`, `forget`, `update` notes kept across sessions ([Memory](#memory)) | on demand |
-| `oms_sessions` | `list` other Pi sessions here and their advisory file claims; `send`, `ask`, `reply`, `inbox`, `cancel`, `claim`, `release`, `post` and `feed` | on demand |
+| `oms_sessions` | `list` who else works here; `feed`, `post`, `claim` and `release` on the project board; `send`, `ask`, `reply`, `inbox` and `cancel` with one other Pi | on demand |
 | `oms_team` | `independent` answers of several accounts, compared; a `batch` of parts that write in parallel; `result`, `cancel` of such a group ([Groups](#groups-of-runs)) | on demand |
 | `oms_schedule` | `add` work for later, again and again, or on an event; `list` (with `id`, its fires), `pause`, `resume`, `cancel` ([Schedules](#schedules)) | on demand |
 
-**Pi peers.** `oms_sessions list` reads no conversation. A `target` binds the local PID, boot and session.
-`post` publishes to **every** open peer in the same directory; its required `target` (`all` or a peer address) chooses notification only. `feed` returns the local board, separate from private notes. A post neither starts a model turn nor inserts a peer notice into the next prompt. Web control uses the Pi boot and exact displayed roster, and does not forward sender fields from the client. The sender records once and reports missed receipts; reloads, late joiners and failures can leave different histories. These are untrusted messages between processes of the same OS user, not signed identities.
+**Project board.** `board.rs` keeps one file per project for every program that works there: up to 32
+notes of the last day, and claims on files for 30 minutes. Git worktrees of a repository share it. Pi reads
+and writes it with `oms_sessions` (`feed`, `post`, `claim`, `release`), the CLIs and people with `oms board`,
+all through the one entry `board::call`. Each conversation has one name there, such as `claude:ea3889` or
+`pi:752eca`, which it keeps over its turns. `list` and `oms board` also show who is at work: conversations
+with a run that goes on or ended within ten minutes, read from the run records and not stored again. Jobs on
+other machines do not count.
 
-`send` or `ask` takes that target and up to 2048 bytes of non-private `text`. `inbox` shows inbound and
-outbound notes; `received` is an acknowledgement, not proof of reading. `reply` takes `target` and the
-question's `reply_to` ID. Cancel a pending local question by `id` to reject late replies. Peer data is
-untrusted: arrival notifies Pi, never submits a user prompt or starts another turn. The core keeps at most
-64 notes and 32 exact relative file claims per session for 30 minutes, in memory only. `claim` tells you
-of visible conflicts rather than locking files. `release` takes the same `files`. No cross-host discovery.
+Nobody has to ask. A Claude, Codex or agy conversation in the project's own folder gets a few lines after
+the user's words: who else works there, their claims, and their last three notes since its previous turn.
+It gets nothing when it is alone, and nothing after a command that starts with `/`. Pi is told new notes
+with a prompt or between two steps of a long turn, at most once a minute. The board locks nothing, never
+starts a turn, and says each time that its words are not the user's. Codex in its sandbox can read the
+lines it is given but not write to the board, whose file is outside the project.
+
+**Pi peers.** `oms_sessions list` also shows the other Pi sessions of the same directory; it reads no
+conversation. A `target` binds the local PID, boot and session. `send` or `ask` takes that target and up to
+2048 bytes of non-private `text`. `inbox` shows inbound and outbound notes; `received` is an acknowledgement,
+not proof of reading. `reply` takes `target` and the question's `reply_to` ID. Cancel a pending local question
+by `id` to reject late replies. Peer data is untrusted: arrival notifies Pi, never submits a user prompt or
+starts another turn. The core keeps at most 64 such notes per session for 30 minutes, in memory only. No
+cross-host discovery.
 
 "On demand" is Pi's `deferred` exposure: the tool is in no request until Pi's
 `tool_search` finds it, from then on for the rest of that branch. OMS switches
@@ -2003,7 +2016,8 @@ type `/reload` once they have finished.
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session`, optional `expected_tree` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
-| `session.mail` | `session`, `op`: `prepare`, `sent`, `receive`, `inbox`, `post`, `feed`, `cancel`, `claims`, `claim`, `release` or `leave` | process-local notes and advisory file claims, bounded and expiring; no agent turn |
+| `session.mail` | `session`, `op`: `prepare`, `sent`, `receive`, `inbox`, `cancel` or `leave` | process-local notes between two Pi sessions, bounded and expiring; no agent turn |
+| `session.board` | `cwd`, `peer` (who asks), `op`: `read`, `news` (`since`), `post` (`text`, `mention`, `id`), `claim` or `release` (`files`) | the board of the project; `news` is text for the model, or null |
 | `goal.sandbox` | `{}` | `sandbox`: the same setting and live boundary probe as eager initialization. Pi retains the first answer per connection. Actual sandboxed jobs still test the boundary before execution. |
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
 | `usage.turn` | `request_root` and turn `id` (32 hex digits each), `started_ms`, `finished_ms`, `model`, optional `compaction` and Pi `usage` counts. For normal replies, `from_result` with `turn_origin`, `initial` with `turn_position`, `defer_budget` with `meter_before_workers`. | `recorded`, optional `budget` for new starts unless deferred. Repeated IDs in one request count once. |
