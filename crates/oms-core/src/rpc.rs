@@ -440,23 +440,21 @@ impl<R: AsyncRead + Unpin> Messages<R> {
 
     pub async fn next(&mut self) -> Option<std::result::Result<Value, &'static str>> {
         loop {
-            let bytes = self.input.fill_buf().await.ok()?;
-            if bytes.is_empty() {
+            let mut bytes = self.input.fill_buf().await.ok()?;
+            let len = bytes.len();
+            if len == 0 {
                 return None;
             }
-            let n = bytes
-                .iter()
-                .position(|&b| b == b'\n')
-                .map_or(bytes.len(), |i| i + 1);
             let dropped = self.lines.dropped;
             let mut row = None;
-            self.lines.push(&bytes[..n], &mut |line| {
+            self.lines.one(&mut bytes, &mut |line| {
                 if !line.trim().is_empty() {
                     row = Some(serde_json::from_str(line).map_err(|_| "parse error"));
                 }
                 true
             });
-            self.input.consume(n);
+            let consumed = len - bytes.len();
+            self.input.consume(consumed);
             if self.lines.dropped != dropped {
                 return Some(Err("message too large"));
             }
@@ -465,6 +463,27 @@ impl<R: AsyncRead + Unpin> Messages<R> {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn frames_handle_fragmented_utf8_and_never_dispatch_an_unterminated_request() {
+    let text = format!(
+        "\n\"{}한글\"\r\nfalse\n{{\"id\":1}}",
+        "a".repeat(32 * 1024 - 3)
+    );
+    let mut messages = Messages::new(text.as_bytes());
+    assert!(
+        messages
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .ends_with("한글")
+    );
+    assert_eq!(messages.next().await, Some(Ok(json!(false))));
+    assert!(messages.next().await.is_none());
 }
 
 /// Serves one client until it disconnects, asks for shutdown or `stop` fires,
