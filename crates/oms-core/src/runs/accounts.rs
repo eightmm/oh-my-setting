@@ -635,9 +635,10 @@ impl Manager {
         let mut result = match &plan {
             Ok(p) => {
                 let mut info = p.json();
-                if p.peers > 1 {
+                let tied = p.parallel[0];
+                if tied > 1 {
                     info["parallel_peers"] = json!(
-                        p.choices[..p.peers]
+                        p.choices[..tied]
                             .iter()
                             .map(|c| &c.provider)
                             .collect::<Vec<_>>()

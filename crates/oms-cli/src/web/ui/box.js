@@ -1,10 +1,10 @@
 // The box that writes to a Pi session or a worker, and what became of each message sent from it.
 // A message is sent when the user says so and never again by itself. The draft and what is not
 // settled stay in this tab: through a redraw, a reload and a login.
-import { count, h, icon } from "./dom.js";
+import { clean, count, h, icon, svg } from "./dom.js";
 import { MESSAGE, last, post } from "./api.js";
 import { ask, button } from "./act.js";
-import { note, tell, to } from "./parts.js";
+import { note, receipt, speaker, tell, to } from "./parts.js";
 import { reason as inWords, sheet, tool, tr } from "./desk.js";
 import { MOST as PICTURES, added, give } from "./shown.js";
 import { Voice } from "./voice.js";
@@ -17,6 +17,37 @@ const MOST = 40;
 const OPEN = 32;
 
 /// Never scan an entire long message just to show its first four lines.
+export function messageWords(text, load) {
+  const short = previewWords(text);
+  if (!short && !load) return text && h('p.words', null, text);
+  const body = h('p.words', null, short ?? `${text}…`), preview = body.textContent;
+  const status = load && h('p.quiet', { role: 'status' });
+  let open = false, loading = false;
+  const toggle = h('button.words-toggle', { type: 'button', 'aria-expanded': 'false', onclick: async () => {
+    open = !open;
+    body.className = open ? 'words expanded' : 'words';
+    if (open) body.setAttribute('tabindex', '0');
+    else body.removeAttribute('tabindex');
+    body.textContent = open ? clean(text) : preview;
+    body.scrollTop = 0;
+    toggle.setAttribute('aria-expanded', String(open));
+    toggle.textContent = open ? tr('Show less', '접기') : tr('Show more', '더 보기');
+    if (!load) return;
+    status.textContent = open ? tr('Loading the rest…', '나머지를 불러오는 중…') : '';
+    if (!open || loading) return;
+    loading = true;
+    try {
+      const full = await load();
+      if (!open) return;
+      body.textContent = clean(full.text);
+      status.textContent = full.note;
+      full.show();
+    } catch {
+      if (open) status.textContent = tr('Only a preview is available. Reopen to retry, or use /reload in Pi when idle.', '미리보기만 표시합니다. 다시 열어 재시도하거나 대기 중인 Pi에서 /reload 하세요.');
+    } finally { loading = false; }
+  } }, tr('Show more', '더 보기'));
+  return [body, toggle, status || null];
+}
 export function previewWords(text) {
   const head = text.slice(0, 280).split(/\r\n?|\n/, 5);
   if (head.length <= 4 && text.length <= 280) return null;
@@ -75,6 +106,12 @@ function record(key) {
   }
   kept.set(key, r);
   return r;
+}
+
+export function discardCliDraft(key) {
+  if (!key.startsWith('cli:') || adding.has(key)) return false;
+  kept.delete(key);
+  return true;
 }
 
 /// Navigation only needs to know whether a draft exists. Never expose its contents.
@@ -396,6 +433,22 @@ export class Box {
   }
 
   /// What stands in the box: while it is sent for the first time, the message itself.
+  canStop() {
+    return !this.text().trim() && !this.r.pictures?.length && !this.way && !this.adding && !this.dictating && !this.composing;
+  }
+  stopButton(key, disabled, stop) {
+    const primary = this.canStop();
+    return h(primary ? 'button.main.stop' : 'button.stop', {
+      type: 'button', 'data-key': `stop ${key}`, 'aria-disabled': disabled ? 'true' : null,
+      title: tr('Stop the current response and keep the draft', '초안을 유지하고 현재 응답 중지'), onclick: (event) => {
+        // The second click on Send must not stop the response it just requested.
+        if (disabled || (primary && (!this.canStop() || event?.detail > 1 || (event?.detail && performance.now() - this.sendClick < 500)))) return;
+        event?.currentTarget?.closest('[popover]')?.hidePopover();
+        stop();
+      },
+    }, primary && svg('svg', { class: 'icon', viewBox: '0 0 24 24', 'aria-hidden': 'true' }, svg('path', { d: 'M7 7h10v10H7z', fill: 'currentColor' })),
+    tr(primary ? 'Stop' : 'Stop current response'));
+  }
   text() {
     const m = this.way;
     return m && !m.doubt && !m.snapshot ? m.text : this.r.draft;
@@ -696,10 +749,12 @@ export class Box {
       const back = !closed && !m.snapshot && offer === "back";
       const excess = back && this.excess(m);
       const act = (go) => () => { go(); keep(this.key); this.draw(); };
+      const inline = this.twice && !offer && tone === 'quiet' && ['handed','delivered','begun'].includes(m.state);
       return h("div.mine", { "data-key": m.id },
+        inline && speaker(tr('You'), m.at / 1000, null, receipt(text)),
         this.words(m),
         added(m.pictures),
-        note(tone, text),
+        !inline && note(tone, text),
         excess > 0 && note("warn", tr(`Free ${excess} attachment ${excess === 1 ? "slot" : "slots"} before restoring. Both messages are unchanged.`, `복원하려면 첨부 ${excess}개를 더 넣을 공간이 필요합니다. 두 메시지 모두 그대로 두었습니다.`)),
         (offer || DONE.includes(m.state) || !this.twice) && m.state !== "sending" && h("div.tools", null,
           closed && offer && !m.snapshot && m.text && copyWords(tr("Copy text", "글 복사"), m.text),

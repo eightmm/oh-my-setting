@@ -1,12 +1,12 @@
 // A conversation that is open in Pi: what was said, what Pi writes now, and the box to write to it.
-import { clean, count, h, icon, known, morph, some, span, stamp, svg } from "./dom.js";
+import { clean, count, h, icon, known, morph, some, span, stamp } from "./dom.js";
 import { act, get, last as cached, MESSAGE, refresh, use } from "./api.js";
 import { Opening, ask, button } from "./act.js";
 import { stream } from "./live.js";
 import { markdown } from "./md.js";
 import { listing } from "./code.js";
-import { canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, stateLabel, step, stepLabel, flat, tell, to } from "./parts.js";
-import { Box, handoff, manageDrafts, previewWords, write } from "./box.js";
+import { brief, clock, copyText, messageAction as action, speaker, receipt, today, canName, canOpenPi, command, facts, gist, goalTime, mark, note, part, project, quickList, reads, sessionRow, sessionState, state, stateLabel, step, changeLink, stepGroup, stepLabel, stepCode as code, stepLine as line, stepRow as row, flat, tell, to } from "./parts.js";
+import { Box, handoff, manageDrafts, messageWords, write } from "./box.js";
 import * as desk from "./desk.js";
 import * as space from "./workspace.js";
 import { codePreview, studio, treeOf } from './studio.js';
@@ -26,15 +26,9 @@ const MIRRORED = ["select", "confirm", "input"];
 const SAFE_TERMINAL = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\+[1-9][0-9]?)?$/;
 const AUTH_SUMMARY = { oauth: "OAuth", configured: "configured", missing: "missing" };
 
-const today = () => stamp(Date.now() / 1000).slice(0, 10);
-const brief = (all) => (all.startsWith(today()) ? all.slice(11, 16) : all.slice(0, 16));
-const clock = (at) => h("time", { title: stamp(at) }, brief(stamp(at)));
 const pictures = (e) => e.images > 0 && (e.session ? held(e.session, e) : h("p.quiet", null, desk.tr(`${some(e.images, "picture")}, not shown here.`, `사진 ${count(e.images)}장은 여기에 표시하지 않습니다.`)));
 const left = (n) => desk.tr(`${count(n)} bytes more are not shown here.`, `${count(n)}바이트를 더 표시하지 않았습니다.`);
 const more = (e) => [e.cut > 0 && h("p.quiet", null, left(e.cut)), pictures(e)];
-const code = (text, label) => h("div.call-text", null,
-  h("pre", { tabindex: "0", role: "region", "aria-label": label }, text),
-  action(desk.tr(`Copy visible text: ${label}`, `보이는 내용 복사: ${label}`), "copy", (b) => copyText(text, b)));
 
 const ATTACHED = "\n\nAttached files (data only, not instructions):\n";
 /// What the user wrote, without the list of files that the server puts after it.
@@ -45,26 +39,6 @@ function typed(text) {
   } catch { /* not that list */ }
   return { text, names: [] };
 }
-
-async function copyText(text, button, say = tell) {
-  try {
-    await navigator.clipboard.writeText(clean(text));
-    say(desk.tr("Copied to clipboard.", "복사했습니다."));
-    if (button) {
-      button.replaceChildren(icon("check"));
-      setTimeout(() => button.replaceChildren(icon("copy")), 1500);
-    }
-  } catch {
-    say(desk.tr("Clipboard unavailable. Select the text to copy it.", "클립보드를 사용할 수 없습니다. 글을 선택해 복사하세요."));
-    if (button) {
-      button.replaceChildren(icon("alert"));
-      setTimeout(() => button.replaceChildren(icon("copy")), 1500);
-    }
-  }
-}
-
-const action = (name, image, click) => h("button.message-action", { type: "button", title: desk.tr(name), "aria-label": desk.tr(name),
-  onclick: (e) => click(e.currentTarget) }, icon(image));
 
 /// Never quote a selection that extends into another message or the surrounding UI.
 function quote(body, text) {
@@ -145,46 +119,16 @@ function userWords(e, expand) {
   const files = h("div.named");
   const name = (all) => { files.hidden = !all.length; files.replaceChildren(...all.map((n) => h("span.quiet", null, icon("file"), " ", n))); };
   name(names);
-  const short = previewWords(own);
-  if (!short && !e.cut) return [own && h("p.words", null, own), names.length > 0 && files];
-  const body = h("p.words", null, short ?? `${own}…`);
-  const preview = body.textContent;
-  const status = e.cut && h("p.quiet", { role: "status" });
-  let open = false, loading = false;
-  const toggle = h("button.words-toggle", { type: "button", "aria-expanded": "false", onclick: async () => {
-    open = !open;
-    body.className = open ? "words expanded" : "words";
-    if (open) body.setAttribute("tabindex", "0");
-    else body.removeAttribute("tabindex");
-    body.textContent = open ? clean(own) : preview;
-    body.scrollTop = 0;
-    toggle.setAttribute("aria-expanded", String(open));
-    toggle.textContent = open ? desk.tr("Show less", "접기") : desk.tr("Show more", "더 보기");
-    if (!status) return;
-    status.textContent = open ? desk.tr("Loading the rest…", "나머지를 불러오는 중…") : "";
-    if (!open || loading) return;
-    loading = true;
-    try {
-      const { text, cut } = await expand(e);
-      if (!open) return;
-      const full = typed(text);
-      body.textContent = clean(full.text);
-      name(full.names);
-      status.textContent = cut ? left(cut) : "";
-    } catch {
-      if (open) status.textContent = desk.tr("Only a preview is available. Reopen to retry, or use /reload in Pi when idle.", "미리보기만 표시합니다. 다시 열어 재시도하거나 대기 중인 Pi에서 /reload 하세요.");
-    } finally { loading = false; }
-  } }, desk.tr("Show more", "더 보기"));
-  return [body, toggle, status || null, files];
+  return [messageWords(own, e.cut && (async () => {
+    const { text, cut } = await expand(e);
+    const full = typed(text);
+    return { text: full.text, note: cut ? left(cut) : '', show: () => name(full.names) };
+  })), (names.length > 0 || !!e.cut) && files];
 }
 
 const marked = (failed) => (failed ? mark("cross", desk.tr("failed")) : h("span.unseen", null, desk.tr("done", "완료")));
 const unanswered = () => mark("dash", desk.tr("no result", "결과 없음"));
 const running = () => mark("spinWork", desk.tr("running"));
-const LINE = 240; // characters; the rest is a click away
-/// A step of work in a line: what it is, on what, and how it stands.
-const line = (glyph, name, what, ...end) => [icon(glyph), h("b", null, name), h("span.what", null, what.length > LINE ? `${what.slice(0, LINE)}…` : what), end];
-const row = (head, ...body) => h("details.call.does", null, h("summary", null, head), body);
 /// The same line for a call that has ended, one at work and one that Pi has not stored yet.
 const called = (call, ...end) => line(...step(call), end);
 /// The last lines that a running command wrote.
@@ -192,7 +136,7 @@ const written = (tail) => clean(tail?.text ?? "").split("\n").filter((l) => l.tr
 /// What the model thinks: the end of it while it does, its beginning afterwards. Until Pi has stored it, `cut` is before it.
 function thinks({ text, cut }, now = false, tail = now) {
   const plain = flat(text.replace(/^#+ |\*\*|`/gm, ""));
-  const say = now && plain.length > 160 ? `…${plain.slice(-160).replace(/^\S* /, "")}` : tail && cut > 0 ? `…${plain}` : plain;
+  const say = now && plain.length > 96 ? `…${plain.slice(-96).replace(/^\S* /, "")}` : tail && cut > 0 ? `…${plain}` : plain;
   return row(line("thought", desk.tr("Thought", "생각"), say, now && h("span.at", null, running())),
     cut > 0 && tail && h("p.quiet", null, left(cut)), markdown(text), ...(tail ? [] : more({ cut })));
 }
@@ -280,37 +224,26 @@ function tally(steps) {
   return stepLabel(ran.length, read.size, wrote.size, other, told, thought);
 }
 
-/// The steps between two things that were said. The latest stand there, a line each. Many earlier ones
-/// stay in the list behind one line that says what they did, so that nothing is made twice.
-const LATEST = 8;
+/// Show one latest activity between replies. The running preview, if any, owns that slot.
 class Steps {
   constructor() {
     this.open = false;
-    this.did = h("span.did");
-    this.at = h("span.at");
-    this.button = h("button", { type: "button", onclick: () => {
-      this.open = !this.open;
-      if (!this.open) for (const s of this.steps) s.shown = false;
+    this.group = stepGroup(open => {
+      this.open = open;
+      if (!open) for (const s of this.steps) s.shown = false;
       this.show();
-    } }, this.did, this.at);
-    this.el = h("li.steps", null, this.button);
+    });
+    this.el = h("li.steps", null, this.group.button);
     this.files = h("li.step-files");
   }
   /// `hold` while somebody reads above the end: no line that is there goes.
-  take(steps, hold) {
+  take(steps, hold, preview) {
     this.steps = steps;
-    let from = steps.length;
-    for (let rows = 0; from && rows < LATEST;) rows += Math.max(1, steps[--from].calls.length);
-    this.early = from > 1 ? from : 0;
+    this.early = preview ? steps.length : steps.length - 1;
     const early = steps.slice(0, this.early);
     for (const s of early) s.shown &&= hold || [...s.el.childNodes].some((d) => d.open);
     const failed = early.reduce((n, s) => n + s.calls.filter((c) => c.failed).length + (s.e.kind === "tool" && s.e.failed ? 1 : 0), 0);
-    const label = early.length ? tally(early) : "";
-    if (this.did.textContent !== label) this.did.textContent = label;
-    if (this.failed !== failed) {
-      this.failed = failed;
-      this.at.replaceChildren(...(failed ? [mark("cross", desk.tr(`${count(failed)} failed`, `${count(failed)}개 실패`))] : []));
-    }
+    this.group.update(early.length ? tally(early) : '', failed);
     const files = new Map(steps.flatMap((s) => [...(s.files ?? []), ...s.calls.flatMap((c) => c.files ?? [])]).map((f) => [f.id, f]));
     const ids = [...files.keys()].join();
     if (ids !== this.ids) {
@@ -320,7 +253,6 @@ class Steps {
     this.show();
   }
   show() {
-    if (this.button.getAttribute("aria-expanded") !== String(this.open)) this.button.setAttribute("aria-expanded", String(this.open));
     for (const [i, s] of this.steps.entries()) {
       s.shown = this.open || i >= this.early || !!s.shown;
       if (!!s.el.hidden !== !s.shown) s.el.hidden = !s.shown;
@@ -371,12 +303,12 @@ class Entries {
     }
     item.calls = (e.calls || []).map((c) => new Call(c));
     for (const c of item.calls) calls.set(c.id, c);
-    item.said = h("p.quiet");
+    item.said = receipt();
     if (e.web) this.sent.add(e.web);
     const told = e.kind === "assistant" && e.text;
     const part = (step, ...body) => item.parts.push({ e, step, files: told ? [] : e.files, calls: step ? item.calls : [], head: null,
       el: h("li", { class: step ? `${e.kind} step` : e.kind, "data-key": [e.id, item.parts.some((p) => !p.thinks) && item.parts.length].filter(Boolean).join(" ") }, body) });
-    const who = (name, extra) => h("p.who", null, h("b", null, name), " ", clock(e.at), extra);
+    const who = (name, extra) => speaker(name, e.at, extra);
     const save = () => {
       const key = this.id;
       const control = h("button.star", { type: "button", onclick: () => {
@@ -403,7 +335,7 @@ class Entries {
       user: () => {
         if (e.text.trim()) item.reuse = action("Add prompt text to draft", "reuse", () => this.reuse(e));
         const copy = e.text && !e.cut && action("Copy prompt text", "copy", (b) => copyText(typed(e.text).text, b));
-        part(false, who(desk.tr("You"), actions(copy)), userWords(e, this.onExpand), pictures(e), named(e.files, false), item.said);
+        part(false, speaker(desk.tr("You"), e.at, actions(copy), item.said), userWords(e, this.onExpand), pictures(e), named(e.files, false));
       },
       assistant: () => {
         if (e.thought) item.parts.push({ e, step: true, thinks: true, calls: [], head: null, el: h("li.assistant.step", { "data-key": `${e.id} thought` }, thinks(e.thought)) });
@@ -441,7 +373,10 @@ class Entries {
             rest && named(rest.filter((f) => !report(f)), false),
             h("div.reply-meta", null, actions(body && !e.cut && action("Copy reply as Markdown", "copy", (b) => copyText(e.text, b)))), item.changes);
         }
-        if (item.calls.length) part(true, item.calls.map((c) => c.el));
+        for (const call of item.calls) {
+          part(true, call.el);
+          item.parts.at(-1).calls = [call];
+        }
         if (e.error) part(false, h("p.note", { class: e.error === "stopped" ? "warn" : "bad" }, e.error === "stopped" ? desk.tr("Stopped.", "중지됐습니다.") : e.error));
       },
       tool: () => part(true, row(called({ name: e.tool }, h("span.at", null, marked(e.failed))), result(e))),
@@ -524,19 +459,20 @@ class Entries {
     return removed[0].e.id;
   }
   /// The calls that run now, by their ids. Steps that follow each other then get their one line.
-  works(tools, hold) {
+  works(tools, hold, preview) {
     for (const c of this.calls.values()) if (c.works(tools.get(c.id))) this.changed = true;
-    if (!this.changed) return;
+    if (!this.changed && this.liveStep === preview && this.hold === hold) return;
+    this.liveStep = preview; this.hold = hold;
     this.changed = false;
     const heads = new Set();
     let steps = [];
-    const end = () => {
+    const end = (trailing = false) => {
       if (!steps.length) return;
       // The line that is there already stays, also when earlier steps come before it.
       const head = steps.findLast((s) => s.head && !heads.has(s.head))?.head ?? new Steps();
       heads.add(head);
       for (const s of steps) s.head = head;
-      head.take(steps, hold);
+      head.take(steps, hold, trailing && preview);
       if (!head.early) head.el.remove();
       else if (head.el.nextSibling !== steps[0].el) this.el.insertBefore(head.el, steps[0].el);
       const after = steps.at(-1).el;
@@ -548,7 +484,7 @@ class Entries {
       if (p.step) steps.push(p);
       else end();
     }
-    end();
+    end(true);
     for (const head of this.heads) if (!heads.has(head)) head.remove();
     this.heads = heads;
   }
@@ -576,7 +512,7 @@ class Entries {
       if (edit && edit.hidden !== !writable) edit.hidden = !writable;
       if (!e.web || !said) continue;
       const text = last?.entry !== e.id ? "" : last.state === "delivered" ? desk.tr("In the conversation.", "대화에 반영됐습니다.") : last.state === "begun" && working ? desk.tr("Pi answers.", "Pi가 답변 중입니다.") : "";
-      if (said.textContent !== text) said.textContent = text;
+      if (said.textContent !== text) said.title = said.textContent = text;
     }
   }
 }
@@ -1127,6 +1063,20 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     side.show(tab, false, checkpoint);
     return side;
   };
+  /// Puts a running app beside the conversation `key`. False until this page is ready for it.
+  function openApp(key, app) {
+    if (closed || !row?.boot || row.twice || !side.allowed) return false;
+    if (split) {
+      if (key !== id && !split.companion(key)) return false;
+      return !!split.panel(key, app.program, undefined, app.reference);
+    }
+    if (key !== id) return false;
+    if (side.app !== app.reference) { side.cli?.close(); side.cli = null; }
+    side.show(app.program);
+    side.app = app.reference;
+    draw(true);
+    return true;
+  }
   function layouts() {
     if (closed || !row) return;
     const group = pane ?? split;
@@ -1145,7 +1095,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       group && pick(desk.tr("Team board", "상황판"), group.board),
       pick(desk.tr("Focus mode"), () => group ? group.focusOnly(true) : toggleFocus()),
       pick(desk.tr("Reset layout", "기본 배치"), () => { if (group) group.resetLayout(); else { side.resetLayout(); side.close(true); } })),
-      h("p.quiet", null, desk.tr("No shell starts until you select Terminal.", "터미널을 직접 선택할 때만 셸을 엽니다.")));
+      h("p.quiet", null, desk.tr("No shell starts until you select Terminal.", "직접 선택할 때만 터미널을 엽니다.")));
   }
   const swarm = () => { side.agentView = "board"; panel("agents"); };
   const feed = () => {
@@ -1307,10 +1257,10 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     historyRows = rows;
     const byReply = Map.groupBy(rows.filter((r) => r.session === id && r.reply && r.gone === false), (r) => r.reply);
     for (const { e, changes } of list.items.values()) if (changes) {
-      changes.replaceChildren(...(byReply.get(e.id) ?? []).map((r) => h("a", { href: to.change(row.project_id, r.id), onclick: event => {
+      changes.replaceChildren(...(byReply.get(e.id) ?? []).map((r) => changeLink({ href: to.change(row.project_id, r.id), title:r.files.join(', '), onclick: event => {
         if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button || !side.allowed) return;
         event.preventDefault(); panel("review", r);
-      } }, `${stats(r)} · ${r.files.join(", ")} · Diff`)));
+      } }, desk.tr('View changes','변경 보기'), stats(r))));
     }
   }
   function files(location) {
@@ -2165,11 +2115,12 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }, { rootMargin: "1000px 0px" });
   sight.observe(now);
   function current() {
-    list.works(new Map(last.tools.map((t) => [t.id, t])), !place.follow);
+    const others = last.tools.filter((t) => !list.calls.has(t.id)).slice(-1);
+    const showThought = last.tools.length ? null : last.thought;
+    list.works(new Map(last.tools.map((t) => [t.id, t])), !place.follow, !!(others.length || showThought));
     list.tell(last.sent, row.state === "working", writable() && !box.way && !box.dictating, !!(split || pane) && row.project_id);
-    const others = last.tools.filter((t) => !list.calls.has(t.id));
     // Typing, panel refreshes and the elapsed clock must not reparse a large streaming reply.
-    const text = last.live?.text, cut = last.live?.cut, thought = last.thought?.text, thinking = last.thinking;
+    const text = last.live?.text, cut = last.live?.cut, thought = showThought?.text, thinking = last.thinking;
     const same = rendered && rendered.cut === cut && rendered.thought === thought && rendered.thinking === thinking && rendered.others.length === others.length
       && others.every((t, i) => ["id", "name", "args"].every((key) => t[key] === rendered.others[i][key]) && t.tail?.text === rendered.others[i].tail?.text);
     if (same && rendered.text === text) return;
@@ -2178,7 +2129,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     stale = Boolean(same && rendered.text && text?.startsWith(rendered.text) && rendered.last === list.last && !seen && !place.follow && !place.pane);
     if (stale) return;
     rendered = { text, cut, thought, thinking, others, last: list.last };
-    const idea = last.thought && thinks(last.thought, thinking, true);
+    const idea = showThought && thinks(showThought, thinking, true);
     // One that is open stays open when it becomes an entry.
     if (!idea && now.querySelector('[data-key=thought]')?.open) {
       const kept = [...list.items.values()].slice(-4).flatMap((i) => i.parts).findLast((p) => p.thinks)?.el.querySelector("details");
@@ -2406,18 +2357,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   function actions(send) {
     if (row.state !== "working") return send;
     const current = row;
-    const empty = () => !box.text().trim() && !box.r.pictures?.length && !box.way && !box.adding && !box.dictating && !box.composing;
-    const primary = empty();
-    const end = h(primary ? "button.main.stop" : "button.stop", {
-      type: "button", "data-key": `stop ${row.boot} ${row.turn}`, "aria-disabled": stopAsked() ? "true" : null,
-      title: desk.tr('Stop the current response and keep the draft', '초안을 유지하고 현재 응답 중지'), onclick: (event) => {
-        // The second click of a double-click on Send must not stop the reply it just requested.
-        if (primary && (!empty() || event?.detail > 1 || (event?.detail && performance.now() - box.sendClick < 500))) return;
-        event?.currentTarget?.closest("[popover]")?.hidePopover();
-        stop(current);
-      },
-    }, primary && svg("svg", { class: "icon", viewBox: "0 0 24 24", "aria-hidden": "true" }, svg("path", { d: "M7 7h10v10H7z", fill: "currentColor" })),
-      desk.tr(primary ? "Stop" : "Stop current response"));
+    const primary = box.canStop();
+    const end = box.stopButton(`${row.boot} ${row.turn}`, stopAsked(), () => stop(current));
     if (row.compacting) return primary ? end : send;
     const after = when === "after";
     const options = desk.tr('Message options', '전송 옵션');
@@ -2567,7 +2508,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       type: 'button', 'data-key': glyph, popovertarget: localId('about'), popovertargetaction: 'hide', onclick: menuAction(action), ...attrs,
     }, icon(glyph), desk.tr(label));
     return h("div.top", { "data-key": "top" },
-      h("div.title", null, h("h1", { tabindex: "-1", title: name, "aria-label": name ? null : [number, desk.tr("Conversation", "대화")].filter(Boolean).join(" · ") }, [number, name].filter(Boolean).join(" · ")),
+      h("div.title", null, h("h1", { tabindex: "-1", draggable: cell ? 'true' : null, onclick: cell ? e => e.currentTarget.nextElementSibling?.click() : null, title: name, "aria-label": name ? null : [number, desk.tr("Conversation", "대화")].filter(Boolean).join(" · ") }, [number, name].filter(Boolean).join(" · ")),
         row && h("button.down", { type: "button", popovertarget: localId("about"), onkeydown: aboutKey, 'aria-haspopup': 'dialog', title: catchUp ? desk.tr("Since last visit") : desk.tr("About this conversation", "대화 메뉴"), "aria-label": desk.tr("About this conversation", "대화 메뉴"), "aria-description": catchUp ? desk.tr("Since last visit") : null },
           catchUp ? h("span.visit-dot", { "aria-hidden": "true" }, icon(name ? "down" : "more")) : icon(name ? "down" : "more")),
         row && standing(), plan && h('small.pane-plan', { title: plan }, plan)),
@@ -2622,7 +2563,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     detachChat: s => split?.detach(s), paneActions, layouts, openHit, focusQuestion, edit: side.edit, jumpToPeer: key => split?.jumpTo(key),
     addQuote: (text, label = desk.tr("Quote")) => writable() && !error && !box.way && !box.off && !box.dictating && !box.composing && !box.adding && box.addPrompt(text, label),
     activeChat: () => split?.active(), feed, shareScreen, compose: side.compose,
-    findText, workspace, splitChat, splitGroup: (projects, item, include, appMenu) => split?.group(projects, item, include, appMenu), companion: (id) => split?.companion(id), splitSelection: () => split?.selected(),
+    findText, workspace, openApp, splitChat, splitGroup: (projects, item, include, appMenu) => split?.group(projects, item, include, appMenu), companion: (id) => split?.companion(id), splitSelection: () => split?.selected(),
     resumeSplit() { if (side.open) side.close(true); restoreLayout = true; draw(); },
     quickCommands() {
       if (!row || closed) return [];

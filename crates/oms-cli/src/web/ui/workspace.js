@@ -4,8 +4,8 @@ import { h, icon, stamp, clean, morph, tabKeys, apart } from "./dom.js";
 import { act, get, MESSAGE } from "./api.js";
 import { sheet, keeps, keepArrow, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
 import { held, named } from "./shown.js";
-import { appAt } from "./console.js";
-import { cliItem, cliNames, goalTime, quickList, sameSession, sessionGlyph, sessionState, stateLabel, tell, to } from "./parts.js";
+import { apps, appAt, terminalApp, savedChatTools } from "./console.js";
+import { cliItem, cliNames, doingNow, goalTime, quickList, sameSession, sessionGlyph, sessionState, stateLabel, tell, to } from "./parts.js";
 
 // The project board spans web panes of one login; the Pi folder feed has a different audience.
 export function projectBoard(project, current, append, initial = '', recipient = 'all') {
@@ -404,8 +404,9 @@ function overlaps(a, b, directory) {
 }
 const layoutKey = "oms-split-layout", MAX_PANES = 6;
 const toolKinds = ['agents', 'project', 'terminal', 'files', 'review', 'viewer', ...cliNames.keys()];
-const toolKey = kind => `tool:${kind}`;
-const maxCells = MAX_PANES + toolKinds.length;
+const toolKey = (kind, slot) => cliNames.has(kind) && Number.isInteger(slot) && slot >= 2 && slot <= MAX_PANES ? `tool:${kind}:${slot}` : `tool:${kind}`;
+const maxCells = MAX_PANES + toolKinds.length + 5 + MAX_PANES - 1;
+const terminalKey = slot => slot ? `tool:terminal:${slot}` : toolKey('terminal');
 const groups = new Map(); // Keyed by the current route, not the owning project.
 let lastClosed = [];
 // Moving even the first pane preserves the other chats and their recency.
@@ -453,7 +454,7 @@ function remember(panes, active) {
   if (Number.isFinite(previous?.ratio)) group.ratio = previous.ratio;
   if (Array.isArray(previous?.tiles)) group.tiles = previous.tiles;
   if (previous?.cuts && typeof previous.cuts === 'object') group.cuts = previous.cuts;
-  if (Array.isArray(previous?.order)) group.order = previous.order.slice(0, maxCells).filter(id => panes.some(p => p.id === id) || id === null || toolKinds.some(k => toolKey(k) === id));
+  if (Array.isArray(previous?.order)) group.order = previous.order.slice(0, maxCells).filter(id => panes.some(p => p.id === id) || id === null || /^tool:terminal:\d{1,2}$/.test(id) || toolKinds.some(k => toolKey(k) === id || cliNames.has(k) && id === toolKey(k, Number(String(id).split(':')[2]))));
   if (Array.isArray(previous?.tools)) group.tools = previous.tools.filter(t => panes.some(p => p.id === t?.id && previous.panes.some(old => old.id === p.id && old.boot === p.boot && old.project === p.project)));
   if (owner && panes.some(p => p.id === owner.id && p.boot === owner.boot && p.project === owner.project)) group.panel = panel;
   insertGroup(group);
@@ -484,7 +485,7 @@ function groupBox(rows, projects = [], button, dismiss, unavailable = false, own
     return item;
   });
   return h("section.split-group", { "data-key": "split-group", "aria-label": name },
-    h("strong", null, icon("sessions"), name, h("span.split-scope", { title: scope }, scope),
+    h("strong", {class:same && !unavailable ? 'local-split' : null}, h("span.split-scope", { title: scope }, scope),
       dismiss && h("button.forget-split", { type: "button", "aria-label": tr("Close split chat", "분할 닫기"), onclick: dismiss }, "×")),
     unavailable ? items : h("ul.proj-sessions", null, items, extra));
 }
@@ -552,7 +553,10 @@ export function* splitLayouts(sessions, taken = new Set()) {
     const live = panes.filter((_, i) => rows[i]);
     const available = live.length >= 2;
     if (available) for (const row of rows) if (row) taken.add(row.id);
-    yield { rows, panes, available, active: group.active, tools: group.tools,
+    const order = Array.isArray(group.order) ? group.order : [];
+    const rank = p => order.includes(p.id) ? order.indexOf(p.id) : order.length;
+    const sorted = panes.slice().sort((a,b) => rank(a) - rank(b));
+    yield { rows:sorted.map(p => rows[panes.indexOf(p)]), panes:sorted, available, active: group.active, tools: group.tools, order,
       select(s) {
         if (!available || groups.get(route) !== group || !s || !rows.includes(s)) return null;
         // Any surviving peer can host the group; never substitute a restarted session.
@@ -568,22 +572,50 @@ export function* splitLayouts(sessions, taken = new Set()) {
     };
   }
 }
-export function* savedGroups(sessions, projects, taken, resume, redraw, item, savedTools, include, appMenu) {
-  function entries(rows, tools, open) {
-    const extra = [];
-    for (const tool of tools ?? []) {
-      const s = rows.find(s => s && s.id === tool?.id);
-      if (!s || !cliNames.has(tool.tab)) continue;
-      const app = appAt(s.project_id, tool.tab, tool.app) ?? {project:s.project_id, program:tool.tab};
-      if (app.reference && !include(app)) continue;
-      extra.push(cliItem(app, rows.length + extra.length + 1, () => {
-        for (const t of tools) if (t) t.active = t === tool;
-        open(s);
-      }, false, appMenu));
-    }
-    return extra;
+export function splitMembers(rows, tools, order, keys, include) {
+  const apps = [];
+  for (const tool of Array.isArray(tools) ? tools : []) {
+    const s = rows.find(s => s && s.id === tool?.id);
+    if (!s) continue;
+    const shell = tool.tab === 'terminal';
+    const app = shell ? terminalApp(s,tool.detached) : cliNames.has(tool.tab) && appAt(s.project_id,tool.tab,tool.app);
+    const key = shell ? terminalKey(tool.detached) : toolKey(tool.tab,tool.slot);
+    if (!app || apps.some(a => a.key === key) || !include(app)) continue;
+    apps.push({app, tool, s, key});
   }
-  for (const { rows, panes, available, select, forget, tools } of splitLayouts(sessions, taken)) {
+  const all = [...keys, ...apps.map(a => a.key)];
+  const ids = [...new Set([...(Array.isArray(order) ? order : []).map(id => id ?? apps[0]?.key).filter(id => all.includes(id)), ...all])];
+  const chats = ids.filter(id => !id.startsWith('tool:terminal'));
+  return {apps, all, ids, number:key => chats.indexOf(key) + 1, focus(tool) {
+    for (const t of Array.isArray(tools) ? tools : []) if (t && typeof t === 'object') t.active = t === tool;
+  }};
+}
+export function* conversationLayouts(sessions) {
+  const taken = new Set();
+  for (const group of splitLayouts(sessions,taken)) if (group.available) yield group;
+  for (const s of sessions) {
+    if (s.twice || taken.has(s.id)) continue;
+    const saved = savedChatTools(s);
+    if (saved?.tools?.length) yield {rows:[s], panes:[{id:s.id,project:s.project_id}], active:s.id, tools:saved.tools, order:saved.order, select:() => s};
+  }
+}
+export function* savedGroups(sessions, projects, taken, resume, redraw, item, savedTools, include, appMenu) {
+  function entries(rows, tools, open, order, keys) {
+    const {apps, all, ids, number, focus} = splitMembers(rows,tools,order,keys,include);
+    const extra = apps.map(({app,tool,s,key}) => cliItem(app, number(key) || null, () => {
+        focus(tool); open(s);
+      }, false, appMenu));
+    return {extra, number, arrange(box) {
+      const list = box.querySelector('ul');
+      if (list && extra.length) {
+        const items = [...list.children];
+        for (const key of ids) list.append(items[all.indexOf(key)]);
+      }
+      return box;
+    }};
+  }
+  for (const { rows, panes, available, select, forget, tools, order } of splitLayouts(sessions, taken)) {
+    const layout = entries(rows, available && include ? tools : [], s => { const first = select(s); if (first) resume(first); }, order, panes.map(p => p.id));
     const owners = panes.map(p => p.project);
     const box = groupBox(rows, projects, (s, i, tag) => {
       if (!available || !s) {
@@ -591,22 +623,25 @@ export function* savedGroups(sessions, projects, taken, resume, redraw, item, sa
           h("small", null, i + 1), h("span", null, s ? title(s) : tr("Unavailable", "연결 안 됨")));
         return available ? h("li", null, offline) : offline;
       }
-      return item(s, { project: tag, number: i + 1, select() {
+      return item(s, { project: tag, number: layout.number(s.id), select() {
         const primary = select(s);
         if (!primary) return;
         document.querySelector("#switcher:popover-open")?.hidePopover();
         resume(primary);
       } });
-    }, () => { forget(); redraw(); }, !available, owners, available && include ? entries(rows, tools, s => { const first = select(s); if (first) resume(first); }) : []);
+    }, () => { forget(); redraw(); }, !available, owners, layout.extra);
+    layout.arrange(box);
     box.dataset.key = `saved-split:${panes[0].id}`;
     yield { box, rows: available ? rows : [], owners: available ? owners : [] };
   }
   if (!savedTools || !include) return;
   for (const s of sessions) {
     if (s.twice || taken.has(s.id)) continue;
-    const extra = entries([s], savedTools(s), resume);
-    if (!extra.length) continue;
-    const box = groupBox([s], projects, () => item(s, {number:1, select:() => resume(s)}), null, false, undefined, extra);
+    const saved = savedTools(s);
+    const layout = entries([s], saved?.tools, resume, Array.isArray(saved?.order) ? saved.order : [], [s.id]);
+    if (!layout.extra.length) continue;
+    const box = groupBox([s], projects, () => item(s, {number:layout.number(s.id), select:() => resume(s)}), null, false, undefined, layout.extra);
+    layout.arrange(box);
     box.dataset.key = `cli-split:${s.id}`;
     yield {box, rows:[s], owners:[s.project_id]};
   }
@@ -680,7 +715,7 @@ export function addPane(s, { project, allowed, valid, panel, conversations, acti
       board && action('board', 'agents', tr('Team board', '상황판'), board),
       actions.start && action('new', 'plus', tr('New session'), actions.start, full),
       action('layouts', 'sessions', tr('Layouts', '레이아웃'), actions.layouts)),
-    allowed && h('small.quiet', null, tr('Terminal opens a host shell.', '터미널은 호스트 셸을 엽니다.'))));
+    allowed && h('small.quiet', null, tr('Terminal opens a host shell.', '이 컴퓨터의 사용자 권한으로 터미널을 엽니다.'))));
   return chooser;
 }
 
@@ -705,7 +740,8 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   const toolPanes = () => [...panels.values()].filter(p => p.side);
   const selectedChat = () => panels.get(focus)?.source ?? panels.get(focus);
   const currentTool = () => panels.get(focus)?.side ? panels.get(focus) : toolPanes().at(-1);
-  const number = id => chats().findIndex(p => p.s.id === id) + 1;
+  const conversations = () => displayOrder().filter(p => p.s || cliNames.has(p.side.tab));
+  const number = id => conversations().findIndex(p => paneId(p) === id) + 1;
   const problem = p => { const { error, delivery } = (p.view ?? primary).summary(); return error || delivery; };
   const count = () => chats().length;
   const cells = () => panels.size - Number(!!panels.get(toolKey('terminal'))?.node.querySelector('.console.below:not(.expanded)') && trayAvailable());
@@ -752,7 +788,11 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     const owner = source.view ?? primary;
     const valid = () => open() && panels.get(s.id) === source && !owner.summary().replaced;
     chooser = addPane(s, { project: primary.project(s.project_id), valid, partial, full: count() >= MAX_PANES,
-      panel: tab => showTool(source, tab), board: showBoard, allowed: primary.allowed(s), conversations: choices(s),
+      panel: tab => {
+        if (!cliNames.has(tab) || !toolPanes().some(p => p.side.tab === tab && p.source.s.project_id === s.project_id)) return showTool(source, tab);
+        const next = apps().find(a => !a.terminal && a.project === s.project_id && a.program === tab && !toolPanes().some(p => p.side.app === a.reference));
+        return showTool(source, tab, null, false, false, null, next?.reference ?? 'new');
+      }, board: showBoard, allowed: primary.allowed(s), conversations: choices(s),
       actions: owner.paneActions(r => { if (valid()) add(r); }) });
   }
   // Store presentation only, never a shell handle, a file, a run or a query.
@@ -762,7 +802,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     // app is no handle for input; with it the pane does not take up another one of its kind.
     const entries = toolPanes().filter(p => p.side.open).map(({ side, source, key }) => ({
       id:source.s.id, tab:side.savedTab, app:cliNames.has(side.tab) ? side.app : undefined, viewer:side.tab === 'viewer', active:focus === key, pinned:!!side.pinned,
-      bottom:side.tab === 'terminal' && !!side.bottom, height:side.trayHeight
+      slot:side.chatSlot, detached:side.detached, bottom:side.tab === 'terminal' && !!side.bottom, height:side.trayHeight
     }));
     if (count() === 1) {
       primary.initialTool?.saveTools(entries, tiles, order, cuts);
@@ -779,7 +819,11 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     if (!p) return false;
     const restore = p.node.contains(document.activeElement) || document.activeElement === p.tab || focus === key;
     const tab = p.side.tab;
-    if (tab === 'terminal') p.side.forgetShell();
+    if (tab === 'terminal') {
+      p.side.forgetShell();
+      if (!p.side.detached) for (const other of toolPanes()) if (other.side.detached) dropTool(other.key,true);
+      delete p.side.separate; delete p.side.splitTerminal;
+    }
     panels.delete(key); p.close(); p.node.remove(); p.tab.remove();
     if (replacing) return true;
     keepTools();
@@ -794,17 +838,55 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     }
     return true;
   }
-  function showTool(source, tab, file, follow = false, restore = false, adopt, app) {
+  function splitTerminal(source, side) {
+    const stack = panels.get(terminalKey())?.side;
+    if (!stack || stack.busy || side.busy || !side.pane || side.error || !primary.allowed(source.s)) return;
+    if (side.detached) {
+      const row = stack.shells?.find(r => r.pane === side.pane);
+      dropTool(terminalKey(side.detached));
+      arrange(terminalKey());
+      if (row) stack.shell(row.slot,row.pane,true);
+      return;
+    }
+    const rows = stack.visibleShells(), row = rows.find(r => r.pane === side.pane), next = rows.find(r => r !== row);
+    if (!row || !next) return;
+    if (toolPanes().filter(p => p.side.detached).length >= 5) return alert(tr('Up to six terminal panes.', '터미널은 6개까지 분리할 수 있습니다.'));
+    const pane = showTool(source,'terminal',null,false,true,null,null,row.slot,row.pane.slice(0,24));
+    if (!pane) return;
+    stack.bottom = false;
+    stack.shell(next.slot,next.pane,true);
+    setTiles(fitTree(displayOrder().map(paneId)));
+    keepTools();
+  }
+  function showTool(source, tab, file, follow = false, restore = false, adopt, app, detached, prefix, slot) {
     if (!open() || !source || !panels.has(source.s.id)) return;
     // Restoring a CLI mounts only its frame until render() has checked the current login and session.
     if (!adopt && ((!restore && cliNames.has(tab)) || ["terminal", "review", "files"].includes(tab)) && !primary.allowed(source.s) && !(restore && primary.unsure())) return;
     if (!toolKinds.includes(tab)) return;
-    const utility = toolKey(tab), old = panels.get(utility);
+    if (cliNames.has(tab)) {
+      const chats = toolPanes().filter(p => cliNames.has(p.side.tab));
+      const existing = chats.find(p => p.side.tab === tab && p.source.s.project_id === source.s.project_id && app !== 'new' && (!app || app === (p.side.cli?.reference() ?? p.side.app)));
+      if (existing) {
+        if (!follow) { grid.classList.remove('focused'); arrange(existing.key); }
+        return existing.side;
+      }
+      if (chats.length >= MAX_PANES) {
+        if (!restore) alert(tr('Close a CLI pane first (6 maximum).', 'CLI 창을 먼저 하나 닫아 주세요(최대 6개).'));
+        return;
+      }
+      // Keep the original unsuffixed key for old layouts. Slots survive closing a sibling.
+      if (!restore && panels.has(toolKey(tab))) {
+        slot = 2;
+        while (panels.has(toolKey(tab,slot)) && slot < MAX_PANES) slot++;
+      }
+    }
+    const utility = detached ? terminalKey(detached) : toolKey(tab,slot), old = panels.get(utility);
     if (old && source !== old.source) dropTool(utility, true);
     if (!follow) grid.classList.remove("focused");
     if (!panels.has(utility)) {
       const side = adopt ?? primary.console(), s = source.s;
       if (app) side.app = app;
+      if (cliNames.has(tab)) side.chatSlot = slot;
       const node = h("section.split-pane.split-tool", { 'data-tool':tab }), host = h("div.with-console");
       const button = rawTool("", () => arrange(utility));
       const enter = () => { if (open() && focus !== utility && panels.get(utility)?.node === node) choose(utility); };
@@ -812,12 +894,25 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       node.append(host); tabs.append(button); grid.append(node);
       if (!adopt) { side.of(s.project_id ?? null); side.render(primary.allowed(s), s.id, false); }
       if (tab === 'terminal') {
+        side.detached = detached;
         side.returningShell(s, restore);
+        side.splitTerminal = () => { if (valid()) splitTerminal(source,side); };
+        if (detached) {
+          side.reconnect = prefix || side.reconnect;
+          side.terminalPrefix = side.reconnect;
+          side.endedTerminal = row => {
+            const stack = panels.get(terminalKey())?.side;
+            if (stack?.shells) stack.shells = stack.shells.filter(r => r.pane !== row.pane);
+          };
+        } else side.separate = row => {
+          const other = panels.get(terminalKey(row.slot))?.side;
+          return other?.terminalPrefix && row.pane.startsWith(other.terminalPrefix);
+        };
         side.dismissEmpty = () => { if (open() && panels.get(utility)?.side === side) dropTool(utility); };
       }
       const owner = source.view ?? primary;
       const valid = () => open() && panels.get(utility)?.side === side && !owner.summary().error && owner.summary().row?.boot === s.boot;
-      if (cliNames.has(tab)) side.chatNumber = () => count() + 1 + toolPanes().filter(p => cliNames.has(p.side.tab)).findIndex(p => p.key === utility);
+      if (cliNames.has(tab)) side.chatNumber = () => number(utility);
       side.layouts = owner.layouts;
       side.rememberWidth = keepTools;
       side.openTool = kind => { if (valid()) showTool(source, kind); };
@@ -841,14 +936,14 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       };
       side.feed = () => owner.feed();
       side.compose = (text) => valid() && owner.compose(text);
-      if (source.preferences?.[tab]) Object.assign(side, source.preferences[tab]);
+      if (!detached && source.preferences?.[tab]) Object.assign(side, source.preferences[tab]);
       side.shareScreen = () => owner.shareScreen(side);
       panels.set(utility, { key:utility, source, side, node, tab: button, read() {}, close() {
         source.lastTab = side.tab;
         side.close();
         if (adopt) primary.releaseTool();
         const { positions, agentView, query, stage, team, bottom, trayHeight, loose } = side;
-        (source.preferences ??= {})[tab] = { positions, agentView, query, stage, team, bottom, trayHeight, loose };
+        if (!detached) (source.preferences ??= {})[tab] = { positions, agentView, query, stage, team, bottom, trayHeight, loose };
       }, render() {
         if (!side.open || owner.summary().replaced || owner.summary().row?.boot && owner.summary().row.boot !== s.boot) return dropTool(utility);
         // A restored document list can resolve after its fallback pane has mounted.
@@ -864,7 +959,8 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         if (host.firstChild) morph(host.firstChild, next); else host.append(next);
         const name = cliNames.get(side.tab) ?? tr(({ agents: "Agents", terminal: "Terminal", project: "Project", viewer: "Viewer", files: "Project files", review: "Review" })[side.tab]);
         const shell = side.tab === "terminal";
-        button.textContent = `${name} · ${shell ? primary.project(s.project_id) || s.project_id : title(owner.summary().row ?? s)}`;
+        button.textContent = cliNames.has(side.tab) ? `${number(utility)} · ${side.cli?.title() || name}`
+          : `${name}${detached ? ` ${detached}` : ''} · ${shell ? primary.project(s.project_id) || s.project_id : title(owner.summary().row ?? s)}`;
         button.title = shell ? primary.root(s.project_id) || button.textContent : button.textContent;
         node.setAttribute("aria-label", button.textContent);
       } });
@@ -943,18 +1039,23 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   function showBoard() {
     const roster = h("div.split-roster"), questions = h('div.board-questions');
     const room = sheet(boardLabel, questions, h("p.quiet", null, tr("Local plans until reload. Check the folder board before editing. Drafts are not sent.", "담당 메모는 이 탭에서 새로고침 전까지 유지됩니다. 편집 전 폴더 게시판을 확인하세요. 초안은 자동 전송되지 않습니다.")), roster);
-    const active = selectedChat();
+    const active = panels.get(focus)?.side?.cli ? panels.get(focus) : selectedChat();
     const projects = new Map();
     for (const { s } of chats()) if (s.project_id && !projects.has(s.project_id)) {
       projects.set(s.project_id, { name: primary.project(s.project_id), root: primary.root(s.project_id) || s.directory });
     }
-    const cards = chats().map((p, i) => {
-      const { s, view } = p, source = view ?? primary, key = ownerKey(s);
+    const participants = conversations().filter(p => p.s || p.side.cli?.summary).map(p => {
+      const cli = p.side?.cli, s = p.s ?? p.source.s;
+      const key = cli ? JSON.stringify(['cli',s.project_id,cli.reference(),s.directory]) : ownerKey(s);
+      return {p, s, cli, key, id:paneId(p), source:cli ?? p.view ?? primary};
+    });
+    const cards = participants.map(({p, s, cli, key, id, source}) => {
+      const {view} = p;
       const project = projects.get(s.project_id);
       const parent = project?.name && apart(project, [...projects.values()]);
       const folder = parent ? `${parent}/${project.name}` : project?.name || s.directory;
-      const valid = () => open() && roster.isConnected && room.open && panels.get(s.id) === p;
-      const select = () => { if (valid()) { room.close(); jumpTo(s.id); } };
+      const valid = () => open() && roster.isConnected && room.open && panels.get(id) === p && (!cli || p.side.cli === cli);
+      const select = () => { if (valid()) { room.close(); jumpTo(id); } };
       const review = rawTool('', () => {
         if (valid() && asking(p)) { room.close(); visitQuestion(p); }
       });
@@ -970,17 +1071,17 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         const text = [tr("Delegate this task to a worker if appropriate:", "필요하면 워커에게 다음 작업을 맡겨줘:"), task.value.trim(),
           scope.value.trim() && `${tr("Scope", "담당 범위")}: ${scope.value.trim()}`,
           tr("Check the folder board and file claims first. Avoid duplicate work and report conflicts before editing.", "먼저 같은 폴더의 게시판과 파일 담당 현황을 확인하고, 중복 작업은 피하고 충돌이 있으면 수정 전 알려줘.")].filter(Boolean).join("\n");
-        if (view ? view.addQuote(text, tr("Worker", "워커")) : primary.task(text)) select();
+        if (cli ? cli.addDraft(text) : view ? view.addQuote(text, tr("Worker", "워커")) : primary.task(text)) select();
         else hint.textContent = tr("Cannot add to this draft.", "지금은 초안에 추가할 수 없습니다.");
       });
       function check() {
         const record = { task: task.value.trim(), scope: scope.value.trim() };
-        const other = record.task && chats().find(({ s: r }) => {
-          const theirs = assignments.get(ownerKey(r));
-          return r !== s && s.directory && r.directory === s.directory && theirs?.task.trim() && overlaps(record, theirs, s.directory);
+        const other = record.task && participants.find(({s:r, key:peer}) => {
+          const theirs = assignments.get(peer);
+          return peer !== key && s.directory && r.directory === s.directory && theirs?.task.trim() && overlaps(record, theirs, s.directory);
         });
         const { stale, error } = source.summary();
-        hint.textContent = other ? `${tr("Overlaps", "중복 범위")} · ${number(other.s.id)} · ${title((other.view ?? primary).summary().row ?? other.s)}`
+        hint.textContent = other ? `${tr("Overlaps", "중복 범위")} · ${number(other.id)} · ${title(other.source.summary().row ?? other.s)}`
           : stale ? tr('Review the old draft in this pane first.', '먼저 이 창에서 이전 초안을 확인하세요.')
           : record.scope.split('/').includes('..') ? tr('Parent paths are not resolved. Check the scope manually.', '상위 경로는 자동으로 해석하지 않습니다. 범위를 직접 확인하세요.') : '';
         hint.className = other ? "bad" : "quiet";
@@ -998,11 +1099,14 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       const overlap = h('div.board-edits'), notice = h('small.board-notice');
       let lastPaths = '';
       const feed = tool(tr("Messages", "게시판"), () => { if (valid()) { room.close(); source.feed(); } });
-      const agents = tool(tr("Workers", "워커"), () => { if (valid()) { room.close(); showTool(p, "agents"); } });
+      const agents = cli ? tool(tr('Run details','실행 상세'), () => {
+        const run = cli.summary().run;
+        if (valid() && run) { room.close(); location.hash = to.run(run); }
+      }) : tool(tr("Workers", "워커"), () => { if (valid()) { room.close(); showTool(p, "agents"); } });
       const heading = rawTool([name, state], select);
       if (active === p) {
         heading.setAttribute('aria-current', 'true');
-        const jump = rawTool(tr(`Current chat · ${i + 1}`, `현재 대화 · ${i + 1}`), () => {
+        const jump = rawTool(tr(`Current chat · ${number(id)}`, `현재 대화 · ${number(id)}`), () => {
           if (!valid()) return;
           heading.focus({ preventScroll: true });
           heading.scrollIntoView({ block: 'start' });
@@ -1010,10 +1114,11 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         jump.className = 'board-current';
         room.querySelector('.desk-title h2').after(jump);
       }
-      roster.append(h("article", { "data-session": s.id }, heading,
-        h("small.quiet", { title: s.directory }, folder, " · ", s.model || "?"), notice, workers, goal, overlap, task, scope, hint,
+      const model = h('small.quiet',{title:s.directory},folder,' · ',s.model || '?');
+      roster.append(h("article", { "data-session": id }, heading,
+        model, notice, workers, goal, overlap, task, scope, hint,
         h("div.tools", null, feed, agents, draft)));
-      if (s.project_id) get(`/projects/${encodeURIComponent(s.project_id)}/runs?session=${encodeURIComponent(s.id)}`).then(({ runs }) => {
+      if (!cli && s.project_id) get(`/projects/${encodeURIComponent(s.project_id)}/runs?session=${encodeURIComponent(s.id)}`).then(({ runs }) => {
         if (!valid()) return;
         const recent = runs.filter((r) => r.session === s.id).slice(0, 50);
         const live = recent.filter((r) => ["starting", "running", "orphaned"].includes(r.status));
@@ -1025,7 +1130,12 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         }));
       }).catch(() => { if (valid()) workers.textContent = tr("Runs unavailable", "실행 정보 없음"); });
       return { check, update() {
-        const { row, error, draft: unsent, delivery } = source.summary();
+        const { row, error, draft: unsent, delivery, count, run, activity } = source.summary();
+        if (cli) {
+          model.textContent = `${folder} · ${row.model}`;
+          workers.textContent = activity ? doingNow(activity) : tr(`Recent runs · ${count}`, `최근 실행 · ${count}건`);
+          agents.disabled = !run || error;
+        }
         notice.textContent = [delivery && tr('Check delivery', '전송 확인 필요'), unsent && tr('Draft', '초안')].filter(Boolean).join(' · ');
         notice.classList.toggle('bad', !!delivery);
         const shared = conflicts.get(p) ?? [], text = shared.join('\n');
@@ -1039,14 +1149,14 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
           else if (shared.length) overlap.append(h('details', { open: expanded }, h('summary', null, label, ` (${shared.length})`),
             h('div', { tabindex: 0 }, shared.map(line => h('small', null, line)))));
         }
-        name.textContent = `${i + 1} · ${title(row ?? s)}`;
-        const status = error || row?.twice ? 'error' : row ? sessionState(row) : 'loading';
+        name.textContent = `${number(id)} · ${title(row ?? s)}`;
+        const status = error || row?.twice ? 'error' : cli ? row.state : row ? sessionState(row) : 'loading';
         const label = status === 'error' ? tr('Unavailable', '연결 안 됨') : stateLabel(status);
         if (state.dataset.state !== status || state.textContent !== label) {
           state.dataset.state = status;
           state.replaceChildren(sessionGlyph(status), label);
         }
-        review.hidden = !asking(p);
+        review.hidden = !!cli || !asking(p);
         if (!review.hidden) review.textContent = `${state.textContent} · ${name.textContent} →`;
         const g = status !== 'error' && row?.goal;
         goal.textContent = g ? [g.state === "paused" ? tr("Paused", "일시정지") : tr("Goal", "목표"),
@@ -1105,7 +1215,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   const paneId = p => p.s?.id ?? p.key;
   function displayOrder() {
     const current = [...panels.values()];
-    return [...new Set([...order, ...current.map(paneId)])].map(id => panels.get(id ?? toolPanes()[0]?.key)).filter(Boolean);
+    return [...new Set([...order.map(id => id ?? toolPanes()[0]?.key), ...current.map(paneId)])].map(id => panels.get(id)).filter(Boolean);
   }
   // A tree describes geometry, never DOM ownership. null is the tool, undefined
   // is an empty branch. Collapse gaps after a close; ignore malformed saved data.
@@ -1266,6 +1376,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       if (p.tab.style.order !== String(i + 1)) p.tab.style.order = String(i + 1);
     });
   }
+  let byTitle = false;
   function endMove() {
     removeTarget?.(); removeTarget = null;
     preview.remove(); moving = null;
@@ -1273,7 +1384,8 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   function movePane(e) {
     const p = [...panels.values()].find(p => (p.node ?? main).contains(e.target));
     if (e.type === 'dragstart') {
-      if (!p || !e.target.closest('.split-expand,.console-head .expand')) return;
+      if (!p || !e.target.closest('.split-expand,.console-head .expand,.top h1[draggable=true],.shell-tab [draggable=true]')) return;
+      byTitle = !!e.target.closest('h1,.shell-tab');
       moving = p;
       if (p.s) removeTarget = detachTarget(p.s, 'application/x-oms-pane', () => {
         endMove();
@@ -1307,11 +1419,14 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         box.splice(0,4,bounds.left+x*w,bounds.top+y*h,bounds.left+r*w,bounds.top+b*h);
       });
       Object.assign(preview.style, { left: `${box[0]}px`, top: `${box[1]}px`, width: `${box[2]-box[0]}px`, height: `${box[3]-box[1]}px` });
-      preview.textContent = center ? tr('Tabs','탭으로 보기') : outer ? tr('Full span','전체 길이') : tr('Split','분할');
+      preview.textContent = center ? byTitle ? tr('Swap positions','위치 바꾸기') : tr('Tabs','탭으로 보기') : outer ? tr('Full span','전체 길이') : tr('Split','분할');
       if (!preview.isConnected) document.body.append(preview);
       return;
     }
-    if (center) grid.classList.add('focused');
+    if (center && byTitle) {
+      const swap = node => Array.isArray(node) ? [node[0], ...node.slice(1).map(swap)] : node === from ? to : node === to ? from : node;
+      setTiles(swap(fitTree(ids)));
+    } else if (center) grid.classList.add('focused');
     else setTiles(tree);
     arrange(paneId(moving)); endMove(); primary.changed();
   }
@@ -1543,13 +1658,13 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     announcements.set(row.id, `${clean(title(row))}: ${message}`);
     speech ??= setTimeout(() => {
       speech = null;
-      const lines = chats().map(({ s }, i) => announcements.has(s.id) && `${tr(`Pane ${i + 1}`, `${i + 1}번 창`)} · ${announcements.get(s.id)}`);
+      const lines = conversations().filter(p => p.s).map(({ s }) => announcements.has(s.id) && `${tr(`Pane ${number(s.id)}`, `${number(s.id)}번 창`)} · ${announcements.get(s.id)}`);
       announcements.clear();
       if (open() && lines.some(Boolean)) tell(lines.filter(Boolean).join(' '));
     }, 120);
   }
   function controls(s) {
-    return { s, label: label(s), jumpTo, announce, number: () => count() > 1 ? number(s.id) : null, assignment, arrangements,
+    return { s, label: label(s), jumpTo, announce, number: () => conversations().length > 1 ? number(s.id) : null, assignment, arrangements,
       cycle() {
         const peers = chats(), index = peers.findIndex(p => p.s.id === s.id);
         if (index >= 0 && peers.length > 1) jumpTo(peers[(index + 1) % peers.length].s.id, null, true);
@@ -1607,7 +1722,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       return true;
     },
     selected: () => selectedChat()?.s,
-    panel: (id, tab, file) => showTool(panels.get(id), tab, file),
+    panel: (id, tab, file, app) => showTool(panels.get(id), tab, file, false, false, undefined, app),
     hideTerminal(id) {
       const p = panels.get(toolKey('terminal'));
       return !!p && focus === p.key && p.source.s.id === id && dropTool(p.key);
@@ -1626,17 +1741,18 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     },
     companion: (id) => panels.get(id)?.view,
     group(projects, item, include, appMenu) {
-      const tools = toolPanes().filter(p => cliNames.has(p.side.tab) && primary.allowed(p.source.s));
+      const visible = displayOrder().filter(p => p.s || cliNames.has(p.side.tab) || (p.side.tab === 'terminal' && terminalApp(p.source.s,p.side.detached)));
+      const tools = visible.filter(p => !p.s && primary.allowed(p.source.s));
       if (chats().length < 2 && !tools.length) return null;
-      const extra = tools.map(({source, side, key}, i) => {
-        const app = appAt(source.s.project_id, side.tab, side.cli?.reference() ?? side.app) ?? {program:side.tab, project:source.s.project_id};
+      const extra = tools.map(({source, side, key}) => {
+        const app = side.tab === 'terminal' ? terminalApp(source.s,side.detached) : appAt(source.s.project_id, side.tab, side.cli?.reference() ?? side.app) ?? {program:side.tab, project:source.s.project_id};
         if (app.reference) include?.(app);
-        return cliItem(app, chats().length + i + 1, () => jumpTo(key), focus === key, appMenu);
+        return cliItem(app, number(key) || null, () => jumpTo(key), focus === key, appMenu);
       });
-      return groupBox(chats().map((p) => p.s), projects, (s, i, project) => {
+      const box = groupBox(visible.filter(p => p.s).map(p => p.s), projects, (s, i, project) => {
         const { tab, view } = panels.get(s.id);
         return item(s, selectedChat()?.s === s && !tools.some(t => t.key === focus), {
-          project, number: i + 1, draft: !!(view ?? primary).summary().draft,
+          project, number: number(s.id), draft: !!(view ?? primary).summary().draft,
           select: () => {
             if (!open() || panels.get(s.id)?.tab !== tab) return;
             document.querySelector("#switcher:popover-open")?.hidePopover();
@@ -1644,6 +1760,10 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
           },
         });
       }, null, false, undefined, extra);
+      const list = box.querySelector('ul');
+      const members = visible.filter(p => p.s || tools.includes(p));
+      for (const [i, row] of extra.entries()) list.insertBefore(row,list.children[members.indexOf(tools[i])] ?? null);
+      return box;
     },
     active: () => selectedChat()?.view,
     render() { for (const pane of panels.values()) pane.render?.(); signals(); boardUpdate?.(); },
@@ -1680,25 +1800,37 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       if (focus !== current.id && (peer || primary.restore)) land = focus;
       if (primary.initialTool) {
         const tool = primary.initialTool;
-        tool.app = stored?.tools?.find?.(t => t?.tab === tool.tab)?.app;
-        showTool(panels.get(current.id), tool.tab, null, false, true, tool);
-        panels.get(toolKey(tool.tab))?.render();
+        const first = stored?.tools?.find?.(t => t?.tab === tool.tab && !t.detached && (!tool.app || t.app === tool.app));
+        tool.app ??= first?.app;
+        const key = toolKey(tool.tab,first?.slot);
+        showTool(panels.get(current.id), tool.tab, null, false, true, tool, tool.app, null, null, first?.slot);
+        panels.get(key)?.render();
+        if (!peer && first?.active) arrange(key);
       }
       const reopen = Array.isArray(stored?.tools) ? stored.tools : [saved?.panel];
-      for (const panel of reopen.slice(0, toolKinds.length)) {
+      for (const panel of reopen.slice(0, maxCells - MAX_PANES)) {
         const owner = panels.get(panel?.id);
         if (!owner?.s || !(primary.initialTool || prior.some(p => samePane(p, owner.s)))) continue;
-        if (panels.has(toolKey(panel.tab)) || (panel.viewer && primary.initialTool?.tab === 'viewer')) continue;
+        if (panel.tab === 'terminal' && panel.detached) {
+          const slot = panel.detached;
+          if (Number.isInteger(slot) && slot >= 1 && slot <= 48 && panels.get(terminalKey())?.source === owner && !panels.has(terminalKey(slot)) && toolPanes().filter(p => p.side.detached).length < 5) {
+            const side = showTool(owner,'terminal',null,true,true,null,null,slot);
+            if (side && panel.active && !peer) arrange(terminalKey(slot));
+          }
+          continue;
+        }
+        if (panels.has(toolKey(panel.tab,panel.slot)) || (panel.viewer && primary.initialTool?.tab === 'viewer')) continue;
         const tab = (cliNames.has(panel.tab) && owner.s.project_id) || (panel.tab === 'terminal' && (primary.allowed(owner.s) || primary.unsure())) ? panel.tab
           : panel.tab === 'agents' || !owner.s.project_id ? 'agents' : 'project';
-        if (panels.has(toolKey(tab))) continue;
-        const side = showTool(owner, tab, null, true, true, null, panel.app);
+        const key = toolKey(tab,panel.slot);
+        if (panels.has(key)) continue;
+        const side = showTool(owner, tab, null, true, true, null, panel.app, null, null, panel.slot);
         if (side) {
           side.pinned = panel.pinned === true;
           side.bottom = panel.bottom === true;
           if (Number.isSafeInteger(panel.height) && panel.height > 0) side.trayHeight = panel.height;
           if (Number.isFinite(panel.width) && panel.width > 0 && panel.width <= 4096) side.loose = panel.width;
-          if (panel.active === true && !peer) arrange(toolKey(tab));
+          if (panel.active === true && !peer) arrange(key);
         }
       }
       mounting = false;
@@ -1717,8 +1849,8 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       grid.classList.remove("focused"); add(other);
     },
     jumpToPane(n) {
-      const p = chats()[n - 1];
-      return p && plus.parentNode === bar && jumpTo(p.s.id, null, true);
+      const p = conversations()[n - 1];
+      return p && plus.parentNode === bar && jumpTo(paneId(p), null, true);
     },
     update() { updateTab(home, current, primary.summary(), primary.visible); },
     close() {

@@ -439,16 +439,27 @@ pub struct Lines {
 
 impl Lines {
     pub fn push(&mut self, mut bytes: &[u8], line: &mut impl FnMut(&str) -> bool) -> bool {
-        while let Some(at) = bytes.iter().position(|b| *b == b'\n') {
-            let (head, rest) = bytes.split_at(at);
-            bytes = &rest[1..];
-            self.extend(head);
-            if !self.emit(line) {
+        while !bytes.is_empty() {
+            if !self.one(&mut bytes, line) {
                 return false;
             }
         }
-        self.extend(bytes);
         true
+    }
+    /// Leave later frames in the reader when dispatch can block.
+    pub(crate) fn one(&mut self, bytes: &mut &[u8], line: &mut impl FnMut(&str) -> bool) -> bool {
+        let Some(at) = bytes.iter().position(|b| *b == b'\n') else {
+            self.extend(bytes);
+            *bytes = &[];
+            return true;
+        };
+        let (head, rest) = bytes.split_at(at);
+        *bytes = &rest[1..];
+        if self.partial.is_empty() && !self.skipping && head.len() <= MAX_LINE {
+            return line(String::from_utf8_lossy(head).trim_end_matches('\r'));
+        }
+        self.extend(head);
+        self.emit(line)
     }
     fn extend(&mut self, bytes: &[u8]) {
         if self.skipping {

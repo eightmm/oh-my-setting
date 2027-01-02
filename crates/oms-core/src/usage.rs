@@ -986,8 +986,8 @@ impl Ran {
 
 type Routes = HashMap<RouteKey, Vec<Observation>>;
 
-// One small dry-run aggregate per manager. Never cache a choice, a
-// provider reading, admission or raw rows.
+// A scoped preview need not evict the general one. Keep two scopes within
+// one route budget, never a choice, provider reading, admission or raw rows.
 type Version = ((u64, u64, i64, i64), u64);
 #[derive(PartialEq)]
 struct PreviewKey(Action, Mode, Option<String>, [Option<Version>; 2]);
@@ -1046,15 +1046,15 @@ impl Recent {
 
     pub(crate) async fn preview(
         mut self,
-        shared: std::sync::Arc<std::sync::Mutex<Option<Preview>>>,
+        shared: std::sync::Arc<std::sync::Mutex<Vec<Preview>>>,
     ) -> crate::types::Result<(Self, RouteCosts)> {
         crate::blocking(move || {
             let mut saved = crate::runs::lock(&shared);
             let key = self.key().ok();
-            if let Some(hit) = saved.as_ref()
-                && Some(&hit.key) == key.as_ref()
-                && hit.valid.contains(&crate::now())
-            {
+            let now = crate::now();
+            saved
+                .retain(|p| key.as_ref().is_some_and(|k| k.3 == p.key.3) && p.valid.contains(&now));
+            if let Some(hit) = saved.iter().find(|p| Some(&p.key) == key.as_ref()) {
                 self.scores.get_or_init(|| hit.scores.clone());
                 return Ok((self, hit.costs.clone()));
             }
@@ -1065,7 +1065,16 @@ impl Recent {
                 && let Some(key) = key
                 && self.key().is_ok_and(|after| after == key)
             {
-                *saved = Some(Preview {
+                if saved.len() == 2 {
+                    saved.remove(0);
+                }
+                if saved
+                    .first()
+                    .is_some_and(|p| p.scores.len() + scores.len() > 256)
+                {
+                    saved.clear();
+                }
+                saved.push(Preview {
                     key,
                     valid: valid.clone(),
                     scores: scores.clone(),
@@ -1965,7 +1974,7 @@ mod tests {
         let store = Store::open(&top.join("state")).unwrap();
         let file = place(&store, "runs.jsonl");
         let archive = file.with_extension("jsonl.1");
-        let shared = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let read =
             |action| Recent::new(&store, action, Mode::ReadOnly, None).preview(shared.clone());
         let mut run = RunRecord::new(
@@ -1985,7 +1994,7 @@ mod tests {
         let (first, costs) = read(Action::Ask).await.unwrap();
         assert!(costs.contains_key(&key));
         assert_eq!(first.evidence()[&key].adopted.of, 0);
-        let window = || shared.lock().unwrap().as_ref().unwrap().valid.clone();
+        let window = || shared.lock().unwrap().last().unwrap().valid.clone();
         let valid = window();
         assert!(!valid.contains(&(valid.start() - 1)), "clock rollback");
         assert_eq!(*valid.end(), run.finished_at.unwrap() + 4 * WEEK);
@@ -1993,13 +2002,29 @@ mod tests {
         assert_eq!(again.evidence(), first.evidence());
         assert_eq!(same, costs);
         assert!(read(Action::Review).await.unwrap().1.is_empty());
+        assert_eq!(shared.lock().unwrap().len(), 2);
         assert_eq!(read(Action::Ask).await.unwrap().1, costs);
+        assert_eq!(
+            shared.lock().unwrap()[0].key.0,
+            Action::Ask,
+            "hit, not reinsertion"
+        );
+        Recent::new(&store, Action::Ask, Mode::ReadOnly, Some("analysis".into()))
+            .preview(shared.clone())
+            .await
+            .unwrap();
+        assert_eq!(shared.lock().unwrap().len(), 2);
         judged(&store, "r1", Verdict::Accepted);
         assert_eq!(
             read(Action::Ask).await.unwrap().0.evidence()[&key]
                 .adopted
                 .yes,
             1
+        );
+        assert_eq!(
+            shared.lock().unwrap().len(),
+            1,
+            "both old scopes invalidated"
         );
         fs::rename(&file, &archive).unwrap();
         judged(&store, "r1", Verdict::Rejected);

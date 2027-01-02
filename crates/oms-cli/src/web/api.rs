@@ -302,6 +302,7 @@ async fn read(
         ["projects", id, "goals"] => project::goals(server, id, &query).await,
         ["runs", id] => {
             query.only(&[])?;
+            let terminal = server.control && known.control && server.terminal && known.terminal;
             // Without it the run is shown all the same.
             let now = server.board.get().await.ok();
             of_run(server, id, move |server, id| {
@@ -318,6 +319,10 @@ async fn read(
                 let files = root.map(|root| server.shown.named(report, dir, root));
                 Ok(json!({
                     "run": rpc::view(&run),
+                    // A web chat starts a new process per turn. Never expose its start token.
+                    "chat_pid": run.child.as_ref().filter(|child| terminal && own.is_some()
+                        && run.session.as_deref().is_some_and(|s| s.starts_with("web-chat-") || s.starts_with("web-project-"))
+                        && oms_core::process::is_alive(child)).map(|child| child.pid),
                     // As the list of jobs says it: one that waits there does not run yet.
                     "phase": run.remote.as_deref().map(machines::phase),
                     "project_id": now.and_then(|n| n.of(&run)),

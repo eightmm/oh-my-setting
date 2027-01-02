@@ -657,7 +657,10 @@ test("goal clocks distinguish a deadline from a plan reset and never infer compl
 
 test("a worker's step has the words of a conversation, whoever made its tool", async () => {
   const { doingNow, step } = await import(new URL("parts.js", ui));
-  for (const name of ["Bash", "shell", "run_command", "command_execution"]) assert.equal(doingNow(`→ ${name} cargo test`), "Run cargo test");
+  for (const name of ["Bash", "shell", "command", "run_command", "command_execution"]) assert.equal(doingNow(`→ ${name} cargo test`), "Run cargo test");
+  for (const [name, label] of [['view_file','Read'], ['write_to_file','Write'], ['MultiEdit','Edit'], ['replace_file_content','Edit']]) {
+    assert.equal(doingNow(`→ ${name} file.rs`), `${label} file.rs`);
+  }
   assert.equal(doingNow("✗ read_file a/b.rs"), "Read a/b.rs (failed)");
   assert.equal(doingNow("→ update_steps "), "update_steps");
   for (const said of ["thinking", "→ it goes", "constructor", ""]) assert.equal(doingNow(said), said.startsWith("→") ? "it goes" : said);
@@ -1473,7 +1476,9 @@ test("each state of a message has its words, and those that failed go back into 
     now.sent = [{ id: sent[0].id, state, why: null, queued: false, entry: null, ...more }];
     if (more.at) now.session = { ...now.session, state: more.at };
     await look();
-    assert.match(mine()[0], words, state);
+    const receipt = draw().find('mine')[0].find('delivery-status')[0];
+    if (state === 'handed') assert.match(receipt.textContent, words, state);
+    else assert.match(mine()[0], words, state);
     assert.equal(Boolean(button(draw(), "Back into the box")), Boolean(back), state);
     if (back) {
       button(draw(), "Back into the box").onclick();
@@ -1499,11 +1504,11 @@ test("a message that was delivered stands in the conversation, once", async () =
   state.sent = [{ id: sent[0].id, state: "delivered", why: null, queued: false, entry: "e1" }];
   await look();
   assert.deepEqual(mine(), []);
-  assert.match(text(), /run the testsIn the conversation\.$/);
+  assert.match(text(), /In the conversation\.run the tests$/);
   state.sent[0].state = "begun";
   state.session = { ...state.session, state: "working" };
   await look();
-  assert.match(text(), /run the testsPi answers\.$/);
+  assert.match(text(), /Pi answers\.run the tests$/);
   assert.equal(slot.find("user").length, 1);
   view.close();
 });
@@ -2146,13 +2151,15 @@ test("the conversation is shown as text, with a call and its result in one place
   const { slot, view, state, look, text, draw } = await talking({ now: { ...chat.session, session: chat.session.session, sent: [] } });
   draw();
   const all = slot.textContent;
-  assert.match(all, /run the tests.*I run them\..*☆Runcurl -d .* localhostfailedcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
+  assert.match(all, /run the tests.*I run them\..*☆Ran 1 command1 failedRuncurl -d .* localhostfailedcommand: curl -d.*timeout: 5no such host12 bytes more are not shown here\./s);
   assert.match(all, /ThoughtLook first\. With .*I run them\./s, "what it thought stands before its words");
   assert.match(all, /Noticemodel vllm\/qwen4.*In the terminalls\$ ls.*Summary of what was said before.*usage limit reached.*writes.*The tests .*ReadREADME\.mdrunningpath: README\.md/s);
   const call = slot.find("call")[0];
   call.open = true;
-  // A few steps of work all stand there.
-  assert.ok(slot.find("step").length > 2 && slot.find("step").every((n) => !n.hidden) && !slot.find("steps").length);
+  assert.equal(slot.find('steps').length, 1);
+  assert.equal(slot.find('step').filter(n => n.hidden).length, 2, 'the command and notice are folded');
+  slot.find('steps')[0].childNodes[0].onclick();
+  assert.ok(slot.find('step').every(n => !n.hidden));
   const link = "https://example.invalid/a?b=1";
   state.entries = [...state.entries, { id: "e8", at: 5, kind: "assistant", text: `See ${link}. [x](javascript:alert(1)) <b>no</b> javascript://x/%0aalert(1) file:///etc/x`, cut: 0, images: 1 }, { id: "e9", at: 6, kind: "newer", text: "of a later Pi", cut: 0, images: 0 }];
   state.live = null;
@@ -2192,7 +2199,8 @@ test("each step is a line with what it works on, and many earlier ones stand beh
     now: { entries, tools: [{ id: "c6", name: "edit", args: "path: src/a.rs\noldText: a\nnewText: b" }, { id: "c7", name: "bash", args: "command: echo hi" }] },
   });
   draw();
-  assert.equal(slot.find("steps").length, 0, "no few steps are counted");
+  assert.equal(slot.find("steps").length, 1, "the current run folds all preceding activity since the last reply");
+  assert.equal(slot.find('step').filter(n => !n.hidden).length, 2, 'only the two earlier replies have a historical preview');
   const summaries = slot.find("call").map((d) => d.querySelector("summary")?.textContent ?? d.textContent);
   assert.deepEqual(summaries, [
     "oms_agentsaction: delegate · task: secret-arg-1 · provider: codexdone",
@@ -2210,6 +2218,7 @@ test("each step is a line with what it works on, and many earlier ones stand beh
 
   // With more of them the first go behind one line, but for what is open, and nothing is made twice.
   const calls = slot.find("call");
+  slot.find('steps')[0].childNodes[0].onclick();
   calls[4].open = true;
   state.entries = [...state.entries, step("t6", "tool", { call: "c6", tool: "edit", text: "ok", failed: false }),
     ...Array.from({ length: 7 }, (_, n) => step(`b${n}`, "assistant", { thought: n ? undefined : { text: "# Plan\nRead **all** of it", cut: 9 }, calls: [{ id: `d${n}`, name: "bash", args: `timeout: 5\ncommand: cd x\nmake ${n}` }] }))];
@@ -2217,16 +2226,15 @@ test("each step is a line with what it works on, and many earlier ones stand beh
   await look();
   draw();
   const [now] = slot.find("steps"), shown = () => slot.find("step").filter((n) => !n.hidden).map((n) => n.textContent);
-  assert.equal(now.childNodes[0].textContent, "Ran 1 command, read 1 file, edited 1 file, 1 other call2 failed");
+  assert.equal(now.childNodes[0].textContent, "Ran 7 commands, read 1 file, edited 1 file, 1 other call2 failed");
   assert.equal(slot.find("call")[4], calls[4]);
   assert.match(shown().join("\n"), /cargo test --nocapture/, "what is open stays");
   assert.match(shown().join("\n"), /ThoughtPlan Read all of it.*9 bytes more are not shown here\./s);
   assert.match(shown().at(-1), /^Runcd x make 6runningtwo\n3 of 9\nthreetimeout/);
-  assert.ok(!shown().some((t) => t.includes("action: status")));
-  now.childNodes[0].onclick();
   assert.ok(now.childNodes[0]["aria-expanded"] === "true" && shown().some((t) => t.includes("action: status")));
   now.childNodes[0].onclick();
-  assert.ok(!shown().some((t) => /action: status|cargo test/.test(t)), "closed by hand, all of them go");
+  assert.ok(!shown().some((t) => /action: status|cargo test|ThoughtPlan|make [0-5]/.test(t)), "only the latest command remains after collapse");
+  assert.match(shown().at(-1), /make 6/);
   view.close();
 });
 
@@ -2358,6 +2366,17 @@ test("what runs where is grouped by project and place, what stopped first, and n
   const talk = (id, project_id, state) => ({ id, pid: 1, project_id, state, directory: "/work/other", name: id, model: "a/b" });
   const seen = (all) => all.projects.map((p) => [p.name, ...p.rows.map((r) => `${r.text} ${r.state} ${r.tone} at ${r.place}`), ...(p.more ? [`${p.more} more`] : [])]);
   const at = 100;
+  const project = 'p12345678', reference = 'a'.repeat(24);
+  const cli = gather({ projects:[{id:project,name:'example'}], at,
+    apps:[{project,program:'claude',reference,ids:['rc'],title:'Web CC'},
+      {project,program:'agy',reference,terminal:true,shell:true,state:'working'},
+      {project,program:'shell',reference,terminal:true,shell:true,state:'working'}],
+    live:[run('rc',project,{provider:'claude',session:`web-chat-${project}-claude-${reference}`}),
+      run('rx',project,{session:`web-chat-${project}-codex-${reference}`})] });
+  assert.deepEqual(cli.rows.map(r=>r.on.name).sort(),['Antigravity','Claude Code','Codex']);
+  assert.equal(cli.rows.find(r=>r.id==='rc').href,`#/chat/${project}/claude/${reference}`);
+  assert.equal(cli.rows.find(r=>r.id==='rx').href,'#/run/rx');
+  assert.equal(cli.rows.find(r=>r.on.name==='Antigravity').href,`#/cli/${project}/shell/${reference}`);
   // Remote work stands in both lists, and an idle Pi does nothing.
   const all = gather({ projects, at,
     live: [run("r1", "p1"), run("r2", "p1", { provider: "claude", status: "orphaned" }), run("c1", "p1", { action: "job", provider: null }), run("c2", "p1", { action: "job", provider: null, at: 3 }), run("m1", "p2", { action: "remote", provider: null })],
@@ -3177,7 +3196,8 @@ test("a project shows its conversations, and offers to open one where there is n
   };
   const [none, empty] = await offers([session({ id: "far", project_id: "p2" })]);
   assert.ok(none);
-  assert.match(empty.textContent, /Pi sessionsNone open\./);
+  assert.ok(button(empty.find('session-actions')[0], 'Open Pi here…'));
+  assert.match(empty.textContent, /Pi sessionsOpen Pi here…None open\./);
   const [one, page] = await offers([session()]);
   assert.ok(!one);
   assert.deepEqual(page.find("session").map((n) => n.href), [`#/session/${ID}`]);
@@ -3818,12 +3838,12 @@ test("choosing Terminal opens a shell without a second click or a modal, avoids 
   assert.equal(dialog.open, false);
   assert.equal(dialog.textContent, "");
   assert.equal(view.busy, true);
-  const programs = all(page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent));
-  assert.deepEqual(programs.map((b) => b.textContent), ["Shell"]);
+  const programs = all(page(), "button").filter((b) => ["Terminal 1", "Claude", "Codex", "AGY"].includes(b.textContent));
+  assert.deepEqual(programs.map((b) => b.textContent), ["Terminal 1"]);
   choose("terminal");
   view.show("terminal");
-  press("Shell");
-  press("Shell");
+  press("Terminal 1");
+  press("Terminal 1");
   await view.shell(2);
   state.slow.resolve();
   state.slow = null;
@@ -3831,7 +3851,7 @@ test("choosing Terminal opens a shell without a second click or a modal, avoids 
   assert.deepEqual(actions(), ["shells", "open"]);
   let focused = 0;
   view.display = { focus: () => { focused++; }, paint: () => false, dispose: () => {} };
-  press("Shell");
+  press("Terminal 1");
   assert.equal(focused, 1);
   choose("terminal");
   await until("read again", () => !view.flight);
@@ -3879,10 +3899,10 @@ test("discovery for a chosen Terminal connects once, and never follows a hidden,
   const since = (before) => actions().slice(before);
 
   begin();
-  const shell = () => all(page(), "button").find((b) => b.textContent === "Shell");
-  press("Shell");
+  const shell = () => all(page(), "button").find((b) => b.textContent === "Terminal 1");
+  press("Terminal 1");
   assert.ok(shell().hasAttribute("disabled"));
-  press("Shell");
+  press("Terminal 1");
   view.show("terminal");
   await finish();
   assert.deepEqual(actions(), ["shells", "open"]);
@@ -3948,16 +3968,16 @@ test("a restored terminal lists only; shell tabs switch by pane id, drop unflush
   await until("listed", () => view.shells && !view.busy);
   assert.deepEqual(actions(), ["shells"]);
   assert.equal(view.pane, null);
-  press("Shell 1");
+  press("Terminal 1");
   await until("shell one", () => view.pane === pane && !view.busy);
   view.type("discard");
   press("+");
   await until("new shell", () => view.pane === "%2" && !view.busy);
   assert.equal(view.keys, "");
   assert.deepEqual(view.shells.map((s) => s.slot), [1, 2, 3]);
-  press("Shell 1");
+  press("Terminal 1");
   await until("first shell again", () => view.pane === pane && !view.busy);
-  press("Shell 3");
+  press("Terminal 3");
   await until("third shell", () => view.pane === "b".repeat(32) && !view.busy);
   assert.deepEqual(sent.slice(1).map(({ path, headers, ...body }) => body), [
     { action: "view", pane }, { action: "open", program: "shell", slot: 2 }, { action: "view", pane }, { action: "view", pane: "b".repeat(32) },
@@ -3980,7 +4000,7 @@ test("a restored terminal lists only; shell tabs switch by pane id, drop unflush
 test("a tab closes its own shell once, never by slot or by replay after a lost reply", async (t) => {
   const { view, state, page, all, open, type, actions, press } = panel(t);
   await open();
-  const close = (slot) => all(page(), "button").find((b) => b["aria-label"] === `Close shell ${slot}`).onclick;
+  const close = (slot) => all(page(), "button").find((b) => b["aria-label"] === `Close terminal ${slot}`).onclick;
   const old = close(1);
   state.slow = Promise.withResolvers();
   type("x");
@@ -3997,7 +4017,7 @@ test("a tab closes its own shell once, never by slot or by replay after a lost r
   assert.deepEqual(actions().slice(4), ["shells", "open"], "old handler cannot close the replacement");
   state.down = true;
   await close(1)();
-  assert.match(view.error, /Could not confirm shell closure/);
+  assert.match(view.error, /Could not confirm terminal closure/);
   state.down = false;
   await view.read();
   assert.equal(actions().at(-1), "close", "no implicit retry on a poll");
@@ -4248,7 +4268,7 @@ test("without permission or a project no terminal is offered, and unknown resour
   denied.choose("terminal");
   denied.restore();
   assert.match(denied.page().textContent, /no permission/);
-  assert.deepEqual(denied.all(denied.page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent)), []);
+  assert.deepEqual(denied.all(denied.page(), "button").filter((b) => ["Terminal 1", "Claude", "Codex", "AGY"].includes(b.textContent)), []);
   await denied.view.shell(1);
   await denied.view.shell();
   assert.equal(dialog.open, false);

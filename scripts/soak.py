@@ -206,7 +206,8 @@ class Rig:
             new.write_text(json.dumps(data))
             new.replace(book)
 
-    def owned(self):
+    @staticmethod
+    def owned():
         """Follow only this standalone client's children, including adopted orphans."""
         root = os.getpid()
         pending, found = [root], {}
@@ -750,10 +751,42 @@ def arguments():
     return args
 
 
+def unsupported():
+    """Prove we can observe and address an owned child before testing leaks."""
+    check = "subreaper"
+    try:
+        if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+            return check
+        check = "proc_namespace"
+        if os.readlink("/proc/self") != str(os.getpid()):
+            return check
+        check = "child_visibility"
+        with subprocess.Popen([sys.executable, "-IS", "-c", "import sys; sys.stdin.buffer.read(1)"],
+                              stdin=subprocess.PIPE) as child:
+            try:
+                start, state = identity(child.pid)
+                if start is None or state == "Z" or Rig.owned().get(child.pid) != start:
+                    return check
+                check = "pidfd"
+                fd = os.pidfd_open(child.pid)
+                try:
+                    signal.pidfd_send_signal(fd, 0)
+                finally:
+                    os.close(fd)
+            finally:
+                child.stdin.close()
+                child.wait(timeout=5)
+    except (AttributeError, OSError):
+        return check
+    return None
+
+
 def main():
     args = arguments()
-    # PR_SET_CHILD_SUBREAPER: orphaned workers return to this script, not init.
-    need(ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0, "subreaper_unavailable")
+    reason = unsupported()
+    if reason:
+        emit(type="summary", status="unsupported", code=reason, cycles=0)
+        return 3
 
     def stop(number, _):
         # Once: a second signal must not cut the cleanup short.

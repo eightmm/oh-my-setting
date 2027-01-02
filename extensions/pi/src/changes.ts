@@ -117,7 +117,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 		name: "oms_changes",
 		label: "OMS changes",
 		description:
-			"Earlier changes and agent patches. No id lists them, id shows diff and conflicts. undo reverses, apply restores or takes a patch. " +
+			"Earlier changes and agent patches.\nNo id lists them, id shows diff and conflicts. undo reverses, apply restores or takes a patch. " +
 			"keep pins a change in Git for 30 days, release unpins, resume retries recording. Only act when asked. If unclear or edits may be the user's, show the diff and ask.",
 		parameters: Type.Object({
 			id: Type.Optional(Type.String({ description: "From the list" })),

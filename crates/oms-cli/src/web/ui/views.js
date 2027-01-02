@@ -9,7 +9,9 @@ import { changes, checkout, goals, journal, journalSearch } from "./project.js";
 import { aside, none, putAside, seen, setting } from "./notices.js";
 import { CLOSED, broke, canOpenPi, choice, decides, empty, facts, flags, fold, ill, jobLimit, jobName, jobTable, lastly, line, liveRow, logins, mark, matchingTitles, mobile, model, note, omsState, openIn, part, planDetail, projectRow, reads, runRow, runStatus, section, sessionRow, sessionState, stands, state, stateLabel, summary, table, taken, tile, title, to, tokenAmount, troubles, unfold, unheard, unreached, waitingRow, jobWhy, limitName } from "./parts.js";
 import { Today, offer } from "./today.js";
-import { nativeMenu, projectBoard, splitLayouts } from "./workspace.js";
+import { nativeMenu, projectBoard, conversationLayouts, splitMembers } from "./workspace.js";
+import { cliNames, terminalLabel } from './parts.js';
+import { apps } from './console.js';
 
 const waitingList = (items) => h("div.rows", null, items.map((i) => waitingRow(i)));
 
@@ -93,10 +95,21 @@ function standing(d) {
 }
 
 /// A project that has something to say: its conversations, and what is going on in it.
-function splitLink(group, s) {
+function* chatLayouts(sessions) {
+  const used = new Set();
+  for (const group of conversationLayouts(sessions)) {
+    const layout = splitMembers(group.rows, group.tools, group.order, group.panes.map(p => p.id), app => {
+      if (used.has(app.reference)) return false;
+      used.add(app.reference); return true;
+    });
+    if (group.rows.length > 1 || layout.apps.length) yield {...group, layout};
+  }
+}
+function splitLink(group, s, tool) {
   return (e) => {
     if (e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     e.preventDefault();
+    group.layout.focus(tool);
     const primary = group.select(s);
     if (primary) location.hash = to.session(primary.id);
   };
@@ -105,8 +118,10 @@ const splitName = (n) => tr(`Split chat · ${n}`, `분할 대화 · ${n}`);
 const splitChip = (label) => h("span.split-chip", null, label);
 function splitSet(group, members, render) {
   const peers = group.rows.filter(Boolean);
-  const picked = peers.find(s => s.id === group.active) ?? peers[0];
-  const label = splitName(group.panes.length), missing = group.panes.length - peers.length;
+  const {apps, ids, number} = group.layout;
+  const active = apps.find(a => a.tool.active);
+  const picked = active?.s ?? peers.find(s => s.id === group.active) ?? peers[0];
+  const label = splitName(ids.length), missing = group.panes.length - peers.length;
   const owners = new Set(group.panes.map(p => p.project));
   const scope = owners.has(null) ? tr("Project unknown", "프로젝트 미확인") : tr(`${owners.size} projects`, `프로젝트 ${owners.size}개`);
   const projects = owners.size > 1 && (use("/overview").data?.projects ?? []);
@@ -115,15 +130,26 @@ function splitSet(group, members, render) {
     h("header", null, icon("sessions"), h("b", null, label),
       names && h("small", { title: names }, scope),
       missing > 0 && h("small", null, tr(`${missing} unavailable`, `연결 안 됨 ${missing}개`)),
-      h("a", { href: to.session(picked.id), onclick: splitLink(group, picked) }, tr("Open split", "분할 열기"), " →")),
+      h("a", { href: to.session(picked.id), onclick: splitLink(group, picked, active?.tool) }, tr("Open split", "분할 열기"), " →")),
     names && members.length < peers.length && h("small.split-owners", { title: names }, names),
-    h("div.split-members", null, members.map(s => render(s, { onclick: splitLink(group, s), picked: s === picked, number: group.rows.indexOf(s) + 1 }))));
+    h('div.split-members', null, ids.map(key => {
+      const peer = members.find(s => s.id === key);
+      if (peer) return render(peer, {onclick:splitLink(group,peer), picked:!active && peer === picked, number:number(key)});
+      const pane = apps.find(a => a.key === key && members.includes(a.s));
+      if (!pane) return null;
+      const {app,s,tool} = pane;
+      const name = app.shell ? terminalLabel(app.slot) : cliNames.get(app.program);
+      return line('a.row.session.alone', {class:active === pane ? 'picked' : null, 'data-key':key, href:to.session(s.id), onclick:splitLink(group,s,tool)}, {
+        text:h('b',null, number(key) ? `${number(key)} · ` : null, app.title || name),
+        meta:app.title && app.title !== name && name, side:app.shell ? icon('terminal') : app.state && state(app.state),
+      });
+    })));
 }
 function projectChats(id, sessions, mine) {
   const blocks = [], included = new Set();
   const namesakes = matchingTitles(mine, s => s.name?.trim() || tr('Conversation', '이름 없는 세션'));
-  for (const group of splitLayouts(sessions)) {
-    if (!group.available || !group.rows.some((s) => s?.project_id === id)) continue;
+  for (const group of chatLayouts(sessions)) {
+    if (!group.rows.some((s) => s?.project_id === id)) continue;
     const peers = group.rows.filter(Boolean);
     const projects = use("/overview").data?.projects ?? [];
     blocks.push(splitSet(group, peers, (s, link) => {
@@ -174,7 +200,7 @@ const working = s => ["working", "compacting", "busy"].includes(sessionState(s))
 function board(projects) {
   return part(use("/sessions"), (d) => {
     const links = new Map();
-    for (const group of splitLayouts(d.sessions)) if (group.available) {
+    for (const group of chatLayouts(d.sessions)) {
       for (const s of group.rows) if (s) links.set(s, group);
     }
     const talks = (p) => d.sessions.filter((s) => s.project_id === p.id);
@@ -446,7 +472,7 @@ function picture(flow, d) {
     note(r.data ? "warn" : "bad", labels[i], r.data ? tr(": older reading · ", ": 이전 기록 · ") : tr(": unavailable · ", ": 불러오지 못함 · "), r.error.message),
     h("button", { type: "button", onclick: () => refresh(r.path) }, tr("Try again", "다시 시도")))),
     work && work.jobs_live > work.jobs.length && jobLimit(work),
-    flow.render({ ...d, stale, sessions: talks?.sessions, jobs: work?.jobs, machines: clusters?.machines, at: now(), seen: new Set([...seen()].map((k) => k.split(" ")[1])) }, all.every((r) => !r.error))];
+    flow.render({ ...d, apps: d.terminal ? apps() : [], stale, sessions: talks?.sessions, jobs: work?.jobs, machines: clusters?.machines, at: now(), seen: new Set([...seen()].map((k) => k.split(" ")[1])) }, all.every((r) => !r.error))];
 }
 
 export function overview(draw, saved, remember, visitSession) {
@@ -462,7 +488,7 @@ export function overview(draw, saved, remember, visitSession) {
         const waits = use("/inbox");
         const clusters = use("/machines");
         const failures = tr(`${count(failed)} failed`, `실패 ${count(failed)}건`);
-        const hasWork = d.projects.length > 0 || d.live?.length > 0 || use('/sessions').data?.sessions.some(s => sessionState(s) !== 'idle');
+        const hasWork = d.projects.length > 0 || d.live?.length > 0 || d.programs?.some(a => cliNames.has(a.program)) || use('/sessions').data?.sessions.some(s => sessionState(s) !== 'idle');
         const map = hasWork && picture(flow, d);
         return h("div.home", null,
           h("header", null, h('div.account-heading', null, h("h1", { tabindex: "-1" }, standing(d)), d.read_only === false && button(tr('Accounts', '계정'), signIns)),
@@ -750,9 +776,11 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
   /// The conversations that are open in it, and ways to open one or start a new one.
   const talks = (p) => {
     const words = offer(p, opening, draw, visitSession);
-    return section(tr("Pi sessions", "Pi 세션"), null, words, part(use("/sessions"), d => sessions(p, d, words)));
+    const actions = h('div.session-actions');
+    const rows = part(use('/sessions'), d => sessions(p, d, words, actions));
+    return section(tr('Pi sessions', 'Pi 세션'), actions, words, rows);
   };
-  const sessions = (p, d, words) => {
+  const sessions = (p, d, words, actions) => {
     const mine = d.sessions.filter((s) => s.project_id === id);
     const old = d.others.filter((o) => o.project_id === id);
     const known = new Set([...mine, ...old].map((s) => s.terminal));
@@ -761,17 +789,27 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
     const canOpen = canOpenPi(p);
     const fresh = !none || Boolean(words);
     const go = (s) => { location.hash = to.session(s.id); };
+    if (canOpen) {
+      const add = (glyph, label, click, off) => {
+        const control = button(label, click, off);
+        control.title = label;
+        control.setAttribute('aria-label', label);
+        control.prepend(icon(glyph));
+        actions.append(control);
+      };
+      if (use('/overview').data?.terminal) {
+        add('terminal', tr('CLI chat', 'CLI 대화'), () => nativeMenu(id));
+        add('agents', tr('Project board', '프로젝트 게시판'), () => projectBoard(id, () => !opening.closed));
+        add('send', tr('Direct task…', '직접 실행…'), () => direct(id, null, p.name));
+      }
+      add('plus', fresh ? tr('New session…', '새 세션…') : tr('Open Pi here…', '여기서 Pi 열기…'),
+        () => fresh ? opening.fresh(p, go) : opening.ask(p, go), opening.busy);
+    }
     return [
       mine.length > 0 && projectChats(id, d.sessions, mine),
       old.map(unreached),
       rest.length > 0 && h("ul.plain", null, rest.map((s) => h("li", null, h("b", null, s.name), tr(` ${some(s.terminals, "terminal")}, used `, ` 터미널 ${count(s.terminals)}개, 마지막 사용 `), when(s.used_at), tr(". No Pi answers there.", ". 응답하는 Pi가 없습니다.")))),
-      none && !canOpen && empty(tr('None open.', '열린 세션이 없습니다.')),
-      canOpen && h('div.tools', null, none && h('span.quiet', null, tr('None open.', '열린 세션이 없습니다.')), fresh ? button(tr("New session…", "새 세션…"), () => opening.fresh(p, go), opening.busy)
-        : button(tr("Open Pi here…", "여기서 Pi 열기…"), () => opening.ask(p, go), opening.busy)),
-      canOpen && use('/overview').data?.terminal && [
-        button(tr('CLI chat', 'CLI 대화'), () => nativeMenu(id)),
-        button(tr('Project board', '프로젝트 게시판'), () => projectBoard(id, () => !opening.closed)),
-        button(tr('Direct task…', '직접 실행…'), () => direct(id, null, p.name))],
+      none && empty(tr('None open.', '열린 세션이 없습니다.')),
       opening.told({}, "open"),
       mobile(p),
     ];
@@ -823,7 +861,8 @@ export function project(id, draw, saved, remember = () => {}, visitSession) {
           talks(p),
           runs.length > 0 && section("At work", null, h("div.rows", null, runs.map((w) => liveRow(w)))),
           goals(id, p.root),
-          jobs.length || work.error ? section("Started on other machines", null, part(work, data => [
+          jobs.length || work.error ? journal(`remote ${id}`, 'machines', tr('Started on other machines'), count(jobs.length),
+            jobs[0]?.machine, work.error && h('span.journal-alert', null, tr('Unavailable','확인 불가')), null, part(work, data => [
             data.jobs_total > data.jobs.length && empty(tr("Only jobs in the global list are shown.", "전체 작업 목록에 포함된 기록만 표시합니다."), " ", h("a", { href: "#/jobs" }, tr("Jobs"))),
             jobTable(jobs),
           ])) : null,

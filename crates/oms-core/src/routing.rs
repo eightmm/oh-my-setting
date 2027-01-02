@@ -204,6 +204,9 @@ pub struct Plan {
     /// Equally ranked subscription choices at the front, before checking live slots.
     #[serde(skip)]
     pub(crate) peers: usize,
+    /// Ends of the nested headroom, service and speed ties within `peers`.
+    #[serde(skip)]
+    pub(crate) parallel: [usize; 3],
     pub excluded: Vec<Excluded>,
     /// Looked at but neither run nor refused for this request: logins outside
     /// `order`, and choices past `max_fallbacks`. Kept out of the run's notes.
@@ -623,6 +626,7 @@ pub(crate) fn plan(
     }
     // A zero fallback limit still allows picking the best first attempt. Keep
     // independent review, explicit choices, quality bands and deep work intact.
+    let mut parallel = [peers; 3];
     if peers > 1 && want.profile != Profile::Deep {
         let quick = history.map_or(peers, |recent| {
             slow_last(&mut choices[..peers], recent.evidence(), kind)
@@ -630,7 +634,8 @@ pub(crate) fn plan(
         let main = want
             .main_provider
             .filter(|_| want.action == Action::Delegate && pref != Preference::QualityFirst);
-        prefer_headroom(&mut choices[..quick], statuses, main);
+        let [room, service] = prefer_headroom(&mut choices[..quick], statuses, main);
+        parallel = [room, service, quick];
     }
     let keep = 1 + cfg.limits.max_fallbacks;
     let mut cut = choices.split_off(keep.min(choices.len()));
@@ -663,6 +668,7 @@ pub(crate) fn plan(
     });
     Ok(Plan {
         peers,
+        parallel: parallel.map(|end| end.min(peers)),
         choices,
         excluded,
         others: others.chain(aside).collect(),
@@ -695,9 +701,9 @@ fn reliable(quota: &crate::quota::Quota, group: Option<&str>, now: i64) -> bool 
 }
 
 /// Break a material tie only inside the admitted subscription peer set.
-fn prefer_headroom(peers: &mut [Choice], statuses: &[Status], main: Option<&str>) {
+fn prefer_headroom(peers: &mut [Choice], statuses: &[Status], main: Option<&str>) -> [usize; 2] {
     if peers.len() < 2 {
-        return;
+        return [peers.len(); 2];
     }
     let now = crate::now();
     let login = |c: &Choice| statuses.iter().find(|s| s.id == c.provider);
@@ -741,15 +747,16 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status], main: Option<&str>
             }
         }
     }
+    let mut ties = [peers.len(); 2];
     let used = |c: &Choice| room(c).map(|r| r.0);
     let Some((first, reset)) = room(&peers[0]) else {
-        return;
+        return ties;
     };
     let Some(best) = peers[1..]
         .iter()
         .try_fold(first, |best, c| Some(best.min(used(c)?)))
     else {
-        return;
+        return ties;
     };
     const GAP: f64 = 20.0;
     // Converting remaining fractions to percentages can lose a few ulps.
@@ -759,6 +766,7 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status], main: Option<&str>
         let previous = peers[0].provider.clone();
         // Stable partition, not a pairwise tolerance comparator (not transitive).
         peers.sort_by_key(|c| !used(c).is_some_and(roomier));
+        ties[0] = peers.partition_point(|c| used(c).is_some_and(roomier));
         peers[0].reasons.push(format!(
             "quota: at least {GAP} percentage points more remaining than {previous} among equal plans"
         ));
@@ -771,12 +779,14 @@ fn prefer_headroom(peers: &mut [Choice], statuses: &[Status], main: Option<&str>
         };
         if peers.iter().any(sooner) {
             peers.sort_by_key(|c| !sooner(c));
+            ties[0] = peers.partition_point(sooner);
             peers[0].reasons.push(
                 "quota: all applicable windows reset within two days and at least twice as soon"
                     .into(),
             );
         }
     }
+    ties
 }
 
 type Seen = std::collections::HashMap<crate::usage::RouteKey, crate::usage::Evidence>;
@@ -2162,6 +2172,7 @@ mod tests {
             let p = go(&base, &with([Some(high), Some(2.0), Some(2.0)])).unwrap();
             assert_eq!(ids(&p), ["claude", "agy", "codex"], "{high}% used");
             assert_eq!(p.peers, 3);
+            assert_eq!(p.parallel, [2, 3, 3]);
             assert!(p.excluded.is_empty());
         }
         // AGY reports fractions remaining. A 20-point gap can land just below 20.

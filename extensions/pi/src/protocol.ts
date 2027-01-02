@@ -720,6 +720,9 @@ export interface RouteEvidence {
 	succeeded: number;
 	adopted: { yes: number; of: number };
 	partial: number;
+	fell_back?: number;
+	verified?: { yes: number; of: number };
+	partial_or_replaced?: { yes: number; of: number };
 	scope?: "exact" | "related" | "action_mode";
 	confidence_percent?: number;
 	median_secs: number | null;

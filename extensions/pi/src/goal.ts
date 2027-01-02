@@ -340,7 +340,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		name: NAME,
 		label: "OMS goal",
 		description:
-			"A persistent goal: OMS keeps you working on it across turns, checking it after each, until it is met or a limit stops it. " +
+			"A persistent goal across turns.\nOMS checks after each turn until it is met or a limit stops it. " +
 			'Set one only when the user asks for many-turn work with a checkable end ("fix until the tests pass", "go on after the usage limit resets"), ' +
 			"never for an ordinary request. Met needs a passing check, or each criterion ticked with run: a background bash run of its command that exited 0; else it is only claimed. " +
 			"update: progress, or go on after its plan has reset. clear: when the user drops it. The user pauses or ends it in the Agent Hub.",

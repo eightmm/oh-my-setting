@@ -119,7 +119,7 @@ function report(body, read = markdown) {
 
 const EVENTS = 200;
 
-function happened(e) {
+export function happened(e) {
   if (e.kind === "status") return [state(e.to), e.from && h("span.quiet", null, tr(` was ${words(e.from)}`, ` (이전: ${tr(words(e.from))})`)),
     typeof e.exit_code === "number" && tr(` exit ${e.exit_code}`, ` 종료 코드 ${e.exit_code}`), e.error && h("div", null, `${kindWord(e.error.kind)}: ${failWhy(e.error.message)}`)];
   if (e.kind === "activity") {

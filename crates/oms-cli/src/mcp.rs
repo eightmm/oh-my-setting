@@ -3,9 +3,7 @@
 //! routing, sandboxing, redaction, memory rules and schedule rules stay in `oms-core`.
 use crate::ai;
 use oms_core::{
-    catalog, cluster, history,
-    process::Lines,
-    projects, rpc,
+    catalog, cluster, history, projects, rpc,
     runs::{Manager, Task},
     schedule, scrub,
     types::{
@@ -16,7 +14,7 @@ use oms_core::{
 use serde_json::{Map, Value, json};
 use std::{path::Path, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::{Semaphore, mpsc},
 };
 
@@ -28,7 +26,7 @@ const TEXT_LIMIT: usize = 24_000;
 
 /// Serve MCP JSON-RPC 2.0 on `input`/`output` until EOF, outbox close, or `stop`.
 pub async fn serve(
-    mut input: impl AsyncRead + Unpin,
+    input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin + Send + 'static,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
@@ -48,92 +46,76 @@ pub async fn serve(
         slots: Arc::new(Semaphore::new(CONCURRENT)),
         session: format!("mcp-{}", std::process::id()),
     });
-    let mut lines = Lines::default();
-    let mut chunk = vec![0u8; 32 * 1024];
+    let mut input = rpc::Messages::new(input);
     let mut ready = false;
     let read = async {
-        loop {
-            let n = input.read(&mut chunk).await.unwrap_or(0);
-            if n == 0 {
-                return;
-            }
-            let mut rows = Vec::new();
-            let dropped = lines.dropped;
-            lines.push(&chunk[..n], &mut |line| {
-                rows.push(line.to_string());
-                true
-            });
-            if lines.dropped > dropped {
-                server
-                    .reply(Value::Null, rpc_error(-32700, "message too large"))
-                    .await;
-            }
-            for raw in rows.iter().filter(|r| !r.trim().is_empty()) {
-                let Ok(row) = serde_json::from_str::<Value>(raw) else {
-                    server
-                        .reply(Value::Null, rpc_error(-32700, "parse error"))
-                        .await;
+        while let Some(message) = input.next().await {
+            let mut row = match message {
+                Ok(row) => row,
+                Err(reason) => {
+                    server.reply(Value::Null, rpc_error(-32700, reason)).await;
                     continue;
-                };
-                // Notifications omit `id` and MUST NOT receive a response.
-                let Some(id) = row.get("id").cloned() else {
-                    continue;
-                };
-                let method = row.get("method").and_then(Value::as_str).map(String::from);
-                let params = row.get("params").cloned().unwrap_or_else(|| json!({}));
-                let body = match method.as_deref() {
-                    _ if row.get("jsonrpc") != Some(&json!("2.0")) => {
-                        rpc_error(-32600, "expected jsonrpc 2.0")
-                    }
-                    None => rpc_error(-32600, "missing method"),
-                    Some("initialize") => {
-                        let out = server.initialize(&params).await;
-                        ready |= out.is_ok();
-                        envelope(out)
-                    }
-                    Some("ping") => envelope(Ok(json!({}))),
-                    Some("tools/list") if !ready => rpc_error(-32600, "call initialize first"),
-                    Some("tools/list") => envelope(Ok(json!({"tools": tools_schema()}))),
-                    Some("tools/call") if !ready => rpc_error(-32600, "call initialize first"),
-                    Some("tools/call") => {
-                        let cancel = params.get("name").and_then(Value::as_str)
-                            == Some("oms_agents")
-                            && params.pointer("/arguments/action").and_then(Value::as_str)
-                                == Some("cancel");
-                        if cancel {
-                            let server = server.clone();
-                            tokio::spawn(async move {
-                                server
-                                    .reply(id, envelope(server.call_tool(params).await))
-                                    .await;
-                            });
-                            continue;
-                        }
-                        let Ok(permit) = server.slots.clone().try_acquire_owned() else {
-                            server
-                                .reply(
-                                    id,
-                                    rpc_error(
-                                        -32000,
-                                        &format!("{CONCURRENT} requests are already open"),
-                                    ),
-                                )
-                                .await;
-                            continue;
-                        };
+                }
+            };
+            // Notifications omit `id` and MUST NOT receive a response.
+            let Some(id) = row.get_mut("id").map(Value::take) else {
+                continue;
+            };
+            let params = row
+                .get_mut("params")
+                .map(Value::take)
+                .unwrap_or_else(|| json!({}));
+            let body = match row.get("method").and_then(Value::as_str) {
+                _ if row.get("jsonrpc") != Some(&json!("2.0")) => {
+                    rpc_error(-32600, "expected jsonrpc 2.0")
+                }
+                None => rpc_error(-32600, "missing method"),
+                Some("initialize") => {
+                    let out = server.initialize(&params).await;
+                    ready |= out.is_ok();
+                    envelope(out)
+                }
+                Some("ping") => envelope(Ok(json!({}))),
+                Some("tools/list") if !ready => rpc_error(-32600, "call initialize first"),
+                Some("tools/list") => envelope(Ok(json!({"tools": tools_schema()}))),
+                Some("tools/call") if !ready => rpc_error(-32600, "call initialize first"),
+                Some("tools/call") => {
+                    let cancel = params.get("name").and_then(Value::as_str) == Some("oms_agents")
+                        && params.pointer("/arguments/action").and_then(Value::as_str)
+                            == Some("cancel");
+                    if cancel {
                         let server = server.clone();
                         tokio::spawn(async move {
-                            let _permit = permit;
                             server
                                 .reply(id, envelope(server.call_tool(params).await))
                                 .await;
                         });
                         continue;
                     }
-                    Some(other) => rpc_error(-32601, &format!("unknown method `{other}`")),
-                };
-                server.reply(id, body).await;
-            }
+                    let Ok(permit) = server.slots.clone().try_acquire_owned() else {
+                        server
+                            .reply(
+                                id,
+                                rpc_error(
+                                    -32000,
+                                    &format!("{CONCURRENT} requests are already open"),
+                                ),
+                            )
+                            .await;
+                        continue;
+                    };
+                    let server = server.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        server
+                            .reply(id, envelope(server.call_tool(params).await))
+                            .await;
+                    });
+                    continue;
+                }
+                Some(other) => rpc_error(-32601, &format!("unknown method `{other}`")),
+            };
+            server.reply(id, body).await;
         }
     };
     tokio::select! {

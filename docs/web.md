@@ -60,42 +60,60 @@ patch; inspect it rather than silently starting over.
 
 ### Claude Code, Codex and Antigravity as sessions
 
-With terminal access, **＋** beside a project opens Claude Code, Codex or Antigravity. Press
-**Start** once: the installed app itself runs in the project with your host permissions, not in an
-isolated copy. It edits files directly and asks for approval on its own screen. For an isolated
-patch use **Direct task…** instead. The box below types what you write into the app and presses
-Enter, also during a turn, so look at the screen first when it asks something. Every command of the
-app works as in a terminal: `/model`, `/effort`, `/goal`, skills and plugins. Click the screen to
-type directly, or use the keys above the box. <kbd>Ctrl</kbd> + <kbd>`</kbd> goes from the screen to the box and back. A message of several lines arrives as one message.
-Opening a page starts nothing, and only the press of **Start** asks for the plan.
+With terminal access, **＋** beside a project opens an OMS chat. Opening or restoring it does not
+start a process. By default the official subscription CLI runs in a writable isolated copy. Review
+its changes before applying them.
 
-Each app that runs is a session in the sidebar, with its title and whether it works, waits for you
-or is idle. This is only what the app says of itself: Codex in the title of its terminal, Claude Code
-in the title and its own session file, Antigravity by the title command that OMS gives it at the
-start. Antigravity names no session, so the first message from the web since the server began stands for the title. What an
-app does not say is **unknown**. `claude`, `codex` or `agy` that you start by hand in a web shell is
-listed too and leads to that shell. Apps in other terminals of the host are not.
+For **Claude Code**, choose **Work directly in project** before the first message and confirm
+only for a trusted project. This grants the CLI shell and edit access as the web server user,
+including Git, network access and installed dependencies. The **Direct** badge means changes
+are immediate in the shared checkout, with no patch review or automatic rollback. Cancellation
+cannot undo commands. After a reload the next send requires confirmation again. Start a new
+chat to change scope. Delegated workers and existing isolated conversations remain isolated.
+Subscription checks, CLI-managed restrictions and host network policies still apply.
 
-Every login of yours with terminal access sees the same terminals: start at the desk and go on
-on the phone. Both may type. If an app already runs, its name opens that one; **Another …** in
-the menu of the title starts a second. Apps and shells go on when the web server restarts, and the next
-server finds them by itself; log in with terminal access again to see them. **… → End…** ends
-an app after you confirm, as does its own quit command. Closing a pane or the page ends nothing.
+Pi, Claude Code, Codex and Antigravity share the composer, message controls, Markdown and
+activity summaries. A visible browser tab uses one event stream, even in split view. Changes
+trigger a fresh read of the affected conversation; a reconnect also refreshes active runs.
+These updates never resend a prompt. The chat shows reported activity, not a terminal screen. Use **Terminal** separately for interactive commands. `/model` and `/effort`
+open the web picker. `/resume` lists chats with runs in this tab for the same project and CLI,
+including closed chats. `/resume name` filters by name or chat reference. Choosing one reopens
+its receipts without sending a message or attaching to a terminal. It does not search the CLI's
+private history. `/continue` prepares an editable request to finish and verify the remaining
+work; review it and press Send or Queue. Commands marked **CLI reference** are not sent.
 
-Files and pictures go along as local paths, up to six. The app opens them by its own rules. What is written in
-the box is kept in memory only, and the browser asks before it goes with the page.
+During a run, Send queues a continuation on the same CLI. It starts only after success, not as an
+interrupt. Claude Code and Codex resume the CLI session. Antigravity pins its shell to the
+previous working directory, so each follow-up starts a fresh CLI conversation with bounded
+prior requests and the last reply summary. With an empty composer, use **Stop** to request
+cancellation and confirm it. While drafting, use the chat menu instead. Closing the pane
+does not cancel anything.
+The sidebar remembers chats in this tab, including the latest 24 receipts per chat, not a second
+copy of their transcripts. Opening by name returns to the last chat for that project and app.
+Use **New chat** for a separate conversation. Project runs remain available after closing a chat.
+
+Up to six files or pictures go along as validated paths. Access depends on the CLI sandbox;
+this is not a guarantee that the model can see an image.
 
 With **＋ → Codex** and so on in a conversation of Pi, the app stands beside it, and the
 sidebar shows both in one split group.
+An app that was opened on its own joins the same way: drag its row onto a conversation of the
+same project, including directly onto an open Pi pane. You can also drag a Pi row onto the app
+or use **… → Open side by side**. The chat and its unsent draft move together. A split has one
+pane for each program; another session of it takes the place of the one that is there.
+
+The sidebar **…** menu shows the model and, while a CLI is running, its verified process ID.
+It can change every turn. Pin and rename are local to this tab. Close keeps the reference under
+**Closed chats** in the same app’s title menu. Delete removes the tab’s reference and draft, not
+project runs or the provider’s history. CLI drafts are memory-only and do not survive reload.
 
 **Project board** shares notes across Pi and these apps in the same web login. Refresh to see
 updates. A target is a public label, not an inbox or notification. Notes are untrusted. They expire
 after 30 minutes and do not survive a server restart. Up to 40 notes or 1 MiB per board; 256 KiB per note.
 This is separate from the Pi folder feed.
 
-Closing a pane does not cancel its run. This browser tab can restore the last eight run references
-per conversation on reload (up to 24 conversations). It does not save prompt text, output, login
-secrets or confirmation tickets in those receipts. Unsaved CLI drafts do not survive a page reload.
+The tab keeps up to 100 conversations. Receipts do not contain prompt text, output, login
+secrets or confirmation tickets. Unsaved CLI drafts do not survive a page reload.
 A lost confirmation is not replayed. Check the project's runs if the outcome is unclear.
 
 ## What Overview shows
@@ -125,7 +143,12 @@ them stands how much of each computer is in use, and what is out of service ther
 "What runs where" uses records already on the page. Read it from left to right: tools (Pi,
 agent logins, commands and remote jobs), projects with their active sessions and work, then the
 computer or cluster. The local computer is where Pi or the provider CLI runs, not necessarily
-where a model runs. Lines distinguish running, queued, failed and uncertain work. For remote jobs,
+where a model runs. Claude Code, Codex and Antigravity web chats appear once per live run.
+Select a row to return to a matching open chat in this tab, or to see the run if there is no match.
+With terminal access, recognized non-idle apps in OMS terminals link to their own panes. The map
+never scans other shells. A message’s status sits beside its time: Pi may read it after a step,
+while a queued CLI follow-up waits for the preceding turn to succeed. Account waits are separate.
+Lines distinguish running, queued, failed and uncertain work. For remote jobs,
 **Last** and the time are from the last OMS record, not a live scheduler check or elapsed runtime.
 An available machine does not imply that its jobs were checked recently. A group shows its oldest
 record. Open it to see each record’s age and search by Slurm job number or OMS run ID. Missing and
@@ -507,8 +530,9 @@ compaction summary loads up to 256 KiB from the same Pi; closing it drops the ex
 Each step that Pi takes between two things that were said is a line: what it is, on what, and how
 it stands: a command, the path that is read or changed, any other tool with what it was called
 with, a notice, and what the model thought. The running one stands there too, with its time and,
-for a command, the last lines that it wrote. Click a line for all of it. Of many steps the last eight or so are shown, and a line before them, "Ran 3
-commands, read 2 files", says what the earlier ones did and how many failed, and opens them.
+for a command, the last lines that it wrote. Only the latest step is shown by default. A live
+thought or tool takes that same spot. Click the summary above it (for example, “Ran 3 commands,
+read 2 files”) to see earlier steps and failures. Open details stay in place while you read.
 
 What the model thought is what its provider gives Pi: a summary, all of it, or nothing. While Pi
 thinks, the line follows the end of it. Keys are hidden as anywhere else, and of a long thought up
@@ -608,9 +632,10 @@ or working session with control access.
   On desktop, drag a session in the sidebar onto another session to open them together, even across projects.
   Drop a single session onto a group member to add it. Two existing groups never merge on drop.
   Drag a member to **Detach chat** at the bottom of the sidebar to remove it without ending Pi.
-  Drag the expand button of a chat or tool toward another pane. The highlight previews its destination:
-  top/bottom or left/right divides that pane; dropping on the outer rim adds a full row or column.
-  Drop in the center to switch to tabs. Escape returns to the grid. **Split options** offers diagrams
+  Drag a conversation title or the active terminal tab onto another pane's center to swap positions.
+  Conversation numbers follow the layout. Drag to the top/bottom or left/right to divide a pane,
+  or to the outer rim to add a full row or column. The highlight previews the destination.
+  Drag the expand button to the center instead to switch to tabs. Escape returns to the grid. **Split options** offers diagrams
   for the current pane count, including three above one or one tall pane beside two stacked pairs.
   **Automatic layout** clears the arrangement. On narrow screens the panes switch to tabs.
   Drag the divider between adjacent panes to change their widths or heights. Each stack has its own
@@ -1137,7 +1162,10 @@ Click **Terminal**, enter `/terminal` or press <kbd>Ctrl</kbd> + <kbd>`</kbd> in
 The same shortcut hides a connected terminal without ending the shell and returns focus to your draft. Switching back from another
 tab keeps your selected shell. Reopening the panel connects to the first live shell for this
 project, or starts one if there is none. Click **+** for another independent shell
-and switch with the numbered tabs. Leave the terminal open when switching conversations in the same browser tab.
+and switch with the numbered tabs. With multiple tabs, **Split terminal** moves the active tab to
+its own pane. Up to six terminal panes can share the grid. **Merge into tabs** brings a separated
+terminal back to the original pane. Neither action starts or ends a process. Leave the terminal
+open when switching conversations in the same browser tab.
 Returning to the same Pi session checks the live shell list and reconnects to the exact shell you left,
 without replaying input or taking keyboard focus. It never substitutes a new shell in the same slot.
 Reloading the same tab also resumes the previously connected shell. A hint in tab storage
@@ -1145,6 +1173,9 @@ contains only the project, conversation, Pi boot and a partial shell ID, never i
 The login must still have terminal access and exactly one live shell must match. If that shell has
 ended, the empty tile closes instead of occupying workspace or starting a process.
 Use **＋ → Terminal** to start a new shell. Logging out clears the hints.
+The project sidebar lists live OMS web shells by number. Select a row to reconnect to that exact
+shell, never to start a replacement. A CLI running inside it shares the row. Hiding a pane keeps
+the row; ending the shell removes it.
 
 The single header row keeps the shell tabs, **+**, **Terminal settings** (sliders), expand and close together.
 Open settings to see the project and conversation, jump back to the conversation, change the text size,

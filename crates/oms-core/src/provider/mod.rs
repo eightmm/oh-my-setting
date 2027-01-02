@@ -18,6 +18,7 @@ use std::{
 mod agy;
 mod caps;
 mod claude;
+pub(crate) use claude::project_chat;
 mod codex;
 mod kiro;
 pub mod pi;
@@ -344,6 +345,13 @@ pub enum Event {
         detail: String,
         failed: bool,
     },
+    /// Transient correlation only: never persist a provider's tool-use ID.
+    AgentTool {
+        key: String,
+        launch: bool,
+        name: String,
+        detail: String,
+    },
     /// A terminal model step in a CLI whose final counters span the conversation.
     StepUsage(Option<u64>, Usage),
     Usage(Usage),
@@ -414,10 +422,17 @@ impl Kind {
     pub fn command(self, job: &Job<'_>) -> Command {
         match self {
             Self::Codex => codex::command(job),
-            Self::Claude => claude::command(job),
+            Self::Claude => claude::command(job, false),
             Self::Agy => agy::command(job),
             Self::Kiro => kiro::command(job),
             Self::Pi => pi::command(job),
+        }
+    }
+
+    pub(crate) fn chat_command(self, job: &Job<'_>) -> Command {
+        match self {
+            Self::Claude => claude::command(job, true),
+            _ => self.command(job),
         }
     }
 

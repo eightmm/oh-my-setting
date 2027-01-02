@@ -5,8 +5,8 @@ import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { flat, middle } from "./format.ts";
 import { level } from "./view.ts";
 
-const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
-const count = (n: number) => compact.format(n);
+let compact: Intl.NumberFormat | undefined;
+const count = (n: number) => (compact ??= new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 })).format(n);
 /** A missing or impossible count is unknown, not zero: NaN gives no share, and `|| 0` keeps it out of a sum. */
 const known = (n: number | undefined) => (typeof n === "number" && n >= 0 && n < Infinity ? n : Number.NaN);
 

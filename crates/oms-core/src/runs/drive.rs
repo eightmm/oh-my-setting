@@ -71,6 +71,21 @@ impl Manager {
         {
             resume = None;
         }
+        // agy ties a conversation to its original shell directory. A writing turn
+        // has a new checkout; carry the bounded transcript instead (see resumable).
+        if req.cli_chat
+            && req.continue_run.is_some()
+            && resume.is_none()
+            && req.provider.as_deref() != Some("agy")
+        {
+            return finish(
+                snapshot(),
+                RunStatus::Failed,
+                Some(Failure::invalid(
+                    "CLI session unavailable or already continued; open a new chat",
+                )),
+            );
+        }
         // Once more after a wait for a used-up plan to reset.
         // What a verify is told besides its task: the result it checks. A follow-up has
         // it already.
@@ -93,7 +108,7 @@ impl Manager {
         let first = req.continue_run.as_deref().filter(|_| resume.is_none());
         let story = match &mut req.local_brief {
             Some((_, brief)) => std::mem::take(brief),
-            None => first.map_or(String::new(), |first| self.story(first)),
+            None => first.map_or(String::new(), |first| self.story(first, req.cli_chat)),
         };
         let grouped = snapshot().group.is_some();
         let place = async |cancelled: &mut watch::Receiver<bool>| {
@@ -160,8 +175,11 @@ impl Manager {
             }
             drop(input.files);
             let diff = input.text;
-            let prompt =
-                prompt(&req, diff.as_deref(), resume.is_some(), grouped, &story) + &context;
+            let prompt = if req.cli_chat {
+                format!("{story}{}", req.task)
+            } else {
+                prompt(&req, diff.as_deref(), resume.is_some(), grouped, &story) + &context
+            };
             let total = plan.choices.len();
             let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
             for at in 0..total {
@@ -523,7 +541,12 @@ impl Manager {
                 let login = |x: &crate::routing::Excluded| {
                     !stay && x.reason.kind == FailureKind::AuthRequired
                 };
-                if !spent || !untouched || req.paid.is_some() || plan.excluded.iter().any(login) {
+                if req.project_chat.is_some()
+                    || !spent
+                    || !untouched
+                    || req.paid.is_some()
+                    || plan.excluded.iter().any(login)
+                {
                     return finish(run, status, Some(e));
                 }
                 drop((_slots, permit));
@@ -604,27 +627,37 @@ impl Manager {
         }
     }
 
-    /// Fill the first place on each equally ranked plan before taking a
-    /// second one. Claim the actual slots here, not a racy count of live runs.
+    /// Exhaust better bands first. Within each tie, spread by slot number.
+    /// Claim the actual slots here, not a racy count of live runs.
     fn spread(&self, plan: &mut crate::routing::Plan) -> Result<Place> {
         let limits = &self.cfg.limits;
         let Some(any) = self.store.slot("all", limits.max_global_workers)? else {
             return Ok(Place::Full);
         };
-        for slot in 0..limits.max_provider_workers.clamp(1, 64) {
-            for i in 0..plan.peers {
-                let Some(own) = self.store.slot_at(&plan.choices[i].provider, slot)? else {
-                    continue;
-                };
-                if i != 0 {
-                    let first = plan.choices[0].provider.clone();
-                    plan.choices[..=i].rotate_right(1);
-                    plan.choices[0].reasons.push(format!(
-                        "parallel: {first} already in use; equal-ranked plan with a free place"
-                    ));
-                }
-                return Ok(Place::Taken(vec![any, own]));
+        let mut start = 0;
+        for end in plan.parallel.into_iter().chain([plan.peers]) {
+            if end == start {
+                continue;
             }
+            for slot in 0..limits.max_provider_workers.clamp(1, 64) {
+                for i in start..end {
+                    let Some(own) = self.store.slot_at(&plan.choices[i].provider, slot)? else {
+                        continue;
+                    };
+                    if i != 0 {
+                        let first = &plan.choices[0].provider;
+                        let why = if start == 0 {
+                            format!("parallel: {first} in use; free place on an equal plan")
+                        } else {
+                            format!("parallel: preferred places including {first} full")
+                        };
+                        plan.choices[..=i].rotate_right(1);
+                        plan.choices[0].reasons.push(why);
+                    }
+                    return Ok(Place::Taken(vec![any, own]));
+                }
+            }
+            start = end;
         }
         Ok(Place::Full)
     }
