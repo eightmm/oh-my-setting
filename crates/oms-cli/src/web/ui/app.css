@@ -2185,7 +2185,7 @@ main:has(.console) { max-width: none; }
 .cli-head button:hover { background: var(--press); }
 .cli-head .cli-menu button { width: 100%; justify-content: start; }
 .cli-head .cli-menu { margin: auto; inset: 0; width: min(320px, 92vw); height: fit-content; }
-.web-cli { height: calc(100dvh - max(72px, var(--bar) + var(--foot) + 32px)); display: flex; flex-direction: column; }
+.web-cli { height: calc(100dvh - max(72px, var(--bar) + var(--foot) + 40px)); display: flex; flex-direction: column; }
 .web-cli .cli-chat { padding-inline: 0; }
 .cli-input { min-width: 0; position: relative; }
 .cli-input textarea { max-height: min(30dvh, 240px); }
@@ -2207,7 +2207,8 @@ main:has(.console) { max-width: none; }
 .app-screen .native-shell { height: 100%; border-radius: 10px; }
 .cli-chat .cli-head { min-height: 34px; }
 .cli-chat .cli-input { flex: none; }
-.app-keys { display: flex; gap: 3px; align-items: center; justify-content: end; overflow-x: auto; flex: none; }
+.app-keys { display: flex; gap: 3px; align-items: center; overflow-x: auto; flex: none; }
+.app-keys > :first-child { margin-left: auto; }
 .app-keys button { font: 12px var(--mono); min-height: 28px; background: transparent; border: none; padding: 3px 8px; color: var(--dim); }
 .app-keys button:hover { background: var(--press); color: var(--ink); }
 @media (pointer: coarse) { .app-keys button { min-height: 40px; } }

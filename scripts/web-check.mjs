@@ -4233,6 +4233,8 @@ esac
     await entry.filter({hasText:'About claude'}).click({timeout:5000}); await page.locator('.split-tool.chosen [data-cli=claude]').waitFor({timeout:5000});
     await page.setViewportSize({width:390,height:780});
     await t.until('an app fits a phone', () => page.locator('.cli-chat:visible').first().evaluate(el => el.clientWidth > 240 && [...el.querySelectorAll('.cli-head,.cli-input .bar')].every(e => e.scrollWidth <= e.clientWidth + 1)));
+    await page.setViewportSize({width:320,height:640});
+    ok('on a narrow one the first key can still be reached', await page.locator('.app-keys:visible').first().evaluate(el => { el.scrollLeft = 0; return el.firstChild.getBoundingClientRect().left >= el.getBoundingClientRect().left - 1; }));
     return [home, f];
   },
 
@@ -5281,6 +5283,20 @@ esac
       await page.goBack(); await t.until(`Back finds ${y}`, () => page.evaluate((y) => location.hash === '#/inbox' && Math.abs(scrollY - y) < 2, y), 3000);
     }
     return [home];
+  },
+
+  /// Lines as wide as the terminal stay in their rows when it gets narrower.
+  async narrowTerm(browser) {
+    const { home, f, t } = await talking(browser, { terminal: true, together: true }), { page } = t, pane = 'a'.repeat(32); let cols = 80, rows = 24;
+    await page.route('**/projects/*/terminal', (r) => {
+      const d = r.request().postDataJSON(); if (d.action === 'resize') ({ cols, rows } = d);
+      return r.fulfill({ json: d.action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq: 0 }] } : { result: 'ok', program: 'shell', pane, seq: 0, screen: Array.from({ length: rows }, (_, i) => `${i + 1} `.padEnd(cols, 'x')).join('\n'), cols, rows, x: 1, y: 1, cursor: true, bracketed: true } });
+    });
+    await page.setViewportSize({ width: 1280, height: 800 }); await t.go('#/session/s-open'); await page.locator('.top').getByRole('button', { name: 'Terminal', exact: true }).first().click();
+    const last = () => page.evaluate(() => parseInt([...document.querySelectorAll('.xterm-rows > div')].at(-1)?.textContent));
+    await t.until('the last line is there', async () => await last() === rows); const wide = cols;
+    await page.setViewportSize({ width: 360, height: 800 }); await t.until('also when it is narrower', async () => cols < wide && await last() === rows);
+    return [home, f];
   },
 
   /// Each CLI is its real app, shown as a session: with its title and state, on every device of
