@@ -301,15 +301,16 @@ impl Panes {
                 "oms web: {shown} terminals that still ran are shown again, {beyond} older ones are not"
             );
         }
-        let mut all = self.live();
-        for (_, mut pane) in found.into_iter().skip(beyond) {
-            if pane.program == "shell" {
-                let shells = |p: &&Arc<Pane>| p.project == pane.project && p.program == "shell";
-                pane.slot = all.iter().filter(shells).count() as u8 + 1;
+        {
+            let mut all = self.live();
+            for (_, mut pane) in found.into_iter().skip(beyond) {
+                if pane.program == "shell" {
+                    let shells = |p: &&Arc<Pane>| p.project == pane.project && p.program == "shell";
+                    pane.slot = all.iter().filter(shells).count() as u8 + 1;
+                }
+                all.push(Arc::new(pane));
             }
-            all.push(Arc::new(pane));
         }
-        drop(all);
         self.look().await;
     }
 

@@ -93,7 +93,8 @@ fn claude(pid: i32) -> Option<&'static str> {
     }
     match said["status"].as_str()? {
         "busy" => Some("working"),
-        "idle" => Some("idle"),
+        // It takes a message, also while a command of it still runs in the background.
+        "idle" | "shell" => Some("idle"),
         _ => None,
     }
 }
