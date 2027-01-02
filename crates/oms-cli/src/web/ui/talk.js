@@ -216,7 +216,7 @@ class Call {
     this.elapsed = h("span.elapsed", { title: desk.tr("Time observed by this page", "이 화면에서 본 시간") });
     this.at = h("span.at", null, unanswered());
     this.out = h("div");
-    this.tail = h("span.tail");
+    this.tail = h("span.wrote");
     this.el = row(called(call, this.elapsed, this.at, this.tail), args && code(args, desk.tr(`What ${name} was called with`, `${name} 호출 내용`)), this.out);
   }
   works(tool) {
@@ -329,7 +329,6 @@ class Steps {
     this.show();
   }
   show() {
-    if (this.el.hidden !== !this.early) this.el.hidden = !this.early;
     if (this.button.getAttribute("aria-expanded") !== String(this.open)) this.button.setAttribute("aria-expanded", String(this.open));
     for (const [i, s] of this.steps.entries()) {
       s.shown = this.open || i >= this.early || !!s.shown;
@@ -546,8 +545,9 @@ class Entries {
       const head = steps.findLast((s) => s.head && !heads.has(s.head))?.head ?? new Steps();
       heads.add(head);
       for (const s of steps) s.head = head;
-      if (head.el.nextSibling !== steps[0].el) this.el.insertBefore(head.el, steps[0].el);
       head.take(steps, hold);
+      if (!head.early) head.el.remove();
+      else if (head.el.nextSibling !== steps[0].el) this.el.insertBefore(head.el, steps[0].el);
       const after = steps.at(-1).el;
       if (!head.ids) head.files.remove();
       else if (after.nextSibling !== head.files) this.el.insertBefore(head.files, after.nextSibling);
@@ -2192,7 +2192,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     morph(now, h("div.now", null, idea,
       last.live && h("div.assistant", { "data-key": "live" }, h("p.who", null, h("b", null, "Pi"), " ", h("span.quiet", null, desk.tr("writes", "작성 중"))),
         last.live.cut > 0 && h("p.quiet", null, desk.tr(`The first ${count(last.live.cut)} bytes are not shown until it is done.`, `앞부분 ${count(last.live.cut)}바이트는 답변이 끝나면 표시합니다.`)), markdown(last.live.text, true)),
-      others.map((t) => h("details.call.does", { "data-key": t.id }, h("summary", null, called(t, h("span.at", null, running()), h("span.tail", null, written(t.tail)))),
+      others.map((t) => h("details.call.does", { "data-key": t.id }, h("summary", null, called(t, h("span.at", null, running()), h("span.wrote", null, written(t.tail)))),
         t.args && code(t.args, desk.tr(`What ${t.name} was called with`, `${t.name} 호출 내용`))))));
   }
 

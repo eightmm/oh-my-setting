@@ -2142,7 +2142,7 @@ test("the conversation is shown as text, with a call and its result in one place
   const call = slot.find("call")[0];
   call.open = true;
   // A few steps of work all stand there.
-  assert.ok(slot.find("step").length > 2 && slot.find("step").every((n) => !n.hidden) && slot.find("steps").every((n) => n.hidden));
+  assert.ok(slot.find("step").length > 2 && slot.find("step").every((n) => !n.hidden) && !slot.find("steps").length);
   const link = "https://example.invalid/a?b=1";
   state.entries = [...state.entries, { id: "e8", at: 5, kind: "assistant", text: `See ${link}. [x](javascript:alert(1)) <b>no</b> javascript://x/%0aalert(1) file:///etc/x`, cut: 0, images: 1 }, { id: "e9", at: 6, kind: "newer", text: "of a later Pi", cut: 0, images: 0 }];
   state.live = null;
@@ -2182,10 +2182,7 @@ test("each step is a line with what it works on, and many earlier ones stand beh
     now: { entries, tools: [{ id: "c6", name: "edit", args: "path: src/a.rs\noldText: a\nnewText: b" }, { id: "c7", name: "bash", args: "command: echo hi" }] },
   });
   draw();
-  const headers = slot.find("steps").map((s) => s.childNodes[0].textContent);
-  assert.deepEqual(headers, [
-    "", "", "",
-  ], "no few steps are counted");
+  assert.equal(slot.find("steps").length, 0, "no few steps are counted");
   const summaries = slot.find("call").map((d) => d.querySelector("summary")?.textContent ?? d.textContent);
   assert.deepEqual(summaries, [
     "oms_agentsaction: delegate · task: secret-arg-1 · provider: codexdone",
@@ -2202,14 +2199,14 @@ test("each step is a line with what it works on, and many earlier ones stand beh
   assert.match(slot.textContent, /secret-arg-1.*cargo test --nocapture.*worker metadata line 2.*command: echo hi/s);
 
   // With more of them the first go behind one line, but for what is open, and nothing is made twice.
-  const calls = slot.find("call"), group = slot.find("steps")[2];
+  const calls = slot.find("call");
   calls[4].open = true;
   state.entries = [...state.entries, step("t6", "tool", { call: "c6", tool: "edit", text: "ok", failed: false }),
     ...Array.from({ length: 7 }, (_, n) => step(`b${n}`, "assistant", { thought: n ? undefined : { text: "# Plan\nRead **all** of it", cut: 9 }, calls: [{ id: `d${n}`, name: "bash", args: `timeout: 5\ncommand: cd x\nmake ${n}` }] }))];
   state.tools = [{ id: "d6", name: "bash", args: "command: make 6", tail: { text: "one\ntwo\n\n3 of 9\rthree\n", cut: 0 } }];
   await look();
   draw();
-  const now = slot.find("steps").findLast((s) => !s.hidden), shown = () => slot.find("step").filter((n) => !n.hidden).map((n) => n.textContent);
+  const [now] = slot.find("steps"), shown = () => slot.find("step").filter((n) => !n.hidden).map((n) => n.textContent);
   assert.equal(now.childNodes[0].textContent, "Ran 1 command, read 1 file, edited 1 file, 1 other call2 failed");
   assert.equal(slot.find("call")[4], calls[4]);
   assert.match(shown().join("\n"), /cargo test --nocapture/, "what is open stays");

@@ -7443,7 +7443,7 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     const lines = () => page.evaluate(() => { const asked = [...document.querySelectorAll('.entries > .user')].at(-1);
       return [...document.querySelectorAll('.does > summary')].filter((s) => s.offsetHeight && asked.compareDocumentPosition(s) & 4).map((s) => s.innerText.replace(/\s+/g, ' ').trim()); });
     await t.until('the running step is seen with what it works on', async () => /^Read src\/now\.rs .*running a long line .* 2 of 9 3 of 9$/.test((await lines()).at(-1)));
-    ok('what it wrote last is three lines at most, within the page', await page.locator('.tail:visible').evaluate((el) => el.offsetHeight < 60 && el.getBoundingClientRect().right <= innerWidth && el.clientWidth < el.scrollWidth));
+    ok('what it wrote last is three lines at most, within the page', await page.locator('.wrote:visible').evaluate((el) => el.offsetHeight < 60 && el.getBoundingClientRect().right <= innerWidth && el.clientWidth < el.scrollWidth));
     ok('the latest steps stand there, the first ones behind a line', (await lines()).length === 8 && !(await lines()).some((text) => text.includes('part2 ')) && /Ran \d+ commands/.test(await page.locator('.steps > button:visible').last().innerText()), (await lines()).join('|').slice(0, 300));
     pi.say('tool', 'ok', { call: 'now', tool: 'read' }); pi.tools = []; pi.thinking = true;
     pi.thought = { text: `${'long ago '.repeat(60)}\n\nand **now** this`, cut: 0 }; pi.touch();
@@ -8906,7 +8906,7 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
       await current.waitFor();
       await t.until(`current session is visible with a long list at ${width}`, visible);
       const links = page.locator(phone ? '#switcher .pages a' : '#side-nav .links a');
-      ok(`all four destinations fit at ${width}`, await links.evaluateAll(rows => rows.length === 4 && rows.every(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().top >= 0)));
+      ok(`all destinations fit at ${width}`, await links.evaluateAll((rows, n) => rows.length === n && rows.every(el => el.scrollWidth <= el.clientWidth + 1 && el.getBoundingClientRect().top >= 0), phone ? 6 : 4));
       if (opt.out) await page.screenshot({ path: join(opt.out, `sidebar-${width}.png`) });
       await nav.evaluate(el => { el.scrollTop = 0; });
       if (phone) {
@@ -9311,6 +9311,8 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     await visit(2, null);
     await page.setViewportSize({ width: 360, height: 740 });
     await checkTitle("beta");
+    ok("beside a conversation on a phone the title has its room", !await computer.count());
+    await page.setViewportSize({ width: 480, height: 740 });
     await computer.click();
     await t.until("phone popover fits and the draft remains accessible", async () => popup.evaluate((e) => e.scrollWidth <= e.clientWidth && e.getBoundingClientRect().right <= innerWidth));
     await page.locator(".write textarea").click();
@@ -9555,14 +9557,13 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
       !(await plansPop.count()) && page.url().endsWith("/s-a2"));
 
     await page.setViewportSize({ width: 320, height: 740 });
-    await computer.click();
-    await clusters.click();
+    await page.locator("button.switcher").waitFor(); await sleep(300); // the change of width closes what is open
+    await page.evaluate(() => document.getElementById("clusters").showPopover()); // as /clusters does
     await t.until("Clusters popover fits at 320px", async () => (await clustersPop.count()) === 1 && await fits(clustersPop));
     await t.until("mobile Machines entry is in the popover header", () => clustersPop.locator('.title a[href="#/machines"]').isVisible());
     await page.keyboard.press("Escape");
     await t.until("Escape closes Clusters popover at 320px", async () => !(await clustersPop.count()));
-    await computer.click();
-    await plans.click();
+    await page.evaluate(() => document.getElementById("plans").showPopover());
     await t.until("Plans popover fits at 320px", async () => (await plansPop.count()) === 1 && await fits(plansPop));
     await t.until("mobile Usage entry is in the popover header", () => plansPop.locator('.title a[href="#/usage"]').isVisible());
     await page.keyboard.press("Escape");

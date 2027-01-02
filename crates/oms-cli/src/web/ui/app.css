@@ -226,7 +226,7 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .projs-act:hover, .projs-filter:hover { color: var(--ink); background: var(--raise); }
 .projs-filter[aria-pressed=true] { background: var(--mine); color: var(--accent); font-weight: 650; }
 .projs .proj-session-title small { color: var(--accent); font-size: 11px; font-weight: 600; }
-.projs .here > .proj-link { color: var(--ink); } /* one accent: what is open */
+.projs .here > .proj-link:not([aria-current="page"]) { color: var(--ink); } /* one accent: what is open */
 .projs .here > .split-group:has([aria-current]) { border-left-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
 .projs-group { display: block; padding: 6px 10px 3px; font-size: 12px; font-weight: 600; color: var(--dim); }
 .projs > div + .projs-group { margin-top: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
@@ -1595,8 +1595,8 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
 .does b { font-weight: 500; }
 .does .elapsed { font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* What a running command wrote last: lines of it, each as wide as there is room. */
-.does .tail { grid-column: 2 / -1; padding: 2px 0 2px 10px; border-left: 2px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: pre; font: 11.5px/17px var(--mono); }
-.does .tail:empty { display: none; }
+.does .wrote { grid-column: 2 / -1; padding: 2px 0 2px 10px; border-left: 2px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: pre; font: 11.5px/17px var(--mono); }
+.does .wrote:empty { display: none; }
 .does:has(> summary .live) .what { color: var(--ink); }
 /* Thoughts and notices are words: two lines of them, in the letters of the page. */
 .does:has(> summary > .what:last-child) .what, p.does .what, [data-key=thought] .what { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; font: inherit; line-height: 20px; }
@@ -1918,8 +1918,8 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   .projs:popover-open { position: fixed; inset: 0 auto 0 0; width: min(340px, 90vw); margin: 0; height: 100dvh; max-height: none; padding: 16px 12px; background: var(--sheet); color: var(--ink); border: none; pointer-events: auto; }
   .projs::backdrop { background: rgb(12 18 25 / .32); }
   .projs:popover-open { scroll-padding-block: 68px 8px; }
-  .projs .pages { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 2px; padding-bottom: 6px; margin-bottom: 4px; }
-  .projs .pages a { position: relative; min-height: 52px; flex-direction: column; justify-content: center; gap: 3px; padding: 3px 0; font-size: 11px; line-height: 15px; }
+  .projs .pages { display: flex; justify-content: space-between; gap: 2px; padding-bottom: 6px; margin-bottom: 4px; }
+  .projs .pages a { position: relative; flex: 0 0 auto; min-width: 40px; min-height: 52px; flex-direction: column; justify-content: center; gap: 3px; padding: 3px 0; font-size: 11px; line-height: 15px; }
   .projs .pages .badge { position: absolute; top: 0; right: 2px; font-size: 11px; }
   @media (min-height: 450px) {
     .projs .pages { position: sticky; top: 50px; z-index: 2; background: var(--sheet); }
