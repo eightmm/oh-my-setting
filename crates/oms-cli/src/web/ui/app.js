@@ -999,6 +999,8 @@ document.addEventListener("copy", () => {
     for (const space of spaces) space.remove();
   });
 }, true);
+let tabbed = false;
+for (const kind of ["keydown", "pointerdown"]) addEventListener(kind, (e) => { tabbed = e.key === "Tab"; }, true);
 // Tab can leave the settings menu without a click. Do not keep blocking page shortcuts.
 document.addEventListener("focusin", (e) => {
   const menu = document.querySelector(".menu[open]");
@@ -1009,6 +1011,9 @@ document.addEventListener("focusin", (e) => {
   // A long draft makes its box taller than the room that the style leaves for it.
   const box = e.target.matches(".entries :focus-visible") && e.target.closest(".talk")?.querySelector(".box");
   if (box && e.target.getBoundingClientRect().bottom > box.getBoundingClientRect().top) e.target.scrollIntoView({ block: "start" });
+  // Firefox leaves what Tab reaches where it is when a part of it shows.
+  if (tabbed && e.target.matches("a, button, summary, select, input")) requestAnimationFrame(() => { if (document.activeElement === e.target) e.target.scrollIntoView({ block: "nearest" }); });
+  tabbed = false; // a later focus, as after a redraw, must not pull the page back
 });
 // A button of a window goes off while it works, or is drawn anew, and drops the focus. Who pressed it by
 // keys finds it there again. Not in a list: the next press would be for another row.
