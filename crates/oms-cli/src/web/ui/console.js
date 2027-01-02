@@ -345,11 +345,18 @@ function appPane(project, program, wanted, current, owner) {
   const host = h('div.app-screen'), composer = h('div.cli-input'), message = h('small.cli-state', {role:'status'});
   let closed = false, sending = false;
   const valid = () => !closed && current();
-  const terminal = nativeSession(project, program, sync, wanted, true, reference => {
-    // A reload comes back to this one, also when another was opened after it.
-    if (!owner && location.hash.startsWith(to.chat(project, program))) history.replaceState(history.state, '', to.chat(project, program, reference));
+  // On a page of its own the draft is for this very one of several.
+  const draft = reference => `cli:${JSON.stringify([project, owner?.teamSession ?? null, program, owner ? '' : reference ?? ''])}`;
+  const box = new Box(draft(wanted), null, paint, {twice:true});
+  const terminal = nativeSession(project, program, sync, wanted, {
+    named(reference) {
+      if (owner) return;
+      box.rename(draft(reference)); paint();
+      // A reload comes back to this one, also when another was opened after it.
+      if (location.hash.startsWith(to.chat(project, program))) history.replaceState(history.state, '', to.chat(project, program, reference));
+    },
+    returned:text => box.addPrompt(text),
   });
-  const box = new Box(`cli:${JSON.stringify([project, owner?.teamSession ?? null, program])}`, null, paint, {twice:true});
   const heading = h('h1', null, name), standing = h('small.standing');
   const board = tr('Project board','프로젝트 게시판');
   const more = h('div.about.cli-menu', {id:`app-${crypto.randomUUID()}`,popover:'auto'});
@@ -414,10 +421,12 @@ function appPane(project, program, wanted, current, owner) {
 }
 
 // The URL selects a program. Only a deliberate click may create its process.
-export function nativeSession(project, program, draw, wanted = null, embedded = false, named) {
+export function nativeSession(project, program, draw, wanted = null, pane = null) {
   const side = new Console(draw, null), name = cliNames.get(program) ?? tr('Shell', '셸');
   side.id = project; side.program = program; side.show('terminal', true);
-  let tried;
+  let tried, sent;
+  // A message of the box that did not go is given back to it.
+  side.unsent = lost => { if (sent && lost.includes(sent)) pane?.returned(sent); sent = null; };
   const valid = () => side.open && side.allowed;
   // Once it was connected to one, no other stands in for that.
   const live = () => wanted === 'new' ? null : program === 'shell' ? { reference:wanted } : appAt(project, program, wanted);
@@ -433,7 +442,7 @@ export function nativeSession(project, program, draw, wanted = null, embedded = 
       if (reply.program !== program || !validFrame(reply) || !/^[a-f0-9]{32}$/.test(reply.pane) || (reference && !reply.pane.startsWith(reference))) return side.warn(tr('Invalid terminal frame.', '터미널 화면 데이터가 올바르지 않습니다.'));
       side.pane = reply.pane; side.shells = [{pane:reply.pane, seq:reply.seq}]; side.frame = reply; side.passive = !!reference;
       wanted = tried = reply.pane.slice(0, 24);
-      named?.(wanted);
+      pane?.named(wanted);
     }, e => side.warn(e.message));
     refresh('/overview');
     if (side.epoch === epoch) { side.busy = false; draw(); }
@@ -446,6 +455,7 @@ export function nativeSession(project, program, draw, wanted = null, embedded = 
     submit(data) {
       data = data.replace(/\r\n?/g,'\n').replace(/\n+$/, '');
       if (!valid() || side.insert || side.keys || !side.frame || !data || /[\x00-\x08\x0b-\x1f\x7f-\x9f]/.test(data)) return false;
+      sent = data;
       if (!/[\t\n]/.test(data) && bytes.encode(data).length < 4096) return side.type(data + '\r');
       return side.type(data, true) && side.type('\r');
     },
@@ -456,7 +466,7 @@ export function nativeSession(project, program, draw, wanted = null, embedded = 
       side.allowed = !!allowed;
       const existing = live();
       return h('div.native-shell.shell-panel', { 'data-key':`native ${project} ${program} ${wanted ?? ''}` },
-        !embedded && h('div.console-head', null, h('strong', null, name), h('a', { href:to.project(project) }, projectOf(project)?.name || project),
+        !pane && h('div.console-head', null, h('strong', null, name), h('a', { href:to.project(project) }, projectOf(project)?.name || project),
           valid() && button(tr('Project board', '프로젝트 게시판'), () => projectBoard(project, valid)),
           side.pane && button(tr('Paste', '붙여넣기'), () => side.paste())),
         h('div.console-body', null, !valid() || side.pane ? side.terminal() : h('div.term-welcome', null,
@@ -1243,9 +1253,20 @@ export class Console {
         this.forget();
         this.warn(tr("Terminal access is no longer available.", "터미널 권한이 더 이상 없습니다."));
       }
-      // Nothing of it was sent, as the server says by this.
-      else if (e.kind === 'busy' && value.action === 'type') { this.keys = value.data + this.keys; this.idle = 1; }
-      else if (e.kind === 'moved') this.pasteHint(tr("Another device typed here first, so your input was not sent.", "다른 기기에서 먼저 입력해 이 입력은 보내지 않았습니다."));
+      // By these two the server says that nothing of it was sent. What waited behind it goes
+      // neither: an Enter without its message would answer whatever the screen asks.
+      else if (writing && e.kind === 'busy' && !(this.insert && value.action === 'paste')) {
+        if (value.action === 'paste') this.insert = { data:value.data, at:0 };
+        else if (value.action === 'type') { this.keys = value.data + this.keys; if (this.insert) this.insert.at += value.data.length; }
+        else if (value.action === 'resize') this.size ??= { cols:value.cols, rows:value.rows };
+        this.idle = 1;
+      } else if (e.kind === 'moved') {
+        const lost = [value.data, this.insert?.data, this.keys].filter(Boolean).join('');
+        this.keys = ''; this.insert = null;
+        if (!lost) return;
+        this.unsent?.(lost);
+        this.pasteHint(tr("Another device typed here first, so your input was not sent.", "다른 기기에서 먼저 입력해 이 입력은 보내지 않았습니다."));
+      }
       // A look that failed leaves nothing uncertain: the next one settles it.
       else if (!writing && (!retry || this.passing)) {
         this.missed = (this.missed ?? 0) + 1;

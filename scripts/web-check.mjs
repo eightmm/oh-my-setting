@@ -5314,7 +5314,8 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     await page.getByRole("button", { name: "Start Claude Code" }).click(); await t.until("there are two", async () => await claude.count() === 2);
     await t.until("with an address each", () => page.evaluate((was) => location.hash !== was && /\/[a-f0-9]{24}$/.test(location.hash), first));
     await say.fill("only the second"); await say.press("Enter"); await t.until("the second has it", async () => (await screen.innerText()).includes("only the second"));
-    await t.go(first); await t.until("the first is there", async () => (await screen.innerText()).includes("first line")); ok("each opens its own", !(await screen.innerText()).includes("only the second"), await screen.innerText());
+    await say.fill("a draft for the second");
+    await t.go(first); await t.until("the first is there", async () => (await screen.innerText()).includes("first line")); ok("each opens its own, with its own draft", !(await screen.innerText()).includes("only the second") && await say.inputValue() === "", await screen.innerText());
     for (let slot = 1; slot <= 14; slot++) await page.evaluate(([id, slot]) => fetch(`/api/v1/projects/${id}/terminal`, { method: "POST", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, body: JSON.stringify({ action: "open", program: "shell", slot }) }), [id, slot]);
     if (opt.out) await page.screenshot({ path: join(opt.out, "apps-wide.png") });
 
@@ -5338,6 +5339,14 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     await write.fill("from the desk"); await write.press("Enter"); await phone.until("the phone sees it", async () => (await there.innerText()).includes("from the desk"));
     await pen.fill("rest"); await pen.press("Enter"); await desk.until("and both go on", async () => (await seen.innerText()).includes("got: rest"));
     ok("without a word about another place", !await desk.page.locator(".tty-error").count() && !await phone.page.locator(".tty-error").count());
+
+    // What the server refuses goes once when it was busy, and back into the box when another was first.
+    const refuse = (action, status, kind) => desk.page.route("**/terminal", (r) => r.request().postDataJSON().action === action ? desk.page.unroute("**/terminal").then(() => r.fulfill({ status, json: { error: { kind, message: "no" } } })) : r.fallback());
+    desk.quiet = true; await refuse("type", 503, "busy"); await write.fill("sent once"); await write.press("Enter"); await desk.until("it goes after a busy answer", async () => (await seen.innerText()).includes("got: sent once"));
+    ok("only once", (await seen.innerText()).split("got: sent once").length === 2);
+    const enters = () => seen.innerText().then((text) => text.split("got:").length); const before = await enters();
+    await refuse("paste", 409, "moved"); await write.fill("line a\nline b"); await write.press("Enter"); await desk.until("a message that did not go is in the box again", async () => await write.inputValue() === "line a\nline b");
+    await sleep(900); ok("and no Enter went without it", await enters() === before, await seen.innerText()); await write.fill("");
 
     // It ends only as the user says so. Who looks at it then asks once for what is gone.
     phone.quiet = desk.quiet = true;

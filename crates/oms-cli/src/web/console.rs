@@ -294,6 +294,9 @@ impl Panes {
         }
         found.sort_by_key(|(created, _)| *created);
         let beyond = found.len().saturating_sub(MOST);
+        if beyond > 0 {
+            eprintln!("oms web: {beyond} older terminals still run but are not shown");
+        }
         let mut all = self.live();
         for (_, mut pane) in found.into_iter().skip(beyond) {
             if pane.program == "shell" {
@@ -523,7 +526,9 @@ impl Panes {
                 bytes.extend_from_slice(data.as_bytes());
                 let words = data.trim();
                 let whole = matches!(action, Action::Paste { .. }) || data.ends_with('\r');
-                if whole && words.len() > 1 && !words.starts_with(['/', '\x1b']) {
+                // What it asks for at a sign-in is no title.
+                let asks = || pane.app().is_some_and(|a| a.state == Some("asking"));
+                if whole && words.len() > 1 && !words.starts_with(['/', '\x1b']) && !asks() {
                     let line = words.lines().next().unwrap_or_default();
                     pane.asked.get_or_init(|| apps::short(line));
                 }
@@ -701,6 +706,10 @@ impl Pane {
         let [pid, created, root, "%0"] = one.split(' ').collect::<Vec<_>>()[..] else {
             return None;
         };
+        // A second pane would be somebody's own doing.
+        if usage.starts_with(pid) {
+            return None;
+        }
         let server = process::identify(pid.parse().ok().filter(|n| *n > 0)?)?;
         let line = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
         let socket = format!("oms-web-{id}");

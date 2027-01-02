@@ -369,6 +369,13 @@ export class Box {
   get unsaved() { return memoryOnly.has(this.r); }
 
   get r() { return record(this.key); }
+
+  /// The same box under another key, with what is written in it unless there is something there.
+  rename(key) {
+    if (key === this.key || this.adding) return;
+    if (hasDraft(this.key) && !hasDraft(key)) { kept.set(key, kept.get(this.key)); kept.delete(this.key); }
+    this.key = key;
+  }
   staleDraft(boot) {
     const { bound } = this.r;
     return !!bound && bound.boot !== boot && hasDraft(this.key);
