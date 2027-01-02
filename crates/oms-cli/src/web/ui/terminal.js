@@ -24,7 +24,7 @@ export function mount(host, send, resize, warn, scroll) {
     fontFamily: '"SFMono-Regular", Consolas, "Liberation Mono", monospace',
     lineHeight: 1.12, convertEol: true, cursorBlink: true, scrollback: 0,
     allowTransparency: false, disableStdin: false, allowProposedApi: false,
-    theme: { background: "#111317", foreground: "#e4e7ed", cursor: "#8cddcc", selectionBackground: "#384e62" },
+    theme: { background: "#111317", foreground: "#e4e7ed", cursor: "#62b0ff", selectionBackground: "#2c4a6e" },
   });
   term.open(host);
   const screen = host.querySelector(".xterm-screen");
