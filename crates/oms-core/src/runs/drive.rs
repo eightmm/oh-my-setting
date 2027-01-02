@@ -624,9 +624,9 @@ impl Manager {
                     if i != 0 {
                         let first = &plan.choices[0].provider;
                         let why = if start == 0 {
-                            format!("parallel: {first} already in use; equal-ranked plan with a free place")
+                            format!("parallel: {first} in use; free place on an equal plan")
                         } else {
-                            format!("parallel: preferred places including {first} full; next available plan")
+                            format!("parallel: preferred places including {first} full")
                         };
                         plan.choices[..=i].rotate_right(1);
                         plan.choices[0].reasons.push(why);
