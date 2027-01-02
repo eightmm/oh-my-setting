@@ -2211,7 +2211,7 @@ main:has(.console) { max-width: none; }
 .app-keys > :first-child { margin-left: auto; }
 .app-keys button { font: 12px var(--mono); min-height: 28px; background: transparent; border: none; padding: 3px 8px; color: var(--dim); }
 .app-keys button:hover { background: var(--press); color: var(--ink); }
-@media (pointer: coarse) { .app-keys button { min-height: 40px; } }
+@media (pointer: coarse) { .app-keys { gap: 0; } .app-keys button { min-height: 40px; min-width: 40px; padding-inline: 4px; } }
 .cli-state { color: var(--dim); font-size: 12px; }
 .cli-state { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; overflow: auto; overflow-wrap: anywhere; max-height: 38%; }
 .cli-state:empty { display: none; }

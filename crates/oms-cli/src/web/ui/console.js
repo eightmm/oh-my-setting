@@ -429,7 +429,7 @@ export function nativeSession(project, program, draw, wanted = null, pane = null
   const side = new Console(draw, null), name = cliNames.get(program) ?? tr('Shell', '셸');
   side.id = project; side.program = program; side.show('terminal', true);
   let tried;
-  side.unsent = text => pane?.returned(text);
+  side.returned = text => pane?.returned(text);
   const valid = () => side.open && side.allowed;
   // Once it was connected to one, no other stands in for that.
   const live = () => wanted === 'new' ? null : program === 'shell' ? { reference:wanted } : appAt(project, program, wanted);
@@ -951,8 +951,15 @@ export class Console {
     }
   }
 
+  /// A message of the box that the terminal did not take for sure is its draft again.
+  giveBack() {
+    if (this.message) this.returned?.(this.message);
+    this.message = null;
+  }
+
   notSent() {
     this.keys = ""; this.insert = null;
+    this.giveBack();
     this.pasteHint(tr("Your last input was not sent before you left.", "나가기 전 마지막 입력은 전송되지 않았습니다."));
   }
 
@@ -1169,6 +1176,7 @@ export class Console {
     this.passing = false;
     this.keys = "";
     clearTimeout(this.timer);
+    this.giveBack();
     this.draw();
   }
 
@@ -1252,6 +1260,7 @@ export class Console {
       if (retry) { this.error = null; this.draw(); if (acknowledged) this.display?.focus(); }
     }, (e) => {
       if (e.status === 404) {
+        this.giveBack();
         this.forget(); // Refresh the live shell list, never replace an exited process automatically.
         if (this.program) refresh('/overview');
         this.hint = tr("That shell has ended.", "그 셸은 끝났습니다.");
@@ -1271,8 +1280,7 @@ export class Console {
         const lost = [value.data, this.insert?.data, this.keys].filter(Boolean).join('');
         this.keys = ''; this.insert = null;
         if (!lost) return;
-        if (this.message && lost.includes(this.message)) this.unsent(this.message);
-        this.message = null;
+        this.giveBack();
         this.pasteHint(tr("Another device typed here first, so your input was not sent.", "다른 기기에서 먼저 입력해 이 입력은 보내지 않았습니다."));
       }
       // A look that failed leaves nothing uncertain: the next one settles it.

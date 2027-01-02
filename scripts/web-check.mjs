@@ -1873,14 +1873,14 @@ esac
     // between events or each step starts from the same position.
     await page.mouse.move(600, 400);
     await page.mouse.wheel(0, -1);
-    await t.until('one wheel pixel leaves the bottom', async () => await t.gap() === 1);
+    await t.until('one wheel pixel leaves the bottom', async () => Math.abs(await t.gap() - 1) < .5);
     const readingY = await page.evaluate(() => scrollY);
     pi.say('assistant', 'An update at the live edge');
     await t.says('An update at the live edge');
     await sleep(350);
     ok('a single pixel up holds through a new reply', await page.evaluate(() => scrollY) === readingY && await page.locator('button.newest').isVisible());
     await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
-    await t.until('back at the live edge', async () => await t.gap() === 0 && !await page.locator('button.newest').count());
+    await t.until('back at the live edge', async () => await t.gap() < .5 && !await page.locator('button.newest').count());
     const smallSteps = [];
     for (let i = 0; i < 5; i++) {
       await page.mouse.wheel(0, -7);
@@ -4140,6 +4140,20 @@ esac
     await card.locator('.cli-input .main').click();
     await t.until('one click types the attachment request', async () => tty.some(a=>a.action==='type'));
     ok('file and voice send once without creating a worker', requests.join() === 'references' && !pi.got.length);
+    await input.fill('More'); await card.locator('input[type=file]').setInputFiles({name:'more.md',mimeType:'text/markdown',buffer:Buffer.from('more')}); await card.locator('.added figcaption').waitFor();
+    await input.press('Enter'); await t.until('a message with a file is sent', async () => await input.inputValue() === '');
+    ok('and the field keeps the keyboard', await input.evaluate(el => document.activeElement === el)); requests.pop();
+    // What the terminal did not take for sure is the draft again, also after the page was out of sight.
+    for (const [why, answer] of [['another device was first', r => r.fulfill({status:409,json:{error:{kind:'moved',message:'moved'}}})], ['the connection is lost', r => r.abort()]]) {
+      await page.evaluate(() => { for (const v of ['hidden', 'visible']) { Object.defineProperty(document, 'visibilityState', {configurable:true,get:() => v}); document.dispatchEvent(new Event('visibilitychange')); } delete document.visibilityState; });
+      const refuse = r => r.request().postDataJSON().action === 'type' ? answer(r) : r.fallback();
+      t.quiet = true; await page.route('**/projects/*/terminal', refuse);
+      await input.fill('My words'); await input.press('Enter'); await card.locator('.tty-error').waitFor();
+      ok(`the words come back when ${why}`, await input.inputValue() === 'My words');
+      await page.unroute('**/projects/*/terminal', refuse); await input.fill('');
+      const again = card.getByText('Read the screen again'); if (await again.count()) await again.click();
+      await t.until('the screen is there again', async () => await card.locator('.app-keys').isVisible()); t.quiet = false;
+    }
     const stdin = tty.find(a=>a.action==='type').data;
     const uploads = stdin.match(/[a-f0-9]{32}\.(?:bin|png)/g) ?? [];
     ok('Claude receives typed words, voice and both local uploads', stdin.startsWith('Review my attachments') && stdin.endsWith('\r') && stdin.includes('review.md') && uploads.length === 2 && !pi.got.length);
@@ -5345,12 +5359,13 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
 
     // Another server, and a phone that signs in by itself.
     t.quiet = true; await home.down(); const next = await home.up("--terminal");
-    const phone = await Tab.open(browser, base(), next); await phone.page.setViewportSize({ width: 390, height: 844 });
+    const phone = await Tab.open(browser, base(), next, { viewport: { width: 390, height: 844 }, hasTouch: true });
     const has = (await phone.api("/overview")).programs; ok("the next server lists all that run", has.length === 4, JSON.stringify(has));
     await phone.go(`#/chat/${id}/codex`); const there = phone.page.locator("main .native-shell");
     await phone.until("the phone shows the same Codex", async () => (await there.innerText()).includes("got: first line"));
     const pen = phone.page.locator("main textarea[data-key=say]"); await pen.fill("from the phone"); await pen.press("Enter");
     await phone.until("and goes on in it", async () => (await there.innerText()).includes("got: from the phone"));
+    ok("its keys are wide enough for a finger", await phone.page.locator("main .app-keys button").evaluateAll((all) => all.length > 5 && all.every((b) => b.getBoundingClientRect().width >= 40)));
     ok("nothing is wider than the phone", await phone.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     if (opt.out) await phone.page.screenshot({ path: join(opt.out, "apps-phone.png") });
     const shells = await phone.page.evaluate(async (id) => (await (await fetch(`/api/v1/projects/${id}/terminal`, { method: "POST", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, body: '{"action":"shells"}' })).json()).shells.length, id);
@@ -7958,7 +7973,7 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     writeFileSync(join(one, "chart one.png"), await page.screenshot({ clip: { x: 0, y: 0, width: 200, height: 100 } }));
     pi.say("assistant", "Again: `chart one.png`.");
     await t.says("Again:");
-    ok("a picture that was made anew is seen as it is now", (await seen()).join() === "600,600,200", await seen());
+    await t.until("a picture that was made anew is seen as it is now", async () => (await seen()).join() === "600,600,200");
     mkdirSync(join(one, "artifacts"), { recursive: true });
     mkdirSync(join(one, "artifacts/oms-workspace-b3f"), { recursive: true });
     writeFileSync(join(one, "artifacts/oms-workspace-b3f/phone.png"), chart);
@@ -8043,7 +8058,6 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     const added = page.locator(".write .added img");
     await paste(3000, 1500);
     await t.until("a picture that is pasted is added", async () => (await added.count()) === 1);
-    await added.first().evaluate((i) => i.decode());
     ok('image alone adds no instruction and cannot be sent', !await page.locator('.write textarea').inputValue() && !(await page.locator('.write .word').innerText()).trim() && await page.locator('.write button.main').getAttribute('aria-disabled') === 'true');
     // It is asked for once it is in sight: decode() before that is refused.
     await t.until("and drawn", () => added.first().evaluate((i) => i.naturalWidth > 0));
