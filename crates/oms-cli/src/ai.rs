@@ -3,15 +3,14 @@
 use crate::{one_of, stop_signal};
 use clap::{Args, Subcommand};
 use oms_core::{
-    config::{Config, Paths},
-    history, machines, memory, remote, rpc,
+    history, memory, remote, rpc,
     runs::{Manager, Report, Task},
     schedule, scrub,
     store::{PAGE, Store},
     types::{Action, Failure, JobRequest, Mode, Profile, Result, RunRecord, RunRequest, RunStatus},
 };
 use serde_json::{Map, Value, json};
-use std::{collections::BTreeSet, io::Read, path::Path, process::ExitCode, sync::Arc};
+use std::{io::Read, process::ExitCode, sync::Arc};
 
 pub(crate) use oms_core::{blocking, rpc::report as group_view};
 /// Maximum JSON batch specification size read from a file or stdin.
@@ -88,46 +87,6 @@ pub async fn schedule_add(manager: &Arc<Manager>, mut add: schedule::Add) -> Res
     add.approved = false;
     add.dry_run = false;
     schedule::create(manager, add, None).await
-}
-
-/// Read-only status of registered machines and saved remote runs for `cwd`.
-pub async fn machines_status(
-    manager: &Manager,
-    cwd: &str,
-    machine: Option<&str>,
-    _refresh: bool,
-) -> Result<Value> {
-    let cfg = Config::for_machines(&Paths::from_env()?)?;
-    if cfg.machines.is_empty() && manager.cfg.machines.is_empty() && machine.is_none() {
-        return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
-    }
-    let cwd_path = Path::new(cwd);
-    let (project, place) = rpc::project_place(cwd_path).await;
-    let detail = match machine {
-        Some(name) => machines::detail(&manager.store, &cfg, name, cwd_path).await?,
-        None => Vec::new(),
-    };
-    let day_ago = oms_core::now().saturating_sub(86_400);
-    let work: Vec<remote::Record> = remote::records(&manager.store)
-        .into_iter()
-        .filter(|r| {
-            r.place == place
-                && machine.is_none_or(|name| name == r.machine)
-                && (r.live() || r.seen_at >= day_ago)
-        })
-        .collect();
-    let started: BTreeSet<String> = work.iter().map(|r| r.machine.clone()).collect();
-    let mut all = machines::list(&manager.store, &cfg, Some(&project), &started, cwd_path).await;
-    if let Some(name) = machine {
-        all.retain(|m| m.name == name);
-    }
-    let rows: Vec<machines::Row<'_>> = work
-        .iter()
-        .map(|r| machines::row(&manager.store, r, &all))
-        .collect();
-    let here = machines::here(&cfg, &project).filter(|_| machine.is_none());
-    let text = machines::text(&all, &detail, &rows, here);
-    Ok(json!({"machines": all, "work": rows, "text": text, "again_secs": null}))
 }
 
 /// Return one schedule and all of its fires.

@@ -942,49 +942,7 @@ impl Server {
             }
             "machines.status" => {
                 let p: Looked = parse(params)?;
-                let (store, cfg, cwd) = (
-                    &manager.store,
-                    &manager.machine_config()?,
-                    Path::new(&p.cwd),
-                );
-                if cfg.machines.is_empty() && manager.cfg.machines.is_empty() && p.machine.is_none()
-                {
-                    return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
-                }
-                let (project, place) = project_place(cwd).await;
-                let one = p.machine.as_deref();
-                let detail = match one {
-                    Some(name) => machines::detail(store, cfg, name, cwd).await?,
-                    None => Vec::new(),
-                };
-                let same_results = cfg.results(&project) == manager.cfg.results(&project);
-                let recovery = |r: &remote::Record| {
-                    same_results
-                        && cfg.machines.get(&r.machine).is_some_and(|machine| {
-                            manager.cfg.machines.get(&r.machine) == Some(machine)
-                                && remote::Link::new(store, &r.machine, machine).holds(r)
-                        })
-                };
-                let (work, again) =
-                    remote::work(store, cfg, recovery, cwd, &place, one, p.refresh).await;
-                let started = work.iter().map(|r| r.machine.clone()).collect();
-                let mut all = machines::list(store, cfg, Some(&project), &started, cwd).await;
-                if let Some(name) = one {
-                    all.retain(|m| m.name == name);
-                }
-                let rows: Vec<_> = work
-                    .iter()
-                    .map(|r| machines::Row {
-                        saved_only: !recovery(r),
-                        ..machines::row(store, r, &all)
-                    })
-                    .collect();
-                let here = machines::here(cfg, &project).filter(|_| one.is_none());
-                let mut text = machines::text(&all, &detail, &rows, here);
-                if rows.iter().any(|r| r.saved_only) {
-                    text.push_str("\nAffected runs show saved state only. Check machine identity, limits and result rules before reloading OMS.");
-                }
-                json!({"machines": all, "work": rows, "text": text, "again_secs": again})
+                machines_status(manager, &p.cwd, p.machine.as_deref(), Some(p.refresh)).await?
             }
             "machines.jobs" => {
                 let p: Mine = parse(params)?;
@@ -1075,14 +1033,66 @@ impl Server {
     }
 }
 
-pub async fn project_place(cwd: &Path) -> (String, String) {
-    workspace::project(cwd)
+/// MCP reads saved runs only (None). Only Pi may drive automatic recovery.
+pub async fn machines_status(
+    manager: &Manager,
+    cwd: &str,
+    one: Option<&str>,
+    follow: Option<bool>,
+) -> Result<Value> {
+    let (store, cfg, cwd) = (&manager.store, &manager.machine_config()?, Path::new(cwd));
+    if cfg.machines.is_empty() && manager.cfg.machines.is_empty() && one.is_none() {
+        return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
+    }
+    let (project, place) = workspace::project(cwd)
         .await
         .map(|(name, common)| {
             let place = remote::place(&name, &common);
             (name, place)
         })
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let detail = match one {
+        Some(name) => machines::detail(store, cfg, name, cwd).await?,
+        None => Vec::new(),
+    };
+    let same_results = cfg.results(&project) == manager.cfg.results(&project);
+    let recovery = |r: &remote::Record| {
+        same_results
+            && cfg.machines.get(&r.machine).is_some_and(|machine| {
+                manager.cfg.machines.get(&r.machine) == Some(machine)
+                    && remote::Link::new(store, &r.machine, machine).holds(r)
+            })
+    };
+    let (work, again) = if let Some(refresh) = follow {
+        remote::work(store, cfg, recovery, cwd, &place, one, refresh).await
+    } else {
+        let day_ago = crate::now().saturating_sub(cluster::DAY);
+        let mut saved = remote::records(store);
+        saved.retain(|r| {
+            r.place == place
+                && one.is_none_or(|name| name == r.machine)
+                && (r.live() || r.seen_at >= day_ago)
+        });
+        (saved, None)
+    };
+    let started = work.iter().map(|r| r.machine.clone()).collect();
+    let mut all = machines::list(store, cfg, Some(&project), &started, cwd).await;
+    if let Some(name) = one {
+        all.retain(|m| m.name == name);
+    }
+    let rows: Vec<_> = work
+        .iter()
+        .map(|r| machines::Row {
+            saved_only: follow.is_some() && !recovery(r),
+            ..machines::row(store, r, &all)
+        })
+        .collect();
+    let here = machines::here(cfg, &project).filter(|_| one.is_none());
+    let mut text = machines::text(&all, &detail, &rows, here);
+    if rows.iter().any(|r| r.saved_only) {
+        text.push_str("\nAffected runs show saved state only. Check machine identity, limits and result rules before reloading OMS.");
+    }
+    Ok(json!({"machines": all, "work": rows, "text": text, "again_secs": again}))
 }
 
 /// Keep the full structured result. Only the unfiltered model overview is short.

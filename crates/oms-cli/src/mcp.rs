@@ -574,8 +574,7 @@ impl Server {
             "machines" => {
                 let cwd = default_cwd(args)?;
                 let machine = opt_str(args, "machine");
-                let refresh = opt_bool(args, "refresh").unwrap_or(false);
-                ai::machines_status(manager, &cwd, machine.as_deref(), refresh).await
+                rpc::machines_status(manager, &cwd, machine.as_deref(), None).await
             }
             "jobs" => {
                 let machine = opt_str(args, "machine");
