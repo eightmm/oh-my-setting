@@ -1931,8 +1931,8 @@ dialog::backdrop { background: rgb(0 0 0 / .32); }
 .quick-head button { display: grid; place-items: center; width: 40px; }
 .quick-head input { min-width: 0; flex: 1; color: var(--ink); font-size: var(--head); }
 .quick-head input:focus-visible { outline: none; } /* the whole dialog is this field */
-.jump-filters { display: flex; flex-wrap: wrap; gap: 5px; padding: 10px 12px; border-bottom: 1px solid var(--line); }
-.jump-filters button { display: inline-flex; gap: 5px; align-items: center; min-height: 32px; font-size: var(--note); border-radius: var(--r-xl); padding: 4px 12px; background: var(--raise); border: 1px solid transparent; }
+.jump-filters { display: flex; gap: 5px; padding: 10px 12px; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+.jump-filters button { flex: none; white-space: nowrap; display: inline-flex; gap: 5px; align-items: center; min-height: 32px; font-size: var(--note); border-radius: var(--r-xl); padding: 4px 12px; background: var(--raise); border: 1px solid transparent; }
 .jump-filters small { font: var(--cap) var(--mono); color: var(--dim); }
 .jump-filters button[aria-pressed=true] { background: var(--mine); border-color: var(--accent); color: var(--accent); }
 .jump-notice { display: block; padding: 6px 14px; color: var(--warn); }
@@ -2185,6 +2185,8 @@ kbd { border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent); border-
   .head .link { flex: none; }
   .head .link :is(.state > span, .quiet) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .talk > .top { padding: 0 8px 0 50px; gap: 6px; }
+  /* The menu beside the title splits too. */
+  .talk > .top .open-split { display: none; }
   .model-pick .icon { display: none; }
   .top > .model-pick { grid-template-columns: minmax(0, 1fr); max-width: min(100px, 35%); }
   .talk .top h1:not(:empty) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; font-size: var(--body); line-height: calc(17rem / 14); }

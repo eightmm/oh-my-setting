@@ -2582,7 +2582,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           ["file", "Project files", desk.tr("Browse and edit files", "파일 탐색 및 편집")], ["reset", "Pi history", desk.tr("Search saved Pi messages")]])
           choices.push([glyph, label, () => openStudio(label), hint]);
       }
-      return choices;
+      return matchMedia("(pointer: coarse)").matches ? choices.map(([glyph, label, go, hint]) => [glyph, label, go, hint.replace(/ · Ctrl\/⌘.*$/, "")]) : choices;
     },
     sessionAction,
     toggleTerminal() {
@@ -2670,7 +2670,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           (left || retained) && h("div.tools", null,
             left && button(retained ? desk.tr("Copy text only to project", "프로젝트에 글만 복사") : desk.tr("Take your words to the project", "프로젝트로 초안 이동"), () => bring(id, left, draw), !!box.adding || !!box.way),
             retained && button(desk.tr("Manage drafts", "초안 관리"), () => manageDrafts(draw, desk.tr("Review your drafts.", "보관 중인 초안을 확인하세요.")), !!box.adding || !!box.way)),
-          row && !list.size && !error && h("div.empty-chat", null, icon("scout"), h("h2", null, desk.tr("Nothing has been said yet.", "새 대화를 시작하세요")), h("div.tools", null, writable() && button(desk.tr("Templates"), () => desk.shelf(box, true)), button(desk.tr("Conversation tools"), workspace)))),
+          row && !list.size && !error && row.state !== "asking" && h("div.empty-chat", null, icon("scout"), h("h2", null, desk.tr("Nothing has been said yet.", "새 대화를 시작하세요")), h("div.tools", null, writable() && button(desk.tr("Templates"), () => desk.shelf(box, true)), button(desk.tr("Conversation tools"), workspace)))),
         composer), split && h("div", { "data-key": "split", "data-slot": "split" }), codeVisible && h("section.code-dock", { "data-key": "code-dock" }, h("div.tools", null, h("b", null, dock.path), button(desk.tr("Close"), () => { dock = null; draw(); })), h("div", { "data-slot": "code" })), !split && aside);
     },
     /// At the end, where that is followed.
