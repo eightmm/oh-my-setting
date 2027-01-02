@@ -910,6 +910,47 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 	} };
 }
 
+const retry = `export function delayMs(attempt, base = 100, cap = 1000) {
+  if (!Number.isInteger(attempt) || attempt < 1) throw new RangeError('attempt');
+  return Math.min(cap, base * 2 ** (attempt - 1));
+}\n`;
+oracles.v09 = {
+	may: /^src\/retry\.mjs$/,
+	check: gives(`import {delayMs as d} from './src/retry.mjs';
+		const err = a => { try { d(a); return 'ok'; } catch (e) { return e.name; } };
+		out([d(1),d(2),d(5),d(3,50,150),d(1,250,90),d(3,7,100),err(0),err(1.5),err(-1),err('2')]);`,
+		[100,200,1000,150,90,28,...Array(4).fill("RangeError")]),
+	right: { files: { "src/retry.mjs": retry } },
+	wrong: {
+		"no validation": { files: { "src/retry.mjs": swap("2 ** attempt", "2 ** (attempt - 1)") } },
+		"no cap": { files: { "src/retry.mjs": retry.replace("Math.min(cap, ", "(") } },
+	},
+};
+const quota = { "src/quota.mjs": swap("used / limit", "limit === 0 ? 0 : Math.min(1, used / limit)") };
+const windowFix = { "src/window.mjs": swap("ts <= end", "ts < end") };
+const labels = { "src/labels.mjs": `export function dedupeLabels(items) {
+  const seen = new Set(), out = [];
+  for (const raw of items) {
+    const s = raw.trim(), k = s.toLowerCase();
+    if (s && !seen.has(k)) { seen.add(k); out.push(s); }
+  }
+  return out;
+}\n` };
+oracles.v10 = {
+	may: /^src\/(quota|window|labels)\.mjs$/,
+	check: independent({
+		quota: gives("import {usedRatio as u} from './src/quota.mjs'; out([u(5,0),u(0,0),u(3,10),u(15,10),u(0,10)]);", [0,0,0.3,1,0]),
+		window: gives("import {inWindow as w} from './src/window.mjs'; out([w(10,10,20),w(20,10,20),w(19,10,20),w(10,10,10),w(15,20,10),w(9,10,20)]);", [true,false,true,false,false,false]),
+		labels: gives(`import {dedupeLabels as d} from './src/labels.mjs'; out([d(['  Zoo ', '', 'zoo', '  ', 'Beta', 'BETA ', 'gamma']), d([' b ', 'B', ' b c ', 'b C']), d([])]);`, [["Zoo","Beta","gamma"],["b","b c"],[]]),
+	}, name => `contract:${name}`),
+	right: { files: { ...quota, ...windowFix, ...labels } },
+	wrong: {
+		"misses labels": { files: { ...quota, ...windowFix } },
+		"misses window": { files: { ...quota, ...labels } },
+		"misses quota": { files: { ...windowFix, ...labels } },
+	},
+};
+
 const settlement = {
 	"packages/usage/index.mjs":`export function charges(events) {
  const totals = new Map();

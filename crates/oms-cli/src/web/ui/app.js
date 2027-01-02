@@ -823,7 +823,7 @@ function frame() {
       text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": tr(`${over.inbox_total} waiting`, `결정 필요 ${over.inbox_total}건`) }, over.inbox_total) : null)));
   if (whole) projects.prepend(links("div.pages"));
   const find = h("button.quick-open", { type: "button", onclick: jump, title: `${tr("Quick switch")} · Ctrl/⌘ K`, "aria-label": tr("Quick switch"), "aria-keyshortcuts": "Control+k Meta+k" },
-    icon("search"), !collapsed && h("span", null, tr("Quick switch")), !collapsed && !compact.matches && h("kbd", null, "Ctrl / ⌘ K"));
+    icon("search"), !collapsed && h("span", null, tr("Quick switch")), !collapsed && !compact.matches && h("kbd", null, /^Mac/.test(navigator.platform) ? "⌘K" : "Ctrl K"));
   if (compact.matches) projects.prepend(find);
   return [
     h("div.side", { id: "side-nav" },
@@ -848,7 +848,7 @@ function frame() {
       !compact.matches && find,
       links("nav.links", { "aria-label": tr("Main", "주 메뉴") }),
       projects,
-      h("details.menu", null, h("summary", { "aria-label": tr("Settings"), title: collapsed ? tr("Settings") : null }, icon("more"), h("span", null, tr("Settings"))),
+      h("details.menu", null, h("summary", { "aria-label": tr("Settings"), title: collapsed ? tr("Settings") : null }, icon("adjust"), h("span", null, tr("Settings"))),
         h("div.tail", null,
           h("label", null, h("span", null, tr("Theme")), h("select", { "aria-label": tr("Theme"), onchange: (e) => setTheme(e.target.value) },
             [["system", "As the device"], ["light", "Light"], ["dark", "Dark"]].map(([t, word]) => h("option", { value: t, selected: t === theme() }, tr(word))))),
@@ -1177,7 +1177,7 @@ function help(event) {
     ["Ctrl/⌘ Shift F", "Find a message", "대화 내용 검색"], ["Ctrl/⌘ /", "Find tools and bookmarks", "도구와 북마크 찾기"],
     ["Ctrl + `", "Toggle terminal", "터미널 열기·닫기"],
   ]);
-  keys.replaceChildren(h("div.desk-title", null, h("h2", { id: "keys-title" }, tr("Keys")), tool("Close", () => keys.close())),
+  keys.replaceChildren(h("div.desk-title", null, h("h2", { id: "keys-title" }, tr("Keys")), h("button.sheet-close", { type: "button", "aria-label": tr("Close"), onclick: () => keys.close() }, icon("close"))),
     ...(here[0] === "run" ? worker : chat),
     ...group(tr("Navigation", "이동"), [["Ctrl/⌘ K", "Quick switch"], ["g b", "Previous conversation", "이전 대화"],
       ['g 1–6', 'Select split chat', '분할 대화 선택'], ...LINKS.map(([, text, k]) => [`g ${k}`, text]), ["/", "Search here (chat, files, output or list)", "현재 대화·파일·출력·목록 검색"], ["j / k", "Next / previous row", "다음 / 이전 행"],

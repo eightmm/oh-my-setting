@@ -346,6 +346,13 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.deepEqual(declared.sort(), ["oms_status", "tool_search"]);
 		assert.match(requests[0].messages[0].content, /oms_agents \(delegate, review, follow up by id\)/);
 		assert.match(JSON.stringify(requests[1].tools), /reuse id \+ only the correction/);
+		// Pi echoes the first line in the search result. The contract belongs in the schema only.
+		const discovered = JSON.stringify(requests[1].messages.filter((m: Request) => m.role === "tool"));
+		assert.match(discovered, /oms_agents: Delegate a whole change/);
+		assert.doesNotMatch(discovered, /reuse id \+ only the correction|Patches that fit together|keep pins/);
+		assert.match(JSON.stringify(requests[1].tools), /Patches that fit together/);
+		assert.match(JSON.stringify(requests[2].tools), /after_condition/);
+		assert.doesNotMatch(JSON.stringify(requests[2].messages.filter((m: Request) => m.role === "tool")), /after_condition/);
 		// A read-only ask was sent with a file count and a made-up subscription flag.
 		const fields = requests[1].tools.find((t: Request) => t.function.name === "oms_agents").function.parameters.properties;
 		assert.match(fields.files.description, /result.*page/i);
@@ -366,7 +373,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 2_050, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 1_750, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes \([^\n]*not in Git\)[^\n]*oms_handoff \([^\n]*context is nearly full\), oms_memory \([^\n]*asking again\), oms_team \([^\n]*\), oms_schedule \([^\n]*on an event\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -445,6 +452,8 @@ test("a deferred exact OMS name narrows only the default of Pi's built-in search
 	const base = ["oms_status"];
 	try {
 		assert.deepEqual((await search("oms_agents")).tools, ["oms_agents", "oms_status"]);
+		const description = () => requests.at(-1).tools.find((t: Request) => t.function.name === "tool_search").function.description;
+		assert.match(description(), /MCP/);
 		assert.deepEqual((await search("oms_changes")).tools, [...base, "oms_changes"].sort());
 		// A limit the model gave, and any other query, stay as they are.
 		assert.equal((await search("oms_changes", 3)).tools.length, base.length + 3);
@@ -456,6 +465,7 @@ test("a deferred exact OMS name narrows only the default of Pi's built-in search
 		// Under the same name, another search gets its input as the model wrote it.
 		session = start(r.repo, "--model", "local/local", "-e", own, "-e", external);
 		for (const query of ["oms_changes", "oms_agents"]) assert.equal((await search(query)).text, JSON.stringify(`own ${JSON.stringify({ query })}`));
+		assert.equal(description(), "s");
 	} finally {
 		await session.stop();
 		close();

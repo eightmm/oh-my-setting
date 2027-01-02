@@ -627,27 +627,37 @@ impl Manager {
         }
     }
 
-    /// Fill the first place on each equally ranked plan before taking a
-    /// second one. Claim the actual slots here, not a racy count of live runs.
+    /// Exhaust better bands first. Within each tie, spread by slot number.
+    /// Claim the actual slots here, not a racy count of live runs.
     fn spread(&self, plan: &mut crate::routing::Plan) -> Result<Place> {
         let limits = &self.cfg.limits;
         let Some(any) = self.store.slot("all", limits.max_global_workers)? else {
             return Ok(Place::Full);
         };
-        for slot in 0..limits.max_provider_workers.clamp(1, 64) {
-            for i in 0..plan.peers {
-                let Some(own) = self.store.slot_at(&plan.choices[i].provider, slot)? else {
-                    continue;
-                };
-                if i != 0 {
-                    let first = plan.choices[0].provider.clone();
-                    plan.choices[..=i].rotate_right(1);
-                    plan.choices[0].reasons.push(format!(
-                        "parallel: {first} already in use; equal-ranked plan with a free place"
-                    ));
-                }
-                return Ok(Place::Taken(vec![any, own]));
+        let mut start = 0;
+        for end in plan.parallel.into_iter().chain([plan.peers]) {
+            if end == start {
+                continue;
             }
+            for slot in 0..limits.max_provider_workers.clamp(1, 64) {
+                for i in start..end {
+                    let Some(own) = self.store.slot_at(&plan.choices[i].provider, slot)? else {
+                        continue;
+                    };
+                    if i != 0 {
+                        let first = &plan.choices[0].provider;
+                        let why = if start == 0 {
+                            format!("parallel: {first} in use; free place on an equal plan")
+                        } else {
+                            format!("parallel: preferred places including {first} full")
+                        };
+                        plan.choices[..=i].rotate_right(1);
+                        plan.choices[0].reasons.push(why);
+                    }
+                    return Ok(Place::Taken(vec![any, own]));
+                }
+            }
+            start = end;
         }
         Ok(Place::Full)
     }

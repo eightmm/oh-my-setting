@@ -668,7 +668,10 @@ const evidence28d = (e: RouteEvidence | null | undefined): string => {
 		parts.push(`${e.adopted.yes}/${e.adopted.of} adopted`);
 		if (e.confidence_percent !== undefined) parts.push(`sample weight ${e.confidence_percent}%`);
 	}
-	if (e.partial > 0) parts.push(`${e.partial} partial`);
+	if (e.partial_or_replaced?.yes) parts.push(`${e.partial_or_replaced.yes}/${e.partial_or_replaced.of} partial or superseded`);
+	else if (e.partial > 0) parts.push(`${e.partial} partial`);
+	if (e.verified?.of) parts.push(`${e.verified.yes}/${e.verified.of} checks passed`);
+	if (e.fell_back) parts.push(`${e.fell_back} after fallback`);
 	if (typeof e.median_secs === "number") parts.push(`median ${e.median_secs}s`);
 	return `28d ${e.scope ?? ""}: ${parts.join(", ")}`;
 };
@@ -764,7 +767,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_machines",
 		label: "OMS machines",
 		description:
-			"Read only. machines: hosts/runs. clusters: Slurm jobs/fit. machine+log: job ID or 'running' for live stdout/stderr. " +
+			"Read only. machines: hosts/runs. clusters: Slurm jobs/fit.\nmachine+log: job ID or 'running' for live stdout/stderr. " +
 			"GPU kinds comma ordered; data SET@VERSION. command: exact history line, no secrets.",
 		outputSchema: Type.Object({
 			text: Type.String(),

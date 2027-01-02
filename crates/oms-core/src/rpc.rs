@@ -14,7 +14,7 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Map, Value, json};
 use std::{path::Path, sync::Arc};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{Semaphore, mpsc},
 };
 
@@ -340,7 +340,7 @@ impl From<Failure> for Fault {
 }
 
 /// A group as clients see it, its runs as `view` shows them.
-fn report(report: &Report) -> Value {
+pub fn report(report: &Report) -> Value {
     let mut group = serde_json::to_value(&report.group).unwrap_or_default();
     if let Some(map) = group.as_object_mut() {
         map.remove("owner");
@@ -423,10 +423,73 @@ fn notification(notice: Notice) -> Value {
     json!({"jsonrpc": "2.0", "method": method, "params": params})
 }
 
+/// Newline-delimited JSON shared by the two stdio protocols. Parse just one
+/// frame before dispatch, so backpressure also bounds the number of parsed rows.
+pub struct Messages<R> {
+    input: BufReader<R>,
+    lines: Lines,
+}
+
+impl<R: AsyncRead + Unpin> Messages<R> {
+    pub fn new(input: R) -> Self {
+        Self {
+            input: BufReader::with_capacity(32 * 1024, input),
+            lines: Lines::default(),
+        }
+    }
+
+    pub async fn next(&mut self) -> Option<std::result::Result<Value, &'static str>> {
+        loop {
+            let mut bytes = self.input.fill_buf().await.ok()?;
+            let len = bytes.len();
+            if len == 0 {
+                return None;
+            }
+            let dropped = self.lines.dropped;
+            let mut row = None;
+            self.lines.one(&mut bytes, &mut |line| {
+                if !line.trim().is_empty() {
+                    row = Some(serde_json::from_str(line).map_err(|_| "parse error"));
+                }
+                true
+            });
+            let consumed = len - bytes.len();
+            self.input.consume(consumed);
+            if self.lines.dropped != dropped {
+                return Some(Err("message too large"));
+            }
+            if row.is_some() {
+                return row;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn frames_handle_fragmented_utf8_and_never_dispatch_an_unterminated_request() {
+    let text = format!(
+        "\n\"{}한글\"\r\nfalse\n{{\"id\":1}}",
+        "a".repeat(32 * 1024 - 3)
+    );
+    let mut messages = Messages::new(text.as_bytes());
+    assert!(
+        messages
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .ends_with("한글")
+    );
+    assert_eq!(messages.next().await, Some(Ok(json!(false))));
+    assert!(messages.next().await.is_none());
+}
+
 /// Serves one client until it disconnects, asks for shutdown or `stop` fires,
 /// then cancels what is still running.
 pub async fn serve(
-    mut input: impl AsyncRead + Unpin,
+    input: impl AsyncRead + Unpin,
     mut output: impl AsyncWrite + Unpin + Send + 'static,
     stop: impl Future<Output = ()>,
 ) -> Result<()> {
@@ -458,75 +521,57 @@ pub async fn serve(
         watching: std::sync::Mutex::default(),
         mail: std::sync::Mutex::default(),
     });
-    let mut lines = Lines::default();
-    let mut chunk = vec![0u8; 32 * 1024];
+    let mut input = Messages::new(input);
     let mut ready = false;
     let read = async {
-        loop {
-            let n = input.read(&mut chunk).await.unwrap_or(0);
-            if n == 0 {
-                return;
-            }
-            let mut rows = Vec::new();
-            let dropped = lines.dropped;
-            lines.push(&chunk[..n], &mut |line| {
-                rows.push(line.to_string());
-                true
-            });
-            if lines.dropped > dropped {
-                server
-                    .reply(Value::Null, error(-32700, "message too large", None))
-                    .await;
-            }
-            for row in rows.iter().filter(|r| !r.trim().is_empty()) {
-                let Ok(row) = serde_json::from_str::<Value>(row) else {
-                    server
-                        .reply(Value::Null, error(-32700, "parse error", None))
-                        .await;
+        while let Some(message) = input.next().await {
+            let mut row = match message {
+                Ok(row) => row,
+                Err(reason) => {
+                    server.reply(Value::Null, error(-32700, reason, None)).await;
                     continue;
-                };
-                let id = row.get("id").cloned().unwrap_or_default();
-                let method = row.get("method").and_then(Value::as_str).map(String::from);
-                let params = row.get("params").cloned().unwrap_or_else(|| json!({}));
-                let body = match method.as_deref() {
-                    _ if row.get("jsonrpc") != Some(&json!("2.0")) => {
-                        error(-32600, "expected jsonrpc 2.0", None)
-                    }
-                    None => error(-32600, "missing method", None),
-                    Some("initialize") => {
-                        let out = server.initialize(params).await;
-                        ready |= out.is_ok();
-                        response(out)
-                    }
-                    Some(name) if !METHODS.contains(&name) => {
-                        error(-32601, &format!("unknown method `{name}`"), None)
-                    }
-                    Some("shutdown") => {
-                        server.reply(id, json!({"result": {}})).await;
-                        return;
-                    }
-                    Some(_) if !ready => error(-32600, "call initialize first", None),
-                    // Quick, and the way out when every slot waits for a run.
-                    Some(name @ "agent.cancel") => response(server.call(name, params).await),
-                    Some(name) => {
-                        let Ok(permit) = server.slots.clone().try_acquire_owned() else {
-                            let text = format!("{CONCURRENT} requests are already open");
-                            let busy = Failure::new(FailureKind::LimitReached, text);
-                            server.reply(id, Fault::Failed(busy).body()).await;
-                            continue;
-                        };
-                        let (server, name) = (server.clone(), name.to_string());
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            server
-                                .reply(id, response(server.call(&name, params).await))
-                                .await;
-                        });
+                }
+            };
+            let id = take(&mut row, "id").unwrap_or_default();
+            let params = take(&mut row, "params").unwrap_or_else(|| json!({}));
+            let body = match row.get("method").and_then(Value::as_str) {
+                _ if row.get("jsonrpc") != Some(&json!("2.0")) => {
+                    error(-32600, "expected jsonrpc 2.0", None)
+                }
+                None => error(-32600, "missing method", None),
+                Some("initialize") => {
+                    let out = server.initialize(params).await;
+                    ready |= out.is_ok();
+                    response(out)
+                }
+                Some(name) if !METHODS.contains(&name) => {
+                    error(-32601, &format!("unknown method `{name}`"), None)
+                }
+                Some("shutdown") => {
+                    server.reply(id, json!({"result": {}})).await;
+                    return;
+                }
+                Some(_) if !ready => error(-32600, "call initialize first", None),
+                // Quick, and the way out when every slot waits for a run.
+                Some(name @ "agent.cancel") => response(server.call(name, params).await),
+                Some(name) => {
+                    let Ok(permit) = server.slots.clone().try_acquire_owned() else {
+                        let text = format!("{CONCURRENT} requests are already open");
+                        let busy = Failure::new(FailureKind::LimitReached, text);
+                        server.reply(id, Fault::Failed(busy).body()).await;
                         continue;
-                    }
-                };
-                server.reply(id, body).await;
-            }
+                    };
+                    let (server, name) = (server.clone(), name.to_string());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        server
+                            .reply(id, response(server.call(&name, params).await))
+                            .await;
+                    });
+                    continue;
+                }
+            };
+            server.reply(id, body).await;
         }
     };
     // Raced as a whole: not even a reply to a stuck client may delay a stop.
@@ -1052,33 +1097,51 @@ impl Server {
     }
 }
 
+pub async fn recall(
+    manager: &Manager,
+    cwd: &str,
+    query: Option<String>,
+    prefer: Option<String>,
+    obsolete: bool,
+    most: usize,
+) -> Result<Value> {
+    let fill = prefer.is_some();
+    let query = prefer.or(query);
+    let mut notes = in_memory(manager, cwd, move |store, place| {
+        memory::ranked(store, place, query.as_deref(), obsolete, fill)
+    })
+    .await?;
+    memory::recheck(Path::new(cwd), &mut notes, fill && !obsolete).await;
+    let (scores, mut found): (Vec<_>, Vec<_>) = notes.into_iter().unzip();
+    let now = crate::now();
+    let text = memory::lines_at(&found, most, NOTES, now);
+    found.truncate(most);
+    let assessments = found
+        .iter()
+        .zip(scores)
+        .map(|(n, r)| {
+            (
+                n.id.clone(),
+                json!({"confidence": n.confidence(now), "relevance": r}),
+            )
+        })
+        .collect::<serde_json::Map<_, _>>();
+    Ok(json!({"entries": found, "text": text, "assessments": assessments}))
+}
+
 async fn memory_call(manager: &Manager, method: &str, mut params: Value) -> RpcResult {
     Ok(match method {
         "memory.recall" => {
             let p: Recall = parse(params)?;
-            let fill = p.prefer.is_some();
-            let query = p.prefer.or(p.query);
-            let mut notes = in_memory(manager, &p.cwd, move |store, place| {
-                memory::ranked(store, place, query.as_deref(), p.obsolete, fill)
-            })
-            .await?;
-            memory::recheck(Path::new(&p.cwd), &mut notes, fill && !p.obsolete).await;
-            let (scores, mut found): (Vec<_>, Vec<_>) = notes.into_iter().unzip();
-            let most = p.limit.unwrap_or(200);
-            let now = crate::now();
-            let text = memory::lines_at(&found, most, NOTES, now);
-            found.truncate(most);
-            let assessments = found
-                .iter()
-                .zip(scores)
-                .map(|(n, r)| {
-                    (
-                        n.id.clone(),
-                        json!({"confidence": n.confidence(now), "relevance": r}),
-                    )
-                })
-                .collect::<serde_json::Map<_, _>>();
-            json!({"entries": found, "text": text, "assessments": assessments})
+            recall(
+                manager,
+                &p.cwd,
+                p.query,
+                p.prefer,
+                p.obsolete,
+                p.limit.unwrap_or(200),
+            )
+            .await?
         }
         "memory.save" => {
             // Keep Save's strict unknown-field check: the caller cannot supply a commit.
@@ -1097,34 +1160,46 @@ async fn memory_call(manager: &Manager, method: &str, mut params: Value) -> RpcR
                     ));
                 }
             };
-            let note: memory::Save = parse(params)?;
-            let path = std::path::PathBuf::from(&cwd);
-            let (entry, known, similar) = in_memory(manager, &cwd, move |store, place| {
-                let run = citation
-                    .map(|(id, session)| memory::citation(store, &path, &session, &id))
-                    .transpose()?;
-                let (entry, known) = memory::save_with_run(store, place, note, run.as_ref())?;
-                // Only a hint: a note that was kept is never reported as failed.
-                let similar = if known {
-                    vec![]
-                } else {
-                    memory::similar(store, place, &entry).unwrap_or_default()
-                };
-                Ok((entry, known, similar))
-            })
-            .await?;
-            json!({"entry": entry, "known": known, "similar": similar})
+            save_note(manager, &cwd, parse(params)?, citation).await?
         }
         "memory.forget" => {
             let p: Forget = parse(params)?;
-            let entry = in_memory(manager, &p.cwd, move |store, place| {
-                memory::forget(store, place, &p.id, p.delete)
-            })
-            .await?;
-            json!({"entry": entry})
+            forget_note(manager, &p.cwd, p.id, p.delete).await?
         }
         _ => unreachable!(),
     })
+}
+
+pub async fn save_note(
+    manager: &Manager,
+    cwd: &str,
+    note: memory::Save,
+    citation: Option<(String, String)>,
+) -> Result<Value> {
+    let path = std::path::PathBuf::from(cwd);
+    let (entry, known, similar) = in_memory(manager, cwd, move |store, place| {
+        let run = citation
+            .map(|(id, session)| memory::citation(store, &path, &session, &id))
+            .transpose()?;
+        let (entry, known) = memory::save_with_run(store, place, note, run.as_ref())?;
+        // Only a hint: a note that was kept is never reported as failed.
+        let similar = if known {
+            vec![]
+        } else {
+            memory::similar(store, place, &entry).unwrap_or_default()
+        };
+        Ok((entry, known, similar))
+    })
+    .await?;
+    Ok(json!({"entry": entry, "known": known, "similar": similar}))
+}
+
+pub async fn forget_note(manager: &Manager, cwd: &str, id: String, delete: bool) -> Result<Value> {
+    let entry = in_memory(manager, cwd, move |store, place| {
+        memory::forget(store, place, &id, delete)
+    })
+    .await?;
+    Ok(json!({"entry": entry}))
 }
 
 impl Server {
@@ -1159,8 +1234,8 @@ impl Server {
             let timer = with_store(manager, |s| Ok(schedule::timer(s))).await?;
             return Ok(json!({"schedules": all, "timer": timer}));
         }
-        let now = crate::now();
         if params.get("id").is_some() {
+            let now = crate::now();
             let ch: schedule::Change = parse(params)?;
             self.client.check_receipt(&ch)?;
             let s = with_store(manager, move |s| {
@@ -1176,77 +1251,7 @@ impl Server {
             }
             return Ok(json!({"schedule": s, "needs_approval": false, "digest": null}));
         }
-        let add: schedule::Add = parse(params)?;
-        let immediate = add.in_minutes == Some(0);
-        let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
-        let mut facts = schedule::Facts::default();
-        if let Some(run) = &add.after_run {
-            let source = manager
-                .store
-                .load(run)
-                .map_err(|_| Failure::invalid(format!("no run `{run}` to wait for")))?;
-            if add.after_condition == Some(schedule::RunOn::ArtifactsVerified)
-                && source.remote.is_none_or(|r| r.required.is_empty())
-            {
-                return Err(Failure::invalid(
-                    "artifacts_verified needs a remote run with required results",
-                )
-                .into());
-            }
-        }
-        if let Some(event) = &add.watch {
-            schedule::validate_watch(manager, Path::new(&add.cwd), event)?;
-        }
-        if add.ci.is_some() {
-            let here = github::here(Path::new(&add.cwd)).await?;
-            let here = here
-                .ok_or_else(|| Failure::invalid("no commit here that Git would push to GitHub"))?;
-            facts.commit = Some(here.commit);
-        }
-        let (approved, dry_run, given) = (add.approved, add.dry_run, add.digest.clone());
-        let planned =
-            blocking(move || schedule::plan(add, facts, now, &schedule::local_offset)).await?;
-        let needs = planned.needs_approval();
-        let digest = schedule::digest(&request, &planned);
-        if dry_run {
-            let digest = if needs {
-                self.client.preview(&planned.id, &digest)?
-            } else {
-                digest
-            };
-            return Ok(json!({"schedule": planned, "needs_approval": needs, "digest": digest}));
-        }
-        let (s, receipt) = if needs && approved {
-            let given = given.ok_or_else(|| Failure::invalid("missing schedule confirmation"))?;
-            let client = self.client.clone();
-            with_store(manager, move |s| {
-                Ok((client.confirm(s, planned, &given, &digest)?, given))
-            })
-            .await?
-        } else {
-            (
-                with_store(manager, move |s| schedule::add(s, planned, false)).await?,
-                digest,
-            )
-        };
-        let mut result = json!({"schedule": s, "needs_approval": needs, "digest": receipt});
-        if immediate {
-            // The book is the receipt. Do not depend on a later schedule.list or
-            // an open stdio client to start the one-shot tick. Its lock and the
-            // per-fire claim also cover a concurrent timer or a lost reply.
-            if s.state == schedule::State::Active
-                && let Err(e) = schedule::hand_over()
-            {
-                result["note"] = json!(format!(
-                    "Saved, but could not launch the tick: {e}. Check this schedule, do not submit again."
-                ));
-            }
-        } else if s.state == schedule::State::Active
-            && matches!(s.action, schedule::Do::Agent { .. })
-        {
-            with_store(manager, |s| Ok(schedule::arm(s))).await?;
-        }
-        Ok(result)
+        Ok(schedule::create(manager, parse(params)?, Some(&self.client)).await?)
     }
 }
 

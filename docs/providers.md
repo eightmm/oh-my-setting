@@ -905,7 +905,9 @@ quota pressure, task evidence or explicit choices.
 For **parallel unnamed workers**, the above order is the starting order, not a
 reservation. Among equally ranked subscription choices at the front of that
 list, OMS tries the first worker slot on each account before taking a second,
-then the second before a third. It uses the same slot locks across Core processes
+then the second before a third. A lower priority for quota, service sharing or
+observed speed is not a tie: OMS tries those slots only when the preferred ones
+are full. A preview names only the leading tie. OMS uses the same slot locks across Core processes
 and records `parallel` in the run's reasons when this changes the choice. This
 is placement, not a failed attempt. A preview reserves nothing. A single worker
 still starts with the highest-ranked eligible account; no extra worker is

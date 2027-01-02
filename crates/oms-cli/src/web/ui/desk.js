@@ -82,10 +82,10 @@ export function sheet(title, ...children) {
     if (!dialog.open) { dialog.oncancel = dialog.unsaved = null; dialog.replaceChildren(); }
   };
   dialog.replaceChildren(h("div.desk-title", null, h("h2", { id: "desk-title" }, tr(title)),
-    h("button", { type: "button", "aria-label": tr("Close"), onclick: () => {
+    h("button.sheet-close", { type: "button", "aria-label": tr("Close"), onclick: () => {
       if (dialog.dispatchEvent(new Event("cancel", { cancelable: true }))) dialog.close();
     } }, icon("close"))), ...children.flat().filter(Boolean));
-  dialog.dataset.holds = children.flat().find((c) => c?.matches?.(".toolbox, .large-draft"))?.classList[0] ?? "";
+  dialog.dataset.holds = children.flat().find((c) => c?.matches?.(".toolbox, .large-draft, .plan-sheet"))?.classList[0] ?? "";
   if (!dialog.open) dialog.showModal();
   else if (document.activeElement === document.body) dialog.querySelector("button").focus(); // as in one that opens
   dialog.scrollTop = 0;

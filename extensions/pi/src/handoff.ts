@@ -104,7 +104,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 		name: "oms_handoff",
 		label: "OMS handoff",
 		description:
-			"Go on in a new session from your brief, on this or another model; fresh=false only switches the model of this session. " +
+			"Go on in a new session from your brief, on this or another model.\nfresh=false only switches the model of this session. " +
 			"Only when the user asked or agreed; propose it when the context is nearly full. " +
 			"The brief must stand alone; OMS adds Git state and running agents. Call it last and alone.",
 		parameters: Type.Object({

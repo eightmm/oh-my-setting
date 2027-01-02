@@ -118,9 +118,9 @@ A lost confirmation is not replayed. Check the project's runs if the outcome is 
 
 ## What Overview shows
 
-First what waits for you, then how much is left in each plan: a card for each login, a line for
-each of its windows, with the time until it resets. A card says when it was read once that is
-over half an hour ago. These are saved observations, not a guarantee that a request will run. A
+First a panel of how much is left in each plan: a ring for each login with the window that has the
+least left, and a line for each of its windows with the time until it resets. On a phone only the
+rings show; tap one for its windows. A login says when it was read once that is over half an hour ago. These are saved observations, not a guarantee that a request will run. A
 window that reset is unknown, not full. A reading without a reset expires after an hour. A login
 that reports no usable limits is named without a fabricated balance.
 
@@ -129,13 +129,15 @@ the page rereads saved data within a minute. The server uses the logins configur
 Overview, Plans and **Usage** show the same saved allowances. Changing the reporting period
 or grouping in Usage does not change those balances. **Recorded plan readings** lists the last
 recorded percentage used for each window in the selected period. It is not a current balance:
-unchanged readings can be omitted and a window may since have reset. The ring shows how many recorded worker runs ended in the
-last seven days, grouped by provider. This includes failures and cancellations. The slices are not
-shares of spend, tokens or plan limits. Open the ring for the full Usage table. The token totals
+unchanged readings can be omitted and a window may since have reset.
+
+The bar under the plans shows how many recorded worker runs ended in the last seven days, grouped
+by provider. This includes failures and cancellations. Its parts are not
+shares of spend, tokens or plan limits. Open the bar for the full Usage table. The token totals
 exclude the main Pi conversation. Cache reads are part of input, not added to it. “At least” is a
 lower bound where reports are incomplete.
 
-Under it stand the decisions, Today, the picture of what runs where, and the projects. The first
+Under the panel stand the decisions, Today, the picture of what runs where, and the projects. The first
 line also counts the conversations in which Pi asks you something or works; the questions
 lead to the first of them. Beside
 them stands how much of each computer is in use, and what is out of service there.

@@ -2910,7 +2910,7 @@ test("the overview leads with every saved plan and a week of worker usage, even 
     const [chart] = page.find("week-chart");
     assert.deepEqual(of("dd", chart).map((el) => el.textContent), ["at least 1,250", "at least 250", "at least 50"]);
     assert.deepEqual(of("li", chart).map((el) => el.textContent), ["first3", "second1"]);
-    assert.deepEqual(of("circle", chart).map((el) => [el.pathLength, el["stroke-dasharray"], Number(el["stroke-dashoffset"]) || 0]), [[4, "3 4", 0], [4, "1 4", -3]]);
+    assert.deepEqual(of("rect", chart).map((el) => [el.x, el.width]), [[0, 3], [3, 1]]);
     assert.deepEqual(asked.filter((p) => p.startsWith("/usage")), ["/usage?days=7&by=provider&plans=1"]);
     if (readings.length) {
       assert.deepEqual(page.find("login").map((n) => n.find("window").length), [2, 1, 1]);

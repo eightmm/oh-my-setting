@@ -86,6 +86,7 @@ export class CoreError extends Error {
 interface Pending {
 	resolve(value: unknown): void;
 	reject(error: Error): void;
+	observation?: { key: string; reply: Promise<unknown> };
 }
 
 interface Connection {
@@ -203,7 +204,17 @@ export class Core {
 		if (this.closed) throw new CoreError("the session is closing", "cancelled");
 		this.connecting ??= this.connect();
 		const connection = await this.connecting;
-		return (await this.send(connection, method, params)) as Methods[M][1];
+		// Adjacent UI observations can share an in-flight read, never a settled
+		// result. Refresh, a notice or any other call breaks the chain.
+		const key = method === "providers.list" && !(params as Methods["providers.list"][0]).refresh
+			? JSON.stringify(params) : undefined;
+		const id = this.next;
+		const last = key && connection.pending.get(id - 1)?.observation;
+		if (last && last.key === key) return await last.reply as Methods[M][1];
+		const reply = this.send(connection, method, params);
+		const pending = key && connection.pending.get(id);
+		if (key && pending) pending.observation = { key, reply };
+		return await reply as Methods[M][1];
 	}
 
 	/** Why no core answers, if that is so. */
@@ -374,6 +385,8 @@ export class Core {
 			return; // Not protocol; a later reply still resolves.
 		}
 		if (row.method) {
+			const last = pending.get(this.next - 1);
+			if (last) delete last.observation;
 			this.options.onNotice(row as Notice);
 			return;
 		}

@@ -106,6 +106,15 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(summary["cycles"], 1, fault)
         return code, summary["status"], {row["code"] for row in summary["failures"]}
 
+    def test_unobservable_is_neither_a_leak_nor_a_pass(self):
+        for name, fault in [("child_visibility", mock.patch.object(soak.Rig, "owned", return_value={})),
+                            ("pidfd", mock.patch.object(signal, "pidfd_send_signal", side_effect=PermissionError, create=True))]:
+            with self.subTest(name), fault, mock.patch.object(soak, "arguments"), contextlib.redirect_stdout(io.StringIO()) as rows:
+                with mock.patch.object(soak.Rig, "__init__") as setup:
+                    self.assertEqual(soak.main(), 3)
+                    setup.assert_not_called()
+                self.assertEqual(json.loads(rows.getvalue()), dict(type="summary", status="unsupported", code=name, cycles=0))
+
     def test_a_core_without_fault_passes(self):
         self.assertEqual(self.verdict("none"), (0, "passed", set()))
 
