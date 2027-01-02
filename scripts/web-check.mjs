@@ -2995,7 +2995,7 @@ esac
     await page.route('**/projects/*/terminal', r => {
       const { action, ...size } = r.request().postDataJSON(); actions.push(action);
       const pane = size.pane ?? 'd'.repeat(32);
-      if (action === 'resize') { seq++; cols = size.cols; rows = size.rows; }
+      if (action === 'resize') { cols = size.cols; rows = size.rows; }
       return r.fulfill({ json: action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }, { slot: 2, pane:second, seq }] } :
         { result: 'ok', pane, seq, screen: 'demo $', program: 'shell', x: 6, y: 0, cols, rows } });
     });
@@ -4111,7 +4111,7 @@ esac
     const tty = [], pane = 'b'.repeat(32); let seq = 0;
     await page.route('**/projects/*/terminal', route => {
       const data = route.request().postDataJSON(); tty.push(data);
-      if (['type','paste','resize'].includes(data.action)) seq++;
+      if (['type','paste'].includes(data.action)) seq++;
       return route.fulfill({json:{result:'ok',program:'claude',pane,seq,screen:'Claude Code · Working',cols:80,rows:24,x:1,y:1,cursor:true}});
     });
     await page.locator('dialog[open]').getByText('Claude Code',{exact:true}).click();
@@ -4198,7 +4198,7 @@ esac
     await page.route('**/projects/*/terminal', route => {
       const data = route.request().postDataJSON(), program = data.program ?? Object.keys(panes).find(p => panes[p] === data.pane); tty.push({...data, program});
       if (data.action === 'open') open.add(program);
-      if (['type','paste','resize'].includes(data.action)) seq++;
+      if (['type','paste'].includes(data.action)) seq++;
       return route.fulfill({json:{result:'ok',program,pane:panes[program],seq,screen:`Screen of ${program}`,cols:80,rows:24,x:1,y:1,cursor:true}});
     });
     const add = async name => {
@@ -4540,7 +4540,7 @@ esac
     await page.route('**/projects/*/terminal', (route) => {
       const body = route.request().postDataJSON(); terminal.push(body.action);
       const pane = 'b'.repeat(32);
-      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      if (body.action === 'resize') { cols = body.cols; rows = body.rows; }
       return route.fulfill({ json: body.action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }] } :
         { result: 'ok', pane, seq, screen: 'demo $', program: 'shell', x: 6, y: 0, cols, rows } });
     });    await page.route('**/terminal.js*', async (route) => { await sleep(hold); await route.fallback().catch(() => {}); });
@@ -4614,7 +4614,7 @@ esac
     await page.route('**/projects/*/terminal', (route) => {
       const body = route.request().postDataJSON();
       if (body.action === lose) { lost++; return route.abort(); }
-      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      if (body.action === 'resize') { cols = body.cols; rows = body.rows; }
       if (body.action === 'type') { seq++; line += body.data; }
       return route.fulfill({ json: body.action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }] } :
         { result: 'ok', pane, seq, screen: `$ ${line}`, program: 'shell', x: 2 + line.length, y: 0, cols, rows } });
@@ -4668,7 +4668,7 @@ esac
       if (fail && body.action === 'view') { fail--; return route.abort().catch(() => {}); }
       if (body.action === 'shells') return route.fulfill({ json: { result: 'ok', shells: ended ? [] : [{ slot: 1, pane, seq }] } }).catch(() => {});
       if (ended) return route.fulfill({ status: 404, json: { error: { kind: 'not_found', message: 'gone' } } }).catch(() => {});
-      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      if (body.action === 'resize') { cols = body.cols; rows = body.rows; }
       if (body.action === 'type') { seq++; line += body.data; }
       return route.fulfill({ json: { result: 'ok', pane, seq, screen: '$ ', program: 'shell', x: 2, y: 0, cols, rows } }).catch(() => {});
     });
@@ -4753,7 +4753,7 @@ esac
     t.quiet = true;
     await page.route('**/projects/*/terminal', (route) => {
       const body = route.request().postDataJSON();
-      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      if (body.action === 'resize') { cols = body.cols; rows = body.rows; }
       return route.fulfill({ json: body.action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }] }
         : { result: 'ok', pane, seq, screen: '$ ', program: 'shell', x: 2, y: 0, cols, rows } });
     });
@@ -5341,11 +5341,11 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     ok("without a word about another place", !await desk.page.locator(".tty-error").count() && !await phone.page.locator(".tty-error").count());
 
     // What the server refuses goes once when it was busy, and back into the box when another was first.
-    const refuse = (action, status, kind) => desk.page.route("**/terminal", (r) => r.request().postDataJSON().action === action ? desk.page.unroute("**/terminal").then(() => r.fulfill({ status, json: { error: { kind, message: "no" } } })) : r.fallback());
-    desk.quiet = true; await refuse("type", 503, "busy"); await write.fill("sent once"); await write.press("Enter"); await desk.until("it goes after a busy answer", async () => (await seen.innerText()).includes("got: sent once"));
+    let no; await desk.page.route("**/terminal", (r) => { const [action, status, kind] = no ?? []; if (r.request().postDataJSON().action !== action) return r.fallback(); no = null; return r.fulfill({ status, json: { error: { kind, message: "no" } } }); });
+    desk.quiet = true; no = ["type", 503, "busy"]; await write.fill("sent once"); await write.press("Enter"); await desk.until("it goes after a busy answer", async () => (await seen.innerText()).includes("got: sent once"));
     ok("only once", (await seen.innerText()).split("got: sent once").length === 2);
     const enters = () => seen.innerText().then((text) => text.split("got:").length); const before = await enters();
-    await refuse("paste", 409, "moved"); await write.fill("line a\nline b"); await write.press("Enter"); await desk.until("a message that did not go is in the box again", async () => await write.inputValue() === "line a\nline b");
+    no = ["paste", 409, "moved"]; await write.fill("line a\nline b"); await write.press("Enter"); await desk.until("a message that did not go is in the box again", async () => await write.inputValue() === "line a\nline b");
     await sleep(900); ok("and no Enter went without it", await enters() === before, await seen.innerText()); await write.fill("");
 
     // It ends only as the user says so. Who looks at it then asks once for what is gone.
@@ -5448,7 +5448,7 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     await page.route('**/projects/*/terminal', (route) => {
       const body = route.request().postDataJSON(); terminal.push(body.action);
       const pane = 'b'.repeat(32);
-      if (body.action === 'resize') { seq++; cols = body.cols; rows = body.rows; }
+      if (body.action === 'resize') { cols = body.cols; rows = body.rows; }
       return route.fulfill({ json: body.action === 'shells' ? { result: 'ok', shells: [{ slot: 1, pane, seq }] } :
         { result: 'ok', pane, seq, screen: 'demo $', program: 'shell', x: 6, y: 0, cols, rows } });
     });

@@ -48,7 +48,11 @@ pub struct App {
 impl App {
     pub fn read(program: &'static str, pid: i32, title: &str) -> Self {
         let (title, state) = match program {
-            "claude" => (title, claude(pid)),
+            // Without its sign before it, the title is still the one that tmux began with.
+            "claude" => {
+                let own = !title.starts_with(char::is_alphanumeric);
+                (if own { title } else { "" }, claude(pid))
+            }
             "codex" => codex(title),
             _ => ("", agy(title)),
         };
@@ -156,6 +160,7 @@ mod tests {
             ("codex", "my-host", said("", None)),
             ("claude", "✳ A plan", said("A plan", None)),
             ("claude", "✳ Claude Code", said("", None)),
+            ("claude", "my-host", said("", None)),
             ("agy", "agent tool_use", said("", Some("working"))),
             ("agy", "agent idle", said("", Some("idle"))),
             ("agy", "my-host", said("", None)),

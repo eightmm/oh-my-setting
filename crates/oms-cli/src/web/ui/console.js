@@ -1205,7 +1205,7 @@ export class Console {
     let value = { action: "view", pane };
     // A drag gives size after size: keys that wait take every other turn.
     if (!this.error && this.size && !((this.keys || this.insert) && this.sized)) {
-      value = { action: "resize", pane, seq, ...this.size };
+      value = { action: "resize", pane, ...this.size };
       this.size = null;
     } else if (!this.error && this.insert?.at === 0) {
       value = { action: "paste", pane, seq, data: this.insert.data };
@@ -1220,10 +1220,10 @@ export class Console {
       if (this.frame?.mouse || this.frame?.alternate) value = { action: "scroll", pane, seq, ...this.wheel };
       this.wheel = null;
     }
-    const writing = value.action !== "view";
-    if (writing) {
+    const sizing = value.action === "resize", writing = !sizing && value.action !== "view";
+    if (writing || sizing) {
       this.wrote = performance.now();
-      this.sized = value.action === "resize";
+      this.sized = sizing;
     }
     const retry = this.error;
     // The number of a write is kept also when another shell was chosen before its answer: this one is closed by it.
@@ -1255,10 +1255,10 @@ export class Console {
       }
       // By these two the server says that nothing of it was sent. What waited behind it goes
       // neither: an Enter without its message would answer whatever the screen asks.
-      else if (writing && e.kind === 'busy' && !(this.insert && value.action === 'paste')) {
+      else if ((writing || sizing) && e.kind === 'busy' && !(this.insert && value.action === 'paste')) {
         if (value.action === 'paste') this.insert = { data:value.data, at:0 };
         else if (value.action === 'type') { this.keys = value.data + this.keys; if (this.insert) this.insert.at += value.data.length; }
-        else if (value.action === 'resize') this.size ??= { cols:value.cols, rows:value.rows };
+        else if (sizing) this.size ??= { cols:value.cols, rows:value.rows };
         this.idle = 1;
       } else if (e.kind === 'moved') {
         const lost = [value.data, this.insert?.data, this.keys].filter(Boolean).join('');

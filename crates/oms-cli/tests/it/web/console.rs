@@ -1075,16 +1075,15 @@ fn pty_type(web: &Web, project: &str, at: &mut PtyView, data: &str) -> PtyView {
     now
 }
 
-fn pty_resize_raw(web: &Web, project: &str, id: &str, seq: u64, cols: u64, rows: u64) -> Got {
-    let body = json!({"action": "resize", "pane": id, "seq": seq, "cols": cols, "rows": rows});
+fn pty_resize_raw(web: &Web, project: &str, id: &str, cols: u64, rows: u64) -> Got {
+    let body = json!({"action": "resize", "pane": id, "cols": cols, "rows": rows});
     terminal(web, project, &body)
 }
 
 fn pty_resize(web: &Web, project: &str, at: &mut PtyView, cols: u64, rows: u64) -> PtyView {
-    let now = pty_view_reply(&pty_resize_raw(web, project, &at.id, at.seq, cols, rows));
-    assert_eq!((&now.id, now.seq), (&at.id, at.seq + 1));
+    let now = pty_view_reply(&pty_resize_raw(web, project, &at.id, cols, rows));
+    assert_eq!((&now.id, now.seq), (&at.id, at.seq));
     assert_eq!((now.cols, now.rows), (cols, rows));
-    at.seq = now.seq;
     at.cols = now.cols;
     at.rows = now.rows;
     now
@@ -1230,17 +1229,13 @@ fn pty_view_type_resize_and_privacy() {
         assert!(!colored.contains(forbidden), "{colored:?}");
     }
 
-    // Seq replay and future seq are denied for both type and resize.
+    // Seq replay and future seq are denied; a change of size has none.
     let stale = at.seq - 1;
     let future = at.seq + 1;
     for seq in [stale, future] {
         denied(
             &pty_type_raw(&web, &project, &at.id, seq, "printf '<%s>\\n' replay\r"),
             "<replay>",
-        );
-        denied(
-            &pty_resize_raw(&web, &project, &at.id, seq, 80, 24),
-            "<RED_SECRET>",
         );
     }
 
@@ -1257,7 +1252,7 @@ fn pty_view_type_resize_and_privacy() {
         assert_eq!(got.status, 400, "{body}: {}", got.body);
     }
     for (cols, rows) in [(19, 24), (301, 24), (80, 3), (80, 101), (0, 0)] {
-        let got = pty_resize_raw(&web, &project, &at.id, at.seq, cols, rows);
+        let got = pty_resize_raw(&web, &project, &at.id, cols, rows);
         assert_eq!(got.status, 400, "{cols}x{rows}: {}", got.body);
     }
     let after_invalid = view(&web, &project, &at.id);
@@ -1309,7 +1304,7 @@ fn pty_type_allows_more_than_thirty_batches_and_enforces_the_grant() {
         for got in [
             view_raw(&less, &project, &mine.id),
             pty_type_raw(&less, &project, &mine.id, mine.seq, "x"),
-            pty_resize_raw(&less, &project, &mine.id, mine.seq, 80, 24),
+            pty_resize_raw(&less, &project, &mine.id, 80, 24),
         ] {
             assert_eq!(got.status, 403, "{flags:?}: {}", got.body);
             assert!(!got.body.contains(secret), "{}", got.body);

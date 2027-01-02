@@ -3646,7 +3646,7 @@ function panel(t, project = "p1", allowed = true) {
     if (state.down) throw new TypeError("no server");
     if (path === "/gpu") return { state: "none", cards: [] };
     if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
-    if (["type", "paste", "resize"].includes(sent.at(-1)?.action)) state.seq++;
+    if (["type", "paste"].includes(sent.at(-1)?.action)) state.seq++;
     const req = sent.at(-1);
     if (req?.action === "shells") return { result: "ok", shells: state.shells ?? [] };
     if (req?.action === "close") return { result: "closed", pane: req.pane };
@@ -3846,9 +3846,9 @@ test("choosing Terminal opens a shell without a second click or a modal, avoids 
   await view.read();
   assert.deepEqual([sent[1], ...sent.slice(before)].map(({ path, headers, ...body }) => body), [
     { action: "open", program: "shell", slot: 1 },
-    { action: "resize", cols: 110, rows: 30, pane: "%1", seq: 0 },
-    { action: "type", data: "ls한", pane: "%1", seq: 1 },
-    { action: "type", data: "\x1b[A\r", pane: "%1", seq: 2 },
+    { action: "resize", cols: 110, rows: 30, pane: "%1" },
+    { action: "type", data: "ls한", pane: "%1", seq: 0 },
+    { action: "type", data: "\x1b[A\r", pane: "%1", seq: 1 },
   ]);
   assert.equal(sent[0].path, "/projects/p1/terminal");
   assert.equal(view.keys, "");

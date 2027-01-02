@@ -89,9 +89,10 @@ pub enum Action {
         seq: u32,
         data: String,
     },
+    /// Of two devices on one terminal the one that types has the size. It is no input, so it
+    /// takes no number from the other.
     Resize {
         pane: String,
-        seq: u32,
         cols: u16,
         rows: u16,
     },
@@ -564,10 +565,7 @@ impl Panes {
                     args.extend(["paste-buffer", flags, "-b", &buffer, "-t", "%0", ";"]);
                 }
             }
-            Action::Resize {
-                seq, cols, rows, ..
-            } => {
-                pane.consume(*seq)?;
+            Action::Resize { cols, rows, .. } => {
                 size = [cols.to_string(), rows.to_string()];
                 args.extend(["resize-window", "-t", "%0", "-x", &size[0]]);
                 args.extend(["-y", &size[1], ";"]);
