@@ -294,8 +294,11 @@ impl Panes {
         }
         found.sort_by_key(|(created, _)| *created);
         let beyond = found.len().saturating_sub(MOST);
-        if beyond > 0 {
-            eprintln!("oms web: {beyond} older terminals still run but are not shown");
+        if !found.is_empty() {
+            let shown = found.len() - beyond;
+            eprintln!(
+                "oms web: {shown} terminals that still ran are shown again, {beyond} older ones are not"
+            );
         }
         let mut all = self.live();
         for (_, mut pane) in found.into_iter().skip(beyond) {
