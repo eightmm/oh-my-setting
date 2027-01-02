@@ -259,14 +259,15 @@ function spent(groups, chart) {
   const runs = sum("runs");
   if (!runs) return empty(tr("No completed worker runs recorded in the last 7 days.", "최근 7일간 종료된 워커 실행 기록이 없습니다."));
   const unmeasured = sum("unmeasured");
-  const tokens = (key, open) => tokenAmount(unmeasured === runs ? null : sum(key), unmeasured > 0 || groups.some((g) => g[open]));
+  const tokens = (key, open) => [unmeasured === runs ? null : sum(key), unmeasured > 0 || groups.some((g) => g[open])];
   const cached = groups.some((g) => typeof g.cached_tokens === "number");
   const partly = unmeasured > 0 || sum("cache_read_input") < sum("input_tokens") || groups.some((g) => g.input_incomplete);
   const input = tokens("input_tokens", "input_incomplete"), output = tokens("output_tokens", "output_incomplete");
-  const cache = cached && tokenAmount(sum("cached_tokens"), partly);
-  const metric = (label, value) => h("div", null, h("dt", null, label), h("dd", null, value));
+  const cache = [sum("cached_tokens"), partly];
+  // The whole number of a lower bound is in the tip and on the page of the usage.
+  const metric = (label, [n, open]) => h("div", null, h("dt", null, label), h("dd", { title: tokenAmount(n, open) }, open && Number.isFinite(n) ? `≥ ${short(n)}` : tokenAmount(n)));
   const totals = h("dl", null, metric(tr("Input tokens", "입력 토큰"), input),
-    cached && metric(tr("Of input cached", "캐시된 입력 토큰"), cache), metric(tr("Output tokens", "출력 토큰"), output));
+    cached && metric(tr("Cached input", "캐시된 입력"), cache), metric(tr("Output tokens", "출력 토큰"), output));
   if (chart && Number.isSafeInteger(runs) && groups.every((g) => Number.isSafeInteger(g.runs) && g.runs >= 0)) {
     return h("div.week-chart", null, mix(groups, runs), totals);
   }
@@ -433,9 +434,9 @@ function signIns() {
 }
 
 /// What is left of each plan and what a week used: one panel above everything else on the main page.
-export function remaining(chart = false) {
+export function remaining(chart = false, more) {
   if (chart) return h("section.quota", { "data-key": "quota" },
-    h("div.title", null, h("h2", null, tr("Usage", "사용량")), h("small.quiet", null, tr("Left in your plans", "남은 구독 한도")), h("a.resource-page", { href: "#/usage" }, tr("Details", "자세히"))),
+    h("div.title", null, h("h2", null, tr("Usage", "사용량")), h("small.quiet", null, tr("Left in your plans", "남은 구독 한도")), more, h("a.resource-page", { href: "#/usage" }, tr("Details", "자세히"))),
     part(use(PLANS), data => h("div.usage-panel", null, balances(data, true), data.summary.groups && spent(data.summary.groups, true))));
   return h("section.quota", { "data-key": "quota" },
     h("div.title", null, h("h2", null, tr("Left in your plans", "남은 구독 한도")), h("a.resource-page", { href: "#/usage" }, tr("Usage"))),
@@ -447,11 +448,12 @@ const usable = (d) => d.machines.filter((m) => !CLOSED.includes(m.state));
 
 /// What of each cluster is out of service, said at the top. The page of the machine names all of it.
 const NAMED = 2;
+const DOWN = () => h("i.shape.bang", { "aria-hidden": "true" });
 const outages = (d) => {
   const [m, ...more] = usable(d).filter((m) => m.off?.length > 0);
-  if (more.length) return h("a.off", { href: "#/machines" }, tr(`${count(more.length + 1)} machines partly down`, `머신 ${count(more.length + 1)}대 일부 중단`));
-  return m && h("a.off", { href: to.machine(m.name), "data-key": m.name }, `${m.name}: ${m.off.slice(0, NAMED).join("; ")}`,
-    m.off.length > NAMED && tr(` and ${count(m.off.length - NAMED)} more`, ` 외 ${count(m.off.length - NAMED)}건`), ", ", when(m.looked_at));
+  if (more.length) return h("a.off", { href: "#/machines" }, DOWN(), tr(`${count(more.length + 1)} machines partly down`, `머신 ${count(more.length + 1)}대 일부 중단`));
+  return m && h("a.off", { href: to.machine(m.name), "data-key": m.name }, DOWN(), h("span", null, `${m.name}: ${m.off.slice(0, NAMED).join("; ")}`,
+    m.off.length > NAMED && tr(` and ${count(m.off.length - NAMED)} more`, ` 외 ${count(m.off.length - NAMED)}건`), ", ", when(m.looked_at)));
 };
 
 const openNews = () => unfold("inbox news", true);
@@ -493,12 +495,12 @@ export function overview(draw, saved, remember, visitSession) {
         const hasWork = d.projects.length > 0 || d.live?.length > 0 || d.programs?.some(a => cliNames.has(a.program)) || use('/sessions').data?.sessions.some(s => sessionState(s) !== 'idle');
         const map = hasWork && picture(flow, d);
         return h("div.home", null,
-          h("header", null, h('div.account-heading', null, h("h1", { tabindex: "-1" }, standing(d)), d.read_only === false && button(tr('Accounts', '계정'), signIns)),
+          h("header", null, h("h1", { tabindex: "-1" }, standing(d)),
             h("p.quiet", null, (c.done > 0 || failed > 0) && h("span", null, c.done > 0 && tr(`${count(c.done)} done`, `완료 ${count(c.done)}건`),
               c.done && failed ? tr(" and ", " · ") : "", failed > 0 && h("a", { href: "#/inbox", onclick: openNews }, failures), tr(" in 24 hours", " · 최근 24시간")),
               waits.data && odd(waits.data), taken(d)),
             clusters.data && h("div.outages", null, outages(clusters.data))),
-          remaining(true),
+          remaining(true, d.read_only === false && button(tr('Accounts', '계정'), signIns)),
           d.inbox_total > 0 && h("section.first", { "data-key": "first" }, h("div.title", null, h("h2", null, tr("Needs you")), h("a", { href: "#/inbox" }, tr(`All ${count(d.inbox_total)}`, `전체 ${count(d.inbox_total)}건`))),
             part(waits, i => {
               const pending = i.items.filter(decides).slice(0, TOP);
@@ -1079,7 +1081,7 @@ export function usage(draw) {
             h("label", null, tr("Grouped by ", "그룹 기준 "), h("select", { onchange: e => choose(() => { by = e.target.value; }) },
               BY.map(([key, label, ko]) => h("option", { value: key, selected: key === by }, tr(label, ko)))))),
           !(plans === period && !plans.data) && part(period, () => s.groups.length ? table(tr("Runs that ended"), [[tr(...BY.find(([k]) => k === by).slice(1))], [tr("Runs", "실행"), n], [tr("Succeeded"), n], [tr("Failed"), n], [tr("Cancelled", "취소"), n], [tr("Median time", "소요 시간 중앙값"), more],
-            [tr("Input tokens", "입력 토큰"), n], [tr("Output tokens", "출력 토큰"), n], [tr("Of input cached", "캐시된 입력 토큰"), more], [tr("Runs without a token count", "토큰 수 미보고 실행"), more], [tr("Checks passed", "통과한 검사"), more], [tr("Patches taken", "반영한 패치"), more]], s.groups.map(group), all)
+            [tr("Input tokens", "입력 토큰"), n], [tr("Output tokens", "출력 토큰"), n], [tr("Cached input", "캐시된 입력"), more], [tr("Runs without a token count", "토큰 수 미보고 실행"), more], [tr("Checks passed", "통과한 검사"), more], [tr("Patches taken", "반영한 패치"), more]], s.groups.map(group), all)
             : empty(tr("No run ended in this period.", "이 기간에 종료된 실행이 없습니다.")))),
         s?.quota?.length > 0 && fold("plan readings", false, tr("Recorded plan readings", "기간별 한도 기록"),
           empty(tr("Last recorded usage per window, not current balances. Unchanged readings may be omitted.", "각 한도의 마지막 사용률 기록입니다. 현재 잔여량이 아니며, 같은 값은 기록에서 생략될 수 있습니다.")),

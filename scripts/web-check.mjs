@@ -840,7 +840,7 @@ esac
       if (id !== 'pending') starts.push(id);
       return r.fulfill({ json: { pending: id !== 'pending' } });
     });
-    await page.locator('.home > header').getByRole('button', { name: 'Accounts' }).click();
+    await page.locator('.home .quota').getByRole('button', { name: 'Accounts' }).click();
     const dialog = page.locator('#desk:modal');
     await t.until('status only', async () => (await dialog.innerText()).includes('Not connected') && !(await dialog.innerText()).includes('example.org'));
     ok('no automatic login', starts.length === 0 && checks === 1 && (await dialog.innerText()).includes('Paid per token'));
@@ -2520,7 +2520,7 @@ esac
         return n.title.startsWith('초기화 예정') && time.innerText === '44시간 후' && time.scrollWidth <= time.clientWidth + 1 && document.documentElement.scrollWidth <= innerWidth;
       }));
       ok(`weekly summary keeps all three lower bounds together at ${width}`, await page.locator('#plans .spent dd').evaluateAll(cells =>
-        cells.length === 3 && cells.every(n => n.innerText.startsWith('최소 ') && n.scrollWidth <= n.clientWidth + 1 && n.offsetHeight <= parseFloat(getComputedStyle(n).lineHeight) + 1)));
+        cells.length === 3 && cells.every(n => n.innerText.startsWith('≥ ') && n.title.startsWith('최소 ') && n.scrollWidth <= n.clientWidth + 1 && n.offsetHeight <= parseFloat(getComputedStyle(n).lineHeight) + 1)));
       if (opt.out && width === 320) await page.locator('#plans').screenshot({ path: join(opt.out, 'plans-ko.png') });
       await page.keyboard.press('Escape');
     }
@@ -5687,7 +5687,7 @@ esac
     await page.route("**/api/v1/pi/login", (r) => { const { provider } = r.request().postDataJSON(); if (provider === "pending") looks++; return lose && looks === 2 ? r.abort() : r.fulfill({ json: { pending: provider === "pending" ? pending && lose : true } }); });
     await page.route("**/api/v1/pi/sign-ins", (r) => r.fulfill({ json: { api_provider: "anthropic", shared: "empty", key_providers: [["anthropic", "Anthropic Console"]], console: "not_ready", key_slots: { anthropic: ["api_key"] }, console_allowed: true, states: { anthropic: "not_ready", "openai-codex": lose ? "oauth" : "not_ready", "google-ai-ultra": "not_ready" } } }));
     await page.route("**/api/v1/projects/*/open", (r) => r.fulfill({ status: 409, json: { error: { kind: "conflict", message: "paid use is not allowed here" } } }));
-    await t.go("#/"); await page.locator(".home > header").getByRole("button", { name: "Accounts" }).click();
+    await t.go("#/"); await page.locator(".home .quota").getByRole("button", { name: "Accounts" }).click();
     const dialog = page.locator("#desk:modal"), paid = dialog.getByRole("button", { name: "New paid API session" });
     await dialog.getByRole("combobox", { name: "Project" }).selectOption({ index: 1 }); await paid.click();
     await t.until("a refused paid session says why", async () => (await dialog.innerText()).includes("paid use is not allowed here"));

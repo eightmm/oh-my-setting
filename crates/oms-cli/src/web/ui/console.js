@@ -2440,8 +2440,8 @@ export function resources(project) {
   return [
     here(reading),
     reading.error && r && note("warn", tr("Load, pressure and limits below are also from the previous reading.", "아래 부하, 자원 압력과 한도도 이전 측정값입니다.")),
-    r && facts([["Load (1, 5, 15 min)", list(r.load)], ["Swap free", typeof r.swap_mib === "number" && free(r.swap_free_mib, r.swap_mib)],
-      ["Pressure", (typeof r.cpu_pressure === "number" || typeof r.io_pressure === "number") && `CPU ${percent(r.cpu_pressure)}, I/O ${percent(r.io_pressure)}`]]),
+    r && facts([["Load (1, 5, 15 min)", list(r.load)], ["Swap free", typeof r.swap_mib === "number" ? free(r.swap_free_mib, r.swap_mib) : tr("unknown")],
+      ["Pressure", typeof r.cpu_pressure === "number" || typeof r.io_pressure === "number" ? `CPU ${percent(r.cpu_pressure)}, I/O ${percent(r.io_pressure)}` : tr("unknown")]]),
     r?.project && section("Project limits", null, facts([
       ["Pool CPUs", known(r.project.pool_cpus)], ["Project CPUs", known(r.project.project_cpus)],
       ["CPU pressure", percent(r.project.cpu_pressure)],

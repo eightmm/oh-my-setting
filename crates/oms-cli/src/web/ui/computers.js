@@ -177,7 +177,7 @@ export function computers(machines, draw) {
     const action = on.length > 0 && reads() === false && button("Look at the machines now", () => check(on, draw), round.at !== null);
     return section("Computers in use", m.machines.length > 0 && h("a", { href: "#/machines" }, tr(`All ${count(m.machines.length)}`, `전체 ${count(m.machines.length)}대`)),
       h("div.rows", null, here(), on.map((one) => machine(one, progress(one)))),
-      off > 0 && empty(tr(`${some(off, "machine")} not in use by OMS.`, `OMS에서 사용하지 않는 머신 ${count(off)}대`)),
-      action && [h("div.tools", null, action), stopped(on)]);
+      h("div.tools", null, action, off > 0 && h("p.quiet", null, tr(`${some(off, "machine")} not in use by OMS.`, `OMS에서 사용하지 않는 머신 ${count(off)}대`))),
+      action && stopped(on));
   });
 }
