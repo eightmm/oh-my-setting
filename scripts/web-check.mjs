@@ -4727,7 +4727,7 @@ esac
     const { home, f } = await talking(browser, { terminal: true });
     for (const device of ['light', 'dark']) {
       const t = await Tab.open(browser, f.base, home.code('--control'), { viewport: { width: 390, height: 780 }, colorScheme: device }), { page } = t;
-      const bar = () => page.evaluate(() => [...document.querySelectorAll('meta[name=theme-color]')].find((m) => matchMedia(m.media).matches).content), own = { light: '#f4f6f7', dark: '#14181b' };
+      const bar = () => page.evaluate(() => [...document.querySelectorAll('meta[name=theme-color]')].find((m) => matchMedia(m.media).matches).content), own = { light: '#f5f5f7', dark: '#121214' };
       await page.locator('.menu > summary').click();
       for (const chosen of ['dark', 'light', 'system']) { await page.locator('.menu select').filter({ has: page.locator('option[value=dark]') }).selectOption(chosen); const now = await bar(); ok(`on a ${device} device, ${chosen}`, now === own[chosen === 'system' ? device : chosen], now); }
       await page.evaluate(() => localStorage.setItem('oms-theme', 'dark')); await page.reload(); await page.locator('main').waitFor(); ok('and after a reload', await bar() === own.dark);
@@ -8242,7 +8242,7 @@ esac
     await t.go("#/projects");
     for (const width of [320, 390, 900]) {
       await page.setViewportSize({ width, height: 740 });
-      await t.until(`navigation fills ${width}px`, () => page.locator("nav.links a").evaluateAll((links) => links.length === 4 && links.every((a) => Math.abs(a.getBoundingClientRect().width - innerWidth / 4) <= 1)));
+      await t.until(`navigation fills ${width}px`, () => page.locator("nav.links a").evaluateAll((links) => links.length === 4 && links.every((a) => Math.abs(a.offsetWidth - links[0].offsetWidth) <= 1) && ((bar) => bar.left <= 12 && innerWidth - bar.right <= 12)(links[0].parentElement.getBoundingClientRect())));
       if (width === 390 && opt.out) await page.screenshot({ path: join(opt.out, "mobile-tabs.png") });
     }
     ok("no terminal code loaded", !f.told.some(([, path]) => path.includes("/xterm/") || path === "/terminal.js"));
