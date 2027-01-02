@@ -204,8 +204,8 @@ export function change(id, name, draw, visitSession) {
           ["Not in it", c.left_out.length > 0 && h("ul.plain", null, c.left_out.map((f) => h("li", null, h("code", null, f)))), "제외된 파일"],
         ], "wide"),
         r.data.redacted && note("quiet", tr("Keys that OMS recognizes are left out here.", "OMS가 알아본 키는 여기서 뺐습니다.")),
+        reads() === false && (r.data.before ? [h("div.tools", null, button("Check undo…", () => undo(shown?.got, true), busy)), status] : note("quiet", tr("Browser undo needs a complete text diff in the main worktree. Review other changes in Pi.", "브라우저에서 되돌리려면 기본 작업 폴더의 전체 텍스트 diff가 필요합니다. 다른 변경은 Pi에서 검토하세요."))),
         h("div", { "data-slot": "patch" }),
-        reads() === false && (r.data.before ? [button("Check undo…", () => undo(shown?.got, true), busy), status] : note("quiet", tr("Browser undo needs a complete text diff in the main worktree. Review other changes in Pi.", "브라우저에서 되돌리려면 기본 작업 폴더의 전체 텍스트 diff가 필요합니다. 다른 변경은 Pi에서 검토하세요."))),
       ])];
     },
     drawn(main) {

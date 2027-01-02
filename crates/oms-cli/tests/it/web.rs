@@ -3745,7 +3745,8 @@ fn a_patch_is_applied_once_as_it_was_shown() {
     }
     untouched(&mut client);
 
-    assert_eq!(offer.result(&web, json!({})), (200, "applied".into()));
+    let done = offer.send(&web, json!({})).json();
+    assert_eq!(done["result"], "applied");
     assert_eq!(
         (repo(&rig, "a.txt").as_str(), git()),
         ("changed\n", before.clone())
@@ -3756,14 +3757,53 @@ fn a_patch_is_applied_once_as_it_was_shown() {
     // Its twin is in place by the same.
     assert!(store.load(&twin).unwrap().applied_at.is_some());
     assert_eq!(web.read("/inbox")["total"], 0);
-    assert_eq!(offer.result(&web, json!({})), (200, "already".into()));
+    let again = offer.send(&web, json!({})).json();
+    assert_eq!(
+        (&again["result"], &again["change"]),
+        (&json!("already"), &Value::Null)
+    );
     assert_eq!(changes(&mut client, &rig.repo).len(), 1);
+    let of = format!(
+        "/projects/{}/changes",
+        offer.said["project"].as_str().unwrap()
+    );
+    assert_eq!(web.read(&of)["changes"][0]["id"], done["change"]);
+    let change = web.read(&format!("{of}/{}/patch", done["change"].as_str().unwrap()));
+    assert!(
+        change["before"].is_string(),
+        "can be undone there: {change}"
+    );
     let log = actions(&rig);
     let applied = log.iter().find(|l| l["result"] == "applied").unwrap();
     assert_eq!(
         (&applied["tree"], &applied["files"]),
         (&offer.said["tree"], &Value::Null)
     );
+    // While something works in the project only the patch that went in last can go out again.
+    client.run("FAKE=hang", json!({}));
+    let undo = |name: &Value| {
+        let patch = web.read(&format!("{of}/{}/patch", name.as_str().unwrap()));
+        let body = json!({"change": name, "tree": patch["tree"], "before": patch["before"], "dry_run": false});
+        let path = format!(
+            "/api/v1/projects/{}/undo",
+            offer.said["project"].as_str().unwrap()
+        );
+        web.send("POST", &path, &web.ours(), &body.to_string())
+    };
+    assert_eq!(undo(&done["change"]).json()["result"], "undone");
+    assert_eq!(
+        (repo(&rig, "a.txt").as_str(), git()),
+        ("hello\n", before.clone())
+    );
+    for run in [&id, &twin] {
+        assert_eq!(store.load(run).unwrap().applied_at, None, "it waits again");
+    }
+    // Neither the undo that is the last now, nor the patch before it.
+    for name in [&web.read(&of)["changes"][0]["id"], &done["change"]] {
+        let (status, _, why) = undo(name).refused();
+        assert_eq!(status, 409);
+        assert!(why.contains("project is in use"), "{why}");
+    }
 }
 
 #[cfg(target_os = "linux")]

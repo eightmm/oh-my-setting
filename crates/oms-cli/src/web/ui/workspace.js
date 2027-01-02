@@ -3,6 +3,7 @@ import { attachmentNames, closedDrafts, discardWarning, outcome } from "./box.js
 import { h, icon, stamp, clean, morph, tabKeys, apart } from "./dom.js";
 import { act, get, MESSAGE } from "./api.js";
 import { sheet, keeps, keepArrow, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
+import { canPush, pushed } from "./notices.js";
 import { held, named } from "./shown.js";
 import { apps, appAt, terminalApp, savedChatTools } from "./console.js";
 import { cliItem, cliNames, doingNow, goalTime, quickList, sameSession, sessionGlyph, sessionState, stateLabel, tell, to } from "./parts.js";
@@ -248,7 +249,7 @@ export function serverLink() {
 
 export async function mobilePush(session) {
   const status = h("p.quiet", { role: "status" }, tr("Checking this browser…", "브라우저 확인 중…")), actions = h("div.tools");
-  const dialog = sheet(tr("Mobile push"), h("p", null, tr("Notify this device when this Pi finishes or asks a question. One Pi session per browser, up to 8 hours or until Pi reloads. The browser’s push service sees timing, not message contents. On iPhone, open OMS from the Home Screen.", "Pi가 작업을 마치거나 질문하면 이 기기에 알립니다. 브라우저당 한 세션만 지원하며 최대 8시간 또는 Pi를 다시 불러올 때까지 유효합니다. 푸시 서비스에 알림 시각은 노출되지만 본문은 보내지 않습니다. iPhone에서는 홈 화면에서 OMS를 여세요.")), status, actions);
+  const dialog = sheet(tr("Mobile push"), h("p", null, h("strong", null, session.name || `PID ${session.pid}`)), h("p", null, tr("Notify this device when this Pi finishes or asks a question. One Pi session per browser, up to 8 hours or until Pi reloads. The browser’s push service sees timing, not message contents. On iPhone, open OMS from the Home Screen.", "Pi가 작업을 마치거나 질문하면 이 기기에 알립니다. 브라우저당 한 세션만 지원하며 최대 8시간 또는 Pi를 다시 불러올 때까지 유효합니다. 푸시 서비스에 알림 시각은 노출되지만 본문은 보내지 않습니다. iPhone에서는 홈 화면에서 OMS를 여세요.")), status, actions);
   const service = navigator.serviceWorker;
   const request = async (endpoint, enable) => {
     const r = await act(`/sessions/${encodeURIComponent(session.id)}/push`, { boot: session.boot, endpoint, enable });
@@ -256,33 +257,42 @@ export async function mobilePush(session) {
     return r;
   };
   try {
-    if (!service || !globalThis.PushManager || !globalThis.Notification || !isSecureContext) throw Error(tr("Web Push needs HTTPS and a supported browser or installed web app.", "웹 푸시는 HTTPS와 지원 브라우저 또는 설치된 웹 앱이 필요합니다."));
+    if (!canPush()) throw Error(tr("Web Push needs HTTPS and a supported browser or installed web app.", "웹 푸시는 HTTPS와 지원 브라우저 또는 설치된 웹 앱이 필요합니다."));
     let sub = await (await service.getRegistration("/"))?.pushManager.getSubscription();
     const data = await request(sub?.endpoint);
     if (!actions.isConnected || !dialog.open) return;
+    const me = { id: session.id, boot: session.boot }, moves = sub && !data.active;
+    if (data.active) pushed(me); else if (!sub || pushed()?.id === me.id) pushed(null);
     const off = tr("Off", "꺼짐"), on = tr("Enabled for this session.", "이 세션의 알림이 켜졌습니다.");
-    status.textContent = data.active ? (data.failed ? tr("A recent delivery failed.", "최근 알림 전송에 실패했습니다.") : on) : sub ? tr("Another or expired subscription exists. Turn it off first.", "다른 세션 또는 만료된 구독이 있습니다. 먼저 꺼 주세요.") : off;
-    const toggle = tool(sub ? "Turn off on this device" : "Enable push", async () => {
+    status.textContent = data.active ? (data.failed ? tr("A recent delivery failed.", "최근 알림 전송에 실패했습니다.") : on) : sub ? tr("On for another conversation, or expired.", "다른 대화에 켜져 있거나 만료됐습니다.") : off;
+    const toggle = tool(!sub ? "Enable push" : data.active ? "Turn off on this device" : tr("Switch to this conversation", "이 대화로 바꾸기"), async () => {
       toggle.disabled = true;
+      let registration, ended = false;
       try {
-        if (sub) {
-          if (!await sub.unsubscribe()) throw Error(tr("Could not unsubscribe. Check browser permissions.", "구독을 해제하지 못했습니다. 브라우저 권한을 확인하세요."));
-          if (data.active) await request(sub.endpoint, false);
-          status.textContent = off;
-        } else {
+        // Nothing is turned off before the rest can work. Who closes the sheet does not take the press back.
+        if (!data.active) {
           if (await Notification.requestPermission() !== "granted") throw Error(tr("Notification permission not granted.", "알림 권한이 없습니다."));
           await service.register("/push-worker.js", { scope: "/" });
-          const registration = await Promise.race([service.ready, new Promise((_, reject) => setTimeout(() => reject(Error(tr("Service worker is not ready.", "서비스 워커가 준비되지 않았습니다."))), 10000))]);
-          if (!dialog.open || !actions.isConnected) return;
+          registration = await Promise.race([service.ready, new Promise((_, reject) => setTimeout(() => reject(Error(tr("Service worker is not ready.", "서비스 워커가 준비되지 않았습니다."))), 10000))]);
+        }
+        if (sub) {
+          if (!await sub.unsubscribe()) throw Error(tr("Could not unsubscribe. Check browser permissions.", "구독을 해제하지 못했습니다. 브라우저 권한을 확인하세요."));
+          ended = moves && !!pushed();
+          pushed(null);
+          if (data.active) await request(sub.endpoint, false);
+          status.textContent = off;
+        }
+        if (!data.active) {
           sub = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: data.key });
           try {
             const enabled = await request(sub.endpoint, true);
-            if (!enabled.active || enabled.key !== data.key || !actions.isConnected || !dialog.open) throw Error(tr("Session changed. Reopen Mobile push.", "세션이 바뀌었습니다. 모바일 푸시를 다시 여세요."));
+            if (!enabled.active || enabled.key !== data.key) throw Error(tr("Session changed. Reopen Mobile push.", "세션이 바뀌었습니다. 모바일 푸시를 다시 여세요."));
           } catch (e) { await sub.unsubscribe(); throw e; }
+          pushed(me);
           status.textContent = on;
         }
         actions.replaceChildren();
-      } catch (e) { status.textContent = e.message; }
+      } catch (e) { status.textContent = ended ? `${e.message} ${tr("The other conversation no longer notifies this device.", "다른 대화의 알림도 꺼졌습니다.")}` : e.message; }
     });
     actions.append(toggle);
   } catch (e) { status.textContent = e.message; }
@@ -959,8 +969,11 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         if (host.firstChild) morph(host.firstChild, next); else host.append(next);
         const name = cliNames.get(side.tab) ?? tr(({ agents: "Agents", terminal: "Terminal", project: "Project", viewer: "Viewer", files: "Project files", review: "Review" })[side.tab]);
         const shell = side.tab === "terminal";
-        button.textContent = cliNames.has(side.tab) ? `${number(utility)} · ${side.cli?.title() || name}`
-          : `${name}${detached ? ` ${detached}` : ''} · ${shell ? primary.project(s.project_id) || s.project_id : title(owner.summary().row ?? s)}`;
+        // Whose it is stands in a part of its own: with one chat in the split a phone leaves it out.
+        const label = cliNames.has(side.tab) ? [`${number(utility)} · ${side.cli?.title() || name}`]
+          : [`${name}${detached ? ` ${detached}` : ''}`, ` · ${shell ? primary.project(s.project_id) || s.project_id : title(owner.summary().row ?? s)}`];
+        if (button.textContent !== label.join('')) button.replaceChildren(label[0], ...label.slice(1).map(of => h('span.whose', null, of)));
+        tabs.toggleAttribute('data-alone', chats().length === 1);
         button.title = shell ? primary.root(s.project_id) || button.textContent : button.textContent;
         node.setAttribute("aria-label", button.textContent);
       } });
@@ -1365,6 +1378,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       el.setAttribute('aria-label',`${axis ? tr('Resize rows','행 높이 조절') : tr('Resize columns','열 너비 조절')} ${i+1}`);
       for (const [name,v] of [['now',value],['min',lo],['max',hi]]) el.setAttribute('aria-value'+name,String(Math.round(v*100)));
     });
+    let moved = false;
     list.forEach((p, i) => {
       const el = p.node ?? main, box = rects.get(paneId(p));
       el.toggleAttribute('data-corner', box ? box[0] === 0 && box[1] === 0 : i === 0);
@@ -1373,8 +1387,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
         place(el, '--tile-area', `${t} / ${l} / ${b} / ${r}`);
       }
       if (el.style.order !== String(i + 1)) el.style.order = String(i + 1);
-      if (p.tab.style.order !== String(i + 1)) p.tab.style.order = String(i + 1);
+      if (p.tab.style.order !== String(i + 1)) { p.tab.style.order = String(i + 1); moved = true; }
     });
+    if (moved && tabs.clientWidth && panels.has(focus)) reveal(panels.get(focus).tab);
   }
   let byTitle = false;
   function endMove() {
@@ -1479,7 +1494,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
   const resize = new ResizeObserver(() => {
     if (!open()) return;
     const target = tabs.contains(document.activeElement) ? document.activeElement : panels.get(focus)?.tab;
-    if (tabs.clientWidth) target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (tabs.clientWidth && target) reveal(target);
     tracks(grip.onpointermove ? shown : ratio); positionPanes();
     // A phone tab can become a visible side panel without a new focus event.
     followChat(focus);
@@ -1518,8 +1533,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     const label = `${tab.textContent} · ${tab.title}` + issue + draft + (tab.hasAttribute("data-new") ? tr(" · New activity", " · 새 활동") : "");
     if (tab.getAttribute("aria-label") !== label) tab.setAttribute("aria-label", label);
   }
+  const reveal = (tab) => tab.scrollIntoView({ block: "nearest", inline: "nearest" });
   function updateTab(tab, s, { row, entry, error, draft, delivery }, visible) {
-    const caption = `${number(s.id)} · ${error ? '! ' : ''}${draft ? '✎ ' : ''}${title(row ?? s)}`;
+    const which = `${number(s.id)} · `, caption = `${error ? '! ' : ''}${draft ? '✎ ' : ''}${title(row ?? s)}`;
     const state = error ? 'error' : row ? sessionState(row) : 'loading';
     const status = [stateLabel(state), row && assignment(row)].filter(Boolean).join(' · ');
     if (tab.title !== status) tab.title = status;
@@ -1527,9 +1543,10 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       if (tab.dataset.entry && !visible()) tab.setAttribute("data-new", "");
       tab.dataset.entry = entry;
     }
-    if (tab.textContent !== caption || tab.dataset.state !== state) {
+    if (tab.textContent !== which + caption || tab.dataset.state !== state) {
       tab.dataset.state = state;
-      tab.replaceChildren(sessionGlyph(state), caption);
+      tab.replaceChildren(sessionGlyph(state), h('span.whose', null, which), caption);
+      if (tab.getAttribute('aria-pressed') === 'true') reveal(tab); // its name came after it was chosen
       primary.changed();
     }
     tab.toggleAttribute("data-delivery", !!delivery);
@@ -1574,7 +1591,7 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
     }
     // Only follow when the panel stays beside the selection, not behind a phone tab.
     if (changed || explicit) followChat(id, explicit);
-    panels.get(id).tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+    reveal(panels.get(id).tab);
   }
   function jumpTo(key, hit, keepFocusMode = false) {
     const target = panels.get(key);

@@ -57,13 +57,18 @@ export function here(reading = use("/resources")) {
 // Connection checks and hardware observations have independent clocks.
 export const measured = m => m.looked_at ? [tr("Measured ", "측정 "), when(m.looked_at)] : tr("Reading time unknown", "측정 시각 미상");
 
-function machine(m, told) {
-  const bars = m.room && Object.values(m.room).some(Boolean);
-  const quantity = (n, all) => tr(`${count(n)} of ${count(all)}`, `${count(n)} / ${count(all)}`);
+const quantity = (n, all) => tr(`${count(n)} of ${count(all)}`, `${count(n)} / ${count(all)}`);
+/// What of a cluster is given away or cannot be used, as of the last look.
+export const bars = (m) => m.room && Object.values(m.room).some(Boolean)
+  && h("span.meters", null, used("CPU", m.room.cpus, quantity), used("Memory", m.room.memory_mb, size), used("GPU", m.room.gpus, quantity));
+
+export function machine(m, told) {
+  const room = bars(m);
   return row("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, m.name,
-    [(m.looked_at || bars) && h("span.stands", null, measured(m), bars && m.scheduler && tr(" · Allocated or unavailable", " · 할당 또는 사용 불가")),
-      bars ? h("span.meters", null, used("CPU", m.room.cpus, quantity), used("Memory", m.room.memory_mb, size), used("GPU", m.room.gpus, quantity)) : h("span.what", null, said(m))],
-    [told, ill(m, false), (m.last?.state !== "available" || ["offline", "replaced"].includes(m.tailscale?.state)) && stands(m)]);
+    [(m.looked_at || room) && h("span.stands", null, measured(m), room && m.scheduler && tr(" · Allocated or unavailable", " · 할당 또는 사용 불가")),
+      room || h("span.what", null, said(m))],
+    // That it answers is told only when what it has was read long before.
+    [told, ill(m, false), (m.last?.state !== "available" || m.last.at > m.looked_at + 600 || ["offline", "replaced"].includes(m.tailscale?.state)) && stands(m)]);
 }
 
 /// The last saved readings, not a request to connect. A cluster's login node is not its capacity.
@@ -177,7 +182,7 @@ export function computers(machines, draw) {
     const action = on.length > 0 && reads() === false && button("Look at the machines now", () => check(on, draw), round.at !== null);
     return section("Computers in use", m.machines.length > 0 && h("a", { href: "#/machines" }, tr(`All ${count(m.machines.length)}`, `전체 ${count(m.machines.length)}대`)),
       h("div.rows", null, here(), on.map((one) => machine(one, progress(one)))),
-      off > 0 && empty(tr(`${some(off, "machine")} not in use by OMS.`, `OMS에서 사용하지 않는 머신 ${count(off)}대`)),
-      action && [h("div.tools", null, action), stopped(on)]);
+      h("div.tools", null, action, off > 0 && h("p.quiet", null, tr(`${some(off, "machine")} not in use by OMS.`, `OMS에서 사용하지 않는 머신 ${count(off)}대`))),
+      action && stopped(on));
   });
 }

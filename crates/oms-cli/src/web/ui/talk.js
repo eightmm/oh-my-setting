@@ -1,5 +1,5 @@
 // A conversation that is open in Pi: what was said, what Pi writes now, and the box to write to it.
-import { clean, count, h, icon, known, morph, some, span, stamp } from "./dom.js";
+import { clean, count, h, icon, known, morph, some, span, stamp, whenGone } from "./dom.js";
 import { act, get, last as cached, MESSAGE, refresh, use } from "./api.js";
 import { Opening, ask, button } from "./act.js";
 import { stream } from "./live.js";
@@ -1522,7 +1522,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           draw();
         }),
         row.renameable && writable() && open("rename", "Rename session", rename),
-        open("sessions", desk.tr("Layouts", "레이아웃"), layouts), open("contrast", "Reading preferences", () => desk.preferences(draw)), open("contrast", focus ? "Exit focus" : "Focus mode", toggleFocus),
+        open("sessions", desk.tr("Layouts", "레이아웃"), layouts), open("adjust", "Settings", () => desk.preferences(draw)), open("contrast", focus ? "Exit focus" : "Focus mode", toggleFocus),
         row.project_id && open("projects", "Project style", projectStyle), open("reset", "Since last visit", recap), open("usage", "Connection check", diagnostics)),
       group(desk.tr("Review work", "작업 검토"),
         canResumeDocs() && open("file", "Resume viewer", resumeDocs),
@@ -1658,10 +1658,11 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }
   function aboutToggle(e) {
     const info = e.currentTarget.querySelector('.about-info');
-    if (e.newState === 'closed') { info.open = false; return; }
+    if (e.newState === 'closed') return;
     aboutTrigger = e.source ?? e.currentTarget.closest('.top').querySelector('.down');
     if (aboutTrigger?.matches('.context')) info.open = true;
   }
+  const aboutGone = ({ target: menu, newState }) => newState === 'closed' && whenGone(menu, () => { if (!menu.matches(':popover-open')) menu.querySelector('.about-info').open = false; });
   function menuAction(action) {
     return () => {
       aboutTrigger?.focus({ preventScroll: true });
@@ -1713,6 +1714,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     }
     if (closed) return;
     switching = "refreshing";
+    p.applied = true;
     modelMenu()?.hidePopover();
     look(); // Only a read begun after the answer can unlock sending.
     draw();
@@ -2244,7 +2246,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
 
   function choices(p) {
     if (!p) return null;
-    if (switching) return note('quiet', desk.tr('Applying…', '적용 중…'));
+    if (switching || p.applied) return note('quiet', desk.tr('Applying…', '적용 중…'));
     if (!currentModel(p)) return note('quiet', desk.tr('Choose a model when Pi is idle. Reopen if the session changed.', 'Pi가 대기 중일 때 선택하세요. 세션이 바뀌었다면 다시 여세요.'));
     if (p.error) return note('warn', p.error);
     if (!p.models) return note('quiet', desk.tr('Loading models…', '모델 목록을 불러오는 중…'));
@@ -2482,7 +2484,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       read === false && h("div.slash", { "data-key": "slash" }, !gone() && !row.twice && !switching && suggestions()),
       read === false && box.render({ label: desk.tr("Message to Pi", "Pi에게 보낼 메시지"), hint: desk.tr("Ask"), off: finishing || gone() || row.twice || !!switching || replaced || !!stale, when: () => (row.state === "working" ? when : "now"), actions, name: desk.tr(box.enqueue || (row.state === "working" && when === "after") ? "Queue" : "Send"), sees: row.pictures ?? null }),
       read === false && row.selectable && h("div.model-picker", { id: localId("model-picker"), "data-key": "model-picker", tabindex: "-1", popover: "auto", role: "dialog", "aria-label": desk.tr('Model and effort', '모델 및 추론 수준'),
-        onbeforetoggle: (e) => { if (e.newState === "closed") { picker = null; if (!closed) draw(); } } },
+        ontoggle: ({ target: menu, newState }) => newState === "closed" && whenGone(menu, () => { if (!menu.matches(":popover-open")) { picker = null; if (!closed) draw(); } }) },
         h("b", null, desk.tr("Model & effort")), choices(picker)));
   }
 
@@ -2521,7 +2523,8 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       row && (split || pane ? h('button.agent-shortcut', { type:'button', 'data-tab':'agents', title:desk.tr('Agents'), 'aria-label':desk.tr('Agents'), onclick:() => panel('agents') }, icon('agents')) : !side.open && side.tabs(active(), panel)),
       cell && h("button.split-expand", { type: "button", draggable: 'true', title: desk.tr('Drag to an edge to split, center for tabs · Click to focus', '상하좌우로 끌어 분할 · 가운데로 끌어 탭 · 클릭해 확대'), "aria-label": desk.tr("Focus conversation", "대화에 집중"), "aria-pressed": String(cell.focused()), onclick: cell.expand }, icon(cell.focused() ? "restore" : "expand")),
       cell && !split?.solo() && h("button.split-remove", { type: "button", "aria-label": desk.tr(`Remove ${cell.label} from split`, `분할에서 ${cell.label} 빼기`), onclick: cell.remove }, icon("close")),
-      row && h('div.about', { id: localId('about'), popover: 'auto', role: 'dialog', onbeforetoggle: aboutToggle, onkeydown: aboutKey, 'aria-label': desk.tr('About this conversation', '대화 메뉴') },
+      row && h('div.about', { id: localId('about'), popover: 'auto', role: 'dialog', onbeforetoggle: aboutToggle, ontoggle: aboutGone, onkeydown: aboutKey, 'aria-label': desk.tr('About this conversation', '대화 메뉴') },
+        name && h('strong.about-name', null, name),
         h('div.about-project', null, icon('projects'), row.project_id ? h('a', { href: to.project(row.project_id) }, p?.name ?? row.project_id) : h('code', null, row.directory)),
         plan && h('small.about-plan', null, desk.tr('Local plan', '담당 메모'), ': ', plan),
         catchUp && h('div.about-recap', null, item('restore', 'Since last visit', recap),
@@ -2582,7 +2585,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           ["file", "Project files", desk.tr("Browse and edit files", "파일 탐색 및 편집")], ["reset", "Pi history", desk.tr("Search saved Pi messages")]])
           choices.push([glyph, label, () => openStudio(label), hint]);
       }
-      return choices;
+      return matchMedia("(pointer: coarse)").matches ? choices.map(([glyph, label, go, hint]) => [glyph, label, go, hint.replace(/ · Ctrl\/⌘.*$/, "")]) : choices;
     },
     sessionAction,
     toggleTerminal() {
@@ -2628,7 +2631,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
       if (last) current();
       // It grew, or it is done and the next may have begun.
       reselect?.([now.querySelector(".report"), [...list.el.querySelectorAll(".assistant .report")].at(-1)].filter(Boolean));
-      const failed = error && h("div.failed", null, gone() ? note("warn", desk.tr("This conversation is not open in any Pi now.", "이 대화가 열려 있는 Pi가 없습니다."), elsewhere())
+      const failed = error && h("div.failed", null, gone() ? note("warn", desk.tr("This conversation is not open in any Pi now.", "이 대화가 열려 있는 Pi가 없습니다."), elsewhere() || !row && [" ", h("a", { href: "#/" }, desk.tr("Go to the overview", "개요로 이동"))])
         : silent() ? note("warn", desk.tr("No answer now: ", "지금은 응답이 없습니다: "), error.message, desk.tr(". It is asked again every few seconds.", ". 몇 초마다 다시 확인합니다."))
         : (error.kind !== "network" || !row) && note("bad", row ? desk.tr("Could not refresh: ", "새로고침하지 못했습니다: ") : desk.tr("Could not load this: ", "불러오지 못했습니다: "), error.message, "."),
       !replaced && !gone() && !silent() && (error.kind !== "network" || !row) && button("Try again", () => look()));
@@ -2670,7 +2673,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
           (left || retained) && h("div.tools", null,
             left && button(retained ? desk.tr("Copy text only to project", "프로젝트에 글만 복사") : desk.tr("Take your words to the project", "프로젝트로 초안 이동"), () => bring(id, left, draw), !!box.adding || !!box.way),
             retained && button(desk.tr("Manage drafts", "초안 관리"), () => manageDrafts(draw, desk.tr("Review your drafts.", "보관 중인 초안을 확인하세요.")), !!box.adding || !!box.way)),
-          row && !list.size && !error && h("div.empty-chat", null, icon("scout"), h("h2", null, desk.tr("Nothing has been said yet.", "새 대화를 시작하세요")), h("div.tools", null, writable() && button(desk.tr("Templates"), () => desk.shelf(box, true)), button(desk.tr("Conversation tools"), workspace)))),
+          row && !list.size && !error && row.state !== "asking" && h("div.empty-chat", null, icon("scout"), h("h2", null, desk.tr("Nothing has been said yet.", "새 대화를 시작하세요")), h("div.tools", null, writable() && button(desk.tr("Templates"), () => desk.shelf(box, true)), button(desk.tr("Conversation tools"), workspace)))),
         composer), split && h("div", { "data-key": "split", "data-slot": "split" }), codeVisible && h("section.code-dock", { "data-key": "code-dock" }, h("div.tools", null, h("b", null, dock.path), button(desk.tr("Close"), () => { dock = null; draw(); })), h("div", { "data-slot": "code" })), !split && aside);
     },
     /// At the end, where that is followed.

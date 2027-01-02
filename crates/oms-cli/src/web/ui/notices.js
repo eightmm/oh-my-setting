@@ -1,6 +1,7 @@
 // What waits, told by the browser while a page is open, also behind other windows. It comes
 // from the inbox that the page reads anyway; nothing is sent to anyone.
 import { clean, h } from "./dom.js";
+import { act } from "./api.js";
 import { tr } from "./desk.js";
 import { DECISIONS, live, note, stateLabel, to } from "./parts.js";
 
@@ -99,13 +100,41 @@ async function choose(field, draw) {
   draw();
 }
 
+/// A push reaches a phone while no page is open.
+export const canPush = () => !!(navigator.serviceWorker && globalThis.PushManager && globalThis.Notification && globalThis.isSecureContext);
+/// The conversation that pushes come from: {id, boot}. Only this browser keeps it, for its settings and for a press on one.
+export function pushed(now) {
+  try {
+    if (now === undefined) return JSON.parse(localStorage.getItem("oms-push"));
+    if (now) localStorage.setItem("oms-push", JSON.stringify(now)); else localStorage.removeItem("oms-push");
+  } catch { /* then a press opens the overview */ }
+  return null;
+}
+
+/// Pi forgets this browser when it reloads or changes its conversation, and the browser can end it too.
+export async function checkPushed(ended) {
+  const at = pushed();
+  try {
+    const sub = await (await navigator.serviceWorker.getRegistration("/"))?.pushManager.getSubscription();
+    if (sub && (await act(`/sessions/${encodeURIComponent(at.id)}/push`, { boot: at.boot, endpoint: sub.endpoint })).active) return;
+  } catch (e) { if (!e.told || e.status === 504) return; } // nobody knows
+  if (pushed()?.id !== at.id) return;
+  pushed(null);
+  ended();
+}
+/// Who looks at the page needs no notice of a push any more.
+export async function readPushes() {
+  if (document.visibilityState !== "visible" || !pushed()) return;
+  try { for (const shown of await (await navigator.serviceWorker.getRegistration("/")).getNotifications()) shown.close(); } catch { /* it stays until it is pressed */ }
+}
+
 /// Why there is no setting. A phone stops a hidden page soon and shows no notices of one.
-export const none = () => (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches ? tr("Notices for a phone are turned on in a conversation, under Conversation tools, Mobile push (needs terminal access), or in pi-mobile.", "휴대폰 알림은 대화 안의 대화 도구 → 모바일 푸시 알림(터미널 권한 필요)이나 pi-mobile에서 켭니다.")
+export const none = () => (matchMedia("(pointer: coarse)").matches && !matchMedia("(any-pointer: fine)").matches ? (!canPush() ? tr("This browser page gets no notices. On iPhone, add OMS to the Home Screen and open it there; elsewhere it needs HTTPS.", "이 브라우저 화면에서는 알림을 받을 수 없습니다. iPhone에서는 OMS를 홈 화면에 추가하고 거기서 여세요. 다른 기기에서는 HTTPS가 필요합니다.") : tr("Notices for a phone are turned on in a conversation, under Conversation tools, Mobile push (needs terminal access), or in pi-mobile.", "휴대폰 알림은 대화 안의 대화 도구 → 모바일 푸시 알림(터미널 권한 필요)이나 pi-mobile에서 켭니다."))
   : !globalThis.Notification && tr("This browser shows no notices of a page.", "이 브라우저는 페이지 알림을 지원하지 않습니다."));
 export function setting(draw) {
   const now = on() ? level() : "off";
-  return h("div.tools", { "data-key": "notices" },
-    h("label", null, tr("Notices ", "알림 "), h("select.notice-level", { onchange: (e) => choose(e.target, draw) },
+  return h("div", { "data-key": "notices" },
+    h("label", null, h("span", null, tr("Tell me of", "알려 줄 일")), h("select.notice-level", { onchange: (e) => choose(e.target, draw) },
       Object.entries(LEVELS).map(([name, [text, , ko]]) => h("option", { value: name, selected: name === now }, tr(text, ko))))),
     refused ? note("warn", refused) : now !== "off" && h("span.quiet", null, tr("as long as a page of OMS is open", "OMS 페이지가 열려 있는 동안")));
 }

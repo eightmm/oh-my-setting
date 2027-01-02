@@ -69,8 +69,8 @@ export class Today {
       const failed = d.state === "failed" && !works;
       const busy = this.actions.busy;
       const suggest = may && button(items.length || ["ready", "failed"].includes(d.state) ? tr("Suggest again", "다시 추천") : tr("Suggest what to do", "할 일 추천"), () => this.ask(), busy || works);
-      if (suggest) suggest.title = tr("One model reads a few facts of each project, once.", "모델 하나가 각 프로젝트의 주요 정보를 한 번 읽습니다.");
-      const about = [items.length || (d.state === "ready" && !works) ? [tr("From ", "생성 "), when(d.at), d.model && tr(`, by ${d.model}`, ` · ${d.model}`), "."] : works && tr("This can take a minute.", "잠시 시간이 걸릴 수 있습니다."),
+      const about = [items.length || (d.state === "ready" && !works) ? [tr("From ", "생성 "), when(d.at), d.model && tr(`, by ${d.model}`, ` · ${d.model}`), "."] : works ? tr("This can take a minute.", "잠시 시간이 걸릴 수 있습니다.")
+          : may && !failed && tr("One model reads a few facts of each project, once.", "모델 하나가 각 프로젝트의 주요 정보를 한 번 읽고 추천합니다."),
         d.left_out?.length > 0 && tr(` Not read, by their own rules: ${names(d.left_out)}.`, ` 프로젝트 설정에 따라 읽지 않음: ${names(d.left_out)}.`)].filter(Boolean);
       return [
         failed && note("warn", tr("No new suggestions", "새 추천 없음"), d.message ? `: ${d.message.replace(/\.$/, "")}` : "", "."),

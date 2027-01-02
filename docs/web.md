@@ -307,7 +307,7 @@ same path, also after you moved the original. A project that is new to OMS takes
 seconds until then, and a new name or place a minute or two.
 
 **Voice input** in a writable Pi conversation is optional. Choose its language, Korean
-(default) or English, in **Reading preferences**. Tap the microphone to listen at once. Your browser may send audio to its
+(default) or English, in **Settings**. Tap the microphone to listen at once. Your browser may send audio to its
 speech recognition service; do not tap if that is unsuitable for the conversation. OMS does not
 capture or store audio. The red microphone means listening. Tentative words appear directly in the
 composer and are replaced as recognition improves. Editing a visible preview takes over the text and
@@ -422,6 +422,8 @@ Inside the project list, **↑/↓** or **k/j** moves between visible links and 
 In the top icons, open
 **Clusters → Machines** or **Plans → Usage** for the full pages. On a phone in a conversation,
 open **Computer** first. Quick switch and the **g m** and **g u** shortcuts still work.
+On a phone, the name at the top left of a run, project or machine leads to the page above it.
+Draw a sheet down by its head to close it. One with text that is not saved asks first.
 On a desktop, use the button next to **OMS** to collapse the sidebar to icons or reopen it.
 Drag its edge to resize it or double-click to reset. With the divider focused, the arrow keys,
 Home and End change its width. Escape cancels a drag. This browser remembers the width and fold.
@@ -786,8 +788,8 @@ or working session with control access.
   the last 30 changes in reported percentage during this visit. Positive Pi cost estimates are
   not bills. Output tokens per elapsed second include waiting, not just generation. **Timeline**
   shows recorded agent events and teams; **Jobs → Compute & GPUs** brings up machine readings.
-- In **Reading preferences**, **Interface spacing** changes list and section spacing independently of chat text and line spacing. Choose Compact, Normal or Roomy.
-  The same dialog adjusts the font and width of the conversation, sets the language of voice input and switches the
+- In **Settings**, **Interface spacing** changes list and section spacing independently of chat text and line spacing. Choose Compact, Normal or Roomy.
+  The same sheet chooses the theme, notices and saved conversations, logs out, adjusts the font and width of the conversation, sets the language of voice input and switches the
   navigation, action buttons, workspace tools and many section headings between English and
   Korean. **Language** changes the interface, not your messages. Until you choose one, a browser
   set to Korean starts in Korean and any other in English; a mobile push is always in the
@@ -901,8 +903,9 @@ With two or more loaded questions, the left rail has a mark for each prompt and 
 The longest mark shows the current question. Marks taper away from it along the sidebar edge.
 Hover a mark for a preview or click to jump. Tab enters the rail once. Up and Down preview
 adjacent questions, Home and End preview the first and last loaded question, and Enter jumps.
-On touch screens, tap the rail to choose by text instead of guessing which mark to hit.
-**About this conversation → Jump to question** opens the same searchable list. Type to see
+On a tablet, tap the rail to choose by text instead of guessing which mark to hit. A phone has
+no rail.
+**About this conversation → Jump to question** opens the same searchable list everywhere. Type to see
 the matching passage, even late in a long question. Enter opens the first match; use Up and Down
 to choose a different one. The positions are relative to the loaded messages. Scroll up in the
 chat to load older questions. If you jump while reading earlier messages, **Back to reading**
@@ -1269,14 +1272,14 @@ The arrow by a project folds its sessions without closing them. Use **Collapse a
 or **Current only** above the list. A folded row still shows activity or a pending decision. This
 browser remembers the last 100 folded project IDs. Idle temporary and cache projects are under
 **Temporary (N)**. To group favorites at the top, open a project and choose **Pin project**
-under **Project list**, or `oms projects pin ID`. **Unpin project** restores normal order.
+under **In the project list**, or `oms projects pin ID`. **Unpin project** restores normal order.
 
 With terminal permission, choose **Projects → ＋ Add project** and enter an existing trusted directory **on the server**, such as `~/git/my-project`. Use its actual absolute path or `~/…`, not a symlink. Inside Git, enter the main checkout root. **Add & open Pi** registers that folder, then opens OMS there or connects to its existing Pi. It sends no prompt. The directory remains registered if startup fails; use **Open Pi** from its project page to try again. Registration does not create a directory, initialize Git, or restore archived projects. Only open folders you trust: Pi can load project settings and extensions.
 
-With a control login, open a project and choose **Archive** under **Project list**.
+With a control login, open a project and choose **Archive…** under **In the project list**.
 Confirm to hide it from the overview and sidebar. This changes only the listing:
-no files, sessions or history are deleted. In **Projects**, select **Show archived
-projects too**, open it, and choose **Restore to the list** to bring it back.
+no files, sessions or history are deleted. In **Projects**, select **Archived too**,
+open it, and choose **Restore to the list…** to bring it back.
 The browser refuses to archive pinned projects or those with known active work,
 open sessions, decisions or unfinished goals. This is a check, not a lock against
 work starting later. Project names alone are never a reason to hide them.
@@ -1348,7 +1351,8 @@ split. This is not attribution for each edit or a guarantee that the same branch
 
 With control access, **Check undo** on a complete, single-page text diff in the registered main
 worktree runs a dry run. Review the paths and confirm **Undo change** to reverse it. Close sessions
-and finish other work first. OMS checks the project, both trees and conflicts again, records a
+and finish other work first; only a patch that was applied last, with nothing recorded since, can be
+undone while they go on, as it was applied. OMS checks the project, both trees and conflicts again, records a
 reverse checkpoint and does not commit. For linked worktrees, hidden, partial or binary diffs, use Pi.
 
 ## Fetched files
@@ -1485,6 +1489,7 @@ card opens that project only. Resolving its last item does not switch to another
 A partial patch is called
 out even when the task has a title. Review it before attempting the work again. Accept records a
 verdict but does not apply files. The separate Apply confirmation puts warnings before the file list.
+What was applied links to [its change](#changes), to look at it or undo it as far as the page can.
 
 At its end the inbox has a setting for notices of your desktop's browser, which are off at first:
 decisions (as the inbox counts them), failures only, successful runs only, decisions plus
@@ -1493,11 +1498,12 @@ open, which can be hidden, and tell of what has changed since. Each is told once
 the project and what to do, never a task or a path, as it can be read on a locked screen.
 Nothing is sent to anybody for that page-only setting. Separately, **Conversation tools → Mobile
 push** needs a terminal grant, the updated Pi extension and a browser supporting HTTPS Web Push
-(on iOS, install the web app). This sends empty notifications for a Pi turn ending or a question,
+(on iOS, install the web app). On a phone **Settings → Notices** lists the five conversations read
+last, says which one is on and moves the pushes to another with one press. A press on a push opens
+that conversation. Which one it is stays in the browser. This sends empty notifications for a Pi turn ending or a question,
 at most once every 30 seconds, to Google, Mozilla or Apple’s browser push service. The provider
 sees timing, not chat contents. One session per browser, four devices per Pi, for up to eight hours
-or until Pi reloads. Turn it off on the device before switching sessions. The service worker does
-not cache pages. There is no delivery guarantee. Another option for a phone is
+or until Pi reloads. The service worker does not cache pages. There is no delivery guarantee. Another option for a phone is
 [pi-mobile](extensions.md), whose own notices, once you turn them on there, reach a locked phone,
 encrypted, through its push service. They cover the conversation, not the runs: that a turn of Pi
 of more than 20 seconds ended, or that Pi asks something, and none within 2 minutes after somebody typed
@@ -1522,7 +1528,7 @@ patch that waits or a login that is needed: for those look into the inbox.
   permission to run. Run `oms machines --discover` on the OMS host to update that reading.
   **Reload list** rereads the configuration and saved results only.
 - **Jobs** lists first what has not ended, as far as OMS heard. One that waits or failed says why, as Slurm or OMS put it.
-- **Usage** on a narrow page begins with runs, successes, failures, cancellations and tokens; "All numbers" shows the rest. Where some
+- **Usage** begins with runs, successes, failures, cancellations and tokens; **All numbers** shows the rest. Where some
   runs reported no tokens the sum is "at least", and where none did "unknown".
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is

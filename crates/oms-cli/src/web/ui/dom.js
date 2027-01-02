@@ -26,6 +26,12 @@ export function tabKeys(e) {
   next.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
+/// Calls once what was closed is out of sight: a sheet of a phone takes a moment to go down.
+export function whenGone(el, then) {
+  const going = el.getAnimations?.() ?? [];
+  if (going.length) Promise.allSettled(going.map((a) => a.finished)).then(then); else then();
+}
+
 /// h("a.row", {href}, "text", node, null): null and false are left out.
 export function h(what, attrs, ...children) {
   const [tag, ...classes] = what.split(".");
