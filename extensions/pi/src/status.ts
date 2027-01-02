@@ -768,7 +768,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		label: "OMS machines",
 		description:
 			"Read only. machines: hosts/runs. clusters: Slurm jobs/fit.\nmachine+log: job ID or 'running' for live stdout/stderr. " +
-			"GPU kinds comma ordered; data SET@VERSION. command: exact history line, no secrets. Compare local time with queue + transfer + compute + fetch; reuse verified results.",
+			"GPU kinds comma ordered; data SET@VERSION. command: exact history line, no secrets. Local vs queue + transfer + compute + fetch; reuse verified results.",
 		outputSchema: Type.Object({
 			text: Type.String(),
 			machines: Type.Array(Type.Unknown()),
