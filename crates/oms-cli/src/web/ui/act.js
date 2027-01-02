@@ -239,8 +239,9 @@ function warnings(run, got, look) {
   ].filter(Boolean).map((text) => note("warn", text)));
 }
 
-function applied(done) {
-  if (done.result === "applied") return ["good", tr(`Applied ${some(done.total, "file")} in ${done.directory}. Nothing was committed. To take it out again, ask Pi to undo it.`, `${done.directory}에 파일 ${count(done.total)}개를 적용했습니다. 커밋하지 않았습니다. 되돌리려면 Pi에 요청하세요.`)];
+function applied(done, project) {
+  const change = project && done.change && to.change(project, done.change);
+  if (done.result === "applied") return ["good", tr(`Applied ${some(done.total, "file")} in ${done.directory}. Nothing was committed. ${change ? "To take it out again, ask Pi or" : "To take it out again, ask Pi to undo it."}`, `${done.directory}에 파일 ${count(done.total)}개를 적용했습니다. 커밋하지 않았습니다. 되돌리려면 Pi에 ${change ? "요청하거나" : "요청하세요."}`), false, change];
   if (done.result === "already") return ["", tr("The files already are as this patch wants them; nothing was changed.", "파일이 이미 패치와 같아 바꾸지 않았습니다.")];
   return ["warn", tr(`Nothing was changed: these files have other changes in the same places: ${names(done.conflicts)}. Ask Pi to bring the patch up to date.`, `바꾸지 않았습니다. 같은 위치에 다른 변경이 있습니다: ${names(done.conflicts)}. Pi에 패치 갱신을 요청하세요.`)];
 }
@@ -253,14 +254,14 @@ export class Actions {
     this.path = path;
     this.draw = draw;
     this.busy = null; // {at, text} from the click to the answer
-    this.said = null; // {at, tone, text}, and `waits` if it is true only until the run ends
+    this.said = null; // {at, tone, text}, `waits` if it is true only until the run ends, and `change` for what undoes it
     this.closed = false;
   }
 
-  /// `tell` makes of the answer what is said: its tone, its text and whether it still waits.
+  /// `tell` makes of the answer what is said: its tone, its text, whether it still waits and the address of what undoes it.
   async send(at, name, meanwhile, verb, value, tell) {
     if (this.busy) return null;
-    const say = (tone, text, waits) => { this.said = { at, tone, text, waits }; };
+    const say = (tone, text, waits, change) => { this.said = { at, tone, text, waits, change }; };
     this.busy = { at, text: meanwhile };
     this.said = null;
     this.draw();
@@ -293,7 +294,8 @@ export class Actions {
 
   told(run, at) {
     const said = this.busy?.at === at ? { tone: "quiet", text: this.busy.text } : this.said?.at === at && (live(run) || !this.said.waits) ? this.said : null;
-    return h("div", { role: "status", "data-key": `told ${at}` }, said && note(said.tone, said.text, said.uncertain && button("Check status", () => this.checkStatus())));
+    return h("div", { role: "status", "data-key": `told ${at}` }, said && note(said.tone, said.text, said.uncertain && button("Check status", () => this.checkStatus()),
+      said.change && [" ", h("a", { href: said.change }, tr("open this change", "이 변경을 여세요")), "."]));
   }
 
   /// `more` are buttons that stand first in the same row.
@@ -377,7 +379,7 @@ export class Actions {
       look.total > look.files.length && h("p.quiet", null, tr(`and ${count(look.total - look.files.length)} more`, `외 ${count(look.total - look.files.length)}개`)),
     ].filter(Boolean), look.total === 1 ? tr("Apply to this file", "이 파일에 적용") : tr("Apply to these files", "이 파일들에 적용"),
     async () => {
-      const done = await this.send("patch", tr("Apply", "적용"), tr("Applying it\u2026", "적용하는 중\u2026"), "apply", value, applied);
+      const done = await this.send("patch", tr("Apply", "적용"), tr("Applying it\u2026", "적용하는 중\u2026"), "apply", value, (done) => applied(done, project));
       if (done?.result === "applied") shown.unpick();
     });
   }

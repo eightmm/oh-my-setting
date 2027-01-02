@@ -1351,7 +1351,8 @@ split. This is not attribution for each edit or a guarantee that the same branch
 
 With control access, **Check undo** on a complete, single-page text diff in the registered main
 worktree runs a dry run. Review the paths and confirm **Undo change** to reverse it. Close sessions
-and finish other work first. OMS checks the project, both trees and conflicts again, records a
+and finish other work first; only a patch that was applied last, with nothing recorded since, can be
+undone while they go on, as it was applied. OMS checks the project, both trees and conflicts again, records a
 reverse checkpoint and does not commit. For linked worktrees, hidden, partial or binary diffs, use Pi.
 
 ## Fetched files
@@ -1488,6 +1489,7 @@ card opens that project only. Resolving its last item does not switch to another
 A partial patch is called
 out even when the task has a title. Review it before attempting the work again. Accept records a
 verdict but does not apply files. The separate Apply confirmation puts warnings before the file list.
+What was applied links to [its change](#changes), to look at it or undo it as far as the page can.
 
 At its end the inbox has a setting for notices of your desktop's browser, which are off at first:
 decisions (as the inbox counts them), failures only, successful runs only, decisions plus
@@ -1496,11 +1498,12 @@ open, which can be hidden, and tell of what has changed since. Each is told once
 the project and what to do, never a task or a path, as it can be read on a locked screen.
 Nothing is sent to anybody for that page-only setting. Separately, **Conversation tools → Mobile
 push** needs a terminal grant, the updated Pi extension and a browser supporting HTTPS Web Push
-(on iOS, install the web app). This sends empty notifications for a Pi turn ending or a question,
+(on iOS, install the web app). On a phone **Settings → Notices** lists the five conversations read
+last, says which one is on and moves the pushes to another with one press. A press on a push opens
+that conversation. Which one it is stays in the browser. This sends empty notifications for a Pi turn ending or a question,
 at most once every 30 seconds, to Google, Mozilla or Apple’s browser push service. The provider
 sees timing, not chat contents. One session per browser, four devices per Pi, for up to eight hours
-or until Pi reloads. Turn it off on the device before switching sessions. The service worker does
-not cache pages. There is no delivery guarantee. Another option for a phone is
+or until Pi reloads. The service worker does not cache pages. There is no delivery guarantee. Another option for a phone is
 [pi-mobile](extensions.md), whose own notices, once you turn them on there, reach a locked phone,
 encrypted, through its push service. They cover the conversation, not the runs: that a turn of Pi
 of more than 20 seconds ended, or that Pi asks something, and none within 2 minutes after somebody typed

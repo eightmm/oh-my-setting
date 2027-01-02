@@ -1,5 +1,5 @@
 // Navigation state belongs to this browser tab. No conversation text in the index.
-import { clean, count, h, icon, stamp } from "./dom.js";
+import { clean, count, h, icon, stamp, whenGone } from "./dom.js";
 import { markdown } from './md.js';
 import { get } from "./api.js";
 
@@ -79,7 +79,9 @@ export function sheet(title, ...children) {
   dialog.removeAttribute("closedby");
   dialog.oncancel = dialog.unsaved = null;
   dialog.onclose = () => {
-    if (!dialog.open) { dialog.oncancel = dialog.unsaved = null; dialog.replaceChildren(); }
+    if (dialog.open) return;
+    dialog.oncancel = dialog.unsaved = null;
+    whenGone(dialog, () => { if (!dialog.open) dialog.replaceChildren(); });
   };
   dialog.replaceChildren(h("div.desk-title", null, h("h2", { id: "desk-title" }, tr(title)),
     h("button.sheet-close", { type: "button", "aria-label": tr("Close"), onclick: () => {

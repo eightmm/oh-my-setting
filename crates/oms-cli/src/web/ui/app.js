@@ -1,5 +1,5 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
-import { clean, h, icon, morph, restoreSize, span, textSize } from "./dom.js";
+import { clean, h, icon, morph, restoreSize, span, textSize, whenGone } from "./dom.js";
 import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use, waiting } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
@@ -9,7 +9,7 @@ import { Opening } from "./act.js";
 import { broke, canName, choice, cliNames, keepCollapsedProjects, mark, note, quickSwitch, sameSession, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
 import { appearance, clearIndex, forgetShelf, keepShelf, pinned, preferences, readingLimit, remember, saveIndex, settingsFrom, sheet, tool, tr } from "./desk.js";
-import { archive, clearBoardPosts, nativeMenu, clearSplits, detachSaved, detachTarget, joinSessions, savedGroups, splitLayouts } from "./workspace.js";
+import { archive, clearBoardPosts, nativeMenu, clearSplits, detachSaved, detachTarget, joinSessions, mobilePush, savedGroups, splitLayouts } from "./workspace.js";
 import { appPage, apps, chatDetails, clearReading, editChat, endApp, isReference, keepPanel, nativeSession, resources, savedChatTools } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
@@ -51,6 +51,8 @@ const LINKS = [["#/", "Overview", "o"], ["#/inbox", "Inbox", "i"], ["#/projects"
 const EVERY = 60_000;
 /// The popovers beside the brand.
 const PANELS = ["computer", "clusters", "plans"];
+const leaving = new Set(); // those that go down, with what they hold
+document.addEventListener("beforetoggle", ({ target, newState }) => { if (newState === "closed" && PANELS.includes(target.id)) leaving.add(target.id); }, true);
 
 let view = null;
 let here = null; // the address the view was made for
@@ -251,6 +253,10 @@ let kept = false; // text that outlived a login stays through the next one
 function route() {
   const intent = requested;
   requested = null;
+  if (location.hash === "#/pushed") {
+    const from = notices.pushed();
+    return void location.replace(from ? to.session(from.id) : "#/");
+  }
   quick.close();
   keys.close();
   const code = /^#login=(.+)$/.exec(location.hash);
@@ -349,6 +355,13 @@ addEventListener("scroll", () => {
 // A row that is opened at once leaves no time for that.
 addEventListener("click", () => { if (noted) notePlace(); }, true);
 history.scrollRestoration = "manual";
+// A press on a push finds this page open, perhaps at that conversation.
+navigator.serviceWorker?.addEventListener("message", ({ data }) => {
+  const from = data === "pushed" && session === "in" && here && notices.pushed();
+  if (from && from.id !== currentSession()) visitSession(from.id);
+});
+document.addEventListener("visibilitychange", notices.readPushes);
+notices.readPushes();
 addEventListener("hashchange", () => {
   clearTimeout(noted);
   noted = back = 0;
@@ -416,6 +429,7 @@ async function logout() {
   leave();
   clearIndex();
   forgetShelf();
+  notices.pushed(null);
   clearSplits();
   navigator.serviceWorker?.getRegistration("/").then(async (r) => (await r?.pushManager?.getSubscription())?.unsubscribe()).catch(() => alert(tr("Could not turn off browser push. Check site permissions.")));
 }
@@ -486,10 +500,19 @@ for (const [key] of SIZES) restoreSize(key);
 settingsFrom((again) => {
   const away = (label, glyph, run) => h("button", { type: "button", onclick: () => { document.getElementById("desk").close(); run(); } }, icon(glyph), h("span", null, label));
   const quiet = notices.none();
+  // The one it is on for leads, then the last that were read here.
+  const push = notices.pushed(), on = (s) => s.id === push?.id && s.boot === push.boot, mark = h("small.quiet", null, tr("On", "켜짐"));
+  const turn = (s) => on(s) ? -1 : (recent.indexOf(s.id) + 1 || 99);
+  const phone = quiet && notices.canPush() && use("/overview").data?.terminal === true
+    && (use("/sessions").data?.sessions ?? []).filter((s) => s.boot && !s.twice).sort((a, b) => turn(a) - turn(b));
+  if (phone && phone.some(on)) notices.checkPushed(() => mark.remove());
   return {
     look: h("div", { "data-pref": "theme" }, h("span", null, tr("Theme")), choice(tr("Theme"), [["system", tr("Auto")], ["light", tr("Light")], ["dark", tr("Dark")]], theme(), (t) => { setTheme(t); again('[data-pref=theme] [aria-pressed=true]'); })),
     sizes: SIZES.map(([key, text]) => h("label", null, h("span", null, tr(text)), textSize(key, tr(text), draw))),
-    notices: quiet ? h("p.quiet.no-notices", { tabindex: "-1" }, quiet) : notices.setting(() => { draw(); again('.notice-level'); }),
+    notices: phone?.length ? [h("p.quiet.no-notices", { tabindex: "-1" }, tr("Tell this phone when Pi finishes or asks. One conversation at a time.", "Pi가 끝나거나 물으면 이 휴대폰에 알립니다. 한 번에 대화 하나만 켤 수 있습니다."),
+        phone.length > 5 && tr(" Others have it in their Conversation tools.", " 여기 없는 대화는 그 대화의 도구에서 켭니다.")),
+      ...phone.slice(0, 5).map((s) => h("button", { type: "button", onclick: () => mobilePush(s) }, icon("bell"), h("span", null, s.name || `PID ${s.pid}`), on(s) && mark))]
+      : quiet ? h("p.quiet.no-notices", { tabindex: "-1" }, quiet) : notices.setting(() => { draw(); again('.notice-level'); }),
     more: [away(tr("Saved conversations"), "file", archive), away(tr("Keys"), "terminal", help)],
     leave: away(tr("Log out"), "power", logout),
   };
@@ -643,7 +666,7 @@ addEventListener("resize", () => {
 const panel = (id, name, about, drawing, content, current = false) => [
   h("button.side-computer", { type: "button", popovertarget: id, "aria-current": current ? "page" : null, title: tr(about) }, icon(drawing), h("span", null, tr(name))),
   h("div.computer", { id, popover: "auto", role: "dialog", "aria-label": tr(about), "data-key": id },
-    h("button.sheet-close", { type: "button", "aria-label": tr("Close"), onclick: (e) => e.currentTarget.parentElement.hidePopover() }, icon("close")), document.querySelector(`#${id}:popover-open`) && content()),
+    h("button.sheet-close", { type: "button", "aria-label": tr("Close"), onclick: (e) => e.currentTarget.parentElement.hidePopover() }, icon("close")), (leaving.has(id) || document.querySelector(`#${id}:popover-open`)) && content()),
 ];
 
 const hasDraft = (id) => last("/overview")?.read_only === false && box.hasDraft(id);
@@ -1046,7 +1069,7 @@ function say() {
 // Native light dismissal and Escape leave the terminal and its selection alone.
 document.addEventListener("toggle", (e) => {
   if (PANELS.includes(e.target.id)) {
-    draw();
+    if (e.newState === "closed") whenGone(e.target, () => { leaving.delete(e.target.id); draw(); }); else draw();
     // The browser gives the focus back only after the first of the popovers that lie over each other.
     if (e.newState === "closed" && (document.activeElement === document.body || e.target.contains(document.activeElement))) document.querySelector(`#switcher:popover-open [popovertarget=${e.target.id}]`)?.focus();
   }

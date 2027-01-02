@@ -4391,7 +4391,7 @@ esac
     for (const provider of ['codex','agy','claude']) {
       await t.go(`#/chat/${project}/${provider}`);
       const chat = page.locator(`.web-cli [data-cli=${provider}]`);
-      await chat.locator('.write textarea').waitFor({timeout:5000});
+      await chat.locator('.write textarea').waitFor({timeout:5000}); await chat.locator('.mic').waitFor({timeout:5000});
       ok(`${provider} has a phone composer instead of a terminal`, !await chat.locator('.xterm,.app-keys').count() && !tty.length && await chat.locator('.mic').count()===1 && await chat.evaluate(el => el.querySelector('.cli-head').scrollWidth <= el.querySelector('.cli-head').clientWidth+1));
     }
     return [home,f];
@@ -7152,6 +7152,52 @@ esac
       await navigator.serviceWorker.ready;
       return worker.unregister();
     }));
+    // A phone chooses in its settings whose pushes it gets. Its push service is played here.
+    const phone = await Tab.open(browser, f.base, home.code("--control", "--terminal"), { viewport: { width: 390, height: 844 }, hasTouch: true }), small = phone.page, told = small.locator("#desk .settings-list:has(.no-notices)");
+    await small.addInitScript(() => {
+      let sub = null;
+      Notification.requestPermission = async () => "granted";
+      PushManager.prototype.getSubscription = async () => sub;
+      PushManager.prototype.subscribe = async () => (sub = { endpoint: "https://web.push.apple.com/one", unsubscribe: async () => { sub = null; return true; } });
+    });
+    let gets = null;
+    await small.route("**/api/v1/sessions/*/push", (r) => {
+      const { endpoint, enable } = r.request().postDataJSON(), whose = r.request().url().split("/").at(-2);
+      if (enable !== undefined) gets = enable ? whose : null;
+      return r.fulfill({ json: { result: "ok", v: 1, key: "B".repeat(87), failed: false, active: !!endpoint && gets === whose } });
+    });
+    await small.reload(); await phone.go("#/session/s-open"); await phone.says("Which file is it?");
+    await openSettings(small); await told.getByRole("button").first().tap();
+    const sheet = small.locator("#desk"), turn = async (name) => { await sheet.getByRole("button", { name, exact: true }).tap(); await phone.until(`${name}: the sheet says that it is on`, async () => (await sheet.innerText()).includes("Enabled for this session.")); };
+    ok("the settings of a phone lead to the pushes of the conversation that was read last", (await sheet.innerText()).includes(pi.row.name));
+    await turn("Enable push"); await sheet.getByRole("button", { name: "Close", exact: true }).tap();
+    await openSettings(small);
+    ok("they say which one is on, and every row is large enough to touch", gets === "s-open" && await told.evaluate((el) => /^.*On$/.test(el.querySelector("button").innerText.replace(/\s+/g, " ")) && [...el.querySelectorAll("button")].filter((b) => /On$/.test(b.innerText)).length === 1 && [...el.querySelectorAll("button")].every((b) => b.offsetHeight >= 44)));
+    await told.getByRole("button").nth(1).tap(); await turn("Switch to this conversation");
+    const other = gets; ok("one press moves them to another conversation", other && other !== "s-open", other);
+    await sheet.getByRole("button", { name: "Close", exact: true }).tap(); await phone.go("#/inbox");
+    await small.evaluate(() => {
+      globalThis.waits = 1;
+      ServiceWorkerRegistration.prototype.getNotifications = async () => [{ close: () => { waits--; } }];
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await phone.until("who looks at the page has read the push", () => small.evaluate(() => waits === 0));
+    const press = () => small.evaluate(() => navigator.serviceWorker.dispatchEvent(new MessageEvent("message", { data: "pushed" })));
+    const at = () => small.evaluate((id) => location.hash === `#/session/${id}` && !!document.querySelector(".talk .write textarea"), other);
+    await press(); await phone.until("a press on a push opens the conversation that it is about", at);
+    const steps = await small.evaluate(() => { globalThis.same = document.querySelector(".talk .write textarea"); return history.length; });
+    await press(); await sleep(150);
+    ok("and leaves one that is open as it is", await small.evaluate((steps) => history.length === steps && document.querySelector(".talk .write textarea") === same, steps));
+    await small.evaluate(() => { location.hash = "#/pushed"; }); await phone.until("so does the address that a closed page is opened at", at);
+    await openSettings(small); await told.getByRole("button").nth(1).tap(); await sheet.getByRole("button", { name: "Switch to this conversation", exact: true }).waitFor();
+    await small.evaluate(() => { PushManager.prototype.subscribe = async () => { throw Error("No push service"); }; });
+    await sheet.getByRole("button", { name: "Switch to this conversation", exact: true }).tap();
+    await phone.until("a switch that fails says that the other one is off too", async () => (await sheet.innerText()).includes("No push service The other conversation no longer notifies this device."));
+    await sheet.getByRole("button", { name: "Close", exact: true }).tap();
+    await small.evaluate(() => { PushManager.prototype.getSubscription = async () => ({ endpoint: "https://web.push.apple.com/one" }); });
+    gets = null; await small.evaluate(([id, boot]) => localStorage.setItem("oms-push", JSON.stringify({ id, boot })), [other, pis.find((p) => p.row.id === other).row.boot]);
+    await openSettings(small);
+    await phone.until("after Pi forgot this phone the settings no longer say that it is on", () => small.evaluate(() => !localStorage.getItem("oms-push") && !/On$/m.test(document.querySelector("#desk .settings-list:has(.no-notices)").innerText)));
     const sent = [];
     await page.route("**/api/v1/sessions/*/send", (r) => { const ask = r.request().postDataJSON(); sent.push(ask); return r.fulfill({ json: ask.target.model === "second/model" ? { result: "refused", why: "it compacts" } : { result: "handed" } }); });
     pis[1].put({ state: "idle", project_id: project, directory: one, model: "second/model" });
@@ -8984,6 +9030,18 @@ esac
     await t.until('a sheet that is hardly drawn goes back to its place', () => keys.evaluate(el => el.open && Math.abs(el.getBoundingClientRect().bottom - innerHeight) < 1));
     await draw(keys, 200);
     await t.until('help drawn down closes and returns to the button of the drawer that led there', async () => !await keys.isVisible() && await page.locator('.switcher').evaluate(el => el === document.activeElement));
+    // With motion it goes down with all that it held, and blocks nothing meanwhile.
+    await page.emulateMedia({ reducedMotion: 'no-preference' }); await openSettings(page); await sleep(400);
+    ok('a sheet that closes goes down in sight', await page.locator('#desk').evaluate(async (el) => {
+      const at = el.getBoundingClientRect(), held = el.childElementCount; el.querySelector('.sheet-close').click();
+      const going = el.getAnimations(); // looked at halfway, however slow this machine is
+      for (const a of going) { a.pause(); a.currentTime = 80; }
+      const now = el.getBoundingClientRect(), blocked = el.contains(document.elementFromPoint(innerWidth / 2, innerHeight - 8));
+      for (const a of going) a.play();
+      return !el.open && el.childElementCount === held && Math.abs(now.height - at.height) < 1 && now.width === at.width && now.top > at.top && now.top < innerHeight && !blocked;
+    }));
+    await t.until('and is gone then', () => page.locator('#desk').evaluate(el => !el.childElementCount && !el.getClientRects().length));
+    await page.emulateMedia({ reducedMotion: 'reduce' });
     await openSettings(page);
     ok('all settings fit a phone, each choice at one right edge and large enough to touch', await page.locator('#desk').evaluate(el => new Set([...el.querySelectorAll('select')].map(s => Math.round(s.getBoundingClientRect().right))).size === 1
       && [...el.querySelectorAll('.settings-list > :is(label, button, div)')].every(row => row.offsetHeight >= 44) && el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight + 1));
