@@ -31,22 +31,24 @@ pub fn command(job: &Job<'_>) -> Command {
             );
         }
         Mode::Write => {
-            args.extend(
-                [
-                    "--permission-mode",
-                    "acceptEdits",
-                    "--tools",
-                    "Read,Grep,Glob,Edit,Write,Bash",
-                ]
-                .map(OsString::from),
-            );
+            let workflow = job.effort == Some("ultracode");
+            let tools = if workflow {
+                "Read,Grep,Glob,Edit,Write,Bash,Workflow"
+            } else {
+                "Read,Grep,Glob,Edit,Write,Bash"
+            };
+            args.extend(["--permission-mode", "acceptEdits", "--tools", tools].map(OsString::from));
             // Without the rule for Bash the CLI refuses each command that it cannot read
             // itself, as one with a variable, though the sandbox holds it all the same.
             let home = crate::sandbox::home();
             let mut hidden = home.map(|h| crate::sandbox::logins(&h)).unwrap_or_default();
             hidden.extend(Some(job.paths.state.join("web")).filter(|p| p.exists()));
+            let mut allow = vec!["Bash"];
+            if workflow {
+                allow.push("Workflow");
+            }
             let settings = serde_json::json!({
-                "permissions": {"allow": ["Bash"]},
+                "permissions": {"allow": allow},
                 "sandbox": {
                     "enabled": true, "failIfUnavailable": true, "autoAllowBashIfSandboxed": true,
                     "allowUnsandboxedCommands": false, "filesystem": {"denyRead": hidden},
@@ -163,9 +165,24 @@ pub fn events(row: &Value) -> Vec<Event> {
             let Some(message) = row.get("message") else {
                 return vec![];
             };
-            let mut out = vec![Event::Served(text(message, "model").into())];
+            let mut out = Vec::new();
+            if row["parent_tool_use_id"].is_null() {
+                out.push(Event::Served(text(message, "model").into()));
+                // Repeated blocks carry the same request. Replace, never sum across turns.
+                let usage = &message["usage"];
+                if let (Some(input), Some(read), Some(write)) = (
+                    maybe_count(usage, "input_tokens"),
+                    maybe_count(usage, "cache_read_input_tokens"),
+                    maybe_count(usage, "cache_creation_input_tokens"),
+                ) && let Some(tokens) =
+                    input.checked_add(read).and_then(|n| n.checked_add(write))
+                {
+                    out.push(Event::ContextInput(tokens));
+                }
+            }
             for part in rows(message, "/content") {
                 match text(part, "type") {
+                    "thinking" | "redacted_thinking" => out.push(Event::Thinking),
                     "text" => out.push(Event::Text(text(part, "text").into())),
                     "tool_use" => out.push(Event::Tool {
                         name: text(part, "name").into(),
@@ -206,6 +223,17 @@ pub fn events(row: &Value) -> Vec<Event> {
                 usage.get("cache_read_input_tokens"),
                 usage.get("cache_creation_input_tokens"),
             ))];
+            if let Some(models) = row
+                .get("model_usage_since_last_result")
+                .or_else(|| row.get("modelUsage"))
+                .and_then(Value::as_object)
+            {
+                for (model, detail) in models.iter().take(64) {
+                    if let Some(size) = maybe_count(detail, "contextWindow").filter(|&n| n > 0) {
+                        out.push(Event::ContextWindow(model.clone(), size));
+                    }
+                }
+            }
             let failed = row.get("is_error") == Some(&Value::Bool(true));
             out.push(if text(row, "subtype") == "success" && !failed {
                 Event::Done(Some(text(row, "result").into()))
@@ -252,6 +280,7 @@ fn model(row: &Value, quota: Option<&quota::Quota>) -> ModelInfo {
         .map(|(_, version)| version.to_owned());
     ModelInfo {
         alias_version,
+        context_window: maybe_count(row, "contextWindow").filter(|&n| n > 0),
         efforts: efforts
             .into_iter()
             .flatten()
@@ -356,6 +385,15 @@ mod tests {
     use super::*;
 
     /// Recorded from Claude 2.1.352 for a message sent with that uuid.
+    #[test]
+    fn reasoning_only_reports_the_phase() {
+        let row = json!({"type":"assistant","message":{"model":"test","content":[{"type":"thinking","thinking":"private"}]}});
+        assert_eq!(
+            events(&row),
+            [Event::Served("test".into()), Event::Thinking]
+        );
+    }
+
     #[test]
     fn a_message_with_a_uuid_is_confirmed_when_read() {
         let row = json!({"type": "command_lifecycle",

@@ -545,17 +545,25 @@ impl Shown {
         Ok(json!({"id": id}))
     }
 
+    pub(super) fn picture_path(&self, id: &str) -> Option<String> {
+        plain(id).then(|| self.upload_path(&self.dir, id, PICTURE))?
+    }
+
     /// Where another file for a conversation is, if it is still here: below `~` if it is there.
     pub fn attachment(&self, id: &str) -> Option<String> {
+        attachment_name(id).then(|| self.upload_path(&self.attached, id, ATTACHMENT))?
+    }
+
+    fn upload_path(&self, root: &Path, id: &str, limit: usize) -> Option<String> {
         let place = Place {
-            root: self.attached.clone(),
+            root: root.to_owned(),
             path: id.into(),
         };
-        let (_, meta) = attachment_name(id).then(|| open(&place))??;
+        let (_, meta) = open(&place)?;
         let made = meta.modified().ok()?;
         if meta.nlink() != 1
             || meta.mode() & 0o177 != 0
-            || !(1..=ATTACHMENT as u64).contains(&meta.len())
+            || !(1..=limit as u64).contains(&meta.len())
             || made.elapsed().is_ok_and(|d| d > DAYS)
         {
             return None;

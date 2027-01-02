@@ -100,7 +100,7 @@ begin() {
 say() {
     case $me in
     codex) printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$1" ;;
-    claude) printf '{"type":"assistant","message":{"model":"served","content":[{"type":"text","text":"%s"}]}}\n' "$1" ;;
+    claude) printf '{"type":"assistant","message":{"model":"served","usage":{"input_tokens":1000,"cache_read_input_tokens":6000,"cache_creation_input_tokens":1000},"content":[{"type":"text","text":"%s"}]}}\n' "$1" ;;
     agy) printf '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"%s"}}\n' "$1" ;;
     kiro-cli) printf '{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":"%s\\n"}}}}\n' "$1" ;;
     pi) if [ -f "$HOME/pi.reply" ]; then cat "$HOME/pi.reply"
@@ -110,7 +110,7 @@ say() {
 end() {
     case $me in
     codex) echo '{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":5}}' ;;
-    claude) printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","usage":{"input_tokens":6,"cache_read_input_tokens":4,"output_tokens":5}}\n' "$1" ;;
+    claude) printf '{"type":"result","subtype":"success","is_error":false,"result":"%s","modelUsage":{"served":{"contextWindow":32000},"other":{"contextWindow":128000}},"usage":{"input_tokens":6,"cache_read_input_tokens":4,"output_tokens":5}}\n' "$1" ;;
     agy) printf '{"event":"result","result":{"status":"SUCCESS","response":"%s","usage":{"input_tokens":6,"cache_read_tokens":4,"output_tokens":5}}}\n' "$1" ;;
     kiro-cli)
         echo '{"type":"metadata","data":{"meteringUsage":[{"value":0.5,"unit":"credit"}]}}'

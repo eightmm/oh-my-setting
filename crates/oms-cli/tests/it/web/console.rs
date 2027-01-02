@@ -120,6 +120,115 @@ fn another(rig: &Rig, web: &Web, flags: &[&str]) -> Web {
 }
 
 #[test]
+fn direct_interactive_start_checks_only_the_requested_plan_and_refuses_overage() {
+    let rig = Rig::new();
+    save(&store(&rig), &record(&rig, "r1", 50, RunStatus::Succeeded));
+    let web = terminals(&rig);
+    let id = project(&web, &rig);
+    fs::write(rig.home.join("claude.unread"), "").unwrap();
+    let start = json!({"action":"open","program":"claude","check_plan":true});
+    let missing =
+        json!({"action":"attach","program":"claude","reference":"0".repeat(24),"check_plan":true});
+    assert_eq!(terminal(&web, &id, &missing).status, 404);
+    assert_eq!(rig.read("calls"), "");
+    let denied = terminal(&web, &id, &start);
+    assert_eq!(denied.status, 409, "{}", denied.body);
+    let calls = rig.read("calls");
+    assert!(calls.contains("claude auth status"));
+    assert!(calls.lines().all(|s| s.starts_with("claude ")));
+    assert!(
+        web.get("/api/v1/overview").json()["programs"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+}
+
+#[test]
+fn direct_board_and_long_prompts_stay_private() {
+    let rig = Rig::new();
+    save(&store(&rig), &record(&rig, "r1", 50, RunStatus::Succeeded));
+    let web = terminals(&rig);
+    let control = another(&rig, &web, &["--control"]);
+    let other = another(&rig, &web, &["--control", "--terminal"]);
+    let path = format!("/api/v1/projects/{}/direct", project(&web, &rig));
+    let post = |w: &Web, b: &Value| w.send("POST", &path, &w.ours(), &b.to_string());
+    let board = json!({"action":"board"});
+    let mut note = json!({"action":"board","post":{"id":"a".repeat(32),"target":"codex","text":"한".repeat(80000)}});
+    assert_eq!(post(&control, &note).status, 403);
+    assert_eq!(
+        post(&web, &note).json()["notes"][0]["text"],
+        note["post"]["text"]
+    );
+    assert_eq!(
+        post(&web, &note).json()["notes"].as_array().unwrap().len(),
+        1
+    );
+    note["post"]["text"] = "changed".into();
+    assert_eq!(post(&web, &note).status, 400);
+    assert_eq!(post(&other, &board).json()["notes"], json!([]));
+    assert_eq!(post(&web, &board).json()["notes"][0]["target"], "codex");
+    let mut long =
+        json!({"action":"preview","provider":"claude","task":"한".repeat(80_000),"write":false});
+    assert_eq!(post(&web, &long).status, 200);
+    long["task"] = "한".repeat(90_000).into();
+    assert_eq!(post(&web, &long).status, 400);
+    long["task"] = "read them".into();
+    for (id, name) in [
+        ("../../not-an-upload", ""),
+        ("file", "notes.md"),
+        ("not-uploaded.png", ""),
+    ] {
+        long["attachments"] = json!([{"id":id, "name":name}]);
+        assert_eq!(post(&web, &long).status, 400);
+    }
+    let binary = web
+        .ours()
+        .replace("application/json", "application/octet-stream");
+    let file = web
+        .send("POST", "/api/v1/attachments", &binary, "review data")
+        .json();
+    let id = file["id"].as_str().unwrap();
+    long["attachments"] = json!([{"id":id, "name":"notes.md"}]);
+    let preview = post(&web, &long);
+    assert_eq!(preview.status, 200);
+    let start = json!({"action":"start", "ticket":preview.json()["ticket"]});
+    std::fs::remove_file(rig.home.join(STATE).join("web/attachments").join(id)).unwrap();
+    assert_eq!(post(&web, &start).status, 400);
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn direct_ultracode_requires_an_explicit_workflow_request() {
+    let rig = Rig::new();
+    rig.put("version.claude", "2.1.358 (Claude Code)");
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 50, RunStatus::Succeeded));
+    let web = terminals(&rig);
+    let path = format!("/api/v1/projects/{}/direct", project(&web, &rig));
+    let post = |b: &Value| web.send("POST", &path, &web.ours(), &b.to_string());
+    let mut ultra = json!({"action":"preview", "provider":"claude", "task":"inspect",
+        "write":false, "model":"opus", "effort":"ultracode"});
+    assert!(post(&ultra).status >= 400);
+    ultra["write"] = true.into();
+    let preview = post(&ultra);
+    assert_eq!(preview.status, 200, "{}", preview.body);
+    assert_eq!(preview.json()["effort"], "ultracode");
+    assert!(rig.model_calls().is_empty());
+    let answer = post(&json!({"action":"start","ticket":preview.json()["ticket"]}));
+    assert_eq!(answer.status, 202, "{}", answer.body);
+    let id = answer.json()["run"].as_str().unwrap().to_owned();
+    eventually("workflow task ended", || {
+        store.load(&id).is_ok_and(|r| !r.status.is_live())
+    });
+    let run = store.load(&id).unwrap();
+    assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.error);
+    assert_eq!(run.effort.as_deref(), Some("ultracode"));
+    let call = rig.model_calls().pop().unwrap();
+    assert!(call.contains("--effort ultracode"));
+    assert!(call.contains("Bash,Workflow") && call.contains("failIfUnavailable"));
+}
+
+#[test]
 fn direct_tasks_require_a_private_preview_and_never_call_pi() {
     let rig = Rig::new();
     let store = store(&rig);
@@ -166,11 +275,32 @@ fn direct_tasks_require_a_private_preview_and_never_call_pi() {
         assert_eq!(json!(r.provider), input["provider"]);
         r
     };
-    let first = perform(&ask);
+    let catalog = json!({"action":"models", "provider":"claude", "write":false});
+    let calls = rig.model_calls().len();
+    assert_eq!(post(&control, &catalog).status, 403);
+    let found = post(&web, &catalog);
+    assert_eq!(found.status, 200, "{}", found.body);
+    let options = found.json();
+    assert_eq!(options["provider"], "claude");
+    assert!(options.get("ticket").is_none());
+    let model = &options["models"][0];
+    assert!(model["id"].is_string(), "{options}");
+    let mut chosen = ask.clone();
+    chosen["model"] = model["id"].clone();
+    chosen["effort"] = "not-a-level".into();
+    assert!(post(&web, &chosen).status >= 400);
+    assert_eq!(rig.model_calls().len(), calls);
+    chosen["effort"] = model["efforts"][0].clone();
+    let first = perform(&chosen);
+    assert_eq!(json!(first.model), chosen["model"]);
+    if !chosen["effort"].is_null() {
+        assert_eq!(json!(first.effort), chosen["effort"]);
+    }
     let mut next = ask.clone();
     next["previous"] = first.id.clone().into();
     next["task"] = "only the correction".into();
     assert_eq!(perform(&next).continues, Some(first.id));
+    assert!(!rig.model_calls().iter().any(|s| s.contains("Workflow")));
     let patch = perform(
         &json!({"action":"preview","provider":"agy","task":"FAKE=edit", "write":true, "verify":"test -f made-by-agy"}),
     );
@@ -218,22 +348,25 @@ fn direct_tasks_require_a_private_preview_and_never_call_pi() {
     save(&store, &plain);
     handoff.as_object_mut().unwrap().remove("acceptance");
     assert_eq!(post(&web, &handoff).status, 400);
-    let n = rig.model_calls().len();
-    let preview = post(&web, &ask);
-    assert_eq!(preview.status, 200);
-    rig.config("[routing]\npreference = 'local-only'\n");
-    assert_eq!(
-        post(
-            &web,
-            &json!({"action":"start","ticket":preview.json()["ticket"]})
-        )
-        .status,
-        400
-    );
-    assert_eq!(rig.model_calls().len(), n);
     let log = rig.read(ACTIONS);
     assert!(!log.contains("private question") && !log.contains("test -f"));
     assert!(!log.contains("keep edits from both workers"));
+}
+
+#[test]
+fn direct_rechecks_routing_after_preview() {
+    let rig = Rig::new();
+    save(&store(&rig), &record(&rig, "r1", 50, RunStatus::Succeeded));
+    let web = terminals(&rig);
+    let path = format!("/api/v1/projects/{}/direct", project(&web, &rig));
+    let post = |b: &Value| web.send("POST", &path, &web.ours(), &b.to_string());
+    let ask = json!({"action":"preview", "provider":"claude", "task":"inspect", "write":false});
+    let preview = post(&ask);
+    assert_eq!(preview.status, 200);
+    rig.config("[routing]\npreference = 'local-only'\n");
+    let start = json!({"action":"start","ticket":preview.json()["ticket"]});
+    assert_eq!(post(&start).status, 400);
+    assert!(rig.model_calls().is_empty());
 }
 
 #[test]
@@ -634,6 +767,24 @@ exec "$HOME/probe/$name" "$@"
         assert_eq!(got.status, 200, "{name}: {}", got.body);
         let body = got.json();
         let pane = body["pane"].as_str().unwrap();
+        let apps = web.get("/api/v1/overview").json()["programs"].clone();
+        assert!(
+            apps.as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["program"] == name && p["reference"] == pane[..24])
+        );
+        let attach = json!({"action":"attach","program":name,"reference":&pane[..24]});
+        assert_eq!(terminal(&web, &id, &attach).json()["pane"], pane);
+        assert_eq!(
+            terminal(
+                &web,
+                &id,
+                &json!({"action":"attach","program":name,"reference":"0".repeat(24)})
+            )
+            .status,
+            404
+        );
         // History and the wheel are of shells only.
         for body in [
             json!({"action":"history","pane":pane}),

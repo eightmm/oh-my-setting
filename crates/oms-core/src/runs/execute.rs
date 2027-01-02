@@ -540,9 +540,26 @@ impl Collector<'_> {
             }
             Event::Served(model) if !model.is_empty() => {
                 let model = scrub::redact(&model).into_owned();
-                manager.update(id, |run| run.served_model = Some(model));
+                manager.update(id, |run| {
+                    if run.served_model.as_ref().is_some_and(|old| old != &model) {
+                        run.context_input = None;
+                        run.context_window = None;
+                    }
+                    run.served_model = Some(model);
+                });
             }
             Event::Session(_) | Event::Served(_) => {}
+            Event::ContextInput(tokens) => {
+                manager.update(id, |run| run.context_input = Some(tokens));
+            }
+            Event::ContextWindow(model, size) => {
+                manager.update(id, |run| {
+                    if run.served_model.as_ref() == Some(&model) {
+                        run.context_window = Some(size);
+                    }
+                });
+            }
+            Event::Thinking => self.tell("thinking".into(), false),
             Event::Received(wire) | Event::Declined(wire) => {
                 manager.update(id, |run| {
                     let told = run.instructions.iter_mut();

@@ -241,14 +241,15 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 				const file = ctx.sessionManager.getSessionFile();
 				const runs = host.onBranch(here).filter((r) => background.has(r.id));
 				// Only words of OMS and of the main model: a worker's text must not pass for the user's.
-				const rows = runs.map((r) => `- ${r.id} ${r.action} ${format.who(r)}${r.action === "job" ? "" : `: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`}`);
+				const rows = runs.slice(0, 20).map((r) => `- ${r.id} ${r.action} ${format.who(r)}${r.action === "job" ? "" : `: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`}`);
+				if (runs.length > rows.length) rows.push(`… and ${runs.length - rows.length} more.`);
 				const away = abroad(here);
 				const more = away.length > 20 ? ` and ${away.length - 20} more` : "";
 				const message = [
 					brief,
 					"",
 					["Known to OMS at the handover:", ...known].join("\n"),
-					...(rows.length ? ["Still working; their results will arrive here as messages:", ...rows.map(format.clean)] : []),
+					...(rows.length ? ["Pending delivery; results will arrive here as messages:", ...rows.map(format.clean)] : []),
 					...(away.length ? [`Runs on other computers: ${away.slice(0, 20).join(", ")}${more}. When one ends, a message says so here; \`oms attach ID\` shows its output.`] : []),
 					file ? `Earlier session, only if something is missing: ${file}` : "The earlier session was not saved.",
 				].join("\n");

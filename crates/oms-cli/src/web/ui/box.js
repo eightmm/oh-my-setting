@@ -50,6 +50,8 @@ let looks = 0;
 
 const empty = (r) => !r.draft && !r.pictures?.length && !r.sent.length;
 function store(key, next) {
+  // CLI inputs are memory-only, separate from Pi receipts and session storage.
+  if (key.startsWith('cli:')) return true;
   try {
     if (!empty(next)) sessionStorage.setItem(PLACE + key, JSON.stringify(next));
     else sessionStorage.removeItem(PLACE + key);
@@ -80,6 +82,11 @@ export function hasDraft(key) {
   const r = kept.get(key);
   return Boolean(r?.draft || r?.pictures?.length);
 }
+
+// What is written to a CLI is in memory only: the browser asks before it goes with the page.
+globalThis.addEventListener?.("beforeunload", (e) => {
+  if ([...kept.keys()].some((key) => key.startsWith("cli:") && hasDraft(key))) e.preventDefault();
+});
 
 // Do not keep an entire former chat alive just to check for unfinished input.
 const writers = new WeakMap();
@@ -456,16 +463,19 @@ export class Box {
     const { r } = this;
     if (this.dictating || this.way || this.adding || !r.draft.trim() || bytes(r.draft) > this.limit) return;
     if (this.off || this.enqueuing) return;
+    if (this.preview) return this.preview(r.draft, r.pictures ?? []);
     if (this.command && /^[!/]/.test(r.draft.trim())) return this.shortcut(r.draft.trim());
     if (this.enqueue) {
       const text = r.draft;
       this.enqueuing = true;
       if (this.el) this.el.readOnly = true; // as in send()
       try {
-        if (r.pictures?.length || bytes(text) > 4096) throw Error(tr('Queue accepts text up to 4 KiB. Your draft is unchanged.', '대기열에는 4 KiB 이하의 글만 담을 수 있습니다. 초안은 유지됩니다.'));
+        if (r.pictures?.length) throw Error(tr('Queue accepts text only. Your draft is unchanged.', '대기열에는 글만 담을 수 있습니다. 초안은 유지됩니다.'));
         const result = await this.enqueue(text);
-        if (r.draft === text) Object.assign(r, { draft: '', id: null });
-        r.said = result;
+        if (r.draft === text) {
+          Object.assign(r, { draft: '', id: null, said: null });
+          this.queued = result;
+        }
       } catch (e) { r.said = e.message; }
       finally { this.enqueuing = false; if (kept.get(this.key) === r) keep(this.key); this.draw(); }
       return;
@@ -715,12 +725,14 @@ export class Box {
     const cap = `${this.limit / 1024} KiB`;
     const long = left < 0 && tr(`Over ${cap} by ${count(-left)} bytes. Shorten the message${this.twice ? " or attach a file" : ""}.`, `${cap} 한도를 ${count(-left)}바이트 넘었습니다. 메시지를 줄이${this.twice ? "거나 파일로 첨부하" : ""}세요.`);
     const near = left >= 0 && left <= this.limit * 0.15 && tr(`${count(left)} bytes left of ${cap} (≈${count(Math.floor(left / 3))} Korean characters).`, `${cap} 중 ${count(left)}바이트 남음 (한글 약 ${count(Math.floor(left / 3))}자).`);
-    const none = pictures?.length > 0 && !text.trim() && tr("Say what Pi should do with it.", "첨부로 무엇을 할지 입력하세요.");
     if (off || way) this.closeVoice();
     const voice = !off && this.voice;
     const waits = Boolean(way || this.pendingWords);
     this.off = off;
     const canAdd = this.twice && !off && !way && !this.enqueue;
+    if (text || off || way || r.said || !this.enqueue) this.queued = null;
+    const queued = this.queued;
+    const receipt = queued && tr(`Queued ${queued.count}/8 · Edit queue`, `대기열에 추가됨 ${queued.count}/8 · 대기열 편집`);
     const drop = (e) => {
       if (!e.dataTransfer?.types.includes("Files")) return;
       e.preventDefault();
@@ -747,11 +759,11 @@ export class Box {
         // The button is gone: by the keyboard one goes on in the box.
         if (!e.detail) this.el.focus();
       }))),
-      h("div.bar", { "data-key": "bar" },
+      h("div.bar", { class: queued && "has-queue", "data-key": "bar" },
         h("div.lead", { "data-key": "lead" }, this.twice && h("label.add", { title: tr("Add files or pictures · files up to 8 MiB", "파일·사진 첨부 · 파일당 최대 8 MiB") }, icon('attach'),
           h("input", { type: "file", multiple: true, "aria-label": tr("Add files or pictures", "파일·사진 첨부"), disabled: !canAdd,
             onchange: (e) => { this.add(e.target.files); e.target.value = ""; } }))),
-        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, readonly: Boolean(way || this.enqueuing || (this.target && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
+        h("textarea", { "data-key": "say", "aria-label": label, placeholder: hint, rows: this.rows, value: text, disabled: Boolean(this.preview && off), readonly: Boolean(way || this.enqueuing || (this.target && off)), spellcheck: "false", enterkeyhint: this.twice ? "send" : null, "aria-keyshortcuts": this.twice ? "Enter Meta+Enter" : "Control+Enter Meta+Enter",
           "aria-description": this.twice ? tr("Enter sends. Ctrl+Enter or Shift+Enter adds a new line.", "Enter로 전송합니다. Ctrl+Enter나 Shift+Enter로 줄을 바꿉니다.") : null,
           oninput: (e) => {
             const { r } = this;
@@ -794,10 +806,13 @@ export class Box {
               if (el.selectionEnd === el.value.length) el.scrollTop = el.scrollHeight;
             } else if (!off && !e.repeat) this.press(when());
           } }),
+        queued && h('button.queue-receipt', { type: 'button', title: receipt, 'aria-label': receipt, 'data-key': 'queued',
+          onclick: () => { this.queued = null; queued.open(); this.draw(); } },
+          h('span', null, icon('check'), h('span', null, tr('Queued', '대기')), `${queued.count}/8`)),
         voice && voice.trigger(waits),
-        actions && !off ? actions(send) : send),
+        actions && (!off || this.preview) ? actions(send) : send),
       voice && !waits && voice.panel(),
-      h("div.word", null, way && !way.doubt ? note("quiet", tr("Sending\u2026", "보내는 중\u2026")) : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", tr("Adding attachment\u2026", "첨부 추가 중\u2026")) : none ? note("quiet", none) : near ? note("quiet", near) : null,
+      h("div.word", null, way && !way.doubt ? note("quiet", tr("Sending\u2026", "보내는 중\u2026")) : long ? note("bad", long) : r.said ? note("warn", r.said) : this.adding ? note("quiet", tr("Adding attachment\u2026", "첨부 추가 중\u2026")) : near ? note("quiet", near) : null,
         this.insert && !off && !way && !this.dictating && h("div.undo-insert", null, tr(`${this.insert.kind} added`, "초안에 추가했습니다"), button("Undo", () => this.undoInsert())),
         this.unsaved && note("warn", tr("Draft kept in memory only. Copy it before reloading.", "메모리에만 있는 초안입니다. 새로고침 전에 복사하세요."))));
   }
@@ -841,7 +856,7 @@ export class Box {
         const { files } = e.clipboardData;
         if (!files.length || e.clipboardData.getData("text/plain")) return;
         e.preventDefault();
-        this.add([...files].filter((f) => f.type.startsWith("image/")));
+        this.add(files);
       });
     }
     this.el = el;
@@ -870,10 +885,11 @@ export class Box {
 
   /// Says it when a message has come further.
   aloud() {
-    const all = this.r.sent.map((m) => `${m.id} ${m.state} ${!!m.looked}`).join() + (this.r.said ?? "");
+    const count = this.queued?.count;
+    const all = this.r.sent.map((m) => `${m.id} ${m.state} ${!!m.looked}`).join() + (this.r.said ?? "") + (count ? `queued:${count}` : '');
     if (this.told !== null && all !== this.told) {
       const last = this.r.sent.at(-1);
-      const words = this.r.said ?? (this.arrived ? tr("In the conversation.", "대화에 반영됐습니다.") : last && said(last, this.idle)[1]);
+      const words = this.r.said ?? (count ? tr(`Queued ${count}/8`, `대기열에 추가됨 ${count}/8`) : this.arrived ? tr("In the conversation.", "대화에 반영됐습니다.") : last && said(last, this.idle)[1]);
       if (words) tell(words);
     }
     this.told = all;

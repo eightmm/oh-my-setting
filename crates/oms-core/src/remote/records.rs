@@ -485,6 +485,11 @@ pub async fn matching<'a>(cwd: &Path, store: &Store, commits: &[&'a str]) -> BTr
     }
     // Resolve recorded trees first. Both paths recheck HEAD after the lookup.
     let past = trees(cwd, commits).await;
+    // Pruned or unavailable objects can never match. Don't build a private
+    // index just to discard the resulting tree.
+    if past.iter().all(Option::is_none) {
+        return matches;
+    }
     let here = if clean {
         workspace::history_tree(cwd, head)
             .await

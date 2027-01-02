@@ -418,7 +418,7 @@ fn bucket(e: &Entry) -> (u8, Option<&str>, usize) {
 ///
 /// Resolve the citation before taking the notes lock. Do not disclose a run
 /// belonging to another session or directory, even by the error it returns.
-pub(crate) fn citation(store: &Store, cwd: &Path, session: &str, id: &str) -> Result<RunRecord> {
+pub fn citation(store: &Store, cwd: &Path, session: &str, id: &str) -> Result<RunRecord> {
     let absent = || Failure::invalid("no such finished run in this session and directory");
     if session.trim().is_empty() || !run_id(id) {
         return Err(absent());
@@ -455,7 +455,7 @@ fn recorded_commit(run: &RunRecord) -> Option<String> {
     .then(|| head.clone())
 }
 
-pub(crate) fn save_with_run(
+pub fn save_with_run(
     store: &Store,
     place: &Place,
     s: Save,
@@ -746,7 +746,7 @@ fn words(text: &str, least: usize) -> Vec<String> {
 /// Automatic suggestions omit unverified environment guesses needing a recheck
 /// unless the prompt matches. A secret in the query is redacted before matching.
 /// Distinct matching words for this request only. No usable query means no score.
-pub(crate) fn ranked(
+pub fn ranked(
     store: &Store,
     place: &Place,
     query: Option<&str>,
@@ -807,7 +807,7 @@ pub(crate) fn ranked(
 
 /// Only guesses backed by an observation of clean code can be checked against
 /// today's checkout. No Git status on a recall without any such evidence.
-pub(crate) async fn recheck(cwd: &Path, notes: &mut Vec<(Option<usize>, Entry)>, fill: bool) {
+pub async fn recheck(cwd: &Path, notes: &mut Vec<(Option<usize>, Entry)>, fill: bool) {
     let cited = |e: &Entry| {
         e.source == Source::Inferred && e.status == Status::Active && e.related_commit.is_some()
     };
@@ -873,7 +873,7 @@ pub fn forget(store: &Store, place: &Place, id: &str, delete: bool) -> Result<En
 
 impl Entry {
     /// Strength of the source, not a probability or a claim that the note is true.
-    pub(crate) fn confidence(&self, now: i64) -> &'static str {
+    pub fn confidence(&self, now: i64) -> &'static str {
         if self.status == Status::Obsolete {
             "obsolete"
         } else if self.changed_since
@@ -892,7 +892,7 @@ impl Entry {
 
 /// One line each, at most `most` within `budget` UTF-8 bytes; the rest are counted.
 /// A note not confirmed for over a month says how long ago that was.
-pub(crate) fn lines_at(entries: &[Entry], most: usize, budget: usize, now: i64) -> String {
+pub fn lines_at(entries: &[Entry], most: usize, budget: usize, now: i64) -> String {
     let mut out = Vec::new();
     let mut used = 0;
     for (i, e) in entries.iter().enumerate() {

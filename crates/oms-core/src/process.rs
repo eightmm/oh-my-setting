@@ -431,7 +431,7 @@ fn exited(pid: Pid) -> Result<bool> {
 
 /// Splits a byte stream into lines without ever holding more than one limit.
 #[derive(Default)]
-pub(crate) struct Lines {
+pub struct Lines {
     partial: Vec<u8>,
     skipping: bool,
     pub dropped: usize,

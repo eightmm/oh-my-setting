@@ -17,7 +17,7 @@ use std::{
 
 /// Starts `oms schedule tick` apart from this process, where no timer does:
 /// in a process group of its own, which Pi's end does not reach.
-pub(crate) fn hand_over() -> std::io::Result<()> {
+pub fn hand_over() -> std::io::Result<()> {
     let exe = program().ok_or_else(|| std::io::Error::other("cannot locate oms"))?;
     let mut tick = tokio::process::Command::new(exe);
     tick.args(["schedule", "tick"]).env_clear().envs(tick_env());

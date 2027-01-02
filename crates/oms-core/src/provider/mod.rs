@@ -333,6 +333,10 @@ pub enum Event {
     Served(String),
     /// Assistant text so far; the last one stands in when a run is cut short.
     Text(String),
+    ContextInput(u64),
+    ContextWindow(String, u64),
+    /// Phase only. Never include a provider's reasoning payload.
+    Thinking,
     /// A streamed fragment of the current text.
     Delta(String),
     Tool {
@@ -1093,6 +1097,10 @@ mod tests {
             let has = |f: fn(&Event) -> bool| events.iter().any(f);
             assert!(has(|e| matches!(e, Event::Session(_))), "{kind:?} session");
             assert!(has(|e| matches!(e, Event::Tool { .. })), "{kind:?} tool");
+            if kind == Kind::Claude {
+                assert!(has(|e| matches!(e, Event::ContextInput(7176))));
+                assert!(has(|e| matches!(e, Event::ContextWindow(_, 1_000_000))));
+            }
             let usages: Vec<_> = events
                 .iter()
                 .filter_map(|e| match e {

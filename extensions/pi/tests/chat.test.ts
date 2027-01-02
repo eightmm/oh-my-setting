@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { args, type ChatHost, chat, cut, page } from "../src/chat.ts";
+import { args, type ChatHost, chat, cut, idleCompaction, page } from "../src/chat.ts";
 import { Questions } from "../src/consent.ts";
 import { stateRoot } from "../src/core.ts";
 import { ask, dial, look, shortState } from "./rig.ts";
@@ -114,6 +114,93 @@ const known = ({ pid, boot, rev, turn, ...rest }: Any) => {
 };
 const expected = ({ pid: _pid, boot: _boot, rev: _rev, turn: _turn, ...rest }: Any) => rest;
 
+test("idle compaction waits 10 minutes at 75% or an hour at 50%, once per reply", async (t) => {
+	await open(async ({ ctx, api, emit, settings, host }) => {
+		t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+		const hour = 3_600_000, early = 600_000;
+		let calls = 0, checks = 0, tokens: number | null = 50_000;
+		ctx.model = { ...model, baseUrl: "http://localhost:8080" };
+		ctx.getContextUsage = () => { checks++; return { tokens, contextWindow: 100_000 }; };
+		ctx.compact = () => { calls++; };
+		const reply = async (aborted = false) => {
+			await emit("before_agent_start", { messageType: "user", prompt: "work" });
+			await emit("message_end", assistant("finished"));
+			await emit("agent_settled", { aborted });
+		};
+		await reply();
+		t.mock.timers.tick(early - 1);
+		assert.equal(checks, 0);
+		t.mock.timers.tick(1);
+		assert.equal(checks, 1);
+		await emit("input", { source: "interactive", text: "more" });
+		t.mock.timers.tick(hour);
+		assert.equal(checks, 1);
+		await reply();
+		t.mock.timers.tick(early);
+		t.mock.timers.tick(hour - early - 1);
+		assert.equal(calls, 0);
+		t.mock.timers.tick(1);
+		t.mock.timers.tick(12 * hour);
+		assert.equal(calls, 1);
+		assert.equal(checks, 3);
+		for (tokens of [49_999, null]) { await reply(); t.mock.timers.tick(hour); }
+		tokens = 80_000;
+		await reply(true); t.mock.timers.tick(hour);
+		await reply(); await emit("session_before_compact", { reason: "manual" }); await emit("session_compact"); t.mock.timers.tick(hour);
+		await reply(); await emit("model_select"); t.mock.timers.tick(hour);
+		await reply(); ctx.sessionManager.add("other", user("new branch")); t.mock.timers.tick(hour);
+		assert.equal(idleCompaction(api, ctx, false), false);
+		await reply(); t.mock.timers.tick(hour);
+		assert.equal(idleCompaction(api, ctx), false);
+		assert.equal(idleCompaction(api, ctx, true), true);
+		settings.compaction = { enabled: false };
+		await reply(); t.mock.timers.tick(hour);
+		settings.compaction.enabled = true;
+		host.working = () => true;
+		await reply(); t.mock.timers.tick(hour);
+		host.working = () => false;
+		ctx.hasPendingMessages = () => true;
+		await reply(); t.mock.timers.tick(hour);
+		ctx.hasPendingMessages = () => false;
+		ctx.ui.getEditorText = () => "draft";
+		await reply(); t.mock.timers.tick(hour);
+		ctx.ui.getEditorText = () => "";
+		await reply(); await emit("ui_prompt_start", { kind: "confirm" }); t.mock.timers.tick(hour); await emit("ui_prompt_end");
+		assert.equal(calls, 1);
+		tokens = 75_000;
+		await reply(); t.mock.timers.tick(early - 1);
+		assert.equal(calls, 1);
+		t.mock.timers.tick(1);
+		assert.equal(calls, 2);
+		t.mock.timers.tick(hour);
+		assert.equal(calls, 2);
+		tokens = 74_999;
+		await reply(); t.mock.timers.tick(early);
+		assert.equal(calls, 2);
+		host.interruptible = () => false;
+		t.mock.timers.tick(hour - early);
+		assert.equal(calls, 2);
+	});
+});
+
+test("idle compaction refuses paid and unknown providers even if the main would be allowed", async (t) => {
+	await open(async ({ ctx, emit }) => {
+		t.mock.timers.enable({ apis: ["setTimeout"] });
+		let calls = 0;
+		ctx.getContextUsage = () => ({ tokens: 150_000, contextWindow: 200_000 });
+		ctx.compact = () => { calls++; };
+		Object.assign(ctx.modelRegistry, { isUsingOAuth: () => true, getRegisteredProviderConfig: () => undefined, getRegisteredNativeProvider: () => undefined });
+		for (const [provider, baseUrl] of [["anthropic", "https://api.anthropic.com"], ["openai-codex", "https://unknown.example"], ["openai-codex", "https://chatgpt.com"]]) {
+			ctx.model = { ...model, provider, baseUrl };
+			await emit("before_agent_start", { messageType: "user", prompt: "work" });
+			await emit("message_end", assistant("finished"));
+			await emit("agent_settled", { aborted: false });
+			t.mock.timers.tick(3_600_000);
+			assert.equal(calls, baseUrl === "https://chatgpt.com" ? 1 : 0);
+		}
+	});
+});
+
 test("model response counts come from Pi, not a guess from the text", async () => {
 	await open(async ({ path, ctx }) => {
 		ctx.sessionManager.add("known", assistant("reply", { usage: { totalTokens: 842, output: 82, cost: { total: 0.0123 } } }));
@@ -154,7 +241,10 @@ test("editable follow-ups reject stale edits, respect ordering and pause on abor
 		const { boot, turn } = await ask(path, { op: "talk" });
 		const queue = (version?: string, rows?: string[]) => ask(path, { op: "queue", boot, turn, version, rows });
 		const empty = await queue();
-		const first = await queue(empty.version, ["one", "two", "three"]);
+		const long = "한".repeat(80000);
+		assert.ok((await queue(empty.version, [long, "가".repeat(8000)])).error);
+		const first = await queue(empty.version, [long, "two", "three"]);
+		assert.equal(first.rows[0], long);
 		assert.ok((await queue(empty.version, [])).error);
 		assert.ok((await queue(first.version, ["/login"])).error);
 		const edited = await queue(first.version, ["new three", "two"]);
@@ -320,9 +410,9 @@ test("web reload stays on one idle interactive turn and preserves terminal draft
 		ctx.hasPendingMessages = () => true;
 		assert.ok((await reload()).error);
 		ctx.hasPendingMessages = () => false;
-		host.working = () => true;
+		host.interruptible = () => false;
 		assert.ok((await reload()).error);
-		host.working = () => false;
+		host.interruptible = () => true;
 		assert.equal((await reload()).accepted, "reload");
 		await look(path);
 		assert.equal(requests.length, 1);
@@ -511,7 +601,12 @@ test("greeting and page are the samples the web reads", async () => {
 		assert.deepEqual([asking.state, asking.asks], ["asking", samples.greeting.asking.asks]);
 		await emit("ui_prompt_end");
 
+		await emit("message_update", { message: { role: "assistant", content: [{ type: "thinking", thinking: "never-forward-this" }] }, assistantMessageEvent: { type: "thinking_delta", delta: "never-forward-this" } });
+		const phase = await ask(path, { op: "talk" });
+		assert.equal(phase.thinking, true);
+		assert.ok(!JSON.stringify(phase).includes("never-forward-this"));
 		await emit("message_update", { message: { role: "assistant", content: [{ type: "thinking", thinking: "no" }, { type: "text", text: "The tests " }] } });
+		assert.equal((await ask(path, { op: "talk" })).thinking, undefined);
 		await emit("tool_execution_start", { toolCallId: "c2", toolName: "read", args: { path: "README.md" } });
 		const { entries, more, reset, live, tools } = await ask(path, { op: "talk", limit: 7 });
 		const want = samples.answer.talk;

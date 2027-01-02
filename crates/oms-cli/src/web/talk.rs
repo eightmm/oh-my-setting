@@ -55,7 +55,7 @@ const WORDS: usize = 16 * 1024;
 /// A chat message to the main Pi, with its list of files.
 pub(super) const MESSAGE: usize = 256 * 1024;
 /// Pictures and other files of one message, and bytes of one that a conversation holds.
-const PICTURES: usize = 6;
+pub(super) const PICTURES: usize = 6;
 const PICTURE: u64 = 8 * 1024 * 1024;
 const PLACE_WAIT: Duration = Duration::from_secs(3);
 const TERMINALS: Duration = Duration::from_secs(1);
@@ -250,6 +250,8 @@ struct Page {
     more: Option<String>,
     reset: bool,
     live: Option<Live>,
+    #[serde(default)]
+    thinking: bool,
     tools: Vec<Call>,
 }
 
@@ -311,15 +313,31 @@ struct Target {
     working: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Attached {
+pub(super) struct Attached {
     id: String,
     /// What the user's computer calls it. It is only said, and is no part of a path here.
     name: String,
 }
 
 impl Attached {
+    pub(super) fn reference(&self, server: &Server) -> Result<String, Refusal> {
+        if self.name.is_empty() {
+            return server
+                .shown
+                .picture_path(&self.id)
+                .map(|p| format!("image: {p}"))
+                .ok_or_else(|| Refusal::bad("picture unavailable; attach it again"));
+        }
+        let path = self
+            .sound()
+            .then(|| server.shown.attachment(&self.id))
+            .flatten()
+            .ok_or_else(|| Refusal::bad("invalid or expired file; attach it again"))?;
+        Ok(format!("{}: {path}", json!(self.name)))
+    }
+
     fn sound(&self) -> bool {
         let name = &*self.name;
         shown::attachment_name(&self.id)
@@ -417,9 +435,12 @@ impl Queue {
             if rows.len() > 8 || !self.version.as_ref().is_some_and(|v| digits(v, 32)) {
                 return Err(Refusal::bad("invalid queue version or size"));
             }
+            if rows.iter().map(String::len).sum::<usize>() > MESSAGE {
+                return Err(Refusal::bad("queued text exceeds 256 KiB in total"));
+            }
             for text in rows {
-                *text = words_within(text, 4096)?;
-                if clean(text, 4100) != *text {
+                *text = words_within(text, MESSAGE)?;
+                if clean(text, MESSAGE + 4) != *text {
                     return Err(Refusal::bad("cannot safely display this follow-up"));
                 }
                 if matches!(first(text), Some('/' | '!')) {
@@ -442,9 +463,8 @@ pub async fn queue(server: &Server, session: &str, what: &Queue) -> Done {
     once(server, session, &request, TALK, |p: Pending| {
         if !digits(&p.version, 32)
             || p.rows.len() > 8
-            || p.rows
-                .iter()
-                .any(|s| s.len() > 4096 || clean(s, 4100) != *s)
+            || p.rows.iter().map(String::len).sum::<usize>() > MESSAGE
+            || p.rows.iter().any(|s| clean(s, MESSAGE + 4) != *s)
         {
             return refused("cannot safely display the pending queue");
         }
@@ -559,7 +579,7 @@ pub(super) fn words(text: &str) -> Result<String, Refusal> {
     words_within(text, WORDS)
 }
 
-fn words_within(text: &str, most: usize) -> Result<String, Refusal> {
+pub(super) fn words_within(text: &str, most: usize) -> Result<String, Refusal> {
     let text = text.replace("\r\n", "\n");
     if text.len() > most {
         let why = format!("the text is longer than {} KiB", most / 1024);
@@ -1721,6 +1741,7 @@ pub async fn show(
             "more": page.more,
             "reset": page.reset,
             "live": page.live,
+            "thinking": page.thinking,
             "tools": page.tools,
             "sent": said.sent,
         }))

@@ -6,11 +6,11 @@ import { machine } from "./machine.js";
 import { formulas } from "./math.js";
 import { change } from "./project.js";
 import { Opening } from "./act.js";
-import { broke, canName, keepCollapsedProjects, mark, note, quickSwitch, sameSession, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
+import { broke, canName, cliNames, keepCollapsedProjects, mark, note, quickSwitch, sameSession, sessionItem, sessionState, sidebar, title, to } from "./parts.js";
 import * as box from "./box.js";
 import { appearance, clearIndex, forgetShelf, keepShelf, pinned, preferences, readingLimit, remember, saveIndex, sheet, tool, tr } from "./desk.js";
-import { archive, clearBoardPosts, clearSplits, detachSaved, detachTarget, joinSessions, savedGroups, splitLayouts } from "./workspace.js";
-import { clearReading, keepPanel, resources } from "./console.js";
+import { archive, clearBoardPosts, nativeMenu, clearSplits, detachSaved, detachTarget, joinSessions, savedGroups, splitLayouts } from "./workspace.js";
+import { clearReading, keepPanel, nativeSession, resources, closeApp, visibleTerminals, savedChatTools, webPrograms, webSession } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
 import { checkDue, clearChecks, clusters } from "./computers.js";
@@ -63,7 +63,8 @@ let creation = new Opening("sidebar", draw);
 function addSession(p) {
   document.querySelector("#switcher:popover-open")?.hidePopover();
   const page = here;
-  creation.fresh(p, (s) => { if (here === page) location.hash = to.session(s.id); });
+  const pi = () => creation.fresh(p, (s) => { if (here === page) location.hash = to.session(s.id); });
+  if (use('/overview').data?.terminal) nativeMenu(p.id, pi); else pi();
 }
 
 // ---- Address
@@ -104,7 +105,7 @@ function positionMenus() {
   if (actions?.menu.open && actions.menu.querySelector('.session-options')) {
     if (!actions.trigger.isConnected) {
       const next = sidebarRow(actions.member)?.querySelector('.session-more');
-      if (next && last('/sessions')?.sessions.some(s => s.id === menuFor && s.boot === actions.boot && !s.twice)) actions.trigger = next;
+      if (next && (actions.cli || last('/sessions')?.sessions.some(s => s.id === menuFor && s.boot === actions.boot && !s.twice))) actions.trigger = next;
     }
     placeMenu(actions);
   }
@@ -117,11 +118,11 @@ for (const target of [window, viewport]) {
     if (!(event.target instanceof Node) || !(actions?.menu.contains(event.target) || floating?.menu.contains(event.target))) positionMenus();
   }, true);
 }
-function sessionMenu(s, label, trigger) {
+function sessionMenu(s, label, trigger, cli = null) {
   const member = trigger.closest('li')?.dataset.key;
   const switcher = document.querySelector("#switcher:popover-open");
   const drawerRect = switcher && trigger.getBoundingClientRect();
-  const idle = sessionState(s) === "idle";
+  const idle = !cli && sessionState(s) === "idle";
   const terminal = last("/overview")?.terminal === true;
   const option = (name, action) => tool([icon({ delete: "trash", close: "power", rename: "rename" }[action]), tr(name)], () => {
     dialog.close();
@@ -135,8 +136,18 @@ function sessionMenu(s, label, trigger) {
       location.hash = to.session(s.id);
     }
   }, action === "rename" ? !s.boot || s.twice : !idle || !terminal);
-  const pin = !pinned(s.id);
-  const dialog = sheet("Session actions", h("p.session-label", null, label),
+  const pin = !cli && !pinned(s.id);
+  const dialog = cli ? sheet('Session actions', h('p.session-label', null, label),
+    h('div.session-options', null,
+      tool([icon('sessions'), tr('Open session', '세션 열기')], () => {
+        dialog.close(); switcher?.hidePopover();
+        sidebarRow(member)?.querySelector('a.proj-session')?.click();
+      }),
+      tool([icon('power'), cli.chat ? tr('Close session') : tr('Hide terminal', '터미널 숨기기')], () => {
+        dialog.close(); switcher?.hidePopover(); cli.close();
+      })),
+    note('quiet', tr('Running tasks will continue.', '실행 중인 작업은 계속됩니다.')))
+    : sheet("Session actions", h("p.session-label", null, label),
     h('small.session-identity', null, [s.pid && `PID ${s.pid}`, s.model].filter(Boolean).join(' · ')),
     h("div.session-options", null,
       here[0] === "session" && here[1] !== s.id && !view.companion?.(s.id) && s.boot && view.splitChat && tool([icon("sessions"), tr("Open side by side", "나란히 열기")], () => {
@@ -153,7 +164,7 @@ function sessionMenu(s, label, trigger) {
       }),
       option("Rename session", "rename"), option("Close session", "close"), option("Delete chat", "delete")),
     !idle ? note("quiet", canName(s) ? tr("Close or delete after the turn ends.", "작업이 끝난 뒤에 닫거나 삭제할 수 있습니다.") : tr("You can edit the name now and save when Pi is ready.", "이름은 지금 입력할 수 있고, 저장은 Pi가 준비된 뒤에 할 수 있습니다.")) : !terminal && note("quiet", tr("Closing or deleting requires terminal access.")));
-  menuFor = s.id;
+  menuFor = cli ? member : s.id;
   trigger.setAttribute("aria-expanded", "true");
   dialog.addEventListener("close", () => {
     menuFor = null;
@@ -164,7 +175,7 @@ function sessionMenu(s, label, trigger) {
     if (switcher && !switcher.matches(":popover-open") && document.activeElement === document.body) document.querySelector(".switcher")?.focus();
   }, { once: true });
   dialog.setAttribute("closedby", "any");
-  actions = { menu: dialog, trigger, side: true, drawerRect, member, boot: s.boot };
+  actions = { menu: dialog, trigger, side: true, drawerRect, member, cli:!!cli, boot: s?.boot };
   menuSize.observe(dialog);
   placeMenu(actions);
 }
@@ -193,7 +204,11 @@ function followJournal([name, id], sameRun) {
   journalVisit = detail ? history.state?.journal : undefined;
 }
 
-function make([name, id, tab], intent) {
+addEventListener('oms-cli-sessions', () => draw(true));
+
+function make([name, id, tab, owner], intent) {
+  if (name === 'cli' && /^p[0-9a-f]{8}$/.test(id) && cliNames.has(tab)) return nativeSession(id, tab, draw);
+  if (name === 'chat' && /^p[0-9a-f]{8}$/.test(id) && cliNames.has(tab) && (!owner || owner.length <= 300)) return webSession(id, tab, owner || null);
   if (name === "change" && tab) return change(id, tab, draw, visitSession);
   if (name === "run" && id) return runView(id, tab, draw, undefined, visitSession);
   if (name === "session" && id) return talk(id, draw, intent?.id === id ? intent : null, visitSession);
@@ -408,7 +423,7 @@ function leave(ended) {
   recent = [];
   journalVisit = undefined;
   listFilters.clear();
-  clearReading(); // Closing a conversation may have saved a reading position.
+  clearReading(ended); // Closing a conversation may have saved a reading position.
   view = null;
   here = null;
   forget();
@@ -689,14 +704,24 @@ function frame() {
   const menu = over?.read_only === false ? { open: sessionMenu, id: menuFor, split: !compact.matches && view.splitChat, drag: !compact.matches && sessionDrag } : null;
   const sessions = use("/sessions").data?.sessions ?? [];
   const taken = new Set(), panes = new Set(), sharedIds = new Set(), nested = new Map(), shared = [];
-  const activeRows = [];
+  const activeRows = [], groupedApps = new Set();
+  function appMenu(app, trigger, label, detach) {
+    sessionMenu(null, label, trigger, {chat:app.chat, close() {
+      if (detach && !detach()) return;
+      closeApp(app);
+      const href = app.chat ? to.chat(app.project, app.program, app.session) : to.cli(app.project, app.program);
+      if (location.hash === href) location.hash = to.project(app.project);
+      draw(true);
+    }});
+  }
+  appMenu.id = menuFor;
   const group = view.splitGroup?.(over?.projects, (s, active, pane) => {
     taken.add(s.id);
     activeRows.push(s);
     const live = sessions.find((r) => !r.twice && r.id === s.id && r.boot === s.boot && r.project_id === s.project_id && r.directory === s.directory);
     if (live) panes.add(live);
     return sessionItem(live ?? s, null, active, false, pane.draft || (!view.companion(s.id) && hasDraft(s.id)), live && menu, pane);
-  });
+  }, app => groupedApps.add(to.chat(app.project, app.program, app.session)), appMenu);
   const place = (box, owners, rows) => {
     const id = owners[0];
     if (id && owners.every(owner => owner === id) && over?.projects?.some((p) => p.id === id)) {
@@ -713,12 +738,18 @@ function frame() {
     else location.hash = to.session(primary.id);
   };
   const savedItem = (s, pane) => sessionItem(s, null, here[0] === "session" && here[1] === s.id, false, hasDraft(s.id), menu, pane);
-  for (const { box, rows, owners } of savedGroups(sessions, over?.projects, taken, resume, draw, savedItem)) {
+  const programs = over?.terminal ? webPrograms() : [];
+  const include = a => {
+    const href = to.chat(a.project, a.program, a.session);
+    if (groupedApps.has(href) || !programs.some(p => p.project === a.project && p.program === a.program && p.session === a.session)) return false;
+    groupedApps.add(href); return true;
+  };
+  for (const { box, rows, owners } of savedGroups(sessions, over?.projects, taken, resume, draw, savedItem, savedChatTools, include, appMenu)) {
     for (const s of rows) if (s) panes.add(s);
     place(box, owners, rows);
   }
-  const projects = sidebar(over?.projects, selected ? selected.project_id : inside(), here[0] === "session", selected?.id ?? (here[0] === "session" ? here[1] : null),
-    { start: addSession, busy: creation.busy, hasDraft, sessionMenu: menu, nested, panes, sharedIds, jump, redraw: () => draw(true) });
+  const projects = sidebar(over?.projects, selected ? selected.project_id : inside(), ['session', 'chat', 'cli'].includes(here[0]), selected?.id ?? (here[0] === "session" ? here[1] : null),
+    { start: addSession, programs: over?.terminal ? [...programs.filter(a => !groupedApps.has(to.chat(a.project, a.program, a.session))), ...visibleTerminals(over.programs)] : [], appMenu, busy: creation.busy, hasDraft, sessionMenu: menu, nested, panes, sharedIds, jump, redraw: () => draw(true) });
   projects.id = "switcher";
   projects.prepend(...shared);
   if (compact.matches) {

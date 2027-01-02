@@ -4,6 +4,7 @@ import { refresh, use } from "./api.js";
 import { pinned, projectStyle, searchText, sheet, tr, unread } from "./desk.js";
 
 /// Addresses in the page. Only these build one, so an id can never be more than an id.
+export const cliNames = new Map([['codex', 'Codex'], ['claude', 'Claude Code'], ['agy', 'Antigravity']]);
 export const to = {
   change: (project, id) => `#/change/${encodeURIComponent(project)}/${encodeURIComponent(id)}`,
   inbox: (id) => id ? `#/inbox/${encodeURIComponent(id)}` : "#/inbox",
@@ -12,6 +13,8 @@ export const to = {
   jobs: (machine) => `#/jobs/${encodeURIComponent(machine)}`,
   project: (id) => `#/project/${encodeURIComponent(id)}`,
   session: (id) => `#/session/${encodeURIComponent(id)}`,
+  cli: (id, program) => `#/cli/${encodeURIComponent(id)}/${program}`,
+  chat: (id, program, owner) => `#/chat/${encodeURIComponent(id)}/${program}${owner ? '/' + encodeURIComponent(owner) : ''}`,
   run: (id, tab) => `#/run/${encodeURIComponent(id)}${tab ? `/${tab}` : ""}`,
 };
 
@@ -48,6 +51,14 @@ export function mark(shape, text, tone = TONES[shape]) {
 }
 // A state this page does not know yet is shown as it came.
 export const stateLabel = name => tr(STATES[name]?.[0] ?? (name ? String(name).replaceAll("_", " ") : "unknown"));
+export function stepLabel(ran, read, wrote, other, told) {
+  const named = [ran && `ran ${some(ran, 'command')}`, read && `read ${some(read, 'file')}`, wrote && `edited ${some(wrote, 'file')}`].filter(Boolean);
+  const all = [...named, other && some(other, named.length ? 'other call' : 'tool call')].filter(Boolean).join(', ') || some(told, 'notice');
+  return tr(all.charAt(0).toUpperCase() + all.slice(1),
+    [ran && `명령 ${count(ran)}개 실행`, read && `파일 ${count(read)}개 읽음`, wrote && `파일 ${count(wrote)}개 수정`,
+      other && `${named.length ? '다른 ' : ''}도구 호출 ${count(other)}개`].filter(Boolean).join(', ') || `알림 ${count(told)}개`);
+}
+
 export function state(name, label = stateLabel(name)) {
   return mark(STATES[name]?.[1] ?? "query", label);
 }
@@ -288,9 +299,36 @@ function activity(p, list) {
   return h("span.proj-status", { title: label, "aria-label": label }, glyph(shape, ` ${TONES[shape]}`), list.length);
 }
 
+const cliPhases = new Map();
+export function cliPhase(href, phase) {
+  if ((cliPhases.get(href) ?? 'idle') === phase) return;
+  if (phase === 'idle') cliPhases.delete(href);
+  else cliPhases.set(href, phase);
+  queueMicrotask(() => globalThis.dispatchEvent?.(new Event('oms-cli-sessions')));
+}
+
+export function cliItem(app, number, select, active, suffix, menu, detach) {
+  const { project, program, session, chat } = app;
+  const href = chat ? to.chat(project, program, session) : to.cli(project, program);
+  const title = [cliNames.get(program), suffix].filter(Boolean).join(' · ');
+  const label = tr('Session actions');
+  const phase = cliPhases.get(href) ?? 'idle', shape = STATES[phase][1];
+  return h('li', { 'data-key':href }, h('a.proj-session', { href, title,
+    'data-state':chat ? phase : null, 'aria-label':chat ? `${title}, ${stateLabel(phase)}` : null,
+    'aria-current':(active ?? location.hash === href) ? 'page' : null,
+    onclick:select && (e => {
+      if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button) return;
+      e.preventDefault(); document.querySelector('#switcher:popover-open')?.hidePopover(); select();
+    }) }, chat ? glyph(shape, ` ${TONES[shape]} proj-session-dot`) : icon('terminal'), h('span.proj-session-title', null, number && `${number} · `, title), !chat && h('small', null, 'CLI')),
+    menu && h('button.session-more', {type:'button', title:label, 'aria-label':`${label}: ${title}`, 'aria-haspopup':'dialog',
+      'aria-expanded':String(menu.id === href), onclick:e => menu(app, e.currentTarget, title, detach)}, icon('more')));
+}
+
 /// The projects in the sidebar; `current` is the one that the page is about.
 export function sidebar(projects = [], current = null, session = false, currentSessionId = null, add = null) {
   const open = new Map(), live = new Set();
+  const programs = Map.groupBy((add?.programs ?? []).filter(x => cliNames.has(x.program)), x => x.project);
+  for (const id of programs.keys()) live.add(id);
   for (const s of use("/sessions").data?.sessions ?? []) {
     if (!s?.id) continue;
     live.add(s.project_id);
@@ -304,7 +342,7 @@ export function sidebar(projects = [], current = null, session = false, currentS
   const groups = Map.groupBy(visible, (p) => p.pinned ? "Pinned" : p.id !== current && p.idle_temporary === true && !live.has(p.id) ? "Temporary" : "Other");
   const byName = Map.groupBy(projects, (p) => p.name);
   const byId = new Set(projects.map(p => p.id));
-  const ids = projects.filter((p) => open.has(p.id)).map((p) => p.id);
+  const ids = projects.filter((p) => open.has(p.id) || programs.has(p.id)).map((p) => p.id);
   const fold = (keys, close) => {
     for (const id of keys) {
       collapsed.delete(id);
@@ -330,8 +368,10 @@ export function sidebar(projects = [], current = null, session = false, currentS
     const activeProject = p.id === current;
     const group = add?.nested?.get(p.id);
     const rest = group ? list.filter((s) => !add.panes.has(s)) : list;
-    const shut = list.length > 0 && collapsed.has(p.id);
-    const cls = [activeProject && "here", list.length > 0 && "has-sessions", shut && "is-collapsed"].filter(Boolean).join(" ") || null;
+    const apps = programs.get(p.id);
+    const any = list.length > 0 || !!apps;
+    const shut = any && collapsed.has(p.id);
+    const cls = [activeProject && "here", any && "has-sessions", shut && "is-collapsed"].filter(Boolean).join(" ") || null;
     const above = apart(p, byName.get(p.name));
     const runs = p.now?.counts?.running;
     const running = runs > 0 && tr(`${some(runs, "run")} in this project · agents and local or remote jobs starting, running or no longer tracked. Excludes queued work and Pi sessions.`,
@@ -340,12 +380,14 @@ export function sidebar(projects = [], current = null, session = false, currentS
       h("a.proj-link", { href: to.project(p.id), title: p.root, "aria-current": !activeProject ? null : onSession ? "true" : "page" },
         tile(p.id, p.name), h("span", null, p.name ?? known(""), above && h("small", null, ` ${above}`)),
         running && h("span.proj-runs.num", { title: running, "aria-label": running }, icon("jobs"), count(runs)),
-        shut && activity(p, list), p.waiting ? h("span.badge.num", { "aria-label": tr(`${p.waiting} waiting`, `결정 필요 ${p.waiting}건`) }, p.waiting) : null),
-      list.length > 0 && h("button.proj-toggle", { type: "button", "data-key": "toggle", "aria-expanded": String(!shut),
+        shut && list.length > 0 && activity(p, list), p.waiting ? h("span.badge.num", { "aria-label": tr(`${p.waiting} waiting`, `결정 필요 ${p.waiting}건`) }, p.waiting) : null),
+      any && h("button.proj-toggle", { type: "button", "data-key": "toggle", "aria-expanded": String(!shut),
         "aria-label": tr(`${shut ? "Expand" : "Collapse"} sessions for ${known(p.name)}`, `${known(p.name)} 세션 ${shut ? "펼치기" : "접기"}`), onclick: () => fold([p.id], () => !shut) }, icon("down")),
       add?.start && canOpenPi(p) && h("button.proj-add", { type: "button", "data-key": "add", title: tr("New session", "새 세션"),
         "aria-label": tr(`New session in ${known(p.name)}`, `${known(p.name)}에 새 세션`), "aria-disabled": add.busy ? "true" : null,
         onclick: add.busy ? null : () => add.start(p) }, "+"),
+      !shut && apps && h('ul.proj-sessions', null, apps.map(app => cliItem(app, null, null, null,
+        app.session && (list.find(s => s.id === app.session)?.name?.trim() || app.session.slice(-8)), add.appMenu))),
       !shut && group,
       !shut && projectSessions(p, rest, { activeProject, currentSessionId, hasDraft: add?.hasDraft, sessionMenu: add?.sessionMenu }));
   };

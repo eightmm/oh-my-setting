@@ -564,6 +564,14 @@ const korean = {
   "enter a check explicitly to continue a checked patch": "검사한 패치를 이어 가려면 검사 명령을 직접 입력하세요",
   "tmux did not answer; check the terminal before trying again": "tmux가 응답하지 않았습니다. 터미널을 확인한 뒤 다시 시도하세요",
   "preview expired, moved or already used; check runs before trying again": "미리보기가 만료됐거나 이미 쓰였습니다. 실행 목록을 확인한 뒤 다시 시도하세요",
+  "attach between one and six files": "파일은 1~6개까지 첨부할 수 있습니다",
+  "too many attachments": "첨부 파일이 너무 많습니다",
+  "text and file references exceed 256 KiB": "메시지와 첨부 경로가 256 KiB를 넘습니다",
+  "invalid note or sensitive content (256 KiB maximum)": "게시할 수 없습니다. 256 KiB를 넘거나 키·비밀번호 같은 민감한 내용이 들어 있습니다",
+  "board full; notes expire after 30 minutes": "게시판이 가득 찼습니다. 글은 30분 뒤 사라집니다",
+  "choose an allowed subscription CLI": "허용된 구독 CLI를 선택하세요",
+  "choose an effort supported by the selected model": "선택한 모델이 지원하는 추론 강도를 고르세요",
+  "choose a successful direct run here, with the same access; only patches can change accounts": "이 프로젝트에서 완료된 실행만 이어 갈 수 있습니다",
   "settings changed; restart the web server before starting direct tasks": "설정이 바뀌었습니다. 웹 서버를 다시 시작한 뒤 작업을 시작하세요",
   "login changed during preview": "미리보기 중에 계정이 바뀌었습니다. 다시 미리 보세요",
   "too many open previews; wait two minutes": "열린 미리보기가 너무 많습니다. 2분 뒤에 다시 시도하세요",
@@ -721,6 +729,8 @@ export const tr = (label, translation) => options.lang === "ko" && typeof label 
 export function reason(text) {
   const [, files] = /^later edits conflict: (.+)$/s.exec(text) ?? [];
   if (files) return tr(text, `그 뒤에 같은 위치가 수정되어 되돌릴 수 없습니다: ${files}`);
+  const [, cli] = /^([^:]+): need a recent subscription reading; check `oms status` on the host$/.exec(text) ?? [];
+  if (cli) return tr(text, `${cli}: 최근에 확인된 구독 정보가 필요합니다. 서버에서 \`oms status\`를 확인하세요`);
   const [part] = Object.hasOwn(korean, text) ? [] : /\d+/.exec(text) ?? [];
   return tr(text, part && korean[text.replace(part, "#")]?.replace("#", part));
 }
@@ -754,7 +764,7 @@ export function projectStyle(id, update) {
   } catch { return {}; }
 }
 /// What people made in this tab, and the sizes of the text.
-const SHELF = /^oms-(?:(?:project-prefs|favorites|branches|templates|snapshots|split-layout)$|(?:notes|board|outbox) )/;
+const SHELF = /^oms-(?:(?:project-prefs|favorites|branches|templates|snapshots|split-layout|cli-threads)$|(?:notes|board|outbox) )/;
 const SIZES = /^oms-text-/;
 /// A login clears what the browser kept. What this gives puts it back.
 export function keepShelf() {

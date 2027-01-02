@@ -5571,7 +5571,21 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
     fs::remove_file(rig.repo.join(".env")).unwrap();
     assert!(!current(), "HEAD moved during clean history lookup");
     assert_eq!(rig.read("moved-to").lines().count(), 6);
+
+    // The recorded commit is unavailable (for example after pruning). The
+    // dirty checkout cannot match anything; don't materialize a snapshot.
+    rig.program(
+        "bin/git",
+        "#!/bin/sh\nPATH=${PATH#*:}\necho \"$*\" >> ~/unavailable-git\n\
+         case \" $* \" in *' cat-file '*) while read -r object; do echo \"$object missing\"; done; exit 0;; esac\nexec git \"$@\"\n",
+    );
+    rig.put("repo/a.txt", "changed again\n");
+    assert!(!current());
+    let calls = rig.read("unavailable-git");
+    assert!(calls.contains("cat-file"), "{calls}");
+    assert!(calls.lines().count() <= 3, "{calls}");
     fs::remove_file(rig.home.join("bin/git")).unwrap();
+    fs::write(&path, original).unwrap();
     assert!(current(), "a different commit but the same tree");
 }
 

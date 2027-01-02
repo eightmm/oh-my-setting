@@ -55,7 +55,7 @@ pub(super) fn parse(event: &str) -> Result<Event<'_>> {
     }
 }
 
-pub(crate) fn validate(m: &Manager, cwd: &Path, event: &str) -> Result<()> {
+pub fn validate(m: &Manager, cwd: &Path, event: &str) -> Result<()> {
     let event = super::words("watch", event, 200)?;
     match parse(&event)? {
         Event::Gpu(name, _) | Event::Machine(name) => {

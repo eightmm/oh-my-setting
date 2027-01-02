@@ -29,13 +29,13 @@ mod clock;
 mod dispatch;
 mod timer;
 mod watch;
-pub(crate) use watch::validate as validate_watch;
+pub use watch::validate as validate_watch;
 
 use clock::clock;
 pub use clock::{CiOn, Day, Offset, RunOn, When, local_offset, moment};
 pub use dispatch::{Going, Seen, Start, claim, quiet, tick};
 use dispatch::{next_look, pass};
-pub(crate) use timer::hand_over;
+pub use timer::hand_over;
 pub use timer::{Timer, arm, armed, rearm, restore, settled, startup, timer};
 
 const SCHEMA: u32 = 1;

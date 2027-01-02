@@ -63,6 +63,7 @@ pub fn events(row: &Value) -> Vec<Event> {
             match text(item, "type") {
                 "agent_message" if done => vec![Event::Text(text(item, "text").into())],
                 // The wrapper item repeats the command it runs.
+                "reasoning" if !done => vec![Event::Thinking],
                 "agent_message" | "reasoning" | "todo_list" | "tool_call" => vec![],
                 // `model rerouted: A -> B (reason)`
                 "error" if text(item, "message").starts_with("model rerouted: ") => {

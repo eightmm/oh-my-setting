@@ -5,7 +5,7 @@ import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionCont
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { changes } from "./changes.ts";
-import { chat, chatBoot } from "./chat.ts";
+import { chat, chatBoot, idleCompaction } from "./chat.ts";
 import { sessions } from "./sessions.ts";
 import { update } from "./compact.ts";
 import { type Approval, Consent, denied, Questions, type SessionGuard } from "./consent.ts";
@@ -956,7 +956,13 @@ export default function oms(pi: ExtensionAPI): void {
 		const checks = (checked_by ?? []).map((c) => `${c.id} (${[c.provider, c.model].filter(Boolean).join(" ")}, ${c.status}${c.independence ? `; ${c.independence}` : ""})`);
 		const comparison = [format.workspaceComparison(workspace_comparison), checks.length ? `Checked by ${checks.join(", ")}.` : ""].filter(Boolean).join("\n");
 		const steps = rest > 0 ? [{ tool: "oms_agents", args: { action: "result", id, offset: from + PAGE }, why: "the next page" }, ...next(run)] : next(run);
-		return reply(`${format.facts(run)}${comparison ? `\n${comparison}` : ""}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run, steps);
+		// Keep failures, job freshness and model mismatches visible on every page.
+		const continuation = from > 0 && run.mode === "read_only" && run.action !== "job" && run.status === "succeeded"
+			&& !run.error && !run.served_mismatch && !run.verified && !run.verify_pending && !run.patch && !run.kept;
+		// format.line also includes the worker's summary. Keep worker text inside quote().
+		const header = continuation ? `[${run.id} · ${run.action} · ${format.who(run)} · ${run.status}] · details: offset 0` : format.facts(run);
+		const receipt = judged ? `\nVerdict: ${run.verdict}.` : "";
+		return reply(`${header}${receipt}${comparison ? `\n${comparison}` : ""}\n${format.quote(body.slice(from, from + PAGE), run)}${more}`, run, steps);
 	}
 
 	/** A part of a transcript; offsets are bytes, as the core counts them. */
@@ -1170,9 +1176,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, projects, quota, models [all], prices, doctor, cancel <id>, use <account>, paid [off [account]], footer oms|pi, hud auto|compact|minimal|sidebar|off, hud height auto|N",
+		description: "Agent Hub: agents, projects, quota, models [all], prices, doctor, cancel <id>, use <account>, paid [off [account]], idle-compact [on|off], footer oms|pi, hud auto|compact|minimal|sidebar|off, hud height auto|N",
 		getArgumentCompletions: (prefix) =>
-			["agents", "projects", "quota", "models", "models all", "prices", "doctor", "cancel", "use", "paid", "paid off", "footer oms", "footer pi", ...HUDS.map((m) => `hud ${m}`), "hud height auto"]
+			["agents", "projects", "quota", "models", "models all", "prices", "doctor", "cancel", "use", "paid", "paid off", "idle-compact", "idle-compact on", "idle-compact off", "footer oms", "footer pi", ...HUDS.map((m) => `hud ${m}`), "hud height auto"]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -1202,6 +1208,11 @@ export default function oms(pi: ExtensionAPI): void {
 					if (!await ctx.ui.confirm("Fork in Pi?", `Switch to a new session before question ${entry}? The original history stays on disk. Files are not restored.`)) return;
 					if (!valid() || leaf !== ctx.sessionManager.getLeafId()) throw new Error("The conversation changed. Choose the question again.");
 					await ctx.fork(entry, { position: "before" });
+				} else if (verb === "idle-compact") {
+					if (!/^idle-compact(?:\s+(?:on|off))?$/.test(args.trim())) throw new Error("Use /oms idle-compact [on|off]");
+					const enabled = idleCompaction(pi, ctx, value ? value === "on" : undefined);
+					ctx.ui.notify(pi.getSettings().compaction?.enabled === false ? "Idle compaction off: Pi compaction is disabled." : enabled
+						? "Idle compaction on: 10 min at 75% context or 1 hour at 50%. Minimum 32,000 tokens. Subscription or local only." : "Idle compaction off for this session.", "info");
 				} else if (verb === "prices") {
 					const { providers } = await core.call("providers.list", { refresh: false, local_health: false });
 					ctx.ui.notify(priceTable(providers, ctx.modelRegistry), "info");
@@ -1367,9 +1378,11 @@ export default function oms(pi: ExtensionAPI): void {
 		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, anchors, missed };
 	});
 	// Last: Pi asks its handlers in order, and this one has to see what the others let through.
+	const interruptible = () => !departing && !working && !hub && !passing.busy && !live.size && !groups.size && !ready.size && !reports.length && !goal.blocksShutdown();
 	const chatIdle = chat(pi, core, {
 		session: activeSession, barred, busy: () => passing.busy, questions,
 		working: (id) => [...live.values()].some((r) => owner(r) === id) || goal.blocksShutdown(),
+		interruptible,
 		reload: (current) => { if (!pendingUpgrade && !dispatched && canReload()) dispatchReload(0, current); },
 	});
 	// Only installed interactive sessions. Never type into a terminal, enqueue a model
@@ -1378,8 +1391,7 @@ export default function oms(pi: ExtensionAPI): void {
 	let pendingUpgrade = false, dispatched = false, retries = 0;
 	let retry: NodeJS.Timeout | undefined;
 	let requested: (() => boolean) | undefined;
-	const canReload = () => context?.mode === "tui" && !departing && !working && !hub && !passing.busy
-		&& !live.size && !groups.size && !ready.size && !reports.length && !goal.blocksShutdown() && chatIdle() && !context.ui.getEditorText();
+	const canReload = () => context?.mode === "tui" && interruptible() && chatIdle() && !context.ui.getEditorText();
 	function upgrade(left = 12): void {
 		if (!pendingUpgrade || dispatched || departing) return;
 		clearTimeout(retry);

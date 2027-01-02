@@ -23,12 +23,99 @@ export function ask(title, body, yes, go) {
   box().showModal();
 }
 
+// A separate dialog leaves both a direct task and a chat draft mounted underneath.
+export function modelLabel(id, version) {
+  return version && id && !id.includes(version) ? `${id} ${version}` : id;
+}
+
+export function cliModel(path, account, write, changed, valid) {
+  const automatic = tr('Auto model', '자동 모델'), level = tr('Effort', '추론 강도');
+  let id = '', effort = '', picker;
+  const trigger = button(automatic, open);
+  trigger.className = 'cli-model';
+  trigger.setAttribute('aria-haspopup', 'dialog');
+  function set(model = '', value = '', version = '') {
+    id = model; effort = value;
+    trigger.title = trigger.textContent = [modelLabel(id, version) || automatic, effort].filter(Boolean).join(' · ');
+    trigger.setAttribute('aria-label', `${tr('Model', '모델')}: ${trigger.title}`);
+  }
+  set();
+  async function open(query = '', requested = '') {
+    const provider = account();
+    if (!provider || !valid() || trigger.disabled || picker?.open) return;
+    const search = h('input', { type:'text', maxlength:160, placeholder:tr('Search or enter a model ID', '모델 검색 또는 ID 입력'), autocomplete:'off' });
+    const list = h('div.cli-model-list'), levels = h('div.cli-efforts', { role:'group', 'aria-label':level });
+    const info = h('small.quiet', { role:'status' }, tr('Checking available models…', '사용 가능한 모델 확인 중…'));
+    const warning = h('small.warn', {hidden:true}, tr('Ultracode · xhigh + automatic workflows. Allows multi-agent runs without further prompts and can use much more of your plan. Claude settings may disable workflows.', 'Ultracode · xhigh + 자동 워크플로. 추가 확인 없이 여러 에이전트를 실행할 수 있어 구독 한도를 더 빨리 소모합니다. Claude 설정에 따라 워크플로가 비활성화될 수 있습니다.'));
+    const apply = button(tr('Select', '선택'), save); apply.classList.add('main');
+    const dialog = picker = h('dialog.cli-picker', { 'aria-label':tr('Select model', '모델 선택') },
+      h('strong', null, provider, ' · ', tr('Model', '모델')), search, info, list, levels, warning,
+      h('div.tools', null, button(tr('Cancel', '취소'), () => dialog.close()), apply));
+    dialog.onclose = () => dialog.remove();
+    document.body.append(dialog); dialog.showModal(); search.focus();
+    let catalog = [], options = [], index = 0, value = requested || effort;
+    const here = () => dialog.open && valid() && provider === account() && !trigger.disabled;
+    function save() {
+      if (!here() || !options[index]) return;
+      const row = options[index];
+      set(row.id, value, row.version); dialog.close(); changed(id, effort, row.manual, row.version);
+    }
+    function choose(i, keep = false) {
+      index = i;
+      const row = options[i], choices = row?.efforts || [];
+      if (!keep || (value && !choices.includes(value))) value = requested || (row?.id === id && choices.includes(effort) ? effort : '');
+      warning.hidden = value !== 'ultracode';
+      for (const [n, b] of [...list.children].entries()) b.setAttribute('aria-pressed', String(n === i));
+      list.children[i]?.scrollIntoView({ block:'nearest' });
+      levels.hidden = !choices.length;
+      levels.replaceChildren(h('small.quiet', null, level), ...['', ...choices].map(e => {
+        const b = button(e === 'ultracode' ? 'Ultracode' : e || tr('Auto', '자동'), () => { value = e; choose(index, true); levels.querySelector('[aria-pressed=true]')?.focus(); });
+        b.setAttribute('aria-pressed', String(e === value)); return b;
+      }));
+      apply.disabled = !row;
+    }
+    function draw(preferred) {
+      const q = search.value.trim();
+      options = catalog.filter(m => modelLabel(m.id, m.version).toLowerCase().includes(q.toLowerCase()));
+      if (!q && !requested) options.unshift({id:''});
+      const literal = requested ? '' : q || id;
+      if (literal && !options.some(m => m.id === literal || modelLabel(m.id, m.version).toLowerCase() === literal.toLowerCase())) options.push({id:literal, manual:true});
+      list.replaceChildren(...options.map((m, i) => {
+        const detail = [m.manual && tr('Manual ID · checked at preview', '직접 입력 · 미리보기에서 확인'), m.context && `${count(m.context)} CTX`].filter(Boolean).join(' · ');
+        const b = button([h('span', null, modelLabel(m.id, m.version) || automatic), h('small.quiet', null, detail)], () => choose(i));
+        b.dataset.model = m.id; return b;
+      }));
+      choose(Math.max(0, options.findIndex(m => m.id === preferred)), true);
+    }
+    search.oninput = () => { if (options.length || catalog.length) draw(search.value.trim()); };
+    search.onkeydown = e => {
+      if (e.isComposing || e.altKey || e.ctrlKey || e.metaKey) return;
+      if (e.key === 'Enter') { e.preventDefault(); save(); }
+      if (options.length && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        e.preventDefault(); choose((index + (e.key === 'ArrowDown' ? 1 : -1) + options.length) % options.length);
+      }
+    };
+    if (typeof query === 'string') search.value = query;
+    apply.disabled = true;
+    try {
+      const result = await act(path, { action:'models', provider, write:write() });
+      if (!here()) return;
+      if (result.provider !== provider || !Array.isArray(result.models)) throw Error(tr('Unexpected model list', '모델 목록이 일치하지 않습니다.'));
+      catalog = requested ? result.models.filter(m => m.efforts?.includes(requested)) : result.models;
+      info.textContent = requested && !catalog.length ? tr('No available model reports support for this option.', '이 옵션을 지원하는 모델이 확인되지 않았습니다.') : catalog.length ? tr('↑ ↓ to move · Enter to select · Esc to close', '↑ ↓ 이동 · Enter 선택 · Esc 닫기') : tr('No available models reported.', '사용 가능한 모델이 보고되지 않았습니다.');
+    } catch (e) { if (!here()) return; info.textContent = e.message; }
+    draw(search.value.trim() || id);
+  }
+  return { trigger, open, set, close:() => picker?.close(), request:() => ({ model:id || undefined, effort:effort || undefined }) };
+}
+
 /// Explicitly addressed work. No Pi draft, automatic retry or automatic apply.
 export function direct(project, run, name = project) {
   const path = `/projects/${encodeURIComponent(project)}/direct`;
   const dialog = box();
   const provider = h('select');
-  const model = h('input', { placeholder: tr('optional model ID', '모델 ID (선택)') });
+  const model = cliModel(path, () => provider.value, () => write.checked, () => task.focus(), () => here() && !fields.disabled);
+  provider.onchange = () => { model.set(); model.trigger.disabled = !provider.value; };
   const task = h('textarea', { rows: 5 });
   const write = h('input', { type: 'checkbox', disabled: !!run });
   write.checked = run?.mode === 'write';
@@ -47,7 +134,7 @@ export function direct(project, run, name = project) {
   const preview = button(tr('Preview', '미리보기'), review);
   const cancel = button('Go back', () => { if (dialog.dispatchEvent(new Event('cancel', { cancelable: true }))) dialog.close(); });
   const actions = h('div.tools', null, cancel, preview);
-  const fields = h('fieldset', { disabled: true }, label(tr('CLI account', 'CLI 계정'), provider), label(tr('Model', '모델'), model),
+  const fields = h('fieldset', { disabled: true }, label(tr('CLI account', 'CLI 계정'), provider), label(tr('Model', '모델'), model.trigger),
     label(tr('Task', '작업'), task), label(tr('Isolated patch', '격리 패치'), write), label(tr('Check', '검사'), check),
     label(goal, acceptance ? h('pre.lines', null, acceptance) : criteria));
   write.onchange = () => { criteria.disabled = check.disabled = !write.checked; };
@@ -68,6 +155,7 @@ export function direct(project, run, name = project) {
     provider.append(h('option', { value: '' }, tr('Choose a CLI', 'CLI 선택')), ...logins.map(id => h('option', null, id)));
     if (run) provider.value = run.provider;
     provider.disabled = !!run && !write.checked;
+    provider.onchange();
     fields.disabled = preview.disabled = false;
     task.focus();
   }).catch(failed);
@@ -81,7 +169,7 @@ export function direct(project, run, name = project) {
     const change = button(tr('Edit', '수정'), () => { edit(); task.focus(); });
     status.replaceChildren(tr('Checking…', '확인 중…'));
     try {
-      const plan = await act(path, { action: 'preview', provider: provider.value, model: model.value.trim() || undefined,
+      const plan = await act(path, { action: 'preview', provider: provider.value, ...model.request(),
         task: task.value, write: write.checked, acceptance: required, verify: write.checked && !acceptance && check.value.trim() || undefined, previous: run?.id });
       if (!here()) return;
       const room = plan.room;

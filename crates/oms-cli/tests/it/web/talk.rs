@@ -1328,6 +1328,100 @@ fn whether_a_message_got_there_is_said_only_when_it_is_known() {
     assert_eq!(send("s41").status, 200);
 }
 
+/// A session on a key that costs money: each thing that is missing refuses it and starts
+/// nothing, and what starts has the key profile that was named.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_paid_session_starts_only_as_it_was_allowed_and_confirmed() {
+    use std::os::unix::fs::DirBuilderExt;
+    let Some(mut desk) = crate::session::Desk::new() else {
+        return;
+    };
+    desk.rig.env.retain(|(name, _)| name != "XDG_RUNTIME_DIR");
+    let rig = &desk.rig;
+    // Ready only with a profile of its own, and a session says which one it got.
+    rig.program(
+        "bin/pi",
+        r#"#!/bin/sh
+if [ "$1 $2" = 'auth check' ]; then
+  case "$PI_CODING_AGENT_DIR" in
+  */pi-key-openai~2) echo "{\"status\":\"ready\",\"provider\":\"$4\",\"authType\":\"api_key\"}" ;;
+  *) echo "{\"status\":\"not_ready\",\"provider\":\"$4\"}"; exit 1 ;;
+  esac
+  exit
+fi
+echo "${PI_CODING_AGENT_DIR##*/}" >>"$HOME/opened"
+exec cat
+"#,
+    );
+    save(&store(rig), &record(rig, "r1", 5, RunStatus::Succeeded));
+    for name in ["openai~2", "deepseek"] {
+        let home = rig.home.join(format!(".local/state/oms/pi-key-{name}"));
+        let mut private = fs::DirBuilder::new();
+        private.recursive(true).mode(0o700).create(home).unwrap();
+    }
+    let allowed = "[billing]\nallow_main_providers = [\"openai\", \"deepseek\"]\n";
+    let setting = |text: &str| rig.put(".config/oms/config.toml", text);
+    let ask = |web: &Web, body: Value| {
+        let id = web.read("/projects")["projects"][0]["id"].take();
+        post(
+            web,
+            &format!("projects/{}/open", id.as_str().unwrap()),
+            &body,
+        )
+    };
+    let paid = json!({"fresh": true, "confirm_paid_provider": "openai~2"});
+    let none = |got: Got, status: u16, what: &str| {
+        assert_eq!(got.status, status, "{what}: {}", got.body);
+        assert_eq!(desk.tmux.run(&["list-sessions"]), "", "{what}");
+    };
+
+    setting(allowed);
+    let plain = Web::acting(rig);
+    none(
+        ask(&plain, paid.clone()),
+        403,
+        "a login without the terminal",
+    );
+    drop(plain);
+    let mut web = Web::with(rig, &["--control", "--terminal"]);
+    web.log_in();
+    for (profile, what) in [
+        ("openai~99", "no such slot"),
+        ("nobody", "no such provider"),
+        ("../pi", "a path"),
+        ("", "no name"),
+        ("openai", "a slot without a key"),
+        ("deepseek", "a profile that is not signed in"),
+    ] {
+        let body = json!({"fresh": true, "confirm_paid_provider": profile});
+        none(ask(&web, body), 400, what);
+    }
+    let body = json!({"confirm_paid_provider": "openai~2"});
+    none(ask(&web, body), 400, "not asked for as a new one");
+    for (text, what) in [
+        ("", "nothing allowed"),
+        (
+            "[billing]\nallow_main_providers = [\"deepseek\"]\n",
+            "another one allowed",
+        ),
+    ] {
+        setting(text);
+        none(ask(&web, paid.clone()), 400, what);
+    }
+    setting(allowed);
+    rig.put("repo/.oms.toml", "deny_providers = [\"pi/openai\"]\n");
+    none(ask(&web, paid.clone()), 409, "denied by the project");
+    fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
+    assert_eq!(desk.opened(), "");
+
+    let got = ask(&web, paid);
+    assert_eq!(got.status, 200, "{}", got.body);
+    eventually("it runs with its own profile", || {
+        desk.opened() == "pi-key-openai~2\n"
+    });
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn pi_is_opened_once_in_a_project_and_outlives_the_server() {

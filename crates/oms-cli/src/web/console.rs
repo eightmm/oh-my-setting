@@ -36,9 +36,18 @@ use tokio::sync::{Mutex, Semaphore, watch};
 pub enum Action {
     Open {
         program: String,
+        #[serde(default)]
+        check_plan: bool,
         /// Which of the shells, 1 to 12; none is the first. A `null` is not none.
         #[serde(default, deserialize_with = "given")]
         slot: Option<u8>,
+    },
+    /// Reconnect to an existing interactive CLI, never create one from a URL.
+    Attach {
+        program: String,
+        reference: String,
+        #[serde(default)]
+        check_plan: bool,
     },
     /// The shells that this login has open in the project.
     Shells {},
@@ -88,12 +97,23 @@ fn given<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u8>, D::Error> {
 impl Action {
     pub fn check(&self) -> Result<(), Refusal> {
         match self {
-            Self::Open { program, slot }
-                if match program.as_str() {
-                    "shell" => slot.is_none_or(|n| (1..=12).contains(&n)),
-                    "claude" | "codex" | "agy" => slot.is_none(),
-                    _ => false,
-                } =>
+            Self::Open {
+                program,
+                slot,
+                check_plan,
+            } if match program.as_str() {
+                "shell" => !check_plan && slot.is_none_or(|n| (1..=12).contains(&n)),
+                "claude" | "codex" | "agy" => slot.is_none(),
+                _ => false,
+            } =>
+            {
+                Ok(())
+            }
+            Self::Attach {
+                program, reference, ..
+            } if matches!(program.as_str(), "claude" | "codex" | "agy")
+                && reference.len() == 24
+                && reference.bytes().all(|c| c.is_ascii_hexdigit()) =>
             {
                 Ok(())
             }
@@ -199,6 +219,15 @@ impl Panes {
         all
     }
 
+    /// Sidebar references belong to this login. They are not terminal input handles.
+    pub(super) fn programs(&self, login: &Known) -> Vec<serde_json::Value> {
+        self.live()
+            .iter()
+            .filter(|p| p.program != "shell" && Arc::ptr_eq(&p.login, &login.id))
+            .map(|p| json!({"project":p.project,"program":p.program,"reference":&p.id[..24]}))
+            .collect()
+    }
+
     /// Whether one runs in the project, or is being opened, which may be there.
     pub fn active(&self, project: &str) -> bool {
         // In this order: one that has just opened is in the list by then.
@@ -230,9 +259,12 @@ impl Panes {
         let ours = |p: &&Arc<Pane>| {
             mine(p)
                 && match action {
-                    Action::Open { program, slot } => {
+                    Action::Open { program, slot, .. } => {
                         p.program == *program && p.slot == slot.unwrap_or(1)
                     }
+                    Action::Attach {
+                        program, reference, ..
+                    } => p.program == *program && p.id.starts_with(reference),
                     Action::Shells {} => false,
                     Action::Close { pane, .. }
                     | Action::History { pane }
@@ -244,9 +276,35 @@ impl Panes {
                 }
         };
         let found = || self.live().iter().find(ours).cloned();
+        // Only a deliberate Start/Reconnect may probe the selected login. Page
+        // restoration uses a saved reading and never launches a provider.
+        if let Action::Open {
+            program,
+            check_plan: true,
+            ..
+        }
+        | Action::Attach {
+            program,
+            check_plan: true,
+            ..
+        } = action
+        {
+            let root = act::root(server, project)?;
+            if matches!(action, Action::Attach { .. }) && found().is_none() {
+                return Err(Refusal::missing("terminal not open here"));
+            }
+            if server.manager.check_interactive(program, &root).is_err() {
+                server.manager.statuses(&[program], false).await;
+                authorised(server, login)?;
+                server
+                    .manager
+                    .check_interactive(program, &root)
+                    .map_err(|e| conflict(&e.message))?;
+            }
+        }
         let (pane, fresh) = match (found(), action) {
             (Some(pane), _) => (pane, false),
-            (None, Action::Open { program, slot }) => {
+            (None, Action::Open { program, slot, .. }) => {
                 let _one = self
                     .opening
                     .try_acquire()
@@ -286,7 +344,9 @@ impl Panes {
                     "project or resource settings changed; check the terminal on the host",
                 ));
             }
-            if matches!(action, Action::Open { .. }) && pane.program != "shell" {
+            if matches!(action, Action::Open { .. } | Action::Attach { .. })
+                && pane.program != "shell"
+            {
                 server
                     .manager
                     .check_interactive(&pane.program, &root)
