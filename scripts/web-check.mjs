@@ -1712,12 +1712,14 @@ esac
     await page.route("**/api/v1/runs/r0", (route) => route.fulfill({ json: { run, project_id: project } }));
     await page.route("**/api/v1/runs/r0/events?*", (route) => {
       const after = Number(new URL(route.request().url()).searchParams.get("after"));
-      const events = Array.from({ length: Math.min(200, 220 - after) }, (_, i) => ({ seq: after + i + 1, at: 1000, kind: "activity", text: `Event ${after + i + 1}` }));
+      const events = Array.from({ length: Math.min(200, 220 - after) }, (_, i) => ({ seq: after + i + 1, at: 1000, kind: "activity", text: i ? `→ run_command step ${after + i + 1}` : "✗ command_execution step one" }));
       return route.fulfill({ json: { events } });
     });
     await agent("r0").click();
     await page.locator('.console a[href$="/activity"]').click();
     await t.until("latest activity page", async () => await page.locator(".console .log li").count() === 200);
+    ok("each step of a worker is a line as in a conversation", await page.locator(".console .log li").evaluateAll((all) => all.at(-1).innerText.includes("failed")
+      && all.slice(0, -1).every((li) => li.querySelector(".does > svg") && /Run\s+step \d+$/.test(li.innerText.trim()) && li.getBoundingClientRect().height < 50)));
     const body = page.locator(".console-body");
     await body.evaluate((el) => { el.scrollTop = el.scrollHeight; });
     await t.until("scrolling through activity appends older events", async () => await page.locator(".console .log li").count() === 220);

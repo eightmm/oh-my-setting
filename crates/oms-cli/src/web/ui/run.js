@@ -1,8 +1,8 @@
 // One run: what is known of it, and its report, activity, output and changes.
-import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
+import { age, count, h, icon, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, refresh, use } from "./api.js";
 import { stream } from "./live.js";
-import { agentModel, command, decided, decision, empty, facts, failWhy, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, slurmState, state, tell, title, to, took, tokens, unheard } from "./parts.js";
+import { agentModel, command, decided, decision, deed, doingNow, empty, facts, failWhy, first, live, note, opens, outcome, part, project, quickList, reads, sameSession, section, slurmState, state, tell, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, Opening, button, direct, undecided, lacks } from "./act.js";
 import { Box, draftWarning, handoff, manageDrafts } from "./box.js";
 import { markdown } from "./md.js";
@@ -122,7 +122,10 @@ const EVENTS = 200;
 function happened(e) {
   if (e.kind === "status") return [state(e.to), e.from && h("span.quiet", null, tr(` was ${words(e.from)}`, ` (이전: ${tr(words(e.from))})`)),
     typeof e.exit_code === "number" && tr(` exit ${e.exit_code}`, ` 종료 코드 ${e.exit_code}`), e.error && h("div", null, `${kindWord(e.error.kind)}: ${failWhy(e.error.message)}`)];
-  if (e.kind === "activity") return e.text;
+  if (e.kind === "activity") {
+    const [glyph, name, what, bad] = deed(e.text) ?? [];
+    return name ? h("p.does", null, icon(glyph), h("b", null, name), h("span.what", null, what), bad && state("failed")) : doingNow(e.text);
+  }
   if (e.kind === "instruction") return [tr("instruction ", "지시 "), h("code", null, e.key), ` ${words(e.delivery)}`];
   if (e.kind === "recovered") return [tr("taken over: ", "이어받음: "), e.facts.join("; ")];
   if (e.kind === "truncated") return tr("The log is full: later activity was left out.", "기록이 가득 차 이후 활동은 빠졌습니다.");
@@ -367,7 +370,7 @@ export function runView(id, asked, draw, here, visitSession) {
               : note('warn', tr('Not complete: ', '미완료: '), lacks(run))),
             checkFailed(run) && [note("bad", h("code", null, run.verified.command), exit(run.verified.exit_code)), printed(run.verified)],
             run.status === "orphaned" && note("warn", tr("The process that owned this run is gone. The next OMS that starts settles it; its worker may still run.", "담당 프로세스가 사라졌습니다. 다음에 시작하는 OMS가 정리합니다. 워커는 아직 실행 중일 수 있습니다.")),
-            live(run) && run.activity && h("p.note", null, h("b", null, tr("Now: ", "지금: ")), run.activity),
+            live(run) && run.activity && h("p.note", null, h("b", null, tr("Now: ", "지금: ")), doingNow(run.activity)),
             reads() === false && actions.head(run, now, more),
             body.project_id && run.session === `web-direct-${body.project_id}` && run.status === 'succeeded' && reads() === false && use('/overview').data?.terminal &&
               button(tr('Continue task…', '작업 이어가기…'), () => direct(body.project_id, run, project(body.project_id)?.name)),

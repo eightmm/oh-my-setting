@@ -3,7 +3,7 @@
 import { age, h, known, some, svg, when } from "./dom.js";
 import { searchText, tr } from "./desk.js";
 import { last } from "./api.js";
-import { CLOSED, first, jobName, jobWhy, line, mark, model, quickList, sameSession, sessionState, state, stateLabel, tile, to, tone } from "./parts.js";
+import { CLOSED, doingNow, first, jobName, jobWhy, line, mark, model, quickList, sameSession, sessionState, state, stateLabel, tile, to, tone } from "./parts.js";
 
 /// Projects on the one side and places on the other, and the rows of one project.
 const MOST = 8;
@@ -29,7 +29,7 @@ function works({ live, sessions, jobs, machines, seen, at }) {
     if (w.action === "remote") continue;
     const agent = w.action !== "job";
     all.push({ kind: agent ? "agent" : "command", id: w.id, project: w.project_id, place: agent ? `login ${known(w.provider)}` : "commands", state: w.status, at: w.at,
-      detail: first(w.task), text: agent ? first(w.task) || tr("no task text", "작업 설명 없음") : tr("1 command", "명령 1개"), more: agent && first(w.activity), href: to.run(w.id) });
+      detail: first(w.task), text: agent ? first(w.task) || tr("no task text", "작업 설명 없음") : tr("1 command", "명령 1개"), more: agent && doingNow(w.activity), href: to.run(w.id) });
   }
   // One that failed counts until the project sends the next one there, or somebody has seen it.
   const newest = new Map();

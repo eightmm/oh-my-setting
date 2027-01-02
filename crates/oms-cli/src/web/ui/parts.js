@@ -51,16 +51,36 @@ export function mark(shape, text, tone = TONES[shape]) {
 }
 // A state this page does not know yet is shown as it came.
 export const stateLabel = name => tr(STATES[name]?.[0] ?? (name ? String(name).replaceAll("_", " ") : "unknown"));
-const TOOLS = { bash: ["terminal", "Run", "실행"], read: ["file", "Read", "읽기"], edit: ["rename", "Edit", "수정"], write: ["rename", "Write", "쓰기"],
-  grep: ["search"], find: ["search"], ls: ["projects"] };
+// The names that Pi, Claude Code, Codex and Antigravity have for the same work.
+const TOOLS = new Map([
+  ["terminal", "Run", "실행", "bash shell run_command command_execution"], ["file", "Read", "읽기", "read read_file"],
+  ["rename", "Edit", "수정", "edit edit_file file_change"], ["rename", "Write", "쓰기", "write write_file"],
+  ["search", "Search", "검색", "grep grep_files"], ["search", "Find", "찾기", "find find_files glob"], ["projects", "List", "목록", "ls"],
+  ["search", "Search web", "웹 검색", "web_search search_web websearch"],
+].flatMap(([glyph, en, ko, names]) => names.split(" ").map((name) => [name, [glyph, en, ko]])));
+const tool = (name) => {
+  const [glyph, en, ko] = TOOLS.get(name.toLowerCase()) ?? [name.startsWith("oms") ? "agents" : "tool"];
+  return [glyph, en ? tr(en, ko) : name];
+};
 export const flat = (text) => clean(text).replace(/\s+/g, " ").trim();
 /// A call of a tool in words: its drawing, its name, and what it works on.
 export function step({ name = tr("Tool", "도구"), args }) {
-  const [glyph, en, ko] = TOOLS[name] ?? [name.startsWith("oms") ? "agents" : "tool"];
   const all = clean(args ?? "");
   const what = name === "bash" ? all.replace(/^timeout: [\d.]+\n|\ntimeout: [\d.]+$/, "").trim().replace(/^command: /, "")
-    : (en && /^path: (.+)$/m.exec(all)?.[1]) ?? all.trim().replace(/\n+/g, " · ");
-  return [glyph, en ? tr(en, ko) : name, flat(what)];
+    : (["read", "edit", "write"].includes(name) && /^path: (.+)$/m.exec(all)?.[1]) || all.trim().replace(/\n+/g, " · ");
+  return [...tool(name), flat(what)];
+}
+const PHASES = { working: "작업 중", thinking: "생각 중", writing: "작성 중" };
+/// What a worker said that it does, as such a step: the last is whether it failed. Null for plain words.
+export function deed(text) {
+  const [, mark, name, what] = /^([→✗]) (\S+) ?(.*)$/.exec(first(text)) ?? [];
+  return name ? [...tool(name), what, mark === "✗"] : null;
+}
+/// The same in one line of words.
+export function doingNow(text) {
+  const [, name, what, bad] = deed(text) ?? [];
+  const said = first(text);
+  return name ? [name, what, bad && tr("(failed)", "(실패)")].filter(Boolean).join(" ") : Object.hasOwn(PHASES, said) ? tr(said, PHASES[said]) : said;
 }
 /// What Pi is at now, for a list of sessions. Between two steps it only works.
 function atWork(s) {
@@ -698,7 +718,7 @@ export function runRow(run) {
   return line("a.row.run", { href: to.run(run.id), "data-key": run.id }, {
     text: [run.name ? h("b", null, `${first(run.name)}: `) : "", first(run.task) || tr("no task text", "작업 설명 없음")],
     meta: [who, known(run.action), took(run) ?? tr("not started", "시작 전"), said && h("span.did", null, said),
-      !isCommand && run.activity && runStatus(run) !== "succeeded" && h("span.last", null, live(run) ? "" : tr("Last: ", "마지막: "), first(run.activity))],
+      !isCommand && run.activity && runStatus(run) !== "succeeded" && h("span.last", null, live(run) ? "" : tr("Last: ", "마지막: "), doingNow(run.activity))],
     side: [outcome(run), h("span.age", null, when(run.finished_at ?? run.created_at))],
   });
 }
@@ -707,7 +727,7 @@ export function runRow(run) {
 export const liveRow = (r) => line("a.row.at.alone", { href: to.run(r.id), "data-key": r.id }, {
   text: command(r) ? h("code", null, first(r.task) || r.id) : first(r.task) || tr("no task text", "작업 설명 없음"),
   // The last line that a command printed says little without the others.
-  meta: !command(r) && [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || stateLabel(r.status))],
+  meta: !command(r) && [h("span", null, known(r.model || r.provider)), h("span.last", null, doingNow(r.activity) || stateLabel(r.status))],
   side: h("span.age", null, span(now() - r.at)),
 });
 
