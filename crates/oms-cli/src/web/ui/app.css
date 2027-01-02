@@ -1594,6 +1594,9 @@ body:has(dialog[open]) .turn-rail .turn-peek { display: none; }
 .does .what { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12.5px/20px var(--mono); }
 .does b { font-weight: 500; }
 .does .elapsed { font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* What a running command wrote last: lines of it, each as wide as there is room. */
+.does .tail { grid-column: 2 / -1; padding: 2px 0 2px 10px; border-left: 2px solid var(--line); overflow: hidden; text-overflow: ellipsis; white-space: pre; font: 11.5px/17px var(--mono); }
+.does .tail:empty { display: none; }
 .does:has(> summary .live) .what { color: var(--ink); }
 /* Thoughts and notices are words: two lines of them, in the letters of the page. */
 .does:has(> summary > .what:last-child) .what, p.does .what, [data-key=thought] .what { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; font: inherit; line-height: 20px; }

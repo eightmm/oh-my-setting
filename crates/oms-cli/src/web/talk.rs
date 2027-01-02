@@ -168,6 +168,9 @@ struct Call {
     id: String,
     name: String,
     args: String,
+    /// The end of what it has written, while it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tail: Option<Part>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -902,7 +905,8 @@ impl Page {
             cleaned(&mut call.name, NAME);
             cleaned(&mut call.args, ARGS);
         }
-        for live in page.live.iter_mut().chain(&mut page.thought) {
+        let tails = page.tools.iter_mut().filter_map(|t| t.tail.as_mut());
+        for live in page.live.iter_mut().chain(&mut page.thought).chain(tails) {
             // Half a key is not known as one, and the other half may be on its way.
             let word = live
                 .text

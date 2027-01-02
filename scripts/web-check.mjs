@@ -7439,10 +7439,11 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
     pi.say('user', 'Go on with it');
     for (let n = 0; n < 9; n++) work(n);
     pi.say('assistant', '', { calls: [{ id: 'now', name: 'read', args: 'path: src/now.rs' }] });
-    pi.tools = [{ id: 'now', name: 'read', args: 'path: src/now.rs' }]; pi.put({ state: 'working' });
+    pi.tools = [{ id: 'now', name: 'read', args: 'path: src/now.rs', tail: { text: `first\n${'a long line '.repeat(40)}\n2 of 9\n3 of 9\n`, cut: 0 } }]; pi.put({ state: 'working' });
     const lines = () => page.evaluate(() => { const asked = [...document.querySelectorAll('.entries > .user')].at(-1);
       return [...document.querySelectorAll('.does > summary')].filter((s) => s.offsetHeight && asked.compareDocumentPosition(s) & 4).map((s) => s.innerText.replace(/\s+/g, ' ').trim()); });
-    await t.until('the running step is seen with what it works on', async () => /^Read src\/now\.rs .*running$/.test((await lines()).at(-1)));
+    await t.until('the running step is seen with what it works on', async () => /^Read src\/now\.rs .*running a long line .* 2 of 9 3 of 9$/.test((await lines()).at(-1)));
+    ok('what it wrote last is three lines at most, within the page', await page.locator('.tail:visible').evaluate((el) => el.offsetHeight < 60 && el.getBoundingClientRect().right <= innerWidth && el.clientWidth < el.scrollWidth));
     ok('the latest steps stand there, the first ones behind a line', (await lines()).length === 8 && !(await lines()).some((text) => text.includes('part2 ')) && /Ran \d+ commands/.test(await page.locator('.steps > button:visible').last().innerText()), (await lines()).join('|').slice(0, 300));
     pi.say('tool', 'ok', { call: 'now', tool: 'read' }); pi.tools = []; pi.thinking = true;
     pi.thought = { text: `${'long ago '.repeat(60)}\n\nand **now** this`, cut: 0 }; pi.touch();

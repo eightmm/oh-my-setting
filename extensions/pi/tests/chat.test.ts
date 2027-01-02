@@ -609,6 +609,11 @@ test("greeting and page are the samples the web reads", async () => {
 		const writes = await ask(path, { op: "talk" });
 		assert.deepEqual([writes.thinking, writes.thought.text.length, writes.thought.cut], [undefined, 4096, 3904], "the end of it, while it goes on");
 		await emit("tool_execution_start", { toolCallId: "c2", toolName: "read", args: { path: "README.md" } });
+		await emit("tool_execution_update", { toolCallId: "c2", partialResult: { content: [{ type: "text", text: `${"x".repeat(2000)}\n# OMS\n` }] } });
+		const [{ tail, ...call }] = (await ask(path, { op: "talk", limit: 1 })).tools;
+		assert.deepEqual([call, tail.text.slice(-7), tail.text.length, tail.cut], [samples.answer.talk.tools[0], "\n# OMS\n", 1024, 983], "the end of what it has written");
+		await emit("tool_execution_update", { toolCallId: "gone", partialResult: { content: [] } });
+		await emit("tool_execution_start", { toolCallId: "c2", toolName: "read", args: { path: "README.md" } });
 		const { entries, more, reset, live, tools } = await ask(path, { op: "talk", limit: 7 });
 		const want = samples.answer.talk;
 		const plain = want.entries.map((e: Any) => (e.id === "e3" ? { ...e, cut: 0 } : e));

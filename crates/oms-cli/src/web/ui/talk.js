@@ -196,6 +196,8 @@ function called({ name = desk.tr("Tool", "도구"), args }, ...end) {
     : (en && /^path: (.+)$/m.exec(all)?.[1]) ?? all.trim().replace(/\n+/g, " · ");
   return line(glyph, en ? desk.tr(en, ko) : name, flat(what), end);
 }
+/// The last lines that a running command wrote.
+const written = (tail) => clean(tail?.text ?? "").split("\n").filter((l) => l.trim()).slice(-3).join("\n");
 /// What the model thinks: the end of it while it does, its beginning afterwards.
 function thinks({ text, cut }, now = false) {
   const plain = flat(text.replace(/^#+ |\*\*|`/gm, ""));
@@ -214,9 +216,12 @@ class Call {
     this.elapsed = h("span.elapsed", { title: desk.tr("Time observed by this page", "이 화면에서 본 시간") });
     this.at = h("span.at", null, unanswered());
     this.out = h("div");
-    this.el = row(called(call, this.elapsed, this.at), args && code(args, desk.tr(`What ${name} was called with`, `${name} 호출 내용`)), this.out);
+    this.tail = h("span.tail");
+    this.el = row(called(call, this.elapsed, this.at, this.tail), args && code(args, desk.tr(`What ${name} was called with`, `${name} 호출 내용`)), this.out);
   }
-  works(now) {
+  works(tool) {
+    const now = !!tool, tail = written(tool?.tail);
+    if (this.tail.textContent !== tail) this.tail.textContent = tail;
     if (this.now === now) return false;
     this.now = now;
     this.started = now ? performance.now() : null;
@@ -229,6 +234,7 @@ class Call {
   }
   fill(e) {
     Object.assign(this, { now: false, failed: Boolean(e.failed), files: e.files });
+    this.tail.textContent = "";
     this.clock();
     this.at.replaceChildren(marked(e.failed));
     this.out.replaceChildren(...result(e));
@@ -527,9 +533,9 @@ class Entries {
     this.changed = true;
     return removed[0].e.id;
   }
-  /// Which calls run now, by their ids. Steps that follow each other then get their one line.
-  works(ids, hold) {
-    for (const c of this.calls.values()) if (c.works(ids.has(c.id))) this.changed = true;
+  /// The calls that run now, by their ids. Steps that follow each other then get their one line.
+  works(tools, hold) {
+    for (const c of this.calls.values()) if (c.works(tools.get(c.id))) this.changed = true;
     if (!this.changed) return;
     this.changed = false;
     const heads = new Set();
@@ -2168,13 +2174,13 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
   }, { rootMargin: "1000px 0px" });
   sight.observe(now);
   function current() {
-    list.works(new Set(last.tools.map((t) => t.id)), !place.follow);
+    list.works(new Map(last.tools.map((t) => [t.id, t])), !place.follow);
     list.tell(last.sent, row.state === "working", writable() && !box.way && !box.dictating, !!(split || pane) && row.project_id);
     const others = last.tools.filter((t) => !list.calls.has(t.id));
     // Typing, panel refreshes and the elapsed clock must not reparse a large streaming reply.
     const text = last.live?.text, cut = last.live?.cut, thought = last.thought?.text, thinking = last.thinking;
     const same = rendered && rendered.cut === cut && rendered.thought === thought && rendered.thinking === thinking && rendered.others.length === others.length
-      && others.every((t, i) => ["id", "name", "args"].every((key) => t[key] === rendered.others[i][key]));
+      && others.every((t, i) => ["id", "name", "args"].every((key) => t[key] === rendered.others[i][key]) && t.tail?.text === rendered.others[i].tail?.text);
     if (same && rendered.text === text) return;
     // Far below the reader only a longer part of the same reply may wait, never one whose entry is there.
     // A pane has no margin around what is seen of it.
@@ -2186,7 +2192,7 @@ export function talk(id, draw, intent = null, visitSession, pane = null) {
     morph(now, h("div.now", null, idea,
       last.live && h("div.assistant", { "data-key": "live" }, h("p.who", null, h("b", null, "Pi"), " ", h("span.quiet", null, desk.tr("writes", "작성 중"))),
         last.live.cut > 0 && h("p.quiet", null, desk.tr(`The first ${count(last.live.cut)} bytes are not shown until it is done.`, `앞부분 ${count(last.live.cut)}바이트는 답변이 끝나면 표시합니다.`)), markdown(last.live.text, true)),
-      others.map((t) => h("details.call.does", { "data-key": t.id }, h("summary", null, called(t, h("span.at", null, running()))),
+      others.map((t) => h("details.call.does", { "data-key": t.id }, h("summary", null, called(t, h("span.at", null, running()), h("span.tail", null, written(t.tail)))),
         t.args && code(t.args, desk.tr(`What ${t.name} was called with`, `${t.name} 호출 내용`))))));
   }
 

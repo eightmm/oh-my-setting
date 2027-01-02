@@ -430,8 +430,10 @@ fn what_pi_says_is_shown_without_keys_and_with_all_its_lines() {
             "title": format!("{} sk-ant-a1B2", "x ".repeat(506))}}),
     );
     let live = json!({"text": format!("2B2\nnext {key} then\n日本語の答え。hunt"), "cut": 9});
-    let tools = json!([{"id": "c2", "name": "bash", "args": format!("command: echo {key}")}]);
-    let more = json!({"entries": entries, "live": live, "thought": live, "tools": tools, "extra": key});
+    let tools =
+        json!([{"id": "c2", "name": "bash", "args": format!("command: echo {key}"), "tail": live}]);
+    let more =
+        json!({"entries": entries, "live": live, "thought": live, "tools": tools, "extra": key});
     let _pi = Pi::open(&rig, said, move |said, _| Some(talked(said, more.clone())));
 
     let web = Web::known(&rig);
@@ -453,10 +455,10 @@ fn what_pi_says_is_shown_without_keys_and_with_all_its_lines() {
         body["entries"][3]["cut"].as_u64().unwrap() as usize,
         30_000 * 8 - text(3).len()
     );
-    for live in ["live", "thought"] {
+    for live in [&body["live"], &body["thought"], &body["tools"][0]["tail"]] {
         assert_eq!(
-            body[live],
-            json!({"text": "next [redacted] then\n日本語の答え。", "cut": 13})
+            live,
+            &json!({"text": "next [redacted] then\n日本語の答え。", "cut": 13})
         );
     }
     assert_eq!(body["entries"][4]["thought"]["text"], "[redacted] or");

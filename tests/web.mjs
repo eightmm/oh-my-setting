@@ -2206,7 +2206,7 @@ test("each step is a line with what it works on, and many earlier ones stand beh
   calls[4].open = true;
   state.entries = [...state.entries, step("t6", "tool", { call: "c6", tool: "edit", text: "ok", failed: false }),
     ...Array.from({ length: 7 }, (_, n) => step(`b${n}`, "assistant", { thought: n ? undefined : { text: "# Plan\nRead **all** of it", cut: 9 }, calls: [{ id: `d${n}`, name: "bash", args: `timeout: 5\ncommand: cd x\nmake ${n}` }] }))];
-  state.tools = [{ id: "d6", name: "bash", args: "command: make 6" }];
+  state.tools = [{ id: "d6", name: "bash", args: "command: make 6", tail: { text: "one\ntwo\n\n3 of 9\rthree\n", cut: 0 } }];
   await look();
   draw();
   const now = slot.find("steps").findLast((s) => !s.hidden), shown = () => slot.find("step").filter((n) => !n.hidden).map((n) => n.textContent);
@@ -2214,7 +2214,7 @@ test("each step is a line with what it works on, and many earlier ones stand beh
   assert.equal(slot.find("call")[4], calls[4]);
   assert.match(shown().join("\n"), /cargo test --nocapture/, "what is open stays");
   assert.match(shown().join("\n"), /ThoughtPlan Read all of it.*9 bytes more are not shown here\./s);
-  assert.match(shown().at(-1), /^Runcd x make 6running/);
+  assert.match(shown().at(-1), /^Runcd x make 6runningtwo\n3 of 9\nthreetimeout/);
   assert.ok(!shown().some((t) => t.includes("action: status")));
   now.childNodes[0].onclick();
   assert.ok(now.childNodes[0]["aria-expanded"] === "true" && shown().some((t) => t.includes("action: status")));

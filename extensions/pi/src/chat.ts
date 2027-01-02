@@ -366,7 +366,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	/** The answer that is being written, and the calls at work. */
 	let live: Message | undefined;
 	let thinking = false;
-	const tools = new Map<string, { name: string; args: unknown }>();
+	const tools = new Map<string, { name: string; args: unknown; tail?: { text: string; cut: number } }>();
 	let pane: string | null = null;
 	let told = "";
 	/** The session of this instance, also after it was left, and how it was left. */
@@ -528,7 +528,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 			live: said ? cut(said, SAID, true) : null,
 			thought: thought ? cut(thought, WROTE, true) : undefined,
 			thinking: (live?.role === "assistant" && thinking && !tools.size) || undefined,
-			tools: [...tools].slice(-GIVEN).map(([id, call]) => ({ id, name: call.name, args: args(call.args) })),
+			tools: [...tools].slice(-GIVEN).map(([id, call]) => ({ id, name: call.name, args: args(call.args), tail: call.tail })),
 		};
 	}
 
@@ -1028,6 +1028,13 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 	});
 	pi.on("tool_execution_start", (event) => {
 		tools.set(event.toolCallId, { name: event.toolName, args: event.args });
+		self.rev++;
+	});
+	pi.on("tool_execution_update", ({ toolCallId, partialResult }) => {
+		const call = tools.get(toolCallId);
+		const tail = cut(words(partialResult?.content ?? []), KIB, true);
+		if (!call || !tail.text || (call.tail?.text === tail.text && call.tail.cut === tail.cut)) return;
+		call.tail = tail;
 		self.rev++;
 	});
 	pi.on("tool_execution_end", (event) => {

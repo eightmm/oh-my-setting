@@ -506,8 +506,8 @@ compaction summary loads up to 256 KiB from the same Pi; closing it drops the ex
 
 Each step that Pi takes between two things that were said is a line: what it is, on what, and how
 it stands: a command, the path that is read or changed, any other tool with what it was called
-with, a notice, and what the model thought. The running one stands there too, with its time. Click
-a line for all of it. Of many steps the last eight or so are shown, and a line before them, "Ran 3
+with, a notice, and what the model thought. The running one stands there too, with its time and,
+for a command, the last lines that it wrote. Click a line for all of it. Of many steps the last eight or so are shown, and a line before them, "Ran 3
 commands, read 2 files", says what the earlier ones did and how many failed, and opens them.
 
 What the model thought is what its provider gives Pi: a summary, all of it, or nothing. While Pi
