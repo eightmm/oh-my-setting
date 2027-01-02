@@ -229,6 +229,64 @@ fn direct_ultracode_requires_an_explicit_workflow_request() {
 }
 
 #[test]
+fn direct_chat_project_access_is_explicit_and_cannot_cross_into_a_worker() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 50, RunStatus::Succeeded));
+    let web = terminals(&rig);
+    let path = format!("/api/v1/projects/{}/direct", project(&web, &rig));
+    let post = |b: &Value| web.send("POST", &path, &web.ours(), &b.to_string());
+    let mut request = json!({"action":"preview","provider":"claude","task":"FAKE=edit","write":true,"project_chat":true});
+    assert_eq!(post(&request).status, 400);
+    request["chat"] = "b".repeat(24).into();
+    let control = another(&rig, &web, &["--control"]);
+    assert_eq!(
+        control
+            .send("POST", &path, &control.ours(), &request.to_string())
+            .status,
+        403
+    );
+    let send = |req: &Value| {
+        let plan = post(req);
+        assert_eq!(plan.status, 200, "{}", plan.body);
+        assert_eq!(plan.json()["project_chat"], req["project_chat"]);
+        let started = post(&json!({"action":"start","ticket":plan.json()["ticket"]}));
+        assert_eq!(started.status, 202, "{}", started.body);
+        let id = started.json()["run"].as_str().unwrap().to_owned();
+        eventually("project chat finished", || {
+            store.load(&id).is_ok_and(|r| !r.status.is_live())
+        });
+        let run = store.load(&id).unwrap();
+        assert_eq!(run.status, RunStatus::Succeeded, "{:?}", run.error);
+        run
+    };
+    request["project_chat"] = false.into();
+    let isolated = send(&request);
+    assert!(isolated.patch.is_some() && !rig.repo.join("made-by-claude").exists());
+    request["project_chat"] = true.into();
+    request["previous"] = isolated.id.into();
+    assert_eq!(post(&request).status, 400);
+    request["previous"] = Value::Null;
+    let native = send(&request);
+    assert!(native.patch.is_none() && rig.repo.join("made-by-claude").exists());
+    request["previous"] = native.id.into();
+    request["project_chat"] = false.into();
+    assert_eq!(post(&request).status, 400);
+    request["project_chat"] = true.into();
+    request["task"] = "continue FAKE=subagent".into();
+    let resumed = send(&request);
+    assert_eq!(resumed.tools, 2);
+    let events = web.read(&format!("/runs/{}/events?after=0&limit=50", resumed.id));
+    let history = events.to_string();
+    assert!(history.contains("agent#1/Agent Explore"), "{history}");
+    assert!(history.contains("agent#1/Read src/lib.rs"), "{history}");
+    assert!(!history.contains("private-tool-id") && !history.contains("internal task"));
+    let calls = rig.model_calls();
+    assert!(calls[0].contains("--settings"));
+    assert!(!calls[1].contains("--settings") && calls[2].contains("--resume s-claude"));
+}
+
+#[test]
 fn direct_chat_waits_for_the_same_writing_cli() {
     let rig = Rig::new();
     let store = store(&rig);
@@ -246,7 +304,16 @@ fn direct_chat_waits_for_the_same_writing_cli() {
     let first = start(
         &json!({"action":"preview","provider":"claude","task":"FAKE=slow","write":true,"chat":"a".repeat(24)}),
     );
-    eventually("CLI started", || !rig.model_calls().is_empty());
+    eventually("CLI started and PID recorded", || {
+        !rig.model_calls().is_empty()
+            && store
+                .load(&first)
+                .is_ok_and(|r| r.child.is_some() || !r.status.is_live())
+    });
+    let details = || web.get(&format!("/api/v1/runs/{first}")).json();
+    let pid = store.load(&first).unwrap().child.unwrap().pid;
+    assert_eq!(details()["chat_pid"], pid);
+    assert!(details()["run"].get("child").is_none());
     let mut next = json!({"action":"preview","provider":"codex","task":"follow up",
         "write":true,"previous":first,"after_success":true,"chat":"b".repeat(24)});
     assert_eq!(post(&next).status, 400);
@@ -259,6 +326,7 @@ fn direct_chat_waits_for_the_same_writing_cli() {
         store.load(&second).is_ok_and(|r| !r.status.is_live())
     });
     let done = store.load(&second).unwrap();
+    assert!(details()["chat_pid"].is_null());
     assert_eq!(done.status, RunStatus::Succeeded, "{:?}", done.error);
     let calls = rig.model_calls();
     assert_eq!(calls.len(), 2);
@@ -829,7 +897,17 @@ fn the_next_server_takes_over_the_terminals_that_still_run() {
     assert_eq!(web.get("/api/v1/overview").json()["programs"], json!([]));
     drop(web);
     let web = terminals(rig);
-    let programs = || web.get("/api/v1/overview").json()["programs"].clone();
+    let programs = || {
+        let mut rows = web.get("/api/v1/overview").json()["programs"].take();
+        let list = rows.as_array_mut().unwrap();
+        for shell in [&first, &second] {
+            assert!(list.iter().any(|r| r["reference"] == shell.id[..24]
+                && r["program"] == "shell"
+                && r["slot"].is_u64()));
+        }
+        list.retain(|r| r["shell"] != true);
+        rows
+    };
     let claude = |title: &str, state: &str| {
         json!([{"project": id, "program": "claude", "reference": &app[..24],
             "title": title, "state": state, "shell": false}])
@@ -923,7 +1001,13 @@ fn apps_are_shown_with_what_they_say_of_themselves() {
     assert!(rig.read("started-agy").contains("\"useG1Credits\":false"));
 
     let mut shell = slot(&web, &id, 1);
-    assert!(row(&shell.id[..24]).is_none());
+    let reference = shell.id[..24].to_owned();
+    let plain = || {
+        row(&reference).is_some_and(|p| {
+            p["program"] == "shell" && p["shell"] == true && p["slot"] == 1 && p["title"] == ""
+        })
+    };
+    assert!(plain());
     typed(&web, &id, &mut shell, json!({"text": "claude"}));
     eventually("one started by hand is there too", || {
         row(&shell.id[..24])
@@ -935,9 +1019,11 @@ fn apps_are_shown_with_what_they_say_of_themselves() {
     assert_eq!(terminal(&web, &id, &ask).status, 404, "not the shell of it");
     let at = screen(&web, &id, &shell.id);
     pty_type_raw(&web, &id, &shell.id, at.seq, "\x04");
-    eventually("the shell alone is no app", || {
-        row(&shell.id[..24]).is_none()
-    });
+    eventually("the same terminal stays after the app exits", plain);
+    let at = screen(&web, &id, &shell.id);
+    let close = json!({"action":"close","pane":shell.id,"seq":at.seq});
+    assert_eq!(terminal(&web, &id, &close).json()["result"], "closed");
+    assert!(row(&shell.id[..24]).is_none());
 }
 
 #[cfg(target_os = "linux")]

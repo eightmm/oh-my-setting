@@ -53,10 +53,11 @@ export function mark(shape, text, tone = TONES[shape]) {
 export const stateLabel = name => tr(STATES[name]?.[0] ?? (name ? String(name).replaceAll("_", " ") : "unknown"));
 // The names that Pi, Claude Code, Codex and Antigravity have for the same work. They stay English, as in those apps.
 const TOOLS = new Map([
-  ["terminal", "Run", "bash shell run_command command_execution"], ["file", "Read", "read read_file"],
-  ["rename", "Edit", "edit edit_file file_change"], ["rename", "Write", "write write_file"],
+  ["terminal", "Run", "bash shell command run_command command_execution"], ["file", "Read", "read read_file view_file"],
+  ["rename", "Edit", "edit edit_file file_change multiedit replace_file_content"], ["rename", "Write", "write write_file write_to_file"],
   ["search", "Search", "grep grep_files"], ["search", "Find", "find find_files glob"], ["projects", "List", "ls"],
   ["search", "Search web", "web_search search_web websearch"],
+  ["agents", "Subagent", "agent task spawn_agent subagent collab_tool_call"],
 ].flatMap(([glyph, label, names]) => names.split(" ").map((name) => [name, [glyph, label]])));
 const tool = (name) => TOOLS.get(name.toLowerCase()) ?? [name.startsWith("oms") ? "agents" : "tool", name];
 export const flat = (text) => clean(text).replace(/\s+/g, " ").trim();
@@ -71,7 +72,15 @@ export const PHASES = { working: "작업 중", thinking: "생각 중", writing: 
 /// What a worker said that it does, as such a step: the last is whether it failed. Null for plain words.
 export function deed(text) {
   const [, mark, name, what] = /^([→✗]) (\S+) ?(.*)$/.exec(first(text)) ?? [];
-  return name ? [...tool(name), what, mark === "✗"] : null;
+  if (!name) return null;
+  const nested = /^agent#(\d{1,2})\/(.+)$/.exec(name);
+  if (nested) {
+    const [glyph, label] = tool(nested[2]);
+    const agent = tr(`Subagent ${nested[1]}`, `하위 에이전트 ${nested[1]}`);
+    return [glyph, label === 'Subagent' ? agent : `${agent} · ${label}`, what, mark === '✗'];
+  }
+  const [glyph, label] = tool(name);
+  return [glyph, label === 'Subagent' ? tr(label, '하위 에이전트') : label, what, mark === '✗'];
 }
 /// The same in one line of words.
 export function doingNow(text) {
@@ -84,6 +93,32 @@ function atWork(s) {
   if (sessionState(s) !== "working") return null;
   const [, name, what] = s.doing ? step(s.doing) : [];
   return h("span.doing", null, name ? [h("b", null, name), " ", what] : stateLabel("working"));
+}
+// Keep the full text in the disclosure, not in the collapsed transcript.
+export const stepLine = (glyph, name, what, ...end) => [icon(glyph), h('b', null, name),
+  h('span.what', null, what.length > 240 ? `${what.slice(0, 240)}…` : what), end];
+export const stepRow = (head, ...body) => h('details.call.does', null, h('summary', null, head), body);
+export const stepCode = (text, label) => h('div.call-text', null,
+  h('pre', { tabindex:'0', role:'region', 'aria-label':label }, text),
+  messageAction(tr(`Copy visible text: ${label}`, `보이는 내용 복사: ${label}`), 'copy', b => copyText(text,b)));
+// The transcript owns its rows. Pi and CLI runs share one disclosure and failure count.
+export function changeLink(attrs, label, detail) {
+  return h('a.change-link', attrs, icon('branch'), h('span', null, label), detail && h('small', null, detail));
+}
+export function stepGroup(change) {
+  const did = h('span.did'), at = h('span.at');
+  let open = false, failures;
+  const button = h('button', { type: 'button', 'aria-expanded': 'false', onclick: () => {
+    open = !open;
+    button.setAttribute('aria-expanded', String(open));
+    change(open);
+  } }, did, at);
+  return { button, update(label, failed) {
+    if (did.textContent !== label) did.textContent = label;
+    if (failures === failed) return;
+    failures = failed;
+    at.replaceChildren(...(failed ? [mark('cross', tr(`${count(failed)} failed`, `${count(failed)}개 실패`))] : []));
+  } };
 }
 export function stepLabel(ran, read, wrote, other, told, thought) {
   const named = [ran && `ran ${some(ran, 'command')}`, read && `read ${some(read, 'file')}`, wrote && `edited ${some(wrote, 'file')}`].filter(Boolean);
@@ -144,6 +179,28 @@ export const reads = () => use("/overview").data?.read_only;
 
 /// Says it to who hears the page, without a change to what is seen.
 export const tell = (text) => { document.getElementById("said").textContent = text; };
+export const today = () => stamp(Date.now() / 1000).slice(0, 10);
+export const brief = all => all.startsWith(today()) ? all.slice(11, 16) : all.slice(0, 16);
+export const clock = at => h('time', { title: stamp(at) }, brief(stamp(at)));
+export const speaker = (name, at, extra, receipt) => h('p.who', null, h('b', null, name), ' ', at != null && clock(at), extra, receipt);
+export const receipt = (text = '') => h('span.delivery-status', {title:text}, text);
+export const messageAction = (name, image, click) => h('button.message-action', { type: 'button', title: tr(name), 'aria-label': tr(name),
+  onclick: e => click(e.currentTarget) }, icon(image));
+export async function copyText(text, button, say = tell) {
+  let result;
+  try {
+    await navigator.clipboard.writeText(clean(text));
+    say(tr('Copied to clipboard.', '복사했습니다.'));
+    result = 'check';
+  } catch {
+    say(tr('Clipboard unavailable. Select the text to copy it.', '클립보드를 사용할 수 없습니다. 글을 선택해 복사하세요.'));
+    result = 'alert';
+  }
+  if (button) {
+    button.replaceChildren(icon(result));
+    setTimeout(() => button.replaceChildren(icon('copy')), 1500);
+  }
+}
 
 /// What is known of a project; the overview leaves out archived ones.
 export function project(id) {
@@ -333,11 +390,19 @@ function activity(p, list) {
   return h("span.proj-status", { title: label, "aria-label": label }, glyph(shape, ` ${TONES[shape]}`), list.length);
 }
 
+export const terminalLabel = slot => slot ? tr(`Terminal ${slot}`, `터미널 ${slot}`) : tr('Terminal','터미널');
+
+export function cliHref({shell, terminal, project, reference, program}) {
+  return shell ? to.shell(project, reference) : terminal ? `#/cli/${project}/${program}/${reference}` : to.chat(project, program, reference);
+}
+
 /// Web chats share Pi's sidebar. Existing interactive processes keep explicit terminal links.
 export function cliItem(app, number, select, active, menu) {
-  const { project, program, reference, shell } = app, name = cliNames.get(program);
-  const href = shell ? to.shell(project, reference) : app.terminal ? `#/cli/${project}/${program}/${reference}` : to.chat(project, program, reference);
-  const title = app.title || name, state = reference ? app.state : null;
+  const { project, program, reference, shell } = app;
+  const plain = shell && program === 'shell';
+  const name = plain ? terminalLabel(app.slot) : cliNames.get(program);
+  const href = cliHref(app);
+  const title = app.title || name, state = reference && !plain ? app.state : null;
   const shape = STATES[state]?.[1];
   const label = tr('Session actions');
   return h('li', { 'data-key':href }, h('a.proj-session', { href, title:[title, title !== name && name, state && stateLabel(state)].filter(Boolean).join(' · '),
@@ -347,8 +412,8 @@ export function cliItem(app, number, select, active, menu) {
     onclick:select && (e => {
       if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button) return;
       e.preventDefault(); document.querySelector('#switcher:popover-open')?.hidePopover(); select();
-    }) }, shape ? glyph(shape, ` ${TONES[shape]} proj-session-dot`) : icon('terminal'), h('span.proj-session-title', null, number && `${number} · `, title,
-    (shell || title !== name) && h('span.doing', null, [shell ? tr('Shell', '셸') : name, state === 'working' && stateLabel(state)].filter(Boolean).join(' · ')))),
+    }) }, !shell && shape ? glyph(shape, ` ${TONES[shape]} proj-session-dot`) : icon('terminal'), h('span.proj-session-title', null, number && `${number} · `, app.pin && '★ ', title,
+    (!plain && shell || title !== name) && h('span.doing', null, [shell && terminalLabel(app.slot), title !== name && name, state === 'working' && stateLabel(state)].filter(Boolean).join(' · ')))),
     menu && !shell && reference && h('button.session-more', {type:'button', title:label, 'aria-label':`${label}: ${title}`, 'aria-haspopup':'dialog',
       'aria-expanded':String(menu.id === href), onclick:e => menu(app, e.currentTarget, title)}, icon('more')));
 }
@@ -356,7 +421,8 @@ export function cliItem(app, number, select, active, menu) {
 /// The projects in the sidebar; `current` is the one that the page is about.
 export function sidebar(projects = [], current = null, session = false, currentSessionId = null, add = null) {
   const open = new Map(), live = new Set();
-  const programs = Map.groupBy((add?.programs ?? []).filter(x => cliNames.has(x.program)), x => x.project);
+  const programs = Map.groupBy((add?.programs ?? []).filter(x => cliNames.has(x.program) || (x.shell && x.program === 'shell'))
+    .sort((a,b) => (a.slot || 0) - (b.slot || 0)), x => x.project);
   for (const id of programs.keys()) live.add(id);
   for (const s of use("/sessions").data?.sessions ?? []) {
     if (!s?.id) continue;

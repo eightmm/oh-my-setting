@@ -18,6 +18,7 @@ use std::{
 mod agy;
 mod caps;
 mod claude;
+pub(crate) use claude::project_chat;
 mod codex;
 mod kiro;
 pub mod pi;
@@ -343,6 +344,13 @@ pub enum Event {
         name: String,
         detail: String,
         failed: bool,
+    },
+    /// Transient correlation only: never persist a provider's tool-use ID.
+    AgentTool {
+        key: String,
+        launch: bool,
+        name: String,
+        detail: String,
     },
     /// A terminal model step in a CLI whose final counters span the conversation.
     StepUsage(Option<u64>, Usage),

@@ -10,7 +10,7 @@ import { broke, canName, cliNames, keepCollapsedProjects, mark, note, quickSwitc
 import * as box from "./box.js";
 import { appearance, clearIndex, forgetShelf, keepShelf, pinned, preferences, readingLimit, remember, saveIndex, sheet, tool, tr } from "./desk.js";
 import { archive, clearBoardPosts, nativeMenu, clearSplits, detachSaved, detachTarget, joinSessions, savedGroups, splitLayouts } from "./workspace.js";
-import { appPage, apps, clearReading, endApp, isReference, keepPanel, nativeSession, resources, savedChatTools } from "./console.js";
+import { appPage, apps, chatDetails, clearReading, editChat, endApp, isReference, keepPanel, nativeSession, resources, savedChatTools } from "./console.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, remaining, usage } from "./views.js";
 import { checkDue, clearChecks, clusters } from "./computers.js";
@@ -138,16 +138,26 @@ function sessionMenu(s, label, trigger, cli = null, app = null) {
   }, action === "rename" ? !s.boot || s.twice : !idle || !terminal);
   const pin = !cli && !pinned(s.id);
   const host = app && hostFor(app);
-  const dialog = cli ? sheet('Session actions', h('p.session-label', null, label),
+  const web = app && !app.terminal;
+  const identity = web && h('small.session-identity');
+  const command = (glyph, text, action) => tool([icon(glyph), tr(text)], () => {
+    dialog.close(); switcher?.hidePopover(); action(); draw(true);
+  });
+  const close = web && command('power', 'Close session', () => cli(false));
+  const remove = web && command('trash', 'Delete chat', () => cli(true));
+  const dialog = cli ? sheet('Session actions', h('p.session-label', null, label), identity,
     h('div.session-options', null,
-      tool([icon('sessions'), tr('Open session', '세션 열기')], () => {
+      !web && tool([icon('sessions'), tr('Open session', '세션 열기')], () => {
         dialog.close(); switcher?.hidePopover();
         sidebarRow(member)?.querySelector('a.proj-session')?.click();
       }),
-      host && tool([icon('sessions'), tr(`Open beside ${title(host)}`, `${title(host)} 옆에 나란히 열기`)], () => {
+      host && !trigger.closest('.split-group') && tool([icon('sessions'), tr('Open side by side', '나란히 열기')], () => {
         dialog.close(); switcher?.hidePopover(); attachApp(host, app);
       }),
-      tool([icon('power'), tr('End…', '끝내기…')], () => { dialog.close(); switcher?.hidePopover(); cli(); })))
+      web && command('pin', app.pin ? 'Unpin session' : 'Pin session', () => editChat(app,false)),
+      web && command('rename', 'Rename session', () => editChat(app,true)), close, remove,
+      !web && tool([icon('power'), tr('End…', '끝내기…')], () => { dialog.close(); switcher?.hidePopover(); cli(); })),
+    web && h('p.quiet.session-hint',null,tr('Close or delete after the turn ends.', '작업이 끝난 뒤에 닫거나 삭제할 수 있습니다.')))
     : sheet("Session actions", h("p.session-label", null, label),
     h('small.session-identity', null, [s.pid && `PID ${s.pid}`, s.model].filter(Boolean).join(' · ')),
     h("div.session-options", null,
@@ -165,6 +175,7 @@ function sessionMenu(s, label, trigger, cli = null, app = null) {
       }),
       option("Rename session", "rename"), option("Close session", "close"), option("Delete chat", "delete")),
     !idle ? note("quiet", canName(s) ? tr("Close or delete after the turn ends.", "작업이 끝난 뒤에 닫거나 삭제할 수 있습니다.") : tr("You can edit the name now and save when Pi is ready.", "이름은 지금 입력할 수 있고, 저장은 Pi가 준비된 뒤에 할 수 있습니다.")) : !terminal && note("quiet", tr("Closing or deleting requires terminal access.")));
+  if (web) chatDetails(app,identity,[close,remove]);
   menuFor = cli ? member : s.id;
   trigger.setAttribute("aria-expanded", "true");
   dialog.addEventListener("close", () => {
@@ -612,7 +623,8 @@ function hostFor(app) {
 }
 // The conversation may not be on the page yet; each draw tries again for a while.
 function attachApp(s, app) {
-  joining = { session: s.id, app, until: Date.now() + 15000 };
+  if (!canJoin(s, app)) return alert(tr('Sessions changed. Try again.', '세션이 변경되었습니다. 다시 시도하세요.'));
+  joining = { s, app, until: Date.now() + 15000 };
   if (here[0] === "session" && (here[1] === s.id || view.companion?.(s.id))) draw(true);
   else visitSession(s.id);
 }
@@ -623,16 +635,28 @@ function clearSessionDrag() {
 }
 // Only a drag begun in this sidebar can change a layout. Don't expose a URL,
 // session title or draft to an editor or a different browser window.
-function sessionDrag(s) {
-  const kind = 'application/x-oms-split';
-  const accepts = e => dragging && (dragging.app ? dragging.app.project === s.project_id : dragging.source.id !== s.id) && e.dataTransfer?.types.includes(kind);
+function canJoin(s, app) {
+  return !net.lost && !use('/sessions').error && use('/overview').data?.terminal && s?.boot &&
+    s.project_id === app.project && sameSession(s, last('/sessions')?.sessions) && apps().includes(app);
+}
+const splitType = 'application/x-oms-split';
+function hoverJoin(e, target) {
+  e.preventDefault(); e.dataTransfer.dropEffect = 'move';
+  if (dragging.target !== target) dragging.target?.removeAttribute('data-join');
+  dragging.target = target;
+  target.setAttribute('data-join', '');
+}
+function sessionDrag(s, app) {
+  const kind = splitType;
+  const accepts = e => dragging && e.dataTransfer?.types.includes(kind) && (app ? dragging.source?.project_id === app.project
+    : dragging.app ? dragging.app.project === s.project_id : dragging.source.id !== s.id);
   return {
     draggable: 'true',
     ondragstart(e) {
       clearSessionDrag();
       const sessions = last('/sessions')?.sessions;
-      if (!sameSession(s, sessions)) return e.preventDefault();
-      dragging = { source: s, sessions, clear: detachTarget(s, kind, () => {
+      if (app ? !apps().includes(app) : !sameSession(s, sessions)) return e.preventDefault();
+      dragging = app ? {app, sessions} : { source: s, sessions, clear: detachTarget(s, kind, () => {
         if (dragging?.source !== s) return;
         clearSessionDrag();
         if (!sameSession(s, last('/sessions')?.sessions) || net.lost || use('/sessions').error) return;
@@ -642,19 +666,17 @@ function sessionDrag(s) {
     },
     ondragover(e) {
       if (!accepts(e)) return;
-      e.preventDefault(); e.dataTransfer.dropEffect = 'move';
-      if (dragging.target !== e.currentTarget) dragging.target?.removeAttribute('data-join');
-      dragging.target = e.currentTarget;
-      dragging.target.setAttribute('data-join', '');
+      hoverJoin(e, e.currentTarget);
     },
     ondragleave(e) { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.removeAttribute('data-join'); },
     ondragend: clearSessionDrag,
     ondrop(e) {
       if (!accepts(e)) return;
       e.preventDefault(); e.stopPropagation();
-      const { source, sessions, app } = dragging;
+      const { source, sessions, app: dragged } = dragging;
       clearSessionDrag();
-      if (app) return attachApp(s, app);
+      if (app) return attachApp(source, app);
+      if (dragged) return attachApp(sameSession(s, sessions), dragged);
       const latest = last('/sessions')?.sessions ?? [];
       const from = sameSession(source, latest), toRow = sameSession(s, latest);
       if (!from || !toRow || !sameSession(s, sessions) || net.lost || use('/sessions').error)
@@ -665,35 +687,22 @@ function sessionDrag(s) {
   };
 }
 
-// A row of an app and one of a conversation can be dropped on each other.
-function appDrag(app) {
-  const kind = 'application/x-oms-split';
-  const accepts = e => dragging?.source?.project_id === app.project && e.dataTransfer?.types.includes(kind);
-  return {
-    draggable: 'true',
-    ondragstart(e) {
-      clearSessionDrag();
-      dragging = { app };
-      e.dataTransfer.clearData(); e.dataTransfer.setData(kind, 'join'); e.dataTransfer.effectAllowed = 'move';
-    },
-    ondragover(e) {
-      if (!accepts(e)) return;
-      e.preventDefault(); e.dataTransfer.dropEffect = 'move';
-      if (dragging.target !== e.currentTarget) dragging.target?.removeAttribute('data-join');
-      dragging.target = e.currentTarget;
-      dragging.target.setAttribute('data-join', '');
-    },
-    ondragleave(e) { if (!e.currentTarget.contains(e.relatedTarget)) e.currentTarget.removeAttribute('data-join'); },
-    ondragend: clearSessionDrag,
-    ondrop(e) {
-      if (!accepts(e)) return;
-      e.preventDefault(); e.stopPropagation();
-      const { source } = dragging;
-      clearSessionDrag();
-      attachApp(source, app);
-    },
-  };
-}
+// A sidebar app can also land directly on the Pi pane, including its editor.
+for (const type of ['dragover', 'drop']) document.addEventListener(type, e => {
+  if (!dragging?.app || here[0] !== 'session' || !e.dataTransfer?.types.includes(splitType)) return;
+  const target = e.target.closest?.('#main .talk');
+  if (!target) { dragging.target?.removeAttribute('data-join'); return; }
+  const key = target.closest('.split-pane')?.dataset.session ?? here[1];
+  const s = dragging.sessions?.find(row => row.id === key);
+  if (!canJoin(s, dragging.app)) return;
+  e.stopPropagation();
+  hoverJoin(e, target);
+  if (type === 'drop') {
+    const {app} = dragging;
+    clearSessionDrag();
+    attachApp(s, app);
+  }
+}, true);
 
 function visitSession(id) {
   // Two quick switches can finish before the next sidebar frame.
@@ -750,12 +759,13 @@ function frame() {
   const taken = new Set(), panes = new Set(), sharedIds = new Set(), nested = new Map(), shared = [];
   const activeRows = [], groupedApps = new Set();
   function appMenu(app, trigger, label) {
-    sessionMenu(null, label, trigger, () => endApp(app, () => {
+    sessionMenu(null, label, trigger, remove => endApp(app, () => {
       if (location.hash === to.chat(app.project, app.program, app.reference)) location.hash = to.project(app.project);
-    }), app);
+      draw(true);
+    }, remove), app);
   }
   appMenu.id = menuFor;
-  appMenu.drag = !compact.matches && appDrag;
+  appMenu.drag = !compact.matches && (app => sessionDrag(null, app));
   const group = view.splitGroup?.(over?.projects, (s, active, pane) => {
     taken.add(s.id);
     activeRows.push(s);
@@ -945,7 +955,10 @@ function draw(at, resize) {
   view.drawn?.(main, focus);
   revealSelection();
   if (joining) queueMicrotask(() => {
-    if (joining && (Date.now() > joining.until || view.openApp?.(joining.session, joining.app))) joining = null;
+    if (!joining) return;
+    const pending = joining, {s, app, until} = pending;
+    joining = null;
+    if (Date.now() < until && canJoin(s, app) && !view.openApp?.(s.id, app)) joining = pending;
   });
   positionMenus();
   // A project of the sidebar that was put away, or taken out again, is another node now.
@@ -1077,9 +1090,9 @@ document.addEventListener("focusin", (e) => {
   // Nor may one that lies over the page hide what Tab went on to. A press beside it closes it anyway.
   const from = e.relatedTarget, left = from?.closest?.("[popover]:popover-open") ?? from?.popoverTargetElement;
   if (left?.matches(":popover-open") && !left.contains(e.target) && e.target.matches(":focus-visible")) left.hidePopover();
-  // A long draft makes its box taller than the room that the style leaves for it.
+  // A long draft and the jump buttons floating above it can cover a focused entry.
   const box = e.target.matches(".entries :focus-visible") && e.target.closest(".talk")?.querySelector(".box");
-  if (box && e.target.getBoundingClientRect().bottom > box.getBoundingClientRect().top) e.target.scrollIntoView({ block: "start" });
+  if (box && e.target.getBoundingClientRect().bottom > (box.querySelector(".reading-jumps:not(:empty)") ?? box).getBoundingClientRect().top) e.target.scrollIntoView({ block: "start" });
   // Firefox leaves what Tab reaches where it is when a part of it shows.
   if (tabbed && e.target.matches("a, button, summary, select, input")) requestAnimationFrame(() => { if (document.activeElement === e.target) e.target.scrollIntoView({ block: "nearest" }); });
   tabbed = false; // a later focus, as after a redraw, must not pull the page back

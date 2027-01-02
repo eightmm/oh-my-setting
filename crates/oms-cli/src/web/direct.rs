@@ -48,6 +48,8 @@ pub(super) enum Request {
         #[serde(default)]
         after_success: bool,
         chat: Option<String>,
+        #[serde(default)]
+        project_chat: bool,
         verify: Option<String>,
         acceptance: Option<String>,
     },
@@ -212,13 +214,14 @@ impl Previews {
                 && manager.cfg.provider(l.kind.id()).enabled != Some(false)
                 && manager.cfg.routing.preference != Preference::LocalOnly
         };
-        let (chat, follow) = match what {
+        let (chat, follow, native) = match what {
             Request::Preview {
                 chat,
                 after_success,
+                project_chat,
                 ..
-            } => (chat.as_deref(), *after_success),
-            _ => (None, false),
+            } => (chat.as_deref(), *after_success, *project_chat),
+            _ => (None, false, false),
         };
         let (provider, model, effort, task, attachments, write, previous, verify, acceptance) =
             match what {
@@ -309,6 +312,7 @@ impl Previews {
                     previous,
                     after_success: _,
                     chat: _,
+                    project_chat: _,
                     verify,
                     acceptance,
                 } => (
@@ -347,6 +351,11 @@ impl Previews {
             ));
         }
         let mode = if write { Mode::Write } else { Mode::ReadOnly };
+        if native && (chat.is_none() || provider != "claude") {
+            return Err(Refusal::bad(
+                "native workspace requires a Claude Code conversation",
+            ));
+        }
         let session = if let Some(key) = chat {
             if !write
                 || verify.is_some()
@@ -357,7 +366,8 @@ impl Previews {
             {
                 return Err(Refusal::bad("invalid CLI chat"));
             }
-            format!("web-chat-{id}-{provider}-{key}")
+            let scope = if native { "project" } else { "chat" };
+            format!("web-{scope}-{id}-{provider}-{key}")
         } else {
             session
         };
@@ -375,7 +385,8 @@ impl Previews {
                     "enter a check explicitly to continue a checked patch",
                 ));
             }
-            if old.session.as_ref() != Some(&session)
+            if old.project_chat != native.then_some(directory)
+                || old.session.as_ref() != Some(&session)
                 || Path::new(&old.cwd) != cwd
                 || (old.status != RunStatus::Succeeded && !(follow && old.status.is_live()))
                 || (chat.is_some() && old.provider.as_ref() != Some(provider))
@@ -403,6 +414,7 @@ impl Previews {
             continue_run: previous.clone(),
             after_success: follow,
             cli_chat: chat.is_some(),
+            project_chat: native.then_some(directory),
             verify,
             acceptance: acceptance.as_deref().map(super::talk::words).transpose()?,
             ..Default::default()
@@ -449,7 +461,7 @@ impl Previews {
         });
         Ok((
             StatusCode::OK,
-            json!({"ticket":ticket,"provider":provider,"model":choice.model.id,"effort":choice.effort,"reasons":choice.reasons,"room":room,"verify":verify}),
+            json!({"ticket":ticket,"project_chat":native,"provider":provider,"model":choice.model.id,"effort":choice.effort,"reasons":choice.reasons,"room":room,"verify":verify}),
         ))
     }
 }

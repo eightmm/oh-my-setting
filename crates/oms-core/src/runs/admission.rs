@@ -192,7 +192,7 @@ impl Manager {
             after = lock(&self.live).get(id).map(|l| l.done.clone());
             let mut old = self.get(id)?;
             self.at_home(&old, &cwd).await?;
-            if old.mode == Mode::Write {
+            if old.mode == Mode::Write && old.project_chat.is_none() {
                 self.recollect(old).await;
                 // Collection or a live predecessor may have just finished.
                 old = self.get(id)?;
@@ -546,6 +546,14 @@ impl Manager {
         req: &mut RunRequest,
         me: Option<&str>,
     ) -> Result<Resume> {
+        if old.project_chat != req.project_chat
+            || (old.project_chat.is_some()
+                && (old.session != req.session
+                    || old.provider != req.provider
+                    || old.cwd != req.cwd))
+        {
+            return Err(Failure::invalid("project chat identity changed"));
+        }
         // A follow-up requested while the worker was running must not turn
         // into a request to recover a failed/cancelled worker's files.
         if (me.is_some() || req.after_success)
@@ -596,7 +604,7 @@ impl Manager {
                 req.acceptance.clone_from(&old.acceptance);
             }
             let pending = old.pending_verify.take();
-            if !old.status.is_live() {
+            if !old.status.is_live() && old.project_chat.is_none() {
                 old = self.worked(old)?;
             }
             if req.verify.is_none() {
@@ -764,6 +772,7 @@ impl Manager {
             acceptance: req.acceptance.clone(),
             task_kind: req.requirements.task_kind.clone(),
             local_only: self.local_only(req),
+            project_chat: req.project_chat,
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)
         })
     }

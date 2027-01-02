@@ -83,6 +83,20 @@ impl Manager {
         let mut left = "No changes were left so far";
         let mut inherited = None;
         let checkout = match mode {
+            Mode::Write if call.req.project_chat.is_some() => {
+                if !call.req.cli_chat
+                    || call.req.provider.as_deref() != Some("claude")
+                    || call.login.kind != Kind::Claude
+                    || call.login.id != "claude"
+                    || call.req.paid.is_some()
+                    || call.req.verify.is_some()
+                    || pinned.is_some()
+                    || call.req.action != crate::types::Action::Delegate
+                {
+                    return Err(Failure::invalid("invalid native project conversation"));
+                }
+                None
+            }
             Mode::Write => {
                 let (from, mut base) = match pinned {
                     Some((repo, base)) => (repo, Some(base)),
@@ -236,7 +250,12 @@ impl Manager {
             sandbox: sandbox.as_deref(),
         };
         let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
-        let command = if call.req.cli_chat {
+        let command = if call.req.project_chat.is_some() {
+            if mode != Mode::Write || billing != Some(Billing::Subscription) {
+                return Err(Failure::invalid("project chat requires a subscription"));
+            }
+            crate::provider::project_chat(&job)
+        } else if call.req.cli_chat {
             call.login.kind.chat_command(&job)
         } else {
             call.login.kind.command(&job)
@@ -266,6 +285,17 @@ impl Manager {
         } else {
             policy.and_then(|project| {
                 let provider = call.login.kind.id();
+                if let Some(directory) = call.req.project_chat {
+                    use std::os::unix::fs::MetadataExt;
+                    if !spec
+                        .cwd
+                        .metadata()
+                        .is_ok_and(|m| (m.dev(), m.ino()) == directory)
+                    {
+                        return Err(Failure::invalid("project directory changed"));
+                    }
+                    self.check_interactive(provider, &spec.cwd)?;
+                }
                 if project.denies(provider, &call.choice.model.id) {
                     return Err(Failure::new(
                         FailureKind::PermissionDenied,
@@ -293,6 +323,7 @@ impl Manager {
             delta: String::new(),
             usage: None,
             last_step: None,
+            agent_keys: Vec::new(),
             missing_step: false,
             error: None,
             done: false,
@@ -315,7 +346,8 @@ impl Manager {
         });
         // A last instruction is useful only in the existing turn. Never start
         // a follow-up, use a metered account or extend the deadline for it.
-        let mut warn = mode == Mode::Write
+        let mut warn = !call.req.cli_chat
+            && mode == Mode::Write
             && call.req.paid.is_none()
             && !call.login.account.metered
             && matches!(billing, Some(Billing::Subscription | Billing::Local))
@@ -493,6 +525,7 @@ struct Collector<'a> {
     delta: String,
     usage: Option<Usage>,
     last_step: Option<u64>,
+    agent_keys: Vec<String>,
     missing_step: bool,
     error: Option<Failure>,
     done: bool,
@@ -533,7 +566,10 @@ impl Collector<'_> {
             });
             self.tell("working".into(), true);
         }
-        let works = matches!(event, Event::Text(_) | Event::Delta(_) | Event::Tool { .. });
+        let works = matches!(
+            event,
+            Event::Text(_) | Event::Delta(_) | Event::Tool { .. } | Event::AgentTool { .. }
+        );
         if self.done && works {
             // An instruction came too late for the last turn and gets its own.
             self.done = false;
@@ -604,12 +640,26 @@ impl Collector<'_> {
                 name,
                 detail,
                 failed,
+            } => self.tool(&name, &detail, failed),
+            Event::AgentTool {
+                key,
+                launch,
+                name,
+                detail,
             } => {
-                manager.update(self.call.id, |run| run.tools += 1);
-                let mark = if failed { "✗" } else { "→" };
-                let line = scrub::redact(&format!("{mark} {name} {detail}")).into_owned();
-                self.log.line(&line);
-                self.tell(line, true);
+                // Only a matching launch proves this was a subagent, not another nested tool.
+                let number = self.agent_keys.iter().position(|k| k == &key).or_else(|| {
+                    if !launch || self.agent_keys.len() >= 64 {
+                        return None;
+                    }
+                    self.agent_keys.push(key);
+                    Some(self.agent_keys.len() - 1)
+                });
+                if let Some(i) = number {
+                    self.tool(&format!("agent#{}/{name}", i + 1), &detail, false);
+                } else {
+                    self.tool(&name, &detail, false);
+                }
             }
             Event::StepUsage(index, usage) => {
                 // AGY streams only the new steps, even on --conversation.
@@ -652,6 +702,22 @@ impl Collector<'_> {
             }
         }
         true
+    }
+
+    fn tool(&mut self, name: &str, detail: &str, failed: bool) {
+        let mark = if failed { "✗" } else { "→" };
+        let line = scrub::redact(&format!("{mark} {name} {detail}")).into_owned();
+        self.log.line(&line);
+        let run = self
+            .manager
+            .record_update(self.call.id, self.call.req.cli_chat, |run| {
+                run.tools += 1;
+                run.activity = Some(line);
+            });
+        if let (Some(tx), Some(run)) = (&self.manager.notices, run) {
+            self.told = Some(Instant::now());
+            let _ = tx.try_send(Notice::progress(&run));
+        }
     }
 
     /// Progress is a hint: throttled, and dropped when the client is behind.

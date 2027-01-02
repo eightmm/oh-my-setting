@@ -657,7 +657,10 @@ test("goal clocks distinguish a deadline from a plan reset and never infer compl
 
 test("a worker's step has the words of a conversation, whoever made its tool", async () => {
   const { doingNow, step } = await import(new URL("parts.js", ui));
-  for (const name of ["Bash", "shell", "run_command", "command_execution"]) assert.equal(doingNow(`→ ${name} cargo test`), "Run cargo test");
+  for (const name of ["Bash", "shell", "command", "run_command", "command_execution"]) assert.equal(doingNow(`→ ${name} cargo test`), "Run cargo test");
+  for (const [name, label] of [['view_file','Read'], ['write_to_file','Write'], ['MultiEdit','Edit'], ['replace_file_content','Edit']]) {
+    assert.equal(doingNow(`→ ${name} file.rs`), `${label} file.rs`);
+  }
   assert.equal(doingNow("✗ read_file a/b.rs"), "Read a/b.rs (failed)");
   assert.equal(doingNow("→ update_steps "), "update_steps");
   for (const said of ["thinking", "→ it goes", "constructor", ""]) assert.equal(doingNow(said), said.startsWith("→") ? "it goes" : said);
@@ -1473,7 +1476,9 @@ test("each state of a message has its words, and those that failed go back into 
     now.sent = [{ id: sent[0].id, state, why: null, queued: false, entry: null, ...more }];
     if (more.at) now.session = { ...now.session, state: more.at };
     await look();
-    assert.match(mine()[0], words, state);
+    const receipt = draw().find('mine')[0].find('delivery-status')[0];
+    if (state === 'handed') assert.match(receipt.textContent, words, state);
+    else assert.match(mine()[0], words, state);
     assert.equal(Boolean(button(draw(), "Back into the box")), Boolean(back), state);
     if (back) {
       button(draw(), "Back into the box").onclick();
@@ -1499,11 +1504,11 @@ test("a message that was delivered stands in the conversation, once", async () =
   state.sent = [{ id: sent[0].id, state: "delivered", why: null, queued: false, entry: "e1" }];
   await look();
   assert.deepEqual(mine(), []);
-  assert.match(text(), /run the testsIn the conversation\.$/);
+  assert.match(text(), /In the conversation\.run the tests$/);
   state.sent[0].state = "begun";
   state.session = { ...state.session, state: "working" };
   await look();
-  assert.match(text(), /run the testsPi answers\.$/);
+  assert.match(text(), /Pi answers\.run the tests$/);
   assert.equal(slot.find("user").length, 1);
   view.close();
 });
@@ -2361,6 +2366,17 @@ test("what runs where is grouped by project and place, what stopped first, and n
   const talk = (id, project_id, state) => ({ id, pid: 1, project_id, state, directory: "/work/other", name: id, model: "a/b" });
   const seen = (all) => all.projects.map((p) => [p.name, ...p.rows.map((r) => `${r.text} ${r.state} ${r.tone} at ${r.place}`), ...(p.more ? [`${p.more} more`] : [])]);
   const at = 100;
+  const project = 'p12345678', reference = 'a'.repeat(24);
+  const cli = gather({ projects:[{id:project,name:'example'}], at,
+    apps:[{project,program:'claude',reference,ids:['rc'],title:'Web CC'},
+      {project,program:'agy',reference,terminal:true,shell:true,state:'working'},
+      {project,program:'shell',reference,terminal:true,shell:true,state:'working'}],
+    live:[run('rc',project,{provider:'claude',session:`web-chat-${project}-claude-${reference}`}),
+      run('rx',project,{session:`web-chat-${project}-codex-${reference}`})] });
+  assert.deepEqual(cli.rows.map(r=>r.on.name).sort(),['Antigravity','Claude Code','Codex']);
+  assert.equal(cli.rows.find(r=>r.id==='rc').href,`#/chat/${project}/claude/${reference}`);
+  assert.equal(cli.rows.find(r=>r.id==='rx').href,'#/run/rx');
+  assert.equal(cli.rows.find(r=>r.on.name==='Antigravity').href,`#/cli/${project}/shell/${reference}`);
   // Remote work stands in both lists, and an idle Pi does nothing.
   const all = gather({ projects, at,
     live: [run("r1", "p1"), run("r2", "p1", { provider: "claude", status: "orphaned" }), run("c1", "p1", { action: "job", provider: null }), run("c2", "p1", { action: "job", provider: null, at: 3 }), run("m1", "p2", { action: "remote", provider: null })],
@@ -3180,7 +3196,8 @@ test("a project shows its conversations, and offers to open one where there is n
   };
   const [none, empty] = await offers([session({ id: "far", project_id: "p2" })]);
   assert.ok(none);
-  assert.match(empty.textContent, /Pi sessionsNone open\./);
+  assert.ok(button(empty.find('session-actions')[0], 'Open Pi here…'));
+  assert.match(empty.textContent, /Pi sessionsOpen Pi here…None open\./);
   const [one, page] = await offers([session()]);
   assert.ok(!one);
   assert.deepEqual(page.find("session").map((n) => n.href), [`#/session/${ID}`]);
@@ -3821,12 +3838,12 @@ test("choosing Terminal opens a shell without a second click or a modal, avoids 
   assert.equal(dialog.open, false);
   assert.equal(dialog.textContent, "");
   assert.equal(view.busy, true);
-  const programs = all(page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent));
-  assert.deepEqual(programs.map((b) => b.textContent), ["Shell"]);
+  const programs = all(page(), "button").filter((b) => ["Terminal 1", "Claude", "Codex", "AGY"].includes(b.textContent));
+  assert.deepEqual(programs.map((b) => b.textContent), ["Terminal 1"]);
   choose("terminal");
   view.show("terminal");
-  press("Shell");
-  press("Shell");
+  press("Terminal 1");
+  press("Terminal 1");
   await view.shell(2);
   state.slow.resolve();
   state.slow = null;
@@ -3834,7 +3851,7 @@ test("choosing Terminal opens a shell without a second click or a modal, avoids 
   assert.deepEqual(actions(), ["shells", "open"]);
   let focused = 0;
   view.display = { focus: () => { focused++; }, paint: () => false, dispose: () => {} };
-  press("Shell");
+  press("Terminal 1");
   assert.equal(focused, 1);
   choose("terminal");
   await until("read again", () => !view.flight);
@@ -3882,10 +3899,10 @@ test("discovery for a chosen Terminal connects once, and never follows a hidden,
   const since = (before) => actions().slice(before);
 
   begin();
-  const shell = () => all(page(), "button").find((b) => b.textContent === "Shell");
-  press("Shell");
+  const shell = () => all(page(), "button").find((b) => b.textContent === "Terminal 1");
+  press("Terminal 1");
   assert.ok(shell().hasAttribute("disabled"));
-  press("Shell");
+  press("Terminal 1");
   view.show("terminal");
   await finish();
   assert.deepEqual(actions(), ["shells", "open"]);
@@ -3951,16 +3968,16 @@ test("a restored terminal lists only; shell tabs switch by pane id, drop unflush
   await until("listed", () => view.shells && !view.busy);
   assert.deepEqual(actions(), ["shells"]);
   assert.equal(view.pane, null);
-  press("Shell 1");
+  press("Terminal 1");
   await until("shell one", () => view.pane === pane && !view.busy);
   view.type("discard");
   press("+");
   await until("new shell", () => view.pane === "%2" && !view.busy);
   assert.equal(view.keys, "");
   assert.deepEqual(view.shells.map((s) => s.slot), [1, 2, 3]);
-  press("Shell 1");
+  press("Terminal 1");
   await until("first shell again", () => view.pane === pane && !view.busy);
-  press("Shell 3");
+  press("Terminal 3");
   await until("third shell", () => view.pane === "b".repeat(32) && !view.busy);
   assert.deepEqual(sent.slice(1).map(({ path, headers, ...body }) => body), [
     { action: "view", pane }, { action: "open", program: "shell", slot: 2 }, { action: "view", pane }, { action: "view", pane: "b".repeat(32) },
@@ -3983,7 +4000,7 @@ test("a restored terminal lists only; shell tabs switch by pane id, drop unflush
 test("a tab closes its own shell once, never by slot or by replay after a lost reply", async (t) => {
   const { view, state, page, all, open, type, actions, press } = panel(t);
   await open();
-  const close = (slot) => all(page(), "button").find((b) => b["aria-label"] === `Close shell ${slot}`).onclick;
+  const close = (slot) => all(page(), "button").find((b) => b["aria-label"] === `Close terminal ${slot}`).onclick;
   const old = close(1);
   state.slow = Promise.withResolvers();
   type("x");
@@ -4000,7 +4017,7 @@ test("a tab closes its own shell once, never by slot or by replay after a lost r
   assert.deepEqual(actions().slice(4), ["shells", "open"], "old handler cannot close the replacement");
   state.down = true;
   await close(1)();
-  assert.match(view.error, /Could not confirm shell closure/);
+  assert.match(view.error, /Could not confirm terminal closure/);
   state.down = false;
   await view.read();
   assert.equal(actions().at(-1), "close", "no implicit retry on a poll");
@@ -4251,7 +4268,7 @@ test("without permission or a project no terminal is offered, and unknown resour
   denied.choose("terminal");
   denied.restore();
   assert.match(denied.page().textContent, /no permission/);
-  assert.deepEqual(denied.all(denied.page(), "button").filter((b) => ["Shell", "Claude", "Codex", "AGY"].includes(b.textContent)), []);
+  assert.deepEqual(denied.all(denied.page(), "button").filter((b) => ["Terminal 1", "Claude", "Codex", "AGY"].includes(b.textContent)), []);
   await denied.view.shell(1);
   await denied.view.shell();
   assert.equal(dialog.open, false);

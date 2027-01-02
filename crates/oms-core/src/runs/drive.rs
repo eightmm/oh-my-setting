@@ -541,7 +541,12 @@ impl Manager {
                 let login = |x: &crate::routing::Excluded| {
                     !stay && x.reason.kind == FailureKind::AuthRequired
                 };
-                if !spent || !untouched || req.paid.is_some() || plan.excluded.iter().any(login) {
+                if req.project_chat.is_some()
+                    || !spent
+                    || !untouched
+                    || req.paid.is_some()
+                    || plan.excluded.iter().any(login)
+                {
                     return finish(run, status, Some(e));
                 }
                 drop((_slots, permit));

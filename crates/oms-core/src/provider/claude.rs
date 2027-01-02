@@ -18,6 +18,37 @@ const ISOLATED: &[&str] = &[
     "",
 ];
 
+/// A user opening Claude Code under their terminal grant, not a delegated job.
+/// Keep the subscription login and JSON transport; let the CLI enforce its own rules.
+pub(crate) fn project_chat(job: &Job<'_>) -> Command {
+    let mut args = vec![OsString::from("-p")];
+    args.extend(ISOLATED.iter().map(OsString::from));
+    args.extend(
+        [
+            "--model",
+            &job.model.id,
+            "--permission-mode",
+            "acceptEdits",
+            "--allowedTools",
+            "Bash",
+            "--permission-prompts",
+            "none",
+        ]
+        .map(OsString::from),
+    );
+    if let Some(effort) = job.effort {
+        args.extend(["--effort", effort].map(OsString::from));
+    }
+    if let Some(session) = job.resume {
+        args.extend(["--resume", session].map(OsString::from));
+    }
+    Command {
+        args,
+        stdin: message(job.prompt, None),
+        env: Vec::new(),
+    }
+}
+
 pub fn command(job: &Job<'_>, chat: bool) -> Command {
     // Plan mode is avoided because it may swap the model.
     let mut args = vec![OsString::from("-p")];
@@ -184,11 +215,43 @@ pub fn events(row: &Value) -> Vec<Event> {
                 match text(part, "type") {
                     "thinking" | "redacted_thinking" => out.push(Event::Thinking),
                     "text" => out.push(Event::Text(text(part, "text").into())),
-                    "tool_use" => out.push(Event::Tool {
-                        name: text(part, "name").into(),
-                        detail: brief(part.get("input").unwrap_or(&Value::Null)),
-                        failed: false,
-                    }),
+                    "tool_use" => {
+                        let name = text(part, "name");
+                        let launch = matches!(name, "Agent" | "Task");
+                        let key = if launch {
+                            text(part, "id")
+                        } else {
+                            text(row, "parent_tool_use_id")
+                        };
+                        let detail = if launch {
+                            let role = text(&part["input"], "subagent_type");
+                            if role.len() <= 64
+                                && role
+                                    .bytes()
+                                    .all(|c| c.is_ascii_alphanumeric() || b"_:-".contains(&c))
+                            {
+                                role.to_owned()
+                            } else {
+                                String::new()
+                            }
+                        } else {
+                            brief(&part["input"])
+                        };
+                        out.push(if (1..=128).contains(&key.len()) {
+                            Event::AgentTool {
+                                key: key.into(),
+                                launch,
+                                name: name.into(),
+                                detail,
+                            }
+                        } else {
+                            Event::Tool {
+                                name: name.into(),
+                                detail,
+                                failed: false,
+                            }
+                        });
+                    }
                     _ => {}
                 }
             }
@@ -383,6 +446,17 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_steps_reference_the_launch_without_its_prompt() {
+        let launch = json!({"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"Agent","input":{"subagent_type":"Explore","prompt":"private"}}]}});
+        let child = json!({"type":"assistant","parent_tool_use_id":"a","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"src/lib.rs"}}]}});
+        for (row, start, summary) in [(launch, true, "Explore"), (child, false, "src/lib.rs")] {
+            assert!(
+                matches!(events(&row).last(), Some(Event::AgentTool {key, launch, detail, ..}) if key == "a" && *launch == start && detail == summary)
+            );
+        }
+    }
 
     /// Recorded from Claude 2.1.352 for a message sent with that uuid.
     #[test]
