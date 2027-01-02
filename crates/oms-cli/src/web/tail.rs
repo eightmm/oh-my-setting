@@ -244,6 +244,11 @@ impl Tail {
         self.send(vec![News::Reset]);
     }
 
+    /// The apps in the terminals are to be read again.
+    pub fn apps(&self) {
+        self.send(vec![News::Apps]);
+    }
+
     fn send(&self, news: Vec<News>) {
         let mut hub = self.hub();
         for new in news {
@@ -333,6 +338,8 @@ enum News {
     },
     /// A Pi came or went.
     Sessions,
+    /// An app in a terminal came, went or has another state or title.
+    Apps,
     /// What was read before may be old.
     Reset,
 }
@@ -354,6 +361,7 @@ impl News {
             Self::Gone { id } => ("gone", json!({"id": id})),
             Self::Talk { id } => ("talk", json!({"id": id})),
             Self::Sessions => ("sessions", json!({})),
+            Self::Apps => ("apps", json!({})),
             Self::Reset => ("reset", json!({})),
         }
     }
@@ -365,7 +373,7 @@ impl News {
                 Some(Subject::Run(id))
             }
             Self::Talk { id } => Some(Subject::Session(id)),
-            Self::Sessions | Self::Reset => None,
+            Self::Sessions | Self::Apps | Self::Reset => None,
         }
     }
 }

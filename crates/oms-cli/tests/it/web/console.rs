@@ -722,7 +722,8 @@ fn control_alone_gives_no_terminal() {
 
 const APPS: [&str; 3] = ["codex", "claude", "agy"];
 
-/// Apps that say their name and then wait for what is typed.
+/// Apps that say their name, and then what they do as the real ones say it: by the title of
+/// the terminal, and Claude Code by its own record of the session.
 fn apps(rig: &Rig) {
     fs::create_dir(rig.home.join("probe")).unwrap();
     for id in APPS {
@@ -732,12 +733,22 @@ fn apps(rig: &Rig) {
             &path,
             r#"#!/bin/sh
 name=${0##*/}
-if [ "$name" = agy ] && [ "$*" = '--settings {"useG1Credits":false}' ]; then shift 2; fi
-if [ "$#" = 0 ] && [ -t 0 ]; then
-    echo "interactive-$name"
-    exec cat
-fi
-exec "$HOME/probe/$name" "$@"
+if [ ! -t 0 ]; then exec "$HOME/probe/$name" "$@"; fi
+echo "$*" >"$HOME/started-$name"
+echo "interactive-$name"
+say() {
+    case $name in
+    claude) mkdir -p "$HOME/.claude/sessions"
+        started=$(cut -d ' ' -f 22 "/proc/$$/stat")
+        [ "$1" = idle ] && sign=idle || sign=busy
+        echo "{\"pid\":$$,\"procStart\":\"$started\",\"status\":\"$sign\"}" >"$HOME/.claude/sessions/$$.json"
+        printf '\033]0;✳ A plan\007' ;;
+    codex) [ "$1" = idle ] && sign=Ready || sign='⠙ Working'; printf '\033]0;%s | A fix\007' "$sign" ;;
+    agy) [ "$1" = idle ] && sign=idle || sign=tool_use; printf '\033]0;agent %s\007' "$sign" ;;
+    esac
+}
+say idle
+while read -r line; do say "$line"; done
 "#,
         );
     }
@@ -778,8 +789,13 @@ fn the_next_server_takes_over_the_terminals_that_still_run() {
     assert_eq!(web.get("/api/v1/overview").json()["programs"], json!([]));
     drop(web);
     let web = terminals(rig);
-    let shown = json!([{"project": id, "program": "claude", "reference": &app[..24]}]);
-    assert_eq!(web.get("/api/v1/overview").json()["programs"], shown);
+    let programs = || web.get("/api/v1/overview").json()["programs"].clone();
+    // Before it was looked at, its state is not known.
+    let claude = |title: &str, state: &str| {
+        json!([{"project": id, "program": "claude", "reference": &app[..24],
+            "title": title, "state": state, "shell": false}])
+    };
+    assert_eq!(programs(), claude("", "unknown"));
     let listed = shells(&web, &id);
     let panes: Vec<_> = listed["shells"].as_array().unwrap().iter().collect();
     assert_eq!(panes.len(), 2, "{listed}");
@@ -807,11 +823,81 @@ fn the_next_server_takes_over_the_terminals_that_still_run() {
     assert_eq!(terminal(&web, &id, &ask).json()["pane"], fresh);
     let less = another(rig, &web, &["--control"]);
     assert_eq!(less.get("/api/v1/overview").json()["programs"], json!([]));
+    // An app ends by its own word of the page, and only that one.
+    let end = |who: &Web, pane: &str| {
+        let ask = json!({"action":"end","program":"claude","reference":&pane[..24]});
+        terminal(who, &id, &ask)
+    };
+    assert_eq!(end(&less, &app).status, 403);
+    let fresh = fresh.as_str().unwrap();
+    assert_eq!(end(&web, fresh).json()["result"], "closed");
+    assert_eq!(end(&web, fresh).status, 404);
+    assert_eq!(programs(), claude("", "unknown"));
     let close = json!({"action": "close", "pane": first.id, "seq": 0});
     assert_eq!(terminal(&web, &id, &close).json()["result"], "closed");
     eventually("it has ended", || {
         let socket = format!("oms-web-{}", first.id);
         !desk.tmux(&socket, &["has-session"]).status.success()
+    });
+}
+
+/// The side menu says what an app is about and whether it works, as the app says it; also of
+/// one that was started by hand in a shell, which then is led to as that shell.
+#[cfg(target_os = "linux")]
+#[test]
+fn apps_are_shown_with_what_they_say_of_themselves() {
+    let Some(desk) = Desk::new() else { return };
+    let rig = &desk.rig;
+    apps(rig);
+    rig.json(&["status", "--json"]);
+    let web = terminals(rig);
+    let id = project(&web, rig);
+    // They are asked while a page listens.
+    let _page = Page::open(&web, "", None);
+    let row = |reference: &str| {
+        let all = web.get("/api/v1/overview").json()["programs"].take();
+        let all = all.as_array().unwrap().clone();
+        all.into_iter().find(|p| p["reference"] == reference)
+    };
+    for (program, title) in [
+        ("codex", "A fix"),
+        ("claude", "A plan"),
+        ("agy", "busy bee"),
+    ] {
+        let got = terminal(&web, &id, &json!({"action":"open","program":program}));
+        assert_eq!(got.status, 200, "{program}: {}", got.body);
+        let pane = got.json()["pane"].as_str().unwrap().to_string();
+        let says = |title: &str, state: &str| {
+            row(&pane[..24]).is_some_and(|p| p["title"] == title && p["state"] == state)
+        };
+        let first = if program == "agy" { "" } else { title };
+        eventually("it waits", || says(first, "idle"));
+        // Lines are a message of their own in an app, whatever this tmux can tell of it.
+        let body = json!({"action":"paste","pane":pane,"seq":0,"data":"busy bee\n\tmore"});
+        assert_eq!(terminal(&web, &id, &body).status, 200);
+        eventually("it works", || says(title, "working"));
+        pty_type_raw(&web, &id, &pane, 1, "\ridle\r");
+        eventually("it waits again", || says(title, "idle"));
+    }
+    assert_eq!(rig.read("started-claude"), "\n");
+    assert!(rig.read("started-codex").contains("run-state"));
+    assert!(rig.read("started-agy").contains("\"useG1Credits\":false"));
+
+    let mut shell = slot(&web, &id, 1);
+    assert!(row(&shell.id[..24]).is_none());
+    typed(&web, &id, &mut shell, json!({"text": "claude"}));
+    eventually("one started by hand is there too", || {
+        row(&shell.id[..24])
+            .is_some_and(|p| p["program"] == "claude" && p["shell"] == true && p["state"] == "idle")
+    });
+    let ask = json!({"action":"attach","program":"shell","reference":&shell.id[..24]});
+    assert_eq!(terminal(&web, &id, &ask).json()["pane"], shell.id);
+    let ask = json!({"action":"end","program":"claude","reference":&shell.id[..24]});
+    assert_eq!(terminal(&web, &id, &ask).status, 404, "not the shell of it");
+    let at = screen(&web, &id, &shell.id);
+    pty_type_raw(&web, &id, &shell.id, at.seq, "\x04");
+    eventually("the shell alone is no app", || {
+        row(&shell.id[..24]).is_none()
     });
 }
 
@@ -857,13 +943,6 @@ fn interactive_clis_need_a_current_plan_and_open_the_requested_program_only() {
             .status,
             404
         );
-        // History and the wheel are of shells only.
-        for body in [
-            json!({"action":"history","pane":pane}),
-            json!({"action":"scroll","pane":pane,"seq":0,"lines":-1,"x":0,"y":0}),
-        ] {
-            assert_eq!(terminal(&web, &id, &body).status, 404, "{name}: {body}");
-        }
         let closed = Instant::now() + WAIT;
         loop {
             let got = terminal(&web, &id, &json!({"action":"view","pane":pane}));
@@ -878,6 +957,12 @@ fn interactive_clis_need_a_current_plan_and_open_the_requested_program_only() {
             assert!(Instant::now() < closed, "{name}: {}", got.body);
             std::thread::sleep(Duration::from_millis(50));
         }
+        let past = history(&web, &id, pane);
+        assert!(
+            past.body.contains(&format!("interactive-{name}")),
+            "{}",
+            past.body
+        );
     }
     fs::write(policy, "deny_providers=['codex']").unwrap();
     assert_ne!(start("codex").status, 200, "reopening also checks policy");
@@ -1219,7 +1304,6 @@ fn pty_type_allows_more_than_thirty_batches_and_enforces_the_grant() {
     let secret = "<batch:.................................>";
     shows_view(&web, &project, &mine.id, secret);
 
-    // Another terminal login cannot view, type into, or resize this pane.
     // Logins without terminal permission get 403; unauthenticated gets 401.
     for flags in [&["--control"][..], &[]] {
         let less = another(rig, &web, flags);

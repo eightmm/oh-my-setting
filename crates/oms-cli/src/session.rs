@@ -197,10 +197,9 @@ pub fn account(id: &str, open: &Open, args: &[OsString]) -> Failure {
             }
             cli.envs(billing::login_env(&login, |name| std::env::var(name).ok()));
             cli.args(args);
-            // AGY reports disabled overage on the assumption that the run passes this setting.
             #[cfg(feature = "web")]
-            if open.web_pane && login.kind == Kind::Agy {
-                cli.args(["--settings", r#"{"useG1Credits":false}"#]);
+            if open.web_pane {
+                cli.args(crate::web::app_args(login.kind));
             }
             if alone && login.kind == Kind::Pi {
                 cli.arg("-e").arg(extension(&paths)?);

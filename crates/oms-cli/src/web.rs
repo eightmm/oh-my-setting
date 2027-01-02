@@ -49,6 +49,7 @@ mod tail;
 mod talk;
 mod today;
 
+pub use console::apps::args as app_args;
 use login::{Door, Logins};
 
 /// How long `stop` waits for the server to end, which itself waits for an action.
@@ -439,6 +440,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
             server.tail.work(server.clone()),
             http::serve(server.clone(), tcp, unix, forwarded),
             kept,
+            apps(&server),
         );
         Ok(())
     };
@@ -461,6 +463,17 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         eprintln!("oms web: {off}");
     }
     ended
+}
+
+/// Has the pages told of what the apps in the terminals do, while one is open to hear it.
+async fn apps(server: &Server) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let heard = server.terminal && server.streams.available_permits() < STREAMS;
+        if heard && server.consoles.look().await {
+            server.tail.apps();
+        }
+    }
 }
 
 /// Whether Tailscale goes on leading to the server that `server.json` names once that is over.

@@ -4,6 +4,7 @@ import { h, icon, stamp, clean, morph, tabKeys, apart } from "./dom.js";
 import { act, get, MESSAGE } from "./api.js";
 import { sheet, keeps, keepArrow, tool, rawTool, transcript, downloadText, saveKeys, searchText, tr } from "./desk.js";
 import { held, named } from "./shown.js";
+import { appAt } from "./console.js";
 import { cliItem, cliNames, goalTime, quickList, sameSession, sessionGlyph, sessionState, stateLabel, tell, to } from "./parts.js";
 
 // The project board spans web panes of one login; the Pi folder feed has a different audience.
@@ -573,19 +574,12 @@ export function* savedGroups(sessions, projects, taken, resume, redraw, item, sa
     for (const tool of tools ?? []) {
       const s = rows.find(s => s && s.id === tool?.id);
       if (!s || !cliNames.has(tool.tab)) continue;
-      const app = {project:s.project_id, session:s.id, program:tool.tab, chat:true};
-      if (!include(app)) continue;
+      const app = appAt(s.project_id, tool.tab) ?? {project:s.project_id, program:tool.tab};
+      if (app.reference && !include(app)) continue;
       extra.push(cliItem(app, rows.length + extra.length + 1, () => {
         for (const t of tools) if (t) t.active = t === tool;
         open(s);
-      }, false, null, appMenu, () => {
-        const group = membership(s.id);
-        if (group?.tools === tools) {
-          group.tools = tools.filter(t => t !== tool);
-          saveGroups();
-        }
-        return true;
-      }));
+      }, false, appMenu));
     }
     return extra;
   }
@@ -657,9 +651,12 @@ export function conversationPicker(source, { sessions, project, valid, add, full
 export function nativeMenu(project, pi) {
   const dialog = sheet(tr('Open session', '세션 열기'), h('div.desk-list', null,
     pi && rawTool('Pi', () => { dialog.close(); pi(); }),
-    [...cliNames].map(([program, name]) => rawTool(name, () => {
-      dialog.close(); location.hash = to.chat(project, program);
-    }))));
+    [...cliNames].map(([program, name]) => {
+      const go = wanted => () => { dialog.close(); location.hash = to.chat(project, program, wanted); };
+      const runs = appAt(project, program);
+      return [rawTool(runs ? [name, h('small.quiet', null, ' · ', runs.title || tr('open', '열려 있음'))] : name, go(runs?.reference)),
+        runs && rawTool(tr(`Another ${name}`, `${name} 새로 열기`), go('new'))];
+    })));
 }
 
 export function addPane(s, { project, allowed, valid, panel, conversations, actions, board, partial, full }) {
@@ -1630,10 +1627,9 @@ export function splitChat(current, sessions, alive, writable, peer, primary) {
       const tools = toolPanes().filter(p => cliNames.has(p.side.tab) && primary.allowed(p.source.s));
       if (chats().length < 2 && !tools.length) return null;
       const extra = tools.map(({source, side, key}, i) => {
-        const app = {program:side.tab, session:source.s.id, project:source.s.project_id, chat:true};
-        include?.(app);
-        return cliItem(app, chats().length + i + 1, () => jumpTo(key), focus === key, null, appMenu,
-          () => panels.get(key)?.side === side && dropTool(key));
+        const app = appAt(source.s.project_id, side.tab, side.cli?.reference()) ?? {program:side.tab, project:source.s.project_id};
+        if (app.reference) include?.(app);
+        return cliItem(app, chats().length + i + 1, () => jumpTo(key), focus === key, appMenu);
       });
       return groupBox(chats().map((p) => p.s), projects, (s, i, project) => {
         const { tab, view } = panels.get(s.id);

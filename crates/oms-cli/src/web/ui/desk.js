@@ -764,7 +764,7 @@ export function projectStyle(id, update) {
   } catch { return {}; }
 }
 /// What people made in this tab, and the sizes of the text.
-const SHELF = /^oms-(?:(?:project-prefs|favorites|branches|templates|snapshots|split-layout|cli-threads)$|(?:notes|board|outbox) )/;
+const SHELF = /^oms-(?:(?:project-prefs|favorites|branches|templates|snapshots|split-layout)$|(?:notes|board|outbox) )/;
 const SIZES = /^oms-text-/;
 /// A login clears what the browser kept. What this gives puts it back.
 export function keepShelf() {

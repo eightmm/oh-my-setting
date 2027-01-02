@@ -13,8 +13,8 @@ export const to = {
   jobs: (machine) => `#/jobs/${encodeURIComponent(machine)}`,
   project: (id) => `#/project/${encodeURIComponent(id)}`,
   session: (id) => `#/session/${encodeURIComponent(id)}`,
-  cli: (id, program) => `#/cli/${encodeURIComponent(id)}/${program}`,
-  chat: (id, program, owner) => `#/chat/${encodeURIComponent(id)}/${program}${owner ? '/' + encodeURIComponent(owner) : ''}`,
+  shell: (id, reference) => `#/cli/${encodeURIComponent(id)}/shell/${reference}`,
+  chat: (id, program, reference) => `#/chat/${encodeURIComponent(id)}/${program}${reference ? '/' + reference : ''}`,
   run: (id, tab) => `#/run/${encodeURIComponent(id)}${tab ? `/${tab}` : ""}`,
 };
 
@@ -299,29 +299,24 @@ function activity(p, list) {
   return h("span.proj-status", { title: label, "aria-label": label }, glyph(shape, ` ${TONES[shape]}`), list.length);
 }
 
-const cliPhases = new Map();
-export function cliPhase(href, phase) {
-  if ((cliPhases.get(href) ?? 'idle') === phase) return;
-  if (phase === 'idle') cliPhases.delete(href);
-  else cliPhases.set(href, phase);
-  queueMicrotask(() => globalThis.dispatchEvent?.(new Event('oms-cli-sessions')));
-}
-
-export function cliItem(app, number, select, active, suffix, menu, detach) {
-  const { project, program, session, chat } = app;
-  const href = chat ? to.chat(project, program, session) : to.cli(project, program);
-  const title = [cliNames.get(program), suffix].filter(Boolean).join(' · ');
+/// An app in a terminal, in the side menu as a session of Pi is. One without a reference is a
+/// pane that is not connected to one yet.
+export function cliItem(app, number, select, active, menu) {
+  const { project, program, reference, shell } = app, name = cliNames.get(program);
+  const href = shell ? to.shell(project, reference) : to.chat(project, program, reference);
+  const title = app.title || name, state = reference ? app.state : null;
+  const shape = STATES[state]?.[1];
   const label = tr('Session actions');
-  const phase = cliPhases.get(href) ?? 'idle', shape = STATES[phase][1];
-  return h('li', { 'data-key':href }, h('a.proj-session', { href, title,
-    'data-state':chat ? phase : null, 'aria-label':chat ? `${title}, ${stateLabel(phase)}` : null,
+  return h('li', { 'data-key':href }, h('a.proj-session', { href, title:[title, title !== name && name, state && stateLabel(state)].filter(Boolean).join(' · '),
+    'data-state':state, 'aria-label':[title, title !== name && name, state && stateLabel(state)].filter(Boolean).join(', '),
     'aria-current':(active ?? location.hash === href) ? 'page' : null,
     onclick:select && (e => {
       if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || e.button) return;
       e.preventDefault(); document.querySelector('#switcher:popover-open')?.hidePopover(); select();
-    }) }, chat ? glyph(shape, ` ${TONES[shape]} proj-session-dot`) : icon('terminal'), h('span.proj-session-title', null, number && `${number} · `, title), !chat && h('small', null, 'CLI')),
-    menu && h('button.session-more', {type:'button', title:label, 'aria-label':`${label}: ${title}`, 'aria-haspopup':'dialog',
-      'aria-expanded':String(menu.id === href), onclick:e => menu(app, e.currentTarget, title, detach)}, icon('more')));
+    }) }, shape ? glyph(shape, ` ${TONES[shape]} proj-session-dot`) : icon('terminal'), h('span.proj-session-title', null, number && `${number} · `, title),
+    (shell || title !== name) && h('small', null, shell ? tr('Shell', '셸') : name)),
+    menu && !shell && reference && h('button.session-more', {type:'button', title:label, 'aria-label':`${label}: ${title}`, 'aria-haspopup':'dialog',
+      'aria-expanded':String(menu.id === href), onclick:e => menu(app, e.currentTarget, title)}, icon('more')));
 }
 
 /// The projects in the sidebar; `current` is the one that the page is about.
@@ -386,8 +381,7 @@ export function sidebar(projects = [], current = null, session = false, currentS
       add?.start && canOpenPi(p) && h("button.proj-add", { type: "button", "data-key": "add", title: tr("New session", "새 세션"),
         "aria-label": tr(`New session in ${known(p.name)}`, `${known(p.name)}에 새 세션`), "aria-disabled": add.busy ? "true" : null,
         onclick: add.busy ? null : () => add.start(p) }, "+"),
-      !shut && apps && h('ul.proj-sessions', null, apps.map(app => cliItem(app, null, null, null,
-        app.session && (list.find(s => s.id === app.session)?.name?.trim() || app.session.slice(-8)), add.appMenu))),
+      !shut && apps && h('ul.proj-sessions', null, apps.map(app => cliItem(app, null, null, null, add.appMenu))),
       !shut && group,
       !shut && projectSessions(p, rest, { activeProject, currentSessionId, hasDraft: add?.hasDraft, sessionMenu: add?.sessionMenu }));
   };
