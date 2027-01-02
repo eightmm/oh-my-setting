@@ -516,6 +516,13 @@ impl Manager {
             if stopping {
                 return stopped(live.run.clone());
             }
+            if live.run.project_chat.is_some() {
+                return refuse(
+                    live.run.clone(),
+                    Delivery::Rejected,
+                    "requires the project chat",
+                );
+            }
             if live.added.len() >= MAX_ADDED {
                 let why = format!("has had {MAX_ADDED} instructions already");
                 return refuse(live.run.clone(), Delivery::Rejected, &why);

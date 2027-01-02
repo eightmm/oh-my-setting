@@ -78,7 +78,15 @@ pub fn events(row: &Value) -> Vec<Event> {
                     }
                     vec![Event::Tool {
                         name: kind.into(),
-                        detail: brief(item),
+                        detail: if kind == "collab_tool_call" {
+                            match text(item, "tool") {
+                                op @ ("spawn_agent" | "send_input" | "wait" | "close_agent"
+                                | "resume_agent") => op.into(),
+                                _ => String::new(),
+                            }
+                        } else {
+                            brief(item)
+                        },
                         failed,
                     }]
                 }
@@ -219,6 +227,14 @@ async fn account(p: &Probe<'_>) -> Result<[Value; 2]> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn collaboration_reports_only_the_operation() {
+        let row = json!({"type":"item.started","item":{"type":"collab_tool_call","tool":"spawn_agent","prompt":"private"}});
+        assert!(
+            matches!(events(&row).as_slice(), [Event::Tool { name, detail, .. }] if name == "collab_tool_call" && detail == "spawn_agent")
+        );
+    }
 
     #[test]
     fn a_rerouted_model_is_the_one_that_served() {

@@ -71,6 +71,21 @@ impl Manager {
         {
             resume = None;
         }
+        // agy ties a conversation to its original shell directory. A writing turn
+        // has a new checkout; carry the bounded transcript instead (see resumable).
+        if req.cli_chat
+            && req.continue_run.is_some()
+            && resume.is_none()
+            && req.provider.as_deref() != Some("agy")
+        {
+            return finish(
+                snapshot(),
+                RunStatus::Failed,
+                Some(Failure::invalid(
+                    "CLI session unavailable or already continued; open a new chat",
+                )),
+            );
+        }
         // Once more after a wait for a used-up plan to reset.
         // What a verify is told besides its task: the result it checks. A follow-up has
         // it already.
@@ -93,7 +108,7 @@ impl Manager {
         let first = req.continue_run.as_deref().filter(|_| resume.is_none());
         let story = match &mut req.local_brief {
             Some((_, brief)) => std::mem::take(brief),
-            None => first.map_or(String::new(), |first| self.story(first)),
+            None => first.map_or(String::new(), |first| self.story(first, req.cli_chat)),
         };
         let grouped = snapshot().group.is_some();
         let place = async |cancelled: &mut watch::Receiver<bool>| {
@@ -160,8 +175,11 @@ impl Manager {
             }
             drop(input.files);
             let diff = input.text;
-            let prompt =
-                prompt(&req, diff.as_deref(), resume.is_some(), grouped, &story) + &context;
+            let prompt = if req.cli_chat {
+                format!("{story}{}", req.task)
+            } else {
+                prompt(&req, diff.as_deref(), resume.is_some(), grouped, &story) + &context
+            };
             let total = plan.choices.len();
             let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
             for at in 0..total {
@@ -523,7 +541,12 @@ impl Manager {
                 let login = |x: &crate::routing::Excluded| {
                     !stay && x.reason.kind == FailureKind::AuthRequired
                 };
-                if !spent || !untouched || req.paid.is_some() || plan.excluded.iter().any(login) {
+                if req.project_chat.is_some()
+                    || !spent
+                    || !untouched
+                    || req.paid.is_some()
+                    || plan.excluded.iter().any(login)
+                {
                     return finish(run, status, Some(e));
                 }
                 drop((_slots, permit));

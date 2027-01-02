@@ -13,9 +13,18 @@ let silence = 0;
 let beats = false; // an older server does not say so
 let wanted = null; // what is watched, `run=ID` or `session=ID`, "" for nothing; null while no stream may be open
 let opened = null;
-let told = () => {};
-
-export const listenLive = (handler) => { told = handler; };
+let main = () => {};
+const chats = new Set(); // one listener per mounted CLI pane, not one connection
+export const listenLive = (handler) => { main = handler; };
+export function listenChat(handler) {
+  chats.add(handler);
+  return () => chats.delete(handler);
+}
+function told(name, data) {
+  main(name, data);
+  if (name === 'run' || name === 'output' || name === 'gone' || name === 'reset')
+    for (const chat of chats) chat(name, data);
+}
 
 function set(state) {
   if (stream.state === state) return;

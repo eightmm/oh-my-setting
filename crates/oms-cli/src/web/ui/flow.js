@@ -3,7 +3,7 @@
 import { age, h, known, some, svg, when } from "./dom.js";
 import { searchText, tr } from "./desk.js";
 import { last } from "./api.js";
-import { CLOSED, doingNow, first, jobName, jobWhy, line, mark, model, quickList, sameSession, sessionState, state, stateLabel, tile, to, tone } from "./parts.js";
+import { CLOSED, cliHref, cliNames, doingNow, first, jobName, jobWhy, line, mark, model, quickList, sameSession, sessionState, state, stateLabel, tile, to, tone } from "./parts.js";
 
 /// Projects on the one side and places on the other, and the rows of one project.
 const MOST = 8;
@@ -20,14 +20,29 @@ const DOWN = ["unreachable", "offline", "login_required", ...CLOSED];
 const out = (m) => !CLOSED.includes(m.state) && (m.off?.length > 0 || DOWN.includes(m.state));
 
 /// One entry for each thing that goes on: whose it is, where it runs and how it stands.
-function works({ live, sessions, jobs, machines, seen, at }) {
+function works({ live, sessions, apps, jobs, machines, seen, at }) {
   const all = [];
   for (const s of sessions) if (s.state !== "idle" || s.compacting)
     all.push({ kind: "conversation", session: s, id: `${s.id} ${s.pid}`, project: s.project_id, directory: s.directory, place: "pi", state: sessionState(s), text: s.name || tr("Conversation", "이름 없는 세션"), more: model(s), href: to.session(s.id) });
+  // A terminal process has its own identity. A web chat is already a run, not a second process.
+  for (const a of apps) {
+    if (!a.terminal || !cliNames.has(a.program) || !a.reference || a.state === 'idle') continue;
+    const name = cliNames.get(a.program);
+    all.push({kind:'conversation', id:`terminal ${a.project} ${a.reference}`, project:a.project,
+      place:`login ${name}`, state:a.state || 'unknown', text:a.title || name, more:name, href:cliHref(a)});
+  }
   for (const w of live) {
     // What runs on another machine is told by the jobs.
     if (w.action === "remote") continue;
     const agent = w.action !== "job";
+    const chat = agent && /^web-(chat|project)-(p[0-9a-f]{8})-([a-z]+)-([0-9a-f]{24})$/.exec(w.session);
+    if (chat && chat[2] === w.project_id && cliNames.has(chat[3]) && (!w.provider || w.provider === chat[3])) {
+      const app = apps.find(a => !a.terminal && a.project === w.project_id && a.program === chat[3] && a.reference === chat[4] && !!a.direct === (chat[1] === 'project') && a.ids.includes(w.id));
+      const name = cliNames.get(chat[3]);
+      all.push({kind:'conversation', id:w.id, project:w.project_id, place:`login ${name}`, state:w.status, at:w.at,
+        text:app?.title || first(w.task) || name, more:[name,w.model].filter(Boolean).join(' · '), href:app ? cliHref(app) : to.run(w.id)});
+      continue;
+    }
     all.push({ kind: agent ? "agent" : "command", id: w.id, project: w.project_id, place: agent ? `login ${known(w.provider)}` : "commands", state: w.status, at: w.at,
       detail: first(w.task), text: agent ? first(w.task) || tr("no task text", "작업 설명 없음") : tr("1 command", "명령 1개"), more: agent && doingNow(w.activity), href: to.run(w.id) });
   }
@@ -53,7 +68,7 @@ function rows(mine, owner) {
     if (all.length <= ALONE[all[0].kind]) return all.map((w) => ({ ...w, n: 1 }));
     const [{ kind, project, place, state, tone }] = all;
     return [{ kind, project, place, state, tone, members: all, n: all.length, id: `${owner} ${key}`, at: kind === "conversation" ? undefined : Math.min(...all.map((w) => w.at)), text: some(all.length, kind),
-      more: kind === 'conversation' ? `${all.slice(0, 2).map(w => sessionName(w.session)).join(', ')} +${all.length - 2}`
+      more: kind === 'conversation' ? `${all.slice(0, 2).map(w => w.session ? sessionName(w.session) : w.text).join(', ')} +${all.length - 2}`
         : kind === "job" && [...new Set(all.map((w) => w.text))].slice(0, ROWS).join(", "), href: project ? to.project(project) : kind === "job" ? "#/jobs" : all[0].href }];
   }).sort((a, b) => RANK.indexOf(a.tone) - RANK.indexOf(b.tone));
 }
@@ -73,8 +88,8 @@ function place(key, machines) {
 
 /// Who works, where, and what joins them: {projects, places, rows, hidden}. What stopped or asks comes first,
 /// and else all goes by its name: what ends moves nothing else. `seen` are the runs that somebody has put aside.
-export function gather({ projects = [], live = [], sessions = [], jobs = [], machines = [], seen = new Set(), at = 0 }, expanded = null) {
-  const by = Map.groupBy(works({ live, sessions, jobs, machines, seen, at }), (w) => w.project ?? w.directory ?? "");
+export function gather({ projects = [], live = [], sessions = [], apps = [], jobs = [], machines = [], seen = new Set(), at = 0 }, expanded = null) {
+  const by = Map.groupBy(works({ live, sessions, apps, jobs, machines, seen, at }), (w) => w.project ?? w.directory ?? "");
   const worst = (p) => Math.min(RANK.indexOf(p.rows[0].tone), RANK.indexOf("live"));
   const omitted = [];
   const all = [...by].map(([key, mine]) => {

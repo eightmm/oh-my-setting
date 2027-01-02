@@ -45,6 +45,11 @@ pub(super) enum Request {
         attachments: Vec<super::talk::Attached>,
         write: bool,
         previous: Option<String>,
+        #[serde(default)]
+        after_success: bool,
+        chat: Option<String>,
+        #[serde(default)]
+        project_chat: bool,
         verify: Option<String>,
         acceptance: Option<String>,
     },
@@ -83,6 +88,7 @@ struct Preview {
     ticket: String,
     login: Arc<()>,
     directory: (u64, u64),
+    project: String,
     attachments: Vec<super::talk::Attached>,
     request: RunRequest,
 }
@@ -208,6 +214,15 @@ impl Previews {
                 && manager.cfg.provider(l.kind.id()).enabled != Some(false)
                 && manager.cfg.routing.preference != Preference::LocalOnly
         };
+        let (chat, follow, native) = match what {
+            Request::Preview {
+                chat,
+                after_success,
+                project_chat,
+                ..
+            } => (chat.as_deref(), *after_success, *project_chat),
+            _ => (None, false, false),
+        };
         let (provider, model, effort, task, attachments, write, previous, verify, acceptance) =
             match what {
                 Request::References { .. } | Request::Board { .. } => {
@@ -269,7 +284,7 @@ impl Previews {
                         let mut all = previews();
                         let at = all.iter().position(|p| {
                         p.ticket == *ticket && Arc::ptr_eq(&p.login, &login.id)
-                            && p.directory == directory && p.request.session.as_ref() == Some(&session)
+                            && p.directory == directory && p.project == id
                             && Path::new(&p.request.cwd) == cwd
                     }).ok_or_else(|| Refusal::new(StatusCode::CONFLICT, "preview_required",
                         "preview expired, moved or already used; check runs before trying again"))?;
@@ -295,6 +310,9 @@ impl Previews {
                     attachments,
                     write,
                     previous,
+                    after_success: _,
+                    chat: _,
+                    project_chat: _,
                     verify,
                     acceptance,
                 } => (
@@ -333,6 +351,29 @@ impl Previews {
             ));
         }
         let mode = if write { Mode::Write } else { Mode::ReadOnly };
+        if native && (chat.is_none() || provider != "claude") {
+            return Err(Refusal::bad(
+                "native workspace requires a Claude Code conversation",
+            ));
+        }
+        let session = if let Some(key) = chat {
+            if !write
+                || verify.is_some()
+                || acceptance.is_some()
+                || key.len() != 24
+                || !key.bytes().all(|b| b.is_ascii_hexdigit())
+                || !matches!(provider.as_str(), "claude" | "codex" | "agy")
+            {
+                return Err(Refusal::bad("invalid CLI chat"));
+            }
+            let scope = if native { "project" } else { "chat" };
+            format!("web-{scope}-{id}-{provider}-{key}")
+        } else {
+            session
+        };
+        if follow && (chat.is_none() || previous.is_none()) {
+            return Err(Refusal::bad("a queued chat needs a previous writing run"));
+        }
         if let Some(run) = previous {
             let old = manager.get(run).map_err(refused)?;
             // Its criteria stand, and their check with them. Only the preview names it.
@@ -344,9 +385,11 @@ impl Previews {
                     "enter a check explicitly to continue a checked patch",
                 ));
             }
-            if old.session.as_ref() != Some(&session)
+            if old.project_chat != native.then_some(directory)
+                || old.session.as_ref() != Some(&session)
                 || Path::new(&old.cwd) != cwd
-                || old.status != RunStatus::Succeeded
+                || (old.status != RunStatus::Succeeded && !(follow && old.status.is_live()))
+                || (chat.is_some() && old.provider.as_ref() != Some(provider))
                 || old.mode != mode
                 || (old.provider.as_ref() != Some(provider) && !write)
             {
@@ -369,6 +412,9 @@ impl Previews {
             mode: Some(mode),
             action: if write { Action::Delegate } else { Action::Ask },
             continue_run: previous.clone(),
+            after_success: follow,
+            cli_chat: chat.is_some(),
+            project_chat: native.then_some(directory),
             verify,
             acceptance: acceptance.as_deref().map(super::talk::words).transpose()?,
             ..Default::default()
@@ -407,6 +453,7 @@ impl Previews {
         all.push(Preview {
             at: Instant::now(),
             ticket: ticket.clone(),
+            project: id.to_owned(),
             login: login.id.clone(),
             directory,
             attachments: attachments.clone(),
@@ -414,7 +461,7 @@ impl Previews {
         });
         Ok((
             StatusCode::OK,
-            json!({"ticket":ticket,"provider":provider,"model":choice.model.id,"effort":choice.effort,"reasons":choice.reasons,"room":room,"verify":verify}),
+            json!({"ticket":ticket,"project_chat":native,"provider":provider,"model":choice.model.id,"effort":choice.effort,"reasons":choice.reasons,"room":room,"verify":verify}),
         ))
     }
 }
