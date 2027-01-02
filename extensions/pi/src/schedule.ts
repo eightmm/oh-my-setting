@@ -115,7 +115,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 		name: "oms_schedule",
 		label: "OMS schedule",
 		description:
-			"Schedule work for later, again and again, or when something happens: a reminder to this session, or an agent (ask, review, verify, " +
+			"Schedule work for later, repeatedly or on an event.\nA reminder to this session, or an agent (ask, review, verify, " +
 			"delegate) on the user's subscriptions, never paid. For: later, tomorrow at 9, in two hours, every N minutes, each morning, daily, " +
 			"when a run, background command or remote job ends (after_run with its id, optional after_condition for a specific outcome or verified required results), when CI ends or fails (ci). Reminders can watch " +
 			"online:NAME, gpu:NAME:KIND or quota:LOGIN for up to 7 days. " +
