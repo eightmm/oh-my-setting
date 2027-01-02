@@ -4164,7 +4164,8 @@ esac
     ok('voice input while Claude works', await input.inputValue()==='while working' && tty.filter(a=>a.action==='open').length===1);
     ok('references identify the original document and the re-encoded image', readFileSync(join(home.state,'web/attachments',uploads[0]),'utf8') === 'review data' && readFileSync(join(home.state,'web/pictures',uploads[1])).readUInt32BE(0) === 0x89504e47);
     await page.setViewportSize({width:390,height:800});
-    ok('phone fits the same controls above navigation', await card.locator('.bar').evaluate(bar => bar.scrollWidth <= bar.clientWidth+1 && bar.getBoundingClientRect().bottom <= innerHeight-60));
+    ok('an app has the whole phone, as a conversation has', await card.locator('.bar').evaluate(bar => bar.scrollWidth <= bar.clientWidth+1 && bar.getBoundingClientRect().bottom <= innerHeight && innerHeight - bar.getBoundingClientRect().bottom < 24
+      && !document.querySelector('.side > .links').offsetHeight && !document.querySelector('.brand').offsetHeight && document.documentElement.scrollHeight <= innerHeight));
     ok('phone shows live CLI keys and screen', await card.locator('.app-keys').isVisible() && await card.locator('.xterm').isVisible());
     if (opt.out) await page.screenshot({path:join(opt.out, 'cli-phone.png')});
     ok('no duplicate model picker', !await card.locator('.model-pick').count());
@@ -5342,7 +5343,7 @@ echo "interactive $name"; say rest; while IFS= read -r line; do echo "got: $line
       ok(`${name} takes a message of two lines as it is`, (await screen.innerText()).includes("got: first line") && await say.inputValue() === "", await screen.innerText());
     }
     await t.until("the menu says what each does", async () => (await list()).includes("Repair the till|working") && /first line\|working/.test(await list()) && /Plan \d+\|working/.test(await list()));
-    ok("the head of the page says it too", /Antigravity · working/.test(await page.locator("main .standing").innerText()), await page.locator("main .standing").innerText());
+    ok("the head of the page says it too", /working\s+Antigravity · /.test(await page.locator("main .standing").innerText()), await page.locator("main .standing").innerText());
     await screen.locator(".xterm-helper-textarea").focus(); const typing = () => say.evaluate((e) => e === document.activeElement);
     await page.keyboard.press("Control+Backquote"); ok("the keyboard alone leads out of the app", await typing());
     await page.keyboard.press("Control+Backquote"); ok("and back", !await typing() && await screen.evaluate((e) => e.contains(document.activeElement)));

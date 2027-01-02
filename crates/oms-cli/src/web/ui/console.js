@@ -9,7 +9,7 @@ import { ask, button } from "./act.js";
 import { projectBoard } from './workspace.js';
 import { here } from "./computers.js";
 import { markdown } from './md.js';
-import { cliNames, agentModel, choice, command, doing, facts, failWhy, flags, goalTime, live, mark, note, outcome, part, patchLabel, project as projectOf, reads, runRow, runStatus, section, stateLabel, tell, to } from "./parts.js";
+import { cliNames, agentModel, choice, command, doing, facts, failWhy, flags, goalTime, live, mark, note, outcome, part, patchLabel, project as projectOf, reads, runRow, runStatus, section, state as stateMark, stateLabel, tell, to } from "./parts.js";
 import { changes, checkout, goals } from "./project.js";
 import { runView } from "./run.js";
 import { inspection } from "./studio.js";
@@ -359,7 +359,7 @@ function appPane(project, program, wanted, current, owner) {
     },
     returned:text => box.addPrompt(text),
   });
-  const heading = h('h1', null, name), standing = h('small.standing');
+  const heading = h('h1', null, name), standing = h('div.standing');
   const board = tr('Project board','프로젝트 게시판');
   const more = h('div.about.cli-menu', {id:`app-${crypto.randomUUID()}`,popover:'auto'});
   const expand = owner && h('button.expand.split-expand',{type:'button',draggable:true,onclick:() => {
@@ -404,8 +404,7 @@ function appPane(project, program, wanted, current, owner) {
     if (!valid() || !node.isConnected) return;
     const now = app(), n = owner?.chatNumber?.(), title = [n, now?.title || name].filter(Boolean).join(' · ');
     if (heading.textContent !== title) { heading.textContent = title; heading.title = title; }
-    const text = [now?.title && name, now && stateLabel(now.state), projectOf(project)?.name].filter(Boolean).join(' · ');
-    if (standing.textContent !== text) standing.textContent = text;
+    morph(standing, h('div.standing', null, now && stateMark(now.state), h('span.of', null, [now?.title && name, projectOf(project)?.name].filter(Boolean).join(' · '))));
     morph(more, h('div.about.cli-menu', {id:more.id,popover:'auto'},
       h('a',{href:to.project(project)}, tr('Open the project', '프로젝트 열기')),
       h('a',{href:to.chat(project, program, 'new')}, tr(`Another ${name}`, `${name} 새로 열기`)),

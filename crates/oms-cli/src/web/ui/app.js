@@ -456,6 +456,8 @@ function setTheme(name) {
 }
 
 // Sizes of words, kept in this browser. Who draws the terminal hears the event and fits it anew.
+/// A conversation with Pi or with an app has the window for itself.
+const talks = () => here[0] === "session" || (here[0] === "chat" && cliNames.has(here[2]));
 const SIZES = [["chat", "Chat text"], ["panel", "Panel text"], ["terminal", "Terminal text"]];
 for (const [key] of SIZES) restoreSize(key);
 
@@ -748,12 +750,12 @@ function frame() {
   }
   const on = `#/${here.slice(0, 1).join("")}`;
   const collapsed = !compact.matches && side.collapsed;
-  const liveDot = !net.lost && stream.state === "open" && !(compact.matches && here[0] === "session");
+  const liveDot = !net.lost && stream.state === "open" && !(compact.matches && talks());
   const [minW, maxW] = sideBounds();
   // Machines and Usage live in the resource popovers, but remain jump and key targets. Beside a
   // conversation on a phone there is no room for these, so the drawer has all pages.
-  const talks = compact.matches && here[0] === "session";
-  const links = (what, attrs) => h(what, attrs, LINKS.filter(([href]) => talks || (href !== "#/machines" && href !== "#/usage")).map(([href, text]) =>
+  const whole = compact.matches && talks();
+  const links = (what, attrs) => h(what, attrs, LINKS.filter(([href]) => whole || (href !== "#/machines" && href !== "#/usage")).map(([href, text]) =>
     h("a", {
       href,
       "aria-current": href === on ? 'page' : href === `${on}s` ? 'location' : null,
@@ -761,7 +763,7 @@ function frame() {
       "aria-label": collapsed ? (text === "Inbox" && over?.inbox_total ? `${tr(text)}, ${over.inbox_total}` : tr(text)) : null,
     }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, tr(text)),
       text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": tr(`${over.inbox_total} waiting`, `결정 필요 ${over.inbox_total}건`) }, over.inbox_total) : null)));
-  if (talks) projects.prepend(links("div.pages"));
+  if (whole) projects.prepend(links("div.pages"));
   const find = h("button.quick-open", { type: "button", onclick: jump, title: `${tr("Quick switch")} · Ctrl/⌘ K`, "aria-label": tr("Quick switch"), "aria-keyshortcuts": "Control+k Meta+k" },
     icon("search"), !collapsed && h("span", null, tr("Quick switch")), !collapsed && !compact.matches && h("kbd", null, "Ctrl / ⌘ K"));
   if (compact.matches) projects.prepend(find);
@@ -770,7 +772,7 @@ function frame() {
       h("div.head", null,
         h("button.switcher", { type: "button", popovertarget: "switcher", "aria-label": tr("Projects and sessions", "프로젝트와 세션") }, icon("sessions")),
         h("a.brand", { href: "#/" }, "OMS", liveDot && h("i.shape.disc.good", { title: tr("Live", "실시간"), "aria-hidden": "true" })),
-        compact.matches && here[0] !== "session" && h("button.mobile-switch", { type: "button", onclick: jump, "aria-label": tr("Quick switch") }, icon("search")),
+        compact.matches && !whole && h("button.mobile-switch", { type: "button", onclick: jump, "aria-label": tr("Quick switch") }, icon("search")),
         panel("computer", "Computer", "Computer resources", "machines", () => resources(inside())),
         panel("clusters", "Clusters", "Clusters", "clusters", () => clusters(draw), ["machine", "machines"].includes(here[0])),
         panel("plans", "Plans", "Plans", "plans", remaining, here[0] === "usage"),
@@ -885,7 +887,7 @@ function draw(at, resize) {
   const listed = focus?.closest?.(".projs div[data-key]")?.dataset.key;
   begin();
   // The address says what is there: a view may not draw over another one.
-  const next = h('div.in', { id: 'app', 'data-page': here.slice(0, 2).join(' '), 'data-side': !compact.matches && side.collapsed ? 'collapsed' : null }, frame());
+  const next = h('div.in', { id: 'app', 'data-page': [talks() ? 'session' : here[0], here[1]].join(' ').trim(), 'data-side': !compact.matches && side.collapsed ? 'collapsed' : null }, frame());
   // Each conversation has captured its reading position. Reflow before restoring it.
   resize?.();
   morph(root, next);
