@@ -36,38 +36,14 @@ fn session_mail_is_bounded_scoped_and_rejects_late_answers() {
     let mut mail = |req| c.call("session.mail", req);
     let peer = format!("123:{}", "b".repeat(32));
     let id = "a".repeat(32);
-    let post =
-        json!({"session":"one", "op":"post", "peer":peer,"mention":"all","id":id,"text":"public"});
-    assert_eq!(mail(post.clone()).unwrap()["duplicate"], false);
-    assert_eq!(mail(post.clone()).unwrap()["duplicate"], true);
-    for (key, value) in [
-        ("text", "changed"),
-        ("mention", "ambiguous"),
-        ("peer", "user"),
-    ] {
-        let mut bad = post.clone();
-        bad[key] = json!(value);
-        assert!(mail(bad).is_err());
-    }
-    assert_eq!(
-        mail(json!({"session":"two", "op":"feed"})).unwrap()["posts"],
-        json!([])
-    );
     let question = json!({"session":"one", "op":"prepare", "peer":peer, "kind":"ask", "id":id, "text":"done?"});
     assert_eq!(mail(question.clone()).unwrap()["duplicate"], false);
     assert_eq!(mail(question).unwrap()["duplicate"], true);
     assert!(mail(json!({"session":"two", "op":"cancel", "id":id})).is_err());
     mail(json!({"session":"one", "op":"cancel", "id":id})).unwrap();
     assert!(mail(json!({"session":"one", "op":"receive", "peer":peer, "kind":"reply", "id":"c".repeat(32), "text":"late", "reply_to":id})).is_err());
-    for file in ["../a.rs", "/work/a.rs", ".git/config", "x/.env", "a//b"] {
-        assert!(mail(json!({"session":"one", "op":"claim", "files":[file]})).is_err());
-    }
     assert!(mail(json!({"session":"one", "op":"receive", "peer":peer, "kind":"send", "id":"d".repeat(32), "text":"x".repeat(2049)})).is_err());
-    let feed = mail(json!({"session":"one", "op":"feed"})).unwrap();
-    assert_eq!(feed["posts"][0]["text"], "public");
-    assert!(!feed.to_string().contains("done?"));
     let inbox = json!({"session":"one", "op":"inbox"});
-    assert!(!mail(inbox.clone()).unwrap().to_string().contains("public"));
     assert_eq!(
         mail(inbox.clone()).unwrap()["notes"]
             .as_array()
@@ -77,6 +53,99 @@ fn session_mail_is_bounded_scoped_and_rejects_late_answers() {
     );
     mail(json!({"session":"one", "op":"leave"})).unwrap();
     assert_eq!(mail(inbox).unwrap()["notes"], json!([]));
+}
+
+#[test]
+fn every_program_writes_on_one_board_of_the_project() {
+    let rig = Rig::new();
+    let cwd = rig.repo.to_str().unwrap();
+    let mut c = rig.serve();
+    let mut board = |peer: &str, rest: Value| {
+        let mut req = json!({"cwd": cwd, "peer": peer});
+        req.as_object_mut()
+            .unwrap()
+            .extend(rest.as_object().unwrap().clone());
+        c.call("session.board", req)
+    };
+    let id = "a".repeat(32);
+    let post = json!({"op":"post", "id":id, "text":"I merge main now"});
+    for duplicate in [false, true] {
+        assert_eq!(
+            board("pi:abc123", post.clone()).unwrap()["duplicate"],
+            duplicate
+        );
+    }
+    for (key, value) in [
+        ("text", "changed"),
+        ("text", "  "),
+        ("text", &format!("sk-ant-api03-{}", "x".repeat(40))),
+        ("text", &"x".repeat(2049)),
+        ("mention", "not a name"),
+    ] {
+        let mut bad = post.clone();
+        bad[key] = json!(value);
+        assert!(board("pi:abc123", bad).is_err(), "{key}");
+    }
+    assert!(board("user", post).is_err());
+    for file in ["../a.rs", "/work/a.rs", ".git/config", "x/.env", "a//b"] {
+        assert!(board("pi:abc123", json!({"op":"claim", "files":[file]})).is_err());
+    }
+    let claim = |files: Value| json!({"op":"claim", "files":files});
+    let one = board("pi:abc123", claim(json!(["src/a.rs", "src/b.rs"]))).unwrap();
+    assert_eq!(one["conflicts"], json!([]));
+
+    // A command in a terminal reads and writes the same, also from a folder inside.
+    fs::create_dir_all(rig.repo.join("src")).unwrap();
+    let oms = |args: &[&str]| {
+        let mut command = rig.command();
+        let out = command
+            .args(args)
+            .current_dir(rig.repo.join("src"))
+            .output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let shown = oms(&["board"]);
+    assert!(shown.contains("pi:abc123  changes src/a.rs"), "{shown}");
+    assert!(shown.contains("I merge main now"), "{shown}");
+    let both = oms(&["board", "claim", "src/a.rs"]);
+    assert!(both.contains("pi:abc123 changes src/a.rs too."), "{both}");
+    oms(&["board", "post", "--to", "pi:abc123", "wait for me"]);
+
+    let told = board("pi:abc123", json!({"op":"news", "since":0})).unwrap();
+    let text = told["text"].as_str().unwrap();
+    assert!(
+        text.contains("not the user") && text.contains(" to you"),
+        "{text}"
+    );
+    assert!(text.contains("wait for me") && !text.contains("I merge main"));
+    let later = told["at"].as_i64().unwrap() + 1;
+    let none = board("pi:abc123", json!({"op":"news", "since":later})).unwrap();
+    assert!(none["text"].is_null());
+    board("pi:abc123", json!({"op":"release"})).unwrap();
+    let left = board("pi:abc123", json!({"op":"read"})).unwrap();
+    assert_eq!(left["claims"].as_array().unwrap().len(), 1, "{left}");
+
+    // A full board drops its oldest note instead of refusing the next one.
+    for n in 0..32 {
+        board(
+            "pi:abc123",
+            json!({"op":"post", "text":format!("note {n}")}),
+        )
+        .unwrap();
+    }
+    let full = board("pi:abc123", json!({"op":"read"})).unwrap();
+    let notes = full["posts"].as_array().unwrap();
+    assert_eq!(notes.len(), 32);
+    assert_eq!(notes[0]["text"], "note 0");
+
+    // Another project has another board.
+    let other = rig.home.join("other");
+    fs::create_dir_all(&other).unwrap();
+    let mut command = rig.command();
+    let out = command.arg("board").current_dir(&other).output().unwrap();
+    assert!(String::from_utf8(out.stdout).unwrap().starts_with("Nobody"));
 }
 
 #[test]
@@ -252,6 +321,10 @@ fn every_method_and_notification_keeps_its_contract() {
         ("history.show", change.clone()),
         ("history.undo", change),
         ("session.mail", json!({"session": "s1", "op":"inbox"})),
+        (
+            "session.board",
+            json!({"cwd": cwd, "peer": "pi:abc", "op": "read"}),
+        ),
         ("goal.sandbox", json!({})),
         ("goal.get", json!({"session": "s1"})),
         ("goal.update", json!({"session": "s1", "op": "clear"})),

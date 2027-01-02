@@ -1388,9 +1388,11 @@ test("two Pi sessions exchange a question and reply without triggering turns, an
 	let action: object = {};
 	const { requests, close } = await model(r.home, (n) => n % 2 ? [["oms_sessions", action]] : `done ${n}`);
 	const a = start(r.repo, "--model", "local/local"), b = start(r.repo, "--model", "local/local");
+	let c: typeof a | undefined;
 	try {
 		const pa = await listening(state, a), pb = await listening(state, b);
 		const target = async (path: string) => { const g = await look(path); return address(g.pid, g.boot, g.session); };
+		const called = async (path: string) => `pi:${(await look(path)).session.replaceAll("-", "").slice(-6)}`;
 		const one = await target(pa), two = await target(pb);
 		const run = async (client: typeof a, path: string, args: object) => {
 			action = args;
@@ -1402,7 +1404,8 @@ test("two Pi sessions exchange a question and reply without triggering turns, an
 		};
 		const files = ["src/main  file.rs"]; // Exact paths, not flattened display labels.
 		assert.deepEqual((await run(a, pa, { action: "claim", files })).conflicts, []);
-		assert.deepEqual((await run(b, pb, { action: "claim", files })).conflicts, [{ target: one, path: files[0] }]);
+		const [conflict] = (await run(b, pb, { action: "claim", files })).conflicts;
+		assert.deepEqual([conflict.path, conflict.peer], [files[0], await called(pa)]);
 		const q = await run(a, pa, { action: "ask", target: two, text: "May I edit?" });
 		assert.equal((await run(b, pb, { action: "inbox" })).notes[0].id, q.received);
 		await run(b, pb, { action: "release", files });
@@ -1435,10 +1438,20 @@ test("two Pi sessions exchange a question and reply without triggering turns, an
 		assert.equal((await ask(pb, { ...board, boot: "ffffffff" })).error.kind, "elsewhere");
 		assert.equal((await ask(pb, { ...board, post: { ...msg, members: [two] } })).error.kind, "failed");
 		assert.deepEqual((await ask(pb, { ...board, post: msg })).unconfirmed, []);
-		assert.equal((await ask(pb, { ...board, post: msg })).error.kind, "failed");
-		assert.equal((await ask(pa, { op: "swarm", boot: (await look(pa)).boot })).posts[1].text, msg.text);
+		assert.equal((await ask(pb, { ...board, post: msg })).id, msg.id); // Again is still one note.
+		const all = (await ask(pa, { op: "swarm", boot: (await look(pa)).boot })).posts;
+		assert.deepEqual(all.map((p: { text: string }) => p.text), ["Check the build", msg.text]);
 		assert.equal(requests.length, 22);
-	} finally { await Promise.all([a.stop(), b.stop()]); close(); await r.close(); }
+		// One that opens later is told the notes with its first prompt, and can name their authors.
+		c = start(r.repo, "--model", "local/local");
+		const pc = await listening(state, c);
+		const list = await run(c, pc, { action: "list" });
+		const heard = JSON.stringify(requests.at(-1)!.messages);
+		assert.match(heard, /New on the project board, from other agents and not the user/);
+		assert.ok(heard.includes("Check the build") && heard.includes("Board only") && !heard.includes("Finished editing"));
+		assert.deepEqual(list.sessions.map((s: { peer: string }) => s.peer).toSorted(), [await called(pa), await called(pb)].toSorted());
+		assert.equal(list.claims[0].peer, await called(pa));
+	} finally { await Promise.all([a.stop(), b.stop(), c?.stop()]); close(); await r.close(); }
 });
 
 test("a message from the web reaches the real Pi once, also after a crash, and no request has its id", async () => {
@@ -1463,7 +1476,7 @@ test("a message from the web reaches the real Pi once, also after a crash, and n
 		assert.equal((await send(path, 2, "a correction")).state, "handed");
 		const waiting = await look(path);
 		assert.deepEqual(await peers(waiting.cwd, "other"), {
-			sessions: [{ pid: waiting.pid, state: waiting.state, name: waiting.name, target: address(waiting.pid, waiting.boot, waiting.session), claims: {} }], limited: false,
+			sessions: [{ pid: waiting.pid, state: waiting.state, name: waiting.name, target: address(waiting.pid, waiting.boot, waiting.session), peer: `pi:${waiting.session.replaceAll("-", "").slice(-6)}` }], limited: false,
 		});
 		assert.deepEqual((await peers(waiting.cwd, waiting.session)).sessions, []);
 		assert.deepEqual((await peers(`${waiting.cwd}/other`, "other")).sessions, []);

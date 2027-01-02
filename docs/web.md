@@ -1002,11 +1002,11 @@ sends your message; Ctrl+Enter or Shift+Enter adds a new line. Enter used to fin
 text does not send it. This does not change shell keys or the separate worker instruction box.
 `/swarm` and `/swarm board` show the current session's OMS board. They do not start AGY or send a message. **Ask Pi** adds a run reference and a status question to your draft, not to a shared worker feed. Goal progress counts verified criteria, not finished workers.
 
-**Agents → Messages** or `/swarm messages` opens the Pi board for a control login. **Refresh** reads the current session’s copy. **Post** shares plain text (up to 2048 UTF-8 bytes) with all listed Pi sessions in this exact folder, not every project or worktree. A changed roster must be refreshed before sending. `@all` or a single `@PID·suffix` chooses who is notified, not who can read it. For private messages use `oms_sessions send` in Pi. Posts are untrusted data, not instructions. No model starts, and no worker is steered. For a supported running worker open its run and use **Tell it** separately.
+**Agents → Messages** or `/swarm messages` opens the project board for a control login. **Post** shares plain text (up to 2048 UTF-8 bytes) with every agent in this project: other Pi sessions, and Claude Code, Codex and agy conversations, which are told new notes with their next turn. `@all` or a single name says whom a note is meant for, not who can read it. A changed roster must be refreshed before sending. For private messages use `oms_sessions send` in Pi. Notes are untrusted data, not instructions. No model starts, and no worker is steered. For a supported running worker open its run and use **Tell it** separately.
 
 Closing asks before dropping unsent text. If a post is pending, reopen Messages in the same conversation and Pi boot to see its result. An unknown result keeps a copyable, read-only note. **Refresh** can confirm a local copy, not receipt by other sessions. **New note** asks before clearing that copy and never resends it. These checks live only in this tab’s memory until reload, login or sign-out. Check the feed before posting again. For larger groups expand the public audience to see everyone. If refreshing changes the audience while you type, review it and select a notification target again.
 
-Each Pi keeps up to 64 posts in memory for 30 minutes or until it leaves. There is no late-join backfill. A receipt means a peer stored the post, not that a model read it. Unconfirmed delivery is not retried automatically. Never post secrets. The board is not a connection to AGY's internal storage.
+The board keeps the last 32 notes for a day in a file of the project, so one that opens later can read them too. A terminal shows it with `oms board`. Never post secrets. The board is not a connection to AGY's internal storage.
 
 `/agents`, `/project`, `/terminal` and `/resources` open their panels. `/status`, `/projects`,
 `/usage`, `/machines` and `/jobs` go to those pages. `/session` and `/context` show session info;
@@ -1562,8 +1562,8 @@ of its repository and the list of changes. To log out every browser, stop it and
 
 Each Pi with the OMS extension, in a terminal or in RPC mode, listens on `pi/PID.sock` in the
 state directory of OMS, a private directory. Only programs of the same user can open it. `oms web`
-opens no file of a conversation and starts no second agent. `oms_sessions` finds peers in the same working directory from their greetings. It can request
-advisory file claims or deliver short peer mail, never the conversation or a user prompt.
+opens no file of a conversation and starts no second agent. `oms_sessions` finds peers in the same working directory from their greetings. It can
+deliver short peer mail, never the conversation or a user prompt.
 
 Lines are JSON. On a connection Pi writes a **greeting** at once: its process, the conversation
 that is open, its directory, what it does (`idle`, `working`, `asking` or `busy`), a number that
@@ -1583,7 +1583,7 @@ During compaction the optional `compacting` field gives Pi's reason (`manual`, `
 | `send` | gives the user's message to Pi, `now` (after the current step) or `after` (the turn) |
 | `stop` | ends the turn with this number in this process and no other |
 | `close`, `delete` | shut down this idle session with matching boot and turn, optionally retiring its Pi-managed file; terminal login only |
-| `peer` | local Pi extension only, no HTTP route: list claims or deliver a message without starting a turn |
+| `peer` | local Pi extension only, no HTTP route: deliver a message without starting a turn |
 | `models`, `choose` | reads the eligible catalog on request, or changes this idle session if its boot, turn, model and effort still match |
 | `answer` | answers only the outstanding OMS confirmation with that opaque ID, boot and turn |
 | `tell` | gives a running worker of this session an instruction, once, as Pi's own tool does |

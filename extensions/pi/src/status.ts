@@ -570,7 +570,7 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
  */
 export const later = (machines: boolean, agents: boolean): string =>
 	`tool_search exact name${agents ? ": oms_agents (delegate, review, follow up by id), " : ", limit 1: "}oms_changes (edits not in Git), ` +
-	`oms_sessions (other Pi), oms_goal (until checked), oms_handoff (suggest when context is nearly full), ` +
+	`oms_sessions (other agents here), oms_goal (until checked), oms_handoff (suggest when context is nearly full), ` +
 	`oms_memory (recall before asking again), oms_team (parallel), oms_schedule (later, repeat, on an event)` +
 	(machines ? ", oms_machines (hosts/Slurm; for live progress or direct checks, read logs here or via SSH)." : ".");
 

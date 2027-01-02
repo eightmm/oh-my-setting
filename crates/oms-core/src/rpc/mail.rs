@@ -1,4 +1,5 @@
-//! Short-lived coordination between clients. No conversation, queue of model turns or disk log.
+//! Short-lived notes from one client to another. No conversation, queue of model turns or disk log.
+//! What is for everybody in a project is on its `crate::board`.
 use super::{Fault, RpcResult};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -12,8 +13,6 @@ pub(super) struct Mail {
 #[derive(Default)]
 struct Inbox {
     notes: VecDeque<Note>,
-    posts: VecDeque<Post>,
-    files: BTreeMap<String, i64>,
 }
 
 #[derive(Deserialize)]
@@ -21,22 +20,11 @@ struct Inbox {
 pub(super) struct Request {
     session: String,
     op: String,
-    files: Option<Vec<String>>,
     id: Option<String>,
     peer: Option<String>,
     text: Option<String>,
     kind: Option<String>,
     reply_to: Option<String>,
-    mention: Option<String>,
-}
-
-#[derive(Serialize)]
-struct Post {
-    id: String,
-    peer: String,
-    mention: String,
-    text: String,
-    at: i64,
 }
 
 pub fn address(peer: &str) -> bool {
@@ -70,9 +58,7 @@ impl Mail {
         let now = crate::now();
         self.boxes.retain(|_, b| {
             b.notes.retain(|n| n.expires > now);
-            b.files.retain(|_, end| *end > now);
-            b.posts.retain(|p| p.at + 1800 > now);
-            !b.notes.is_empty() || !b.files.is_empty() || !b.posts.is_empty()
+            !b.notes.is_empty()
         });
         if req.session.is_empty() || req.session.len() > 256 {
             return Err(bad("invalid session"));
@@ -86,76 +72,7 @@ impl Mail {
         }
         let b = self.boxes.entry(req.session).or_default();
         match req.op.as_str() {
-            "feed" => return Ok(json!({"posts": b.posts})),
-            "post" => {
-                let id = req.id.unwrap_or_default();
-                let peer = req.peer.unwrap_or_default();
-                let text = req.text.unwrap_or_default();
-                let mention = req.mention.unwrap_or_default();
-                if !valid_id(&id)
-                    || !address(&peer)
-                    || (mention != "all" && !address(&mention))
-                    || text.trim().is_empty()
-                    || text.len() > 2048
-                    || crate::scrub::redact(&text) != text
-                    || text
-                        .chars()
-                        .any(|c| c.is_control() && c != '\n' && c != '\t')
-                {
-                    return Err(bad(
-                        "invalid board post, mention or private text (2048 bytes max)",
-                    ));
-                }
-                if let Some(old) = b.posts.iter().find(|p| p.id == id) {
-                    if old.peer != peer || old.text != text || old.mention != mention {
-                        return Err(bad("post id already used"));
-                    }
-                    return Ok(json!({"id": id, "duplicate": true}));
-                }
-                if b.posts.len() >= 64 {
-                    return Err(bad("board full; posts expire after 30 minutes"));
-                }
-                b.posts.push_back(Post {
-                    id: id.clone(),
-                    peer,
-                    mention,
-                    text,
-                    at: now,
-                });
-                return Ok(json!({"id": id, "duplicate": false}));
-            }
-            "inbox" => return Ok(json!({"notes": b.notes, "claims": b.files})),
-            "claims" => (),
-            "claim" | "release" => {
-                let files = req.files.unwrap_or_default();
-                if files.is_empty()
-                    || files.len() > 32
-                    || files.iter().any(|path| {
-                        path.len() > 256
-                            || path.contains('\\')
-                            || path.chars().any(char::is_control)
-                            || path.split('/').any(|part| {
-                                matches!(part, "" | "." | ".." | ".git")
-                                    || crate::workspace::is_private(part)
-                            })
-                            || crate::scrub::redact(path) != *path
-                    })
-                {
-                    return Err(bad("expected 1–32 non-private project-relative file names"));
-                }
-                let mut next = b.files.clone();
-                for path in files {
-                    if req.op == "claim" {
-                        next.insert(path, now + 1800);
-                    } else {
-                        next.remove(&path);
-                    }
-                }
-                if next.len() > 32 {
-                    return Err(bad("release some of the 32 claims first"));
-                }
-                b.files = next;
-            }
+            "inbox" => Ok(json!({"notes": b.notes})),
             "sent" => {
                 let Some(note) = b
                     .notes
@@ -170,7 +87,7 @@ impl Mail {
                 {
                     question.pending = false;
                 }
-                return Ok(json!({"id": req.id}));
+                Ok(json!({"id": req.id}))
             }
             "cancel" => {
                 let Some(note) = b
@@ -181,7 +98,7 @@ impl Mail {
                     return Err(bad("no pending question with that id"));
                 };
                 note.pending = false;
-                return Ok(json!({"cancelled": note.id}));
+                Ok(json!({"cancelled": note.id}))
             }
             "prepare" | "receive" => {
                 let incoming = req.op == "receive";
@@ -238,10 +155,9 @@ impl Mail {
                     received: incoming,
                     expires: now + 1800,
                 });
-                return Ok(result);
+                Ok(result)
             }
-            _ => return Err(bad("unknown session.mail operation")),
+            _ => Err(bad("unknown session.mail operation")),
         }
-        Ok(json!({"claims": b.files}))
     }
 }

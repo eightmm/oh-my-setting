@@ -56,6 +56,7 @@ pub const METHODS: &[&str] = &[
     "history.show",
     "history.undo",
     "session.mail",
+    "session.board",
     "goal.sandbox",
     "goal.get",
     "goal.update",
@@ -998,6 +999,7 @@ impl Server {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .call(parse(params)?)?,
+            "session.board" => crate::board::call(&manager.store, parse(params)?).await?,
             "goal.sandbox" => {
                 if params != json!({}) {
                     return Err(Fault::Params("goal.sandbox takes no arguments".into()));

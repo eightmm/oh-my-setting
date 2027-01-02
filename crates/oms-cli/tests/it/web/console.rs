@@ -274,7 +274,36 @@ fn direct_chat_project_access_is_explicit_and_cannot_cross_into_a_worker() {
     assert_eq!(post(&request).status, 400);
     request["project_chat"] = true.into();
     request["task"] = "continue FAKE=subagent".into();
+    let said = || {
+        let sent = fs::read(rig.home.join("task.claude")).unwrap();
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        sent["message"]["content"].as_str().unwrap().to_owned()
+    };
+    // What another agent in this folder said reaches the conversation, beside the user's words.
+    for args in [
+        ["post", "I merge main now"],
+        ["claim", "src/a.rs"],
+        ["claim", "src/b.rs"],
+    ] {
+        assert!(rig.cli(&[&["board"], &args[..]].concat()).status.success());
+    }
+    let shown = String::from_utf8(rig.cli(&["board"]).stdout).unwrap();
+    assert!(shown.contains("claude:bbbbbb  0 running"), "{shown}");
+    // Times are whole seconds, and one that is equal counts as new.
+    std::thread::sleep(Duration::from_millis(1100));
     let resumed = send(&request);
+    let turn = said();
+    assert!(
+        turn.starts_with("continue FAKE=subagent\n\n[OMS, not the user]"),
+        "{turn}"
+    );
+    assert!(
+        turn.contains("I merge main now") && turn.contains(" board` shows this again"),
+        "{turn}"
+    );
+    assert!(turn.contains(" changes src/a.rs, src/b.rs\n"), "{turn}");
+    assert!(!turn.contains("- claude:"), "not another to itself: {turn}");
+    assert_eq!(resumed.task, "continue FAKE=subagent");
     assert_eq!(resumed.tools, 2);
     let events = web.read(&format!("/runs/{}/events?after=0&limit=50", resumed.id));
     let history = events.to_string();
@@ -284,6 +313,16 @@ fn direct_chat_project_access_is_explicit_and_cannot_cross_into_a_worker() {
     let calls = rig.model_calls();
     assert!(calls[0].contains("--settings"));
     assert!(!calls[1].contains("--settings") && calls[2].contains("--resume s-claude"));
+    // A note is told once, and a command of the CLI's own gets nothing after it.
+    request["previous"] = resumed.id.into();
+    request["task"] = "go on".into();
+    let last = send(&request);
+    assert!(!said().contains("I merge main now"), "{}", said());
+    assert!(rig.cli(&["board", "post", "again"]).status.success());
+    request["previous"] = last.id.into();
+    request["task"] = "/status".into();
+    send(&request);
+    assert_eq!(said(), "/status");
 }
 
 #[test]

@@ -687,7 +687,6 @@ impl Swarm {
         if let Some(p) = &mut self.post {
             p.text = words_within(&p.text, 2048)?;
             if !digits(&p.id, 32)
-                || p.members.is_empty()
                 || !audience(&p.members)
                 || (p.target != "all" && !p.members.contains(&p.target))
                 || scrub::redact(&p.text) != p.text
@@ -745,8 +744,8 @@ pub async fn swarm(server: &Server, session: &str, what: &Swarm) -> Done {
             return invalid();
         }
         for post in &mut posts {
-            if !digits(&post.id, 32) || !oms_core::rpc::peer_address(&post.peer)
-                || (post.mention != "all" && !oms_core::rpc::peer_address(&post.mention))
+            if !digits(&post.id, 32) || !oms_core::board::named(&post.peer)
+                || (post.mention != "all" && !oms_core::board::named(&post.mention))
             {
                 return invalid();
             }

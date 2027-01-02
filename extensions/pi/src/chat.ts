@@ -709,7 +709,7 @@ export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, hos
 		}
 		if (ask.op === "peer") {
 			const receipt = await receivePeer(here, core, self.boot, ask, () => !closing && host.session() === ask.session);
-			if ("received" in receipt && receipt.received && !receipt.duplicate && !("board" in receipt)) peerNotice = true;
+			if ("received" in receipt && receipt.received && !receipt.duplicate) peerNotice = true;
 			return receipt;
 		}
 		if (ask.op === "push") {
