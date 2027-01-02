@@ -1958,10 +1958,12 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     assert_eq!(json!(order), json!(["claude", "codex", "agy"]), "{three}");
     // A free second place on the quick, roomier account beats a first place
     // elsewhere. Once both are full, use the next quick plan before the slow one.
-    rig.config("order = [\"agy\", \"codex\", \"claude\"]\n[limits]\nmax_provider_workers = 2\n");
-    let mut a = rig.serve();
-    let mut b = rig.serve();
-    let before = rig.model_calls().len();
+    let slots = Rig::new();
+    slots.config("order = [\"agy\", \"codex\", \"claude\"]\n[limits]\nmax_provider_workers = 2\n");
+    slots.put(ledger, &agy);
+    slots.put("codex.limits", &limits(65));
+    let mut a = slots.serve();
+    let mut b = slots.serve();
     let mut jobs = Vec::new();
     for i in 0..5 {
         let id = if i == 0 {
@@ -1970,9 +1972,9 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
             b.run(&format!("FAKE=gate part{i}"), json!({}))
         };
         jobs.push(id);
-        eventually("a peer has a place", || rig.model_calls().len() == before + i + 1);
+        eventually("a peer has a place", || slots.model_calls().len() == i + 1);
     }
-    rig.put("open", "");
+    slots.put("open", "");
     assert_eq!(a.wait(&jobs[0])["provider"], "claude");
     for (id, expected) in jobs[1..].iter().zip(["claude", "codex", "codex", "agy"]) {
         let run = b.wait(id);
