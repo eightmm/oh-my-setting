@@ -51,17 +51,14 @@ export function mark(shape, text, tone = TONES[shape]) {
 }
 // A state this page does not know yet is shown as it came.
 export const stateLabel = name => tr(STATES[name]?.[0] ?? (name ? String(name).replaceAll("_", " ") : "unknown"));
-// The names that Pi, Claude Code, Codex and Antigravity have for the same work.
+// The names that Pi, Claude Code, Codex and Antigravity have for the same work. They stay English, as in those apps.
 const TOOLS = new Map([
-  ["terminal", "Run", "실행", "bash shell run_command command_execution"], ["file", "Read", "읽기", "read read_file"],
-  ["rename", "Edit", "수정", "edit edit_file file_change"], ["rename", "Write", "쓰기", "write write_file"],
-  ["search", "Search", "검색", "grep grep_files"], ["search", "Find", "찾기", "find find_files glob"], ["projects", "List", "목록", "ls"],
-  ["search", "Search web", "웹 검색", "web_search search_web websearch"],
-].flatMap(([glyph, en, ko, names]) => names.split(" ").map((name) => [name, [glyph, en, ko]])));
-const tool = (name) => {
-  const [glyph, en, ko] = TOOLS.get(name.toLowerCase()) ?? [name.startsWith("oms") ? "agents" : "tool"];
-  return [glyph, en ? tr(en, ko) : name];
-};
+  ["terminal", "Run", "bash shell run_command command_execution"], ["file", "Read", "read read_file"],
+  ["rename", "Edit", "edit edit_file file_change"], ["rename", "Write", "write write_file"],
+  ["search", "Search", "grep grep_files"], ["search", "Find", "find find_files glob"], ["projects", "List", "ls"],
+  ["search", "Search web", "web_search search_web websearch"],
+].flatMap(([glyph, label, names]) => names.split(" ").map((name) => [name, [glyph, label]])));
+const tool = (name) => TOOLS.get(name.toLowerCase()) ?? [name.startsWith("oms") ? "agents" : "tool", name];
 export const flat = (text) => clean(text).replace(/\s+/g, " ").trim();
 /// A call of a tool in words: its drawing, its name, and what it works on.
 export function step({ name = tr("Tool", "도구"), args }) {
