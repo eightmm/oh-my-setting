@@ -8274,6 +8274,24 @@ esac
     let inactive = false;
     await page.evaluate(() => localStorage.setItem('oms-side', JSON.stringify({ width: 200 })));
     await t.go('#/');
+    for (const colorScheme of ['dark', 'light']) {
+      await page.emulateMedia({ colorScheme });
+      await page.locator('button.quick-open').hover();
+      await t.until(`coloured words of a button stay readable under the mouse (${colorScheme})`, () => page.locator('button.quick-open').evaluate(el => {
+        const g = document.createElement('canvas').getContext('2d'), probe = el.ownerDocument.createElement('i');
+        const light = color => {
+          g.fillStyle = color; g.fillRect(0, 0, 1, 1);
+          const [r, gr, b] = [...g.getImageData(0, 0, 1, 1).data].map(v => (v /= 255) <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4);
+          return .2126 * r + .7152 * gr + .0722 * b + .05;
+        };
+        el.append(probe);
+        const ground = light(getComputedStyle(el).backgroundColor), words = ['--dim', '--accent', '--good', '--bad', '--warn'].map(name => { probe.style.color = `var(${name})`; return light(getComputedStyle(probe).color); });
+        probe.remove();
+        return el.matches(':hover') && words.every(word => Math.max(word, ground) / Math.min(word, ground) >= 4.5);
+      }));
+    }
+    await page.emulateMedia({ colorScheme: null });
+    await page.mouse.move(0, 0);
     await page.route('**/api/v1/overview', async route => {
       const response = await route.fetch(), json = await response.json();
       const bare = { ...json.projects[0], waiting: 0, pinned: false, now: { ...json.projects[0].now, counts: { running: 0, waiting: 0 }, sessions: [] } };
